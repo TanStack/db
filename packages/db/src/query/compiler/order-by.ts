@@ -17,6 +17,7 @@ import { hasVirtualPropPath } from '../../virtual-props.js'
 import { deepEquals } from '../../utils.js'
 import { devBuild } from '../../error-message.js'
 import { compileExpression } from './evaluators.js'
+import { findAggregate } from './find-aggregate.js'
 import { getSourceAliasesFromExpression } from './expressions.js'
 import type {
   IStreamBuilder,
@@ -88,6 +89,7 @@ function filterSubqueryOf(
     sub.from.type !== `collectionRef` ||
     (sub.join?.length ?? 0) > 0 ||
     sub.groupBy !== undefined ||
+    findAggregate(sub.select) !== undefined ||
     sub.fnHaving !== undefined ||
     (sub.fnWhere?.length ?? 0) > 0 ||
     sub.fnSelect !== undefined ||
