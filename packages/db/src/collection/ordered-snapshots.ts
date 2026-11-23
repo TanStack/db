@@ -294,6 +294,7 @@ export function requestLimitedSnapshot(
     cursor: cursorExpressions, // Cursor expressions passed separately
     offset: offset ?? 0,
     subscription: host.subscription,
+    ...(host.config.relations && { relations: host.config.relations }),
   }
 
   const { demand, result: syncResult, started } = host.startDemand(loadOptions)
