@@ -22,6 +22,8 @@ export interface GroupedOrderByWithFractionalIndexOptions<
     }) => void,
   ) => void
   groupKeyFn: (key: KeyType, value: ValueType) => unknown
+  /** Whether `next` is a different row from the structurally equal `previous`. */
+  replacesRow?: (previous: ValueType, next: ValueType) => boolean
 }
 
 /** A grouped order-by binds the shared pipeline to per-group windows. */
