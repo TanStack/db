@@ -286,6 +286,7 @@ export function requestLimitedSnapshot(
   // don't await it, we will load the data into the collection when it comes in
   // Note: `where` does NOT include cursor expressions - they are passed separately
   // The sync layer can choose to use cursor-based or offset-based pagination
+  const relations = host.config.relations?.()
   const loadOptions: LoadSubsetOptions = {
     ...(refetch ? { refetch: true } : {}),
     where, // Main filter only, no cursor
@@ -294,7 +295,7 @@ export function requestLimitedSnapshot(
     cursor: cursorExpressions, // Cursor expressions passed separately
     offset: offset ?? 0,
     subscription: host.subscription,
-    ...(host.config.relations && { relations: host.config.relations }),
+    ...(relations && { relations }),
   }
 
   const { demand, result: syncResult, started } = host.startDemand(loadOptions)
