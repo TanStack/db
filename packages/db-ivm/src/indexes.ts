@@ -63,11 +63,7 @@ class PrefixMap<TValue, TPrefix> extends Map<
    * Add a value to the PrefixMap.
    * With `prefixIdentity`, values that share a prefix are the same value.
    */
-  addValue(
-    value: TValue,
-    multiplicity: number,
-    prefixIdentity: boolean,
-  ): void {
+  addValue(value: TValue, multiplicity: number, prefixIdentity: boolean): void {
     const prefix = getPrefix<TValue, TPrefix>(value)
     const existing = this.get(prefix)
     if (existing === undefined) {

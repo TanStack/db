@@ -2437,15 +2437,9 @@ const replayTestNames = new Map([
     `ivm\\.topk-fractional-keyed-grouped > random seed`,
   ],
   [`ivm.index-refinement`, `ivm\\.index-refinement > random seed`],
-  [
-    `ivm.index-bucket-promotion`,
-    `ivm\\.index-bucket-promotion > random seed`,
-  ],
+  [`ivm.index-bucket-promotion`, `ivm\\.index-bucket-promotion > random seed`],
   [`ivm.index-update-work`, `ivm\\.index-update-work > random seed`],
-  [
-    `ivm.index-atomic-promotion`,
-    `ivm\\.index-atomic-promotion > random seed`,
-  ],
+  [`ivm.index-atomic-promotion`, `ivm\\.index-atomic-promotion > random seed`],
   [`ivm.murmur-stream`, `ivm\\.murmur-stream > random seed`],
   [`ivm.reduce-fast-path`, `ivm\\.reduce-fast-path > random seed`],
   [`group-result-key.groups`, `group-result-key\\.groups > random seed`],

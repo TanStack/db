@@ -312,7 +312,12 @@ function checkIndex(
         model.values,
       ) ??
       differs(checkpoint, `key presence`, actual.has, model.has) ??
-      differs(checkpoint, `consolidated presence`, actual.presence, model.presence) ??
+      differs(
+        checkpoint,
+        `consolidated presence`,
+        actual.presence,
+        model.presence,
+      ) ??
       differs(checkpoint, `iterator agreement`, actual.get, actual.iterator)
     if (mismatch) return mismatch
   }
@@ -521,7 +526,8 @@ function driveUpdateWork(
       entries.length === iterEntries.length &&
       entries.every(
         (entry, idx) =>
-          entry[0] === iterEntries[idx]![0] && entry[1] === iterEntries[idx]![1],
+          entry[0] === iterEntries[idx]![0] &&
+          entry[1] === iterEntries[idx]![1],
       )
     return { versions, iteratorAgrees }
   }
@@ -572,7 +578,11 @@ function driveUpdateWork(
   let postPromotionPeerReads = 0
   let measuringSmall = true
   let measuringPeers = false
-  type BucketRow = { id: Prefix; readonly version: number; readonly heavy: string }
+  type BucketRow = {
+    id: Prefix
+    readonly version: number
+    readonly heavy: string
+  }
   type BucketTuple = [Prefix, BucketRow]
   const bucketIndex = new Index<string, BucketTuple>()
 
@@ -979,7 +989,8 @@ describe(`Index refinement oracle`, () => {
         untouchedReads: 0,
       },
       bucket: {
-        size: history.bucketSize >= 9 ? history.bucketSize - 1 : history.bucketSize,
+        size:
+          history.bucketSize >= 9 ? history.bucketSize - 1 : history.bucketSize,
         smallBucketHeavyReads: 0,
         postPromotionPeerReads: 0,
         iteratorAgrees: true,
