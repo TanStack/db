@@ -443,36 +443,33 @@ class QueryCollectionUtilsImpl implements QueryCollectionUtils {
     this.writeBatch = writeUtils.writeBatch
   }
 
+  private hasObserverState(flag: `isFetching` | `isRefetching` | `isLoading`) {
+    for (const observer of this.state.observers.values()) {
+      if (observer.getCurrentResult()[flag]) return true
+    }
+    return false
+  }
+
   // Getters for QueryObserver state
   public get isFetching() {
-    // check if any observer is fetching
-    return Array.from(this.state.observers.values()).some(
-      (observer) => observer.getCurrentResult().isFetching,
-    )
+    return this.hasObserverState(`isFetching`)
   }
 
   public get isRefetching() {
-    // check if any observer is refetching
-    return Array.from(this.state.observers.values()).some(
-      (observer) => observer.getCurrentResult().isRefetching,
-    )
+    return this.hasObserverState(`isRefetching`)
   }
 
   public get isLoading() {
-    // check if any observer is loading
-    return Array.from(this.state.observers.values()).some(
-      (observer) => observer.getCurrentResult().isLoading,
-    )
+    return this.hasObserverState(`isLoading`)
   }
 
   public get dataUpdatedAt() {
-    // compute the max dataUpdatedAt of all observers
-    return Math.max(
-      0,
-      ...Array.from(this.state.observers.values()).map(
-        (observer) => observer.getCurrentResult().dataUpdatedAt,
-      ),
-    )
+    let max = 0
+    for (const observer of this.state.observers.values()) {
+      const updatedAt = observer.getCurrentResult().dataUpdatedAt
+      if (updatedAt > max) max = updatedAt
+    }
+    return max
   }
 
   public get fetchStatus(): FetchStatus {
@@ -744,16 +741,18 @@ export function queryCollectionOptions(
 
   // Default to eager sync mode if not provided
   const syncMode = baseCollectionConfig.syncMode ?? `eager`
+  const isEager = syncMode === `eager`
+  const isOnDemand = syncMode === `on-demand`
 
   if (
-    syncMode === `on-demand` &&
+    isOnDemand &&
     (initialData !== undefined || initialDataUpdatedAt !== undefined)
   ) {
     throw new InitialDataInOnDemandModeError()
   }
 
   const initialDataObserverOptions =
-    syncMode === `eager`
+    isEager
       ? {
           ...(initialData !== undefined && { initialData }),
           ...(initialDataUpdatedAt !== undefined && {
@@ -782,7 +781,7 @@ export function queryCollectionOptions(
       ? (queryKey({}) as unknown as QueryKey)
       : (queryKey as unknown as QueryKey)
   const fullSourceKey =
-    syncMode === `on-demand` && typeof queryKey !== `function`
+    isOnDemand && typeof queryKey !== `function`
       ? baseKey
       : undefined
   const fullSourceHash = fullSourceKey && hashKey(fullSourceKey)
@@ -831,12 +830,18 @@ export function queryCollectionOptions(
   }
 
   /** State object to hold error tracking and observer reference */
-  const state: QueryCollectionState = {
-    observers: new Map<
-      string,
-      QueryObserver<Array<any>, any, Array<any>, Array<any>, any>
-    >(),
-  }
+  const observers = new Map<
+    string,
+    QueryObserver<Array<any>, any, Array<any>, Array<any>, any>
+  >()
+  const state: QueryCollectionState = { observers }
+  const getQueryCache = () => queryClient.getQueryCache()
+  const getQuery = (
+    observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
+  ) => observer.getCurrentQuery()
+  const getResult = (
+    observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
+  ) => observer.getCurrentResult()
   let activeMutationHandlerCount = 0
 
   // Query Cache fetch actions give each request a stable identity. Observer
@@ -925,9 +930,9 @@ export function queryCollectionOptions(
 
   const captureFetchResult = (query: AnyQuery, fetchStart: number): void => {
     for (const hashedQueryKey of getLogicalHashes(query)) {
-      const observer = state.observers.get(hashedQueryKey)
-      if (!observer || observer.getCurrentQuery() !== query) continue
-      const result = observer.getCurrentResult()
+      const observer = observers.get(hashedQueryKey)
+      if (!observer || getQuery(observer) !== query) continue
+      const result = getResult(observer)
       const record = getFetchApplicationRecord(
         query,
         fetchStart,
@@ -1139,7 +1144,7 @@ export function queryCollectionOptions(
     scopedRecoveryPending = false
     // Rebuild on every start so caches created while sync was stopped are owned.
     trackedCacheQueries = new Set(
-      queryClient.getQueryCache().findAll({ queryKey: baseKey }),
+      getQueryCache().findAll({ queryKey: baseKey }),
     )
     for (const query of trackedCacheQueries) {
       if (query.state.fetchStatus === `fetching`) {
@@ -1225,7 +1230,7 @@ export function queryCollectionOptions(
     ): void => {
       const options = query.meta?.loadSubsetOptions
       if (
-        syncMode !== `on-demand` ||
+        !isOnDemand ||
         !isStoredLoadSubsetOptions(options) ||
         !options.orderBy?.length
       )
@@ -1263,8 +1268,8 @@ export function queryCollectionOptions(
       // Another page with the same predicate and order ends deeper in the
       // order. An empty page counts: it continues from an earlier page's end.
       const hasLaterPage = () =>
-        [...state.observers.values()].some((observer) => {
-          const other = orderedPageResults.get(observer.getCurrentQuery())
+        [...observers.values()].some((observer) => {
+          const other = orderedPageResults.get(getQuery(observer))
           return (
             other !== undefined &&
             other !== next &&
@@ -1459,7 +1464,7 @@ export function queryCollectionOptions(
       if (existing) return existing
 
       const refresh = barrier.then(async () => {
-        const observer = state.observers.get(hashedQueryKey)
+        const observer = observers.get(hashedQueryKey)
         if (!observer) throw new CancelledError()
 
         let replacement = await observer.refetch()
@@ -1686,7 +1691,7 @@ export function queryCollectionOptions(
           // no owner or same-run write position; its omission is authoritative.
           // Same-run direct writes keep their fetch-generation precedence.
           if (
-            syncMode === `eager` &&
+            isEager &&
             persistence !== null &&
             !unownedDirectWritePositions.has(rowKey)
           )
@@ -1904,7 +1909,7 @@ export function queryCollectionOptions(
         // must not create a second Query cache or unload identity.
         const { refetch: _refetch, ...queryKeyOptions } = opts
         return queryKey(queryKeyOptions)
-      } else if (syncMode === `on-demand`) {
+      } else if (isOnDemand) {
         // A static on-demand key is extended by exact semantic demand so
         // equivalent predicates share one entry while distinct windows do not.
         const demandKey = getLoadSubsetDemandKey(opts)
@@ -1989,14 +1994,14 @@ export function queryCollectionOptions(
 
         const refetch = async () => {
           const waitsForDeferredApplication = !!collection.deferDataRefresh
-          cancelPreWriteFetch(observer.getCurrentQuery(), hashedQueryKey)
+          cancelPreWriteFetch(getQuery(observer), hashedQueryKey)
           for (;;) {
             if (!active) return
             try {
               await observer.refetch({ throwOnError: true })
             } catch (error) {
               const fetchStart = queryCollectionCurrentFetchStarts.get(
-                observer.getCurrentQuery(),
+                getQuery(observer),
               )
               if (
                 requiredCacheGenerationFetchStart === undefined ||
@@ -2016,13 +2021,13 @@ export function queryCollectionOptions(
             await new Promise<void>((resume) => queueMicrotask(resume))
             // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Cancellation can run while the refetch or microtask is pending.
             if (!active) return
-            if (hasCurrentCacheGenerationFetch(observer.getCurrentQuery())) {
+            if (hasCurrentCacheGenerationFetch(getQuery(observer))) {
               break
             }
           }
           if (
             waitsForDeferredApplication ||
-            !hasCurrentCacheGenerationFetch(observer.getCurrentQuery())
+            !hasCurrentCacheGenerationFetch(getQuery(observer))
           ) {
             await waitForQueryReadyAndApplied(observer, hashedQueryKey)
             return
@@ -2040,7 +2045,7 @@ export function queryCollectionOptions(
       observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
       hashedQueryKey: string,
     ): Promise<void> => {
-      const query = observer.getCurrentQuery()
+      const query = getQuery(observer)
       const queryEnabled =
         typeof enabled === `function` ? enabled(query) : enabled !== false
       if (queryEnabled)
@@ -2052,7 +2057,7 @@ export function queryCollectionOptions(
       const cachedVersion = query.state.dataUpdateCount
       return waitForQueryReadyAndApplied(observer, hashedQueryKey, (result) => {
         if (result.isError) return true
-        const current = observer.getCurrentQuery()
+        const current = getQuery(observer)
         return (
           current.state.dataUpdateCount > cachedVersion &&
           queryCollectionSuccessfulFetchVersions.get(current) ===
@@ -2087,10 +2092,14 @@ export function queryCollectionOptions(
       const fullObserver =
         fullSourceHash === undefined
           ? undefined
-          : state.observers.get(fullSourceHash)
+          : observers.get(fullSourceHash)
       const hasFullSourceDependent = fullSourceDependents.has(requestedHash)
       if (hasFullSourceDependent && fullObserver === undefined) {
-        throw new Error(`A full-source dependent lost its Query observer`)
+        throw new Error(
+          devBuild() && process.env.NODE_ENV !== `production`
+            ? `A full-source dependent lost its Query observer`
+            : `MissingQueryObserver`,
+        )
       }
       const fullQuery = fullObserver?.getCurrentQuery()
       const fullResult = fullObserver?.getCurrentResult()
@@ -2114,7 +2123,7 @@ export function queryCollectionOptions(
         fullSourceHash !== requestedHash &&
         (hasFullSourceDependent ||
           (!requestedScopeNeedsRevalidation &&
-            !state.observers.has(requestedHash) &&
+            !observers.has(requestedHash) &&
             (queryRefCounts.get(fullSourceHash!) ?? 0) > 0 &&
             fullResult?.isSuccess === true &&
             fullQuery?.state.fetchStatus === `idle` &&
@@ -2153,7 +2162,7 @@ export function queryCollectionOptions(
 
       validateQueryKeyPrefix(key)
 
-      if (state.observers.has(hashedQueryKey)) {
+      if (observers.has(hashedQueryKey)) {
         // We already have a query for this queryKey
         // Increment reference count since another consumer is using this observer
         queryRefCounts.set(
@@ -2168,18 +2177,18 @@ export function queryCollectionOptions(
         }
 
         // Get the current result and return based on its state
-        const observer = state.observers.get(hashedQueryKey)!
-        const currentResult = observer.getCurrentResult()
+        const observer = observers.get(hashedQueryKey)!
+        const currentResult = getResult(observer)
 
         if (opts.refetch) {
           return refetchAndWaitForApplication(observer, hashedQueryKey)
         }
 
-        const query = observer.getCurrentQuery()
+        const query = getQuery(observer)
         const directPatch = queryCollectionDirectCachePatches.get(query)
         if (
           unpatchedCacheVersions.has(query) ||
-          (syncMode === `on-demand` &&
+          (isOnDemand &&
             directPatch !== undefined &&
             (directPatch.owner !== cacheOwnerToken ||
               directPatch.session !== syncSession)) ||
@@ -2190,7 +2199,7 @@ export function queryCollectionOptions(
           return refetchOrWaitForEnabledQuery(observer, hashedQueryKey)
         }
 
-        if (!hasCurrentCacheGenerationFetch(observer.getCurrentQuery())) {
+        if (!hasCurrentCacheGenerationFetch(getQuery(observer))) {
           return refetchOrWaitForEnabledQuery(observer, hashedQueryKey)
         }
 
@@ -2230,7 +2239,7 @@ export function queryCollectionOptions(
         queryKey: key,
         queryFn: (context: Parameters<typeof queryFunction>[0]) => {
           const logicalHash = hashKey(context.queryKey)
-          const physicalQuery = queryClient.getQueryCache().find({
+          const physicalQuery = getQueryCache().find({
             queryKey: context.queryKey,
             exact: true,
           })
@@ -2285,7 +2294,7 @@ export function queryCollectionOptions(
               (error !== requestOptions.signal.reason && !isAbortError) ||
               !physicalQuery ||
               physicalQuery.getObserversCount() === 0 ||
-              queryClient.getQueryCache().find({
+              getQueryCache().find({
                 queryKey: context.queryKey,
                 exact: true,
               }) !== physicalQuery ||
@@ -2315,16 +2324,16 @@ export function queryCollectionOptions(
         Array<any>,
         any
       >(queryClient, observerOptions)
-      const localQuery = localObserver.getCurrentQuery()
+      const localQuery = getQuery(localObserver)
       trackOwnedCacheQuery(localQuery, hashedQueryKey)
-      const resolvedQueryGcTime = queryClient.getQueryCache().find({
+      const resolvedQueryGcTime = getQueryCache().find({
         queryKey: key,
         exact: true,
       })?.gcTime
       const effectivePersistedGcTime = persistedGcTime ?? resolvedQueryGcTime
 
       hashToQueryKey.set(hashedQueryKey, key)
-      state.observers.set(hashedQueryKey, localObserver)
+      observers.set(hashedQueryKey, localObserver)
       const physicalFetchStart =
         queryCollectionCurrentFetchStarts.get(localQuery)
       if (
@@ -2354,7 +2363,7 @@ export function queryCollectionOptions(
       if (cachedData !== undefined) {
         const directPatch = queryCollectionDirectCachePatches.get(localQuery)
         const foreignDirectPatch =
-          syncMode === `on-demand` &&
+          isOnDemand &&
           directPatch !== undefined &&
           (directPatch.owner !== cacheOwnerToken ||
             directPatch.session !== syncSession)
@@ -2399,7 +2408,7 @@ export function queryCollectionOptions(
               : undefined,
           )
         }
-        const currentResult = localObserver.getCurrentResult()
+        const currentResult = getResult(localObserver)
         if (
           opts.refetch ||
           unpatchedCacheVersions.has(localQuery) ||
@@ -2411,7 +2420,7 @@ export function queryCollectionOptions(
             ? refetchAndWaitForApplication(localObserver, hashedQueryKey)
             : refetchOrWaitForEnabledQuery(localObserver, hashedQueryKey)
         }
-        if (!hasCurrentCacheGenerationFetch(localObserver.getCurrentQuery())) {
+        if (!hasCurrentCacheGenerationFetch(getQuery(localObserver))) {
           return refetchOrWaitForEnabledQuery(localObserver, hashedQueryKey)
         }
         if (currentResult.isError && !currentResult.isFetching) {
@@ -2505,7 +2514,7 @@ export function queryCollectionOptions(
         if (generation <= fetchStart) continue
         // A scoped result must not acquire an unrelated direct insert.
         if (
-          syncMode === `on-demand` &&
+          isOnDemand &&
           !rows.has(key) &&
           !queryToRows.get(hashedQueryKey)?.has(key)
         )
@@ -2585,7 +2594,7 @@ export function queryCollectionOptions(
           currentQuery.state.data
           ? queryCollectionSuccessfulFetchStarts.get(currentQuery)
           : undefined
-      if (syncMode === `eager`) {
+      if (isEager) {
         // A later complete fetch also settles same-run ownerless direct rows.
         // Restored ownerless rows are included in the hydrated baseline above.
         unownedDirectWritePositions.forEach((directPosition, key) => {
@@ -2604,7 +2613,7 @@ export function queryCollectionOptions(
         // A complete later result settles ownerless direct rows in its scope.
         // A window or cursor cannot prove omission outside the returned page.
         const scope =
-          state.observers.get(hashedQueryKey)?.options.meta?.loadSubsetOptions
+          observers.get(hashedQueryKey)?.options.meta?.loadSubsetOptions
         if (
           isStoredLoadSubsetOptions(scope) &&
           scope.limit === undefined &&
@@ -2691,7 +2700,7 @@ export function queryCollectionOptions(
         ) {
           return
         }
-        if (!state.observers.has(hashedQueryKey)) return
+        if (!observers.has(hashedQueryKey)) return
         if (
           resultApplicationControllers.get(hashedQueryKey) !== applicationToken
         ) {
@@ -2794,7 +2803,7 @@ export function queryCollectionOptions(
           } else if (
             !previouslyOwnedRows.has(key) &&
             (result.isFetchedAfterMount ||
-              (syncMode === `eager` &&
+              (isEager &&
                 persistence !== null &&
                 directPosition === undefined) ||
               (directPosition !== undefined &&
@@ -2896,7 +2905,7 @@ export function queryCollectionOptions(
     // Its ownership baseline must include durable rows still absent in memory.
     const needsPersistedBaseline = (queryHash: string) =>
       retainedQueriesPendingRevalidation.has(queryHash) ||
-      (syncMode === `eager` &&
+      (isEager &&
         persistence !== null &&
         !queryToRows.has(queryHash))
 
@@ -2918,7 +2927,7 @@ export function queryCollectionOptions(
       // Await its acceptance before diffing, rather than scanning it again.
       // A persisting optimistic transaction can still hold its application.
       const useHydratedBaseline =
-        syncMode === `eager` &&
+        isEager &&
         !retainedQueriesPendingRevalidation.has(hashedQueryKey)
       if (useHydratedBaseline) await persistence?.hydrateBaseline()
       const persistedBaseline = useHydratedBaseline
@@ -2934,7 +2943,7 @@ export function queryCollectionOptions(
         throw new LoadSubsetOperationAbortedError()
       }
       const appliedThroughGeneration = directWriteGeneration
-      const query = queryClient.getQueryCache().find({ queryKey, exact: true })
+      const query = getQueryCache().find({ queryKey, exact: true })
       const physicalFetchStart = query
         ? queryCollectionCurrentFetchStarts.get(query)
         : undefined
@@ -3085,7 +3094,7 @@ export function queryCollectionOptions(
         ) {
           return
         }
-        const observer = state.observers.get(hashedQueryKey)
+        const observer = observers.get(hashedQueryKey)
         const observedQuery = observer?.getCurrentQuery()
         if (observer && observedQuery) {
           trackOwnedCacheQuery(observedQuery, hashedQueryKey)
@@ -3121,15 +3130,15 @@ export function queryCollectionOptions(
               // Observer callbacks precede the cache success event that
               // records this fetch's persisted cache generation.
               queueMicrotask(() => {
-                const currentObserver = state.observers.get(hashedQueryKey)
+                const currentObserver = observers.get(hashedQueryKey)
                 if (
                   currentObserver &&
                   currentObserver === observer &&
                   hasCurrentCacheGenerationFetch(
-                    currentObserver.getCurrentQuery(),
+                    getQuery(currentObserver),
                   )
                 ) {
-                  handleQueryResult(currentObserver.getCurrentResult())
+                  handleQueryResult(getResult(currentObserver))
                 }
               })
               return
@@ -3149,7 +3158,7 @@ export function queryCollectionOptions(
               if (awaitingFetchSuccessVersions.get(observedQuery) !== version) {
                 awaitingFetchSuccessVersions.set(observedQuery, version)
                 queueMicrotask(() => {
-                  const currentObserver = state.observers.get(hashedQueryKey)
+                  const currentObserver = observers.get(hashedQueryKey)
                   if (
                     currentObserver === observer &&
                     observedQuery.state.data === result.data &&
@@ -3182,7 +3191,7 @@ export function queryCollectionOptions(
               // or a local cache edit before assigning direct-row authority.
               awaitingFetchSuccessNotification.add(result)
               queueMicrotask(() => {
-                const currentObserver = state.observers.get(hashedQueryKey)
+                const currentObserver = observers.get(hashedQueryKey)
                 if (currentObserver?.getCurrentResult() === result)
                   handleQueryResult(result)
               })
@@ -3230,7 +3239,7 @@ export function queryCollectionOptions(
             deferredResults++
             const refresh = (async () => {
               await directWritesSettled()
-              const current = state.observers.get(hashedQueryKey)
+              const current = observers.get(hashedQueryKey)
               if (current?.getCurrentQuery() !== query) {
                 throw new CancelledError()
               }
@@ -3245,7 +3254,7 @@ export function queryCollectionOptions(
               const notified = new Promise<void>((resolve) => {
                 unsubscribe = current.subscribe(() => resolve())
               })
-              const before = current.getCurrentResult()
+              const before = getResult(current)
               try {
                 fetchStartGenerations.set(hashedQueryKey, directWriteGeneration)
                 const patched = updateCacheDataForKey(queryKey, merged)
@@ -3278,12 +3287,12 @@ export function queryCollectionOptions(
                   const application =
                     getResultApplicationSettlement(hashedQueryKey)
                   if (application !== true) await application
-                  return current.getCurrentResult()
+                  return getResult(current)
                 }
                 // Rows equal to the cache leave the current result unchanged,
                 // so no notification follows. Handle it now: it is no longer
                 // stale.
-                if (current.getCurrentResult() === before)
+                if (getResult(current) === before)
                   handleQueryResult(before)
                 else await notified
               } finally {
@@ -3293,7 +3302,7 @@ export function queryCollectionOptions(
               await new Promise<void>((resolve) => queueMicrotask(resolve))
               const application = getResultApplicationSettlement(hashedQueryKey)
               if (application !== true) await application
-              return current.getCurrentResult()
+              return getResult(current)
             })()
             const settled = () => {
               deferredResults--
@@ -3305,7 +3314,7 @@ export function queryCollectionOptions(
         }
         if (result.isSuccess) {
           if (retainedQueriesPendingRevalidation.has(hashedQueryKey)) {
-            const query = queryClient.getQueryCache().find({
+            const query = getQueryCache().find({
               queryKey,
               exact: true,
             })
@@ -3313,7 +3322,7 @@ export function queryCollectionOptions(
               // Initial data seeds Query state without a fetch. It must not
               // satisfy persistence retention that lasts until revalidation.
               if (!result.isFetching) {
-                state.observers
+                observers
                   .get(hashedQueryKey)
                   ?.refetch()
                   .catch(() => {
@@ -3407,12 +3416,12 @@ export function queryCollectionOptions(
       if (!isSubscribed(hashedQueryKey)) {
         // Cache removal does not retire eager ownership. Reattach the observer
         // to the current cache entry before subscribing to its updates.
-        if (syncMode === `eager`) observer.setOptions(observer.options)
+        if (isEager) observer.setOptions(observer.options)
         const cachedQueryKey = hashToQueryKey.get(hashedQueryKey)!
         const handleQueryResult = makeQueryResultHandler(cachedQueryKey)
         const applyResult = (result: QueryObserverResult<any, any>) => {
           if (ignoredCacheSnapshot && result.isSuccess) {
-            const query = observer.getCurrentQuery()
+            const query = getQuery(observer)
             if (
               query.state.data === ignoredCacheSnapshot.data &&
               query.state.dataUpdateCount === ignoredCacheSnapshot.version &&
@@ -3429,7 +3438,7 @@ export function queryCollectionOptions(
 
         // Process the current result immediately if available
         // This ensures data is synced when resubscribing to a query with cached data
-        const currentResult = observer.getCurrentResult()
+        const currentResult = getResult(observer)
         if (currentResult.isSuccess || currentResult.isError) {
           applyResult(currentResult)
         }
@@ -3437,7 +3446,7 @@ export function queryCollectionOptions(
     }
 
     const subscribeToQueries = () => {
-      state.observers.forEach((observer, hashedQueryKey) =>
+      observers.forEach((observer, hashedQueryKey) =>
         subscribeToQuery(observer, hashedQueryKey),
       )
     }
@@ -3450,10 +3459,10 @@ export function queryCollectionOptions(
     }
 
     ensureEagerSubscription = () => {
-      if (syncMode !== `eager`) return
-      state.observers.forEach((observer, key) => {
-        const query = observer.getCurrentQuery()
-        if (queryClient.getQueryCache().get(query.queryHash) !== query) {
+      if (!isEager) return
+      observers.forEach((observer, key) => {
+        const query = getQuery(observer)
+        if (getQueryCache().get(query.queryHash) !== query) {
           subscribeToQuery(observer, key)
         }
       })
@@ -3475,7 +3484,7 @@ export function queryCollectionOptions(
     )
 
     // If syncMode is eager, create the initial query without any predicates
-    if (syncMode === `eager`) {
+    if (isEager) {
       const result = createQueryFromOpts({})
       if (result instanceof Promise) {
         void result.catch(() => {
@@ -3497,11 +3506,11 @@ export function queryCollectionOptions(
     subscribeToQueries()
 
     // Ensure we process any existing query data (QueryObserver doesn't invoke its callback automatically with initial state)
-    state.observers.forEach((observer, hashedQueryKey) => {
-      const query = observer.getCurrentQuery()
+    observers.forEach((observer, hashedQueryKey) => {
+      const query = getQuery(observer)
       const directPatch = queryCollectionDirectCachePatches.get(query)
       if (
-        syncMode === `on-demand` &&
+        isOnDemand &&
         directPatch &&
         (directPatch.owner !== cacheOwnerToken ||
           directPatch.session !== syncSession)
@@ -3509,7 +3518,7 @@ export function queryCollectionOptions(
         return
       const cachedQueryKey = hashToQueryKey.get(hashedQueryKey)!
       const handleQueryResult = makeQueryResultHandler(cachedQueryKey)
-      handleQueryResult(observer.getCurrentResult())
+      handleQueryResult(getResult(observer))
     })
 
     /**
@@ -3524,7 +3533,7 @@ export function queryCollectionOptions(
     }
 
     const cleanupQueryInternal = (hashedQueryKey: string) => {
-      const query = state.observers.get(hashedQueryKey)?.getCurrentQuery()
+      const query = observers.get(hashedQueryKey)?.getCurrentQuery()
       unsubscribes.get(hashedQueryKey)?.()
       unsubscribes.delete(hashedQueryKey)
       unsubscribePendingReadyListeners(hashedQueryKey)
@@ -3589,7 +3598,7 @@ export function queryCollectionOptions(
       if (applied === true) retireOwnership()
       else void applied.then(retireOwnership, () => undefined)
 
-      state.observers.delete(hashedQueryKey)
+      observers.delete(hashedQueryKey)
       reportRecovered(hashedQueryKey)
       if (query?.state.fetchStatus !== `fetching`)
         fetchStartGenerations.delete(hashedQueryKey)
@@ -3605,7 +3614,7 @@ export function queryCollectionOptions(
      */
     const cleanupQueryIfIdle = (hashedQueryKey: string) => {
       const refcount = queryRefCounts.get(hashedQueryKey) || 0
-      const observer = state.observers.get(hashedQueryKey)
+      const observer = observers.get(hashedQueryKey)
       const effectivePersistedGcTime =
         effectivePersistedGcTimes.get(hashedQueryKey)
 
@@ -3661,7 +3670,7 @@ export function queryCollectionOptions(
         }
         unsubscribes.get(hashedQueryKey)?.()
         unsubscribes.delete(hashedQueryKey)
-        state.observers.delete(hashedQueryKey)
+        observers.delete(hashedQueryKey)
         reportRecovered(hashedQueryKey)
         // Query Core may keep an empty-cache fetch alive without an observer.
         // A later lease can reuse that request, so keep its start position.
@@ -3709,8 +3718,8 @@ export function queryCollectionOptions(
             fetchStartGenerations.set(hashKey(event.query.queryKey), fetchStart)
             // Query Core can coalesce distinct logical subset keys into one
             // physical Query. Every observer must use that fetch's position.
-            state.observers.forEach((observer, logicalHash) => {
-              if (observer.getCurrentQuery() === event.query)
+            observers.forEach((observer, logicalHash) => {
+              if (getQuery(observer) === event.query)
                 fetchStartGenerations.set(logicalHash, fetchStart)
             })
             queryCollectionCurrentFetchStarts.set(event.query, fetchStart)
@@ -3786,7 +3795,7 @@ export function queryCollectionOptions(
         // A retained fetch no longer needs its start position once it settles
         // or leaves the cache while the subset has no observer lease.
         if (
-          !state.observers.has(hashedKey) &&
+          !observers.has(hashedKey) &&
           (event.type === `removed` ||
             event.query.state.fetchStatus !== `fetching`)
         ) {
@@ -3796,7 +3805,7 @@ export function queryCollectionOptions(
           trackedCacheQueries.delete(event.query)
           // Only cleanup if this is OUR query (we track it)
           if (hashToQueryKey.has(hashedKey)) {
-            if (syncMode === `eager`) {
+            if (isEager) {
               unsubscribes.get(hashedKey)?.()
               unsubscribes.delete(hashedKey)
               unsubscribePendingReadyListeners(hashedKey)
@@ -3834,7 +3843,7 @@ export function queryCollectionOptions(
       }
 
       const allHashedKeys = new Set([
-        ...state.observers.keys(),
+        ...observers.keys(),
         ...queryToRows.keys(),
       ])
 
@@ -3859,10 +3868,10 @@ export function queryCollectionOptions(
         )
         if (
           belongsToCleanup &&
-          (syncMode === `eager` ||
+          (isEager ||
             (ownedCacheQueries.has(query) && query.getObserversCount() === 0))
         ) {
-          queryClient.getQueryCache().remove(query)
+          getQueryCache().remove(query)
         }
       }
       for (const query of trackedCacheQueries) {
@@ -3940,7 +3949,7 @@ export function queryCollectionOptions(
       const recoveryEpoch = ++scopedRecoveryEpoch
       scopedRecoveryPending = true
       unsubscribeFromQueries()
-      for (const hashedQueryKey of state.observers.keys()) {
+      for (const hashedQueryKey of observers.keys()) {
         unsubscribePendingReadyListeners(hashedQueryKey)
         invalidatePendingResultApplication(hashedQueryKey)
       }
@@ -3964,7 +3973,7 @@ export function queryCollectionOptions(
       persistedRetentionTimers.clear()
       requiredCacheGenerationFetchStart = nextQueryCollectionAuthorityPosition
       scopedRecoveryPending = false
-      state.observers.forEach((observer, hashedQueryKey) => {
+      observers.forEach((observer, hashedQueryKey) => {
         if ((queryRefCounts.get(hashedQueryKey) ?? 0) > 0) {
           subscribeToQuery(observer, hashedQueryKey)
         }
@@ -3975,13 +3984,13 @@ export function queryCollectionOptions(
     // This prevents redundant snapshot requests when multiple concurrent
     // live queries request overlapping or subset predicates
     const loadSubsetDedupe =
-      syncMode === `eager` ? undefined : createQueryFromOpts
+      isEager ? undefined : createQueryFromOpts
 
     return {
       loadSubset: loadSubsetDedupe,
-      unloadSubset: syncMode === `eager` ? undefined : unloadSubset,
+      unloadSubset: isEager ? undefined : unloadSubset,
       restartAfterScopedRecovery:
-        syncMode === `on-demand` ? restartAfterScopedRecovery : undefined,
+        isOnDemand ? restartAfterScopedRecovery : undefined,
       cleanup,
     }
   }
@@ -4022,21 +4031,40 @@ export function queryCollectionOptions(
     const refetchPromises = allQueryKeys.map(async (trackedQueryKey) => {
       if (scopedRecoveryPending) throw new CancelledError()
       const hashedQueryKey = hashKey(trackedQueryKey)
-      const queryObserver = state.observers.get(hashedQueryKey)
+      const queryObserver = observers.get(hashedQueryKey)
       if (!queryObserver) return undefined
       const readExceptionalSettlement = getExceptionalResultSettlement
 
-      let query = queryObserver.getCurrentQuery()
+      let query = getQuery(queryObserver)
       let startingResult: QueryObserverResult<any, any>
       let fetchRecord: FetchApplicationRecord | undefined
       let result: QueryObserverResult<any, any>
+      const recordCausalResult = (
+        observedResult: QueryObserverResult<any, any>,
+      ): QueryObserverResult<any, any> => {
+        const appliedUnsubscribed = applyRefetchResultWhenUnsubscribed(
+          hashedQueryKey,
+          observedResult,
+        )
+        const nextCausalResult = appliedUnsubscribed
+          ? observedResult
+          : (fetchRecord?.result ?? observedResult)
+        if (fetchRecord) {
+          fetchRecord.result = nextCausalResult
+          fetchRecord.settlement ??= getRecordedResultApplicationSettlement(
+            hashedQueryKey,
+            nextCausalResult,
+          )
+        }
+        return nextCausalResult
+      }
       try {
         cancelPreWriteFetch(query, hashedQueryKey)
         const fetch = queryObserver.refetch({
           throwOnError: opts?.throwOnError,
         })
-        query = queryObserver.getCurrentQuery()
-        startingResult = queryObserver.getCurrentResult()
+        query = getQuery(queryObserver)
+        startingResult = getResult(queryObserver)
         const fetchStart = queryCollectionCurrentFetchStarts.get(query)
         if (fetchStart !== undefined) {
           fetchRecord = getFetchApplicationRecord(
@@ -4055,38 +4083,11 @@ export function queryCollectionOptions(
         if (scopedRecoveryPending || recoveryEpoch !== scopedRecoveryEpoch) {
           throw new CancelledError()
         }
-        const currentResult = queryObserver.getCurrentResult()
-        const appliedUnsubscribed = applyRefetchResultWhenUnsubscribed(
-          hashedQueryKey,
-          currentResult,
-        )
-        const causalResult = appliedUnsubscribed
-          ? currentResult
-          : (fetchRecord?.result ?? currentResult)
-        if (fetchRecord) {
-          fetchRecord.result = causalResult
-          fetchRecord.settlement ??= getRecordedResultApplicationSettlement(
-            hashedQueryKey,
-            causalResult,
-          )
-        }
+        recordCausalResult(getResult(queryObserver))
         throw error
       }
 
-      const appliedUnsubscribed = applyRefetchResultWhenUnsubscribed(
-        hashedQueryKey,
-        result,
-      )
-      const causalResult = appliedUnsubscribed
-        ? result
-        : (fetchRecord?.result ?? result)
-      if (fetchRecord) {
-        fetchRecord.result = causalResult
-        fetchRecord.settlement ??= getRecordedResultApplicationSettlement(
-          hashedQueryKey,
-          causalResult,
-        )
-      }
+      const causalResult = recordCausalResult(result)
 
       // Query observers can report success before the Query cache records the
       // fetch authority used by the result handler. Let that queued handler
@@ -4170,7 +4171,7 @@ export function queryCollectionOptions(
     const markUnpatchable = (): void => {
       if (query) unpatchedCacheVersions.set(query, query.state.dataUpdateCount)
     }
-    if (syncMode === `on-demand` && query && ownedByAnotherCollection(query)) {
+    if (isOnDemand && query && ownedByAnotherCollection(query)) {
       // Neither a local write nor its merge with an older fetch can become
       // another Collection's fetched result through the shared cache.
       markUnpatchable()
@@ -4256,9 +4257,9 @@ export function queryCollectionOptions(
     directWriteGeneration = ++nextQueryCollectionAuthorityPosition
     // A query that is not fetching holds no rows older than this write. A
     // deferred result keeps its own fetch start until it is merged.
-    for (const [hashedQueryKey, observer] of state.observers) {
+    for (const [hashedQueryKey, observer] of observers) {
       if (
-        observer.getCurrentQuery().state.fetchStatus !== `fetching` &&
+        getQuery(observer).state.fetchStatus !== `fetching` &&
         !pendingResultApplications.has(hashedQueryKey)
       )
         fetchStartGenerations.set(hashedQueryKey, directWriteGeneration)
@@ -4367,14 +4368,14 @@ export function queryCollectionOptions(
       return { patched, present, touched }
     }
 
-    if (syncMode === `on-demand`) {
+    if (isOnDemand) {
       const affectedOwners = new Set(
         changedKeys.flatMap((key) => [...(rowToQueries.get(key) ?? [])]),
       )
       const activeQueries = new Set<AnyQuery>()
 
-      for (const [hashedQueryKey, observer] of state.observers) {
-        const query = observer.getCurrentQuery()
+      for (const [hashedQueryKey, observer] of observers) {
+        const query = getQuery(observer)
         if (activeQueries.has(query)) continue
         // Resolved disjoint scopes cannot contain this accepted key. A query
         // still fetching or awaiting its first result may hold provisional
@@ -4399,7 +4400,7 @@ export function queryCollectionOptions(
         if (activeQueries.has(query)) continue
         if (ownedByAnotherCollection(query) || query.getObserversCount() > 0)
           continue
-        queryClient.getQueryCache().remove(query)
+        getQueryCache().remove(query)
       }
       return
     }

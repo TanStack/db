@@ -1,4 +1,5 @@
 import { getPreparedLiveQuerySources } from '@tanstack/db'
+import { devBuild } from './development'
 import type { DbClient } from '@tanstack/db'
 
 /**
@@ -12,7 +13,9 @@ export function getUnboundDescriptorReporter(
   if (client) return undefined
   return (alias) => {
     throw new Error(
-      `[${hookName}] Collection descriptor "${alias}" requires a DbClient when the query is consumed. Wrap this component in <DbProvider client={client}> or use a concrete Collection.`,
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `[${hookName}] Collection descriptor "${alias}" requires a DbClient when the query is consumed. Wrap this component in <DbProvider client={client}> or use a concrete Collection.`
+        : `[${hookName}] Unbound descriptor "${alias}"`,
     )
   }
 }

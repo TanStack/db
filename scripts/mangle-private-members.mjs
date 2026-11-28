@@ -64,15 +64,31 @@ const isClassMemberDecl = (decl) =>
 const isPrivateMember = (decl) =>
   isClassMemberDecl(decl) && hasModifier(decl, ts.SyntaxKind.PrivateKeyword)
 
-// Collect every class/interface/type symbol exported from packages/db/src/index.ts
-// AND every property/method name declared on any exported interface/type/class
-// anywhere in packages/db/src, so package-internal mangling can never rename
-// any public or subclass-visible member.
+// Collect every class exported from packages/db/src/index.ts and every
+// interface/type reachable from packages/db/src/index.ts, so package-internal
+// mangling can never rename any public or subclass-visible member.
 const publicExportedClasses = new Set()
 const publicApiNames = new Set()
 {
   const indexFile = program.getSourceFile(path.join(dbSrc, 'index.ts'))
   const indexSymbol = indexFile && checker.getSymbolAtLocation(indexFile)
+  const addPublicClassChain = (decl) => {
+    if (!decl || !ts.isClassDeclaration(decl) || publicExportedClasses.has(decl))
+      return
+    publicExportedClasses.add(decl)
+    for (const clause of decl.heritageClauses ?? []) {
+      for (const type of clause.types) {
+        const sym = checker.getSymbolAtLocation(type.expression)
+        const target =
+          sym && (sym.flags & ts.SymbolFlags.Alias) !== 0
+            ? checker.getAliasedSymbol(sym)
+            : sym
+        for (const d of target?.declarations ?? []) {
+          if (inDbSrc(d.getSourceFile().fileName)) addPublicClassChain(d)
+        }
+      }
+    }
+  }
   if (indexSymbol) {
     for (const exp of checker.getExportsOfModule(indexSymbol)) {
       const target =
@@ -80,42 +96,101 @@ const publicApiNames = new Set()
           ? checker.getAliasedSymbol(exp)
           : exp
       for (const decl of target.declarations ?? []) {
-        if (ts.isClassDeclaration(decl)) publicExportedClasses.add(decl)
+        if (ts.isClassDeclaration(decl) && inDbSrc(decl.getSourceFile().fileName))
+          addPublicClassChain(decl)
       }
     }
   }
 
-  const collectPublicTypeNames = (node) => {
-    if (
-      (ts.isPropertySignature(node) ||
-        ts.isMethodSignature(node) ||
-        ((ts.isPropertyDeclaration(node) ||
-          ts.isMethodDeclaration(node) ||
-          ts.isGetAccessorDeclaration(node) ||
-          ts.isSetAccessorDeclaration(node)) &&
-          !hasModifier(node, ts.SyntaxKind.PrivateKeyword))) &&
-      node.name &&
-      ts.isIdentifier(node.name)
-    ) {
-      publicApiNames.add(node.name.text)
+  const visitedDecls = new Set()
+  const visitPublicDecl = (decl) => {
+    if (!decl || visitedDecls.has(decl)) return
+    if (ts.isClassDeclaration(decl) && !publicExportedClasses.has(decl)) return
+    visitedDecls.add(decl)
+
+    const walkTypeNode = (node) => {
+      if (
+        (ts.isPropertySignature(node) ||
+          ts.isMethodSignature(node) ||
+          ((ts.isPropertyDeclaration(node) ||
+            ts.isMethodDeclaration(node) ||
+            ts.isGetAccessorDeclaration(node) ||
+            ts.isSetAccessorDeclaration(node)) &&
+            !hasModifier(node, ts.SyntaxKind.PrivateKeyword)) ||
+          (ts.isParameter(node) &&
+            ts.isParameterPropertyDeclaration(node, node.parent) &&
+            !hasModifier(node, ts.SyntaxKind.PrivateKeyword))) &&
+        node.name &&
+        ts.isIdentifier(node.name)
+      ) {
+        publicApiNames.add(node.name.text)
+      }
+      if (ts.isTypeReferenceNode(node)) {
+        const sym = checker.getSymbolAtLocation(node.typeName)
+        const target =
+          sym && (sym.flags & ts.SymbolFlags.Alias) !== 0
+            ? checker.getAliasedSymbol(sym)
+            : sym
+        for (const d of target?.declarations ?? []) {
+          if (inDbSrc(d.getSourceFile().fileName)) visitPublicDecl(d)
+        }
+      } else if (ts.isExpressionWithTypeArguments(node)) {
+        const sym = checker.getSymbolAtLocation(node.expression)
+        const target =
+          sym && (sym.flags & ts.SymbolFlags.Alias) !== 0
+            ? checker.getAliasedSymbol(sym)
+            : sym
+        for (const d of target?.declarations ?? []) {
+          if (inDbSrc(d.getSourceFile().fileName)) visitPublicDecl(d)
+        }
+      }
+      // Do not walk into function/method bodies of public functions, and do
+      // not follow internal `_`-prefixed manager properties (e.g. `_state`,
+      // `_sync`, `_lifecycle`) into their private manager classes.
+      if (ts.isBlock(node)) return
+      if (
+        (ts.isPropertyDeclaration(node) ||
+          ts.isPropertySignature(node) ||
+          ts.isGetAccessorDeclaration(node)) &&
+        node.name &&
+        ts.isIdentifier(node.name) &&
+        node.name.text.startsWith('_')
+      ) {
+        return
+      }
+      ts.forEachChild(node, walkTypeNode)
     }
-    ts.forEachChild(node, collectPublicTypeNames)
+    walkTypeNode(decl)
   }
 
-  for (const file of dbFiles) {
-    const sf = program.getSourceFile(file)
-    for (const stmt of sf.statements) {
-      if (
-        (ts.isInterfaceDeclaration(stmt) ||
-          ts.isTypeAliasDeclaration(stmt) ||
-          (ts.isClassDeclaration(stmt) && publicExportedClasses.has(stmt))) &&
-        hasModifier(stmt, ts.SyntaxKind.ExportKeyword)
-      ) {
-        collectPublicTypeNames(stmt)
+  if (indexSymbol) {
+    for (const exp of checker.getExportsOfModule(indexSymbol)) {
+      const target =
+        (exp.flags & ts.SymbolFlags.Alias) !== 0
+          ? checker.getAliasedSymbol(exp)
+          : exp
+      for (const decl of target.declarations ?? []) {
+        if (inDbSrc(decl.getSourceFile().fileName)) visitPublicDecl(decl)
       }
     }
   }
 }
+
+// Files whose plain object shapes may be serialized (JSON.stringify / storage /
+// wire metadata) or inspected publicly; do not mangle interface properties from
+// these files.
+const serializedOrPublicShapeFiles = new Set([
+  'query/ir-stable-identity.ts',
+  'local-storage.ts',
+  'indexed-db.ts',
+  'errors.ts',
+  'error-message.ts',
+  'sync-persistence.ts',
+  'utils/cursor.ts',
+  'utils/browser-polyfills.ts',
+  'indexes/index-metadata.ts',
+  'collection/events.ts',
+])
 
 const isNonPublicClassMember = (decl) => {
   if (!isClassMemberDecl(decl)) return false
@@ -125,6 +200,26 @@ const isNonPublicClassMember = (decl) => {
   if (!owner || publicExportedClasses.has(owner)) return false
   return true
 }
+
+const isInternalTypeMember = (decl) => {
+  if (
+    !(
+      ts.isPropertySignature(decl) ||
+      ts.isMethodSignature(decl) ||
+      ts.isPropertyAssignment(decl) ||
+      ts.isShorthandPropertyAssignment(decl)
+    )
+  )
+    return false
+  const fileName = decl.getSourceFile().fileName
+  if (!inDbSrc(fileName)) return false
+  const rel = path.relative(dbSrc, fileName).replace(/\\/g, '/')
+  if (serializedOrPublicShapeFiles.has(rel)) return false
+  return true
+}
+
+const isEligibleInternalName = (name) =>
+  name.length >= 4 && !name.startsWith('$') && !name.startsWith('__')
 
 const privateCandidates = new Set()
 const candidates = new Set()
@@ -136,7 +231,21 @@ for (const file of dbFiles) {
       if (isPrivateMember(node)) {
         privateCandidates.add(name)
         candidates.add(name)
-      } else if (isNonPublicClassMember(node) && !publicApiNames.has(name)) {
+      } else if (
+        isNonPublicClassMember(node) &&
+        !publicApiNames.has(name) &&
+        isEligibleInternalName(name)
+      ) {
+        candidates.add(name)
+      }
+    } else if (
+      isInternalTypeMember(node) &&
+      (ts.isPropertySignature(node) || ts.isMethodSignature(node)) &&
+      node.name &&
+      ts.isIdentifier(node.name)
+    ) {
+      const name = node.name.text
+      if (!publicApiNames.has(name) && isEligibleInternalName(name)) {
         candidates.add(name)
       }
     }
@@ -145,18 +254,16 @@ for (const file of dbFiles) {
   visit(program.getSourceFile(file))
 }
 
+const nonPrivateUsed = new Set()
 const isAllowedInternalDecl = (name, decl) => {
   if (isPrivateMember(decl)) return true
   if (publicApiNames.has(name)) return false
-  if (isNonPublicClassMember(decl)) return true
-  // Allow private-member names that also appear on local non-exported type
-  // literals (e.g., OrderedSourceLoader's RequestStamp carrying
-  // orderedLoadGeneration).
-  if (
-    privateCandidates.has(name) &&
-    (ts.isPropertySignature(decl) || ts.isPropertyAssignment(decl)) &&
-    inDbSrc(decl.getSourceFile().fileName)
-  ) {
+  if (isNonPublicClassMember(decl)) {
+    nonPrivateUsed.add(name)
+    return true
+  }
+  if (isInternalTypeMember(decl)) {
+    nonPrivateUsed.add(name)
     return true
   }
   return false
@@ -170,20 +277,22 @@ for (const file of dbFiles) {
   const sourceFile = program.getSourceFile(file)
   const where = (node) =>
     `${path.relative(root, file)}:${sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1}`
+  const checkDecls = (name, declarations, node) => {
+    if (declarations.length === 0)
+      return mark(name, `unresolved use at ${where(node)}`)
+    const other = declarations.find((decl) => !isAllowedInternalDecl(name, decl))
+    if (other)
+      mark(
+        name,
+        `${ts.SyntaxKind[other.kind]} in ${path.relative(root, other.getSourceFile().fileName)}, used at ${where(node)}`,
+      )
+  }
   const checkName = (nameNode) => {
     const name = nameNode.text
     if (!candidates.has(name)) return
     useCounts.set(name, (useCounts.get(name) ?? 0) + 1)
     const symbol = checker.getSymbolAtLocation(nameNode)
-    const declarations = symbol?.declarations ?? []
-    if (declarations.length === 0)
-      return mark(name, `unresolved use at ${where(nameNode)}`)
-    const other = declarations.find((decl) => !isAllowedInternalDecl(name, decl))
-    if (other)
-      mark(
-        name,
-        `${ts.SyntaxKind[other.kind]} in ${path.relative(root, other.getSourceFile().fileName)}, used at ${where(nameNode)}`,
-      )
+    checkDecls(name, symbol?.declarations ?? [], nameNode)
   }
   const visit = (node) => {
     if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name))
@@ -207,12 +316,27 @@ for (const file of dbFiles) {
       ts.isIdentifier(node.name)
     )
       checkName(node.name)
-    else if (ts.isShorthandPropertyAssignment(node))
-      mark(node.name.text, `shorthand property at ${where(node)}`)
-    else if (ts.isBindingElement(node)) {
+    else if (ts.isShorthandPropertyAssignment(node)) {
+      const name = node.name.text
+      if (candidates.has(name)) {
+        useCounts.set(name, (useCounts.get(name) ?? 0) + 1)
+        const ctxProp = checker
+          .getContextualType(node.parent)
+          ?.getProperty(name)
+        const decls = ctxProp?.declarations ?? [node]
+        checkDecls(name, decls, node)
+      }
+    } else if (ts.isBindingElement(node)) {
       const key = node.propertyName ?? node.name
-      if (ts.isIdentifier(key))
-        mark(key.text, `destructuring at ${where(node)}`)
+      if (ts.isIdentifier(key)) {
+        const name = key.text
+        if (candidates.has(name)) {
+          useCounts.set(name, (useCounts.get(name) ?? 0) + 1)
+          const parentType = checker.getTypeAtLocation(node.parent)
+          const prop = parentType.getProperty(name)
+          checkDecls(name, prop?.declarations ?? [], node)
+        }
+      }
     } else if (ts.isStringLiteralLike(node))
       mark(node.text, `string literal at ${where(node)}`)
     ts.forEachChild(node, visit)
@@ -233,21 +357,36 @@ const otherFiles = readdirSync(path.join(root, 'packages'))
     }),
   )
   .map((file) => [file, readFileSync(file, 'utf8')])
-const dbTestFiles = walk(path.join(root, 'packages/db/tests'), [
-  '.ts',
-  '.tsx',
-  '.js',
-  '.mjs',
-]).map((file) => [file, readFileSync(file, 'utf8')])
+
+// Protect every test/script that imports the built packages/db/dist output.
+const distFacingFiles = [
+  'packages/db/tests/query/ordered-source-loader-state-oracle.test.ts',
+  'packages/db/tests/query/ordered-source-loader-state.test.ts',
+  'packages/db/tests/live-query-observer.test.ts',
+  'packages/db/tests/query/includes-publication-oracle.test.ts',
+  'packages/db/tests/query/bucket-facade-adapter.test.ts',
+  'packages/db/tests/collection-subscription.test.ts',
+  'packages/db/tests/test-setup.ts',
+  'scripts/test-minified-db.mjs',
+  'scripts/test-production-errors.mjs',
+  'scripts/ssr-bundle-oracle.mjs',
+]
+  .map((rel) => path.join(root, rel))
+  .map((file) => [file, readFileSync(file, 'utf8')])
 
 for (const name of candidates) {
   if (unsafe.has(name)) continue
-  const use = new RegExp(`\\.${name}\\b|[\`'"]${name}[\`'"]`)
+  // For any name with non-private declarations (internal class or interface
+  // members), block any word-boundary mention in other packages or dist-facing
+  // tests so object-literal option keys like `{ activeBuckets }` cannot drift.
+  const use = nonPrivateUsed.has(name)
+    ? new RegExp(`\\b${name}\\b`)
+    : new RegExp(`\\.${name}\\b|[\`'"]${name}[\`'"]`)
   const hit = otherFiles.find(([, text]) => use.test(text))
   if (hit) mark(name, `used in ${path.relative(root, hit[0])}`)
-  if (!unsafe.has(name) && !privateCandidates.has(name)) {
-    const testHit = dbTestFiles.find(([, text]) => use.test(text))
-    if (testHit) mark(name, `used in ${path.relative(root, testHit[0])}`)
+  if (!unsafe.has(name)) {
+    const distHit = distFacingFiles.find(([, text]) => use.test(text))
+    if (distHit) mark(name, `used in ${path.relative(root, distHit[0])}`)
   }
 }
 

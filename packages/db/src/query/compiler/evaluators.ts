@@ -59,15 +59,8 @@ function toDateValue(value: any): Date | null {
 }
 
 function evaluateStrftime(format: string, date: Date): string {
-  if (format === `%Y-%m-%d`) {
-    return date.toISOString().slice(0, 10)
-  }
-
-  if (format === `%Y-%m-%dT%H:%M:%fZ`) {
-    return date.toISOString()
-  }
-
-  return date.toISOString()
+  const iso = date.toISOString()
+  return format === `%Y-%m-%d` ? iso.slice(0, 10) : iso
 }
 
 /**
@@ -173,81 +166,26 @@ function compileRef(ref: PropRef): CompiledExpression {
         )
     : undefined
 
-  // Handle $selected namespace - references SELECT result fields
-  if (namespace === `$selected`) {
-    // Access $selected directly
-    if (propertyPath.length === 0) {
-      // Just $selected - return entire $selected object
-      return (namespacedRow) => (namespacedRow as any).$selected
-    } else if (propertyPath.length === 1) {
-      // Single property access - most common case
-      const prop = propertyPath[0]!
-      return (namespacedRow) => {
-        const selectResults = (namespacedRow as any).$selected
-        return selectResults?.[prop]
-      }
-    } else {
-      // Multiple property navigation (nested SELECT fields)
-      return (namespacedRow) => {
-        const selectResults = (namespacedRow as any).$selected
-        if (selectResults === undefined) {
-          return undefined
-        }
-
-        let value: any = selectResults
-        for (const prop of propertyPath) {
-          if (value == null) {
-            return value
-          }
-          value = value[prop]
-        }
-        return value
-      }
+  const readFromRoot = (root: any) => {
+    if (propertyPath.length === 0) return root
+    if (propertyPath.length === 1) return root?.[propertyPath[0]!]
+    let value: any = root
+    for (const prop of propertyPath) {
+      if (value == null) return value
+      value = value[prop]
     }
+    return value
   }
 
-  // Handle table alias namespace (existing logic)
-  const tableAlias = namespace
+  if (namespace === `$selected` || !projectedParentValue) {
+    return (namespacedRow) => readFromRoot((namespacedRow as any)[namespace])
+  }
 
-  // Pre-compile the property path navigation
-  if (propertyPath.length === 0) {
-    // Simple table reference
-    return (namespacedRow) => {
-      const projected = projectedParentValue?.(namespacedRow)
-      return projectedParentValue && projected !== PARENT_PROJECTION_NOT_FOUND
-        ? projected
-        : namespacedRow[tableAlias]
-    }
-  } else if (propertyPath.length === 1) {
-    // Single property access - most common case
-    const prop = propertyPath[0]!
-    return (namespacedRow) => {
-      const projected = projectedParentValue?.(namespacedRow)
-      if (projectedParentValue && projected !== PARENT_PROJECTION_NOT_FOUND)
-        return projected
-      const tableData = namespacedRow[tableAlias]
-      return tableData?.[prop]
-    }
-  } else {
-    // Multiple property navigation
-    return (namespacedRow) => {
-      const projected = projectedParentValue?.(namespacedRow)
-      if (projectedParentValue && projected !== PARENT_PROJECTION_NOT_FOUND)
-        return projected
-      const tableData = namespacedRow[tableAlias]
-      if (tableData === undefined) {
-        return undefined
-      }
-
-      let value: any = tableData
-      for (const prop of propertyPath) {
-        if (value == null) {
-          return value
-        }
-        value = value[prop]
-      }
-      return value
-    }
+  return (namespacedRow) => {
+    const projected = projectedParentValue(namespacedRow)
+    return projected !== PARENT_PROJECTION_NOT_FOUND
+      ? projected
+      : readFromRoot(namespacedRow[namespace])
   }
 }
 
@@ -309,122 +247,44 @@ function compileFunction(func: Func, isSingleRow: boolean): (data: any) => any {
         return valuesEqual(a, b)
       }
     }
-    case `gt`: {
-      const argA = compiledArgs[0]!
-      const argB = compiledArgs[1]!
-      return (data) => {
-        const a = argA(data)
-        const b = argB(data)
-        // In 3-valued logic, any comparison with null/undefined returns UNKNOWN
-        if (isUnknown(a) || isUnknown(b)) {
-          return null
-        }
-        if (isUnorderable(a) || isUnorderable(b)) {
-          return isUnorderable(a) && !isUnorderable(b)
-        }
-        return compareValues(a, b) > 0
-      }
-    }
-    case `gte`: {
-      const argA = compiledArgs[0]!
-      const argB = compiledArgs[1]!
-      return (data) => {
-        const a = argA(data)
-        const b = argB(data)
-        // In 3-valued logic, any comparison with null/undefined returns UNKNOWN
-        if (isUnknown(a) || isUnknown(b)) {
-          return null
-        }
-        if (isUnorderable(a) || isUnorderable(b)) {
-          return isUnorderable(a)
-        }
-        return compareValues(a, b) >= 0
-      }
-    }
-    case `lt`: {
-      const argA = compiledArgs[0]!
-      const argB = compiledArgs[1]!
-      return (data) => {
-        const a = argA(data)
-        const b = argB(data)
-        // In 3-valued logic, any comparison with null/undefined returns UNKNOWN
-        if (isUnknown(a) || isUnknown(b)) {
-          return null
-        }
-        if (isUnorderable(a) || isUnorderable(b)) {
-          return isUnorderable(b) && !isUnorderable(a)
-        }
-        return compareValues(a, b) < 0
-      }
-    }
+    case `gt`:
+    case `gte`:
+    case `lt`:
     case `lte`: {
       const argA = compiledArgs[0]!
       const argB = compiledArgs[1]!
+      const isGt = func.name[0] === `g`
+      const allowEq = func.name.length === 3
       return (data) => {
         const a = argA(data)
         const b = argB(data)
-        // In 3-valued logic, any comparison with null/undefined returns UNKNOWN
-        if (isUnknown(a) || isUnknown(b)) {
-          return null
-        }
+        if (isUnknown(a) || isUnknown(b)) return null
         if (isUnorderable(a) || isUnorderable(b)) {
-          return isUnorderable(b)
+          const primary = isGt ? a : b
+          const secondary = isGt ? b : a
+          return allowEq
+            ? isUnorderable(primary)
+            : isUnorderable(primary) && !isUnorderable(secondary)
         }
-        return compareValues(a, b) <= 0
+        const cmp = isGt ? compareValues(a, b) : compareValues(b, a)
+        return allowEq ? cmp >= 0 : cmp > 0
       }
     }
 
     // Boolean operators
     case `and`:
+    case `or`: {
+      const shortCircuit = func.name === `or`
       return (data) => {
-        // 3-valued logic for AND:
-        // - false AND anything = false (short-circuit)
-        // - null AND false = false
-        // - null AND anything (except false) = null
-        // - anything (except false) AND null = null
-        // - true AND true = true
         let hasUnknown = false
         for (const compiledArg of compiledArgs) {
           const result = compiledArg(data)
-          if (result === false) {
-            return false
-          }
-          if (isUnknown(result)) {
-            hasUnknown = true
-          }
+          if (result === shortCircuit) return shortCircuit
+          if (isUnknown(result)) hasUnknown = true
         }
-        // If we got here, no operand was false
-        // If any operand was null, return null (UNKNOWN)
-        if (hasUnknown) {
-          return null
-        }
-
-        return true
+        return hasUnknown ? null : !shortCircuit
       }
-    case `or`:
-      return (data) => {
-        // 3-valued logic for OR:
-        // - true OR anything = true (short-circuit)
-        // - null OR anything (except true) = null
-        // - false OR false = false
-        let hasUnknown = false
-        for (const compiledArg of compiledArgs) {
-          const result = compiledArg(data)
-          if (result === true) {
-            return true
-          }
-          if (isUnknown(result)) {
-            hasUnknown = true
-          }
-        }
-        // If we got here, no operand was true
-        // If any operand was null, return null (UNKNOWN)
-        if (hasUnknown) {
-          return null
-        }
-
-        return false
-      }
+    }
     case `not`: {
       const arg = compiledArgs[0]!
       return (data) => {
@@ -481,30 +341,16 @@ function compileFunction(func: Func, isSingleRow: boolean): (data: any) => any {
     }
 
     // String operators
-    case `like`: {
-      const valueEvaluator = compiledArgs[0]!
-      const patternEvaluator = compiledArgs[1]!
-      return (data) => {
-        const value = valueEvaluator(data)
-        const pattern = patternEvaluator(data)
-        // In 3-valued logic, if value or pattern is null/undefined, return UNKNOWN
-        if (isUnknown(value) || isUnknown(pattern)) {
-          return null
-        }
-        return evaluateLike(value, pattern, false)
-      }
-    }
+    case `like`:
     case `ilike`: {
       const valueEvaluator = compiledArgs[0]!
       const patternEvaluator = compiledArgs[1]!
+      const caseInsensitive = func.name === `ilike`
       return (data) => {
         const value = valueEvaluator(data)
         const pattern = patternEvaluator(data)
-        // In 3-valued logic, if value or pattern is null/undefined, return UNKNOWN
-        if (isUnknown(value) || isUnknown(pattern)) {
-          return null
-        }
-        return evaluateLike(value, pattern, true)
+        if (isUnknown(value) || isUnknown(pattern)) return null
+        return evaluateLike(value, pattern, caseInsensitive)
       }
     }
 
@@ -685,22 +531,6 @@ function compileFunction(func: Func, isSingleRow: boolean): (data: any) => any {
 }
 
 export function isCaseWhenConditionTrue(value: any): boolean {
-  if (value == null || value === false) {
-    return false
-  }
-
-  if (value === true) {
-    return true
-  }
-
-  if (typeof value === `number`) {
-    return value !== 0 && !Number.isNaN(value)
-  }
-
-  if (typeof value === `bigint`) {
-    return value !== 0n
-  }
-
   return Boolean(value)
 }
 

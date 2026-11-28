@@ -33,6 +33,7 @@
  * Prefixes extracted from array values: `['prefix', 'suffix']` → prefix='prefix'
  */
 
+import { devBuild } from './dev.js'
 import { MultiSet } from './multiset.js'
 import { hash } from './hashing/index.js'
 import type { Hash } from './hashing/index.js'
@@ -75,7 +76,11 @@ class PrefixMap<TValue, TPrefix> extends Map<
       const currentPrefix = getPrefix<TValue, TPrefix>(currentValue)
 
       if (!isSamePrefix(currentPrefix, prefix)) {
-        throw new Error(`Mismatching prefixes, this should never happen`)
+        throw new Error(
+          devBuild() && process.env.NODE_ENV !== `production`
+            ? `Mismatching prefixes, this should never happen`
+            : `PrefixMismatch`,
+        )
       }
 
       if (

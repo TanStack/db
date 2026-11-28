@@ -1338,7 +1338,7 @@ Conditional include branch is missing a field name
 
 <a id="error-115"></a>
 
-## Error 115: `query/builder/index.ts`
+## Error 115: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -1348,7 +1348,7 @@ toArray() must wrap a subquery builder
 
 <a id="error-116"></a>
 
-## Error 116: `query/builder/index.ts`
+## Error 116: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -1358,7 +1358,7 @@ Conditional toArray() branch is missing a field name
 
 <a id="error-117"></a>
 
-## Error 117: `query/builder/index.ts`
+## Error 117: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -1368,7 +1368,7 @@ concat(toArray(...)) must wrap a subquery builder
 
 <a id="error-118"></a>
 
-## Error 118: `query/builder/index.ts`
+## Error 118: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -1378,7 +1378,7 @@ Conditional concat(toArray(...)) branch is missing a field name
 
 <a id="error-119"></a>
 
-## Error 119: `query/builder/index.ts`
+## Error 119: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -1388,7 +1388,7 @@ toArray() must wrap a subquery builder
 
 <a id="error-120"></a>
 
-## Error 120: `query/builder/index.ts`
+## Error 120: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -1398,7 +1398,7 @@ concat(toArray(...)) must wrap a subquery builder
 
 <a id="error-121"></a>
 
-## Error 121: `query/builder/index.ts`
+## Error 121: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -1418,7 +1418,7 @@ caseWhen() requires at least two arguments
 
 <a id="error-123"></a>
 
-## Error 123: `query/builder/index.ts`
+## Error 123: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -1428,7 +1428,7 @@ Includes subquery for "${fieldName}" must have a WHERE clause with an eq() condi
 
 <a id="error-124"></a>
 
-## Error 124: `query/builder/index.ts`
+## Error 124: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -1438,7 +1438,7 @@ concat(toArray(...)) for "${fieldName}" requires the subquery to select a scalar
 
 <a id="error-125"></a>
 
-## Error 125: `query/builder/index.ts`
+## Error 125: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -2462,7 +2462,7 @@ Bucket facade received graph output between a flush and its rollback
 
 <a id="error-236"></a>
 
-## Error 236: `query/builder/index.ts`
+## Error 236: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -2552,7 +2552,7 @@ getNextPageParam is not supported by useLiveInfiniteQuery. Use an on-demand coll
 
 <a id="error-249"></a>
 
-## Error 249: `query/builder/index.ts`
+## Error 249: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -2562,7 +2562,7 @@ include() must wrap a subquery builder
 
 <a id="error-250"></a>
 
-## Error 250: `query/builder/index.ts`
+## Error 250: `query/builder/includes-builder.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 

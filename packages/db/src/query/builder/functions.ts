@@ -2,7 +2,10 @@ import { Aggregate, Func, isBasicOrAggregateExpression } from '../ir'
 import { codedMessage, devBuild } from '../../error-message.js'
 import { grouping } from '../compiler/grouping.js'
 import { isRefProxy, toExpression } from './ref-proxy.js'
-import { registerWrapper } from './wrapper-identity.js'
+import {
+  registerCaseWhenWrapper,
+  registerIncludeWrapper,
+} from './wrapper-identity.js'
 import type { BasicExpression } from '../ir'
 import type { IncludesRuntime } from '../live/includes-runtime.js'
 import type { RefProxy } from './ref-proxy.js'
@@ -680,7 +683,7 @@ export class ToArrayWrapper<_T = unknown> {
     public readonly query: QueryBuilder<any>,
     public readonly runtime: IncludesRuntime,
   ) {
-    registerWrapper(this, `toArray()`)
+    registerIncludeWrapper(this, `toArray()`, `toArray`, query, runtime)
   }
 }
 
@@ -692,7 +695,13 @@ export class ConcatToArrayWrapper<_T = unknown> {
     public readonly query: QueryBuilder<any>,
     public readonly runtime: IncludesRuntime,
   ) {
-    registerWrapper(this, `concat(toArray())`)
+    registerIncludeWrapper(
+      this,
+      `concat(toArray())`,
+      `concatToArray`,
+      query,
+      runtime,
+    )
   }
 }
 
@@ -701,7 +710,7 @@ export class CaseWhenWrapper<_T = any> {
   declare readonly _type: `caseWhen`
   readonly _result?: _T
   constructor(public readonly args: Array<CaseWhenValue>) {
-    registerWrapper(this, `caseWhen()`)
+    registerCaseWhenWrapper(this, args)
   }
 }
 
@@ -717,7 +726,7 @@ export class MaterializeWrapper<
     public readonly query: QueryBuilder<any>,
     public readonly runtime: IncludesRuntime,
   ) {
-    registerWrapper(this, `materialize()`)
+    registerIncludeWrapper(this, `materialize()`, `materialize`, query, runtime)
   }
 }
 
@@ -769,6 +778,6 @@ export class IncludeWrapper<_TContext extends Context = any> {
     public readonly query: BaseQueryBuilder<any>,
     public readonly runtime: IncludesRuntime,
   ) {
-    registerWrapper(this, `include()`)
+    registerIncludeWrapper(this, `include()`, `include`, query, runtime)
   }
 }

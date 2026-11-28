@@ -21,10 +21,7 @@ import {
   UnsupportedFromTypeError,
 } from '../../errors.js'
 import { VIRTUAL_PROP_NAMES } from '../../virtual-props.js'
-import {
-  BaseQueryBuilder,
-  collectExternalRefsFromQuery,
-} from '../builder/index.js'
+import { BaseQueryBuilder } from '../builder/index.js'
 import { isRefProxy } from '../builder/ref-proxy-identity.js'
 import { getWrapperExpressionName } from '../builder/wrapper-identity.js'
 import {
@@ -1094,7 +1091,11 @@ function validateQueryStructure(
         ),
       )
       const required = [
-        ...collectExternalRefsFromQuery(subquery.query),
+        ...((subquery.runtime as IncludesRuntime | undefined)
+          ? subquery.runtime.builder.collectExternalRefsFromQuery(
+              subquery.query,
+            )
+          : []),
         ...(subquery.parentFilters ?? []).flatMap((where) =>
           collectPropRefs(getWhereExpression(where)),
         ),
