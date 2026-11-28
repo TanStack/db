@@ -478,7 +478,7 @@ const updateWorkArbitrary: fc.Arbitrary<UpdateWorkHistory> = fc.record({
 })
 
 type UpdateWorkCut = {
-  versions: Map<number, number>
+  entries: Array<[number, number]>
   has: boolean
   iteratorAgrees: boolean
   untouchedReads: number
@@ -514,22 +514,20 @@ function driveUpdateWork(
   const newRow = makeRow(history.after)
   type Tuple = [Prefix, { doc: ReturnType<typeof makeRow> }, string]
 
-  const versionsOf = (index: Index<string, Tuple>) => {
-    const entries = index.get(`join-key`)
+  const entriesOf = (index: Index<string, Tuple>) => {
+    const raw = index.get(`join-key`)
     const iterEntries = [...index.getIterator(`join-key`)]
-    const versions = new Map<number, number>()
-    for (const [tuple, mult] of entries) {
-      const version = tuple[1].doc.version
-      versions.set(version, (versions.get(version) ?? 0) + mult)
-    }
+    const entries: Array<[number, number]> = raw
+      .map(([tuple, mult]): [number, number] => [tuple[1].doc.version, mult])
+      .sort((a, b) => a[0] - b[0] || a[1] - b[1])
     const iteratorAgrees =
-      entries.length === iterEntries.length &&
-      entries.every(
+      raw.length === iterEntries.length &&
+      raw.every(
         (entry, idx) =>
           entry[0] === iterEntries[idx]![0] &&
           entry[1] === iterEntries[idx]![1],
       )
-    return { versions, iteratorAgrees }
+    return { entries, iteratorAgrees }
   }
 
   const stateIndex = new Index<string, Tuple>()
@@ -553,9 +551,9 @@ function driveUpdateWork(
     deltaIndex.addValue(`join-key`, entry)
   }
 
-  const deltaObs = versionsOf(deltaIndex)
+  const deltaObs = entriesOf(deltaIndex)
   observe(`after delta`, {
-    versions: deltaObs.versions,
+    entries: deltaObs.entries,
     has: deltaIndex.has(`join-key`),
     iteratorAgrees: deltaObs.iteratorAgrees,
     untouchedReads,
@@ -563,9 +561,9 @@ function driveUpdateWork(
 
   stateIndex.append(deltaIndex)
 
-  const stateObs = versionsOf(stateIndex)
+  const stateObs = entriesOf(stateIndex)
   observe(`after append`, {
-    versions: stateObs.versions,
+    entries: stateObs.entries,
     has: stateIndex.has(`join-key`),
     iteratorAgrees: stateObs.iteratorAgrees,
     untouchedReads,
@@ -655,7 +653,7 @@ function checkUpdateWork(
       const versionLaw =
         checkpoint === `after delta` ? `delta versions` : `state versions`
       const mismatch =
-        differs(checkpoint, versionLaw, actual.versions, model.versions) ??
+        differs(checkpoint, versionLaw, actual.entries, model.entries) ??
         differs(checkpoint, `key presence`, actual.has, model.has) ??
         differs(
           checkpoint,
@@ -719,14 +717,24 @@ const atomicPromotionArbitrary: fc.Arbitrary<AtomicPromotionHistory> =
 
 type AtomicPromotionSnapshot = {
   threw: boolean
-  entryIds: Array<number>
+  getEntries: Array<[number, number]>
+  iteratorEntries: Array<[number, number]>
   has: boolean
   presence: IndexPresence
-  iteratorCount: number
 }
 
 type CyclicRow = { id: number; self?: CyclicRow }
 type AtomicValue = CyclicRow | [`p`, CyclicRow]
+
+function projectAtomicEntries(
+  entries: Iterable<[AtomicValue, number]>,
+): Array<[number, number]> {
+  const projected: Array<[number, number]> = []
+  for (const [value, mult] of entries) {
+    projected.push([Array.isArray(value) ? value[1].id : value.id, mult])
+  }
+  return projected.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+}
 
 function driveAtomicPromotion(
   history: AtomicPromotionHistory,
@@ -750,21 +758,16 @@ function driveAtomicPromotion(
     threw = error instanceof TypeError
   }
 
-  const entries = index.get(`k1`)
-  const entryIds = entries
-    .map(([v]) => (Array.isArray(v) ? v[1].id : v.id))
-    .sort((a, b) => a - b)
-
   observe(`after failed promotion`, {
     threw,
-    entryIds,
+    getEntries: projectAtomicEntries(index.get(`k1`)),
+    iteratorEntries: projectAtomicEntries(index.getIterator(`k1`)),
     has: index.has(`k1`),
     presence: {
       hasPresence: index.hasPresence(`k1`),
       consolidatedMultiplicity: index.getConsolidatedMultiplicity(`k1`),
       inPresenceKeys: new Set(index.getPresenceKeys()).has(`k1`),
     },
-    iteratorCount: [...index.getIterator(`k1`)].length,
   } satisfies AtomicPromotionSnapshot)
 
   observe(
@@ -790,8 +793,14 @@ function checkAtomicPromotion(
       differs(
         checkpoint,
         `atomic entry retention`,
-        actual.entryIds,
-        expected.entryIds,
+        actual.getEntries,
+        expected.getEntries,
+      ) ??
+      differs(
+        checkpoint,
+        `iterator retention`,
+        actual.iteratorEntries,
+        expected.iteratorEntries,
       ) ??
       differs(checkpoint, `key presence`, actual.has, expected.has) ??
       differs(
@@ -799,12 +808,6 @@ function checkAtomicPromotion(
         `atomic presence retention`,
         actual.presence,
         expected.presence,
-      ) ??
-      differs(
-        checkpoint,
-        `iterator retention`,
-        actual.iteratorCount,
-        expected.iteratorCount,
       )
     if (mismatch) return mismatch
   }
@@ -974,16 +977,16 @@ describe(`Index refinement oracle`, () => {
     },
     model: (history): UpdateWorkExpected => ({
       delta: {
-        versions: new Map([
+        entries: [
           [history.before, -1],
           [history.after, 1],
-        ]),
+        ],
         has: true,
         iteratorAgrees: true,
         untouchedReads: 0,
       },
       appended: {
-        versions: new Map([[history.after, 1]]),
+        entries: [[history.after, 1]],
         has: true,
         iteratorAgrees: true,
         untouchedReads: 0,
@@ -1017,17 +1020,21 @@ describe(`Index refinement oracle`, () => {
           ),
       },
       {
-        name: `rejects wrong delta versions`,
+        name: `rejects unconsolidated duplicate delta entries`,
         law: `delta versions`,
         history: { constructed: `retract-first row update` },
-        corrupt: (trace) =>
+        corrupt: (trace, history) =>
           trace.map((entry) =>
             entry.checkpoint === `after delta`
               ? {
                   ...entry,
                   value: {
                     ...(entry.value as UpdateWorkCut),
-                    versions: new Map(),
+                    entries: [
+                      [history.before, -2],
+                      [history.before, 1],
+                      [history.after, 1],
+                    ],
                   },
                 }
               : entry,
@@ -1044,7 +1051,7 @@ describe(`Index refinement oracle`, () => {
                   ...entry,
                   value: {
                     ...(entry.value as UpdateWorkCut),
-                    versions: new Map(),
+                    entries: [],
                   },
                 }
               : entry,
@@ -1127,22 +1134,34 @@ describe(`Index refinement oracle`, () => {
         },
       ],
     },
-    model: (): AtomicPromotionSnapshot => ({
-      threw: true,
-      entryIds: [0, 1, 2, 3, 4, 5, 6, 7],
-      has: true,
-      presence: {
-        hasPresence: true,
-        consolidatedMultiplicity: 8,
-        inPresenceKeys: true,
-      },
-      iteratorCount: 8,
-    }),
+    model: (): AtomicPromotionSnapshot => {
+      const expectedEntries: Array<[number, number]> = [
+        [0, 1],
+        [1, 1],
+        [2, 1],
+        [3, 1],
+        [4, 1],
+        [5, 1],
+        [6, 1],
+        [7, 1],
+      ]
+      return {
+        threw: true,
+        getEntries: expectedEntries,
+        iteratorEntries: expectedEntries,
+        has: true,
+        presence: {
+          hasPresence: true,
+          consolidatedMultiplicity: 8,
+          inPresenceKeys: true,
+        },
+      }
+    },
     driver: driveAtomicPromotion,
     check: checkAtomicPromotion,
     calibrations: [
       {
-        name: `rejects wiped entries after failed promotion`,
+        name: `rejects shifted entry weights after failed promotion`,
         law: `atomic entry retention`,
         history: {
           constructed: `existing cyclic entry throws on unprefixed promotion`,
@@ -1154,7 +1173,44 @@ describe(`Index refinement oracle`, () => {
                   ...entry,
                   value: {
                     ...(entry.value as AtomicPromotionSnapshot),
-                    entryIds: [],
+                    getEntries: [
+                      [0, 2],
+                      [1, 0],
+                      [2, 1],
+                      [3, 1],
+                      [4, 1],
+                      [5, 1],
+                      [6, 1],
+                      [7, 1],
+                    ],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects repeated iterator IDs after failed promotion`,
+        law: `iterator retention`,
+        history: {
+          constructed: `existing cyclic entry throws on prefixed promotion`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after failed promotion`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as AtomicPromotionSnapshot),
+                    iteratorEntries: [
+                      [0, 1],
+                      [0, 1],
+                      [2, 1],
+                      [3, 1],
+                      [4, 1],
+                      [5, 1],
+                      [6, 1],
+                      [7, 1],
+                    ],
                   },
                 }
               : entry,
