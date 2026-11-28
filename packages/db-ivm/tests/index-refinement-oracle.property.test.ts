@@ -33,7 +33,18 @@
  * `1n`, and `'a'`, or unprefixed numbers and strings. Multiplicities are
  * -2, -1, 1, or 2, so values appear, grow, cancel, and reappear, and one key
  * can hold several values under one prefix, several prefixes, or prefixed and
- * unprefixed values together.
+ * unprefixed values together. Constructed histories also splice ten distinct
+ * values under one prefix or unprefixed key, update and cancel them to empty,
+ * so every campaign exercises both small linear buckets (`small-bucket`) and
+ * hash-promoted buckets (`hash-promoted-bucket`) through `get` and
+ * `getIterator`.
+ *
+ * Update work law (`ivm.index-update-work`): a two-entry join update delta
+ * (`[prefix, { doc: oldRow }, joinKey]` with `-1` and `[prefix, { doc: newRow },
+ * joinKey]` with `+1`) whose rows differ in an early field, followed by
+ * appending that delta into an Index that already holds `[prefix, { doc: oldRow },
+ * joinKey]`, must preserve exact multiset state without reading untouched
+ * trailing fields of either row (0 reads).
  *
  * Production driver: a fresh `Index` receives each addition through
  * `addValue`.
@@ -48,10 +59,12 @@
  * both campaigns.
  *
  * Known omissions: `Index` joins, compaction, presence tracking, and structural
- * payloads other than numbers and strings are outside this owner; the join
- * operator tests and the incrementalization law own the operators.
+ * payloads other than numbers, strings, and the update-work row shape are
+ * outside this owner; the join operator tests and the incrementalization law
+ * own the operators.
  */
 import { describe } from 'vitest'
+import { fc } from '@fast-check/vitest'
 import { Index } from '../src/indexes.js'
 import {
   differs,
@@ -59,7 +72,11 @@ import {
   pass,
 } from '../../db/tests/oracle-property.js'
 import { historyArbitrary } from './index-refinement-grammar-oracle.js'
-import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  Verdict,
+} from '../../db/tests/oracle-property.js'
 import type {
   Addition,
   Prefix,
@@ -191,23 +208,41 @@ function indexExpectations(
 function driveIndex(
   additions: ReadonlyArray<Addition>,
   modes: ReadonlyArray<Mode>,
-  observe: (checkpoint: string, value: IndexSnapshot) => void,
+  observe: (checkpoint: string, value: unknown) => void,
 ) {
+  let sawSmallBucket = false
+  let sawPromotedBucket = false
   for (const mode of modes) {
     const index = new Index<string, Value>({
       prefixIdentity: mode === `prefixIdentity`,
     })
     for (const [step, addition] of additions.entries()) {
       index.addValue(addition.key, [addition.value, addition.multiplicity])
-      for (const key of [`k1`, `k2`])
+      for (const key of [`k1`, `k2`]) {
+        const values = observedMultiplicities(index, key, mode)
+        if (mode === `structural`) {
+          const perPrefix = new Map<string, number>()
+          for (const [entryValue] of index.get(key)) {
+            const bucket = Array.isArray(entryValue)
+              ? scalarIdentity(entryValue[0])
+              : `unprefixed`
+            const count = (perPrefix.get(bucket) ?? 0) + 1
+            perPrefix.set(bucket, count)
+            if (count >= 2) sawSmallBucket = true
+            if (count > 8) sawPromotedBucket = true
+          }
+        }
         observe(`${mode}: after addition ${step} for ${key}`, {
-          values: observedMultiplicities(index, key, mode),
+          values,
           has: index.has(key),
           get: structuredClone(index.get(key)),
           iterator: structuredClone([...index.getIterator(key)]),
         })
+      }
     }
   }
+  if (sawSmallBucket) observe(`reach`, `small-bucket`)
+  if (sawPromotedBucket) observe(`reach`, `hash-promoted-bucket`)
 }
 
 function checkIndex(
@@ -215,6 +250,7 @@ function checkIndex(
   expected: ReturnType<typeof indexExpectations>,
 ): Verdict {
   for (const { checkpoint, value } of trace) {
+    if (checkpoint === `reach`) continue
     const actual = value as IndexSnapshot
     const model = expected.get(checkpoint)!
     const mismatch =
@@ -226,6 +262,158 @@ function checkIndex(
       ) ??
       differs(checkpoint, `key presence`, actual.has, model.has) ??
       differs(checkpoint, `iterator agreement`, actual.get, actual.iterator)
+    if (mismatch) return mismatch
+  }
+  return pass
+}
+
+function buildPromotedAdditions(
+  base: ReadonlyArray<Addition>,
+  prefixed: boolean,
+): Array<Addition> {
+  const bucketPrefix: Prefix = prefixed ? `a` : 0
+  const values: Array<Value> = Array.from({ length: 10 }, (_, idx) =>
+    prefixed ? [bucketPrefix, idx] : idx,
+  )
+  return [
+    ...base.slice(0, 2),
+    ...values.map((value): Addition => ({ key: `k1`, value, multiplicity: 1 })),
+    // Update an entry inside the promoted hash bucket, then drain all ten.
+    { key: `k1`, value: values[0]!, multiplicity: 1 },
+    { key: `k1`, value: values[0]!, multiplicity: -1 },
+    ...values.map((value): Addition => ({ key: `k1`, value, multiplicity: -1 })),
+  ]
+}
+
+const promotedBucketValueArb: fc.Arbitrary<Value> = fc.oneof(
+  fc.tuple(
+    fc.constantFrom<Prefix>(Number.NaN, 0, -0, 1, `1`, BigInt(1), `a`),
+    fc.oneof(fc.integer({ min: 0, max: 15 }), fc.constantFrom(`x`)),
+  ),
+  fc.integer({ min: 0, max: 15 }),
+  fc.constantFrom<Value>(`u`),
+)
+
+const promotedBucketArbitrary: fc.Arbitrary<Array<Addition>> = fc.array(
+  fc.record({
+    key: fc.constantFrom(`k1` as const, `k2` as const),
+    value: promotedBucketValueArb,
+    multiplicity: fc.constantFrom(-2, -1, 1, 2),
+  }),
+  { maxLength: 24 },
+)
+
+const promotionConstructed: ReadonlyArray<ConstructedHistory<Array<Addition>>> =
+  [
+    {
+      name: `prefixed bucket promoted past hash threshold and drained`,
+      enters: [`small-bucket`, `hash-promoted-bucket`],
+      build: (base) => buildPromotedAdditions(base, true),
+    },
+    {
+      name: `unprefixed bucket promoted past hash threshold and drained`,
+      enters: [`small-bucket`, `hash-promoted-bucket`],
+      build: (base) => buildPromotedAdditions(base, false),
+    },
+  ]
+
+// ---------------------------------------------------------------------------
+// Update work oracle: 2-entry update delta and reference-identical retraction
+// must not read untouched trailing fields of row objects.
+// ---------------------------------------------------------------------------
+
+type UpdateWorkHistory = {
+  prefix: Prefix
+  before: number
+  after: number
+  retractFirst: boolean
+}
+
+const updateWorkArbitrary: fc.Arbitrary<UpdateWorkHistory> = fc.record({
+  prefix: fc.constantFrom<Prefix>(1, `row-1`, BigInt(1), 0, -0),
+  before: fc.integer({ min: 0, max: 50 }),
+  after: fc.integer({ min: 51, max: 100 }),
+  retractFirst: fc.boolean(),
+})
+
+type UpdateWorkSnapshot = {
+  deltaVersions: Map<number, number>
+  stateVersions: Map<number, number>
+  untouchedReads: number
+}
+
+function driveUpdateWork(
+  history: UpdateWorkHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  let untouchedReads = 0
+  const makeRow = (version: number) => ({
+    id: history.prefix,
+    version,
+    get heavy() {
+      untouchedReads++
+      return `untouched-payload`
+    },
+  })
+  const oldRow = makeRow(history.before)
+  const newRow = makeRow(history.after)
+  type Tuple = [Prefix, { doc: ReturnType<typeof makeRow> }, string]
+
+  const stateIndex = new Index<string, Tuple>()
+  stateIndex.addValue(`join-key`, [[history.prefix, { doc: oldRow }, `join-key`], 1])
+
+  // Measure only the update delta and state application.
+  untouchedReads = 0
+  const deltaIndex = new Index<string, Tuple>()
+  const retract: [Tuple, number] = [[history.prefix, { doc: oldRow }, `join-key`], -1]
+  const insert: [Tuple, number] = [[history.prefix, { doc: newRow }, `join-key`], 1]
+  if (history.retractFirst) {
+    deltaIndex.addValue(`join-key`, retract)
+    deltaIndex.addValue(`join-key`, insert)
+  } else {
+    deltaIndex.addValue(`join-key`, insert)
+    deltaIndex.addValue(`join-key`, retract)
+  }
+
+  const deltaVersions = new Map<number, number>()
+  for (const [tuple, mult] of deltaIndex.get(`join-key`)) {
+    const version = tuple[1].doc.version
+    deltaVersions.set(version, (deltaVersions.get(version) ?? 0) + mult)
+  }
+
+  stateIndex.append(deltaIndex)
+
+  const stateVersions = new Map<number, number>()
+  for (const [tuple, mult] of stateIndex.get(`join-key`)) {
+    const version = tuple[1].doc.version
+    stateVersions.set(version, (stateVersions.get(version) ?? 0) + mult)
+  }
+
+  observe(`after update`, {
+    deltaVersions,
+    stateVersions,
+    untouchedReads,
+  } satisfies UpdateWorkSnapshot)
+  observe(`reach`, history.retractFirst ? `retract-first-update` : `insert-first-update`)
+}
+
+function checkUpdateWork(
+  _history: UpdateWorkHistory,
+  trace: ReadonlyArray<Observation>,
+  expected: UpdateWorkSnapshot,
+): Verdict {
+  for (const { checkpoint, value } of trace) {
+    if (checkpoint === `reach`) continue
+    const actual = value as UpdateWorkSnapshot
+    const mismatch =
+      differs(checkpoint, `delta versions`, actual.deltaVersions, expected.deltaVersions) ??
+      differs(checkpoint, `state versions`, actual.stateVersions, expected.stateVersions) ??
+      differs(
+        checkpoint,
+        `bounded update work`,
+        actual.untouchedReads,
+        expected.untouchedReads,
+      )
     if (mismatch) return mismatch
   }
   return pass
@@ -250,7 +438,7 @@ describe(`Index refinement oracle`, () => {
     law: {
       statement: `After each addition the Index get/has observations equal independently summed multiplicities, and get agrees with getIterator in order, in both structural and prefixIdentity modes.`,
       authority: `Existing Index multiset and prefixIdentity contract documented above.`,
-      limits: `At most twelve signed additions to two keys over the original primitive/prefixed domain; joins, compaction and richer structural payloads remain outside this owner.`,
+      limits: `At most twelve signed additions to two keys over the original primitive/prefixed domain; bucket promotion across the hash threshold is covered by ivm.index-bucket-promotion.`,
     },
     owns: [
       `src/indexes.ts#Index.addValue`,
@@ -268,6 +456,94 @@ describe(`Index refinement oracle`, () => {
     driver: (additions, observe) =>
       driveIndex(additions, [`structural`, `prefixIdentity`], observe),
     check: (_additions, trace, expected) => checkIndex(trace, expected),
+  })
+
+  oracleProperty({
+    id: `ivm.index-bucket-promotion`,
+    law: {
+      statement: `After each addition the Index get/has observations equal independently summed multiplicities, and get agrees with getIterator in order, across small linear buckets and hash-promoted buckets.`,
+      authority: `Existing Index multiset and prefixIdentity contract documented above.`,
+      limits: `Up to twenty-four signed additions with sixteen distinct payloads per prefix or unprefixed key; joins and richer structural payloads remain outside this property.`,
+    },
+    owns: [
+      `src/indexes.ts#Index.addValue`,
+      `src/indexes.ts#Index.get`,
+      `src/indexes.ts#Index.has`,
+      `src/indexes.ts#Index.getIterator`,
+    ],
+    histories: {
+      arbitrary: promotedBucketArbitrary,
+      runs: 100,
+      fixedSeeds: [20261127],
+      states: [`small-bucket`, `hash-promoted-bucket`],
+      constructed: promotionConstructed,
+    },
+    model: (additions) =>
+      indexExpectations(additions, [`structural`, `prefixIdentity`]),
+    driver: (additions, observe) =>
+      driveIndex(additions, [`structural`, `prefixIdentity`], observe),
+    check: (_additions, trace, expected) => checkIndex(trace, expected),
+  })
+
+  oracleProperty({
+    id: `ivm.index-update-work`,
+    law: {
+      statement: `A two-entry prefixed row update delta and its application to an existing Index preserve multiset multiplicities without reading untouched trailing fields.`,
+      authority: `Index structural identity and incremental join delta update contract documented above.`,
+      limits: `Single-key prefixed update deltas whose rows differ in an early scalar field and share a reference on retraction; multi-row buckets past the hash threshold remain covered by ivm.index-bucket-promotion.`,
+    },
+    owns: [
+      `src/indexes.ts#Index.addValue`,
+      `src/indexes.ts#Index.get`,
+      `src/indexes.ts#Index.getIterator`,
+    ],
+    histories: {
+      arbitrary: updateWorkArbitrary,
+      runs: 100,
+      fixedSeeds: [20261128],
+      states: [`retract-first-update`, `insert-first-update`],
+      constructed: [
+        {
+          name: `retract-first row update`,
+          enters: [`retract-first-update`],
+          build: (history) => ({ ...history, retractFirst: true }),
+        },
+        {
+          name: `insert-first row update`,
+          enters: [`insert-first-update`],
+          build: (history) => ({ ...history, retractFirst: false }),
+        },
+      ],
+    },
+    model: (history): UpdateWorkSnapshot => ({
+      deltaVersions: new Map([
+        [history.before, -1],
+        [history.after, 1],
+      ]),
+      stateVersions: new Map([[history.after, 1]]),
+      untouchedReads: 0,
+    }),
+    driver: driveUpdateWork,
+    check: checkUpdateWork,
+    calibrations: [
+      {
+        name: `rejects an update that reads untouched trailing fields`,
+        law: `bounded update work`,
+        history: { constructed: `retract-first row update` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after update`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as UpdateWorkSnapshot),
+                    untouchedReads: 1,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
   })
 
   // The fixed regressions run through the same production driver, model, and

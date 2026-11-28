@@ -417,6 +417,8 @@ const staticOracleProperties = [
   `electric.synthetic-batch-partition`,
   `electric.valid-batch-partition`,
   `ivm.index-refinement`,
+  `ivm.index-bucket-promotion`,
+  `ivm.index-update-work`,
   `ivm.murmur-stream`,
   `ivm.reduce-fast-path`,
   `offline.key-scheduler-fifo-ledger`,
