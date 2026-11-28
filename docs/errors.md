@@ -1468,7 +1468,7 @@ caseWhen() requires at least two arguments
 
 <a id="error-128"></a>
 
-## Error 128: `query/compiler/index.ts`
+## Error 128: `query/compiler/includes-compiler.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 
@@ -2532,7 +2532,7 @@ LocalStorage sync belongs to its options Collection.
 
 <a id="error-243"></a>
 
-## Error 243: `query/compiler/index.ts`
+## Error 243: `query/compiler/includes-compiler.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 

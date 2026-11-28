@@ -17,7 +17,7 @@ import {
   UnsupportedJoinTypeError,
 } from '../../errors.js'
 import { getParentContextIdentity } from '../equality-value-identity.js'
-import { ensureIndexForField } from '../../indexes/auto-index.js'
+import { ensureCollectionIndexForField } from '../../indexes/index-runtime.js'
 import { validateJoinConditions } from '../join-conditions.js'
 import {
   Value as ValClass,
@@ -28,16 +28,15 @@ import {
 } from '../ir.js'
 import { compileExpression } from './evaluators.js'
 import { getLazyLoadTargets } from './lazy-targets.js'
-import { crossJoinParentRoutes } from './parent-routes.js'
 import { queriesMatchForCaching } from './query-equivalence.js'
 import {
   INCLUDES_PUBLIC_KEY,
-  attachRouteMetadata,
   attachRouteMetadataToResult,
   getNamespacedRouteMetadata,
   mergeSourceContext,
   wrapInputRow,
 } from './route-metadata.js'
+import type { IncludesRuntime } from '../live/includes-runtime.js'
 import type { RowMetadata } from './route-metadata.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
 import type {
@@ -89,34 +88,6 @@ type JoinInputValue = [
 ]
 
 let nextLazyDemandPlanId = 0
-
-function parameterizeJoinInputByParentRoutes(
-  input: KeyedStream,
-  parentKeyStream: KeyedStream,
-  valueIdentity: ValueIdentity,
-): KeyedStream {
-  return crossJoinParentRoutes(
-    input,
-    parentKeyStream,
-    (rowKey, row, correlationKey, parentContext, metadata) => {
-      return [
-        serializeValue([
-          valueIdentity.equality(rowKey),
-          valueIdentity.equality(correlationKey),
-          getParentContextIdentity(parentContext),
-        ]),
-        attachRouteMetadata(
-          {
-            ...(row as Record<string, unknown>),
-          },
-          correlationKey,
-          parentContext,
-        ),
-        metadata,
-      ] as unknown as [unknown, unknown]
-    },
-  )
-}
 
 function getRouteJoinKey(
   row: NamespacedRow,
@@ -209,6 +180,7 @@ export function processJoins(
   valueIdentity: ValueIdentity,
   sourceIncludes: Array<SourceInclude>,
   parentKeyStream?: KeyedStream,
+  parentRuntime?: IncludesRuntime,
 ): NamespacedAndKeyedStream {
   const localBindings = new Set(
     getFromSources(localFrom).map((source) => source.bindingId),
@@ -272,6 +244,7 @@ export function processJoins(
       valueIdentity,
       `join`,
       routeJoinedSource ? parentKeyStream : undefined,
+      routeJoinedSource ? parentRuntime : undefined,
     )
 
     if (processedJoinedSource !== joinedSource) {
@@ -408,7 +381,11 @@ export function processJoins(
         for (const target of lazyTargets) {
           const fieldName = target.path[0]
           if (fieldName) {
-            ensureIndexForField(fieldName, target.path, target.collection)
+            ensureCollectionIndexForField(
+              fieldName,
+              target.path,
+              target.collection,
+            )
           }
         }
 
@@ -559,6 +536,7 @@ export function processSource(
   valueIdentity: ValueIdentity,
   sourceKind: `from` | `join`,
   parentKeyStream?: KeyedStream,
+  parentRuntime?: IncludesRuntime,
 ): {
   alias: string
   input: KeyedStream
@@ -581,8 +559,8 @@ export function processSource(
       return {
         alias: from.alias,
         input:
-          sourceKind === `join` && parentKeyStream
-            ? parameterizeJoinInputByParentRoutes(
+          sourceKind === `join` && parentKeyStream && parentRuntime
+            ? parentRuntime.compiler.parameterizeJoinInputByParentRoutes(
                 input,
                 parentKeyStream,
                 valueIdentity,

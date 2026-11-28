@@ -1,4 +1,4 @@
-import { ensureIndexForExpression } from '../indexes/auto-index.js'
+import { ensureCollectionIndexForExpression } from '../indexes/index-runtime.js'
 import { and, eq } from '../query/builder/functions.js'
 import { PropRef, Value, getPropRefPropertyPath } from '../query/ir.js'
 import { EventEmitter } from '../event-emitter.js'
@@ -271,7 +271,7 @@ export class CollectionSubscription
 
     // Auto-index for where expressions if enabled
     if (options.whereExpression) {
-      ensureIndexForExpression(options.whereExpression, this.collection)
+      ensureCollectionIndexForExpression(options.whereExpression, this.collection)
     }
 
     this.callback = (changes) => {

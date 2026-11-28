@@ -262,7 +262,7 @@
     "literals": ["caseWhen() requires at least two arguments"]
   },
   "128": {
-    "file": "query/compiler/index.ts",
+    "file": "query/compiler/includes-compiler.ts",
     "template": "fn.select() cannot consume Collection-valued includes. Use toArray() or materialize() in the upstream select(), or use an expression select() to keep live Collections.",
     "literals": [
       "fn.select() cannot consume Collection-valued includes. Use toArray() or materialize() in the upstream select(), or use an expression select() to keep live Collections."
@@ -925,7 +925,7 @@
     "literals": ["LocalStorage sync belongs to its options Collection."]
   },
   "243": {
-    "file": "query/compiler/index.ts",
+    "file": "query/compiler/includes-compiler.ts",
     "template": "A windowed or findOne result row has no include route",
     "literals": ["A windowed or findOne result row has no include route"]
   },

@@ -48,24 +48,118 @@ const program = ts.createProgram({
 })
 const checker = program.getTypeChecker()
 const inDbSrc = (file) => path.resolve(file).startsWith(dbSrc + path.sep)
-const isPrivateMember = (decl) =>
+const hasModifier = (node, kind) =>
+  Boolean(ts.getModifiers(node)?.some((m) => m.kind === kind))
+
+const isClassMemberDecl = (decl) =>
   (ts.isPropertyDeclaration(decl) ||
     ts.isMethodDeclaration(decl) ||
     ts.isGetAccessorDeclaration(decl) ||
     ts.isSetAccessorDeclaration(decl) ||
-    ts.isParameter(decl)) &&
-  ts.getModifiers(decl)?.some((m) => m.kind === ts.SyntaxKind.PrivateKeyword) &&
+    (ts.isParameter(decl) &&
+      ts.isParameterPropertyDeclaration(decl, decl.parent))) &&
+  !hasModifier(decl, ts.SyntaxKind.DeclareKeyword) &&
   inDbSrc(decl.getSourceFile().fileName)
 
+const isPrivateMember = (decl) =>
+  isClassMemberDecl(decl) && hasModifier(decl, ts.SyntaxKind.PrivateKeyword)
+
+// Collect every class/interface/type symbol exported from packages/db/src/index.ts
+// AND every property/method name declared on any exported interface/type/class
+// anywhere in packages/db/src, so package-internal mangling can never rename
+// any public or subclass-visible member.
+const publicExportedClasses = new Set()
+const publicApiNames = new Set()
+{
+  const indexFile = program.getSourceFile(path.join(dbSrc, 'index.ts'))
+  const indexSymbol = indexFile && checker.getSymbolAtLocation(indexFile)
+  if (indexSymbol) {
+    for (const exp of checker.getExportsOfModule(indexSymbol)) {
+      const target =
+        (exp.flags & ts.SymbolFlags.Alias) !== 0
+          ? checker.getAliasedSymbol(exp)
+          : exp
+      for (const decl of target.declarations ?? []) {
+        if (ts.isClassDeclaration(decl)) publicExportedClasses.add(decl)
+      }
+    }
+  }
+
+  const collectPublicTypeNames = (node) => {
+    if (
+      (ts.isPropertySignature(node) ||
+        ts.isMethodSignature(node) ||
+        ((ts.isPropertyDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isGetAccessorDeclaration(node) ||
+          ts.isSetAccessorDeclaration(node)) &&
+          !hasModifier(node, ts.SyntaxKind.PrivateKeyword))) &&
+      node.name &&
+      ts.isIdentifier(node.name)
+    ) {
+      publicApiNames.add(node.name.text)
+    }
+    ts.forEachChild(node, collectPublicTypeNames)
+  }
+
+  for (const file of dbFiles) {
+    const sf = program.getSourceFile(file)
+    for (const stmt of sf.statements) {
+      if (
+        (ts.isInterfaceDeclaration(stmt) ||
+          ts.isTypeAliasDeclaration(stmt) ||
+          (ts.isClassDeclaration(stmt) && publicExportedClasses.has(stmt))) &&
+        hasModifier(stmt, ts.SyntaxKind.ExportKeyword)
+      ) {
+        collectPublicTypeNames(stmt)
+      }
+    }
+  }
+}
+
+const isNonPublicClassMember = (decl) => {
+  if (!isClassMemberDecl(decl)) return false
+  if (hasModifier(decl, ts.SyntaxKind.ProtectedKeyword)) return false
+  let owner = decl.parent
+  while (owner && !ts.isClassLike(owner)) owner = owner.parent
+  if (!owner || publicExportedClasses.has(owner)) return false
+  return true
+}
+
+const privateCandidates = new Set()
 const candidates = new Set()
 const useCounts = new Map()
 for (const file of dbFiles) {
   const visit = (node) => {
-    if (isPrivateMember(node) && node.name && ts.isIdentifier(node.name))
-      candidates.add(node.name.text)
+    if (isClassMemberDecl(node) && node.name && ts.isIdentifier(node.name)) {
+      const name = node.name.text
+      if (isPrivateMember(node)) {
+        privateCandidates.add(name)
+        candidates.add(name)
+      } else if (isNonPublicClassMember(node) && !publicApiNames.has(name)) {
+        candidates.add(name)
+      }
+    }
     ts.forEachChild(node, visit)
   }
   visit(program.getSourceFile(file))
+}
+
+const isAllowedInternalDecl = (name, decl) => {
+  if (isPrivateMember(decl)) return true
+  if (publicApiNames.has(name)) return false
+  if (isNonPublicClassMember(decl)) return true
+  // Allow private-member names that also appear on local non-exported type
+  // literals (e.g., OrderedSourceLoader's RequestStamp carrying
+  // orderedLoadGeneration).
+  if (
+    privateCandidates.has(name) &&
+    (ts.isPropertySignature(decl) || ts.isPropertyAssignment(decl)) &&
+    inDbSrc(decl.getSourceFile().fileName)
+  ) {
+    return true
+  }
+  return false
 }
 
 const unsafe = new Map()
@@ -84,7 +178,7 @@ for (const file of dbFiles) {
     const declarations = symbol?.declarations ?? []
     if (declarations.length === 0)
       return mark(name, `unresolved use at ${where(nameNode)}`)
-    const other = declarations.find((decl) => !isPrivateMember(decl))
+    const other = declarations.find((decl) => !isAllowedInternalDecl(name, decl))
     if (other)
       mark(
         name,
@@ -139,11 +233,22 @@ const otherFiles = readdirSync(path.join(root, 'packages'))
     }),
   )
   .map((file) => [file, readFileSync(file, 'utf8')])
+const dbTestFiles = walk(path.join(root, 'packages/db/tests'), [
+  '.ts',
+  '.tsx',
+  '.js',
+  '.mjs',
+]).map((file) => [file, readFileSync(file, 'utf8')])
+
 for (const name of candidates) {
   if (unsafe.has(name)) continue
   const use = new RegExp(`\\.${name}\\b|[\`'"]${name}[\`'"]`)
   const hit = otherFiles.find(([, text]) => use.test(text))
   if (hit) mark(name, `used in ${path.relative(root, hit[0])}`)
+  if (!unsafe.has(name) && !privateCandidates.has(name)) {
+    const testHit = dbTestFiles.find(([, text]) => use.test(text))
+    if (testHit) mark(name, `used in ${path.relative(root, testHit[0])}`)
+  }
 }
 
 const safe = new Set([...candidates].filter((name) => !unsafe.has(name)))

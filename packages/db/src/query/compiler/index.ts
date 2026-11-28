@@ -2,22 +2,13 @@ import {
   concat as concatOperator,
   distinct,
   filter,
-  join as joinOperator,
   map,
   reduce,
-  serializeValue,
-  tap,
 } from '@tanstack/db-ivm'
 import { isPlainObject } from '../../utils/type-guards.js'
 import { getOrCreate } from '../../utils/get-or-create.js'
 import { optimizeQuery } from '../optimizer.js'
-import {
-  createParentContext,
-  createValueIdentity,
-  getParentContextIdentity,
-  getParentContextProjectedBindings,
-  getParentContextValue,
-} from '../equality-value-identity.js'
+import { createValueIdentity } from '../equality-value-identity.js'
 import {
   DistinctRequiresSelectError,
   FnSelectWithGroupByError,
@@ -25,7 +16,6 @@ import {
   HavingRequiresGroupByError,
   IncludeOperatorRequiredError,
   LimitOffsetRequireOrderByError,
-  NonAggregateExpressionNotInGroupByError,
   QueryCompilationError,
   UnsupportedFnSelectResultError,
   UnsupportedFromTypeError,
@@ -36,13 +26,7 @@ import {
   collectExternalRefsFromQuery,
 } from '../builder/index.js'
 import { isRefProxy } from '../builder/ref-proxy-identity.js'
-import {
-  CaseWhenWrapper,
-  ConcatToArrayWrapper,
-  IncludeWrapper,
-  MaterializeWrapper,
-  ToArrayWrapper,
-} from '../builder/functions.js'
+import { getWrapperExpressionName } from '../builder/wrapper-identity.js'
 import {
   ConditionalSelect,
   IncludesSubquery,
@@ -56,34 +40,22 @@ import {
   isBasicOrAggregateExpression,
   isExpressionLike,
 } from '../ir.js'
-import { ensureIndexForField } from '../../indexes/auto-index.js'
 import { createSourceRecord } from '../../utils/source-record.js'
 import { deepEquals } from '../../utils.js'
-import { normalizeValue } from '../../utils/comparison.js'
 import { codedMessage, devBuild } from '../../error-message.js'
-import {
-  compileExpression,
-  isCaseWhenConditionTrue,
-  toBooleanPredicate,
-} from './evaluators.js'
-import { processJoins, processSource, registerLazyDemandPlan } from './joins.js'
+import { compileExpression, toBooleanPredicate } from './evaluators.js'
+import { processJoins, processSource } from './joins.js'
 import { findAggregate } from './find-aggregate.js'
-import { getLazyLoadTargets } from './lazy-targets.js'
 import { processOrderBy } from './order-by.js'
-import { crossJoinParentRoutes } from './parent-routes.js'
 import {
   INCLUDES_PUBLIC_KEY,
   INCLUDES_ROUTING,
   ROW_METADATA,
-  attachRouteMetadata,
   attachRouteMetadataToResult,
   getNamespacedRouteMetadata,
-  getRouteMetadata,
   getRoutedScalarMetadata,
   getSourceMetadata,
-  getSourceRouting,
   isPublicContainer,
-  restoreInternalRouteMetadata,
   stripInternalCallbackMetadata,
   stripInternalRouteMetadata,
   wrapInputRow,
@@ -106,8 +78,6 @@ import type {
   UnionAll,
 } from '../ir.js'
 import type { LazyCollectionCallbacks } from './joins.js'
-import type { IStreamBuilder, KeyValue, MultiSet } from '@tanstack/db-ivm'
-import type { Collection } from '../../collection/index.js'
 import type {
   InputRow,
   KeyedStream,
@@ -115,7 +85,9 @@ import type {
   NamespacedRow,
   ResultStream,
 } from '../../types.js'
+import type { Collection } from '../../collection/index.js'
 import type { QueryCache, QueryMapping, WindowOptions } from './types.js'
+import type { CompileIncludesStageResult } from './includes-compiler.js'
 
 export type { WindowOptions } from './types.js'
 export { INCLUDES_PUBLIC_KEY, INCLUDES_ROUTING } from './route-metadata.js'
@@ -124,12 +96,9 @@ function getUnsupportedFnSelectResultDescription(
   value: unknown,
   seen: Set<object> = new Set(),
 ): string | undefined {
-  if (value instanceof IncludeWrapper) return `include()`
+  const wrapperName = getWrapperExpressionName(value)
+  if (wrapperName) return wrapperName
   if (value instanceof BaseQueryBuilder) return `a child query builder`
-  if (value instanceof ToArrayWrapper) return `toArray()`
-  if (value instanceof ConcatToArrayWrapper) return `concat(toArray())`
-  if (value instanceof MaterializeWrapper) return `materialize()`
-  if (value instanceof CaseWhenWrapper) return `caseWhen()`
   if (isExpressionLike(value)) {
     return value &&
       typeof value === `object` &&
@@ -162,123 +131,9 @@ export function validateFnSelectResult(value: unknown): void {
   }
 }
 
-type ConditionalSelectGuard = {
-  condition: BasicExpression
-  expected: boolean
-}
-
 export type SourceInclude = {
   sourceAlias: string
   include: IncludesCompilationResult
-}
-
-type ProjectedSourceIncludePath = {
-  path: Array<string>
-  guards: Array<ConditionalSelectGuard>
-}
-
-type CompiledParentProjection = {
-  alias: string
-  field: Array<string>
-  bindingKey?: string
-  compiled: (row: NamespacedRow) => unknown
-}
-
-function projectParentContext(
-  nsRow: NamespacedRow,
-  projections: Array<CompiledParentProjection>,
-  valueIdentity: ValueIdentity,
-): Record<string, any> {
-  const inherited = getRouteMetadata(nsRow)?.parentContext
-  const parentContext: Record<string, any> = {
-    ...getParentContextValue(inherited),
-  }
-  const projectedBindings = {
-    ...getParentContextProjectedBindings(inherited),
-  }
-  const projectedIdentity: Array<unknown> = []
-
-  for (const projection of projections) {
-    const projectedValue = projection.compiled(nsRow)
-    projectedIdentity.push([
-      projection.alias,
-      projection.bindingKey,
-      projection.field,
-      valueIdentity.equality(projectedValue),
-    ])
-    if (projection.bindingKey !== undefined) {
-      projectedBindings[projection.bindingKey] = projectedValue
-    }
-    if (projection.field.length === 0) {
-      const projectedAlias = projectedValue
-      parentContext[projection.alias] =
-        projectedAlias != null && typeof projectedAlias === `object`
-          ? { ...projectedAlias }
-          : projectedAlias
-      continue
-    }
-
-    const inheritedAlias = parentContext[projection.alias]
-    const aliasContext =
-      inheritedAlias != null && typeof inheritedAlias === `object`
-        ? { ...inheritedAlias }
-        : {}
-    parentContext[projection.alias] = aliasContext
-
-    let target = aliasContext
-    for (let index = 0; index < projection.field.length - 1; index++) {
-      const segment = projection.field[index]!
-      const inheritedNested = target[segment]
-      const nested =
-        inheritedNested != null && typeof inheritedNested === `object`
-          ? { ...inheritedNested }
-          : {}
-      target[segment] = nested
-      target = nested
-    }
-    target[projection.field[projection.field.length - 1]!] = projectedValue
-  }
-
-  return createParentContext(
-    parentContext,
-    [getParentContextIdentity(inherited), projectedIdentity],
-    projectedBindings,
-  )
-}
-
-function parameterizeByParentRoutes(
-  pipeline: NamespacedAndKeyedStream,
-  parentKeyStream: KeyedStream,
-  valueIdentity: ValueIdentity,
-): NamespacedAndKeyedStream {
-  return crossJoinParentRoutes(
-    pipeline,
-    parentKeyStream,
-    (rowKey, row, correlationKey, parentContext) => {
-      const namespaced = {
-        ...getParentContextValue(parentContext),
-        ...(row as Record<string, unknown>),
-      } as Record<PropertyKey, unknown>
-      namespaced[INCLUDES_PUBLIC_KEY] =
-        namespaced[INCLUDES_PUBLIC_KEY] ?? rowKey
-      attachRouteMetadata(namespaced, correlationKey, parentContext)
-      return [
-        serializeValue([
-          valueIdentity.equality(rowKey),
-          valueIdentity.equality(correlationKey),
-          getParentContextIdentity(parentContext),
-        ]),
-        namespaced,
-      ] as [string, NamespacedRow]
-    },
-  ) as NamespacedAndKeyedStream
-}
-
-function correlationValuesEqual(left: unknown, right: unknown): boolean {
-  if (left == null || right == null) return false
-  const normalizedLeft = normalizeValue(left)
-  const normalizedRight = normalizeValue(right)
-  return Object.is(normalizedLeft, normalizedRight)
 }
 
 /**
@@ -388,6 +243,7 @@ type CompileQueryArgs = [
   childCorrelationField?: PropRef,
   // An enclosing windowed query or findOne can drop this include's parents.
   ancestorHasTopK?: boolean,
+  parentRuntime?: IncludesRuntime,
 ]
 
 export function compileQuery(...args: CompileQueryArgs): CompilationResult {
@@ -415,6 +271,7 @@ function compileQueryInternal(
     parentKeyStream,
     childCorrelationField,
     ancestorHasTopK = false,
+    parentRuntime,
   ]: CompileQueryArgs,
   scopeValidated: boolean,
   isCollectionRoot = false,
@@ -493,6 +350,7 @@ function compileQueryInternal(
     aliasRemapping,
     sourceWhereClauses,
     parentKeyStream,
+    parentRuntime,
   )
   Object.assign(sources, fromSources)
   const sourceCarriesInternalRouteState =
@@ -512,73 +370,24 @@ function compileQueryInternal(
     parentKeyStream !== undefined &&
     childCorrelationField !== undefined &&
     childCorrelationAlias === mainSource
-  if (parentKeyStream && childCorrelationField && joinsParentDirectly) {
-    const mainInput = sources[mainSource]!
-    let filteredMainInput = mainInput
-    // Join on query equality rather than raw JavaScript identity. Keep the raw
-    // child value beside the row so result routing can still expose it.
-    const childFieldPath = childCorrelationField.path.slice(1) // remove alias prefix
-    const childRekeyed = mainInput.pipe(
-      map(([key, row, metadata]: [...InputRow, unknown?]) => {
-        const correlationValue = getNestedValue(row, childFieldPath)
-        return [
-          valueIdentity.serializeEquality(correlationValue),
-          [key, row, correlationValue, metadata],
-        ] as [unknown, [unknown, any, unknown, unknown?]]
-      }),
+  if (
+    parentKeyStream &&
+    parentRuntime &&
+    childCorrelationField &&
+    joinsParentDirectly
+  ) {
+    const filteredMainInput = parentRuntime.compiler.filterMainInputByParentKeys(
+      sources[mainSource]!,
+      childCorrelationField,
+      parentKeyStream,
+      valueIdentity,
     )
-
-    const equalityParentKeys = parentKeyStream.pipe(
-      map(([correlationValue, parentContext]: [unknown, unknown]) => [
-        valueIdentity.serializeEquality(correlationValue),
-        parentContext,
-      ]),
-      reduce((values: Array<[unknown, number]>) =>
-        values.map(([value, multiplicity]) => [
-          value,
-          multiplicity > 0 ? 1 : 0,
-        ]),
-      ),
-    )
-
-    // Inner join: only children whose correlation key exists in parent keys pass through
-    const joined = childRekeyed.pipe(joinOperator(equalityParentKeys, `inner`))
-
-    // Extract: [correlationValue, [[childKey, childRow], parentContext]] → [childKey, childRow]
-    // Keep routing metadata outside the user-visible row namespace.
-    filteredMainInput = joined.pipe(
-      filter(([_correlationValue, [childSide]]: any) => {
-        return childSide != null
-      }),
-      map(([_correlationIdentity, [childSide, parentSide]]: any) => {
-        const [childKey, childRow, correlationValue, metadata] = childSide
-        const tagged: any = attachRouteMetadata(
-          {
-            ...childRow,
-            [INCLUDES_PUBLIC_KEY]: childKey,
-          },
-          correlationValue,
-          parentSide,
-        )
-        const effectiveKey =
-          parentSide != null
-            ? serializeValue([
-                valueIdentity.equality(childKey),
-                getParentContextIdentity(parentSide),
-              ])
-            : childKey
-        return [effectiveKey, tagged, metadata] as unknown as InputRow
-      }),
-    )
-
-    // Update sources so the rest of the pipeline uses the filtered input
     sources[mainSource] = filteredMainInput
-
     pipeline = wrapInputWithAlias(filteredMainInput, mainSource)
-  } else if (parentKeyStream && !isParentRouted) {
+  } else if (parentKeyStream && parentRuntime && !isParentRouted) {
     // QueryRefs, unions, and joined-source correlations need the route before
     // source-local joins, filters, grouping, ordering, or windows run.
-    pipeline = parameterizeByParentRoutes(
+    pipeline = parentRuntime.compiler.parameterizeByParentRoutes(
       initialPipeline,
       parentKeyStream,
       valueIdentity,
@@ -614,6 +423,9 @@ function compileQueryInternal(
             cache,
             queryMapping,
             parentRoutes,
+            undefined,
+            false,
+            parentRoutes ? parentRuntime : undefined,
           ],
           true,
           false,
@@ -625,6 +437,7 @@ function compileQueryInternal(
       valueIdentity,
       sourceIncludes,
       parentKeyStream,
+      parentRuntime,
     )
   }
 
@@ -636,18 +449,15 @@ function compileQueryInternal(
   )
   if (
     parentKeyStream &&
+    parentRuntime &&
     childCorrelationField &&
     (!joinsParentDirectly || canLoseMainSide)
   ) {
-    const compiledChildCorrelation = compileExpression(childCorrelationField)
-    pipeline = pipeline.pipe(
-      filter(([, row]) =>
-        correlationValuesEqual(
-          compiledChildCorrelation(row),
-          getNamespacedRouteMetadata(row, mainSource)?.correlationKey,
-        ),
-      ),
-    ) as NamespacedAndKeyedStream
+    pipeline = parentRuntime.compiler.filterByParentCorrelation(
+      pipeline,
+      childCorrelationField,
+      mainSource,
+    )
   }
 
   // Process the WHERE clause if it exists
@@ -678,62 +488,6 @@ function compileQueryInternal(
     }
   }
 
-  // Extract includes from SELECT, compile child pipelines, and replace with placeholders.
-  // This must happen AFTER WHERE (so parent pipeline is filtered) but BEFORE processSelect
-  // (so IncludesSubquery nodes are stripped before select compilation).
-  const inputIncludes = [
-    ...directIncludes,
-    ...sourceIncludes.map(({ include }) => include),
-  ]
-  const materializeSelectInput = !!query.fnSelect && inputIncludes.length > 0
-  let includesResults: Array<IncludesCompilationResult> = !query.select
-    ? [...directIncludes]
-    : []
-  let includesRoutingFns: Array<{
-    fieldName: string
-    getRouting: (nsRow: any) => IncludeRouting
-  }> = []
-  // Includes inherited from a source or a QueryRef route by the tag their
-  // compiled rows already carry, at each path the select projects them to.
-  const inheritedIncludes = [
-    ...sourceIncludes.map(({ sourceAlias, include }) => ({
-      include,
-      keyPrefix: `${sourceAlias}.`,
-      paths:
-        query.select != null
-          ? findProjectedIncludePaths(query.select, [
-              sourceAlias,
-              ...include.resultPath,
-            ])
-          : query.fnSelect && !materializeSelectInput
-            ? []
-            : [{ path: [sourceAlias, ...include.resultPath], guards: [] }],
-      route: (nsRow: NamespacedRow) =>
-        (
-          getSourceRouting(nsRow, sourceAlias) as
-            Record<string, any> | undefined
-        )?.[include.fieldName],
-    })),
-    ...(query.select ? directIncludes : []).map((include) => ({
-      include,
-      keyPrefix: ``,
-      paths: findProjectedIncludePaths(query.select!, include.resultPath),
-      route: (nsRow: NamespacedRow) => readRouteTag(nsRow, include.fieldName),
-    })),
-  ]
-  for (const { include, keyPrefix, paths, route } of inheritedIncludes) {
-    for (const { path: resultPath, guards } of paths) {
-      const fieldName = getUniqueIncludesRoutingKey(
-        keyPrefix + resultPath.join(`.`),
-        includesRoutingFns,
-      )
-      includesResults.push({ ...include, fieldName, resultPath })
-      includesRoutingFns.push({
-        fieldName,
-        getRouting: compileGuardedRouting(guards, route),
-      })
-    }
-  }
   // One walker finds aggregates; the aggregate it finds carries the grouping
   // compiler.
   const selectAggregate = findAggregate(query.select)
@@ -742,174 +496,41 @@ function compileQueryInternal(
   // route only from the rows it shows (law 12); others compile here.
   const hasOrderBy = (query.orderBy?.length ?? 0) > 0
   const parentHasTopK = hasOrderBy || !!query.singleResult
-  const deferredIncludes: Array<(windowRows: WindowRows) => void> = []
-  if (query.select) {
-    const includesEntries = extractIncludesFromSelect(query.select)
-    // A nested include has one Collection per row, not one value per group,
-    // so it cannot sit in a grouped or aggregate select.
-    if (
-      includesEntries.length > 0 &&
-      ((query.groupBy?.length ?? 0) > 0 || selectHasAggregates)
-    )
-      throw new NonAggregateExpressionNotInGroupByError(
-        includesEntries[0]!.path.join(`.`),
-      )
-    if (includesEntries.length > 0) {
-      query = { ...query, select: { ...query.select } }
-    }
-    for (const { key, path, subquery, guards } of includesEntries) {
-      // Query IR built by hand must carry the runtime its include needs.
-      const runtime = subquery.runtime as Partial<IncludesRuntime> | undefined
-      if (typeof runtime?.materializeCompilation !== `function`)
-        throw new IncludeOperatorRequiredError(key)
-      const fieldName = getUniqueIncludesRoutingKey(key, includesRoutingFns)
-      // Branch parent pipeline: map to [correlationValue, parentContext]
-      // When parentProjection exists, project referenced parent fields; otherwise null (zero overhead)
-      const compiledCorrelation = compileExpression(subquery.correlationField)
-      const compiledProjections: Array<CompiledParentProjection> =
-        subquery.parentProjection?.map((ref) => ({
-          alias: ref.path[0]!,
-          field: ref.path.slice(1),
-          bindingKey: ref.bindingId
-            ? JSON.stringify([ref.bindingId, ref.path.slice(1)])
-            : undefined,
-          compiled: compileExpression(ref),
-        })) ?? []
-      // One routing function serves both the parent-key branch and the
-      // INCLUDES_ROUTING tag on $selected.
-      const getRouting = compileGuardedRouting(guards, (nsRow) => ({
-        active: true,
-        correlationKey: compiledCorrelation(nsRow),
-        parentContext:
-          compiledProjections.length > 0
-            ? projectParentContext(nsRow, compiledProjections, valueIdentity)
-            : null,
-      }))
-      const compileInclude = (windowRows?: WindowRows) => {
-        // A top-K result row carries the route its select tagged; reading it
-        // keeps the routes identical to the rows the query publishes.
-        const routes = windowRows
-          ? windowRows.pipe(map(([, [row]]) => windowRoute(row, fieldName)))
-          : pipeline.pipe(map(([, row]) => getRouting(row)))
-        // Deduplicate: when multiple parents share the same correlation key (and
-        // parentContext), clamp multiplicity to 1 so the inner join doesn't
-        // produce duplicate child entries that cause incorrect deletions.
-        let parentKeys: KeyedStream = routes.pipe(
-          filter((routing: IncludeRouting) => routing.active),
-          // A parent key may carry no parent context (null).
-          map(
-            (routing) =>
-              [routing.correlationKey, routing.parentContext] as InputRow,
-          ),
-          reduce((values) =>
-            values.map(
-              ([v, mult]) => [v, mult > 0 ? 1 : 0] as [typeof v, number],
-            ),
-          ),
-        )
 
-        // --- Includes lazy loading (mirrors join lazy loading in joins.ts) ---
-        // Resolve the child correlation field to concrete collection targets so
-        // subquery and union child sources can load by branch when it is safe.
-        const childSourceAlias = subquery.childCorrelationField.path[0]!
-        const directChildCollection =
-          subquery.query.from.type === `collectionRef`
-            ? subquery.query.from.collection
-            : undefined
-        const lazyTargets = getLazyLoadTargets(
-          subquery.query,
-          subquery.query.from,
-          childSourceAlias,
-          subquery.childCorrelationField,
-          directChildCollection,
-          aliasRemapping,
-        )
-
-        if (lazyTargets.length > 0) {
-          // Mark each child source as lazy so CollectionSubscriber skips its
-          // initial full load, and index the correlation field for lookups.
-          for (const target of lazyTargets) {
-            lazySources.add(target.sourceId)
-            const targetFieldName = target.path[0]
-            if (targetFieldName) {
-              ensureIndexForField(
-                targetFieldName,
-                target.path,
-                target.collection,
-              )
-            }
-          }
-
-          // Static demand starts at once only when no top-K here or in an
-          // enclosing query can drop the rows it names: no window and no
-          // findOne, or a findOne showing one row for one named value.
-          const staticKeys = getStaticDemandKeys(
-            rawQuery,
-            subquery.correlationField,
-          )
-          const initialKeys =
-            !ancestorHasTopK &&
-            (!windowRows ||
-              (query.singleResult &&
-                query.offset === undefined &&
-                (query.limit ?? 1) > 0 &&
-                staticKeys.size === 1))
-              ? staticKeys
-              : new Set<unknown>()
-          const demandPlans = lazyTargets.map((target) =>
-            registerLazyDemandPlan(callbacks, target, initialKeys),
-          )
-          const demandWeights = new Map<
-            string,
-            { key: unknown; weight: number }
-          >()
-
-          // Keep the async demand adapter in sync with the current parent-key
-          // relation. Retired keys stop participating in readiness immediately.
-          parentKeys = parentKeys.pipe(
-            tap((data: MultiSet<InputRow>) => {
-              for (const [[correlationValue], weight] of data.getInner()) {
-                if (correlationValue == null) continue
-                const encoded =
-                  valueIdentity.serializeEquality(correlationValue)
-                const nextWeight =
-                  (demandWeights.get(encoded)?.weight ?? 0) + weight
-                if (nextWeight === 0) demandWeights.delete(encoded)
-                else
-                  demandWeights.set(encoded, {
-                    key: correlationValue,
-                    weight: nextWeight,
-                  })
-              }
-              const keys = new Set(
-                [...demandWeights.values()]
-                  .filter(({ weight }) => weight > 0)
-                  .map(({ key: demandedKey }) => demandedKey),
-              )
-              lazyTargets.forEach((target, index) =>
-                callbacks[target.sourceId]?.setDemand?.(
-                  demandPlans[index]!,
-                  keys,
-                ),
-              )
-            }),
-          )
-        }
-
-        // If parent filters exist, append them to the child query's WHERE
-        const childQuery =
-          subquery.parentFilters && subquery.parentFilters.length > 0
-            ? {
-                ...subquery.query,
-                where: [
-                  ...(subquery.query.where || []),
-                  ...subquery.parentFilters,
-                ],
-              }
-            : subquery.query
-
-        // Recursively compile child query WITH the parent key stream
-        const childResult = compileQueryInternal(
+  const selectIncludesRuntime = query.select
+    ? findSelectIncludesRuntime(query.select)
+    : undefined
+  const activeIncludesRuntime =
+    selectIncludesRuntime ??
+    directIncludes[0]?.runtime ??
+    sourceIncludes[0]?.include.runtime
+  let includesStage: CompileIncludesStageResult | undefined
+  if (activeIncludesRuntime) {
+    includesStage = activeIncludesRuntime.compiler.compileIncludesStage({
+      query,
+      rawQuery,
+      pipeline,
+      directIncludes,
+      sourceIncludes,
+      selectHasAggregates,
+      parentHasTopK,
+      ancestorHasTopK,
+      mainCollectionId,
+      sourceWhereClauses,
+      aliasToCollectionId,
+      aliasRemapping,
+      valueIdentity,
+      callbacks,
+      lazySources,
+      compileChild: (
+        childQuery,
+        parentKeys,
+        childCorrField,
+        childAncestorHasTopK,
+        childIsCollectionRoot,
+        childRuntime,
+      ) =>
+        compileQueryInternal(
           [
             childQuery,
             allInputs,
@@ -922,45 +543,15 @@ function compileQueryInternal(
             cache,
             queryMapping,
             parentKeys,
-            subquery.childCorrelationField,
-            ancestorHasTopK || parentHasTopK,
+            childCorrField,
+            childAncestorHasTopK,
+            childRuntime,
           ],
           true,
-          subquery.materialization === `collection`,
-        )
-
-        // Each include retains its own compilation result and lexical aliases.
-        // Copying them into this scope would let a child shadow a source used by
-        // the enclosing query's lazy join.
-        for (const [alias, whereClause] of childResult.sourceWhereClauses) {
-          sourceWhereClauses.set(alias, whereClause)
-        }
-
-        includesResults.push({
-          pipeline: childResult.pipeline,
-          fieldName,
-          resultPath: path,
-          correlationField: subquery.correlationField,
-          childCorrelationField: subquery.childCorrelationField,
-          hasOrderBy: (subquery.query.orderBy?.length ?? 0) > 0,
-          childCompilationResult: childResult,
-          parentProjection: subquery.parentProjection,
-          materialization: subquery.materialization,
-          scalarField: subquery.scalarField,
-          runtime: subquery.runtime,
-        })
-      }
-      if (parentHasTopK) deferredIncludes.push(compileInclude)
-      else compileInclude()
-
-      includesRoutingFns.push({ fieldName, getRouting })
-
-      // Replace includes entry in select with a null placeholder
-      query = {
-        ...query,
-        select: replaceIncludesInSelectValue(query.select!, path),
-      }
-    }
+          childIsCollectionRoot,
+        ),
+    })
+    query = includesStage.query
   }
 
   if (
@@ -976,72 +567,8 @@ function compileQueryInternal(
     throw new FnSelectWithGroupByError()
   }
 
-  const routingFns = includesRoutingFns
-  const getRowIncludesRouting = (row: NamespacedRow) =>
-    Object.fromEntries(
-      routingFns.map(({ fieldName, getRouting }) => [
-        fieldName,
-        getRouting(row),
-      ]),
-    )
-  if (materializeSelectInput) {
-    if (!inputIncludes.every(isInlineInclude)) {
-      throw new Error(
-        devBuild() && process.env.NODE_ENV !== `production`
-          ? `fn.select() cannot consume Collection-valued includes. Use toArray() or materialize() in the upstream select(), or use an expression select() to keep live Collections.`
-          : codedMessage(128),
-      )
-    }
-    // Input paths belong before the callback: its arbitrary output may rename
-    // or discard them. Inline values need no public Collection boundary.
-    const inputPipeline = pipeline.pipe(
-      map(
-        ([key, row]: [
-          unknown,
-          NamespacedRow & { [INCLUDES_ROUTING]?: object },
-        ]) => [
-          key,
-          [
-            {
-              ...row,
-              [INCLUDES_ROUTING]: {
-                ...row[INCLUDES_ROUTING],
-                ...getRowIncludesRouting(row),
-              },
-            },
-            undefined,
-          ],
-        ],
-      ),
-    ) as ResultStream
-    const materializedInput =
-      includesResults[0]!.runtime.materializeCompilation({
-        pipeline: inputPipeline,
-        includes: includesResults,
-        valueIdentity,
-        collectionId: mainCollectionId,
-        sourceWhereClauses,
-        aliasToCollectionId,
-        aliasRemapping,
-      })
-    const resolveInput = materializedInput.resolve
-    pipeline = materializedInput.pipeline.pipe(
-      map(([key, [value]]) => {
-        // Resolution cleans public values, while this internal namespace must
-        // keep its route and genuine source attribution through the callback.
-        const resolved = resolveInput
-          ? resolveInput(value, (leaf) => leaf)
-          : value
-        const row = (
-          resolved === value ? { ...value } : resolved
-        ) as NamespacedRow & Record<PropertyKey, unknown>
-        restoreInternalRouteMetadata(row, value)
-        delete row[INCLUDES_ROUTING]
-        return [key, row]
-      }),
-    ) as NamespacedAndKeyedStream
-    includesResults = []
-    includesRoutingFns = []
+  if (includesStage) {
+    pipeline = includesStage.materializeFnSelectInput(pipeline)
   }
 
   const sourceBindings = new Map(
@@ -1105,14 +632,8 @@ function compileQueryInternal(
 
   // Tag $selected with routing metadata so the materialization graph can route
   // children without depending on the user's projection.
-  if (includesRoutingFns.length > 0) {
-    pipeline = pipeline.pipe(
-      map(([key, namespacedRow]: any) => {
-        const selected = copySelectedRow(namespacedRow.$selected)
-        selected[INCLUDES_ROUTING] = getRowIncludesRouting(namespacedRow)
-        return [key, { ...namespacedRow, $selected: selected }]
-      }),
-    )
+  if (includesStage) {
+    pipeline = includesStage.tagSelectedRouting(pipeline, copySelectedRow)
   }
 
   // Process the GROUP BY clause if it exists.
@@ -1154,7 +675,7 @@ function compileQueryInternal(
       query.select,
       query.fnHaving,
       groupByMainSource,
-      sourceCarriesInternalRouteState || includesRoutingFns.length > 0,
+      sourceCarriesInternalRouteState || (includesStage?.hasRoutingFns ?? false),
     )
   }
 
@@ -1297,19 +818,12 @@ function compileQueryInternal(
     // the limit is applied per parent (per correlation key), not globally.
     const includesGroupKeyFn =
       parentKeyStream &&
+      parentRuntime &&
       (resultLimit !== undefined || query.offset !== undefined)
-        ? (_key: unknown, row: unknown) => {
-            const route = getNamespacedRouteMetadata(row, mainSource)
-            const correlationKey = route?.correlationKey
-            const parentContext = route?.parentContext
-            if (parentContext != null) {
-              return serializeValue([
-                valueIdentity.equality(correlationKey),
-                getParentContextIdentity(parentContext),
-              ])
-            }
-            return valueIdentity.equality(correlationKey)
-          }
+        ? parentRuntime.compiler.buildIncludesGroupKeyFn(
+            mainSource,
+            valueIdentity,
+          )
         : undefined
 
     const ordered = processOrderBy(
@@ -1325,8 +839,14 @@ function compileQueryInternal(
       resultLimit,
       query.offset,
       includesGroupKeyFn,
+      includesGroupKeyFn
+        ? parentRuntime?.compiler.groupedOrderByWithFractionalIndex
+        : undefined,
     )
-    for (const compileInclude of deferredIncludes) compileInclude(ordered)
+    if (includesStage) {
+      for (const compileInclude of includesStage.deferredIncludes)
+        compileInclude(ordered)
+    }
     // Only after its includes compile, so a failed child leaves no window.
     if (ownWindowFn) setWindowFn(ownWindowFn)
     resultPipeline = ordered.pipe(
@@ -1339,6 +859,7 @@ function compileQueryInternal(
   }
 
   // Cache by original query and compilation role, preserving independent roots.
+  const includesResults = includesStage?.includesResults ?? []
   const compilationResult: CompilationResult = {
     collectionId: mainCollectionId,
     pipeline: resultPipeline,
@@ -1357,13 +878,6 @@ function compileQueryInternal(
   }
 
   return compilationResult
-}
-
-function isInlineInclude(include: IncludesCompilationResult): boolean {
-  return (
-    include.materialization !== `collection` &&
-    (include.childCompilationResult.includes ?? []).every(isInlineInclude)
-  )
 }
 
 function keyWhereClausesBySource(
@@ -1563,7 +1077,7 @@ function validateQueryStructure(
   }
   if (query.select) {
     validateSelectBindings(query.select, availableBindings)
-    for (const { subquery } of extractIncludesFromSelect(query.select)) {
+    visitSelectIncludes(query.select, (subquery) => {
       validateExpressionBindings(subquery.correlationField, availableBindings)
       const childBindings = new Set(availableBindings)
       for (const source of getAllSources(subquery.query)) {
@@ -1598,7 +1112,7 @@ function validateQueryStructure(
           )
         }
       }
-    }
+    })
   }
 }
 
@@ -1621,6 +1135,7 @@ function processFromClause(
   aliasRemapping: Record<string, string>,
   sourceWhereClauses: Map<string, BasicExpression<boolean>>,
   parentKeyStream?: KeyedStream,
+  parentRuntime?: IncludesRuntime,
 ): {
   alias: string
   pipeline: NamespacedAndKeyedStream
@@ -1648,6 +1163,7 @@ function processFromClause(
       aliasRemapping,
       sourceWhereClauses,
       parentKeyStream,
+      parentRuntime,
     )
   }
 
@@ -1670,6 +1186,9 @@ function processFromClause(
             cache,
             queryMapping,
             parentRoutes,
+            undefined,
+            false,
+            parentRoutes ? parentRuntime : undefined,
           ],
           true,
         ),
@@ -1679,6 +1198,7 @@ function processFromClause(
       valueIdentity,
       `from`,
       parentKeyStream,
+      parentRuntime,
     )
     return {
       ...result,
@@ -1735,8 +1255,8 @@ function processFromClause(
     sourceIncludes.push(...childSourceIncludes)
 
     const routedBranch =
-      parentKeyStream && !isParentRouted
-        ? parameterizeByParentRoutes(
+      parentKeyStream && parentRuntime && !isParentRouted
+        ? parentRuntime.compiler.parameterizeByParentRoutes(
             wrapInputWithAlias(input, alias, source.type === `queryRef`),
             parentKeyStream,
             valueIdentity,
@@ -1788,6 +1308,7 @@ function processUnionAll(
   aliasRemapping: Record<string, string>,
   sourceWhereClauses: Map<string, BasicExpression<boolean>>,
   parentKeyStream?: KeyedStream,
+  parentRuntime?: IncludesRuntime,
 ): {
   alias: string
   pipeline: NamespacedAndKeyedStream
@@ -1836,6 +1357,8 @@ function processUnionAll(
         queryMapping,
         parentKeyStream,
         undefined,
+        false,
+        parentRuntime,
       ],
       true,
     )
@@ -2008,87 +1531,6 @@ function getAllSources(query: QueryIR): Array<CollectionSourceRef | QueryRef> {
   ]
 }
 
-function findProjectedIncludePaths(
-  select: Record<string, any>,
-  targetPath: Array<string>,
-): Array<ProjectedSourceIncludePath> {
-  const resultPaths: Array<ProjectedSourceIncludePath> = []
-
-  const visitSelectObject = (
-    obj: Record<string, any>,
-    prefix: Array<string>,
-    guards: Array<ConditionalSelectGuard>,
-  ) => {
-    for (const [key, value] of Object.entries(obj)) {
-      if (key.startsWith(`__SPREAD_SENTINEL__`)) {
-        visitSpreadSentinel(key, value, prefix, guards)
-        continue
-      }
-      visitSelectValue(value, [...prefix, key], guards)
-    }
-  }
-
-  const visitSpreadSentinel = (
-    key: string,
-    value: any,
-    path: Array<string>,
-    guards: Array<ConditionalSelectGuard>,
-  ) => {
-    const rest = key.slice(`__SPREAD_SENTINEL__`.length)
-    const splitIndex = rest.lastIndexOf(`__`)
-    const pathStr = splitIndex >= 0 ? rest.slice(0, splitIndex) : rest
-    const isRefExpr =
-      value &&
-      typeof value === `object` &&
-      `type` in value &&
-      value.type === `ref`
-    const sourcePath = isRefExpr
-      ? (value as PropRef).path
-      : pathStr.split(`.`).filter(Boolean)
-
-    if (pathStartsWith(targetPath, sourcePath)) {
-      resultPaths.push({
-        path: [...path, ...targetPath.slice(sourcePath.length)],
-        guards,
-      })
-    }
-  }
-
-  const visitSelectValue = (
-    value: any,
-    path: Array<string>,
-    guards: Array<ConditionalSelectGuard>,
-  ) => {
-    if (value instanceof PropRef && pathStartsWith(targetPath, value.path)) {
-      resultPaths.push({
-        path: [...path, ...targetPath.slice(value.path.length)],
-        guards,
-      })
-      return
-    }
-
-    if (value instanceof ConditionalSelect) {
-      visitConditionalSelect(value, guards, (child, childGuards) =>
-        visitSelectValue(child, path, childGuards),
-      )
-      return
-    }
-
-    if (isNestedSelectObject(value)) {
-      visitSelectObject(value, path, guards)
-    }
-  }
-
-  visitSelectObject(select, [], [])
-  return resultPaths
-}
-
-function pathStartsWith(path: Array<string>, prefix: Array<string>): boolean {
-  return (
-    prefix.length <= path.length && prefix.every((part, i) => path[i] === part)
-  )
-}
-
 function mapNestedFromQueries(
   optimizedFrom: QueryIR[`from`],
   originalFrom: QueryIR[`from`],
@@ -2132,101 +1574,6 @@ function mapNestedFromQueries(
   }
 }
 
-/**
- * Walks a Select object to find IncludesSubquery entries.
- * Plain nested objects still reject includes, but ConditionalSelect branches can
- * contain guarded nested includes that are only materialized when the branch
- * condition is true.
- */
-function extractIncludesFromSelect(select: Record<string, any>): Array<{
-  key: string
-  path: Array<string>
-  subquery: IncludesSubquery
-  guards: Array<ConditionalSelectGuard>
-}> {
-  const results: Array<{
-    key: string
-    path: Array<string>
-    subquery: IncludesSubquery
-    guards: Array<ConditionalSelectGuard>
-  }> = []
-  for (const [key, value] of Object.entries(select)) {
-    if (key.startsWith(`__SPREAD_SENTINEL__`)) continue
-    if (isNestedSelectObject(value)) {
-      // Plain nested includes remain invalid; conditional branches may contain them.
-      assertNoNestedIncludes(value, key)
-    } else {
-      collectIncludesFromSelectValue(value, [key], [], results)
-    }
-  }
-  return results
-}
-
-/** Each branch requires every earlier branch to be false. */
-function visitConditionalSelect(
-  conditional: ConditionalSelect,
-  guards: Array<ConditionalSelectGuard>,
-  visit: (value: any, guards: Array<ConditionalSelectGuard>) => void,
-): void {
-  const previousBranchGuards: Array<ConditionalSelectGuard> = []
-  for (const branch of conditional.branches) {
-    visit(branch.value, [
-      ...guards,
-      ...previousBranchGuards,
-      { condition: branch.condition, expected: true },
-    ])
-    previousBranchGuards.push({ condition: branch.condition, expected: false })
-  }
-  if (conditional.defaultValue !== undefined)
-    visit(conditional.defaultValue, [...guards, ...previousBranchGuards])
-}
-
-function collectIncludesFromSelectValue(
-  value: any,
-  prefixPath: Array<string>,
-  guards: Array<ConditionalSelectGuard>,
-  results: Array<{
-    key: string
-    path: Array<string>
-    subquery: IncludesSubquery
-    guards: Array<ConditionalSelectGuard>
-  }>,
-): void {
-  if (value instanceof IncludesSubquery) {
-    const key = getUniqueIncludesRoutingKey(prefixPath.join(`.`), results)
-    results.push({ key, path: prefixPath, subquery: value, guards })
-    return
-  }
-
-  if (value instanceof ConditionalSelect) {
-    visitConditionalSelect(value, guards, (child, childGuards) =>
-      collectIncludesFromSelectValue(child, prefixPath, childGuards, results),
-    )
-    return
-  }
-
-  if (!isNestedSelectObject(value)) {
-    return
-  }
-
-  for (const [key, child] of Object.entries(value)) {
-    if (key.startsWith(`__SPREAD_SENTINEL__`)) continue
-    collectIncludesFromSelectValue(child, [...prefixPath, key], guards, results)
-  }
-}
-
-function getUniqueIncludesRoutingKey(
-  baseKey: string,
-  entries: Array<{ key?: string; fieldName?: string }>,
-): string {
-  const taken = new Set(entries.map((entry) => entry.key ?? entry.fieldName))
-  if (!taken.has(baseKey)) return baseKey
-  let suffix = entries.length
-  while (taken.has(`${baseKey}#${suffix}`)) suffix++
-  return `${baseKey}#${suffix}`
-}
-
-/** Check if a value is a nested plain object in a select (not an IR expression node) */
 function isNestedSelectObject(value: any): value is Record<string, any> {
   return (
     value != null &&
@@ -2257,150 +1604,56 @@ function assertNoNestedIncludes(
   }
 }
 
-/**
- * Replaces the IncludesSubquery at `path` inside a select value, through
- * nested objects and conditional branches, with a null Value placeholder, so
- * processSelect() never sees it. Unchanged values retain their identity, so
- * each level rebuilds only the objects that changed.
- */
-function replaceIncludesInSelectValue(value: any, path: Array<string>): any {
-  if (path.length === 0 && value instanceof IncludesSubquery)
-    return new ValClass(null)
-  if (value instanceof ConditionalSelect) {
-    const branches = value.branches.map((branch) => {
-      const next = replaceIncludesInSelectValue(branch.value, path)
-      return Object.is(next, branch.value) ? branch : { ...branch, value: next }
-    })
-    const defaultValue =
-      value.defaultValue === undefined
-        ? undefined
-        : replaceIncludesInSelectValue(value.defaultValue, path)
-    return branches.some((branch, index) => branch !== value.branches[index]) ||
-      !Object.is(defaultValue, value.defaultValue)
-      ? new ConditionalSelect(branches, defaultValue)
-      : value
+function visitSelectIncludes(
+  select: Record<string, any>,
+  onInclude: (subquery: IncludesSubquery, path: string) => void,
+): void {
+  const visit = (value: any, path: string): void => {
+    if (value instanceof IncludesSubquery) {
+      onInclude(value, path)
+      return
+    }
+    if (value instanceof ConditionalSelect) {
+      for (const branch of value.branches) visit(branch.value, path)
+      if (value.defaultValue !== undefined) visit(value.defaultValue, path)
+      return
+    }
+    if (isNestedSelectObject(value)) {
+      for (const [key, child] of Object.entries(value)) {
+        if (!key.startsWith(`__SPREAD_SENTINEL__`))
+          visit(child, `${path}.${key}`)
+      }
+    }
   }
-  if (path.length === 0 || !isNestedSelectObject(value)) return value
-  const [head, ...rest] = path
-  const child = value[head!]
-  const next = replaceIncludesInSelectValue(child, rest)
-  return Object.is(next, child) ? value : { ...value, [head!]: next }
+  for (const [key, value] of Object.entries(select)) {
+    if (key.startsWith(`__SPREAD_SENTINEL__`)) continue
+    if (isNestedSelectObject(value)) assertNoNestedIncludes(value, key)
+    else visit(value, key)
+  }
 }
 
 /**
- * Gets a nested value from an object by path segments.
- * For v1 with single-level correlation fields (e.g., `projectId`), it's just `obj[path[0]]`.
+ * Checks whether a SELECT object contains any IncludesSubquery (validating
+ * plain nested objects and hand-built IR runtimes), returning the first valid
+ * IncludesRuntime so queries without includes never load the includes compiler.
  */
-function getNestedValue(obj: any, path: Array<string>): any {
-  let value = obj
-  for (const segment of path) {
-    if (value == null) return value
-    value = value[segment]
-  }
-  return value
-}
-
-type IncludeRouting = {
-  active: boolean
-  correlationKey: unknown
-  parentContext: Record<string, any> | null
+function findSelectIncludesRuntime(
+  select: Record<string, any>,
+): IncludesRuntime | undefined {
+  let found: IncludesRuntime | undefined
+  visitSelectIncludes(select, (value, path) => {
+    const runtime = value.runtime as Partial<IncludesRuntime> | undefined
+    if (
+      typeof runtime?.materializeCompilation !== `function` ||
+      typeof runtime.compiler?.compileIncludesStage !== `function`
+    )
+      throw new IncludeOperatorRequiredError(path)
+    found ??= value.runtime
+  })
+  return found
 }
 
 /** Only the query's own top-K answers setWindow; subqueries never do. */
 const ignoreWindow = () => {}
 
-/** Rows a windowed query or a findOne shows, with their fractional index. */
-type WindowRows = IStreamBuilder<KeyValue<unknown, [NamespacedRow, string]>>
-
-/** The include route a compiled value's routing tag holds for one field. */
-function readRouteTag(
-  value: unknown,
-  fieldName: string,
-): IncludeRouting | undefined {
-  const tag = (
-    value as { [INCLUDES_ROUTING]?: Record<string, IncludeRouting> } | undefined
-  )?.[INCLUDES_ROUTING]
-  return tag?.[fieldName]
-}
-
-/** The route a top-K result row's select tagged; a missing tag is an invariant. */
-function windowRoute(row: NamespacedRow, fieldName: string): IncludeRouting {
-  const routing = readRouteTag(row.$selected, fieldName)
-  if (!routing)
-    throw new Error(
-      devBuild() && process.env.NODE_ENV !== `production`
-        ? `A windowed or findOne result row has no include route`
-        : codedMessage(243),
-    )
-  return routing
-}
-
-/**
- * Compiles a select-branch guard set once and resolves the include route only
- * for rows whose guards hold. Every other row is routed as inactive.
- */
-function compileGuardedRouting(
-  guards: Array<ConditionalSelectGuard>,
-  resolve: (nsRow: any) => IncludeRouting | undefined,
-): (nsRow: any) => IncludeRouting {
-  const compiledGuards = guards.map((guard) => ({
-    condition: compileExpression(guard.condition),
-    expected: guard.expected,
-  }))
-  return (nsRow) => {
-    const active = compiledGuards.every(
-      (guard) =>
-        isCaseWhenConditionTrue(guard.condition(nsRow)) === guard.expected,
-    )
-    return (
-      (active ? resolve(nsRow) : undefined) ?? {
-        active: false,
-        correlationKey: null,
-        parentContext: null,
-      }
-    )
-  }
-}
-
 export type CompileQueryFn = typeof compileQuery
-
-function getStaticDemandKeys(query: QueryIR, ref: PropRef): Set<unknown> {
-  const constraints: Array<Set<unknown>> = []
-  const visit = (expression: BasicExpression): void => {
-    if (expression.type !== `func`) return
-    if (expression.name === `and`) {
-      expression.args.forEach(visit)
-      return
-    }
-    if (expression.name !== `eq` && expression.name !== `in`) return
-
-    const [left, right] = expression.args
-    const value =
-      left?.type === `ref` &&
-      pathsEqual(left.path, ref.path) &&
-      right instanceof ValClass
-        ? right.value
-        : right?.type === `ref` &&
-            pathsEqual(right.path, ref.path) &&
-            left instanceof ValClass
-          ? left.value
-          : undefined
-    if (value === undefined) return
-    constraints.push(new Set(Array.isArray(value) ? value : [value]))
-  }
-
-  query.where?.forEach((where) => visit(getWhereExpression(where)))
-  if (constraints.length === 0) return new Set()
-  return new Set(
-    [...constraints[0]!].filter((value) =>
-      constraints.slice(1).every((constraint) => constraint.has(value)),
-    ),
-  )
-}
-
-function pathsEqual(left: Array<string>, right: Array<string>): boolean {
-  return (
-    left.length === right.length &&
-    left.every((segment, index) => segment === right[index])
-  )
-}

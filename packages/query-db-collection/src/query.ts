@@ -23,6 +23,7 @@ import {
   QueryClientRequiredError,
   QueryFnRequiredError,
   QueryKeyRequiredError,
+  devBuild,
 } from './errors'
 import { createWriteUtils } from './manual-sync'
 import { runCleanupWithLocalTeardown } from './cleanup'
@@ -792,16 +793,18 @@ export function queryCollectionOptions(
    * must start with baseKey for stale cache updates to work correctly.
    */
   const validateQueryKeyPrefix = (key: QueryKey): void => {
-    if (typeof queryKey !== `function`) return
-    const isValidPrefix =
-      key.length >= baseKey.length &&
-      baseKey.every((segment, i) => deepEquals(segment, key[i]))
-    if (!isValidPrefix) {
-      console.warn(
-        `[QueryCollection] queryKey function must return keys that extend the base key prefix. ` +
-          `Base: ${JSON.stringify(baseKey)}, Got: ${JSON.stringify(key)}. ` +
-          `This can cause stale cache issues.`,
-      )
+    if (devBuild() && process.env.NODE_ENV !== `production`) {
+      if (typeof queryKey !== `function`) return
+      const isValidPrefix =
+        key.length >= baseKey.length &&
+        baseKey.every((segment, i) => deepEquals(segment, key[i]))
+      if (!isValidPrefix) {
+        console.warn(
+          `[QueryCollection] queryKey function must return keys that extend the base key prefix. ` +
+            `Base: ${JSON.stringify(baseKey)}, Got: ${JSON.stringify(key)}. ` +
+            `This can cause stale cache issues.`,
+        )
+      }
     }
   }
 
@@ -2461,7 +2464,9 @@ export function queryCollectionOptions(
       if (!Array.isArray(newItemsArray)) {
         return {
           error: new InvalidQueryResultError(
-            `@tanstack/query-db-collection: ${source} must return an array of objects. Got: ${typeof newItemsArray} for queryKey ${JSON.stringify(resultQueryKey)}`,
+            devBuild() && process.env.NODE_ENV !== `production`
+              ? `@tanstack/query-db-collection: ${source} must return an array of objects. Got: ${typeof newItemsArray} for queryKey ${JSON.stringify(resultQueryKey)}`
+              : `InvalidQueryResultError`,
           ),
         }
       }
@@ -2475,7 +2480,9 @@ export function queryCollectionOptions(
           invalidItem === null ? `null` : typeof invalidItem
         return {
           error: new InvalidQueryResultError(
-            `@tanstack/query-db-collection: ${source} must return an array of objects. Invalid item at index ${invalidItemIndex}: ${invalidItemDescription} for queryKey ${JSON.stringify(resultQueryKey)}`,
+            devBuild() && process.env.NODE_ENV !== `production`
+              ? `@tanstack/query-db-collection: ${source} must return an array of objects. Invalid item at index ${invalidItemIndex}: ${invalidItemDescription} for queryKey ${JSON.stringify(resultQueryKey)}`
+              : `InvalidQueryResultError(${invalidItemIndex})`,
           ),
         }
       }
@@ -2986,7 +2993,9 @@ export function queryCollectionOptions(
           failedResultApplications.set(hashedQueryKey, error)
           bumpErrorRevision(hashedQueryKey)
           console.error(
-            `[QueryCollection] Error applying query ${String(hashToQueryKey.get(hashedQueryKey))}:`,
+            devBuild() && process.env.NODE_ENV !== `production`
+              ? `[QueryCollection] Error applying query ${String(hashToQueryKey.get(hashedQueryKey))}:`
+              : `QueryCollection`,
             error,
           )
           if (!failBeforeReady(error)) reportFailing(hashedQueryKey, error)
@@ -3356,7 +3365,9 @@ export function queryCollectionOptions(
           }
 
           console.error(
-            `[QueryCollection] Error observing query ${String(queryKey)}:`,
+            devBuild() && process.env.NODE_ENV !== `production`
+              ? `[QueryCollection] Error observing query ${String(queryKey)}:`
+              : `QueryCollection`,
             result.error,
           )
 

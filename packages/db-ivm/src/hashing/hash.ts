@@ -1,3 +1,4 @@
+import { devBuild } from '../dev.js'
 import { MurmurHashStream, getSymbolIdentity, randomHash } from './murmur.js'
 import { isTemporal } from './temporal.js'
 import type { Hasher } from './murmur.js'
@@ -55,7 +56,9 @@ export function hash(input: any): number {
 function hashObject(input: object, context: HashContext): number {
   if (context.activeObjects.size >= MAX_STRUCTURAL_HASH_DEPTH) {
     throw new RangeError(
-      `Value is too complex to hash safely: structural depth`,
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `Value is too complex to hash safely: structural depth`
+        : `Hash depth`,
     )
   }
 
@@ -149,7 +152,11 @@ function updateHasher(
   context?: HashContext,
 ): void {
   if (context && ++context.work > MAX_STRUCTURAL_HASH_WORK) {
-    throw new RangeError(`Value is too complex to hash safely: structural work`)
+    throw new RangeError(
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `Value is too complex to hash safely: structural work`
+        : `Hash work`,
+    )
   }
   if (input === null) {
     hasher.update(NULL)
@@ -193,7 +200,11 @@ function getCachedHash(input: object, context?: HashContext): number {
 
   if (context) {
     if (context.activeObjects.has(input)) {
-      throw new TypeError(`Cannot hash cyclic structural values`)
+      throw new TypeError(
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Cannot hash cyclic structural values`
+          : `Cyclic hash`,
+      )
     }
     return hashObject(input, context)
   }

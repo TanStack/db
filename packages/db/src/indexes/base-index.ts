@@ -11,6 +11,20 @@ import {
   normalizeValue,
 } from '../utils/comparison.js'
 import { codedMessage, codedWarning, devBuild } from '../error-message.js'
+import {
+  findIndexForField,
+  optimizeExpressionWithIndexes,
+} from '../utils/index-optimization.js'
+import {
+  ensureIndexForExpression,
+  ensureIndexForField,
+} from './auto-index.js'
+import {
+  cloneCollectionIndexMetadata,
+  createCollectionIndexMetadata,
+} from './index-metadata.js'
+import { INDEX_RUNTIME, builtInIndexResolverNames } from './index-runtime.js'
+import type { IndexRuntime } from './index-runtime.js'
 import type { CompiledSingleRowExpression } from '../query/compiler/evaluators.js'
 import type { RangeQueryOptions } from './btree-index.js'
 import type { CompareOptions } from '../query/builder/types.js'
@@ -45,7 +59,16 @@ export const IndexOperation = comparisonFunctions
 
 export { indexableOperations } from '../query/builder/functions.js'
 
-export const builtInIndexResolverNames = new WeakMap<object, string>()
+export { builtInIndexResolverNames }
+
+const baseIndexRuntime: IndexRuntime = {
+  findIndexForField,
+  optimizeExpressionWithIndexes,
+  ensureIndexForField,
+  ensureIndexForExpression,
+  createCollectionIndexMetadata,
+  cloneCollectionIndexMetadata,
+}
 
 /**
  * Type for index operation values
@@ -137,6 +160,14 @@ export interface IndexInterface<
 export abstract class BaseIndex<
   TKey extends string | number = string | number,
 > implements IndexInterface<TKey> {
+  static get [INDEX_RUNTIME](): IndexRuntime {
+    return baseIndexRuntime
+  }
+
+  get [INDEX_RUNTIME](): IndexRuntime {
+    return baseIndexRuntime
+  }
+
   public readonly id: number
   public readonly name?: string
   public readonly expression: BasicExpression

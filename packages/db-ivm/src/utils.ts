@@ -1,3 +1,4 @@
+import { devBuild } from './dev.js'
 import { isTemporal } from './hashing/temporal.js'
 
 // JS engines have various limits on how many args can be passed to a function
@@ -189,7 +190,9 @@ function toCanonicalValue(
     case `symbol`:
     case `function`:
       throw new TypeError(
-        `Cannot serialize ${typeof value} as a structural relation key`,
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Cannot serialize ${typeof value} as a structural relation key`
+          : `Unserializable key`,
       )
   }
 
@@ -267,7 +270,11 @@ function withAcyclicValue<T>(
   encode: () => T,
 ): T {
   if (ancestors.has(value)) {
-    throw new TypeError(`Cannot serialize a cyclic structural relation key`)
+    throw new TypeError(
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `Cannot serialize a cyclic structural relation key`
+        : `Cyclic key`,
+    )
   }
 
   ancestors.add(value)
