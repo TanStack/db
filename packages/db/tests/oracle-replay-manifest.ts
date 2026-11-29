@@ -1897,6 +1897,11 @@ const ownerGroups: ReadonlyArray<
   ],
   [`db/tests/query/compiler/evaluators-oracle.test.ts`, `evaluators`, `like`],
   [
+    `db/tests/db-client-hydration-authority-oracle.test.ts`,
+    `db-client-hydration`,
+    `held-metadata-authority`,
+  ],
+  [
     `db/tests/sync-metadata-session-oracle.property.test.ts`,
     `sync-metadata-session`,
     [
@@ -1917,12 +1922,12 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability sqlite-read-hold-durability sqlite-observed-peer-metadata sqlite-fresh-restore-before-repair`,
+    `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability sqlite-read-hold-durability sqlite-observed-peer-metadata sqlite-fresh-restore-before-repair sqlite-coordinator-inline-metadata`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-recovery-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-recovery-schedules`,
+    `sqlite-recovery-schedules sqlite-notice-across-restart sqlite-baseline-acceptance sqlite-reload-object-authority`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-missing-row-oracle.test.ts`,

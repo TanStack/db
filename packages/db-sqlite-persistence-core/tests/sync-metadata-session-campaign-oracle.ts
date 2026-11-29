@@ -643,7 +643,8 @@ export function registerPeerMetadataObservationProperty({
       bases: 1,
       fixed: [
         {
-          name: `#2493 CI replay: unknown reload, row-only notice, bare seed, named notice`,
+          // This history failed in CI on https://github.com/TanStack/db/pull/2493.
+          name: `an unrelated named notice preserves a bare seed after an observed reload`,
           history: { narrow: false, earlierSeed: false },
         },
       ],

@@ -14,7 +14,11 @@ import {
   toTransportedLoadSubsetOptions,
 } from './remote-subset-wire'
 import { unloadRemoteSubsetOwner } from './remote-subset-owner'
-import { eagerStorageTarget, managedStorageTarget } from './persisted'
+import {
+  eagerStorageTarget,
+  getPersistedTxRowMetadataMutations,
+  managedStorageTarget,
+} from './persisted'
 import type { LoadSubsetOptions } from '@tanstack/db'
 import type { IndeterminateCommitRequestType } from './errors'
 import type { TransportedLoadSubsetOptions } from './remote-subset-wire'
@@ -2351,7 +2355,7 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
             deletedKeys: tx.mutations
               .filter((mutation) => mutation.type === `delete`)
               .map((mutation) => mutation.key),
-            rowMetadataMutations: tx.rowMetadataMutations ?? [],
+            rowMetadataMutations: getPersistedTxRowMetadataMutations(tx),
             collectionMetadataMutations: tx.collectionMetadataMutations,
           }
     const committed: ProtocolEnvelope<TxCommitted> = {

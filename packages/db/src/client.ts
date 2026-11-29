@@ -392,7 +392,10 @@ function createAdapterAuthorityLookups<TKey extends string | number>(
       if (!transaction.preserveHydrationSeedKeys?.has(operation.key as TKey))
         rowKeys.add(operation.key as TKey)
     for (const key of transaction.rowMetadataWrites.keys())
-      if (!transaction.preserveHydrationSeedKeys?.has(key))
+      if (!(
+        transaction.preserveHydrationMetadata?.get(key) ??
+        transaction.preserveHydrationSeedKeys?.has(key)
+      ))
         metadataKeys.add(key)
   }
   return {

@@ -1,6 +1,9 @@
+import { isDeepStrictEqual } from 'node:util'
+import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import { DbClient, collectionOptions } from '../src'
 import { oracleProperty } from './oracle-config'
+import { pass, violation } from './oracle-property'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -502,4 +505,200 @@ describe(`DbClient hydration interleaving oracle`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+/**
+ * A held sync transaction still counts as accepted work (glossary). D5 lets
+ * the next seed replace earlier seed metadata while keeping a source's
+ * accepted metadata. The source getter sees the accepted write before
+ * `dehydrate()` sees the settled publication.
+ */
+type HeldMetadataHistory = {
+  first: `seed` | `source`
+  latest: `with metadata` | `bare`
+  value: number
+}
+const heldMetadataState = ({
+  first,
+  latest,
+}: Omit<HeldMetadataHistory, `value`>) =>
+  `held ${first} before ${latest === `bare` ? `a bare seed` : `a seed with metadata`}`
+const heldMetadataCases = ([`seed`, `source`] as const).flatMap((first) =>
+  ([`with metadata`, `bare`] as const).map((latest) => ({ first, latest })),
+)
+const heldMetadataLaw = `held source and seed metadata keep their separate authority`
+
+function expectedTarget(history: ReadonlyArray<HistoryAction>) {
+  const expected = referenceRows(initialRows, history, `partial`).find(
+    (row) => row.id === target,
+  )
+  return expected && { ...expected, row: rowData(expected.row) }
+}
+
+oracleProperty<
+  HeldMetadataHistory,
+  ReadonlyArray<unknown>,
+  {
+    history: HeldMetadataHistory
+    actions: readonly [
+      HistoryAction,
+      Extract<HistoryAction, { kind: `hydrate` }>,
+    ]
+  }
+>({
+  id: `db-client-hydration.held-metadata-authority`,
+  law: {
+    statement: `A hydration chunk respects a source metadata write accepted behind a hold. Earlier seed metadata remains replaceable, including by a bare seed.`,
+    authority: `Decision D5 in the sync metadata session record and the glossary's accepted sync transaction contract.`,
+    limits: `One observed preloaded row, one optimistic insert on another key, a held source metadata write or hydration seed, and a later hydration seed.`,
+  },
+  owns: [`src/client.ts#createAdapterAuthorityLookups`],
+  histories: {
+    arbitrary: fc.record({
+      first: fc.constantFrom(`seed` as const, `source` as const),
+      latest: fc.constantFrom(`with metadata` as const, `bare` as const),
+      value: fc.integer({ min: -20, max: 20 }),
+    }),
+    fixedSeeds: [2_220_051],
+    runs: 8,
+    states: heldMetadataCases.map(heldMetadataState),
+    constructed: heldMetadataCases.map((entry) => ({
+      name: heldMetadataState(entry),
+      enters: [heldMetadataState(entry)],
+      build: ({ value }) => ({ ...entry, value }),
+    })),
+  },
+  resolve: (history) => {
+    const metadata = { source: `first-${history.value}` }
+    return {
+      history,
+      actions: [
+        history.first === `source`
+          ? { kind: `adapter`, op: `metadata`, metadata }
+          : {
+              kind: `hydrate`,
+              rows: [{ value: { id: target, name: `first` }, metadata }],
+            },
+        {
+          kind: `hydrate`,
+          rows: [
+            {
+              value: { id: target, name: `latest` },
+              ...(history.latest === `with metadata`
+                ? { metadata: { source: `latest-${history.value}` } }
+                : {}),
+            },
+          ],
+        },
+      ],
+    }
+  },
+  model: ({ actions }) => [
+    {
+      applied: expectedTarget([]),
+      acceptedMetadata: expectedTarget([actions[0]])?.metadata,
+    },
+    undefined,
+    expectedTarget(actions),
+  ],
+  driver: async ({ history, actions: [first, latest] }, observe) => {
+    let sync!: SyncActions
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const client = new DbClient()
+    const descriptor = collectionOptions<Row, string>({
+      id: `held-metadata-authority`,
+      getKey: (row) => row.id,
+      sync: {
+        sync: (actions) => {
+          sync = actions
+          actions.markReady()
+        },
+      },
+      onInsert: () => held,
+    })
+    const collection = client.collection(descriptor, {
+      initialData: initialRows.map(({ value }) => value),
+    })
+    const hydrate = (chunk: Extract<HistoryAction, { kind: `hydrate` }>) =>
+      client.applyCollectionChunk({
+        collectionId: descriptor.id,
+        rows: chunk.rows.map(({ value, metadata }) => ({
+          key: value.id,
+          value,
+          metadata,
+        })),
+      })
+    const appliedTarget = () =>
+      dehydratedRows(client, descriptor.id).find((row) => row.id === target)
+
+    try {
+      await collection.preload()
+      const mutation = collection.insert({
+        id: `local`,
+        name: `hold publication`,
+      })
+      const receipt =
+        first.kind === `adapter`
+          ? applyAdapterAction(sync, first)
+          : hydrate(first)
+      observe(`while the first write is held`, {
+        applied: appliedTarget(),
+        acceptedMetadata: sync.metadata?.row.get(target),
+      })
+      let hydrationError: string | undefined
+      try {
+        hydrate(latest)
+      } catch (error) {
+        hydrationError = error instanceof Error ? error.name : String(error)
+      }
+      observe(`latest seed result`, hydrationError)
+      release()
+      await mutation.when(`settled`)
+      await receipt
+      observe(`settled target`, appliedTarget())
+      observe(`reached history`, heldMetadataState(history))
+    } finally {
+      release()
+      await client.cleanup()
+    }
+  },
+  check: (_plan, trace, expected) => {
+    const actual = trace
+      .filter(({ checkpoint }) => checkpoint !== `reached history`)
+      .map(({ value }) => value)
+    return isDeepStrictEqual(actual, expected)
+      ? pass
+      : violation(
+          `held and settled metadata`,
+          `hydration changed accepted metadata authority`,
+          heldMetadataLaw,
+          { actual, expected },
+        )
+  },
+  reached: (_plan, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `reached history` ? [value as string] : [],
+    ),
+  calibrations: [
+    {
+      name: `rejects a seed overriding held source metadata`,
+      law: heldMetadataLaw,
+      history: { constructed: `held source before a seed with metadata` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `settled target`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as ObservedRow),
+                  metadata: { source: `unexpected seed` },
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

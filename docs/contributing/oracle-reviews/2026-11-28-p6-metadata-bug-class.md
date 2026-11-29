@@ -480,3 +480,101 @@ metadata, or no seed. These actions leave the durable baseline intact.
   supplies no rows. The check judges a public restore between authored
   source transactions. It permits different internal SQL operations
   and covers this bounded read-hold history.
+
+### Review of `6483d37b1`
+
+The review identified four production defects. Its retired-demand example
+also exposed the opposite defect under active demand. Native SQLite probes
+found two further ways earlier authority hid a fresh recovery read. The
+repairs preserve the existing decisions about source reads and hydration.
+
+| Law and authority | Constructed reach in fixed and random campaigns | RED and passing control | Source mutant |
+| --- | --- | --- | --- |
+| An accepted recovery supplies the cached or newly observed durable metadata with the row. A rejected commit leaves neither object behind. D4, D9, D15, D18, D21. | `sqlite-baseline-acceptance`, seed `2220049`. Eight histories vary cached data, an unnamed peer reload, prior truncate, prior named set or clear, a deleted bare seed, a new durable clear, and cancellation. Each construction reached five histories per campaign. | `6483d37b1` lost the new metadata or left cached metadata after rejection. The ordinary cached recovery passed. With atomic recovery present, the prior named set and clear and the deleted bare seed still hid fresh durable metadata until the wrapper recognized the later unnamed peer observation. An older named value also hid a fresh durable clear. | An early standalone metadata commit fails the rejected-commit cut. Skipping metadata after unknown writes fails the accepted recovery cut. Preserving an old set or clear across a newer unknown observation fails the same cut. |
+| An unnamed reload can establish authority for changed metadata while unchanged row data remains a seed. D4, D5, D9, D15, D18. | `sqlite-reload-object-authority`, seed `2220050`. Eight states cross active and retired demand, unchanged and changed whole rows, and a later source insert or hydration seed. Each construction reached five histories per campaign. | The active read treated a metadata-only change as a row write. Retired demand and genuinely changed rows passed. | Promoting the row on a metadata difference breaks a later insert or hydration seed. Preserving metadata with the row seed lets a later hydration seed replace the peer's metadata. |
+| Cleanup ends that sync run's authority. A delayed old notice cannot change the next run's hydration result. Glossary, D4, D9, D15. | `sqlite-notice-across-restart`, seed `2220047`. Both restart schedules reached five constructed histories per campaign. | A full reload delayed before SQLite scope entry and resumed after restart made the next run reject a valid seed. Finishing the old notice before cleanup passed. | Removing the old-generation guard causes the new run to reject the seed. |
+| A coordinator notification and a replay delta carry committed metadata, including the inline `PersistedTx` form. D9, D11, D18 and the persisted transaction contract. | `sqlite-coordinator-inline-metadata`, seed `2220048`. The histories include row-only, inline set and clear, an empty explicit list, explicit override and a later row delete. | SQLite stored the inline metadata. The receiving source kept the previous value and `pullSince` omitted the update. Row-only and explicit override controls passed. | Removing inline projection from the notice or the replay delta independently fails its own comparison. |
+
+Run the native evidence with `pnpm --filter @tanstack/db-sqlite-persistence-core exec vitest run tests/sync-metadata-recovery-oracle.test.ts tests/sync-metadata-session-sqlite-oracle.test.ts --coverage.enabled=false --maxWorkers=2`.
+The checks observe source reads, accepted rows, settled receipts, persisted
+metadata, and replay payloads. The rejection probe also observed that the
+recovered row never reached a public change subscriber. Internal SQL writes
+within a commit can vary as long as these observable results hold.
+
+The native and driver suites passed 217 tests, and the core session,
+hydration authority and composition suites passed 206. The native fixture
+scopes its broadcast channel by worker thread as well as process. A direct
+probe with the earlier channel name received a message from an unrelated
+worker. The two native oracle files passed 195 tests with the threads pool
+after isolating the channel names.
+
+Rebuild `@tanstack/db` before running the SQLite gap check after a core edit.
+The gap runner reads the workspace dependency's built export. Its earlier
+baseline loaded the old hydrated-metadata authority code, while plain Vitest
+loaded the changed source. After rebuilding, both oracle files passed their
+baseline and rejected all three selected mutants at seed `2220047`. The
+first broad scan was stopped during baseline. The full mutation inventory
+for the changed functions remains open.
+
+The skipped-snapshot probe admitted a hydration seed while the reload awaited
+collection metadata. It issued no row snapshot and kept the row and its
+metadata. The unchanged-row comparison in the session model already predicted
+the retired-demand result. The missing history was a metadata change with an
+identical whole row on the active path. The separate model above judges the
+two objects from their observed values. The full reload still enumerates
+accepted rows and can read the entire store. The review established this cost
+without establishing a work bound. The native histories do not cover Chromium
+OPFS, Electron IPC, or arbitrary peer interleavings.
+
+### Changed-function sweep follow-up
+
+The fixed-seed `persisted-peers` campaign reproduced a source-authority
+regression after 115 histories at seed `2220018`. A named peer write
+supplied the same value as a held seed. The next hydration seed replaced
+that source row. D11 gives the named write authority even when the values
+agree. D15 leaves an equal row open to hydration when a reload carries
+unknown authorship. Active replacement and retired-demand validation now
+apply that distinction. The original generated history also remains as a
+fixed regression in the controlled campaign.
+
+- **Reach.** `sqlite-reload-object-authority` crosses active and retired
+  demand, named row writes and unknown reloads, equal and changed rows, and
+  three follow-ups. They are an equal source insert, a late hydration seed,
+  and a hydration seed while the reload is held. All 24 constructions reach
+  five times per campaign. The named history first establishes the peer
+  position, then sends a supported raw `PersistedTx` with a row operation.
+  An equal source re-insert can persist metadata alone, which would miss
+  this antecedent.
+- **RED and GREEN.** The controlled witness failed at settlement because
+  row 2 carried a later seed's fields. Native SQLite reproduced the loss of
+  peer metadata on re-insert under active and retired demand. The repaired
+  controlled generated unit passed. The native recovery and typed-reopen
+  files passed all 180 tests. The independent expected type records in the
+  reopen oracle now cover each inline metadata mutation in replay, while
+  retaining the explicit metadata on its own key.
+- **Held checkpoint.** The source's metadata getter sees accepted peer work.
+  `DbClient.dehydrate()` still exports the applied cache. After the hold
+  releases, the late seed may supply the row if the reload left that object
+  unclaimed. The peer's changed metadata survives in either case. Removing
+  the pending metadata authority override let that seed replace the peer's
+  metadata, which the native oracle rejected.
+- **Core checkpoint.** `db-client-hydration.held-metadata-authority` covers
+  a held source write or seed followed by a bare or metadata-bearing seed.
+  The D5 reference fold judges the accepted metadata and the applied row.
+  The four states reach five constructed histories per campaign. The new
+  histories reject five lookup mutants that both the earlier core cases and
+  native recovery cases accepted, including one that gives a held seed the
+  same authority as a source write.
+- **Recovery checkpoint.** Cleanup in the row-key callback rejects the
+  source receipt with `AbortError` and leaves recovery metadata absent. An
+  explicit source set or clear beats the recovered metadata. A late seed
+  can replace recovered cache metadata or unchanged absence. It keeps a
+  changed value supplied by an unresolved peer read. Direct source mutants
+  for these rules fail the appropriate constructions. The installed runner
+  rejected five corresponding operator mutants at seed `2220047`, with all
+  118 tests in its recovery-file baseline passing.
+- **Limits.** The public witnesses observe core and Node SQLite paths. The
+  threaded and isolated-fork core sweeps both report `Digest already called`
+  in four oracle files without a mutant active. That baseline failure and
+  the scoped sweep status belong in the mutation evidence, apart from the
+  passing product witnesses.

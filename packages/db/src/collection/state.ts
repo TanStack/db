@@ -78,6 +78,8 @@ interface PendingSyncedTransaction<
    * read's seed rows.
    */
   preserveHydrationSeedKeys?: ReadonlySet<TKey>
+  /** Per-key seed preservation for metadata when its authority differs. */
+  preserveHydrationMetadata?: Map<TKey, boolean>
   /**
    * Set on a truncate that keeps `preserveHydrationSeedKeys`: a schema reset
    * on demand truncates the source's state of every other key (decision 20).
@@ -98,6 +100,7 @@ export type StagedSyncTransaction<TKey extends string | number> = {
   operations: ReadonlyArray<{ key: unknown }>
   rowMetadataWrites: ReadonlyMap<TKey, unknown>
   preserveHydrationSeedKeys?: ReadonlySet<TKey>
+  preserveHydrationMetadata?: ReadonlyMap<TKey, boolean>
   sourceTruncate?: boolean
 }
 
@@ -1348,7 +1351,10 @@ export class CollectionStateManager<
 
         for (const [key, metadataWrite] of transaction.rowMetadataWrites) {
           if (
-            !transaction.preserveHydrationSeedKeys?.has(key) &&
+            !(
+              transaction.preserveHydrationMetadata?.get(key) ??
+              transaction.preserveHydrationSeedKeys?.has(key)
+            ) &&
             !this.appliedAdapterKeys?.has(key)
           )
             this.appliedAdapterKeys?.set(key, false)

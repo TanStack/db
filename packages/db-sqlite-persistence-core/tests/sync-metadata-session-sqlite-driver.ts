@@ -24,6 +24,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { threadId } from 'node:worker_threads'
 import { DbClient, collectionOptions, whenSyncAccepted } from '@tanstack/db'
 import { BrowserCollectionCoordinator } from '../../browser-db-sqlite-persistence/src/browser-coordinator'
 import {
@@ -48,7 +49,7 @@ import type {
   RecoveryPhase,
 } from '../../db/tests/sync-metadata-recovery-oracle'
 import type { SyncConfig } from '@tanstack/db'
-import type { HydrationPersistenceAdapter } from '../src'
+import type { HydrationPersistenceAdapter, PersistedTx } from '../src'
 import type {
   ReceiptState,
   SessionAction,
@@ -59,6 +60,16 @@ type Row = { id: number; v: unknown }
 type Actions = Parameters<SyncConfig<Row, number>[`sync`]>[0]
 const collectionId = `metadata-items`
 let run = 0
+
+type RestartableRecoveryDriver = RecoveryDriver & {
+  restartSource: () => Promise<void>
+  restoreDemand: () => Promise<void>
+  retireDemand: () => void
+  restoredRow: () => unknown
+  writeThroughPeerCoordinator: (
+    writes: Pick<PersistedTx, `mutations` | `rowMetadataMutations`>,
+  ) => Promise<PersistedTx[`rowMetadataMutations`]>
+}
 
 /**
  * Supplies the shared model with two SQLite-backed Collections and real
@@ -71,8 +82,13 @@ export async function createSQLiteDriver(
     databasePath?: string
     preloadDemand?: boolean
     beforeMetadataTraceRead?: (scoped: boolean) => void
+    beforeHydrationScope?: () => Promise<void>
+    beforeRowKeyLookup?: (row: Row) => void
+    sourceCommitController?: () => AbortController
+    onReceiptRejection?: (error: unknown) => void
+    recordRecoveryInputs?: boolean
   } = {},
-): Promise<RecoveryDriver> {
+): Promise<RestartableRecoveryDriver> {
   const preloadDemand = options.preloadDemand !== false
   const database = new DatabaseSync(options.databasePath ?? `:memory:`)
   const { driver, drained, dispose } = createMetadataSQLiteDriver(database)
@@ -100,7 +116,8 @@ export async function createSQLiteDriver(
     mutations: [{ type: `insert`, key: 1, value: cachedRow }],
     rowMetadataMutations: [{ type: `set`, key: 1, value: cachedMetadata }],
   })
-  const dbName = `sync-metadata-receiving-${process.pid}-${run++}`
+  // Vitest workers share a PID and can receive each other's broadcasts.
+  const dbName = `sync-metadata-receiving-${process.pid}-${threadId}-${run++}`
   const coordinators = adapters.map(
     (adapter) => new BrowserCollectionCoordinator({ dbName, adapter }),
   )
@@ -129,11 +146,12 @@ export async function createSQLiteDriver(
   coordinators[0]!.pullSince = async (...args) => {
     const response = await pullSince(...args)
     if (response.ok && (response.requiresFullReload || !response.deltas)) {
-      recorder.delivered({
-        type: `unknown-storage-observation`,
-        fromRowVersion: args[1],
-        latestRowVersion: response.latestRowVersion,
-      })
+      if (options.recordRecoveryInputs !== false)
+        recorder.delivered({
+          type: `unknown-storage-observation`,
+          fromRowVersion: args[1],
+          latestRowVersion: response.latestRowVersion,
+        })
       await boundary(`response`)
     }
     return response
@@ -173,7 +191,7 @@ export async function createSQLiteDriver(
     )
   }
   const hydrate = adapters[0]!.runInHydrationScope.bind(adapters[0])
-  adapters[0]!.runInHydrationScope = (task) =>
+  const runHydrate: typeof hydrate = (task) =>
     hydrate(async (adapter) =>
       recorder.hydrate(async (read) => {
         const recovery = recorder.pendingCount() > 0
@@ -212,6 +230,12 @@ export async function createSQLiteDriver(
         return task(scoped)
       }),
     )
+  adapters[0]!.runInHydrationScope = options.beforeHydrationScope
+    ? async (task) => {
+        await options.beforeHydrationScope!()
+        return runHydrate(task)
+      }
+    : runHydrate
   const pendingEnsures = new Set<Promise<unknown>>()
   for (const coordinator of coordinators) {
     const request = coordinator.requestEnsureRemoteSubset.bind(coordinator)
@@ -336,7 +360,10 @@ export async function createSQLiteDriver(
       collectionOptions(
         persistedCollectionOptions<Row, number>({
           id,
-          getKey: (row) => row.id,
+          getKey: (row) => {
+            options.beforeRowKeyLookup?.(row)
+            return row.id
+          },
           ...(productionPath.onDemand
             ? { syncMode: `on-demand` as const }
             : {}),
@@ -380,6 +407,7 @@ export async function createSQLiteDriver(
   const sync = actions[0]!
   const metadata = sync.metadata!
   const collection = collections[0]!
+  let nextDirectPeerTx = 0
   const receipts: Array<Promise<void>> = []
   const receiptStates: Array<ReceiptState> = []
   const rejections: Array<string> = []
@@ -471,6 +499,46 @@ export async function createSQLiteDriver(
       recorder.discard()
       await stopped
     },
+    restartSource: async () => {
+      await collection.cleanup()
+      recorder.discard()
+      collection.startSyncImmediate()
+    },
+    restoreDemand: async () => {
+      await collection._sync.loadSubset(demands[0]!)
+    },
+    retireDemand: () => collection._sync.unloadSubset(demands[0]!),
+    restoredRow: () =>
+      clients[0]!
+        .dehydrate()
+        .collections.find((chunk) => chunk.collectionId === collectionId)
+        ?.rows.find((row) => row.key === 1),
+    writeThroughPeerCoordinator: async (writes) => {
+      const before = notices.length
+      const { latestRowVersion } = await adapters[0]!.loadResumeSnapshot(
+        target,
+        { includeRows: false },
+      )
+      const txId = `direct-peer-write-${++nextDirectPeerTx}`
+      const result = await coordinators[1]!.requestApplyCommittedTx(storageId, {
+        txId,
+        term: 1,
+        seq: 1,
+        rowVersion: 1,
+        cacheGenerationClaimId: seedClaim?.claimId,
+        ...writes,
+      })
+      if (!result.ok)
+        throw new Error(
+          `the peer coordinator rejected its write: ${result.code}`,
+        )
+      await awaitNotice(before, false, txId)
+      await quiesce()
+      const replay = await adapters[0]!.pullSince(target, latestRowVersion)
+      if (replay.requiresFullReload) return undefined
+      return replay.deltas.find((delta) => delta.txId === txId)
+        ?.rowMetadataMutations
+    },
     consumerCheckpoint: `final`,
     begin: () => {
       sync.begin()
@@ -480,7 +548,8 @@ export async function createSQLiteDriver(
       const noticeStart = notices.length
       const transactionStart = sourceTransactions.length
       const index = receiptStates.length
-      const controller = new AbortController()
+      const controller =
+        options.sourceCommitController?.() ?? new AbortController()
       if (activeReadRelease && depth === 1) readCommits.push(controller)
       const receipt = sync.commit(controller.signal)
       depth--
@@ -491,7 +560,8 @@ export async function createSQLiteDriver(
             () => {
               receiptStates[index] = `applied`
             },
-            () => {
+            (error: unknown) => {
+              options.onReceiptRejection?.(error)
               receiptStates[index] = `rejected`
             },
           ),

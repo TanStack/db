@@ -211,6 +211,23 @@ const sessionProductionPaths: Array<{
     // guards that repair.
     fixed: [
       {
+        name: `a named peer write of an unchanged row supersedes a held seed`,
+        history: [
+          { type: `seed`, key: 2, narrow: true, bare: true },
+          { type: `rowSet`, key: 1 },
+          { type: `begin` },
+          { type: `peer`, key: 1, notice: `row`, keepsValue: true },
+          { type: `begin` },
+          { type: `collectionSet`, key: `cursor` },
+          { type: `upsert`, key: 1, metadata: false },
+          { type: `peer`, key: 1, notice: `row`, keepsValue: true },
+          { type: `commit` },
+          { type: `begin` },
+          { type: `peer`, key: 2, notice: `row`, keepsValue: true },
+          { type: `seed`, key: 2, narrow: false, bare: true },
+        ],
+      },
+      {
         name: `#2317 P8 source-facing metadata witness`,
         history: [
           { type: `seed`, key: 2, narrow: false, bare: true },

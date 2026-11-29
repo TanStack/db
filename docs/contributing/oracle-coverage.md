@@ -5806,6 +5806,27 @@ and an earlier read that skipped a held row seed leaves its key unresolved.
 Both receivers cover partial, full, and on-demand paths. Each batch checks
 24 declared states and retains the CI history from PR #2493.
 
+The [follow-up review](oracle-reviews/2026-11-28-p6-metadata-bug-class.md#review-of-6483d37b1)
+adds four native SQLite witnesses. `sqlite-baseline-acceptance` compares
+accepted and rejected failed-read recoveries at source-read and durable cuts.
+`sqlite-reload-object-authority` checks that an unknown reload can update
+metadata without claiming an unchanged row under either active or retired
+demand. `sqlite-notice-across-restart` compares a fresh hydration seed in the
+new run with and without a delayed notice from the old run.
+`sqlite-coordinator-inline-metadata` compares a receiving source, persisted
+metadata and `pullSince` for both inline and explicit metadata writes. These
+histories use real Node SQLite and the real coordinator.
+
+The follow-up sweep extends the recovery witness through a cleanup from the
+row-key callback, an explicit source metadata write, and a late hydration
+seed. The reload witness compares named and unknown writes over equal and
+changed rows. In the held histories, a source read sees accepted peer
+metadata while `DbClient.dehydrate()` still reports the applied cache.
+The typed SQLite reopen oracle also checks inline metadata in replay.
+`db-client-hydration.held-metadata-authority` checks the same D5 rule
+through bare core. A late seed preserves a held source write and replaces
+held seed metadata, including when the late seed names no metadata.
+
 P6 bug-class closeout (2026-11-28,
 [review record](oracle-reviews/2026-11-28-p6-metadata-bug-class.md)): auditing
 PR #2303's unreviewed commits (`60ace06b`, `12558a9d38`) closed three additional

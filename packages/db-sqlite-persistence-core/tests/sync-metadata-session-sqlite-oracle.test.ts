@@ -2,6 +2,8 @@
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
 import {
+  absentMarker,
+  cachedMetadata,
   createSessionModel,
   persistedPeerFullGrammar,
   persistedPeerGrammar,
@@ -11,7 +13,7 @@ import {
   runSessionHistory,
   seedReinsertReloadReplay,
 } from '../../db/tests/sync-metadata-session-oracle'
-import { oracleProperty, violation } from '../../db/tests/oracle-property'
+import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import {
   registerKeptMetadataDurabilityProperty,
   registerPeerMetadataObservationProperty,
@@ -29,6 +31,7 @@ import {
   observeSessionRun,
 } from './sync-metadata-session-runs'
 import type { OwedSessionRun } from './sync-metadata-session-runs'
+import type { PersistedTx } from '../src'
 import type { RestoredSessionValues } from './sync-metadata-session-sqlite-driver'
 import type {
   SessionAction,
@@ -339,6 +342,178 @@ oracleProperty<RestoreInput, RestoreModel, RestorePlan>({
       history: { constructed: restoreModes[0].name },
       corrupt: (trace) =>
         trace.filter(({ checkpoint }) => checkpoint !== restoreCut),
+    },
+  ],
+  timeout: 120_000,
+})
+
+/**
+ * A receiving source reads metadata named by a committed peer write (D11).
+ * PersistedTx can name a set or a clear on its row mutation. An explicit
+ * rowMetadataMutations entry for that key takes precedence in SQLite. A
+ * later row deletion clears metadata and drops an earlier inline write.
+ */
+const peerWriteModes = [
+  `row-only update`,
+  `inline set`,
+  `inline clear`,
+  `inline set with an empty explicit list`,
+  `inline set followed by row delete`,
+  `explicit override`,
+] as const
+type PeerWriteHistory = { mode: (typeof peerWriteModes)[number]; value: number }
+type PeerWriteExpected = {
+  value: unknown
+  writes: PersistedTx[`rowMetadataMutations`]
+}
+const peerWriteLaw = `a committed peer notice carries its row metadata changes`
+
+oracleProperty<PeerWriteHistory, PeerWriteExpected>({
+  id: `sync-metadata-session.sqlite-coordinator-inline-metadata`,
+  law: {
+    statement: `A receiving source reads a peer's committed row metadata after the named notice. The replay delta carries the same metadata writes, including sets and clears supplied on a PersistedTx row mutation.`,
+    authority: `Sync metadata session decisions D9, D11 and D18, and the PersistedTx row mutation contract.`,
+    limits: `Two real Node SQLite coordinators and an eager receiver. One update of an existing row, with inline and explicit metadata writes, an optional later row delete, and a row-only control.`,
+  },
+  owns: [
+    `src/broadcast-coordinator.ts#BroadcastCollectionCoordinator.publishCommittedTx`,
+    `src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.applyCommittedTxInternal`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      mode: fc.constantFrom(...peerWriteModes),
+      value: fc.integer({ min: -100, max: 100 }),
+    }),
+    fixedSeeds: [2_220_048],
+    runs: 8,
+    states: peerWriteModes,
+    constructed: peerWriteModes.map((mode) => ({
+      name: mode,
+      enters: [mode],
+      build: (input) => ({ ...input, mode }),
+    })),
+    fixed: [
+      {
+        name: `a named notice carries metadata set on a row mutation`,
+        history: { mode: `inline set`, value: 0 },
+      },
+      {
+        name: `a replay delta carries metadata cleared on a row mutation`,
+        history: { mode: `inline clear`, value: 0 },
+      },
+    ],
+  },
+  model: ({ mode, value }) => {
+    if (mode === `row-only update`) return { value: cachedMetadata, writes: [] }
+    if (mode === `inline set followed by row delete`)
+      return { value: absentMarker, writes: [] }
+    if (mode === `inline clear`)
+      return { value: absentMarker, writes: [{ type: `delete`, key: 1 }] }
+    const metadata =
+      mode === `explicit override` ? { explicit: value } : { inline: value }
+    return {
+      value: metadata,
+      writes: [{ type: `set`, key: 1, value: metadata }],
+    }
+  },
+  driver: async ({ mode, value }, observe) => {
+    const driver = await createSQLiteDriver(persistedPeerGrammar)
+    try {
+      const write: PersistedTx[`mutations`][number] = {
+        type: `update`,
+        key: 1,
+        value: { id: 1, v: { updated: value } },
+        ...(mode === `row-only update` ? {} : { metadataChanged: true }),
+        ...(mode !== `inline clear` && mode !== `row-only update`
+          ? { metadata: { inline: value } }
+          : {}),
+      }
+      const replay = await driver.writeThroughPeerCoordinator({
+        mutations:
+          mode === `inline set followed by row delete`
+            ? [write, { type: `delete`, key: 1, value: write.value }]
+            : [write],
+        rowMetadataMutations:
+          mode === `explicit override`
+            ? [{ type: `set`, key: 1, value: { explicit: value } }]
+            : mode === `inline set with an empty explicit list`
+              ? []
+              : undefined,
+      })
+      observe(`mode`, mode)
+      observe(`durable row metadata`, driver.storedRowMetadata?.()[1])
+      observe(`receiving source metadata`, driver.observe().rowMetadata[1])
+      observe(`metadata in the replay delta`, replay)
+    } finally {
+      await driver.cleanup()
+    }
+  },
+  check: ({ mode }, trace, expected) => {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) => checkpoint === `mode` && value === mode,
+      )
+    )
+      return violation(
+        `peer write`,
+        `the requested peer write did not run`,
+        peerWriteLaw,
+      )
+    for (const checkpoint of [
+      `durable row metadata`,
+      `receiving source metadata`,
+    ]) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      if (!isDeepStrictEqual(actual, expected.value))
+        return violation(
+          checkpoint,
+          `the metadata differs from the committed peer write`,
+          peerWriteLaw,
+          { actual, expected: expected.value },
+        )
+    }
+    const actual = trace.find(
+      (entry) => entry.checkpoint === `metadata in the replay delta`,
+    )?.value
+    return isDeepStrictEqual(actual, expected.writes)
+      ? pass
+      : violation(
+          `metadata in the replay delta`,
+          `the replay drops a committed metadata write`,
+          peerWriteLaw,
+          { actual, expected: expected.writes },
+        )
+  },
+  reached: (_plan, trace) =>
+    trace
+      .filter(({ checkpoint }) => checkpoint === `mode`)
+      .map(({ value }) => value as string),
+  calibrations: [
+    {
+      name: `rejects a receiver that missed the inline write`,
+      history: { constructed: `inline set` },
+      law: peerWriteLaw,
+      difference: `the metadata differs from the committed peer write`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `receiving source metadata`
+            ? { ...entry, value: cachedMetadata }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a replay delta that drops the inline write`,
+      history: { constructed: `inline set` },
+      law: peerWriteLaw,
+      difference: `the replay drops a committed metadata write`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `metadata in the replay delta`
+            ? { ...entry, value: [] }
+            : entry,
+        ),
     },
   ],
   timeout: 120_000,
