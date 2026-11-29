@@ -13,6 +13,7 @@
   "scripts": {
     "build": "pnpm --filter \"./packages/**\" build",
     "build:minified": "pnpm --filter \"./packages/**\" build:minified",
+    "test:build": "pnpm --filter \"./packages/**\" test:build",
     "changeset": "changeset",
     "changeset:publish": "node scripts/publish-packages.mjs",
     "changeset:version": "node scripts/version-packages.mjs",
@@ -44,6 +45,7 @@
     "test:collection-adapters:oracles:browser": "node scripts/run-collection-adapter-oracles.mjs --browser"
   },
   "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.5",
     "@changesets/apply-release-plan": "7.1.1",
     "@changesets/assemble-release-plan": "6.0.10",
     "@changesets/cli": "^2.31.1",

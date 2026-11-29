@@ -19,6 +19,7 @@
   "scripts": {
     "build": "vite build && node scripts/check-use-client.mjs",
     "build:minified": "vite build --minify",
+    "test:build": "publint --strict && attw --pack .",
     "dev": "vite build --watch",
     "test": "vitest --run",
     "lint": "eslint . --fix"

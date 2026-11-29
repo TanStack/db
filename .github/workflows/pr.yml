@@ -195,6 +195,8 @@ jobs:
         run: pnpm run build
       - name: Check that no build carries an oracle probe
         run: node scripts/check-dist-probes.mjs
+      - name: Check package exports and types
+        run: pnpm run test:build
       - name: Publish Previews
         run: pnpx pkg-pr-new publish --pnpm --compact './packages/*' --template './examples/*/*'
   size:

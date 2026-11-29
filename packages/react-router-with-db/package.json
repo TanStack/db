@@ -21,6 +21,7 @@
   "scripts": {
     "build": "vite build",
     "build:minified": "vite build --minify",
+    "test:build": "publint --strict && attw --pack .",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run"

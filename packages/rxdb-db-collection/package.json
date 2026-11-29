@@ -35,6 +35,7 @@
   ],
   "scripts": {
     "build": "vite build",
+    "test:build": "publint --strict && attw --pack .",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",
