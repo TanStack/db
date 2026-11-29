@@ -61,7 +61,7 @@ type Actions = Parameters<SyncConfig<Row, number>[`sync`]>[0]
 const collectionId = `metadata-items`
 let run = 0
 
-export class PeerCommitRejected extends Error {}
+export class PersistedOperationFailed extends Error {}
 
 type RestartableRecoveryDriver = RecoveryDriver & {
   restartSource: () => Promise<void>
@@ -109,15 +109,22 @@ export async function createSQLiteDriver(
     ? managedStorageTarget(seedClaim.storageCollectionId, seedClaim.claimId)
     : eagerStorageTarget(id)
   const storageId = seedClaim?.storageCollectionId ?? id
-  await adapters[0]!.applyCommittedTx(target, {
-    txId: `cached`,
-    term: 1,
-    seq: 1,
-    rowVersion: 1,
-    cacheGenerationClaimId: seedClaim?.claimId,
-    mutations: [{ type: `insert`, key: 1, value: cachedRow }],
-    rowMetadataMutations: [{ type: `set`, key: 1, value: cachedMetadata }],
-  })
+  try {
+    await adapters[0]!.applyCommittedTx(target, {
+      txId: `cached`,
+      term: 1,
+      seq: 1,
+      rowVersion: 1,
+      cacheGenerationClaimId: seedClaim?.claimId,
+      mutations: [{ type: `insert`, key: 1, value: cachedRow }],
+      rowMetadataMutations: [{ type: `set`, key: 1, value: cachedMetadata }],
+    })
+  } catch (cause) {
+    await dispose()
+    throw new PersistedOperationFailed(`the initial cache commit failed`, {
+      cause,
+    })
+  }
   // Vitest workers share a PID and can receive each other's broadcasts.
   const dbName = `sync-metadata-receiving-${process.pid}-${threadId}-${run++}`
   const coordinators = adapters.map(
@@ -532,15 +539,23 @@ export async function createSQLiteDriver(
           ...writes,
         })
         .catch((cause: unknown) => {
-          throw new PeerCommitRejected(`the peer request threw`, { cause })
+          throw new PersistedOperationFailed(`the peer request threw`, {
+            cause,
+          })
         })
       if (!result.ok)
-        throw new PeerCommitRejected(
+        throw new PersistedOperationFailed(
           `the peer coordinator rejected its write: ${result.code}`,
         )
       await awaitNotice(before, false, txId)
       await quiesce()
-      const replay = await adapters[0]!.pullSince(target, latestRowVersion)
+      const replay = await adapters[0]!
+        .pullSince(target, latestRowVersion)
+        .catch((cause: unknown) => {
+          throw new PersistedOperationFailed(`the peer replay read failed`, {
+            cause,
+          })
+        })
       if (replay.requiresFullReload) return undefined
       return replay.deltas.find((delta) => delta.txId === txId)
         ?.rowMetadataMutations

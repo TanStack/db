@@ -583,15 +583,20 @@ fixed regression in the controlled campaign.
   118 tests in its recovery-file baseline passing.
 - **Peer request checkpoint.** A row-only delete is also a valid persisted
   transaction. The real coordinator must accept it and the receiver must
-  observe the removal. The fixture records a rejection from the request API
-  as a law violation. Removing optional access to the inline metadata map
-  made the delete fail at that checkpoint. The unchanged implementation
-  passed all 33 tests in the inline metadata property.
+  observe the removal. The fixture records errors from the initial adapter
+  commit, peer request or replay read as law violations. Removing optional
+  access to the inline metadata map made the delete fail at that checkpoint.
+  All 33 tests in the inline metadata property passed. At seed `2220047`, the
+  property rejected all 30 operator mutants in
+  `getPersistedTxRowMetadataMutations`.
 - **Runner.** The thread and fork baselines in core both reported `Digest
   already called` in four oracle files. Their `afterAll` reach assertions
   ran after the capture harness finalized the last test's hash. In a scratch
   copy of the pinned gap tool, the matcher only records while a test runs.
   The reach assertions still ran. The isolated 1,689-test oracle baseline
   then passed, followed by all 69 files in the restarted core baseline.
+  The runner then spent its time copying growing lists of reaching tests.
+  A second scratch change builds each list in place. Both tools produced
+  identical ordered indexes from the same 1,200 synthetic test records.
 - **Limits.** The public witnesses observe core and Node SQLite paths. The
   scoped results do not establish closure over all changed functions.

@@ -21,7 +21,7 @@ import {
   registerSeedReinsertReloadProperty,
 } from './sync-metadata-session-campaign-oracle'
 import {
-  PeerCommitRejected,
+  PersistedOperationFailed,
   createSQLiteDriver,
   restoreMetadataKey,
   runSQLiteSessionWithRestore,
@@ -422,8 +422,9 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
     }
   },
   driver: async ({ mode, value }, observe) => {
-    const driver = await createSQLiteDriver(persistedPeerGrammar)
+    let driver: Awaited<ReturnType<typeof createSQLiteDriver>> | undefined
     try {
+      driver = await createSQLiteDriver(persistedPeerGrammar)
       const write: PersistedTx[`mutations`][number] = {
         type: `update`,
         key: 1,
@@ -453,20 +454,20 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
       observe(`receiving source metadata`, driver.observe().rowMetadata[1])
       observe(`metadata in the replay delta`, replay)
     } catch (error) {
-      if (!(error instanceof PeerCommitRejected)) throw error
-      observe(`peer request rejected`, error.message)
+      if (!(error instanceof PersistedOperationFailed)) throw error
+      observe(`persistence error`, error.message)
     } finally {
-      await driver.cleanup()
+      await driver?.cleanup()
     }
   },
   check: ({ mode }, trace, expected) => {
     const rejection = trace.find(
-      ({ checkpoint }) => checkpoint === `peer request rejected`,
+      ({ checkpoint }) => checkpoint === `persistence error`,
     )
     if (rejection)
       return violation(
         rejection.checkpoint,
-        `a valid peer transaction was rejected`,
+        `a valid persisted transaction failed to commit or replay`,
         peerWriteLaw,
         { actual: rejection.value },
       )
@@ -516,9 +517,9 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
       name: `rejects a failed response to a valid peer transaction`,
       history: { constructed: `row-only delete` },
       law: peerWriteLaw,
-      difference: `a valid peer transaction was rejected`,
+      difference: `a valid persisted transaction failed to commit or replay`,
       corrupt: () => [
-        { checkpoint: `peer request rejected`, value: `unexpected error` },
+        { checkpoint: `persistence error`, value: `unexpected error` },
       ],
     },
     {
