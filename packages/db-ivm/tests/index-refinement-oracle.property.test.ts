@@ -693,7 +693,10 @@ function driveUpdateWork(
   // Reversed field order `{ heavy, version }` (fresh copies without shared ref)
   // must stay linear O(N) instead of O(N^2) structural scans across 8 rows.
   let reversedHeavyReads = 0
-  const reversedIndex = new Index<string, [Prefix, { heavy: string; version: number }]>()
+  const reversedIndex = new Index<
+    string,
+    [Prefix, { heavy: string; version: number }]
+  >()
   const reversedCount = 8
   for (let i = 0; i < reversedCount; i++) {
     reversedIndex.addValue(`rev-key`, [
@@ -1082,7 +1085,9 @@ function driveCollision(
       }),
     )
     joinGraph.finalize()
-    rightInput.sendData(new MultiSet([[`k1`, `R`]].map((x) => [x as [string, string], 1])))
+    rightInput.sendData(
+      new MultiSet([[`k1`, `R`]].map((x) => [x as [string, string], 1])),
+    )
     joinGraph.run()
 
     for (const { id, multiplicity } of history.steps) {
@@ -1093,10 +1098,14 @@ function driveCollision(
       if (count > maxBucket) maxBucket = count
       if (maxBucket > 0 && count === 0) drained = true
 
-      reduceInput.sendData(new MultiSet([[[`k1`, { id: `item-${id}`, value: id }], multiplicity]]))
+      reduceInput.sendData(
+        new MultiSet([[[`k1`, { id: `item-${id}`, value: id }], multiplicity]]),
+      )
       reduceGraph.run()
 
-      leftInput.sendData(new MultiSet([[[`k1`, { id: `item-${id}`, value: id }], multiplicity]]))
+      leftInput.sendData(
+        new MultiSet([[[`k1`, { id: `item-${id}`, value: id }], multiplicity]]),
+      )
       joinGraph.run()
     }
 
@@ -1106,10 +1115,7 @@ function driveCollision(
       raw.length === iter.length &&
       raw.every((e, i) => e[0] === iter[i]![0] && e[1] === iter[i]![1])
     const indexEntries: Array<[string, number]> = raw
-      .map(([v, m]): [string, number] => [
-        Array.isArray(v) ? v[1].id : v.id,
-        m,
-      ])
+      .map(([v, m]): [string, number] => [Array.isArray(v) ? v[1].id : v.id, m])
       .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
 
     // Separate RegExp instances with lastIndex = NaN remain distinct on both

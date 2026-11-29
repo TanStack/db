@@ -55,7 +55,10 @@ type IndexMap<TKey, TValue, TPrefix> = Map<
 >
 
 function mergeSingleValue<K, V>(
-  map: { delete: (key: K) => boolean; set: (key: K, value: SingleValue<V>) => unknown },
+  map: {
+    delete: (key: K) => boolean
+    set: (key: K, value: SingleValue<V>) => unknown
+  },
   key: K,
   currentCount: number,
   value: V,
