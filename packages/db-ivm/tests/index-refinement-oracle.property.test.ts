@@ -985,7 +985,11 @@ const deepCachedArbitrary: fc.Arbitrary<DeepCachedHistory> = fc.record({
   depth: fc.constantFrom(3000, 4000),
   shape: fc.constantFrom(`chain`, `multi-key`),
   prefixed: fc.boolean(),
-  mode: fc.constantFrom(`retract-equal`, `keep-distinct`, `promote-and-retract`),
+  mode: fc.constantFrom(
+    `retract-equal`,
+    `keep-distinct`,
+    `promote-and-retract`,
+  ),
 })
 
 type DeepCachedNode = {
@@ -1132,7 +1136,12 @@ function checkDeepCached(
     const actual = value as DeepCachedExpected
     const mismatch =
       differs(checkpoint, `no stack overflow`, actual.threw, expected.threw) ??
-      differs(checkpoint, `deep multiset entries`, actual.leaves, expected.leaves) ??
+      differs(
+        checkpoint,
+        `deep multiset entries`,
+        actual.leaves,
+        expected.leaves,
+      ) ??
       differs(checkpoint, `key presence`, actual.has, expected.has) ??
       differs(
         checkpoint,
