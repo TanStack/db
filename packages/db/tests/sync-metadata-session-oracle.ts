@@ -208,12 +208,7 @@ export type SessionAction =
  * or `collection:reset` message.
  */
 export type PeerNotice =
-  | `row`
-  | `rowUpdate`
-  | `metadata`
-  | `delete`
-  | `reload`
-  | `reset`
+  `row` | `rowUpdate` | `metadata` | `delete` | `reload` | `reset`
 
 /**
  * A grammar profile fixes which actions the grammar may choose and the nesting depth.
@@ -1056,6 +1051,8 @@ export const readHoldDurabilityCaseNames = [
   `failed read unhydrated baseline recovery: explicit metadata`,
   `failed read over unhydrated bare seed: implicit keep`,
   `failed read after late metadata seed on unhydrated row: implicit keep`,
+  `failed read after late bare seed on unhydrated row: implicit keep`,
+  `failed read after partial source update without a seed: implicit keep`,
 ] as const
 
 export function readHoldDurabilityBatch({
@@ -1127,10 +1124,11 @@ export function readHoldDurabilityBatch({
         { type: `commit` },
         { type: `hold`, store: false, read: true, readFails: true },
         { type: `begin` },
-        ...Array.from(
-          { length: repeats },
-          (): SessionAction => ({ type: `upsert`, key: 1, metadata: false }),
-        ),
+        ...Array.from({ length: repeats }, (): SessionAction => ({
+          type: `upsert`,
+          key: 1,
+          metadata: false,
+        })),
         { type: `commit` },
         { type: `release` },
         { type: `seed`, key: 1, bare: !bare, narrow },
@@ -1147,15 +1145,12 @@ export function readHoldDurabilityBatch({
       history: [
         { type: `hold`, store: false, read: true, readFails: true },
         { type: `begin` },
-        ...Array.from(
-          { length: repeats },
-          (): SessionAction => ({
-            type: `upsert`,
-            key: 1,
-            metadata: false,
-            forceUpdate: true,
-          }),
-        ),
+        ...Array.from({ length: repeats }, (): SessionAction => ({
+          type: `upsert`,
+          key: 1,
+          metadata: false,
+          forceUpdate: true,
+        })),
         { type: `commit` },
         { type: `release` },
         { type: `seed`, key: 1, bare: false, narrow },
@@ -1199,26 +1194,35 @@ export function readHoldDurabilityBatch({
         { type: `release` },
       ],
     },
-    // Partial source update on an unhydrated row followed by a late DbClient
-    // metadata seed and then a failed local read: seedBaselineMetadata must
-    // check rowMetadata.get(key) === undefined so it does not overwrite the
-    // late seed with stale cached storage.
-    {
-      name: `failed read after late metadata seed on unhydrated row: implicit keep`,
+    // A partial source update can own the row while a later DbClient seed
+    // still owns its metadata. Recovery must keep both the seed's value and
+    // its absence, including when a bare seed has no value to distinguish
+    // it from an unobserved metadata baseline.
+    ...[`metadata`, `bare`, `none`].map((seed) => ({
+      name:
+        seed === `none`
+          ? `failed read after partial source update without a seed: implicit keep`
+          : `failed read after late ${seed} seed on unhydrated row: implicit keep`,
       grammar: persistedReadUnhydratedGrammar,
       preloadDemand: false,
       history: [
         { type: `begin` },
         { type: `upsert`, key: 1, metadata: false, forceUpdate: true },
         { type: `commit` },
-        { type: `seed`, key: 1, bare: false, narrow },
+        ...(seed === `none`
+          ? []
+          : [{ type: `seed` as const, key: 1, bare: seed === `bare`, narrow }]),
         { type: `hold`, store: false, read: true, readFails: true },
         { type: `begin` },
-        { type: `upsert`, key: 1, metadata: false },
+        ...Array.from({ length: repeats }, (): SessionAction => ({
+          type: `upsert`,
+          key: 1,
+          metadata: false,
+        })),
         { type: `commit` },
         { type: `release` },
-      ],
-    },
+      ] as Array<SessionAction>,
+    })),
   ]
 }
 
@@ -1263,10 +1267,11 @@ export function retiredDemandHeldRowBatch(repeats: number) {
       { type: `retireDemand` as const },
       { type: `hold` as const, store: false },
       { type: `begin` as const },
-      ...Array.from(
-        { length: repeats },
-        (): SessionAction => ({ type: `upsert`, key: 2, metadata: true }),
-      ),
+      ...Array.from({ length: repeats }, (): SessionAction => ({
+        type: `upsert`,
+        key: 2,
+        metadata: true,
+      })),
       { type: `commit` as const },
       ...tail,
       { type: `release` as const },
@@ -2043,7 +2048,9 @@ export class SessionModel {
       // D16's metadata for a missing row exists only in this run. Recreating
       // the durable row cannot revive it without a metadata write (D9/D18).
       // The session events still retain it for source reads.
-      const foldedRow = writesRow ? this.fold(`row`, key, entries) : previous.row
+      const foldedRow = writesRow
+        ? this.fold(`row`, key, entries)
+        : previous.row
       const mergedPartialRow =
         writesRow &&
         !this.fullRows &&
@@ -2091,7 +2098,11 @@ export class SessionModel {
    * loaded into core (`unhydratedCached`). Source reads see absence until a
    * failed local read recovers the row's baseline beneath a partial update.
    */
-  seedStorageOnly(key: SessionRowKey, row: unknown, metadata: ModelValue): void {
+  seedStorageOnly(
+    key: SessionRowKey,
+    row: unknown,
+    metadata: ModelValue,
+  ): void {
     this.storage.set(key, { row: { present: true, value: row }, metadata })
     if (this.durableTrace.length === 1)
       this.durableTrace[0] = this.storedRowMetadata()
@@ -3050,13 +3061,7 @@ export async function runSessionHistory(
       // A later explicit write must not hide an earlier wrong durable keep.
       // Store/read holds deliberately postpone this cut until their release.
       if (!mismatch && !model.blocksPeerNotices)
-        mismatch = compareStoredMetadata(
-          step,
-          action,
-          grammar,
-          model,
-          driver,
-        )
+        mismatch = compareStoredMetadata(step, action, grammar, model, driver)
       if (mismatch) break
     }
     if (!mismatch) {

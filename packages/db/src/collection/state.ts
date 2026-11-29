@@ -166,6 +166,9 @@ export class CollectionStateManager<
   public syncedCollectionMetadata = new Map<string, unknown>()
   public hydrationSeedKeys = new Set<TKey>()
   public hydratedKeys = new Set<TKey>()
+  // A bare DbClient seed can supply metadata absence even when source
+  // authority prevents it from supplying the row.
+  public bareHydratedMetadataKeys?: Set<TKey>
   // DbClient may receive a stale hydration chunk after adapter work. Each key
   // whose row metadata an applied adapter write fixed maps to whether that
   // write deleted the row: row metadata is a separate object, closed to later
@@ -1263,6 +1266,7 @@ export class CollectionStateManager<
               this.syncedMetadata,
               this.hydrationSeedKeys,
               this.hydratedKeys,
+              this.bareHydratedMetadataKeys ?? new Set<TKey>(),
               this.appliedAdapterKeys ?? new Set<TKey>(),
             ])
               for (const key of keys.keys())
@@ -1668,6 +1672,7 @@ export class CollectionStateManager<
     this.heldOptimisticRows.clear()
     this.hydrationSeedKeys.clear()
     this.hydratedKeys.clear()
+    this.bareHydratedMetadataKeys?.clear()
     this.appliedAdapterKeys?.clear()
     this.hasAppliedAdapterTruncate = false
     this.adapterTruncateKeptKeys.clear()

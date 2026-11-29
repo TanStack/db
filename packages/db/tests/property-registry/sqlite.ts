@@ -51,6 +51,7 @@ export const properties: ReadonlyArray<string> = [
   `persistence.buffered-abort-readiness`,
   `persistence.queued-hydration-publication`,
   `persistence.durable-row-shape`,
+  `persistence.accepted-row-validation`,
   `persistence.targeted-partial-transition`,
   `persistence.targeted-seed-replacement`,
   `persistence.targeted-same-key-order`,
@@ -130,6 +131,6 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
     `persistence`,
-    `hydration-boundary-commit hydration-straddle-fifo hydration-straddle-abort buffered-abort-readiness queued-hydration-publication durable-row-shape targeted-partial-transition targeted-seed-replacement targeted-same-key-order rotated-reacquisition rotated-reacquisition-fixed on-demand-evidence-baseline on-demand-evidence-force-reload persisted-read-row-algebra persisted-read-re-reserve persisted-read-reservation hydration-source-routing buffered-receipt-causal-replay`,
+    `hydration-boundary-commit hydration-straddle-fifo hydration-straddle-abort buffered-abort-readiness queued-hydration-publication durable-row-shape accepted-row-validation targeted-partial-transition targeted-seed-replacement targeted-same-key-order rotated-reacquisition rotated-reacquisition-fixed on-demand-evidence-baseline on-demand-evidence-force-reload persisted-read-row-algebra persisted-read-re-reserve persisted-read-reservation hydration-source-routing buffered-receipt-causal-replay`,
   ],
 ]

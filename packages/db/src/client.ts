@@ -1219,7 +1219,10 @@ export class DbClient {
       // The latest seed wins whole, so one without metadata clears it.
       if (row.metadata !== undefined)
         rowMetadataWrites.set(row.key, { type: `set`, value: row.metadata })
-      else if (hydrating) rowMetadataWrites.set(row.key, { type: `delete` })
+      else if (hydrating) {
+        rowMetadataWrites.set(row.key, { type: `delete` })
+        ;(collection._state.bareHydratedMetadataKeys ??= new Set()).add(row.key)
+      }
     }
 
     if (seedKind) {

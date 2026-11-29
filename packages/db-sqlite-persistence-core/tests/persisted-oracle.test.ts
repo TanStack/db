@@ -16,7 +16,7 @@ import {
   PersistedCollectionDurabilityError,
   persistedCollectionOptions,
 } from '../src'
-import { oracleProperty } from '../../db/tests/oracle-property'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -2105,6 +2105,226 @@ describe(`persistedCollectionOptions`, () => {
         () => runDurableRowShape(plan.history),
       ),
     check: forwardAssertionJudgment,
+  })
+
+  // A complete durable read supplies no new source write for an unchanged
+  // row (sync metadata session decision 15). VirtualOrigin therefore keeps
+  // the attribution earned by its previous local confirmation. A peer
+  // rescan with retired demand can validate only accepted keys. With none,
+  // it still owes collection metadata but has no row domain to scan.
+  const validationStates = [
+    `complete read retains local confirmation`,
+    `empty retired demand`,
+    `retired demand with an accepted row`,
+  ] as const
+  type ValidationHistory = {
+    state: (typeof validationStates)[number]
+    rank: number
+    limit: number
+  }
+  const validationHistory = fc.record({
+    state: fc.constantFrom(...validationStates),
+    rank: fc.integer({ min: 1, max: 10_000 }),
+    limit: fc.integer({ min: 1, max: 8 }),
+  })
+  const localValidationRow = (rank: number) => ({
+    id: `local-${rank}`,
+    title: `Row ${rank}`,
+  })
+  function validationModel({ state, rank }: ValidationHistory) {
+    const empty = state === `empty retired demand`
+    const rows = empty ? [] : [{ ...localValidationRow(rank), origin: `local` }]
+    const cuts: Array<{ checkpoint: string; law: string; value: unknown }> = [
+      {
+        checkpoint: `before validation`,
+        law: `local confirmation`,
+        value: rows,
+      },
+      {
+        checkpoint: `after validation`,
+        law: `unchanged accepted rows retain their origin`,
+        value: rows,
+      },
+    ]
+    // A peer rescan owes its collection metadata even when there are no
+    // accepted rows. It has no row work in the empty case.
+    if (state !== `complete read retains local confirmation`)
+      cuts.push({
+        checkpoint: `peer collection metadata`,
+        law: `retired demand receives collection metadata`,
+        value: rank,
+      })
+    if (empty)
+      cuts.push({
+        checkpoint: `retired row reads`,
+        law: `no row reads without demand or accepted rows`,
+        value: 0,
+      })
+    return cuts
+  }
+
+  oracleProperty({
+    id: `persistence.accepted-row-validation`,
+    law: {
+      statement: `Validation preserves an unchanged accepted row's origin and does no row reads after demand retires from an empty Collection.`,
+      authority: `Sync metadata session decision 15 (unchanged rows keep their status), VirtualOrigin (local confirmation), and scoped retired-demand validation (P6).`,
+      limits: `Settled rows and one complete demand or peer rescan, with a controlled adapter and coordinator. Core-held rows and native delivery are separate witnesses.`,
+    },
+    owns: [`src/persisted.ts`],
+    histories: {
+      arbitrary: validationHistory,
+      fixedSeeds: [2_220_043],
+      runs: 36,
+      states: validationStates,
+      constructed: validationStates.map((state) => ({
+        name: state,
+        enters: [state],
+        build: (history: ValidationHistory) => ({ ...history, state }),
+      })),
+    },
+    model: validationModel,
+    driver: async ({ state, rank, limit }, observe) => {
+      const adapter = createRecordingAdapter()
+      const coordinator = createCoordinatorHarness()
+      const acknowledge = coordinator.requestApplyCommittedTx
+      coordinator.requestApplyCommittedTx = async (id, tx, scoped) => {
+        await (scoped ?? adapter).applyCommittedTx(
+          { kind: `eager`, collectionId: id },
+          tx,
+        )
+        return acknowledge(id, tx, scoped)
+      }
+      const complete = state === `complete read retains local confirmation`
+      const empty = state === `empty retired demand`
+      const demand = { limit }
+      const started = createEventGate()
+      let source!: TodoSyncParams
+      const collection = createCollection(
+        persistedCollectionOptions<Todo, string>({
+          id: `accepted-row-validation-${rank}`,
+          syncMode: `on-demand`,
+          getKey: (row) => row.id,
+          sync: {
+            sync: (params) => {
+              source = params
+              source.markReady()
+              started.resolve()
+              return { loadSubset: () => true }
+            },
+          },
+          onInsert: async ({ transaction }) => {
+            source.begin()
+            for (const mutation of transaction.mutations)
+              source.write({ type: `insert`, value: mutation.modified })
+            await whenSyncAccepted(source.commit())
+          },
+          persistence: { adapter, coordinator },
+        }),
+      )
+      const rows = () =>
+        Array.from(collection.values(), (row) => ({
+          id: row.id,
+          title: row.title,
+          origin: row.$origin,
+        }))
+      try {
+        collection.startSyncImmediate()
+        await atPersistedOracleCheckpoint(started.promise, `source started`)
+        await collection._sync.loadSubset(demand)
+        if (!empty)
+          await collection.insert(localValidationRow(rank)).when(`settled`)
+        const before = rows()
+        observe(`before validation`, before)
+        if (complete) {
+          await collection._sync.loadSubset({})
+          if (before.some((row) => row.origin === `local`))
+            observe(`reach`, state)
+        } else {
+          collection._sync.unloadSubset(demand)
+          adapter.rows.set(`peer-${rank}`, {
+            id: `peer-${rank}`,
+            title: `Outside retired demand`,
+          })
+          adapter.collectionMetadata.set(`peer`, rank)
+          const scans = adapter.loadResumeSnapshotCalls.length
+          const subsetReads = adapter.loadSubsetCalls.length
+          const last = adapter.applyCommittedTxCalls.at(-1)?.tx
+          coordinator.emit(
+            {
+              type: `tx:committed`,
+              term: last?.term ?? 1,
+              seq: (last?.seq ?? 0) + 1,
+              txId: `retired-peer-write`,
+              latestRowVersion: (last?.rowVersion ?? 0) + 1,
+              requiresFullReload: true,
+            },
+            undefined,
+            collection.id,
+          )
+          // This empty source commit sits behind the notice's application on
+          // the wrapper's apply lock, so the observation includes its I/O.
+          source.begin()
+          await whenSyncAccepted(source.commit())
+          observe(
+            `peer collection metadata`,
+            source.metadata?.collection.get(`peer`),
+          )
+          observe(
+            `retired row reads`,
+            adapter.loadSubsetCalls.length -
+              subsetReads +
+              adapter.loadResumeSnapshotCalls
+                .slice(scans)
+                .filter((call) => call.includeRows !== false).length,
+          )
+          if (empty === (before.length === 0)) observe(`reach`, state)
+        }
+        observe(`after validation`, rows())
+      } finally {
+        await collection.cleanup()
+      }
+    },
+    check: (_plan, trace, expected) => {
+      for (const { checkpoint, law, value } of expected) {
+        const observed = trace.find((entry) => entry.checkpoint === checkpoint)
+        const difference = differs(checkpoint, law, observed?.value, value)
+        if (difference) return difference
+      }
+      return pass
+    },
+    reached: (_plan, trace) =>
+      validationStates.filter((state) =>
+        trace.some(
+          (entry) => entry.checkpoint === `reach` && entry.value === state,
+        ),
+      ),
+    calibrations: [
+      {
+        name: `rejects a lost local confirmation`,
+        law: `unchanged accepted rows retain their origin`,
+        history: { constructed: `complete read retains local confirmation` },
+        corrupt: (trace, { rank }) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after validation`
+              ? {
+                  ...entry,
+                  value: [{ ...localValidationRow(rank), origin: `remote` }],
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects an unrestricted read with no rows to validate`,
+        law: `no row reads without demand or accepted rows`,
+        history: { constructed: `empty retired demand` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retired row reads`
+              ? { ...entry, value: 1 }
+              : entry,
+          ),
+      },
+    ],
   })
 
   // Law: a small peer delta must lead to the same demand-scoped public rows as

@@ -1700,10 +1700,6 @@ class PersistedCollectionRuntime<
   // local metadata, which can exist only in this run for a missing row (D16),
   // from a peer's named replacement that a storage read must receive (D11).
   private runMetadataWriters = new Map<TKey, `local` | `peer`>()
-  // Keys whose durable baseline or DbClient seed has already been observed in
-  // this sync run. Failed-load baseline recovery seeds cached metadata only
-  // for keys not yet hydrated or seeded, so it never overwrites a bare seed.
-  private baselineHydratedKeys = new Set<TKey>()
   private runWritesUnknown = false
   private peerWritesUnknown = false
   private keysKnownSincePeerWrites = new Set<TKey>()
@@ -2345,7 +2341,6 @@ class PersistedCollectionRuntime<
     this.setSyncControls(syncControls)
     this.runWrittenKeys.clear()
     this.runMetadataWriters.clear()
-    this.baselineHydratedKeys.clear()
     this.runWritesUnknown = false
     this.peerWritesUnknown = false
     this.keysKnownSincePeerWrites.clear()
@@ -3709,36 +3704,31 @@ class PersistedCollectionRuntime<
     this.internalApplyListener = listener
   }
 
-  /** Records that a key's durable baseline or DbClient seed has been observed. */
-  noteBaselineHydrated(key: TKey): void {
-    this.baselineHydratedKeys.add(key)
-  }
-
   /**
-   * Seeds recovered cached baseline metadata into core for rows not yet
-   * hydrated or seeded in this run, without marking adapter authority or
-   * emitting row change events (D4/D9/D18).
+   * A failed read can recover metadata that this run has not observed.
+   * A bare DbClient seed supplies absence independently of row authority.
+   * Apply recovered metadata without giving the adapter authority over it
+   * or changing the row's status (D4/D5/D9/D18).
    */
   seedBaselineMetadata(entries: ReadonlyMap<TKey, unknown>): void {
     const rowMetadata = this.syncControls.metadata!.row
+    const bareHydrated = this.collection?._state.bareHydratedMetadataKeys
     const toSeed = new Map<TKey, unknown>()
     for (const [key, metadata] of entries) {
       if (
-        !this.baselineHydratedKeys.has(key) &&
-        rowMetadata.get(key) === undefined &&
-        this.keepsMetadata(key)
+        !bareHydrated?.has(key) &&
+        !this.runMetadataWriters.has(key) &&
+        !this.writesUnknown(key) &&
+        rowMetadata.get(key) === undefined
       )
         toSeed.set(key, metadata)
     }
-    const statuses = new Map<TKey, `seed`>(
-      Array.from(toSeed.keys(), (key) => [key, `seed`]),
+    const statuses = new Map<TKey, `kept`>(
+      Array.from(toSeed.keys(), (key) => [key, `kept`]),
     )
     this.withInternalApply(() => {
       this.beginStorageRead(statuses)
-      for (const [key, metadata] of toSeed) {
-        rowMetadata.set(key, metadata)
-        this.baselineHydratedKeys.add(key)
-      }
+      for (const [key, metadata] of toSeed) rowMetadata.set(key, metadata)
       this.syncControls.commit?.()
     })
   }
@@ -4257,20 +4247,20 @@ class PersistedCollectionRuntime<
       return true
     }
 
-    const acceptedEntries = new Map(
-      this.collection._state.acceptedSyncedEntries(),
-    )
-    const readRows = rows.filter(
-      (row) =>
-        !(validationRows && acceptedEntries.has(row.key)) &&
-        !this.holdsHydrationSeed(row.key),
-    )
+    const state = this.collection._state
+    const validation = validationRows && {
+      accepted: Array.from(state.acceptedSyncedEntries()),
+      durable: new Map(validationRows.map((row) => [row.key, row])),
+    }
+    const readRows: typeof rows = []
     // An accepted row a hold keeps from consumers is this tab's too.
-    const held = new Set(
-      readRows
-        .filter((row) => acceptedEntries.has(row.key))
-        .map((row) => row.key),
-    )
+    const held = new Set<TKey>()
+    for (const row of rows) {
+      const accepted = state.getAcceptedSyncedRow(row.key) !== undefined
+      if ((validation && accepted) || this.holdsHydrationSeed(row.key)) continue
+      readRows.push(row)
+      if (accepted) held.add(row.key)
+    }
 
     return this.withInternalApply(() => {
       // One read publishes once.
@@ -4278,11 +4268,10 @@ class PersistedCollectionRuntime<
       // A full durable snapshot validates already accepted keys, including
       // rows a core hold keeps out of `collection.base`. Only the requested
       // subset may add previously unseen keys to the public Collection.
-      if (validationRows) {
-        const durableRows = new Map(validationRows.map((row) => [row.key, row]))
-        for (const [key, currentValue] of acceptedEntries) {
+      if (validation) {
+        for (const [key, currentValue] of validation.accepted) {
           if (this.holdsHydrationSeed(key)) continue
-          const durable = durableRows.get(key)
+          const durable = validation.durable.get(key)
           if (!durable) this.syncControls.write?.({ type: `delete`, key })
           else if (!equalPersistedSnapshotValues(currentValue, durable.value))
             this.writeStoredRow(durable, true)
@@ -6716,7 +6705,6 @@ function createWrappedSyncConfig<
           if (transaction.seedBases) {
             for (const key of transaction.operationKeys)
               if (runtime.holdsHydrationSeed(key)) {
-                runtime.noteBaselineHydrated(key)
                 transaction.seedBases.set(
                   key,
                   params.collection._state.getAcceptedSyncedRow(key),

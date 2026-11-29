@@ -14,9 +14,6 @@ import {
   persistedSeedGrammar,
   queuedMetadataRepairBatch,
   queuedMetadataRepairInputArbitrary,
-  readHoldDurabilityBatch,
-  readHoldDurabilityCaseNames,
-  readHoldDurabilityInputArbitrary,
   retiredDemandHeldRowBatch,
   retiredDemandHeldRowCases,
   retiredDemandHeldRowInputArbitrary,
@@ -28,6 +25,7 @@ import { oracleProperty } from '../../db/tests/oracle-property'
 import { createPersistedDriver } from './sync-metadata-session-persisted-driver'
 import {
   registerKeptMetadataDurabilityProperty,
+  registerReadHoldDurabilityProperty,
   registerSeedReinsertReloadProperty,
 } from './sync-metadata-session-campaign-oracle'
 import {
@@ -751,71 +749,22 @@ oracleProperty<
  * D4/D9/D18/D21/D22). Each batch runs through the controlled persisted driver
  * with durable metadata traces enabled on every unheld cut and at settlement.
  */
-type ReadHoldDurabilityBatch = ReturnType<typeof readHoldDurabilityBatch>
-const readHoldDurabilityStates = [...readHoldDurabilityCaseNames]
-const readHoldDurabilityRuns = (
-  batch: ReadHoldDurabilityBatch,
-): Array<OwedSessionRun> =>
-  batch.map(({ name, grammar, history }) => ({
-    path: grammar.name,
-    name,
-    actions: history.length,
-  }))
-oracleProperty<
-  { narrow: boolean; repeats: number },
-  Array<OwedSessionRun>,
-  ReadHoldDurabilityBatch
->({
-  id: `sync-metadata-session.persisted-read-hold-durability`,
-  law: {
-    statement: `Buffered commits during a storage read hold preserve D9/D18/D21/D22 across eventual application, abandonment, and failed-load baseline recovery: durable metadata traces and source reads agree with the session model at every unheld cut and after settlement.`,
-    authority: `Sync metadata session oracle decisions D4, D9, D12, D18, D21 and D22 (packages/db/tests/sync-metadata-session-oracle.ts) and issue #2341.`,
-    limits: `The controlled persisted receiver on the read-hold/seed production path; two rows, one sync run.`,
-  },
+registerReadHoldDurabilityProperty({
+  property: `sync-metadata-session.persisted-read-hold-durability`,
   owns: [`src/persisted.ts`],
-  histories: {
-    arbitrary: readHoldDurabilityInputArbitrary,
-    runs: 8,
-    fixedSeeds: [2220039],
-    states: readHoldDurabilityStates,
-    constructed: [
-      {
-        name: `read-hold application, abandonment, and failed-load baseline recovery`,
-        enters: readHoldDurabilityStates,
-        build: (input) => input,
-      },
-    ],
-  },
-  resolve: readHoldDurabilityBatch,
-  model: readHoldDurabilityRuns,
-  driver: async (batch, observe) => {
-    for (const { name, grammar, history, preloadDemand } of batch)
-      await observeSessionRun(
-        observe,
-        {
-          path: grammar.name,
-          name,
-          actions: history.length,
-        },
-        history,
-        () =>
-          runSessionHistory(grammar, history, () =>
-            createPersistedDriver(
-              true,
-              true,
-              true,
-              false,
-              false,
-              true,
-              preloadDemand,
-            ),
-          ),
-      )
-  },
-  check: (_batch, observations, owed) => checkSessionRuns(observations, owed),
-  reached: (_batch, trace) =>
-    completedSessionRuns(trace).map((run) => run.name),
-  calibrations: sessionRunCalibrations(),
+  limits: `Controlled persisted receiver with two rows and one sync run.`,
+  runHistory: (history, grammar, preloadDemand) =>
+    runSessionHistory(grammar, history, () =>
+      createPersistedDriver(
+        true,
+        true,
+        true,
+        false,
+        false,
+        true,
+        preloadDemand,
+      ),
+    ),
   timeout: 120_000,
 })
 

@@ -216,8 +216,8 @@ violations of existing laws** in `packages/db-sqlite-persistence-core/src/persis
       `sync-metadata-session.persisted-reads-seeds`.
     - Bug #3 (`reloadActiveSubsetsUnsafe`, `applyRowsToCollection`): `M3312`,
       `M3313`, `M3317` and all `acceptedSyncedEntries()` mutations killed.
-  - Remaining 3 non-semantic / boundary survivors (reported transparently, none
-    affecting the closed bug class):
+  - Three mutants survived at `efdf808e7`. The follow-up review below
+    records their dispositions:
     1. `M749` (`L2348` `this.baselineHydratedKeys.clear()` in `setCollection` —
        not-distinguished because `sync-metadata-session-oracle` is scoped to one
        sync run per history, same as adjacent `runWrittenKeys.clear()` /
@@ -234,11 +234,71 @@ violations of existing laws** in `packages/db-sqlite-persistence-core/src/persis
   - Native SQLite receiving covers two real `BrowserCollectionCoordinator` tabs over one `node:sqlite` database in one process; Chromium OPFS, Electron IPC, and the full multi-tab general peer grammar remain open under `#2272`.
   - Retired-demand core-held validation (`persisted-retired-demand-held-rows`) is exercised on the controlled persisted driver (core optimistic holds are not yet wired into `createSQLiteDriver`).
 
-## ORC-001 to ORC-016 Audit
+## Validation work and row attribution
 
-- **ORC-001/002 (Law & Authority):** Every new/extended property states its exact law, cites D4–D22 / `#2341`, and declares explicit limits.
-- **ORC-003/004 (Distinguishable responsibilities & independence):** `SessionModel` derives expectations purely from its independent event log and storage map; no production classifier or helper is imported by the model.
-- **ORC-005–008 (History grammar & legality):** `rowUpdate`, `readFails`, `deletes`, `retireDemand`, and `forceUpdate` are first-class typed actions with legality predicates and unmappers; constructed histories splice prefixes onto generated tails or vary random parameters (`narrow`, `repeats`) rather than fixed literals.
-- **ORC-009–011 (Production path & checkpoints):** Both controlled persisted and native `node:sqlite` + `BrowserCollectionCoordinator` drivers execute through public `persistedCollectionOptions` / `DbClient` / `SyncConfig` APIs; observations check source reads at every step, durable metadata traces at every unheld cut, and consumer/stored rows at settlement.
-- **ORC-012–015 (Calibrations, replay, reach):** Every new property includes `calibrations`, `fixedSeeds`, `states`, `constructed`, and registered IDs in both `oracle-config.ts` and `oracle-replay-manifest.ts`; direct replays and permanent read-hold durable-trace calibrations pass.
-- **ORC-016 (No unit tests inside oracle files):** All oracle files contain only `oracleProperty` registrations; the emitted-work assertion for failed-load baseline recovery lives in `sync-metadata-write-work.test.ts` (ordinary test file). `pnpm lint:changed` reports zero `oracle/*` findings.
+The prep-PR review added `persistence.accepted-row-validation` in
+`persisted-oracle.test.ts` to judge two survivors from the earlier gap report.
+
+- **Law.** An unchanged durable row is no source write under decision 15.
+  A locally confirmed row keeps the attribution defined by
+  [VirtualOrigin](../../reference/type-aliases/VirtualOrigin.md) after a complete
+  subset read. After demand retires, an empty accepted baseline has no rows
+  to validate. A peer rescan still supplies collection metadata.
+- **Reach.** The fixed campaign at seed `2220043` generated 12 complete
+  reads after a local confirmation, 7 empty retired demands, and 17 retired
+  demands with an accepted row. Each corresponding construction reached its
+  state five times in both fixed and random campaigns. Row keys and subset
+  limits vary.
+- **RED and mutants.** M2147 replaces the snapshot equality check with
+  `undefined`. The complete-read construction failed at `after validation`
+  with `$origin: 'remote'` where it owed `'local'` (seed `2220043`, path
+  `0:0`). M3328 widens `acceptedEntries.length > 0` to `>= 0`. The
+  empty-retired-demand construction failed at `retired row reads`: the
+  adapter recorded one row read where the model owed zero (seed `2220043`,
+  path `0:1:1`). Both exact production mutations were isolated in the test
+  runner and rejected at their intended checkpoint.
+- **GREEN.** `pnpm --filter @tanstack/db-sqlite-persistence-core exec vitest run tests/persisted-oracle.test.ts -t persistence.accepted-row-validation --coverage.enabled=false --maxWorkers=2`
+  passed both campaigns and the wrong-observation controls.
+- **Limits.** This campaign drives the production Collection and wrapper
+  through a controlled storage adapter and coordinator. It observes the
+  completed subset read or peer rescan. The metadata session campaigns judge
+  core-held validation and the native SQLite receiving paths separately.
+
+## Follow-up review
+
+Row data and row metadata have separate authority under D4 and D5. A
+metadata-free source update can claim the row. A later bare DbClient seed
+can still clear its metadata. A failed read must preserve that absence when
+it recovers the underlying durable row (D9 and D18).
+
+- **RED.** On `efdf808e7`, the expanded
+  `sync-metadata-session.persisted-read-hold-durability` campaigns fail at
+  `release` after `begin upsert(1) commit seed(1,bare) hold begin upsert(1) commit release`.
+  The source owes absent metadata for row 1 and reads `{"cached":true}`.
+  The native receiver passes the same authored actions. Its real coordinator
+  detects a stream gap and completes an unknown-authorship recovery before
+  the late seed, so the authority premise differs.
+- **Reach and GREEN.** The batch now crosses late bare, late metadata-bearing,
+  and absent seeds. Run
+  `pnpm --filter @tanstack/db-sqlite-persistence-core exec vitest run tests/sync-metadata-session-persisted-oracle.test.ts tests/sync-metadata-session-sqlite-oracle.test.ts -t read-hold-durability --coverage.enabled=false --maxWorkers=2`.
+  The two campaigns passed 22 units. Each of 12 states reached 8/8 generated
+  histories in each fixed and random campaign, 5/5 controlled constructions,
+  and 1/1 native construction. The checker now derives reach from the executed
+  actions. Removing the failed read while preserving its case label now
+  fails both the constructed and generated units at the reach comparison.
+- **Mutant.** Removing the check for accepted bare-seed metadata restores
+  stale cached metadata under the controlled receiver. The oracle rejects it
+  at the release checkpoint. The old runtime `baselineHydratedKeys` tracker
+  is removed, including the clear that M749 mutated. Core tracks bare seed
+  metadata independently of the seeded row.
+- **Narrow reads.** A one-row read over 1,000 accepted rows previously
+  enumerated all 1,000 accepted rows. The same probe enumerates zero on
+  the repaired path. Full validation still takes an accepted-row snapshot,
+  including rows held before publication.
+- **M2147 and M3328.** See the validation work section above. An independent
+  M2147 probe also shows an authority error: after an unrelated peer reload,
+  a later DbClient seed can no longer replace the unchanged cached row.
+- **Limits.** The new late-bare defect reproduces on the controlled
+  no-gap schedule. The one-process native receiver still covers its own
+  real coordinator schedule. Chromium OPFS, Electron IPC, and broader
+  peer histories remain under #2272.

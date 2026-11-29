@@ -3,29 +3,24 @@ import {
   persistedPeerFullGrammar,
   persistedPeerGrammar,
   persistedPeerOnDemandGrammar,
-  readHoldDurabilityBatch,
-  readHoldDurabilityCaseNames,
-  readHoldDurabilityInputArbitrary,
   runSessionHistory,
   seedReinsertReloadReplay,
 } from '../../db/tests/sync-metadata-session-oracle'
 import { oracleProperty } from '../../db/tests/oracle-property'
 import {
   registerKeptMetadataDurabilityProperty,
+  registerReadHoldDurabilityProperty,
   registerSeedReinsertReloadProperty,
 } from './sync-metadata-session-campaign-oracle'
 import { createSQLiteDriver } from './sync-metadata-session-sqlite-driver'
 import {
   checkSessionRuns,
-  completedSessionRuns,
   observeSessionRun,
-  sessionRunCalibrations,
 } from './sync-metadata-session-runs'
 import type {
   SessionAction,
   SessionGrammar,
 } from '../../db/tests/sync-metadata-session-oracle'
-import type { OwedSessionRun } from './sync-metadata-session-runs'
 
 const productionPaths = [
   persistedPeerGrammar,
@@ -119,63 +114,15 @@ registerKeptMetadataDurabilityProperty({
  * model, histories, and durable metadata trace comparison with the controlled
  * receiver.
  */
-type SQLiteReadHoldBatch = ReturnType<typeof readHoldDurabilityBatch>
-const sqliteReadHoldStates = [...readHoldDurabilityCaseNames]
-const sqliteReadHoldRuns = (
-  batch: SQLiteReadHoldBatch,
-): Array<OwedSessionRun> =>
-  batch.map(({ name, grammar, history }) => ({
-    path: grammar.name,
-    name,
-    actions: history.length,
-  }))
-oracleProperty<
-  { narrow: boolean; repeats: number },
-  Array<OwedSessionRun>,
-  SQLiteReadHoldBatch
->({
-  id: `sync-metadata-session.sqlite-read-hold-durability`,
-  law: {
-    statement: `Buffered commits during a native SQLite storage read hold preserve D9/D18/D21/D22 across eventual application, abandonment, and failed-load baseline recovery: durable SQLite metadata traces and source reads agree with the session model at every unheld cut and after settlement.`,
-    authority: `Sync metadata session oracle decisions D4, D9, D12, D18, D21 and D22 (packages/db/tests/sync-metadata-session-oracle.ts) and issue #2341.`,
-    limits: `One-process native node:sqlite with BrowserCollectionCoordinator; two rows, one sync run.`,
-  },
+registerReadHoldDurabilityProperty({
+  property: `sync-metadata-session.sqlite-read-hold-durability`,
   owns: [`src/persisted.ts`, `src/sqlite-core-adapter.ts`],
-  histories: {
-    arbitrary: readHoldDurabilityInputArbitrary,
-    runs: 8,
-    fixedSeeds: [2220039],
-    states: sqliteReadHoldStates,
-    constructed: [
-      {
-        name: `native SQLite read-hold application, abandonment, and failed-load baseline recovery`,
-        enters: sqliteReadHoldStates,
-        build: (input) => input,
-      },
-    ],
-    bases: 1,
-  },
-  resolve: readHoldDurabilityBatch,
-  model: sqliteReadHoldRuns,
-  driver: async (batch, observe) => {
-    for (const { name, grammar, history, preloadDemand } of batch)
-      await observeSessionRun(
-        observe,
-        {
-          path: grammar.name,
-          name,
-          actions: history.length,
-        },
-        history,
-        () =>
-          runSessionHistory(grammar, history, () =>
-            createSQLiteDriver(grammar, { preloadDemand }),
-          ),
-      )
-  },
-  check: (_batch, observations, owed) => checkSessionRuns(observations, owed),
-  reached: (_batch, trace) =>
-    completedSessionRuns(trace).map((run) => run.name),
-  calibrations: sessionRunCalibrations(),
+  limits: `One-process native node:sqlite with BrowserCollectionCoordinator; two rows, one sync run. With no initial demand, the first source notice can trigger unknown-authorship recovery before the late seed.`,
+  runHistory: (history, grammar, preloadDemand) =>
+    runSessionHistory(grammar, history, () =>
+      createSQLiteDriver(grammar, { preloadDemand }),
+    ),
+  bases: 1,
+  constructionName: `native SQLite read-hold application, abandonment, and failed-load baseline recovery`,
   timeout: 240_000,
 })
