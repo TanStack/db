@@ -18,7 +18,7 @@
   ],
   "scripts": {
     "build": "svelte-package --input ./src --output ./dist --tsconfig ./tsconfig.build.json",
-    "test:build": "node ../../scripts/check-built-package.mjs --profile esm-only",
+    "test:build": "tsc --noEmit --strict --skipLibCheck --target ES2022 --module NodeNext scripts/check-provider-types.mts && tsc --noEmit --strict --skipLibCheck --target ES2022 --module ESNext --moduleResolution Bundler scripts/check-provider-types.mts && node ../../scripts/check-built-package.mjs --profile esm-only",
     "lint": "eslint . --fix",
     "test": "vitest --run",
     "test:types": "svelte-check --tsconfig ./tsconfig.json"

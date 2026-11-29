@@ -13,7 +13,7 @@
   "scripts": {
     "build": "pnpm --filter \"./packages/**\" build",
     "build:minified": "pnpm --filter \"./packages/**\" build:minified",
-    "test:build": "node --test scripts/check-built-package.test.mjs && pnpm --filter \"./packages/**\" test:build",
+    "test:build": "node --test scripts/check-built-package.test.mjs && pnpm --no-sort --filter \"./packages/**\" test:build",
     "changeset": "changeset",
     "changeset:publish": "node scripts/publish-packages.mjs",
     "changeset:version": "node scripts/version-packages.mjs",
@@ -69,6 +69,7 @@
     "@typescript-eslint/eslint-plugin": "^8.72.1",
     "@typescript-eslint/parser": "^8.72.1",
     "@vitejs/plugin-react": "^6.2.1",
+    "cross-spawn": "7.0.6",
     "esbuild": "0.28.2",
     "eslint": "^9.39.5",
     "eslint-import-resolver-typescript": "^4.4.5",
