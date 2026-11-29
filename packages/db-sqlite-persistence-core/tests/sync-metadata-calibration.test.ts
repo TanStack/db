@@ -142,51 +142,47 @@ it(`rejects a wrong intermediate durable write followed by repair during a read 
     .filter(({ preloadDemand }) => preloadDemand)
   expect(cases).toHaveLength(6)
   for (const { name, grammar, history } of cases) {
-    const baseline = await runSessionHistory(
-      grammar,
-      history,
-      () => createPersistedDriver(true, true, true, false, false, true, true),
+    const baseline = await runSessionHistory(grammar, history, () =>
+      createPersistedDriver(true, true, true, false, false, true, true),
     )
     expect(baseline.mismatch, name).toBeUndefined()
     let injected = false
-    const mutant = await runSessionHistory(
-      grammar,
-      history,
-      async () => {
-        const driver = await createPersistedDriver(
-          true,
-          true,
-          true,
-          false,
-          false,
-          true,
-          true,
-        )
-        const trace = driver.storedMetadataTrace!
-        let released = false
-        const release = driver.release
-        driver.release = async () => {
-          await release()
-          released = true
-        }
-        driver.storedMetadataTrace = () => {
-          const snapshots = trace()
-          if (!released) return snapshots
-          injected = true
-          // Inject a wrong intermediate durable write followed by the true
-          // final snapshot so final state still agrees while the trace fails.
-          const last = snapshots.at(-1)!
-          return [
-            ...snapshots.slice(0, -1),
-            { ...last, 1: { corrupt: `transient read-hold durable write` } },
-            last,
-          ]
-        }
-        return driver
-      },
-    )
+    const mutant = await runSessionHistory(grammar, history, async () => {
+      const driver = await createPersistedDriver(
+        true,
+        true,
+        true,
+        false,
+        false,
+        true,
+        true,
+      )
+      const trace = driver.storedMetadataTrace!
+      let released = false
+      const release = driver.release
+      driver.release = async () => {
+        await release()
+        released = true
+      }
+      driver.storedMetadataTrace = () => {
+        const snapshots = trace()
+        if (!released) return snapshots
+        injected = true
+        // Inject a wrong intermediate durable write followed by the true
+        // final snapshot so final state still agrees while the trace fails.
+        const last = snapshots.at(-1)!
+        return [
+          ...snapshots.slice(0, -1),
+          { ...last, 1: { corrupt: `transient read-hold durable write` } },
+          last,
+        ]
+      }
+      return driver
+    })
     expect(injected, name).toBe(true)
-    expect(mutant.mismatch?.law, name).toContain(`keeping metadata does not write`)
+    expect(mutant.mismatch?.law, name).toContain(
+      `keeping metadata does not write`,
+    )
     expect(mutant.mismatch?.action, name).toEqual({ type: `release` })
   }
 }, 30_000)

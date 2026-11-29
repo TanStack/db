@@ -76,7 +76,11 @@ type SyncActions = Parameters<SyncConfig<Row, number>[`sync`]>[0]
  * every durable row and returns them to reads, so a storage read during the
  * run hands this tab's own rows back to the wrapper.
  */
-function createHoldingAdapter(cached = false, stores = false, fullRows = false) {
+function createHoldingAdapter(
+  cached = false,
+  stores = false,
+  fullRows = false,
+) {
   let holdNext = false
   let releaseStore: (() => void) | undefined
   let latest = { term: 0, seq: 0, rowVersion: 0 }
