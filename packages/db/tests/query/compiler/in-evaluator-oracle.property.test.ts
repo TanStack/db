@@ -1,7 +1,8 @@
 import fc from 'fast-check'
 import { Temporal } from 'temporal-polyfill'
 import { compileExpression } from '../../../src/query/compiler/evaluators.js'
-import { Func, PropRef, Value } from '../../../src/query/ir.js'
+import { inArray } from '../../../src/query/builder/functions.js'
+import { PropRef, Value } from '../../../src/query/ir.js'
 import {
   differs,
   oracleProperty,
@@ -345,9 +346,7 @@ function driveIn(
   const list = plan.listFromRow
     ? new PropRef([`row`, `list`])
     : new Value(plan.list)
-  const evaluate = compileExpression(
-    new Func(`in`, [new PropRef([`row`, `value`]), list]),
-  )
+  const evaluate = compileExpression(inArray(new PropRef([`row`, `value`]), list))
   evaluate({ row: { value: `a`, list: [`a`] } })
   observe(
     `evaluation returned`,
@@ -398,7 +397,10 @@ oracleProperty({
     authority: `The IN and equality contracts in evaluators.ts, stated at the start of this owner.`,
     limits: `The original finite value pool and retained fixed values, arrays of zero to six items, constant or row-field lists. No non-array-list, WHERE publication, index, or subset-loading claim.`,
   },
-  owns: [`src/query/compiler/evaluators.ts#compileExpression`],
+  owns: [
+    `src/query/compiler/evaluators.ts#compileExpression`,
+    `src/query/compiler/func-evaluators.ts#compileIn`,
+  ],
   histories: {
     arbitrary: inCase,
     runs: 2000,
@@ -540,7 +542,10 @@ oracleProperty({
     authority: `The IN and equality contracts in evaluators.ts, stated at the start of this owner.`,
     limits: `The original calibration search: 500 candidates sampled at seed 0x2029 from the original 28-value pool, replayed through the shared model, driver, and check. No non-array-list, WHERE publication, index, or subset-loading claim.`,
   },
-  owns: [`src/query/compiler/evaluators.ts#compileExpression`],
+  owns: [
+    `src/query/compiler/evaluators.ts#compileExpression`,
+    `src/query/compiler/func-evaluators.ts#compileIn`,
+  ],
   histories: originalCalibrationCandidates,
   label: (history) =>
     `original calibration candidate ${originalCalibrationCandidates.indexOf(history) + 1} of 500`,

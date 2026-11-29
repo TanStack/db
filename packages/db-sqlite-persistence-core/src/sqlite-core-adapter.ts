@@ -2,6 +2,7 @@ import {
   IR,
   compareTemporalValues,
   compileSingleRowExpression,
+  registerAllFuncEvaluators,
   safeRandomUUID,
   toBooleanPredicate,
 } from '@tanstack/db'
@@ -574,6 +575,7 @@ type CompiledRowExpressionEvaluator = (row: Record<string, unknown>) => unknown
 function compileRowExpressionEvaluator(
   expression: IR.BasicExpression,
 ): CompiledRowExpressionEvaluator {
+  registerAllFuncEvaluators()
   let baseEvaluator: ReturnType<typeof compileSingleRowExpression>
   try {
     baseEvaluator = compileSingleRowExpression(expression)

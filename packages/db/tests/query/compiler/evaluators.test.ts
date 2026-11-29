@@ -1,14 +1,19 @@
 // Ordinary evaluator unit tests: literal inputs with hand-written expectations
 // for compileExpression and compileSingleRowExpression. The LIKE law and its
 // campaigns are owned by evaluators-oracle.test.ts.
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
 import { Temporal } from 'temporal-polyfill'
 import {
   compileExpression,
   compileSingleRowExpression,
 } from '../../../src/query/compiler/evaluators.js'
+import { registerAllFuncEvaluators } from '../../../src/query/compiler/func-evaluators.js'
 import { Func, PropRef, Value } from '../../../src/query/ir.js'
 import type { NamespacedRow } from '../../../src/types.js'
+
+beforeAll(() => {
+  registerAllFuncEvaluators()
+})
 
 describe(`evaluators`, () => {
   describe(`compileExpression`, () => {

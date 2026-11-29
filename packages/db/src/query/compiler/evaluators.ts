@@ -3,65 +3,26 @@ import {
   UnknownExpressionTypeError,
   UnknownFunctionError,
 } from '../../errors.js'
-import {
-  areValuesEqual,
-  compareValues,
-  isUint8Array,
-  isUnorderable,
-  normalizeValue,
-} from '../../utils/comparison.js'
 import { getPropRefPropertyPath, getPropRefSourceAlias } from '../ir.js'
-import { codedMessage, devBuild } from '../../error-message.js'
 import {
   PARENT_PROJECTION_NOT_FOUND,
   getParentContextProjectedValue,
 } from '../equality-value-identity.js'
 import { getNamespacedRouteMetadata } from './route-metadata.js'
+import {
+  getFallbackFuncCompiler,
+  getFuncCompiler,
+} from './func-registry.js'
+import {
+  compileAnd,
+  compileArray,
+  compileEq,
+  isCaseWhenConditionTrue,
+} from './func-evaluators.js'
 import type { BasicExpression, Func, PropRef } from '../ir.js'
 import type { NamespacedRow } from '../../types.js'
 
-/**
- * Helper function to check if a value is null or undefined (represents UNKNOWN in 3-valued logic)
- */
-function isUnknown(value: any): boolean {
-  return value === null || value === undefined
-}
-
-function normalizeEqualityOperand(value: unknown): unknown {
-  // Byte comparison needs no Map-key encoding, even for large binary values.
-  return isUint8Array(value) ? value : normalizeValue(value)
-}
-
-/**
- * Equality that follows PostgreSQL float semantics for `NaN`/invalid Dates:
- * such values are equal to one another and unequal to anything else. For all
- * other values it defers to {@link areValuesEqual}. Operands must not be
- * null/undefined (callers handle UNKNOWN first).
- */
-function valuesEqual(a: any, b: any): boolean {
-  if (isUnorderable(a) || isUnorderable(b)) {
-    return isUnorderable(a) && isUnorderable(b)
-  }
-  return areValuesEqual(a, b)
-}
-
-function toDateValue(value: any): Date | null {
-  if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? null : value
-  }
-
-  if (typeof value === `string` || typeof value === `number`) {
-    const parsed = new Date(value)
-    return Number.isNaN(parsed.getTime()) ? null : parsed
-  }
-
-  return null
-}
-
-function evaluateStrftime(format: string, date: Date): string {
-  const iso = date.toISOString()
-  return format === `%Y-%m-%d` ? iso.slice(0, 10) : iso
-}
+export { isCaseWhenConditionTrue }
 
 /**
  * Converts a 3-valued logic result to a boolean for use in WHERE/HAVING filters.
@@ -208,6 +169,13 @@ function compileSingleRowRef(ref: PropRef): CompiledSingleRowExpression {
   }
 }
 
+function getCoreFuncCompiler(name: string) {
+  if (name === `eq`) return compileEq
+  if (name === `and`) return compileAnd
+  if (name === `array`) return compileArray
+  return getFallbackFuncCompiler(name)
+}
+
 /**
  * Compiles a function expression for both namespaced and single-row evaluation
  */
@@ -216,377 +184,9 @@ function compileFunction(func: Func, isSingleRow: boolean): (data: any) => any {
   const compiledArgs = func.args.map((arg) =>
     compileExpressionInternal(arg, isSingleRow),
   )
-
-  switch (func.name) {
-    case `array`:
-      return (data) => compiledArgs.map((evaluate) => evaluate(data))
-    // Comparison operators
-    case `eq`: {
-      const argA = compiledArgs[0]!
-      const argB = compiledArgs[1]!
-      return (data) => {
-        const rawA = argA(data)
-        const rawB = argB(data)
-        // Same-type strings and booleans need no normalization; this is the
-        // hot path for predicate scans and change filtering.
-        const typeA = typeof rawA
-        if (
-          typeA === typeof rawB &&
-          (typeA === `string` || typeA === `boolean`)
-        ) {
-          return rawA === rawB
-        }
-        const a = normalizeEqualityOperand(rawA)
-        const b = normalizeEqualityOperand(rawB)
-        // In 3-valued logic, any comparison with null/undefined returns UNKNOWN
-        if (isUnknown(a) || isUnknown(b)) {
-          return null
-        }
-        // NaN/invalid Dates are equal to one another (PostgreSQL semantics);
-        // otherwise use areValuesEqual for proper Uint8Array/Buffer comparison
-        return valuesEqual(a, b)
-      }
-    }
-    case `gt`:
-    case `gte`:
-    case `lt`:
-    case `lte`: {
-      const argA = compiledArgs[0]!
-      const argB = compiledArgs[1]!
-      const isGt = func.name[0] === `g`
-      const allowEq = func.name.length === 3
-      return (data) => {
-        const a = argA(data)
-        const b = argB(data)
-        if (isUnknown(a) || isUnknown(b)) return null
-        if (isUnorderable(a) || isUnorderable(b)) {
-          const primary = isGt ? a : b
-          const secondary = isGt ? b : a
-          return allowEq
-            ? isUnorderable(primary)
-            : isUnorderable(primary) && !isUnorderable(secondary)
-        }
-        const cmp = isGt ? compareValues(a, b) : compareValues(b, a)
-        return allowEq ? cmp >= 0 : cmp > 0
-      }
-    }
-
-    // Boolean operators
-    case `and`:
-    case `or`: {
-      const shortCircuit = func.name === `or`
-      return (data) => {
-        let hasUnknown = false
-        for (const compiledArg of compiledArgs) {
-          const result = compiledArg(data)
-          if (result === shortCircuit) return shortCircuit
-          if (isUnknown(result)) hasUnknown = true
-        }
-        return hasUnknown ? null : !shortCircuit
-      }
-    }
-    case `not`: {
-      const arg = compiledArgs[0]!
-      return (data) => {
-        // 3-valued logic for NOT:
-        // - NOT null = null
-        // - NOT true = false
-        // - NOT false = true
-        const result = arg(data)
-        if (isUnknown(result)) {
-          return null
-        }
-        return !result
-      }
-    }
-
-    // Array operators
-    case `in`: {
-      const valueEvaluator = compiledArgs[0]!
-      const arrayEvaluator = compiledArgs[1]!
-      const list = func.args[1]!
-      if (list.type === `val` && Array.isArray(list.value)) {
-        // A constant list, such as join demand's key list, becomes a Set of
-        // normalized keys. Set membership uses SameValueZero, which matches
-        // `valuesEqual` on normalized operands: NaN equals NaN and -0 equals
-        // 0. Byte arrays stay out of the Set and compare by content, so no
-        // byte array is encoded as a string.
-        const items = list.value.filter((item) => !isUnknown(item))
-        const bytes = items.filter(isUint8Array)
-        const keys = new Set(
-          items.filter((item) => !isUint8Array(item)).map(normalizeValue),
-        )
-        return (data) => {
-          const value = valueEvaluator(data)
-          if (isUnknown(value)) return null
-          return isUint8Array(value)
-            ? bytes.some((item) => areValuesEqual(item, value))
-            : keys.has(normalizeValue(value))
-        }
-      }
-      return (data) => {
-        const value = normalizeEqualityOperand(valueEvaluator(data))
-        const array = arrayEvaluator(data)
-        // In 3-valued logic, if the value is null/undefined, return UNKNOWN
-        if (isUnknown(value)) {
-          return null
-        }
-        if (!Array.isArray(array)) {
-          return false
-        }
-        return array.some((item) =>
-          valuesEqual(normalizeEqualityOperand(item), value),
-        )
-      }
-    }
-
-    // String operators
-    case `like`:
-    case `ilike`: {
-      const valueEvaluator = compiledArgs[0]!
-      const patternEvaluator = compiledArgs[1]!
-      const caseInsensitive = func.name === `ilike`
-      return (data) => {
-        const value = valueEvaluator(data)
-        const pattern = patternEvaluator(data)
-        if (isUnknown(value) || isUnknown(pattern)) return null
-        return evaluateLike(value, pattern, caseInsensitive)
-      }
-    }
-
-    // String functions
-    case `upper`: {
-      const arg = compiledArgs[0]!
-      return (data) => {
-        const value = arg(data)
-        return typeof value === `string` ? value.toUpperCase() : value
-      }
-    }
-    case `lower`: {
-      const arg = compiledArgs[0]!
-      return (data) => {
-        const value = arg(data)
-        return typeof value === `string` ? value.toLowerCase() : value
-      }
-    }
-    case `length`: {
-      const arg = compiledArgs[0]!
-      return (data) => {
-        const value = arg(data)
-        if (typeof value === `string`) {
-          return value.length
-        }
-        if (Array.isArray(value)) {
-          return value.length
-        }
-        return 0
-      }
-    }
-    case `concat`:
-      return (data) => {
-        return compiledArgs
-          .map((evaluator) => {
-            const arg = evaluator(data)
-            try {
-              return String(arg ?? ``)
-            } catch {
-              try {
-                return JSON.stringify(arg) || ``
-              } catch {
-                return `[object]`
-              }
-            }
-          })
-          .join(``)
-      }
-    case `coalesce`:
-      return (data) => {
-        for (const evaluator of compiledArgs) {
-          const value = evaluator(data)
-          if (value !== null && value !== undefined) {
-            return value
-          }
-        }
-        return null
-      }
-    case `caseWhen`: {
-      const hasDefaultValue = compiledArgs.length % 2 === 1
-      const pairCount = Math.floor(compiledArgs.length / 2)
-
-      if (compiledArgs.length < 2) {
-        throw new Error(
-          devBuild() && process.env.NODE_ENV !== `production`
-            ? `caseWhen() requires at least two arguments`
-            : codedMessage(127),
-        )
-      }
-
-      return (data) => {
-        for (let i = 0; i < pairCount; i++) {
-          const condition = compiledArgs[i * 2]!
-          if (isCaseWhenConditionTrue(condition(data))) {
-            const value = compiledArgs[i * 2 + 1]!
-            return value(data)
-          }
-        }
-
-        if (hasDefaultValue) {
-          return compiledArgs[compiledArgs.length - 1]!(data)
-        }
-
-        return null
-      }
-    }
-
-    // Math functions
-    case `add`: {
-      const argA = compiledArgs[0]!
-      const argB = compiledArgs[1]!
-      return (data) => {
-        const a = argA(data)
-        const b = argB(data)
-        return (a ?? 0) + (b ?? 0)
-      }
-    }
-    case `subtract`: {
-      const argA = compiledArgs[0]!
-      const argB = compiledArgs[1]!
-      return (data) => {
-        const a = argA(data)
-        const b = argB(data)
-        return (a ?? 0) - (b ?? 0)
-      }
-    }
-    case `multiply`: {
-      const argA = compiledArgs[0]!
-      const argB = compiledArgs[1]!
-      return (data) => {
-        const a = argA(data)
-        const b = argB(data)
-        return (a ?? 0) * (b ?? 0)
-      }
-    }
-    case `divide`: {
-      const argA = compiledArgs[0]!
-      const argB = compiledArgs[1]!
-      return (data) => {
-        const a = argA(data)
-        const b = argB(data)
-        const divisor = b ?? 0
-        return divisor !== 0 ? (a ?? 0) / divisor : null
-      }
-    }
-    case `date`: {
-      const arg = compiledArgs[0]!
-      return (data) => {
-        const value = arg(data)
-        const dateValue = toDateValue(value)
-        return dateValue ? dateValue.toISOString().slice(0, 10) : null
-      }
-    }
-    case `datetime`: {
-      const arg = compiledArgs[0]!
-      return (data) => {
-        const value = arg(data)
-        const dateValue = toDateValue(value)
-        return dateValue ? dateValue.toISOString() : null
-      }
-    }
-    case `strftime`: {
-      const formatArg = compiledArgs[0]!
-      const sourceArg = compiledArgs[1]!
-      return (data) => {
-        const format = formatArg(data)
-        if (typeof format !== `string`) {
-          return null
-        }
-        const sourceValue = sourceArg(data)
-        const dateValue = toDateValue(sourceValue)
-        if (!dateValue) {
-          return null
-        }
-        return evaluateStrftime(format, dateValue)
-      }
-    }
-
-    // Null/undefined checking functions
-    case `isUndefined`: {
-      const arg = compiledArgs[0]!
-      return (data) => {
-        const value = arg(data)
-        return value === undefined
-      }
-    }
-    case `isNull`: {
-      const arg = compiledArgs[0]!
-      return (data) => {
-        const value = arg(data)
-        return value === null
-      }
-    }
-
-    default:
-      throw new UnknownFunctionError(func.name)
+  const compiler = getFuncCompiler(func) ?? getCoreFuncCompiler(func.name)
+  if (!compiler) {
+    throw new UnknownFunctionError(func.name)
   }
-}
-
-export function isCaseWhenConditionTrue(value: any): boolean {
-  return Boolean(value)
-}
-
-/**
- * Evaluates LIKE/ILIKE patterns
- *
- * `%` matches any sequence of characters (including none), `_` matches
- * exactly one. The pattern is matched with an iterative two-pointer walk
- * instead of being compiled to a RegExp: patterns with many `%` wildcards
- * would produce overlapping `.*` segments whose catastrophic backtracking
- * makes near-miss inputs take exponential time (CWE-1333). The walk is
- * O(value.length * pattern.length) in the worst case.
- */
-function evaluateLike(
-  value: any,
-  pattern: any,
-  caseInsensitive: boolean,
-): boolean {
-  if (typeof value !== `string` || typeof pattern !== `string`) {
-    return false
-  }
-
-  const searchValue = caseInsensitive ? value.toLowerCase() : value
-  const searchPattern = caseInsensitive ? pattern.toLowerCase() : pattern
-
-  let valueIndex = 0
-  let patternIndex = 0
-  // Position of the most recent `%` and the value position it restarts from
-  let starPatternIndex = -1
-  let starValueIndex = 0
-
-  while (valueIndex < searchValue.length) {
-    const patternChar =
-      patternIndex < searchPattern.length
-        ? searchPattern[patternIndex]
-        : undefined
-    if (patternChar === `%`) {
-      starPatternIndex = patternIndex
-      starValueIndex = valueIndex
-      patternIndex++
-    } else if (patternChar === `_` || patternChar === searchValue[valueIndex]) {
-      valueIndex++
-      patternIndex++
-    } else if (starPatternIndex !== -1) {
-      // Mismatch after a `%`: let it consume one more character and retry
-      starValueIndex++
-      valueIndex = starValueIndex
-      patternIndex = starPatternIndex + 1
-    } else {
-      return false
-    }
-  }
-
-  // The value is consumed; only trailing `%` wildcards may remain
-  while (searchPattern[patternIndex] === `%`) {
-    patternIndex++
-  }
-  return patternIndex === searchPattern.length
+  return compiler(compiledArgs, func)
 }

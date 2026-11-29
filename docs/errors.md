@@ -1458,7 +1458,7 @@ ${name} cannot be used inside expressions (e.g., coalesce(), eq(), not()). Use $
 
 <a id="error-127"></a>
 
-## Error 127: `query/compiler/evaluators.ts`
+## Error 127: `query/compiler/func-evaluators.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 

@@ -130,3 +130,5 @@ export { operators, type OperatorName } from './query/builder/functions.js'
 export { compareTemporalValues } from './utils/comparison'
 /** @internal Used by first-party collection adapters. */
 export { makeComparator } from './utils/comparison'
+/** @internal Used by first-party persistence to evaluate wire-deserialized IR. */
+export { registerAllFuncEvaluators } from './query/compiler/func-evaluators.js'

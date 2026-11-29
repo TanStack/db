@@ -4,6 +4,7 @@ import { createCollection } from '../src/collection/index.js'
 import { CollectionSubscription } from '../src/collection/subscription.js'
 import { createDeferred } from '../src/deferred.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
+import { gt, or } from '../src/query/builder/functions.js'
 import { Func, PropRef, Value } from '../src/query/ir.js'
 import { DeduplicatedLoadSubset } from '../src/query/subset-dedupe.js'
 import { captureMicrotaskErrors, flushPromises } from './utils'
@@ -1760,10 +1761,10 @@ describe(`CollectionSubscription status tracking`, () => {
       {
         grouping,
         predicate: `unrouted or`,
-        where: new Func(`or`, [
+        where: or(
           statusA,
           new Func(`eq`, [new PropRef([`status`]), new Value(`z`)]),
-        ]),
+        ),
       },
     ]),
   )(
@@ -2829,7 +2830,7 @@ describe(`CollectionSubscription status tracking`, () => {
       const subscription = collection.subscribeChanges(() => {}, {
         includeInitialState: false,
       })
-      const where = new Func(`gt`, [new PropRef([`value`]), new Value(operand)])
+      const where = gt(new PropRef([`value`]), new Value(operand))
 
       expect(() =>
         subscription.requestSnapshot({ where, optimizedOnly: false }),

@@ -1,6 +1,32 @@
 import { Aggregate, Func, isBasicOrAggregateExpression } from '../ir'
 import { codedMessage, devBuild } from '../../error-message.js'
 import { grouping } from '../compiler/grouping.js'
+import { attachFuncCompiler } from '../compiler/func-registry.js'
+import {
+  compileAdd,
+  compileAnd,
+  compileCaseWhen,
+  compileCoalesce,
+  compileConcat,
+  compileDivide,
+  compileEq,
+  compileGt,
+  compileGte,
+  compileIlike,
+  compileIn,
+  compileIsNull,
+  compileIsUndefined,
+  compileLength,
+  compileLike,
+  compileLower,
+  compileLt,
+  compileLte,
+  compileMultiply,
+  compileNot,
+  compileOr,
+  compileSubtract,
+  compileUpper,
+} from '../compiler/func-evaluators.js'
 import { isRefProxy, toExpression } from './ref-proxy.js'
 import {
   registerCaseWhenWrapper,
@@ -200,7 +226,10 @@ export function eq<T extends string | number | boolean>(
 ): BasicExpression<boolean>
 export function eq<T>(left: Aggregate<T>, right: any): BasicExpression<boolean>
 export function eq(left: any, right: any): BasicExpression<boolean> {
-  return new Func(`eq`, [toExpression(left), toExpression(right)])
+  return attachFuncCompiler(
+    new Func(`eq`, [toExpression(left), toExpression(right)]),
+    compileEq,
+  )
 }
 
 export function gt<L extends ExpressionLike, R extends ExpressionLike>(
@@ -217,7 +246,10 @@ export function gt<T extends string | number>(
 ): BasicExpression<boolean>
 export function gt<T>(left: Aggregate<T>, right: any): BasicExpression<boolean>
 export function gt(left: any, right: any): BasicExpression<boolean> {
-  return new Func(`gt`, [toExpression(left), toExpression(right)])
+  return attachFuncCompiler(
+    new Func(`gt`, [toExpression(left), toExpression(right)]),
+    compileGt,
+  )
 }
 
 export function gte<L extends ExpressionLike, R extends ExpressionLike>(
@@ -234,7 +266,10 @@ export function gte<T extends string | number>(
 ): BasicExpression<boolean>
 export function gte<T>(left: Aggregate<T>, right: any): BasicExpression<boolean>
 export function gte(left: any, right: any): BasicExpression<boolean> {
-  return new Func(`gte`, [toExpression(left), toExpression(right)])
+  return attachFuncCompiler(
+    new Func(`gte`, [toExpression(left), toExpression(right)]),
+    compileGte,
+  )
 }
 
 export function lt<L extends ExpressionLike, R extends ExpressionLike>(
@@ -251,7 +286,10 @@ export function lt<T extends string | number>(
 ): BasicExpression<boolean>
 export function lt<T>(left: Aggregate<T>, right: any): BasicExpression<boolean>
 export function lt(left: any, right: any): BasicExpression<boolean> {
-  return new Func(`lt`, [toExpression(left), toExpression(right)])
+  return attachFuncCompiler(
+    new Func(`lt`, [toExpression(left), toExpression(right)]),
+    compileLt,
+  )
 }
 
 export function lte<L extends ExpressionLike, R extends ExpressionLike>(
@@ -268,7 +306,10 @@ export function lte<T extends string | number>(
 ): BasicExpression<boolean>
 export function lte<T>(left: Aggregate<T>, right: any): BasicExpression<boolean>
 export function lte(left: any, right: any): BasicExpression<boolean> {
-  return new Func(`lte`, [toExpression(left), toExpression(right)])
+  return attachFuncCompiler(
+    new Func(`lte`, [toExpression(left), toExpression(right)]),
+    compileLte,
+  )
 }
 
 // Overloads for and() - support 2 or more arguments
@@ -281,9 +322,12 @@ export function and(
   ...rest: Array<ExpressionLike>
 ): BasicExpression<boolean> {
   const allArgs = [left, right, ...rest]
-  return new Func(
-    `and`,
-    allArgs.map((arg) => toExpression(arg)),
+  return attachFuncCompiler(
+    new Func(
+      `and`,
+      allArgs.map((arg) => toExpression(arg)),
+    ),
+    compileAnd,
   )
 }
 
@@ -297,9 +341,12 @@ export function or(
   ...rest: Array<ExpressionLike>
 ): BasicExpression<boolean> {
   const allArgs = [left, right, ...rest]
-  return new Func(
-    `or`,
-    allArgs.map((arg) => toExpression(arg)),
+  return attachFuncCompiler(
+    new Func(
+      `or`,
+      allArgs.map((arg) => toExpression(arg)),
+    ),
+    compileOr,
   )
 }
 
@@ -307,7 +354,7 @@ export function not<T extends ExpressionLike>(
   value: T,
 ): WithAggregate<BasicExpression<boolean>, T>
 export function not(value: ExpressionLike): BasicExpression<boolean> {
-  return new Func(`not`, [toExpression(value)])
+  return attachFuncCompiler(new Func(`not`, [toExpression(value)]), compileNot)
 }
 
 // Null/undefined checking functions
@@ -315,14 +362,20 @@ export function isUndefined<T extends ExpressionLike>(
   value: T,
 ): WithAggregate<BasicExpression<boolean>, T>
 export function isUndefined(value: ExpressionLike): BasicExpression<boolean> {
-  return new Func(`isUndefined`, [toExpression(value)])
+  return attachFuncCompiler(
+    new Func(`isUndefined`, [toExpression(value)]),
+    compileIsUndefined,
+  )
 }
 
 export function isNull<T extends ExpressionLike>(
   value: T,
 ): WithAggregate<BasicExpression<boolean>, T>
 export function isNull(value: ExpressionLike): BasicExpression<boolean> {
-  return new Func(`isNull`, [toExpression(value)])
+  return attachFuncCompiler(
+    new Func(`isNull`, [toExpression(value)]),
+    compileIsNull,
+  )
 }
 
 export function inArray<L extends ExpressionLike, R extends ExpressionLike>(
@@ -333,7 +386,10 @@ export function inArray(
   value: ExpressionLike,
   array: ExpressionLike,
 ): BasicExpression<boolean> {
-  return new Func(`in`, [toExpression(value), toExpression(array)])
+  return attachFuncCompiler(
+    new Func(`in`, [toExpression(value), toExpression(array)]),
+    compileIn,
+  )
 }
 
 export function like<L extends StringLike, R extends StringLike>(
@@ -345,7 +401,10 @@ export function like(
   right: StringLike,
 ): BasicExpression<boolean>
 export function like(left: any, right: any): BasicExpression<boolean> {
-  return new Func(`like`, [toExpression(left), toExpression(right)])
+  return attachFuncCompiler(
+    new Func(`like`, [toExpression(left), toExpression(right)]),
+    compileLike,
+  )
 }
 
 export function ilike<L extends StringLike, R extends StringLike>(
@@ -356,7 +415,10 @@ export function ilike(
   left: StringLike,
   right: StringLike,
 ): BasicExpression<boolean> {
-  return new Func(`ilike`, [toExpression(left), toExpression(right)])
+  return attachFuncCompiler(
+    new Func(`ilike`, [toExpression(left), toExpression(right)]),
+    compileIlike,
+  )
 }
 
 // Functions
@@ -364,28 +426,28 @@ export function ilike(
 export function upper<T extends ExpressionLike>(
   arg: T,
 ): WithAggregate<StringFunctionReturnType<T>, T> {
-  return new Func(`upper`, [toExpression(arg)]) as WithAggregate<
-    StringFunctionReturnType<T>,
-    T
-  >
+  return attachFuncCompiler(
+    new Func(`upper`, [toExpression(arg)]),
+    compileUpper,
+  ) as WithAggregate<StringFunctionReturnType<T>, T>
 }
 
 export function lower<T extends ExpressionLike>(
   arg: T,
 ): WithAggregate<StringFunctionReturnType<T>, T> {
-  return new Func(`lower`, [toExpression(arg)]) as WithAggregate<
-    StringFunctionReturnType<T>,
-    T
-  >
+  return attachFuncCompiler(
+    new Func(`lower`, [toExpression(arg)]),
+    compileLower,
+  ) as WithAggregate<StringFunctionReturnType<T>, T>
 }
 
 export function length<T extends ExpressionLike>(
   arg: T,
 ): WithAggregate<NumericFunctionReturnType<T>, T> {
-  return new Func(`length`, [toExpression(arg)]) as WithAggregate<
-    NumericFunctionReturnType<T>,
-    T
-  >
+  return attachFuncCompiler(
+    new Func(`length`, [toExpression(arg)]),
+    compileLength,
+  ) as WithAggregate<NumericFunctionReturnType<T>, T>
 }
 
 export function concat<T extends StringifiableScalar>(
@@ -412,9 +474,12 @@ export function concat(
     return new ConcatToArrayWrapper(toArrayArg.query, toArrayArg.runtime)
   }
 
-  return new Func(
-    `concat`,
-    args.map((arg) => toExpression(arg)),
+  return attachFuncCompiler(
+    new Func(
+      `concat`,
+      args.map((arg) => toExpression(arg)),
+    ),
+    compileConcat,
   )
 }
 
@@ -445,9 +510,12 @@ type CoalesceReturnType<T extends Array<ExpressionLike>> = WithAggregate<
 export function coalesce<T extends [ExpressionLike, ...Array<ExpressionLike>]>(
   ...args: T
 ): CoalesceReturnType<T> {
-  return new Func(
-    `coalesce`,
-    args.map((arg) => toExpression(arg)),
+  return attachFuncCompiler(
+    new Func(
+      `coalesce`,
+      args.map((arg) => toExpression(arg)),
+    ),
+    compileCoalesce,
   ) as CoalesceReturnType<T>
 }
 
@@ -519,9 +587,12 @@ export function caseWhen(...args: Array<CaseWhenValue>): any {
   }
 
   if (caseWhenHasOnlyExpressionValues(args)) {
-    return new Func(
-      `caseWhen`,
-      args.map((arg) => toExpression(arg)),
+    return attachFuncCompiler(
+      new Func(
+        `caseWhen`,
+        args.map((arg) => toExpression(arg)),
+      ),
+      compileCaseWhen,
     )
   }
 
@@ -532,40 +603,40 @@ export function add<T1 extends ExpressionLike, T2 extends ExpressionLike>(
   left: T1,
   right: T2,
 ): WithAggregate<BinaryNumericReturnType, [T1, T2]> {
-  return new Func(`add`, [
-    toExpression(left),
-    toExpression(right),
-  ]) as WithAggregate<BinaryNumericReturnType, [T1, T2]>
+  return attachFuncCompiler(
+    new Func(`add`, [toExpression(left), toExpression(right)]),
+    compileAdd,
+  ) as WithAggregate<BinaryNumericReturnType, [T1, T2]>
 }
 
 export function subtract<T1 extends ExpressionLike, T2 extends ExpressionLike>(
   left: T1,
   right: T2,
 ): WithAggregate<BinaryNumericReturnType, [T1, T2]> {
-  return new Func(`subtract`, [
-    toExpression(left),
-    toExpression(right),
-  ]) as WithAggregate<BinaryNumericReturnType, [T1, T2]>
+  return attachFuncCompiler(
+    new Func(`subtract`, [toExpression(left), toExpression(right)]),
+    compileSubtract,
+  ) as WithAggregate<BinaryNumericReturnType, [T1, T2]>
 }
 
 export function multiply<T1 extends ExpressionLike, T2 extends ExpressionLike>(
   left: T1,
   right: T2,
 ): WithAggregate<BinaryNumericReturnType, [T1, T2]> {
-  return new Func(`multiply`, [
-    toExpression(left),
-    toExpression(right),
-  ]) as WithAggregate<BinaryNumericReturnType, [T1, T2]>
+  return attachFuncCompiler(
+    new Func(`multiply`, [toExpression(left), toExpression(right)]),
+    compileMultiply,
+  ) as WithAggregate<BinaryNumericReturnType, [T1, T2]>
 }
 
 export function divide<T1 extends ExpressionLike, T2 extends ExpressionLike>(
   left: T1,
   right: T2,
 ): WithAggregate<DivideReturnType, [T1, T2]> {
-  return new Func(`divide`, [
-    toExpression(left),
-    toExpression(right),
-  ]) as WithAggregate<DivideReturnType, [T1, T2]>
+  return attachFuncCompiler(
+    new Func(`divide`, [toExpression(left), toExpression(right)]),
+    compileDivide,
+  ) as WithAggregate<DivideReturnType, [T1, T2]>
 }
 
 // Aggregates
