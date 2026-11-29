@@ -450,3 +450,33 @@ metadata, or no seed. These actions leave the durable baseline intact.
   Its scope stops at cleanup and restart of the same Collection object.
   Reload that retains public rows, native host restart, and SQLite resume
   belong to separate receiving paths.
+
+### Fresh Collection between source commits
+
+- **Law.** A fresh subscription can restore a committed row with its row
+  metadata and read the collection metadata from that committed state.
+  The [SQLite persistence guide](../../guides/sqlite-persistence.md) and
+  decisions D9, D12, D17, and D18 supply the authority. The next source
+  transaction begins after the fresh reader observes the first commit.
+- **Reach.** The writer buffers one partial-update transaction behind a
+  storage read. The generated histories vary the number of updates and
+  cross keeping or writing row metadata with absent or written collection
+  metadata. Each of the four cases reaches five constructed histories in
+  each campaign. A real subscription supplies the fresh reader's row.
+  The shared model predicts the committed prefix independently.
+- **RED.** On `10f932004`, temporary SQLite faults changed only the
+  first committed row or its collection metadata. A Collection on a
+  separate connection received the bad value before the next commit
+  repaired it. The previous session comparison accepted both faults.
+  The row-metadata fault already failed the durable metadata comparison.
+- **GREEN.** The new property, seed `2220046`, passes 21 units against
+  the unchanged production code.
+- **Mutant.** Separate faults in the first SQLite write now fail at
+  `fresh Collection before the repair` for the row, row metadata, and
+  collection metadata respectively. The property also calibrates the
+  three restored values and the missing checkpoint.
+- **Limits.** The reader and writer use separate connections to a
+  file-backed Node SQLite cache in one process. The reader's source
+  supplies no rows. The check judges a public restore between authored
+  source transactions. It permits different internal SQL operations
+  and covers this bounded read-hold history.

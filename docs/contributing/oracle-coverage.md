@@ -5787,6 +5787,15 @@ recovery schedules still need actual Chromium OPFS and Electron IPC receiving
 witnesses; their owner remains this session oracle with the broader receiving
 work tracked by #2272.
 
+`sync-metadata-session.sqlite-fresh-restore-before-repair` checks the first
+committed row, row metadata, and collection metadata through a fresh
+Collection's public subscription on a separate connection to the SQLite
+file. The writer releases its held read and completes its first buffered
+commit before this subscription. The next source transaction starts after
+the observation. The checker uses the session model's committed prefix and
+calibrates each restored value independently. This receiving path uses
+Node SQLite in one process.
+
 The `persisted-observed-peer-metadata` and `sqlite-observed-peer-metadata`
 campaigns cross bare and metadata-bearing seeds with an earlier unnamed
 reload and a later named notice. A completed storage comparison resolves

@@ -20,6 +20,9 @@
  * transport loss or leadership turnover, and core holds only. This is a real
  * SQLite/coordinator receiving witness, not a Chromium OPFS or Electron claim.
  */
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { DbClient, collectionOptions, whenSyncAccepted } from '@tanstack/db'
 import { BrowserCollectionCoordinator } from '../../browser-db-sqlite-persistence/src/browser-coordinator'
@@ -27,6 +30,8 @@ import {
   absentMarker,
   cachedMetadata,
   cachedRow,
+  persistedReadSeedGrammar,
+  runSessionHistory,
   sessionCollectionKeys,
 } from '../../db/tests/sync-metadata-session-oracle'
 import {
@@ -46,11 +51,13 @@ import type { SyncConfig } from '@tanstack/db'
 import type { HydrationPersistenceAdapter } from '../src'
 import type {
   ReceiptState,
+  SessionAction,
   SessionGrammar,
 } from '../../db/tests/sync-metadata-session-oracle'
 
 type Row = { id: number; v: unknown }
 type Actions = Parameters<SyncConfig<Row, number>[`sync`]>[0]
+const collectionId = `metadata-items`
 let run = 0
 
 /**
@@ -61,12 +68,13 @@ let run = 0
 export async function createSQLiteDriver(
   productionPath: SessionGrammar,
   options: {
+    databasePath?: string
     preloadDemand?: boolean
     beforeMetadataTraceRead?: (scoped: boolean) => void
   } = {},
 ): Promise<RecoveryDriver> {
   const preloadDemand = options.preloadDemand !== false
-  const database = new DatabaseSync(`:memory:`)
+  const database = new DatabaseSync(options.databasePath ?? `:memory:`)
   const { driver, drained, dispose } = createMetadataSQLiteDriver(database)
   Object.defineProperty(driver, SQLITE_DRIVER_SHARED_LOGICAL_SCHEDULING_KEY, {
     value: {},
@@ -75,7 +83,7 @@ export async function createSQLiteDriver(
     new SQLiteCorePersistenceAdapter({ driver }),
     new SQLiteCorePersistenceAdapter({ driver }),
   ]
-  const id = `metadata-items`
+  const id = collectionId
   const seedClaim = productionPath.onDemand
     ? await adapters[0]!.claimCacheGeneration(id)
     : undefined
@@ -695,5 +703,114 @@ export async function createSQLiteDriver(
       await dispose()
       database.close()
     },
+  }
+}
+
+export const restoreMetadataKey = `gc:a`
+
+export type RestoredSessionValues = {
+  row: unknown
+  rowMetadata: unknown
+  collectionMetadata: unknown
+}
+
+/**
+ * The writer finishes its held read and buffered commit before a new
+ * Collection asks for a subset on a separate connection. The next authored
+ * commit starts after that public read, so the driver needs no internal
+ * SQLite write hook or assumption about how the writer batches work.
+ */
+export async function runSQLiteSessionWithRestore(
+  history: ReadonlyArray<SessionAction>,
+  observe: (restored: RestoredSessionValues) => void,
+) {
+  const directory = await mkdtemp(join(tmpdir(), `tanstack-db-session-`))
+  const databasePath = join(directory, `cache.sqlite`)
+  try {
+    return await runSessionHistory(
+      persistedReadSeedGrammar,
+      history,
+      async () => {
+        const driver = await createSQLiteDriver(persistedReadSeedGrammar, {
+          databasePath,
+        })
+        const release = driver.release
+        driver.release = async () => {
+          await release()
+          observe(await readFreshCollection(databasePath))
+        }
+        return driver
+      },
+    )
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+async function readFreshCollection(
+  databasePath: string,
+): Promise<RestoredSessionValues> {
+  const database = new DatabaseSync(databasePath)
+  const { driver, dispose } = createMetadataSQLiteDriver(database)
+  const client = new DbClient()
+  let metadata: Actions[`metadata`]
+  const collection = client.collection(
+    collectionOptions(
+      persistedCollectionOptions<Row, number>({
+        id: collectionId,
+        getKey: (row) => row.id,
+        syncMode: `on-demand`,
+        persistence: { adapter: new SQLiteCorePersistenceAdapter({ driver }) },
+        sync: {
+          sync: (actions) => {
+            metadata = actions.metadata
+            actions.begin()
+            actions.commit()
+            actions.markReady()
+            // The new source supplies no rows. The subscription can only
+            // receive row 1 from the cache that the writer just committed.
+            return { loadSubset: () => true }
+          },
+        },
+      }),
+    ),
+  )
+  let subscription: ReturnType<typeof collection.subscribeChanges> | undefined
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  try {
+    await new Promise<void>((resolve, reject) => {
+      timeout = setTimeout(
+        () => reject(new Error(`the fresh Collection published no cached row`)),
+        5_000,
+      )
+      subscription = collection.subscribeChanges(
+        (changes) => {
+          if (changes.some((change) => change.key === 1)) resolve()
+        },
+        { includeInitialState: true },
+      )
+    })
+    const row = client
+      .dehydrate()
+      .collections.find((chunk) => chunk.collectionId === collectionId)
+      ?.rows.find((entry) => entry.key === 1)
+    return {
+      row: row?.value ?? absentMarker,
+      rowMetadata: row?.metadata ?? absentMarker,
+      collectionMetadata:
+        metadata?.collection.get(restoreMetadataKey) ?? absentMarker,
+    }
+  } finally {
+    clearTimeout(timeout)
+    subscription?.unsubscribe()
+    try {
+      await collection.cleanup()
+    } finally {
+      try {
+        await dispose()
+      } finally {
+        database.close()
+      }
+    }
   }
 }

@@ -866,6 +866,7 @@ const staticOracleProperties = [
   `sync-metadata-session.persisted-retired-demand-held-rows`,
   `sync-metadata-session.sqlite-kept-metadata-durability`,
   `sync-metadata-session.sqlite-read-hold-durability`,
+  `sync-metadata-session.sqlite-fresh-restore-before-repair`,
   `sync-metadata-session.sqlite-observed-peer-metadata`,
   `sync-metadata-session.sqlite-recovery-schedules`,
   `sync-metadata-session.persisted-missing-row-metadata`,
