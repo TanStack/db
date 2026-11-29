@@ -109,30 +109,29 @@ export type LeaderHeartbeat = {
   latestRowVersion: number
 }
 
+type FullReloadInvalidation = {
+  requiresFullReload: true
+  reconciliationReload?: true
+}
+
+type TargetedTxInvalidation = {
+  requiresFullReload: false
+  changedRows: Array<{
+    key: string | number
+    value: Record<string, unknown>
+  }>
+  deletedKeys: Array<string | number>
+  rowMetadataMutations?: Array<PersistedRowMetadataMutation>
+  collectionMetadataMutations?: Array<PersistedCollectionMetadataMutation>
+}
+
 export type TxCommitted = {
   type: `tx:committed`
   term: number
   seq: number
   txId: string
   latestRowVersion: number
-} & (
-  | {
-      requiresFullReload: true
-      reconciliationReload?: true
-    }
-  | {
-      requiresFullReload: false
-      changedRows: Array<{
-        key: string | number
-        value: Record<string, unknown>
-      }>
-      deletedKeys: Array<string | number>
-      rowMetadataMutations?: Array<
-        PersistedRowMetadataMutation<string | number>
-      >
-      collectionMetadataMutations?: Array<PersistedCollectionMetadataMutation>
-    }
-)
+} & (FullReloadInvalidation | TargetedTxInvalidation)
 
 export type EnsureRemoteSubsetRequest = {
   type: `rpc:ensureRemoteSubset:req`
@@ -5584,11 +5583,6 @@ class PersistedCollectionRuntime<
                 if (lifecycleGeneration !== this.lifecycleGeneration) return
                 await this.invalidateFromCommittedTxUnsafe(
                   {
-                    type: `tx:committed`,
-                    term: pullResponse.latestTerm,
-                    seq: pullResponse.latestSeq,
-                    txId: delta.txId,
-                    latestRowVersion: delta.latestRowVersion,
                     requiresFullReload: false,
                     changedRows: delta.changedRows,
                     deletedKeys: delta.deletedKeys,
@@ -5737,7 +5731,7 @@ class PersistedCollectionRuntime<
   }
 
   private async invalidateFromCommittedTxUnsafe(
-    txCommitted: TxCommitted,
+    txCommitted: FullReloadInvalidation | TargetedTxInvalidation,
     adapter: HydrationPersistenceAdapter,
     continuesHydrationCycle = false,
   ): Promise<void> {
@@ -5859,7 +5853,7 @@ class PersistedCollectionRuntime<
    * writes, over any seed they land on (decision 11).
    */
   private async applyTargetedInvalidationUnsafe(
-    txCommitted: TxCommitted & { requiresFullReload: false },
+    txCommitted: TargetedTxInvalidation,
   ): Promise<void> {
     const subsetEvaluators = Array.from(this.activeSubsets.values()).map(
       (opt) => (opt.where ? compileSingleRowExpression(opt.where) : null),

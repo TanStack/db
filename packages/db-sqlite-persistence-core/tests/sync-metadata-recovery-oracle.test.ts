@@ -20,6 +20,7 @@ import {
 import {
   PersistedOperationFailed,
   createSQLiteDriver,
+  restoreMetadataKey,
 } from './sync-metadata-session-sqlite-driver'
 import { createEventGate } from './persisted-support'
 import type { Observation } from '../../db/tests/oracle-property'
@@ -253,11 +254,12 @@ const reloadAuthorityLaw = `a reload establishes authority separately for each o
  * including a seed that arrives after acceptance and before publication.
  * A named row write establishes row authority even when its value is unchanged.
  * Losing the notice does not change that rule when replay names the write.
+ * A metadata-only delta writes the named row and collection metadata.
  */
 oracleProperty<ReloadAuthorityHistory, unknown>({
   id: `sync-metadata-session.sqlite-reload-object-authority`,
   law: {
-    statement: `An unknown reload promotes changed row data and changed metadata independently. A named row write supersedes the earlier row seed even when the value agrees. Both rules apply while demand is active and after it retires.`,
+    statement: `An unknown reload promotes changed row data and changed metadata independently. A named row write supersedes the earlier row seed even when the value agrees. Detailed replay applies the collection metadata it names. These rules apply while demand is active and after it retires.`,
     authority: `Sync metadata session decisions D4, D5, D9, D11, D15 and D18.`,
     limits: `One on-demand cached row, a named row notice or full reload over real Node SQLite, and a later source insert or DbClient seed. The detailed replay case supplies recorded SQLite deltas through the optional coordinator response. An unrelated hydration seed allows a reload to remain held by an optimistic transaction.`,
   },
@@ -319,12 +321,15 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
     const held = followup === `late seed while the reload is held`
     const rowAfterReload = changed ? { id: 1, v: { peer: value } } : cachedRow
     const peerMetadata = { peer: value }
+    const collectionMetadata =
+      notice === `replayed metadata` ? { peer: value } : absentMarker
     const clears = !written && followup === `source insert`
     return {
       replayed: notice.startsWith(`replayed`),
       afterReload: {
         row: held ? cachedRow : rowAfterReload,
         metadata: peerMetadata,
+        collectionMetadata,
       },
       appliedBeforeRelease: held
         ? { key: 1, value: cachedRow, metadata: cachedMetadata }
@@ -336,6 +341,7 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
             : rowAfterReload,
         metadata: clears ? absentMarker : peerMetadata,
         durableMetadata: clears ? absentMarker : peerMetadata,
+        collectionMetadata,
       },
     }
   },
@@ -350,8 +356,12 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
       includeReplayDetails: replayed,
     })
     const live = () => {
-      const { base, rowMetadata } = driver.observe()
-      return { row: base[1], metadata: rowMetadata[1] }
+      const { base, rowMetadata, collection } = driver.observe()
+      return {
+        row: base[1],
+        metadata: rowMetadata[1],
+        collectionMetadata: collection[restoreMetadataKey],
+      }
     }
     try {
       if (notice !== `unknown`) {
@@ -389,6 +399,17 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
             rowMetadataMutations: [
               { type: `set`, key: 1, value: { peer: value } },
             ],
+            ...(metadataOnly
+              ? {
+                  collectionMetadataMutations: [
+                    {
+                      type: `set`,
+                      key: restoreMetadataKey,
+                      value: { peer: value },
+                    },
+                  ],
+                }
+              : {}),
           },
           replayed,
         )

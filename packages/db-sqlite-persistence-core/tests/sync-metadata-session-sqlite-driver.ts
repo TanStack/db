@@ -70,7 +70,10 @@ type RestartableRecoveryDriver = RecoveryDriver & {
   restoredRow: () => unknown
   replayedDroppedNotice: () => boolean
   writeThroughPeerCoordinator: (
-    writes: Pick<PersistedTx, `mutations` | `rowMetadataMutations`>,
+    writes: Pick<
+      PersistedTx,
+      `mutations` | `rowMetadataMutations` | `collectionMetadataMutations`
+    >,
     dropNotice?: boolean,
   ) => Promise<PersistedTx[`rowMetadataMutations`]>
 }

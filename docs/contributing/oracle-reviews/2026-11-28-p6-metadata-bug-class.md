@@ -574,6 +574,10 @@ fixed regression in the controlled campaign.
   application, dropping a delta, dropping its row list, and dropping its
   metadata list. Native Browser coordinator responses supply the keys for
   the ordinary reload path.
+  The metadata-only delta also writes collection metadata. The source getter
+  checks it after recovery and after the insert or seed. The gap tool rejects
+  dropping that field. Replay now builds only the invalidation payload. The
+  sequence and transaction identifiers belong to the stream envelope.
 - **Restart during replay.** The restart witness also waits with a detailed
   response ready and restarts the receiving Collection before SQLite scope
   entry. Removing the generation check before a delta lets the old metadata
