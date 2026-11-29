@@ -774,6 +774,15 @@ registerReadHoldDurabilityProperty({
 // The next failed local read recovers metadata from the same durable row
 // beneath the second run's buffered partial update (D4, D9, and D18).
 const restartSeedStates = [`bare seed`, `metadata seed`, `no seed`] as const
+type RestartSeedInput = {
+  seed: (typeof restartSeedStates)[number]
+  narrow: boolean
+  repeats: number
+}
+type RestartSeedRun = {
+  owed: OwedSessionRun
+  history: Array<SessionAction>
+}
 const restartSeedHistory = fc.record({
   seed: fc.constantFrom(...restartSeedStates),
   narrow: fc.boolean(),
@@ -818,7 +827,7 @@ function restartFacts(
     : []
 }
 
-oracleProperty({
+oracleProperty<RestartSeedInput, Array<OwedSessionRun>, Array<RestartSeedRun>>({
   id: `sync-metadata-session.persisted-restart-seed-metadata`,
   law: {
     statement: `A sync run's seed cannot prevent a later run of the same Collection from recovering durable row metadata after cleanup.`,
