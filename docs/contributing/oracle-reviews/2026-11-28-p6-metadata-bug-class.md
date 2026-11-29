@@ -621,3 +621,21 @@ fixed regression in the controlled campaign.
   identical ordered indexes from the same 1,200 synthetic test records.
 - **Limits.** The public witnesses observe core and Node SQLite paths. The
   scoped results do not establish closure over all changed functions.
+
+### Changed-function mutation status
+
+The focused runs account for 346 core and 960 SQLite operator candidates at
+seed `2220047`. The inventory excludes the duplicate replay check and unused
+envelope fields removed above. The SQLite run includes the receiving
+invalidation method whose parameter now uses the smaller payload. The
+focused owner runs and the direct native witnesses reject all 17 mutants
+anchored in changed core lines. The broader owner results are still needed
+for survivors in both packages. A timeout, a skipped path or a setup error
+supplies no evidence of closure.
+
+Two SQLite gap candidates replace `return false` with `return undefined`
+after a lifecycle change in `recoverFromSeqGapUnsafe`. The only caller
+checks the result for truthiness, so both values stop the old notice at the
+same checkpoint. These are the returns after the replay scope and after the
+fallback reload. The corresponding stable anchors still need an explicit
+maintainer allowance under the repository's gap ratchet.
