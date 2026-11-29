@@ -302,3 +302,32 @@ it recovers the underlying durable row (D9 and D18).
   no-gap schedule. The one-process native receiver still covers its own
   real coordinator schedule. Chromium OPFS, Electron IPC, and broader
   peer histories remain under #2272.
+
+### Recovery after cleanup and restart
+
+The glossary makes cleanup the end of the old sync run. D4, D9, and D18
+govern the seed metadata the next run can recover from storage. The
+`sync-metadata-session.persisted-restart-seed-metadata` campaign runs the
+same independent session model twice on one Collection and adapter. It
+uses public cleanup and waits for the next sync callback before beginning
+the failed-read history. The old run supplies a bare seed, a seed with
+metadata, or no seed. These actions leave the durable baseline intact.
+
+- **Reach and GREEN.** The fixed campaign at seed `2220044` reached the
+  three states in 4, 3, and 5 generated histories respectively. The random
+  campaign reached them in 6, 5, and 1. Each constructed unit entered its
+  named state five times per campaign. The check derives the seed form
+  and failed-read premise from the actions that ran. Its calibration
+  rejects a bare seed label that has no matching history. All 17 units passed with
+  `pnpm --filter @tanstack/db-sqlite-persistence-core exec vitest run tests/sync-metadata-session-persisted-oracle.test.ts -t persisted-restart-seed-metadata --coverage.enabled=false --maxWorkers=2`.
+- **Mutant.** A Vite source transform removes
+  `bareHydratedMetadataKeys?.clear()` from core cleanup. The bare seed
+  construction fails at the second run's release, seed `2220044`, path
+  `0:0:0`. The model expects `{"cached":true}` for row 1, but the source reads
+  absent metadata. The metadata-bearing and no-seed constructions still
+  pass against that mutant. The test uses the same source-facing and
+  durable comparisons as the read-hold campaign.
+- **Limits.** This restart witness uses a controlled adapter and coordinator.
+  Its scope stops at cleanup and restart of the same Collection object.
+  Reload that retains public rows, native host restart, and SQLite resume
+  belong to separate receiving paths.

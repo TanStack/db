@@ -5804,6 +5804,12 @@ production defects in the same bug class across `src/persisted.ts` and
    already-seeded and unhydrated cached rows (`seedBaselineMetadata`). Covered
    by `sync-metadata-session.{persisted,sqlite}-read-hold-durability` and
    `sync-metadata-write-work.test.ts`.
+   The controlled `sync-metadata-session.persisted-restart-seed-metadata`
+   campaign compares two runs of the same Collection with the same durable
+   adapter. After cleanup, a failed read recovers the cached row's metadata
+   beneath partial source updates regardless of a bare, metadata-bearing, or
+   absent seed in the old run. The mutant that skips clearing bare metadata
+   seed authority in core cleanup fails at the second run's release.
 3. Retired on-demand validation (`reloadActiveSubsetsUnsafe`,
    `applyRowsToCollection`) now inspects
    `collection._state.acceptedSyncedEntries()` rather than `collection.base`,

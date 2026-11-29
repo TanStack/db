@@ -239,7 +239,7 @@ export async function createPersistedDriver(
   fullRows = false,
   onDemand = false,
   preloadDemand = true,
-): Promise<SessionDriver> {
+): Promise<SessionDriver & { restart: () => Promise<void> }> {
   const store = createHoldingAdapter(cached, reads || peers, fullRows)
   // The local coordinator persists this tab's commits through the adapter;
   // `deliver` hands it a peer's notice.
@@ -259,6 +259,7 @@ export async function createPersistedDriver(
     : undefined
   const id = `sync-metadata-session-persisted-${run++}`
   let sync!: SyncActions
+  let restartReady: (() => void) | undefined
   let resolveMutation: (() => void) | undefined
   const client = withClient ? new DbClient() : undefined
   const options = persistedCollectionOptions<Row, number>({
@@ -273,6 +274,8 @@ export async function createPersistedDriver(
         actions.begin()
         actions.commit()
         actions.markReady()
+        restartReady?.()
+        restartReady = undefined
         return reads || onDemand ? { loadSubset: () => true } : undefined
       },
     },
@@ -356,6 +359,15 @@ export async function createPersistedDriver(
     value === undefined ? {} : { metadata: value as Record<string, unknown> }
 
   return {
+    // The prior session ran cleanup. Keep the Collection and durable adapter,
+    // and wait for the replacement sync function to receive its callbacks.
+    restart: async () => {
+      const started = new Promise<void>((resolve) => {
+        restartReady = resolve
+      })
+      collection.startSyncImmediate()
+      await started
+    },
     consumerCheckpoint: `final`,
     storedMetadataTrace: reads || peers ? store.storedMetadataTrace : undefined,
     begin: () => {

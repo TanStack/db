@@ -1,3 +1,4 @@
+import { fc } from '@fast-check/vitest'
 import {
   constructRegime,
   historyRegimes,
@@ -11,6 +12,7 @@ import {
   persistedPeerOnDemandGrammar,
   persistedReadGrammar,
   persistedReadSeedGrammar,
+  persistedReadUnhydratedGrammar,
   persistedSeedGrammar,
   queuedMetadataRepairBatch,
   queuedMetadataRepairInputArbitrary,
@@ -21,7 +23,7 @@ import {
   seedReinsertReloadReplay,
   sessionHistoryArbitrary,
 } from '../../db/tests/sync-metadata-session-oracle'
-import { oracleProperty } from '../../db/tests/oracle-property'
+import { oracleProperty, violation } from '../../db/tests/oracle-property'
 import { createPersistedDriver } from './sync-metadata-session-persisted-driver'
 import {
   registerKeptMetadataDurabilityProperty,
@@ -39,7 +41,7 @@ import type {
   SessionAction,
   SessionGrammar,
 } from '../../db/tests/sync-metadata-session-oracle'
-import type { OwedSessionRun } from './sync-metadata-session-runs'
+import type { OwedSessionRun, SessionRun } from './sync-metadata-session-runs'
 
 /**
  * The persisted wrapper is a second production path for the sync metadata
@@ -73,8 +75,8 @@ import type { OwedSessionRun } from './sync-metadata-session-runs'
  * `persisted-peers-full` under full row updates and
  * `persisted-peers-on-demand`, which loads on demand with a demand for every
  * row active from the start. Seeds
- * use a `DbClient` that owns the persisted Collection. Restart and resume
- * reads are outside these production paths.
+ * use a `DbClient` that owns the persisted Collection. The restart campaign
+ * follows two runs of the same Collection. Resume reads stay outside its scope.
  *
  * A peer is a second writer the driver plays. It writes the stored row and
  * metadata directly, takes the next stream position after this tab's
@@ -765,6 +767,162 @@ registerReadHoldDurabilityProperty({
         preloadDemand,
       ),
     ),
+  timeout: 120_000,
+})
+
+// Cleanup ends the first sync run, including its metadata seed authority.
+// The next failed local read recovers metadata from the same durable row
+// beneath the second run's buffered partial update (D4, D9, and D18).
+const restartSeedStates = [`bare seed`, `metadata seed`, `no seed`] as const
+const restartSeedHistory = fc.record({
+  seed: fc.constantFrom(...restartSeedStates),
+  narrow: fc.boolean(),
+  repeats: fc.integer({ min: 1, max: 3 }),
+})
+const restartReachLaw = `the selected seed and failed-read restart ran`
+const reachedRestartSeeds = (
+  trace: Parameters<typeof completedSessionRuns>[0],
+) =>
+  completedSessionRuns(trace)
+    .slice(1)
+    .flatMap((run) => run.facts ?? [])
+
+function restartFacts(
+  first: ReadonlyArray<SessionAction>,
+  second: ReadonlyArray<SessionAction>,
+): ReadonlyArray<string> {
+  const hold = second[0]
+  if (
+    second.length < 5 ||
+    hold?.type !== `hold` ||
+    !hold.read ||
+    !hold.readFails ||
+    second[1]?.type !== `begin` ||
+    second.at(-2)?.type !== `commit` ||
+    second.at(-1)?.type !== `release` ||
+    !second
+      .slice(2, -2)
+      .every(
+        (action) =>
+          action.type === `upsert` &&
+          action.key === 1 &&
+          action.forceUpdate === true &&
+          !action.metadata,
+      )
+  )
+    return []
+  if (first.length === 0) return [`no seed`]
+  const seed = first[0]
+  return first.length === 1 && seed?.type === `seed` && seed.key === 1
+    ? [seed.bare ? `bare seed` : `metadata seed`]
+    : []
+}
+
+oracleProperty({
+  id: `sync-metadata-session.persisted-restart-seed-metadata`,
+  law: {
+    statement: `A sync run's seed cannot prevent a later run of the same Collection from recovering durable row metadata after cleanup.`,
+    authority: `Glossary cleanup and restart, and sync metadata session decisions D4, D9, and D18.`,
+    limits: `Two sync runs of one on-demand Collection using a controlled persisted receiver. Run one supplies only a hydration seed. Native host restart and resume are outside this property.`,
+  },
+  owns: [`src/persisted.ts`],
+  histories: {
+    arbitrary: restartSeedHistory,
+    runs: 12,
+    fixedSeeds: [2_220_044],
+    states: restartSeedStates,
+    constructed: restartSeedStates.map((seed) => ({
+      name: seed,
+      enters: [seed],
+      build: (history) => ({ ...history, seed }),
+    })),
+  },
+  resolve: ({ seed, narrow, repeats }) => {
+    const first: Array<SessionAction> =
+      seed === `no seed`
+        ? []
+        : [{ type: `seed`, key: 1, bare: seed === `bare seed`, narrow }]
+    const second: Array<SessionAction> = [
+      { type: `hold`, read: true, readFails: true },
+      { type: `begin` },
+      ...Array.from({ length: repeats }, (): SessionAction => ({
+        type: `upsert`,
+        key: 1,
+        metadata: false,
+        forceUpdate: true,
+      })),
+      { type: `commit` },
+      { type: `release` },
+    ]
+    return [
+      { name: `before cleanup`, history: first },
+      { name: seed, history: second },
+    ].map(({ name, history }) => ({
+      owed: {
+        path: persistedReadUnhydratedGrammar.name,
+        name,
+        actions: history.length,
+      },
+      history,
+    }))
+  },
+  model: (runs) => runs.map(({ owed }) => owed),
+  driver: async (runs, observe) => {
+    const driver = await createPersistedDriver(
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+    )
+    for (const [index, { owed, history }] of runs.entries()) {
+      // runSessionHistory ends the prior run via public Collection.cleanup().
+      // The fresh model sees the same durable baseline in each run because
+      // the first run writes only a hydration seed, which never reaches disk.
+      await observeSessionRun(
+        observe,
+        owed,
+        history,
+        () =>
+          runSessionHistory(
+            persistedReadUnhydratedGrammar,
+            history,
+            async () => {
+              if (index > 0) await driver.restart()
+              return driver
+            },
+          ),
+        () => (index > 0 ? restartFacts(runs[0]!.history, history) : []),
+      )
+    }
+  },
+  check: (_plan, trace, owed) => {
+    const checked = checkSessionRuns(trace, owed)
+    const state = owed[1]!.name
+    return checked.kind !== `pass` || reachedRestartSeeds(trace).includes(state)
+      ? checked
+      : violation(`reach`, `missing ${state} at restart`, restartReachLaw)
+  },
+  reached: (_plan, trace) => reachedRestartSeeds(trace),
+  calibrations: [
+    ...sessionRunCalibrations(),
+    {
+      name: `rejects a bare seed label without a matching history`,
+      law: restartReachLaw,
+      difference: `missing bare seed at restart`,
+      history: { constructed: `bare seed` },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `run`) return entry
+          const run = entry.value as SessionRun
+          return run.name === `bare seed`
+            ? { ...entry, value: { ...run, facts: [`no seed`] } }
+            : entry
+        }),
+    },
+  ],
   timeout: 120_000,
 })
 
