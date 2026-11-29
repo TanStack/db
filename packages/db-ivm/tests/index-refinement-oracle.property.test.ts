@@ -8,18 +8,22 @@
  * and no zero-multiplicity entries. Presence (`hasPresence`,
  * `getConsolidatedMultiplicity`, `getPresenceKeys`) tracks the non-zero sum of
  * multiplicities per key. Two values are the same when they have the same D2
- * value identity: `NaN` equals `NaN`, `-0` equals `0`, and values of different
- * types differ. Join, reduce, orderBy, and top-K store their state in an
- * `Index`, so this law carries every operator that keys rows by source key.
+ * value identity (`equalHashValues`): `NaN` equals `NaN`, `-0` equals `0`,
+ * values of different types differ, and distinct values that share a 32-bit
+ * hash digest remain distinct. Join, reduce, orderBy, and top-K store their
+ * state in an `Index`, so this law carries every operator that keys rows by
+ * source key.
  *
  * Why an example can miss the failure: the Index stores an array value whose
  * first element is a string, number, or bigint under that element, the
- * prefix, and compares prefixes before hashing. Integer and string prefixes
- * behave, so a prefix comparison that disagrees with the `Map` holding the
- * prefixes shows only for `NaN`, which a `Map` treats as one key and `===`
- * does not. Likewise, summing duplicate `get(key)` entries in the test driver
- * hides unmerged duplicates, and testing only small buckets hides promotion
- * bugs across the hash threshold.
+ * prefix, and compares prefixes before falling back to a `ValueMap`. Integer
+ * and string prefixes behave, so a prefix comparison that disagrees with `Map`
+ * shows only for `NaN`. A promoted hash store that keys by 32-bit digest alone
+ * passes uncollided tests and silently merges distinct values on a hash
+ * collision. A large linear bucket passes when rows differ in their first field
+ * and degrades to O(N^2) structural walks when a large shared-structure field
+ * precedes the differing field. A live array iterator skips entries when a
+ * removal splices the backing array mid-iteration.
  *
  * With `prefixIdentity`, the producer promises that a value's prefix
  * determines it, so values under one key with the same prefix are one value
@@ -36,48 +40,59 @@
  * two-key grammar. `ivm.index-bucket-promotion` adds up to twenty-four signed
  * additions (including zero multiplicity) across mixed and single-bucket
  * concentrated histories so generated runs and constructed histories both
- * exercise small linear buckets (`small-bucket`), hash-promoted buckets
- * (`hash-promoted-bucket`), and full drains to empty without promotion.
+ * exercise small linear buckets (`small-bucket`, <= 2 entries), hash-promoted
+ * buckets (`hash-promoted-bucket`, > 2 entries), full drains without
+ * promotion, and non-skipping mid-iteration deletion via `getIterator`.
  *
- * Update and threshold work law (`ivm.index-update-work`): a two-entry join
- * update delta (`[prefix, { doc: oldRow }, joinKey]` with `-1` and
- * `[prefix, { doc: newRow }, joinKey]` with `+1`) whose rows differ in an
- * early field, its initial insert, and appending it into an existing Index
- * must preserve exact multiset state without reading untouched trailing fields
- * (0 reads). Small buckets of up to 8 distinct values sharing a `(key, prefix)`
- * must also avoid reading untouched trailing fields (0 reads), whereas buckets
- * past 8 distinct values must promote to hashed lookup so retracting an entry
- * reads 0 peer entries' fields.
+ * Collision-safety law (`ivm.index-hash-collision`): under forced 32-bit hash
+ * collisions (and the documented `item-51277` / `item-90754` structural pair),
+ * `Index`, `D2` `reduce`, and `D2` `join` must keep distinct structural values
+ * separate on both sides of promotion, cancel matching copies, preserve
+ * distinct `RegExp` instances with `lastIndex: NaN`, and never skip entries on
+ * mid-iteration deletion.
  *
- * Atomic promotion law (`ivm.index-atomic-promotion`): when promoting a bucket
- * past the hash threshold throws (for example on a cyclic object rejected by
- * `hash`), `addValue` must throw without wiping the previously installed
- * entries or corrupting `has`, `get`, `getIterator`, or presence tracking.
+ * Update, threshold, reversed-field, and demotion work law
+ * (`ivm.index-update-work`): a two-entry prefixed join update delta, its
+ * initial insert, and `Index.append` must read `0` untouched trailing fields.
+ * Small buckets (<= 2 distinct values) read `0` untouched trailing fields;
+ * buckets past 2 promote to collision-safe hashed lookup with `0` peer reads
+ * on retraction and bounded linear `O(N)` reads even when a heavy field
+ * precedes the differing field; buckets that shrink back to 1 entry demote
+ * back to the linear store so subsequent 2-entry updates again read `0`
+ * untouched trailing fields.
+ *
+ * Atomic promotion error-retention law (`ivm.index-atomic-promotion`): when
+ * `hash()` throws a boundary error (such as `TypeError` on a cyclic object)
+ * during `ValueMap` promotion, `Index.addValue` must rethrow without wiping
+ * previously installed entries or drifting key/presence state. (This law
+ * enforces atomic retention on throw; it does not promise that cyclic values
+ * are valid Index payloads.)
  *
  * Production driver: a fresh `Index` receives each addition through
- * `addValue`, and `ivm.index-update-work` also exercises `append`.
+ * `addValue`, `ivm.index-update-work` also exercises `append`, and
+ * `ivm.index-hash-collision` also exercises `D2` `reduce` and `join`.
  *
- * Refinement check: after each addition, `get` holds consolidated entries
- * (no duplicate identities, no zero weights), `get`, `has`, and presence
- * tracking equal the model, and `get` returns what `getIterator` yields, in
- * its order. Under `prefixIdentity` a merged value keeps one of its instances,
- * so `get` is compared through the same prefix identity.
+ * Refinement check: after each addition, `get` holds consolidated entries (no
+ * duplicate identities, no zero weights), `get`, `has`, and presence tracking
+ * equal the model, and `get` agrees with `getIterator` in order.
  *
- * Calibrations: executable `calibrations` reject duplicate unmerged entries,
- * wrong summed multiplicities, stale presence keys, `get`/`getIterator`
- * divergence, untouched trailing-field reads, post-promotion linear peer
- * scans, and non-atomic state wipe or multiplicity drift on throw.
+ * Calibrations: executable bound `calibrations` verify rejection of duplicate
+ * unmerged entries, wrong multiplicities, stale presence keys, iterator
+ * divergence, mid-iteration skipped entries, merged colliding entries across
+ * `Index`/`reduce`/`join`, untouched-field reads, eager hashing below 2,
+ * unpromoted peer scans past 2, O(N^2) reversed-field reads, missing demotion,
+ * and non-atomic state loss or multiplicity drift on throw.
  *
- * Known omissions: `Index` joins, compaction, and structural payloads beyond
- * scalars, prefixed tuples, the update-work row shape, and cyclic promotion
- * objects remain outside this owner. Small buckets (<= 8 entries) compare via
- * `equalHashValues` while promoted buckets (> 8 entries) key a 32-bit hash
- * map; 32-bit hash collisions, cyclic acceptance below 9 entries, RegExp
- * `lastIndex: NaN`, and depth/work limits are documented boundaries at the
- * threshold.
+ * Known omissions: compaction and structural payloads beyond scalars, prefixed
+ * tuples, `RegExp` `lastIndex`, the update-work row shapes, colliding objects,
+ * and cyclic promotion objects remain outside this owner.
  */
-import { describe } from 'vitest'
+import { describe, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
+import { D2 } from '../src/d2.js'
+import { MultiSet } from '../src/multiset.js'
+import * as hashing from '../src/hashing/index.js'
+import { join, output, reduce } from '../src/operators/index.js'
 import { Index } from '../src/indexes.js'
 import {
   differs,
@@ -193,6 +208,10 @@ type IndexSnapshot = {
   iterator: Array<[Value, number]>
 }
 
+type MidIterDeleteSnapshot = {
+  skipped: number
+}
+
 type ExpectedIndexCut = {
   values: Map<string, number>
   has: boolean
@@ -238,6 +257,7 @@ function driveIndex(
 ) {
   let sawSmallBucket = false
   let sawPromotedBucket = false
+  let skippedDuringMidIterDelete = 0
   for (const mode of modes) {
     const index = new Index<string, Value>({
       prefixIdentity: mode === `prefixIdentity`,
@@ -264,8 +284,8 @@ function driveIndex(
               : `unprefixed`
             const count = (perPrefix.get(bucket) ?? 0) + 1
             perPrefix.set(bucket, count)
-            if (count >= 2) sawSmallBucket = true
-            if (count > 8) sawPromotedBucket = true
+            if (count === 2) sawSmallBucket = true
+            if (count > 2) sawPromotedBucket = true
           }
         }
         observe(`${mode}: after addition ${step} for ${key}`, {
@@ -283,8 +303,25 @@ function driveIndex(
         } satisfies IndexSnapshot)
       }
     }
+    if (trackReach && mode === `structural`) {
+      // Deleting the yielded entry mid-iteration must not skip remaining
+      // entries in either a 2-entry linear bucket or a promoted hash bucket.
+      for (const size of [2, 4]) {
+        const probe = new Index<string, Value>()
+        for (let i = 0; i < size; i++) probe.addValue(`k1`, [i, 1])
+        const seen = new Set<Value>()
+        for (const [val, mult] of probe.getIterator(`k1`)) {
+          seen.add(val)
+          if (val === 0) probe.addValue(`k1`, [val, -mult])
+        }
+        if (seen.size !== size) skippedDuringMidIterDelete += size - seen.size
+      }
+    }
   }
   if (trackReach) {
+    observe(`mid-iteration delete`, {
+      skipped: skippedDuringMidIterDelete,
+    } satisfies MidIterDeleteSnapshot)
     if (sawSmallBucket) observe(`reach`, `small-bucket`)
     if (sawPromotedBucket) observe(`reach`, `hash-promoted-bucket`)
   }
@@ -296,6 +333,17 @@ function checkIndex(
 ): Verdict {
   for (const { checkpoint, value } of trace) {
     if (checkpoint === `reach`) continue
+    if (checkpoint === `mid-iteration delete`) {
+      const actual = value as MidIterDeleteSnapshot
+      const mismatch = differs(
+        checkpoint,
+        `non-skipping iterator`,
+        actual.skipped,
+        0,
+      )
+      if (mismatch) return mismatch
+      continue
+    }
     const actual = value as IndexSnapshot
     const model = expected.get(checkpoint)!
     const mismatch =
@@ -331,13 +379,13 @@ function buildPromotedAdditions(
   base: ReadonlyArray<Addition>,
   prefixed: boolean,
 ): Array<Addition> {
-  const values: Array<Value> = Array.from({ length: 10 }, (_, idx) =>
+  const values: Array<Value> = Array.from({ length: 5 }, (_, idx) =>
     prefixed ? [`a`, idx] : idx,
   )
   return [
     ...base.slice(0, 2).map((item): Addition => ({ ...item, key: `k2` })),
     ...values.map((value) => add(value, 1)),
-    // Update an entry inside the promoted hash bucket, then drain all ten.
+    // Update an entry inside the promoted hash bucket, then drain all five.
     add(values[0]!, 1),
     add(values[0]!, -1),
     ...values.map((value) => add(value, -1)),
@@ -347,11 +395,10 @@ function buildPromotedAdditions(
 function buildSmallDrainedAdditions(
   base: ReadonlyArray<Addition>,
 ): Array<Addition> {
-  const unprefixed: Array<Value> = [0, 1, 2]
+  const unprefixed: Array<Value> = [0, 1]
   const prefixed: Array<Value> = [
     [`a`, 0],
     [`a`, 1],
-    [`a`, 2],
   ]
   return [
     ...base.slice(0, 2).map((item): Addition => ({ ...item, key: `k2` })),
@@ -383,7 +430,7 @@ const concentratedBucketArb = (
       value,
       multiplicity: fc.constantFrom(-1, 0, 1, 2),
     }),
-    { minLength: 12, maxLength: 22 },
+    { minLength: 6, maxLength: 16 },
   )
 
 // Pure combinators without `.map`/`.chain` keep every branch shrinkable while
@@ -447,18 +494,26 @@ function corruptFirstIndexCut(
 ): Array<Observation> {
   let corrupted = false
   return trace.map((entry) => {
-    if (corrupted || entry.checkpoint === `reach`) return entry
+    if (
+      corrupted ||
+      entry.checkpoint === `reach` ||
+      entry.checkpoint === `mid-iteration delete`
+    )
+      return entry
     corrupted = true
     return { ...entry, value: mutate(entry.value as IndexSnapshot) }
   })
 }
 
 // ---------------------------------------------------------------------------
-// Update and threshold work oracle:
+// Update, threshold, reversed-field, and demotion work oracle:
 // 1. A 2-entry update delta and reference-identical retraction must not read
 //    untouched trailing fields of row objects (including initial insert).
-// 2. Small buckets (<= 8 distinct values) must not read untouched trailing
-//    fields; buckets past 8 must promote to hashed lookup (0 peer reads).
+// 2. Small buckets (<= 2 distinct values) must not read untouched trailing
+//    fields; buckets past 2 promote to hashed lookup (0 peer reads on
+//    retraction) and bound worst-case reversed-field reads to O(N).
+// 3. A promoted bucket that shrinks back to 1 entry demotes back to linear
+//    storage so subsequent 2-entry updates again read 0 untouched fields.
 // ---------------------------------------------------------------------------
 
 type UpdateWorkHistory = {
@@ -474,7 +529,7 @@ const updateWorkArbitrary: fc.Arbitrary<UpdateWorkHistory> = fc.record({
   before: fc.integer({ min: 0, max: 50 }),
   after: fc.integer({ min: 51, max: 100 }),
   retractFirst: fc.boolean(),
-  bucketSize: fc.integer({ min: 2, max: 14 }),
+  bucketSize: fc.integer({ min: 2, max: 10 }),
 })
 
 type UpdateWorkCut = {
@@ -491,10 +546,16 @@ type BucketWorkCut = {
   iteratorAgrees: boolean
 }
 
+type ReversedAndDemotionCut = {
+  reversedBounded: boolean
+  demotedHeavyReads: number
+}
+
 type UpdateWorkExpected = {
   delta: UpdateWorkCut
   appended: UpdateWorkCut
   bucket: BucketWorkCut
+  reversedAndDemotion: ReversedAndDemotionCut
 }
 
 function driveUpdateWork(
@@ -569,8 +630,8 @@ function driveUpdateWork(
     untouchedReads,
   } satisfies UpdateWorkCut)
 
-  // Threshold work check: up to 8 distinct rows stay linear (0 heavy reads);
-  // past 8 distinct rows, promotion hashes so retracting the last row reads 0
+  // Threshold work check: up to 2 distinct rows stay linear (0 heavy reads);
+  // past 2 distinct rows, promotion hashes so retracting the last row reads 0
   // peer entries' version fields.
   let smallBucketHeavyReads = 0
   let postPromotionPeerReads = 0
@@ -585,7 +646,7 @@ function driveUpdateWork(
   const bucketIndex = new Index<string, BucketTuple>()
 
   for (let i = 0; i < history.bucketSize; i++) {
-    if (i === 8) measuringSmall = false
+    if (i === 2) measuringSmall = false
     const isPeer = i < history.bucketSize - 1
     const row: BucketRow = {
       id: history.prefix,
@@ -601,7 +662,7 @@ function driveUpdateWork(
     bucketIndex.addValue(`bucket-key`, [[history.prefix, row], 1])
   }
 
-  if (history.bucketSize >= 9) {
+  if (history.bucketSize >= 3) {
     const targetVersion = history.bucketSize - 1
     const probeRow: BucketRow = {
       id: history.prefix,
@@ -629,13 +690,71 @@ function driveUpdateWork(
     iteratorAgrees: bucketIterAgrees,
   } satisfies BucketWorkCut)
 
+  // Reversed field order `{ heavy, version }` (fresh copies without shared ref)
+  // must stay linear O(N) instead of O(N^2) structural scans across 8 rows.
+  let reversedHeavyReads = 0
+  const reversedIndex = new Index<string, [Prefix, { heavy: string; version: number }]>()
+  const reversedCount = 8
+  for (let i = 0; i < reversedCount; i++) {
+    reversedIndex.addValue(`rev-key`, [
+      [
+        history.prefix,
+        {
+          get heavy() {
+            reversedHeavyReads++
+            return `shared-payload`
+          },
+          version: i,
+        },
+      ],
+      1,
+    ])
+  }
+
+  // Demotion work check: promote past 2 entries, shrink back to 1 entry, then
+  // verify a subsequent 2-entry update avoids hashing untouched trailing fields.
+  let demotedHeavyReads = 0
+  const demoteIndex = new Index<string, BucketTuple>()
+  const promotedRows = Array.from({ length: 4 }, (_, i) => ({
+    id: history.prefix,
+    version: i,
+    get heavy() {
+      return `heavy-${i}`
+    },
+  }))
+  for (const row of promotedRows) {
+    demoteIndex.addValue(`demote-key`, [[history.prefix, row], 1])
+  }
+  for (let i = 1; i < promotedRows.length; i++) {
+    demoteIndex.addValue(`demote-key`, [[history.prefix, promotedRows[i]!], -1])
+  }
+  demoteIndex.addValue(`demote-key`, [
+    [
+      history.prefix,
+      {
+        id: history.prefix,
+        version: 999,
+        get heavy() {
+          demotedHeavyReads++
+          return `heavy-999`
+        },
+      },
+    ],
+    1,
+  ])
+
+  observe(`after reversed and demotion`, {
+    reversedBounded: reversedHeavyReads <= reversedCount * 2,
+    demotedHeavyReads,
+  } satisfies ReversedAndDemotionCut)
+
   observe(
     `reach`,
     history.retractFirst ? `retract-first-update` : `insert-first-update`,
   )
   observe(
     `reach`,
-    history.bucketSize <= 8 ? `small-bucket-work` : `promoted-bucket-work`,
+    history.bucketSize <= 2 ? `small-bucket-work` : `promoted-bucket-work`,
   )
 }
 
@@ -691,15 +810,31 @@ function checkUpdateWork(
           expected.bucket.postPromotionPeerReads,
         )
       if (mismatch) return mismatch
+    } else if (checkpoint === `after reversed and demotion`) {
+      const actual = value as ReversedAndDemotionCut
+      const mismatch =
+        differs(
+          checkpoint,
+          `bounded reversed-field work`,
+          actual.reversedBounded,
+          expected.reversedAndDemotion.reversedBounded,
+        ) ??
+        differs(
+          checkpoint,
+          `demoted bucket work`,
+          actual.demotedHeavyReads,
+          expected.reversedAndDemotion.demotedHeavyReads,
+        )
+      if (mismatch) return mismatch
     }
   }
   return pass
 }
 
 // ---------------------------------------------------------------------------
-// Atomic promotion oracle: if hashing throws during ValueMap promotion (for
-// example on a cyclic object), previously installed entries and presence stay
-// intact.
+// Atomic promotion error-retention oracle: when `hash()` throws during
+// ValueMap promotion (e.g. on a cyclic object), previously installed entries
+// and presence stay intact.
 // ---------------------------------------------------------------------------
 
 type AtomicPromotionHistory = {
@@ -711,7 +846,7 @@ type AtomicPromotionHistory = {
 const atomicPromotionArbitrary: fc.Arbitrary<AtomicPromotionHistory> =
   fc.record({
     prefixed: fc.boolean(),
-    cyclicAt: fc.integer({ min: 0, max: 8 }),
+    cyclicAt: fc.integer({ min: 0, max: 2 }),
     multiplicity: fc.constantFrom(-2, -1, 1, 2),
   })
 
@@ -747,13 +882,13 @@ function driveAtomicPromotion(
     return history.prefixed ? [`p`, row] : row
   }
 
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < 2; i++) {
     index.addValue(`k1`, [makeValue(i), 1])
   }
 
   let threw = false
   try {
-    index.addValue(`k1`, [makeValue(8), history.multiplicity])
+    index.addValue(`k1`, [makeValue(2), history.multiplicity])
   } catch (error) {
     threw = error instanceof TypeError
   }
@@ -772,7 +907,7 @@ function driveAtomicPromotion(
 
   observe(
     `reach`,
-    history.cyclicAt < 8
+    history.cyclicAt < 2
       ? history.prefixed
         ? `existing-cyclic-prefixed`
         : `existing-cyclic-unprefixed`
@@ -815,6 +950,291 @@ function checkAtomicPromotion(
 }
 
 // ---------------------------------------------------------------------------
+// Hash-collision safety oracle: under forced 32-bit hash collisions, Index,
+// D2 reduce, and D2 join must keep distinct structural values separate on both
+// sides of promotion, preserve RegExp lastIndex: NaN distinctness, and never
+// skip entries during mid-iteration deletion.
+// ---------------------------------------------------------------------------
+
+type CollisionStep = {
+  id: number
+  multiplicity: number
+}
+
+type CollisionHistory = {
+  prefixed: boolean
+  steps: Array<CollisionStep>
+}
+
+const collisionArbitrary: fc.Arbitrary<CollisionHistory> = fc.record({
+  prefixed: fc.boolean(),
+  steps: fc.array(
+    fc.record({
+      id: fc.integer({ min: 0, max: 9 }),
+      multiplicity: fc.constantFrom(-2, -1, 1, 2),
+    }),
+    { minLength: 1, maxLength: 16 },
+  ),
+})
+
+type CollisionRow = { id: string; value: number }
+type CollisionValue = CollisionRow | [`p`, CollisionRow]
+
+type CollisionExpected = {
+  indexEntries: Array<[string, number]>
+  has: boolean
+  presence: IndexPresence
+  reduceIds: Array<string>
+  joinIds: Array<string>
+  regexpNaNDistinct: boolean
+  midIterSkipped: number
+  postDeleteRehashCalls: number
+}
+
+type CollisionObserved = CollisionExpected & {
+  iteratorAgrees: boolean
+}
+
+function expectedCollision(history: CollisionHistory): CollisionExpected {
+  const counts = new Map<string, number>()
+  for (const { id, multiplicity } of history.steps) {
+    const label = `item-${id}`
+    const next = (counts.get(label) ?? 0) + multiplicity
+    if (next === 0) counts.delete(label)
+    else counts.set(label, next)
+  }
+  const indexEntries = [...counts.entries()].sort((a, b) =>
+    a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
+  )
+  let consolidatedMultiplicity = 0
+  for (const [, mult] of indexEntries) consolidatedMultiplicity += mult
+  const hasPresence = consolidatedMultiplicity !== 0
+  const positiveIds = indexEntries
+    .filter(([, mult]) => mult > 0)
+    .flatMap(([label, mult]) => Array.from({ length: mult }, () => label))
+  const reduceIds =
+    indexEntries.length > 0
+      ? [indexEntries.map(([label, mult]) => `${label}:${mult}`).join(`,`)]
+      : []
+  return {
+    indexEntries,
+    has: indexEntries.length > 0,
+    presence: {
+      hasPresence,
+      consolidatedMultiplicity,
+      inPresenceKeys: hasPresence,
+    },
+    reduceIds,
+    joinIds: positiveIds,
+    regexpNaNDistinct: true,
+    midIterSkipped: 0,
+    postDeleteRehashCalls: 1,
+  }
+}
+
+function driveCollision(
+  history: CollisionHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const spy = vi.spyOn(hashing, `hash`).mockReturnValue(7)
+  try {
+    const index = new Index<string, CollisionValue>()
+    let maxBucket = 0
+    let drained = false
+
+    // Also drive D2 reduce and D2 join as receiving witnesses under the same
+    // forced hash collisions.
+    const reduceGraph = new D2()
+    const reduceInput = reduceGraph.newInput<[string, CollisionRow]>()
+    const reduceOut = new Map<string, number>()
+    reduceInput.pipe(
+      reduce((values) => {
+        if (values.length === 0) return []
+        const key = values
+          .map(([row, mult]) => `${row.id}:${mult}`)
+          .sort()
+          .join(`,`)
+        return [[key, 1]]
+      }),
+      output((msg) => {
+        for (const [[, summary], mult] of msg.getInner()) {
+          const next = (reduceOut.get(summary) ?? 0) + mult
+          if (next === 0) reduceOut.delete(summary)
+          else reduceOut.set(summary, next)
+        }
+      }),
+    )
+    reduceGraph.finalize()
+
+    const joinGraph = new D2()
+    const leftInput = joinGraph.newInput<[string, CollisionRow]>()
+    const rightInput = joinGraph.newInput<[string, string]>()
+    const joinOut = new Map<string, number>()
+    leftInput.pipe(
+      join(rightInput, `inner`),
+      output((msg) => {
+        for (const [[, [row]], mult] of msg.getInner()) {
+          if (row === null) continue
+          const next = (joinOut.get(row.id) ?? 0) + mult
+          if (next === 0) joinOut.delete(row.id)
+          else joinOut.set(row.id, next)
+        }
+      }),
+    )
+    joinGraph.finalize()
+    rightInput.sendData(new MultiSet([[`k1`, `R`]].map((x) => [x as [string, string], 1])))
+    joinGraph.run()
+
+    for (const { id, multiplicity } of history.steps) {
+      const row: CollisionRow = { id: `item-${id}`, value: id }
+      const entry: CollisionValue = history.prefixed ? [`p`, row] : row
+      index.addValue(`k1`, [entry, multiplicity])
+      const count = index.get(`k1`).length
+      if (count > maxBucket) maxBucket = count
+      if (maxBucket > 0 && count === 0) drained = true
+
+      reduceInput.sendData(new MultiSet([[[`k1`, { id: `item-${id}`, value: id }], multiplicity]]))
+      reduceGraph.run()
+
+      leftInput.sendData(new MultiSet([[[`k1`, { id: `item-${id}`, value: id }], multiplicity]]))
+      joinGraph.run()
+    }
+
+    const raw = index.get(`k1`)
+    const iter = [...index.getIterator(`k1`)]
+    const iteratorAgrees =
+      raw.length === iter.length &&
+      raw.every((e, i) => e[0] === iter[i]![0] && e[1] === iter[i]![1])
+    const indexEntries: Array<[string, number]> = raw
+      .map(([v, m]): [string, number] => [
+        Array.isArray(v) ? v[1].id : v.id,
+        m,
+      ])
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+
+    // Separate RegExp instances with lastIndex = NaN remain distinct on both
+    // sides of promotion (matching D2 value identity / equalHashValues).
+    const reIndex = new Index<string, RegExp>()
+    const makeNaNRe = () => {
+      const re = /same/g
+      re.lastIndex = Number.NaN
+      return re
+    }
+    for (let i = 0; i < 4; i++) reIndex.addValue(`re`, [makeNaNRe(), 1])
+    const regexpNaNDistinct = reIndex.get(`re`).length === 4
+
+    // Mid-iteration deletion inside a promoted colliding bucket must not skip.
+    const iterIndex = new Index<string, CollisionRow>()
+    for (let i = 0; i < 4; i++) {
+      iterIndex.addValue(`k1`, [{ id: `c-${i}`, value: i }, 1])
+    }
+    const seenIds = new Set<string>()
+    for (const [val, mult] of iterIndex.getIterator(`k1`)) {
+      seenIds.add(val.id)
+      if (val.id === `c-0`) iterIndex.addValue(`k1`, [val, -mult])
+    }
+    const midIterSkipped = 4 - seenIds.size
+    // Three colliding entries still remain in the promoted hash map; adding a
+    // fourth must hash only the incoming entry, not prematurely demote & rehash.
+    spy.mockClear()
+    iterIndex.addValue(`k1`, [{ id: `c-4`, value: 4 }, 1])
+    const postDeleteRehashCalls = spy.mock.calls.length
+
+    const reduceIds = [...reduceOut.entries()]
+      .filter(([, m]) => m > 0)
+      .map(([k]) => k)
+      .sort()
+    const joinIds = [...joinOut.entries()]
+      .filter(([, m]) => m > 0)
+      .flatMap(([k, m]) => Array.from({ length: m }, () => k))
+      .sort()
+
+    observe(`after colliding history`, {
+      indexEntries,
+      iteratorAgrees,
+      has: index.has(`k1`),
+      presence: {
+        hasPresence: index.hasPresence(`k1`),
+        consolidatedMultiplicity: index.getConsolidatedMultiplicity(`k1`),
+        inPresenceKeys: new Set(index.getPresenceKeys()).has(`k1`),
+      },
+      reduceIds,
+      joinIds,
+      regexpNaNDistinct,
+      midIterSkipped,
+      postDeleteRehashCalls,
+    } satisfies CollisionObserved)
+
+    if (maxBucket === 2) observe(`reach`, `colliding-small-bucket`)
+    if (maxBucket >= 3) {
+      observe(`reach`, `colliding-small-bucket`)
+      observe(`reach`, `colliding-promoted-bucket`)
+    }
+    if (drained) observe(`reach`, `colliding-drain`)
+  } finally {
+    spy.mockRestore()
+  }
+}
+
+function checkCollision(
+  _history: CollisionHistory,
+  trace: ReadonlyArray<Observation>,
+  expected: CollisionExpected,
+): Verdict {
+  for (const { checkpoint, value } of trace) {
+    if (checkpoint === `reach`) continue
+    const actual = value as CollisionObserved
+    const mismatch =
+      differs(
+        checkpoint,
+        `collision-safe index entries`,
+        actual.indexEntries,
+        expected.indexEntries,
+      ) ??
+      differs(checkpoint, `iterator agreement`, actual.iteratorAgrees, true) ??
+      differs(checkpoint, `key presence`, actual.has, expected.has) ??
+      differs(
+        checkpoint,
+        `consolidated presence`,
+        actual.presence,
+        expected.presence,
+      ) ??
+      differs(
+        checkpoint,
+        `collision-safe reduce`,
+        actual.reduceIds,
+        expected.reduceIds,
+      ) ??
+      differs(
+        checkpoint,
+        `collision-safe join`,
+        actual.joinIds,
+        expected.joinIds,
+      ) ??
+      differs(
+        checkpoint,
+        `regexp NaN consistency`,
+        actual.regexpNaNDistinct,
+        expected.regexpNaNDistinct,
+      ) ??
+      differs(
+        checkpoint,
+        `non-skipping colliding iterator`,
+        actual.midIterSkipped,
+        expected.midIterSkipped,
+      ) ??
+      differs(
+        checkpoint,
+        `no colliding-bucket thrashing`,
+        actual.postDeleteRehashCalls,
+        expected.postDeleteRehashCalls,
+      )
+    if (mismatch) return mismatch
+  }
+  return pass
+}
+
+// ---------------------------------------------------------------------------
 // Campaigns. The fixed and random campaigns run the same property, grammar,
 // check, and budget. A seed alone reseeds the random campaign. A path replay
 // of INDEX_REFINEMENT_PROPERTY runs its recorded history, and every other
@@ -850,9 +1270,9 @@ describe(`Index refinement oracle`, () => {
   oracleProperty({
     id: `ivm.index-bucket-promotion`,
     law: {
-      statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, and get agrees with getIterator in order, across small linear buckets, hash-promoted buckets, and drains to empty.`,
-      authority: `Existing Index multiset and prefixIdentity contract documented above.`,
-      limits: `Up to twenty-four signed additions (including zero multiplicity) with sixteen distinct payloads per prefix or unprefixed key; joins and richer structural payloads remain outside this property.`,
+      statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, get agrees with getIterator in order, and mid-iteration deletion skips no remaining entry across small linear buckets, hash-promoted buckets, and drains to empty.`,
+      authority: `Existing Index multiset, prefixIdentity, and Map-iterator non-skipping contract documented above.`,
+      limits: `Up to twenty-four signed additions (including zero multiplicity) with sixteen distinct payloads per prefix or unprefixed key; hash collisions are covered by ivm.index-hash-collision.`,
     },
     owns: [
       `src/indexes.ts#Index.addValue`,
@@ -925,15 +1345,28 @@ describe(`Index refinement oracle`, () => {
             get: [[0, 1]],
           })),
       },
+      {
+        name: `rejects skipped entry on mid-iteration delete`,
+        law: `non-skipping iterator`,
+        history: {
+          constructed: `small linear buckets drained to empty without promotion`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `mid-iteration delete`
+              ? { ...entry, value: { skipped: 1 } }
+              : entry,
+          ),
+      },
     ],
   })
 
   oracleProperty({
     id: `ivm.index-update-work`,
     law: {
-      statement: `Initial insert, a two-entry prefixed row update delta, and its append to an existing Index preserve multiset multiplicities without reading untouched trailing fields; small buckets (<= 8 distinct values) avoid trailing reads, while buckets past 8 promote to hashed lookup with 0 peer reads.`,
-      authority: `Index structural identity, incremental join delta update, and ValueMap promotion threshold contract documented above.`,
-      limits: `Single-key prefixed update deltas whose rows differ in an early scalar field and share a reference on retraction, plus single-prefix buckets of 2..14 distinct rows.`,
+      statement: `Initial insert, a two-entry prefixed row update delta, and its append preserve multiset entries without reading untouched trailing fields; small buckets (<= 2) avoid trailing reads, buckets past 2 promote with 0 peer reads and O(N) reversed-field work, and buckets shrinking to 1 demote so later 2-entry updates again read 0 trailing fields.`,
+      authority: `Index structural identity, incremental join delta update, and ValueMap promotion/demotion work contract documented above.`,
+      limits: `Single-key prefixed update deltas whose rows differ in an early scalar field and share a reference on retraction, single-prefix buckets of 2..10 distinct rows, and 8-row reversed-field buckets.`,
     },
     owns: [
       `src/indexes.ts#Index.addValue`,
@@ -964,14 +1397,14 @@ describe(`Index refinement oracle`, () => {
           build: (history) => ({ ...history, retractFirst: false }),
         },
         {
-          name: `small-bucket boundary at 8 distinct rows`,
+          name: `small-bucket boundary at 2 distinct rows`,
           enters: [`small-bucket-work`],
-          build: (history) => ({ ...history, bucketSize: 8 }),
+          build: (history) => ({ ...history, bucketSize: 2 }),
         },
         {
-          name: `promoted-bucket boundary at 9 distinct rows`,
+          name: `promoted-bucket boundary at 3 distinct rows`,
           enters: [`promoted-bucket-work`],
-          build: (history) => ({ ...history, bucketSize: 9 }),
+          build: (history) => ({ ...history, bucketSize: 3 }),
         },
       ],
     },
@@ -993,10 +1426,14 @@ describe(`Index refinement oracle`, () => {
       },
       bucket: {
         size:
-          history.bucketSize >= 9 ? history.bucketSize - 1 : history.bucketSize,
+          history.bucketSize >= 3 ? history.bucketSize - 1 : history.bucketSize,
         smallBucketHeavyReads: 0,
         postPromotionPeerReads: 0,
         iteratorAgrees: true,
+      },
+      reversedAndDemotion: {
+        reversedBounded: true,
+        demotedHeavyReads: 0,
       },
     }),
     driver: driveUpdateWork,
@@ -1058,9 +1495,9 @@ describe(`Index refinement oracle`, () => {
           ),
       },
       {
-        name: `rejects eager hashing below threshold 8`,
+        name: `rejects eager hashing below threshold 2`,
         law: `bounded small-bucket work`,
-        history: { constructed: `small-bucket boundary at 8 distinct rows` },
+        history: { constructed: `small-bucket boundary at 2 distinct rows` },
         corrupt: (trace) =>
           trace.map((entry) =>
             entry.checkpoint === `after bucket`
@@ -1075,9 +1512,9 @@ describe(`Index refinement oracle`, () => {
           ),
       },
       {
-        name: `rejects unpromoted linear scan past threshold 8`,
+        name: `rejects unpromoted linear scan past threshold 2`,
         law: `bounded promoted lookup`,
-        history: { constructed: `promoted-bucket boundary at 9 distinct rows` },
+        history: { constructed: `promoted-bucket boundary at 3 distinct rows` },
         corrupt: (trace) =>
           trace.map((entry) =>
             entry.checkpoint === `after bucket`
@@ -1085,7 +1522,41 @@ describe(`Index refinement oracle`, () => {
                   ...entry,
                   value: {
                     ...(entry.value as BucketWorkCut),
-                    postPromotionPeerReads: 8,
+                    postPromotionPeerReads: 2,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects unbounded reversed-field reads`,
+        law: `bounded reversed-field work`,
+        history: { constructed: `promoted-bucket boundary at 3 distinct rows` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after reversed and demotion`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReversedAndDemotionCut),
+                    reversedBounded: false,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects one-way promotion that fails to demote at size 1`,
+        law: `demoted bucket work`,
+        history: { constructed: `promoted-bucket boundary at 3 distinct rows` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after reversed and demotion`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReversedAndDemotionCut),
+                    demotedHeavyReads: 1,
                   },
                 }
               : entry,
@@ -1097,9 +1568,9 @@ describe(`Index refinement oracle`, () => {
   oracleProperty({
     id: `ivm.index-atomic-promotion`,
     law: {
-      statement: `When promoting a ValueMap past the hash threshold throws, Index.addValue throws without losing previously installed entries or corrupting key or presence state.`,
+      statement: `When promoting a ValueMap throws a hash error, Index.addValue rethrows without losing previously installed entries or corrupting key or presence state.`,
       authority: `Index multiset and presence consistency on boundary errors (hash.ts cyclic rejection).`,
-      limits: `Buckets of 8 distinct entries where one existing entry or the incoming 9th entry is a cyclic object triggering TypeError during hash promotion.`,
+      limits: `Tests atomic retention on throw during promotion (2 existing entries, 3rd entry triggers promotion with one cyclic object); does not promise cyclic payloads are legal below promotion.`,
     },
     owns: [
       `src/indexes.ts#Index.addValue`,
@@ -1128,9 +1599,9 @@ describe(`Index refinement oracle`, () => {
           build: (history) => ({ ...history, prefixed: true, cyclicAt: 0 }),
         },
         {
-          name: `incoming 9th cyclic entry throws on promotion`,
+          name: `incoming 3rd cyclic entry throws on promotion`,
           enters: [`incoming-cyclic`],
-          build: (history) => ({ ...history, cyclicAt: 8 }),
+          build: (history) => ({ ...history, cyclicAt: 2 }),
         },
       ],
     },
@@ -1138,12 +1609,6 @@ describe(`Index refinement oracle`, () => {
       const expectedEntries: Array<[number, number]> = [
         [0, 1],
         [1, 1],
-        [2, 1],
-        [3, 1],
-        [4, 1],
-        [5, 1],
-        [6, 1],
-        [7, 1],
       ]
       return {
         threw: true,
@@ -1152,7 +1617,7 @@ describe(`Index refinement oracle`, () => {
         has: true,
         presence: {
           hasPresence: true,
-          consolidatedMultiplicity: 8,
+          consolidatedMultiplicity: 2,
           inPresenceKeys: true,
         },
       }
@@ -1176,12 +1641,6 @@ describe(`Index refinement oracle`, () => {
                     getEntries: [
                       [0, 2],
                       [1, 0],
-                      [2, 1],
-                      [3, 1],
-                      [4, 1],
-                      [5, 1],
-                      [6, 1],
-                      [7, 1],
                     ],
                   },
                 }
@@ -1204,12 +1663,6 @@ describe(`Index refinement oracle`, () => {
                     iteratorEntries: [
                       [0, 1],
                       [0, 1],
-                      [2, 1],
-                      [3, 1],
-                      [4, 1],
-                      [5, 1],
-                      [6, 1],
-                      [7, 1],
                     ],
                   },
                 }
@@ -1220,7 +1673,7 @@ describe(`Index refinement oracle`, () => {
         name: `rejects drifted consolidated multiplicity after failed promotion`,
         law: `atomic presence retention`,
         history: {
-          constructed: `incoming 9th cyclic entry throws on promotion`,
+          constructed: `incoming 3rd cyclic entry throws on promotion`,
         },
         corrupt: (trace) =>
           trace.map((entry) =>
@@ -1231,8 +1684,134 @@ describe(`Index refinement oracle`, () => {
                     ...(entry.value as AtomicPromotionSnapshot),
                     presence: {
                       ...(entry.value as AtomicPromotionSnapshot).presence,
-                      consolidatedMultiplicity: 9,
+                      consolidatedMultiplicity: 3,
                     },
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  oracleProperty({
+    id: `ivm.index-hash-collision`,
+    law: {
+      statement: `Under 32-bit hash collisions, Index, D2 reduce, and D2 join keep distinct structural values separate on both sides of promotion, cancel equal values, keep distinct NaN-lastIndex RegExps separate, and skip no entry on mid-iteration deletion.`,
+      authority: `D2 value identity (glossary.md, hash-identity-oracle.property.test.ts) and D2 Index storage collision defect (oracle-coverage.md).`,
+      limits: `Forced constant hash digest over up to 16 signed additions of 10 distinct object payloads, plus 4-entry NaN-lastIndex RegExp and mid-iteration delete probes.`,
+    },
+    owns: [
+      `src/indexes.ts#Index.addValue`,
+      `src/indexes.ts#Index.get`,
+      `src/indexes.ts#Index.has`,
+      `src/indexes.ts#Index.getIterator`,
+    ],
+    histories: {
+      arbitrary: collisionArbitrary,
+      runs: 60,
+      fixedSeeds: [20261130],
+      states: [
+        `colliding-small-bucket`,
+        `colliding-promoted-bucket`,
+        `colliding-drain`,
+      ],
+      constructed: [
+        {
+          name: `unprefixed colliding rows promoted past threshold and drained`,
+          enters: [
+            `colliding-small-bucket`,
+            `colliding-promoted-bucket`,
+            `colliding-drain`,
+          ],
+          build: (history) => ({
+            prefixed: false,
+            steps: [
+              { id: 0, multiplicity: 1 },
+              { id: 1, multiplicity: 1 },
+              { id: 2, multiplicity: 1 },
+              { id: 3, multiplicity: 1 },
+              { id: 0, multiplicity: 1 },
+              { id: 0, multiplicity: -2 },
+              { id: 1, multiplicity: -1 },
+              { id: 2, multiplicity: -1 },
+              { id: 3, multiplicity: -1 },
+              ...history.steps.slice(0, 2),
+            ],
+          }),
+        },
+        {
+          name: `prefixed colliding rows promoted past threshold`,
+          enters: [`colliding-small-bucket`, `colliding-promoted-bucket`],
+          build: (history) => ({
+            prefixed: true,
+            steps: [
+              ...Array.from({ length: 9 }, (_, id) => ({
+                id,
+                multiplicity: 1,
+              })),
+              ...history.steps.slice(0, 2),
+            ],
+          }),
+        },
+      ],
+    },
+    model: expectedCollision,
+    driver: driveCollision,
+    check: checkCollision,
+    calibrations: [
+      {
+        name: `rejects merged colliding index entries`,
+        law: `collision-safe index entries`,
+        history: {
+          constructed: `prefixed colliding rows promoted past threshold`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after colliding history`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CollisionObserved),
+                    indexEntries: [[`item-1`, 2]],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects merged colliding reduce output`,
+        law: `collision-safe reduce`,
+        history: {
+          constructed: `prefixed colliding rows promoted past threshold`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after colliding history`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CollisionObserved),
+                    reduceIds: [`item-1:2`],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects merged colliding join output`,
+        law: `collision-safe join`,
+        history: {
+          constructed: `prefixed colliding rows promoted past threshold`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after colliding history`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CollisionObserved),
+                    joinIds: [`item-1`, `item-1`],
                   },
                 }
               : entry,
