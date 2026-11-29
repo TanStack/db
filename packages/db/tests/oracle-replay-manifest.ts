@@ -1912,12 +1912,12 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-persisted-oracle.test.ts`,
     `sync-metadata-session`,
-    `persisted-flat persisted-nested persisted-seeds persisted-conflicts persisted-cached persisted-nested-seeds persisted-reads persisted-reads-seeds persisted-peers persisted-peers-full persisted-peers-on-demand persisted-seed-reinsert-reload persisted-kept-metadata-durability persisted-queued-metadata-repair`,
+    `persisted-flat persisted-nested persisted-seeds persisted-conflicts persisted-cached persisted-nested-seeds persisted-reads persisted-reads-seeds persisted-peers persisted-peers-full persisted-peers-on-demand persisted-seed-reinsert-reload persisted-kept-metadata-durability persisted-queued-metadata-repair persisted-read-hold-durability persisted-retired-demand-held-rows`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability`,
+    `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability sqlite-read-hold-durability`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-recovery-oracle.test.ts`,

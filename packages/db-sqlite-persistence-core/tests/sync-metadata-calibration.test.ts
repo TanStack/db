@@ -6,6 +6,7 @@ import {
   persistedPeerGrammar,
   persistedPeerOnDemandGrammar,
   queuedMetadataRepairHistoriesArbitrary,
+  readHoldDurabilityHistoriesArbitrary,
   runSessionHistory,
   seedReinsertReloadReplay,
 } from '../../db/tests/sync-metadata-session-oracle'
@@ -28,6 +29,7 @@ it(`retains missing-row metadata boundaries in every generated batch`, () => {
     `after source truncate: immediate`,
     `after source truncate: core held`,
     `peer row replaces metadata`,
+    `peer row update keeps metadata`,
     `peer metadata replaces metadata`,
     `unknown writes replace metadata`,
     `peer delete clears metadata`,
@@ -125,6 +127,67 @@ it(`rejects a wrong durable write even when a later queued write repairs it`, as
     expect(injected, `${bare}/${held}`).toBe(true)
     expect(mutant.mismatch?.law).toContain(`keeping metadata does not write`)
     expect(mutant.mismatch?.action).not.toBe(`settle`)
+  }
+}, 30_000)
+
+// Issue #2341 calibration: a wrong intermediate durable write followed by
+// repair during a read hold (including buffered-commit abandonment) must fail
+// at the release durable-trace cut even when the final durable snapshot agrees.
+it(`rejects a wrong intermediate durable write followed by repair during a read hold and abandonment`, async () => {
+  const cases = fc
+    .sample(readHoldDurabilityHistoriesArbitrary, {
+      seed: 2220039,
+      numRuns: 1,
+    })[0]!
+    .filter(({ preloadDemand }) => preloadDemand)
+  expect(cases).toHaveLength(6)
+  for (const { name, grammar, history } of cases) {
+    const baseline = await runSessionHistory(
+      grammar,
+      history,
+      () => createPersistedDriver(true, true, true, false, false, true, true),
+    )
+    expect(baseline.mismatch, name).toBeUndefined()
+    let injected = false
+    const mutant = await runSessionHistory(
+      grammar,
+      history,
+      async () => {
+        const driver = await createPersistedDriver(
+          true,
+          true,
+          true,
+          false,
+          false,
+          true,
+          true,
+        )
+        const trace = driver.storedMetadataTrace!
+        let released = false
+        const release = driver.release
+        driver.release = async () => {
+          await release()
+          released = true
+        }
+        driver.storedMetadataTrace = () => {
+          const snapshots = trace()
+          if (!released) return snapshots
+          injected = true
+          // Inject a wrong intermediate durable write followed by the true
+          // final snapshot so final state still agrees while the trace fails.
+          const last = snapshots.at(-1)!
+          return [
+            ...snapshots.slice(0, -1),
+            { ...last, 1: { corrupt: `transient read-hold durable write` } },
+            last,
+          ]
+        }
+        return driver
+      },
+    )
+    expect(injected, name).toBe(true)
+    expect(mutant.mismatch?.law, name).toContain(`keeping metadata does not write`)
+    expect(mutant.mismatch?.action, name).toEqual({ type: `release` })
   }
 }, 30_000)
 

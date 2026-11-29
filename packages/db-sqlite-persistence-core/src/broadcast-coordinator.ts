@@ -2351,7 +2351,7 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
             deletedKeys: tx.mutations
               .filter((mutation) => mutation.type === `delete`)
               .map((mutation) => mutation.key),
-            rowMetadataMutations: tx.rowMetadataMutations,
+            rowMetadataMutations: tx.rowMetadataMutations ?? [],
             collectionMetadataMutations: tx.collectionMetadataMutations,
           }
     const committed: ProtocolEnvelope<TxCommitted> = {

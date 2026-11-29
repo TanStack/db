@@ -59,7 +59,9 @@ let run = 0
  */
 export async function createSQLiteDriver(
   productionPath: SessionGrammar,
+  options: { preloadDemand?: boolean } = {},
 ): Promise<RecoveryDriver> {
+  const preloadDemand = options.preloadDemand !== false
   const database = new DatabaseSync(`:memory:`)
   const { driver, drained, dispose } = createMetadataSQLiteDriver(database)
   Object.defineProperty(driver, SQLITE_DRIVER_SHARED_LOGICAL_SCHEDULING_KEY, {
@@ -124,6 +126,30 @@ export async function createSQLiteDriver(
     }
     return response
   }
+  let readHoldGate:
+    | {
+        entered: () => void
+        gate: Promise<void>
+        release: () => void
+        fails: boolean
+      }
+    | undefined
+  let reading: Promise<unknown> | undefined
+  let readCommits: Array<AbortController> = []
+  const metadataTrace: Array<Record<string, unknown>> = [
+    { 1: cachedMetadata, 2: absentMarker },
+  ]
+  const recordSQLiteMetadata = async () => {
+    const rows = await adapters[0]!.loadSubset(target, {})
+    metadataTrace.push(
+      Object.fromEntries(
+        [1, 2].map((key) => {
+          const meta = rows.find((row) => row.key === key)?.metadata
+          return [key, meta === undefined ? absentMarker : meta]
+        }),
+      ),
+    )
+  }
   const hydrate = adapters[0]!.runInHydrationScope.bind(adapters[0])
   adapters[0]!.runInHydrationScope = (task) =>
     hydrate(async (adapter) =>
@@ -132,6 +158,14 @@ export async function createSQLiteDriver(
         return task({
           ...adapter,
           loadSubset: async (...args) => {
+            if (readHoldGate) {
+              const current = readHoldGate
+              readHoldGate = undefined
+              current.entered()
+              await current.gate
+              if (current.fails)
+                throw new Error(`simulated local loadSubset failure`)
+            }
             if (recovery) await boundary(`read`)
             const rows = await adapter.loadSubset(...args)
             read()
@@ -139,6 +173,15 @@ export async function createSQLiteDriver(
             // them, while the SQLite hydration scope still owns admission.
             if (recovery) await boundary(`application`)
             return rows
+          },
+          // A reload with no active subset validates through the resume
+          // snapshot, so that read is a storage read too.
+          loadResumeSnapshot: async (...args) => {
+            if (recovery) await boundary(`read`)
+            const snapshot = await adapter.loadResumeSnapshot(...args)
+            read()
+            if (recovery) await boundary(`application`)
+            return snapshot
           },
         })
       }),
@@ -159,12 +202,26 @@ export async function createSQLiteDriver(
   const sourceApply = coordinators[0]!.requestApplyCommittedTx.bind(
     coordinators[0],
   )
-  coordinators[0]!.requestApplyCommittedTx = (...args) => {
+  coordinators[0]!.requestApplyCommittedTx = async (...args) => {
     sourceTransactions.push({
       txId: args[1].txId,
       reload: args[1].truncate === true,
     })
-    return sourceApply(...args)
+    const result = await sourceApply(...args)
+    if (args[2]) {
+      const rows = await args[2].loadSubset(target, {})
+      metadataTrace.push(
+        Object.fromEntries(
+          [1, 2].map((key) => {
+            const meta = rows.find((row) => row.key === key)?.metadata
+            return [key, meta === undefined ? absentMarker : meta]
+          }),
+        ),
+      )
+    } else {
+      await recordSQLiteMetadata()
+    }
+    return result
   }
   let peerSubmitted: (() => void) | undefined
   const peerApply = coordinators[1]!.requestApplyCommittedTx.bind(
@@ -292,7 +349,7 @@ export async function createSQLiteDriver(
   if (!productionPath.onDemand)
     await Promise.all(collections.map((collection) => collection.preload()))
   const demands = collections.map(() => ({}))
-  if (productionPath.onDemand)
+  if (productionPath.onDemand && preloadDemand)
     await Promise.all(
       collections.map((collection, index) =>
         collection._sync.loadSubset(demands[index]!),
@@ -308,11 +365,23 @@ export async function createSQLiteDriver(
   let depth = 0
   let holdCount = 0
   let blocker: { when: (state: 'settled') => Promise<unknown> } | undefined
+  let activeReadRelease: (() => void) | undefined
+  let readEnteredPromise: Promise<void> | undefined
+  const bufferedAccepted: Array<Promise<unknown>> = []
   const release = async () => {
+    activeReadRelease?.()
+    activeReadRelease = undefined
+    readHoldGate = undefined
+    readEnteredPromise = undefined
+    readCommits = []
+    await reading
+    reading = undefined
+    await Promise.all(bufferedAccepted.splice(0))
     resolveMutation?.()
     resolveMutation = undefined
     await blocker?.when(`settled`)
     blocker = undefined
+    if (!sourceStopped) await quiesce()
   }
   const abort = () => {
     const controller = new AbortController()
@@ -390,7 +459,9 @@ export async function createSQLiteDriver(
       const noticeStart = notices.length
       const transactionStart = sourceTransactions.length
       const index = receiptStates.length
-      const receipt = sync.commit()
+      const controller = new AbortController()
+      if (activeReadRelease && depth === 1) readCommits.push(controller)
+      const receipt = sync.commit(controller.signal)
       depth--
       receiptStates.push(receipt === true ? `applied` : `pending`)
       if (receipt !== true)
@@ -404,6 +475,12 @@ export async function createSQLiteDriver(
             },
           ),
         )
+      if (activeReadRelease) {
+        bufferedAccepted.push(
+          Promise.resolve(whenSyncAccepted(receipt)).catch(() => undefined),
+        )
+        return
+      }
       // This bounded legal schedule completes the source's correlated notice
       // and any resulting recovery before the next authored action. In
       // particular, a peer write cannot enter the model ahead of a recovery
@@ -415,6 +492,7 @@ export async function createSQLiteDriver(
       await quiesce()
     },
     cancel: abort,
+    abandon: () => readCommits.pop()!.abort(),
     rowSet: (key, value) => metadata.row.set(key, value),
     rowDelete: (key) => metadata.row.delete(key),
     insert: (_key, value, meta) =>
@@ -425,9 +503,30 @@ export async function createSQLiteDriver(
     truncate: () => sync.truncate(),
     collectionSet: (key, value) => metadata.collection.set(key, value),
     collectionDelete: (key) => metadata.collection.delete(key),
-    hold: (store, readHold) => {
-      if (store || readHold)
-        throw new Error(`the SQLite seed/re-insert grammar uses core holds`)
+    hold: (store, readHold, readFails) => {
+      if (store)
+        throw new Error(`the SQLite session driver does not use store holds`)
+      if (readHold) {
+        let entered!: () => void
+        readEnteredPromise = new Promise<void>((resolve) => {
+          entered = resolve
+        })
+        let open!: () => void
+        const gate = new Promise<void>((resolve) => {
+          open = resolve
+        })
+        readHoldGate = {
+          entered,
+          gate,
+          release: open,
+          fails: readFails === true,
+        }
+        activeReadRelease = open
+        reading = Promise.resolve(
+          collection._sync.loadSubset({ limit: 100 + holdCount++ }),
+        ).catch(() => undefined)
+        return
+      }
       blocker = collection.insert({ id: 1000 + holdCount++, v: 0 })
     },
     release,
@@ -462,6 +561,7 @@ export async function createSQLiteDriver(
             })
       } else if (
         notice === `row` ||
+        notice === `rowUpdate` ||
         notice === `metadata` ||
         notice === `delete`
       )
@@ -472,6 +572,8 @@ export async function createSQLiteDriver(
         )
       if (notice === `metadata`) peer.metadata!.row.set(key, meta)
       else if (notice === `delete`) peer.write({ type: `delete`, key })
+      else if (notice === `rowUpdate`)
+        peer.write({ type: `update`, value: value as Row })
       else
         peer.write({
           type: `insert`,
@@ -528,8 +630,20 @@ export async function createSQLiteDriver(
           read(durableRows.find((row) => row.key === key)?.metadata),
         ]),
       ),
+    storedMetadataTrace: productionPath.readHold
+      ? () => metadataTrace
+      : undefined,
     takeRecoveryInputs: recorder.take,
-    flush: quiesce,
+    flush: async () => {
+      if (readEnteredPromise) {
+        const entered = readEnteredPromise
+        readEnteredPromise = undefined
+        await entered
+        return
+      }
+      if (activeReadRelease) return
+      await quiesce()
+    },
     settle: async () => {
       await release()
       while (depth) abort()
@@ -544,7 +658,7 @@ export async function createSQLiteDriver(
       await release()
       while (depth) abort()
       await Promise.all(receipts)
-      if (productionPath.onDemand)
+      if (productionPath.onDemand && preloadDemand)
         for (const [index, current] of collections.entries())
           current._sync.unloadSubset(demands[index]!)
       await quiesce()

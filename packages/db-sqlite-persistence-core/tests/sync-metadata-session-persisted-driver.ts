@@ -76,7 +76,7 @@ type SyncActions = Parameters<SyncConfig<Row, number>[`sync`]>[0]
  * every durable row and returns them to reads, so a storage read during the
  * run hands this tab's own rows back to the wrapper.
  */
-function createHoldingAdapter(cached = false, stores = false) {
+function createHoldingAdapter(cached = false, stores = false, fullRows = false) {
   let holdNext = false
   let releaseStore: (() => void) | undefined
   let latest = { term: 0, seq: 0, rowVersion: 0 }
@@ -168,6 +168,7 @@ function createHoldingAdapter(cached = false, stores = false) {
       row: Row,
       metadata: unknown,
       rewrites = false,
+      deletes = false,
     ): typeof latest => {
       if (notice === `reset`) {
         // A resetting tab that writes its rows back leaves storage as it was.
@@ -180,9 +181,16 @@ function createHoldingAdapter(cached = false, stores = false) {
         recordMetadata()
         return latest
       }
-      if (notice === `delete`) stored.delete(key)
+      if (notice === `delete` || (notice === `reload` && deletes))
+        stored.delete(key)
       else if (notice === `metadata`) stored.get(key)!.metadata = metadata
-      else stored.set(key, { value: row, metadata })
+      else if (notice === `rowUpdate`) {
+        const previous = stored.get(key)
+        stored.set(key, {
+          value: fullRows ? row : { ...previous?.value, ...row },
+          metadata: previous?.metadata,
+        })
+      } else stored.set(key, { value: row, metadata })
       latest = {
         term: Math.max(latest.term, 1),
         seq: latest.seq + 1,
@@ -226,8 +234,9 @@ export async function createPersistedDriver(
   peers = false,
   fullRows = false,
   onDemand = false,
+  preloadDemand = true,
 ): Promise<SessionDriver> {
-  const store = createHoldingAdapter(cached, reads || peers)
+  const store = createHoldingAdapter(cached, reads || peers, fullRows)
   // The local coordinator persists this tab's commits through the adapter;
   // `deliver` hands it a peer's notice.
   let deliver: ((message: ProtocolEnvelope<unknown>) => void) | undefined
@@ -278,7 +287,9 @@ export async function createPersistedDriver(
     : createCollection(options)
   await collection.preload()
   // Every row is demanded, so a reload or reset reads them all.
-  if (onDemand) await collection._sync.loadSubset({})
+  const activeDemand: Record<string, never> | undefined =
+    onDemand && preloadDemand ? {} : undefined
+  if (activeDemand) await collection._sync.loadSubset(activeDemand)
   await drainTurns()
 
   let depth = 0
@@ -342,7 +353,7 @@ export async function createPersistedDriver(
 
   return {
     consumerCheckpoint: `final`,
-    storedMetadataTrace: peers ? store.storedMetadataTrace : undefined,
+    storedMetadataTrace: reads || peers ? store.storedMetadataTrace : undefined,
     begin: () => {
       sync.begin()
       depth++
@@ -392,7 +403,7 @@ export async function createPersistedDriver(
     truncate: () => sync.truncate(),
     collectionSet: (key, value) => metadata().collection.set(key, value),
     collectionDelete: (key) => metadata().collection.delete(key),
-    hold: (holdStore, holdRead) => {
+    hold: (holdStore, holdRead, readFails) => {
       storageHeld = holdStore || holdRead === true
       if (holdRead) {
         let open!: () => void
@@ -404,6 +415,8 @@ export async function createPersistedDriver(
         store.adapter.loadSubset = async (...args) => {
           await gate
           store.adapter.loadSubset = loadSubset
+          if (readFails === true)
+            throw new Error(`simulated local loadSubset failure`)
           return loadSubset(...args)
         }
         reading = Promise.resolve(
@@ -413,6 +426,9 @@ export async function createPersistedDriver(
       else blocker = collection.insert({ id: 1000 + holdCount++, v: 0 })
     },
     release,
+    retireDemand: () => {
+      if (activeDemand) collection._sync.unloadSubset(activeDemand)
+    },
     seed: (key, row, rowMetadata) =>
       client!.hydrate({
         collections: [
@@ -428,13 +444,14 @@ export async function createPersistedDriver(
           },
         ],
       }),
-    peer: async (key, notice, row, metadata, rewrites) => {
+    peer: async (key, notice, row, peerMetadata, rewrites, deletes) => {
       const position = store.peerWrite(
         key,
         notice,
         row as Row,
-        metadata,
+        peerMetadata,
         rewrites,
+        deletes,
       )
       const named =
         notice === `row`
@@ -442,18 +459,24 @@ export async function createPersistedDriver(
               changedRows: [{ key, value: row as Record<string, unknown> }],
               deletedKeys: [],
               rowMetadataMutations: [
-                { type: `set` as const, key, value: metadata },
+                { type: `set` as const, key, value: peerMetadata },
               ],
             }
-          : notice === `metadata`
+          : notice === `rowUpdate`
             ? {
-                changedRows: [],
+                changedRows: [{ key, value: row as Record<string, unknown> }],
                 deletedKeys: [],
-                rowMetadataMutations: [
-                  { type: `set` as const, key, value: metadata },
-                ],
+                rowMetadataMutations: [],
               }
-            : { changedRows: [], deletedKeys: [key] }
+            : notice === `metadata`
+              ? {
+                  changedRows: [],
+                  deletedKeys: [],
+                  rowMetadataMutations: [
+                    { type: `set` as const, key, value: peerMetadata },
+                  ],
+                }
+              : { changedRows: [], deletedKeys: [key] }
       deliver?.({
         v: 1,
         dbName: `sync-metadata-session`,

@@ -5765,15 +5765,49 @@ metadata (metadata.row.get)`, row 2 `<absent>` where the model owes
 issue itself awaits the maintainer's closure. P6's durability evidence does
 not close the broader #2281 persistence reports.
 
-Remaining observation work under this owner: the read-hold and abandonment
-production paths retain source-facing comparisons but do not provide the peer
-production paths' direct durable transaction trace. A receiving witness must
-stage a wrong durable write followed by repair while a read hold buffers a
-commit, including abandonment, and reject it at the appropriate durable
-boundary. These additions do not retire that obligation. Cross-host recovery
-schedules still need actual Chromium OPFS and Electron IPC receiving witnesses;
-their owner remains this session oracle with the broader receiving work tracked
-by #2272.
+Remaining observation work under this owner: read-hold and abandonment durable
+metadata observation ([#2341](https://github.com/TanStack/db/issues/2341)) is
+now closed in code and awaits maintainer closure. `SessionModel` defers durable
+commits during read holds and drops abandoned frames without mutating durable
+storage; `compareStoredMetadata` and `storedRows` now run on `persisted-reads`,
+`persisted-reads-seeds`, and the new controlled + native SQLite campaigns
+`sync-metadata-session.persisted-read-hold-durability` and
+`sync-metadata-session.sqlite-read-hold-durability` (10 declared states each,
+covering buffered keep + explicit repair, abandoned writes with late seeds, and
+failed-load baseline recovery over seeded, bare-seeded, and unhydrated rows). Permanent
+calibration in `sync-metadata-calibration.test.ts` rejects a wrong intermediate
+durable write followed by repair during a read hold or abandonment. Cross-host
+recovery schedules still need actual Chromium OPFS and Electron IPC receiving
+witnesses; their owner remains this session oracle with the broader receiving
+work tracked by #2272.
+
+P6 bug-class closeout (2026-11-28,
+[review record](oracle-reviews/2026-11-28-p6-metadata-bug-class.md)): auditing
+PR #2303's unreviewed commits (`60ace06b`, `12558a9d38`) closed three additional
+production defects in the same bug class across `src/persisted.ts` and
+`src/broadcast-coordinator.ts`:
+1. Named metadata-free peer row updates (`rowUpdate`, `rowMetadataMutations: []`)
+   no longer mark `runMetadataWriters` as `'peer'`, preserving D16 run-only
+   metadata and held `DbClient` seed metadata on controlled and native SQLite
+   receivers while unmasking differing stored metadata after an unknown-author
+   reload once a named notice ends a held seed (D13/D15/D18). Covered by
+   `peer row update keeps metadata` in
+   `sync-metadata-session.{persisted,sqlite}-missing-row-metadata` (39 states per
+   host) and `peer row update over a held seed` in `persisted-peers*`.
+2. Failed local `loadSubset` baseline recovery (`prependHydrationRows`) no
+   longer copies cached baseline metadata onto `baselineOperations` or
+   `openTransaction.rowMetadataWrites`, eliminating spurious
+   `rowMetadataMutations` and preserving seed authority (D4/D9/D18) for both
+   already-seeded and unhydrated cached rows (`seedBaselineMetadata`). Covered
+   by `sync-metadata-session.{persisted,sqlite}-read-hold-durability` and
+   `sync-metadata-write-work.test.ts`.
+3. Retired on-demand validation (`reloadActiveSubsetsUnsafe`,
+   `applyRowsToCollection`) now inspects
+   `collection._state.acceptedSyncedEntries()` rather than `collection.base`,
+   preventing core-held rows deleted or updated by peers while demand is retired
+   from resurrecting after the hold releases.
+   Covered by `sync-metadata-session.persisted-retired-demand-held-rows` (4
+   declared states, 8 runs per campaign).
 
 Repaired counterexample, **META-CI-051-S001**: an enclosing update reads a
 cached row, an inner transaction deletes that row and sets its metadata while

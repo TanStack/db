@@ -14,6 +14,12 @@ import {
   persistedSeedGrammar,
   queuedMetadataRepairBatch,
   queuedMetadataRepairInputArbitrary,
+  readHoldDurabilityBatch,
+  readHoldDurabilityCaseNames,
+  readHoldDurabilityInputArbitrary,
+  retiredDemandHeldRowBatch,
+  retiredDemandHeldRowCases,
+  retiredDemandHeldRowInputArbitrary,
   runSessionHistory,
   seedReinsertReloadReplay,
   sessionHistoryArbitrary,
@@ -188,6 +194,7 @@ const sessionProductionPaths: Array<{
       `peer delete notice`,
       `peer reload notice`,
       `named peer write over a held seed`,
+      `peer row update over a held seed`,
       `full reload over a held seed`,
       `peer write during an open insert`,
       `peer write during a hold`,
@@ -238,6 +245,7 @@ const sessionProductionPaths: Array<{
       `peer delete notice`,
       `peer reload notice`,
       `named peer write over a held seed`,
+      `peer row update over a held seed`,
       `full reload over a held seed`,
       `peer write during an open insert`,
       `peer write during a hold`,
@@ -257,6 +265,7 @@ const sessionProductionPaths: Array<{
       `peer reload notice`,
       `peer reset notice`,
       `named peer write over a held seed`,
+      `peer row update over a held seed`,
       `full reload over a held seed`,
       `reset over a held seed`,
       `reset that rewrites its rows`,
@@ -727,6 +736,139 @@ oracleProperty<
         () =>
           runSessionHistory(persistedPeerGrammar, history, () =>
             createPersistedDriver(true, true, false, true),
+          ),
+      )
+  },
+  check: (_batch, observations, owed) => checkSessionRuns(observations, owed),
+  reached: (_batch, trace) =>
+    completedSessionRuns(trace).map((run) => run.name),
+  calibrations: sessionRunCalibrations(),
+  timeout: 120_000,
+})
+
+/**
+ * Read-hold durability, abandonment, and failed-load baseline recovery (#2341,
+ * D4/D9/D18/D21/D22). Each batch runs through the controlled persisted driver
+ * with durable metadata traces enabled on every unheld cut and at settlement.
+ */
+type ReadHoldDurabilityBatch = ReturnType<typeof readHoldDurabilityBatch>
+const readHoldDurabilityStates = [...readHoldDurabilityCaseNames]
+const readHoldDurabilityRuns = (
+  batch: ReadHoldDurabilityBatch,
+): Array<OwedSessionRun> =>
+  batch.map(({ name, grammar, history }) => ({
+    path: grammar.name,
+    name,
+    actions: history.length,
+  }))
+oracleProperty<
+  { narrow: boolean; repeats: number },
+  Array<OwedSessionRun>,
+  ReadHoldDurabilityBatch
+>({
+  id: `sync-metadata-session.persisted-read-hold-durability`,
+  law: {
+    statement: `Buffered commits during a storage read hold preserve D9/D18/D21/D22 across eventual application, abandonment, and failed-load baseline recovery: durable metadata traces and source reads agree with the session model at every unheld cut and after settlement.`,
+    authority: `Sync metadata session oracle decisions D4, D9, D12, D18, D21 and D22 (packages/db/tests/sync-metadata-session-oracle.ts) and issue #2341.`,
+    limits: `The controlled persisted receiver on the read-hold/seed production path; two rows, one sync run.`,
+  },
+  owns: [`src/persisted.ts`],
+  histories: {
+    arbitrary: readHoldDurabilityInputArbitrary,
+    runs: 8,
+    fixedSeeds: [2220039],
+    states: readHoldDurabilityStates,
+    constructed: [
+      {
+        name: `read-hold application, abandonment, and failed-load baseline recovery`,
+        enters: readHoldDurabilityStates,
+        build: (input) => input,
+      },
+    ],
+  },
+  resolve: readHoldDurabilityBatch,
+  model: readHoldDurabilityRuns,
+  driver: async (batch, observe) => {
+    for (const { name, grammar, history, preloadDemand } of batch)
+      await observeSessionRun(
+        observe,
+        {
+          path: grammar.name,
+          name,
+          actions: history.length,
+        },
+        history,
+        () =>
+          runSessionHistory(grammar, history, () =>
+            createPersistedDriver(
+              true,
+              true,
+              true,
+              false,
+              false,
+              true,
+              preloadDemand,
+            ),
+          ),
+      )
+  },
+  check: (_batch, observations, owed) => checkSessionRuns(observations, owed),
+  reached: (_batch, trace) =>
+    completedSessionRuns(trace).map((run) => run.name),
+  calibrations: sessionRunCalibrations(),
+  timeout: 120_000,
+})
+
+/**
+ * Retired on-demand subsets validate already-accepted rows against storage
+ * (`validationRows`), including rows kept out of `collection.base` by a core
+ * hold. Peer deletes, updates, and metadata changes converge after release,
+ * while metadata-free peer updates keep local metadata (D5/D9/D11/D15/D18).
+ */
+type RetiredDemandBatch = ReturnType<typeof retiredDemandHeldRowBatch>
+const retiredDemandStates = retiredDemandHeldRowCases.map(({ name }) => name)
+const retiredDemandRuns = (batch: RetiredDemandBatch): Array<OwedSessionRun> =>
+  batch.map(({ name, history }) => ({
+    path: persistedPeerOnDemandGrammar.name,
+    name,
+    actions: history.length,
+  }))
+oracleProperty<number, Array<OwedSessionRun>, RetiredDemandBatch>({
+  id: `sync-metadata-session.persisted-retired-demand-held-rows`,
+  law: {
+    statement: `Retired on-demand validation checks core-held accepted rows against durable storage: peer deletes, updates, and metadata writes observed via reload or notice converge after the hold releases, while metadata-free peer updates keep local metadata.`,
+    authority: `Sync metadata session oracle decisions D5, D9, D11, D15 and D18 (packages/db/tests/sync-metadata-session-oracle.ts).`,
+    limits: `The controlled on-demand peer receiver with retired subset demand and a core hold; one sync run.`,
+  },
+  owns: [`src/persisted.ts`],
+  histories: {
+    arbitrary: retiredDemandHeldRowInputArbitrary,
+    runs: 8,
+    fixedSeeds: [2220041],
+    states: retiredDemandStates,
+    constructed: [
+      {
+        name: `every retired-demand core-held peer validation case`,
+        enters: retiredDemandStates,
+        build: (repeats) => repeats,
+      },
+    ],
+  },
+  resolve: retiredDemandHeldRowBatch,
+  model: retiredDemandRuns,
+  driver: async (batch, observe) => {
+    for (const { name, history } of batch)
+      await observeSessionRun(
+        observe,
+        {
+          path: persistedPeerOnDemandGrammar.name,
+          name,
+          actions: history.length,
+        },
+        history,
+        () =>
+          runSessionHistory(persistedPeerOnDemandGrammar, history, () =>
+            createPersistedDriver(true, true, false, true, false, true, true),
           ),
       )
   },

@@ -63,12 +63,14 @@ import { fc } from '@fast-check/vitest'
  *   write has written, the latest seed wins whole, metadata included
  *   (`db-client-hydration-authority-oracle.test.ts`).
  * - Keeping metadata is not writing it (D9 and D18). Updates and equal
- *   re-inserts without explicit metadata leave durable metadata alone. A
- *   named current-run write is source-written (D11); under unknown writes,
- *   differing stored metadata may become source-written (D15 and D18).
+ *   re-inserts without explicit metadata leave durable metadata alone, both
+ *   locally and across named peer updates (D5/D11). A named current-run
+ *   metadata write is source-written (D11); under unknown writes, differing
+ *   stored metadata may become source-written (D15 and D18).
  * - Metadata written for a missing row stays in this sync run until a source
  *   deletes the row (D16). It is not durable. Recreating the row without a
- *   metadata write cannot make that run-only value durable (D9/D18).
+ *   metadata write cannot make that run-only value durable (D9/D18), and a
+ *   named peer row update without a metadata write preserves it.
  *
  * Authority: maintainer decisions of 2026-10-22 to borrow standard theory and
  * to place seeds beneath source writes (D4, D5, and its clarification "b");
@@ -144,7 +146,16 @@ export type SessionAction =
   | { type: `abandon` }
   | { type: `rowSet`; key: SessionRowKey }
   | { type: `rowDelete`; key: SessionRowKey }
-  | { type: `upsert`; key: SessionRowKey; metadata: boolean }
+  | {
+      type: `upsert`
+      key: SessionRowKey
+      metadata: boolean
+      /**
+       * Forces an `update` operation even when the row is not yet hydrated in
+       * core (on-demand baseline recovery over a cached durable row).
+       */
+      forceUpdate?: boolean
+    }
   | { type: `reinsert`; key: SessionRowKey; metadata: boolean }
   | { type: `remove`; key: SessionRowKey }
   | { type: `truncate` }
@@ -154,8 +165,13 @@ export type SessionAction =
       undefinedValue?: boolean
     }
   | { type: `collectionDelete`; key: SessionCollectionKey }
-  | { type: `hold`; store?: boolean; read?: boolean }
+  | { type: `hold`; store?: boolean; read?: boolean; readFails?: boolean }
   | { type: `release` }
+  /**
+   * Unloads the active on-demand subset demand so subsequent peer reloads
+   * validate accepted keys against storage without admitting unseen rows.
+   */
+  | { type: `retireDemand` }
   | { type: `seed`; key: SessionRowKey; narrow?: boolean; bare?: boolean }
   | { type: `insertOverSeed`; key: SessionRowKey; metadata: boolean }
   | { type: `conflictingInsert`; key: SessionRowKey; metadata: boolean }
@@ -170,6 +186,11 @@ export type SessionAction =
        */
       keepsValue?: boolean
       /**
+       * A reload notice whose peer transaction deleted `key` from storage
+       * before sending `requiresFullReload: true`.
+       */
+      deletes?: boolean
+      /**
        * A reset after which the resetting tab writes back the rows and
        * metadata storage held, so the reset's reload finds what this tab
        * holds.
@@ -179,12 +200,20 @@ export type SessionAction =
 
 /**
  * How another tab's source write reaches this tab: a notice that names the
- * row with its metadata, its metadata alone, or its delete, a notice that
- * names no keys and makes this tab reload every row from storage, or a
- * reset of storage (`collection:reset`). Model-only term: a peer is another
- * tab; its notice is the `tx:committed` or `collection:reset` message.
+ * row with its metadata (`row`), a row update that keeps metadata without
+ * writing it (`rowUpdate`), its metadata alone (`metadata`), or its delete
+ * (`delete`), a notice that names no keys and makes this tab reload every
+ * row from storage (`reload`), or a reset of storage (`collection:reset`).
+ * Model-only term: a peer is another tab; its notice is the `tx:committed`
+ * or `collection:reset` message.
  */
-export type PeerNotice = `row` | `metadata` | `delete` | `reload` | `reset`
+export type PeerNotice =
+  | `row`
+  | `rowUpdate`
+  | `metadata`
+  | `delete`
+  | `reload`
+  | `reset`
 
 /**
  * A grammar profile fixes which actions the grammar may choose and the nesting depth.
@@ -233,6 +262,12 @@ export type SessionGrammar = {
    * as a seed accepted before any action (decision of 2026-10-23).
    */
   cached?: boolean
+  /**
+   * Whether row 1 is in durable storage when the run starts, but on-demand
+   * hydration has not loaded it into core yet. A failed local read recovers
+   * its durable baseline as a seed beneath buffered partial updates (D4/D9/D18).
+   */
+  unhydratedCached?: boolean
   /**
    * Whether an insert over a different row replaces it, as the persisted
    * wrapper's inserts do (maintainer decision C1 of 2026-10-23; the SQLite
@@ -368,6 +403,18 @@ export const persistedReadSeedGrammar: SessionGrammar = {
   cached: true,
   onDemand: true,
 }
+/**
+ * On-demand read-hold grammar where row 1 starts in durable storage without
+ * initial demand hydration. A failed local subset read recovers row 1's
+ * durable baseline beneath buffered partial updates without promoting cached
+ * seed metadata into a source write (D4/D9/D18).
+ */
+export const persistedReadUnhydratedGrammar: SessionGrammar = {
+  ...persistedReadSeedGrammar,
+  name: `persisted-reads-unhydrated`,
+  cached: false,
+  unhydratedCached: true,
+}
 export const persistedNestedSeedGrammar: SessionGrammar = {
   name: `persisted-nested-seeds`,
   maxDepth: 2,
@@ -425,6 +472,11 @@ export function createSessionModel(grammar: SessionGrammar): SessionModel {
   )
   if (grammar.cached === true)
     model.seed(1, cachedRow, { present: true, value: cachedMetadata }, true)
+  else if (grammar.unhydratedCached === true)
+    model.seedStorageOnly(1, cachedRow, {
+      present: true,
+      value: cachedMetadata,
+    })
   return model
 }
 const collectionKeyArbitrary = fc.constantFrom(...sessionCollectionKeys)
@@ -636,6 +688,7 @@ export function sessionActionArbitrary(
             rowKeyArbitrary,
             fc.constantFrom<PeerNotice>(
               `row`,
+              `rowUpdate`,
               `metadata`,
               `delete`,
               `reload`,
@@ -897,6 +950,10 @@ export const missingRowMetadataCases: ReadonlyArray<{
     tail: [{ type: `peer`, key: 1, notice: `row` }],
   },
   {
+    name: `peer row update keeps metadata`,
+    tail: [{ type: `peer`, key: 1, notice: `rowUpdate` }],
+  },
+  {
     name: `peer metadata replaces metadata`,
     tail: [{ type: `peer`, key: 1, notice: `metadata` }],
   },
@@ -967,6 +1024,258 @@ export function missingRowMetadataBatch(repeats: number) {
 
 export const missingRowMetadataHistoriesArbitrary =
   missingRowMetadataRepeatsArbitrary.map(missingRowMetadataBatch)
+
+/**
+ * Read holds buffer committed source transactions until the storage read ends
+ * (D12/D21). An abandoned commit must never touch durable storage (D21), while
+ * a late seed judged against it stays ignored (D22). When a local subset read
+ * fails, baseline recovery for a buffered partial update must not promote
+ * cached seed metadata into a durable write or block later seeds (D4/D9/D18).
+ *
+ * Each batch crosses both seed metadata forms with:
+ * - buffered implicit keep + explicit repair applied after read completion,
+ * - buffered explicit write abandoned before handoff (including a late seed),
+ * - failed local subset read recovering a cached row under a partial update,
+ *   followed by a later `DbClient` seed (testing D9/D18 seed authority and
+ *   zero spurious durable metadata mutation), and
+ * - failed local subset read with an explicit metadata write (control).
+ */
+export const readHoldDurabilityInputArbitrary = fc.record({
+  narrow: fc.boolean(),
+  repeats: fc.integer({ min: 1, max: 3 }),
+})
+
+export const readHoldDurabilityCaseNames = [
+  `applied keep then explicit repair: metadata seed`,
+  `applied keep then explicit repair: bare seed`,
+  `abandoned explicit write: metadata seed`,
+  `abandoned explicit write: bare seed`,
+  `failed read over seeded row: implicit keep (metadata seed)`,
+  `failed read over seeded row: implicit keep (bare seed)`,
+  `failed read unhydrated baseline recovery: implicit keep`,
+  `failed read unhydrated baseline recovery: explicit metadata`,
+  `failed read over unhydrated bare seed: implicit keep`,
+  `failed read after late metadata seed on unhydrated row: implicit keep`,
+] as const
+
+export function readHoldDurabilityBatch({
+  narrow,
+  repeats,
+}: {
+  narrow: boolean
+  repeats: number
+}): Array<{
+  name: string
+  grammar: SessionGrammar
+  history: Array<SessionAction>
+  preloadDemand: boolean
+}> {
+  const repeatedReinserts = Array.from(
+    { length: repeats },
+    (): SessionAction => ({
+      type: `reinsert`,
+      key: 1,
+      metadata: false,
+    }),
+  )
+  return [
+    ...[false, true].map((bare) => ({
+      name: `applied keep then explicit repair: ${bare ? `bare` : `metadata`} seed`,
+      grammar: persistedReadSeedGrammar,
+      preloadDemand: true,
+      history: [
+        { type: `seed`, key: 1, bare, narrow },
+        { type: `hold`, store: false, read: true },
+        { type: `begin` },
+        { type: `insertOverSeed`, key: 1, metadata: false },
+        { type: `begin` },
+        ...repeatedReinserts,
+        { type: `commit` },
+        { type: `cancel` },
+        { type: `begin` },
+        { type: `rowSet`, key: 1 },
+        { type: `commit` },
+        { type: `release` },
+      ] as Array<SessionAction>,
+    })),
+    ...[false, true].map((bare) => ({
+      name: `abandoned explicit write: ${bare ? `bare` : `metadata`} seed`,
+      grammar: persistedReadSeedGrammar,
+      preloadDemand: true,
+      history: [
+        { type: `seed`, key: 1, bare, narrow },
+        { type: `hold`, store: false, read: true },
+        { type: `begin` },
+        { type: `upsert`, key: 1, metadata: true },
+        { type: `commit` },
+        { type: `seed`, key: 1, bare: !bare, narrow },
+        { type: `abandon` },
+        { type: `release` },
+      ] as Array<SessionAction>,
+    })),
+    // Already-present seeded row whose hydration seed cleared after a
+    // metadata-free source update: a subsequent failed local read must not
+    // overwrite its DbClient seed metadata with stale cached storage.
+    ...[false, true].map((bare) => ({
+      name: `failed read over seeded row: implicit keep (${bare ? `bare` : `metadata`} seed)`,
+      grammar: persistedReadSeedGrammar,
+      preloadDemand: true,
+      history: [
+        { type: `seed`, key: 1, bare, narrow },
+        { type: `begin` },
+        { type: `upsert`, key: 1, metadata: false },
+        { type: `commit` },
+        { type: `hold`, store: false, read: true, readFails: true },
+        { type: `begin` },
+        ...Array.from(
+          { length: repeats },
+          (): SessionAction => ({ type: `upsert`, key: 1, metadata: false }),
+        ),
+        { type: `commit` },
+        { type: `release` },
+        { type: `seed`, key: 1, bare: !bare, narrow },
+      ] as Array<SessionAction>,
+    })),
+    // Failed local read on an unloaded on-demand Collection with cached row 1:
+    // buffered partial update recovers cached row 1 via prependHydrationRows.
+    // Under D9/D18, implicit keep must leave row 1's metadata as a seed so the
+    // later DbClient seed replaces it and durable metadata stays unchanged.
+    {
+      name: `failed read unhydrated baseline recovery: implicit keep`,
+      grammar: persistedReadUnhydratedGrammar,
+      preloadDemand: false,
+      history: [
+        { type: `hold`, store: false, read: true, readFails: true },
+        { type: `begin` },
+        ...Array.from(
+          { length: repeats },
+          (): SessionAction => ({
+            type: `upsert`,
+            key: 1,
+            metadata: false,
+            forceUpdate: true,
+          }),
+        ),
+        { type: `commit` },
+        { type: `release` },
+        { type: `seed`, key: 1, bare: false, narrow },
+        { type: `seed`, key: 1, bare: true, narrow },
+        { type: `hold`, store: false, read: true, readFails: true },
+        { type: `begin` },
+        { type: `upsert`, key: 1, metadata: false },
+        { type: `commit` },
+        { type: `release` },
+      ],
+    },
+    {
+      name: `failed read unhydrated baseline recovery: explicit metadata`,
+      grammar: persistedReadUnhydratedGrammar,
+      preloadDemand: false,
+      history: [
+        { type: `hold`, store: false, read: true, readFails: true },
+        { type: `begin` },
+        { type: `upsert`, key: 1, metadata: true, forceUpdate: true },
+        { type: `commit` },
+        { type: `release` },
+        { type: `seed`, key: 1, bare: false, narrow },
+      ],
+    },
+    // Bare DbClient seed on an unhydrated row followed by a source row update
+    // and then a failed local read: noteBaselineHydrated must preserve the bare
+    // seed's absent metadata instead of re-seeding stale cached storage.
+    {
+      name: `failed read over unhydrated bare seed: implicit keep`,
+      grammar: persistedReadUnhydratedGrammar,
+      preloadDemand: false,
+      history: [
+        { type: `seed`, key: 1, bare: true, narrow },
+        { type: `begin` },
+        { type: `upsert`, key: 1, metadata: false },
+        { type: `commit` },
+        { type: `hold`, store: false, read: true, readFails: true },
+        { type: `begin` },
+        { type: `upsert`, key: 1, metadata: false },
+        { type: `commit` },
+        { type: `release` },
+      ],
+    },
+    // Partial source update on an unhydrated row followed by a late DbClient
+    // metadata seed and then a failed local read: seedBaselineMetadata must
+    // check rowMetadata.get(key) === undefined so it does not overwrite the
+    // late seed with stale cached storage.
+    {
+      name: `failed read after late metadata seed on unhydrated row: implicit keep`,
+      grammar: persistedReadUnhydratedGrammar,
+      preloadDemand: false,
+      history: [
+        { type: `begin` },
+        { type: `upsert`, key: 1, metadata: false, forceUpdate: true },
+        { type: `commit` },
+        { type: `seed`, key: 1, bare: false, narrow },
+        { type: `hold`, store: false, read: true, readFails: true },
+        { type: `begin` },
+        { type: `upsert`, key: 1, metadata: false },
+        { type: `commit` },
+        { type: `release` },
+      ],
+    },
+  ]
+}
+
+export const readHoldDurabilityHistoriesArbitrary =
+  readHoldDurabilityInputArbitrary.map(readHoldDurabilityBatch)
+
+/**
+ * Retired on-demand subsets validate already-accepted rows against durable
+ * storage (`validationRows`), including rows that a core hold keeps out of
+ * `collection.base`. A peer delete, update, or metadata change observed via a
+ * full reload must converge after the hold releases (D11/D15), while an
+ * unrelated named notice must preserve run-only metadata (D16/D18).
+ */
+export const retiredDemandHeldRowCases: ReadonlyArray<{
+  name: string
+  tail: ReadonlyArray<SessionAction>
+}> = [
+  {
+    name: `core-held row deleted by peer reload`,
+    tail: [{ type: `peer`, key: 2, notice: `reload`, deletes: true }],
+  },
+  {
+    name: `core-held row updated by peer reload`,
+    tail: [{ type: `peer`, key: 2, notice: `reload` }],
+  },
+  {
+    name: `core-held row metadata updated by peer metadata notice`,
+    tail: [{ type: `peer`, key: 2, notice: `metadata` }],
+  },
+  {
+    name: `core-held row keeps metadata on peer metadata-free update`,
+    tail: [{ type: `peer`, key: 2, notice: `rowUpdate` }],
+  },
+]
+
+export const retiredDemandHeldRowInputArbitrary = fc.integer({ min: 1, max: 3 })
+
+export function retiredDemandHeldRowBatch(repeats: number) {
+  return retiredDemandHeldRowCases.map(({ name, tail }) => ({
+    name,
+    history: [
+      { type: `retireDemand` as const },
+      { type: `hold` as const, store: false },
+      { type: `begin` as const },
+      ...Array.from(
+        { length: repeats },
+        (): SessionAction => ({ type: `upsert`, key: 2, metadata: true }),
+      ),
+      { type: `commit` as const },
+      ...tail,
+      { type: `release` as const },
+    ],
+  }))
+}
+
+export const retiredDemandHeldRowHistoriesArbitrary =
+  retiredDemandHeldRowInputArbitrary.map(retiredDemandHeldRowBatch)
 
 /**
  * This classifier records a completed implicit re-insert across a full reload
@@ -1129,7 +1438,9 @@ export function historyRegimes(
         regimes.add(
           action.notice === `reload`
             ? `full reload over a held seed`
-            : `named peer write over a held seed`,
+            : action.notice === `rowUpdate`
+              ? `peer row update over a held seed`
+              : `named peer write over a held seed`,
         )
       if (before.openInsert) regimes.add(`peer write during an open insert`)
       if (action.notice === `reset` && before.anyHeldSeed)
@@ -1285,6 +1596,11 @@ export const regimeConstructions = {
   'peer reload notice': () => [peerOf(2, `reload`)],
   'peer reset notice': () => [peerOf(1, `reset`)],
   'named peer write over a held seed': () => [seedOf(2), peerOf(2, `row`)],
+  'peer row update over a held seed': () => [
+    seedOf(1),
+    peerOf(1, `rowUpdate`),
+    seedOf(1),
+  ],
   'full reload over a held seed': () => [seedOf(2), peerOf(2, `reload`)],
   'peer write during an open insert': () => [
     begin,
@@ -1344,6 +1660,7 @@ function writesSource(action: SessionAction): boolean {
     `abandon`,
     `hold`,
     `release`,
+    `retireDemand`,
     `seed`,
     `peer`,
   ].includes(action.type)
@@ -1485,7 +1802,9 @@ export class SessionModel {
     private readonly fullRows = false,
     private readonly insertsReplace = false,
     private readonly resetKeepsSeeds = false,
-  ) {}
+  ) {
+    this.durableTrace.push(this.storedRowMetadata())
+  }
 
   /** Whether an insert over a different source row replaces it. */
   get insertsReplaceRows(): boolean {
@@ -1506,12 +1825,24 @@ export class SessionModel {
   private accepted: Array<{ frame: number } | { seed: ModelSeed }> = []
   private holding = false
   private reading = false
+  private readFails = false
   /** Outermost transactions committed during the read hold, oldest first. */
   private committedDuringRead: Array<number> = []
+  /** Transactions whose durable commit waits until the active read hold ends. */
+  private deferredDurableFrames: Array<number> = []
+  /** Ordered snapshots of durable row metadata after each completed durable write. */
+  private durableTrace: Array<Record<string, unknown>> = []
   /** A transaction whose signal aborted; the read's end abandons it. */
   private abandoning: number | undefined
   /** Whether a reset happened; later notices then reload storage. */
   private fenced = false
+  /**
+   * Whether an unknown-author reload occurred since the last local write to a
+   * key (D13/D15): a held seed shields differing stored metadata until a named
+   * notice ends the seed and reads storage.
+   */
+  private peerWritesUnknown = false
+  private knownSincePeerWrites = new Set<SessionRowKey>()
   private noticesBlocked = false
   /**
    * What a reload restores for each row: storage's row and metadata, which
@@ -1667,7 +1998,11 @@ export class SessionModel {
     this.accepted.push({ frame })
     if (this.reading && this.openStack.length === 0 && !this.truncates(frame))
       this.committedDuringRead.push(frame)
-    this.store(frame)
+    if (this.reading) this.deferredDurableFrames.push(frame)
+    else {
+      this.store(frame)
+      this.durableTrace.push(this.storedRowMetadata())
+    }
     if (!this.holding || this.truncates(frame)) this.applyAccepted()
     this.invalidateOpen()
   }
@@ -1679,7 +2014,7 @@ export class SessionModel {
    */
   private store(frame: number): void {
     const truncates = this.truncates(frame)
-    const entries = this.acceptedEntries()
+    const entries = this.acceptedEntriesUpTo(frame)
     for (const key of sessionRowKeys) {
       const writes = this.events.filter(
         (event) =>
@@ -1700,6 +2035,7 @@ export class SessionModel {
               !event.value.present),
         )
       if (!writesRow && !writesMetadata) continue
+      this.knownSincePeerWrites.add(key)
       const previous = this.storage.get(key) ?? {
         row: absent,
         metadata: absent,
@@ -1707,8 +2043,33 @@ export class SessionModel {
       // D16's metadata for a missing row exists only in this run. Recreating
       // the durable row cannot revive it without a metadata write (D9/D18).
       // The session events still retain it for source reads.
+      const foldedRow = writesRow ? this.fold(`row`, key, entries) : previous.row
+      const mergedPartialRow =
+        writesRow &&
+        !this.fullRows &&
+        previous.row.present &&
+        foldedRow.present &&
+        !truncates &&
+        !entries.some(
+          (entry) =>
+            (`seed` in entry && entry.seed.key === key) ||
+            (`event` in entry &&
+              (entry.event.truncate
+                ? truncatesRow(entry.event, key)
+                : entry.event.store === `row` &&
+                  entry.event.key === key &&
+                  entry.event.rowWrite !== `update`)),
+        )
+          ? {
+              present: true as const,
+              value: {
+                ...(previous.row.value as object),
+                ...(foldedRow.value as object),
+              },
+            }
+          : foldedRow
       this.storage.set(key, {
-        row: writesRow ? this.fold(`row`, key, entries) : previous.row,
+        row: mergedPartialRow,
         metadata: writesMetadata
           ? this.fold(`rowMetadata`, key, entries)
           : previous.row.present
@@ -1725,10 +2086,22 @@ export class SessionModel {
     this.lastCancelKeptInnerCommit = this.frames[frame]!.innerCommitted
   }
 
-  hold(blocksNotices = false, reads = false): void {
+  /**
+   * Populates durable storage for a row that on-demand hydration has not yet
+   * loaded into core (`unhydratedCached`). Source reads see absence until a
+   * failed local read recovers the row's baseline beneath a partial update.
+   */
+  seedStorageOnly(key: SessionRowKey, row: unknown, metadata: ModelValue): void {
+    this.storage.set(key, { row: { present: true, value: row }, metadata })
+    if (this.durableTrace.length === 1)
+      this.durableTrace[0] = this.storedRowMetadata()
+  }
+
+  hold(blocksNotices = false, reads = false, readFails = false): void {
     this.holding = true
     this.noticesBlocked = blocksNotices
     this.reading = reads
+    this.readFails = reads && readFails
   }
 
   /**
@@ -1788,11 +2161,68 @@ export class SessionModel {
       this.accepted = this.accepted.filter(
         (item) => !(`frame` in item && item.frame === frame),
       )
+      this.deferredDurableFrames = this.deferredDurableFrames.filter(
+        (deferred) => deferred !== frame,
+      )
       this.abandoning = undefined
+    }
+    const deferred = this.deferredDurableFrames
+    this.deferredDurableFrames = []
+    for (const deferredFrame of deferred) {
+      if (this.readFails) {
+        const framePosition = this.accepted.findIndex(
+          (item) => `frame` in item && item.frame === deferredFrame,
+        )
+        if (framePosition !== -1) {
+          const entriesBefore = this.accepted
+            .slice(0, framePosition)
+            .flatMap((item) =>
+              `frame` in item ? this.frameEntries(item.frame) : [item],
+            )
+          const updatedKeys = new Set(
+            this.events
+              .filter(
+                (event): event is ModelWrite =>
+                  event.frame === deferredFrame &&
+                  !event.truncate &&
+                  event.store === `row` &&
+                  event.rowWrite === `update`,
+              )
+              .map((event) => event.key as SessionRowKey),
+          )
+          const seedsToInsert: Array<{ seed: ModelSeed }> = []
+          for (const key of updatedKeys) {
+            const hasBaselineRow = entriesBefore.some(
+              (entry, index) =>
+                `seed` in entry &&
+                entry.seed.key === key &&
+                !this.sourceWroteBefore(`row`, key, entriesBefore, index),
+            )
+            if (hasBaselineRow) continue
+            const stored = this.storage.get(key)
+            if (!stored?.row.present) continue
+            seedsToInsert.push({
+              seed: {
+                key,
+                row: stored.row.value,
+                metadata: stored.metadata,
+                seq: -1,
+                applied: true,
+                cached: true,
+              },
+            })
+          }
+          if (seedsToInsert.length > 0)
+            this.accepted.splice(0, 0, ...seedsToInsert)
+        }
+      }
+      this.store(deferredFrame)
+      this.durableTrace.push(this.storedRowMetadata())
     }
     this.holding = false
     this.noticesBlocked = false
     this.reading = false
+    this.readFails = false
     this.committedDuringRead = []
     this.applyAccepted()
   }
@@ -1822,6 +2252,7 @@ export class SessionModel {
     value: unknown,
     rowValue: unknown = value,
     rewrites = false,
+    deletes = false,
   ): void {
     const row: ModelValue = { present: true, value: { id: key, v: rowValue } }
     const metadata: ModelValue = { present: true, value: { peer: value } }
@@ -1829,22 +2260,43 @@ export class SessionModel {
       this.reset(rewrites)
       return
     }
-    this.stagePeerWrite(key, notice, value, rowValue)
+    this.stagePeerWrite(key, notice, value, rowValue, deletes)
     // After a reset, a notice in the reset's term may predate it, so this
     // tab reloads storage instead (the reset fence); the peer keeps one term.
     if (notice !== `reload` && !this.fenced) {
+      const updatedRow: ModelValue =
+        notice === `rowUpdate` ? this.storedRow(key) : row
+      const rowUpdateWrites: Array<[ObjectStore, SessionRowKey, ModelValue]> = [
+        [`row`, key, updatedRow],
+      ]
+      if (
+        notice === `rowUpdate` &&
+        this.peerWritesUnknown &&
+        !this.knownSincePeerWrites.has(key)
+      ) {
+        const storedMetadata = this.storage.get(key)?.metadata ?? absent
+        const currentMetadata = this.fold(
+          `rowMetadata`,
+          key,
+          this.acceptedEntries(),
+        )
+        if (canonical(storedMetadata) !== canonical(currentMetadata))
+          rowUpdateWrites.push([`rowMetadata`, key, storedMetadata])
+      }
       this.acceptPeerFrame(
         notice === `row`
           ? [
               [`row`, key, row],
               [`rowMetadata`, key, metadata],
             ]
-          : notice === `metadata`
-            ? [[`rowMetadata`, key, metadata]]
-            : [
-                [`row`, key, absent],
-                [`rowMetadata`, key, absent],
-              ],
+          : notice === `rowUpdate`
+            ? rowUpdateWrites
+            : notice === `metadata`
+              ? [[`rowMetadata`, key, metadata]]
+              : [
+                  [`row`, key, absent],
+                  [`rowMetadata`, key, absent],
+                ],
       )
       return
     }
@@ -1861,6 +2313,7 @@ export class SessionModel {
     notice: Exclude<PeerNotice, `reset`>,
     value: unknown,
     rowValue: unknown = value,
+    deletes = false,
   ): void {
     const row: ModelValue = { present: true, value: { id: key, v: rowValue } }
     const metadata: ModelValue = { present: true, value: { peer: value } }
@@ -1869,14 +2322,27 @@ export class SessionModel {
       row: absent,
       metadata: absent,
     }
+    const mergedRow: ModelValue =
+      !this.fullRows && previous.row.present
+        ? {
+            present: true,
+            value: { ...(previous.row.value as object), id: key, v: rowValue },
+          }
+        : row
     this.storage.set(
       key,
       notice === `metadata`
         ? { row: previous.row, metadata }
-        : notice === `delete`
-          ? { row: absent, metadata: absent }
-          : { row, metadata },
+        : notice === `rowUpdate`
+          ? {
+              row: mergedRow,
+              metadata: previous.row.present ? previous.metadata : absent,
+            }
+          : notice === `delete` || (notice === `reload` && deletes)
+            ? { row: absent, metadata: absent }
+            : { row, metadata },
     )
+    this.durableTrace.push(this.storedRowMetadata())
   }
 
   /**
@@ -1886,6 +2352,8 @@ export class SessionModel {
    * it performs no peer write. The fold uses only this model's storage.
    */
   observeUnknownStorage(): void {
+    this.peerWritesUnknown = true
+    this.knownSincePeerWrites.clear()
     // A held seed keeps the peer's write from this tab until a notice names
     // the row; a write of the row by this tab stores this tab's row over it
     // (decision 17).
@@ -1925,6 +2393,7 @@ export class SessionModel {
     // for this tab (decision 16), and a reset truncates it.
     for (const key of sessionRowKeys)
       if (!rewrites || !this.storedRow(key).present) this.storage.delete(key)
+    this.durableTrace.push(this.storedRowMetadata())
     this.fenced = true
     const keeps = new Set(
       this.resetKeepsSeeds
@@ -2053,6 +2522,11 @@ export class SessionModel {
     )
   }
 
+  /** Ordered durable metadata snapshots recorded at each completed durable write. */
+  durableMetadataTrace(): ReadonlyArray<Record<string, unknown>> {
+    return this.durableTrace
+  }
+
   /**
    * A seed arrives after every accepted transaction but beneath the open
    * transactions, whose writes have not yet committed.
@@ -2066,8 +2540,11 @@ export class SessionModel {
     this.accepted.push({
       seed: { key, row, metadata, applied: false, seq: this.seq++, cached },
     })
-    if (cached)
+    if (cached) {
       this.storage.set(key, { row: { present: true, value: row }, metadata })
+      if (this.durableTrace.length === 1)
+        this.durableTrace[0] = this.storedRowMetadata()
+    }
     if (!this.holding) this.applyAccepted()
     this.invalidateOpen()
   }
@@ -2224,6 +2701,17 @@ export class SessionModel {
   /** Accepted transactions and seeds that this tab sees, in order. */
   private acceptedEntries(): Array<ModelEntry> {
     return this.accepted.flatMap((item) =>
+      `frame` in item ? this.frameEntries(item.frame) : [item],
+    )
+  }
+
+  /** Accepted transactions and seeds up through `frame`, in commit order. */
+  private acceptedEntriesUpTo(frame: number): Array<ModelEntry> {
+    const end = this.accepted.findIndex(
+      (item) => `frame` in item && item.frame === frame,
+    )
+    const slice = end === -1 ? this.accepted : this.accepted.slice(0, end + 1)
+    return slice.flatMap((item) =>
       `frame` in item ? this.frameEntries(item.frame) : [item],
     )
   }
@@ -2403,10 +2891,13 @@ export type SessionDriver = {
   collectionDelete: (key: SessionCollectionKey) => void
   /**
    * `store` holds a wrapping sync's next durable step instead of core;
-   * `read` keeps a wrapping sync's storage read in flight.
+   * `read` keeps a wrapping sync's storage read in flight (optionally failing
+   * when released to exercise baseline recovery for buffered partial updates).
    */
-  hold: (store: boolean, read?: boolean) => void
+  hold: (store: boolean, read?: boolean, readFails?: boolean) => void
   release: () => Promise<void>
+  /** Unloads the active on-demand subset demand, leaving retired demand. */
+  retireDemand?: () => void
   seed?: (key: SessionRowKey, row: unknown, metadata: unknown) => void
   /**
    * Another tab's source writes `row` and `metadata` (or deletes the row)
@@ -2418,6 +2909,7 @@ export type SessionDriver = {
     row: unknown,
     metadata: unknown,
     rewrites: boolean,
+    deletes: boolean,
   ) => Promise<void>
   /** Whether a thrown error is core's duplicate-key rejection. */
   isDuplicateKeyError?: (error: unknown) => boolean
@@ -2514,10 +3006,6 @@ export async function runSessionHistory(
   let steps = 0
   let primary: unknown
   const recoveryInputs: Array<SessionRecoveryInput> = []
-  const durableTrace = [model.storedRowMetadata()]
-  const recordDurableMetadata = () => {
-    durableTrace.push(model.storedRowMetadata())
-  }
   const applyRecoveryInputs = () => {
     for (const input of driver.takeRecoveryInputs?.() ?? []) {
       recoveryInputs.push(input)
@@ -2528,7 +3016,6 @@ export async function runSessionHistory(
     // Setup can complete a storage observation before any authored action.
     // Consume it against the initial model, never against a later seed/write.
     applyRecoveryInputs()
-    recordDurableMetadata()
     for (const [step, action] of history.entries()) {
       if (!isLegal(grammar, model, action)) continue
       steps++
@@ -2553,7 +3040,6 @@ export async function runSessionHistory(
       }
       await driver.flush()
       applyRecoveryInputs()
-      recordDurableMetadata()
       mismatch = compare(
         step,
         action,
@@ -2570,7 +3056,6 @@ export async function runSessionHistory(
           grammar,
           model,
           driver,
-          durableTrace,
         )
       if (mismatch) break
     }
@@ -2579,7 +3064,6 @@ export async function runSessionHistory(
       if (model.isHolding) model.release()
       while (model.depth > 0) model.cancel()
       applyRecoveryInputs()
-      recordDurableMetadata()
       if (rejections.length > 0)
         mismatch = {
           step: history.length,
@@ -2595,7 +3079,11 @@ export async function runSessionHistory(
           model.observe(),
           driver.observe(),
         )
-      if (!mismatch && grammar.peers === true && driver.storedRows) {
+      if (
+        !mismatch &&
+        (grammar.peers === true || grammar.readHold === true) &&
+        driver.storedRows
+      ) {
         const expected = model.storedRows()
         const actual = driver.storedRows()
         if (canonical(expected) !== canonical(actual))
@@ -2614,7 +3102,6 @@ export async function runSessionHistory(
           grammar,
           model,
           driver,
-          durableTrace,
         )
     }
   } catch (error) {
@@ -2653,9 +3140,12 @@ function compareStoredMetadata(
   grammar: SessionGrammar,
   model: SessionModel,
   driver: SessionDriver,
-  durableTrace: ReadonlyArray<Record<string, unknown>>,
 ): SessionMismatch | undefined {
-  if (grammar.peers !== true || !driver.storedRowMetadata) return undefined
+  if (
+    (grammar.peers !== true && grammar.readHold !== true) ||
+    !driver.storedRowMetadata
+  )
+    return undefined
   // Empty transactions may stutter. Preserve every change of durable metadata,
   // including a wrong write that a later queued commit repairs during release.
   const changes = (trace: ReadonlyArray<Record<string, unknown>>) =>
@@ -2664,7 +3154,7 @@ function compareStoredMetadata(
         index === 0 || canonical(snapshot) !== canonical(trace[index - 1]),
     )
   const expected = driver.storedMetadataTrace
-    ? changes(durableTrace)
+    ? changes(model.durableMetadataTrace())
     : model.storedRowMetadata()
   const actual = driver.storedMetadataTrace
     ? changes(driver.storedMetadataTrace())
@@ -2954,6 +3444,8 @@ function isLegal(
       return !model.isHolding
     case `release`:
       return model.isHolding
+    case `retireDemand`:
+      return grammar.onDemand === true
     case `abandon`:
       return grammar.readHold === true && model.canAbandon
     case `seed`:
@@ -3025,7 +3517,8 @@ export function planAction(
         ? { id: action.key, v: value, m: value }
         : { id: action.key, v: value }
       const metadata = action.metadata ? value : undefined
-      const present = model.sourceRow(action.key).present
+      const present =
+        action.forceUpdate === true || model.sourceRow(action.key).present
       model.writeRow(
         action.key,
         row,
@@ -3077,12 +3570,19 @@ export function planAction(
       model.hold(
         action.store === true || action.read === true,
         action.read === true,
+        action.readFails === true,
       )
       return (driver) =>
-        driver.hold(action.store === true, action.read === true)
+        driver.hold(
+          action.store === true,
+          action.read === true,
+          action.readFails === true,
+        )
     case `release`:
       model.release()
       return (driver) => driver.release()
+    case `retireDemand`:
+      return (driver) => driver.retireDemand?.()
     case `seed`: {
       // A seed usually carries a field the source never writes, so a source
       // update that merges over it keeps it. A narrow seed omits the field,
@@ -3141,6 +3641,7 @@ export function planAction(
         value,
         rowValue,
         action.rewrites === true,
+        action.deletes === true,
       )
       return (driver) =>
         driver.peer!(
@@ -3149,6 +3650,7 @@ export function planAction(
           { id: action.key, v: rowValue },
           { peer: value },
           action.rewrites === true,
+          action.deletes === true,
         )
     }
     case `insertOverSeed`: {

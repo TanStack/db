@@ -1,0 +1,244 @@
+# P6 Metadata PR #2303 Review Closeout and Bug-Class Audit
+
+This review audits the unreviewed final semantic commits merged in
+[PR #2303](https://github.com/TanStack/db/pull/2303) (`60ace06b` instrument
+calibration and `12558a9d38` production fix introducing `runMetadataWriters`
+and `keepsMetadata`, merged as `b190945965e2d7ed51bcc04885283961a5ad4c50`),
+evaluates sister obligations under the same oracle owner
+(`packages/db/tests/sync-metadata-session-oracle.ts`), and closes three
+additional production defects and two enforcement gaps in the same bug class.
+
+Base commit: `17518af99` (`fix: enforce package names and rename PowerSync
+Direct collection (#2486)`).
+
+## Lossless Item-by-Item Dispositions
+
+| Role | Item | Current GitHub State | Disposition | Evidence / Reasoning |
+| --- | --- | --- | --- | --- |
+| Primary | [PR #2303](https://github.com/TanStack/db/pull/2303) (`fix(persistence): preserve run-only metadata on peer reloads`) | **MERGED** (`b19094596`) | **Audited & extended** | Unreviewed commit `12558a9d38` fixed `META-CI-051-S001` for unrelated peer notices, but left three defects in the same bug class (Bugs #1–#3 below) and two enforcement gaps (#2341 and `gap-report` refusal on ternary `owns`). All three defects and both enforcement gaps are now closed with oracle-first RED/GREEN evidence on controlled and native SQLite receivers. |
+| Context | [Issue #2281](https://github.com/TanStack/db/issues/2281) (`Multi-tab Electric: a deleted row returns after a peer reset and deploys`) | **OPEN** | **Out of scope (broader Electric row-resurrection subsystem)** | Only the embedded `sync-metadata-session.persisted-peers-full` seed `654774679` metadata trace belongs to this owner; it remains pinned and green as `seedReinsertReloadReplay` across controlled and native SQLite (`sync-metadata-session.sqlite-seed-reinsert-reload-replay`). Broader multi-tab Electric deleted-row persistence remains owned separately. |
+| Context | [Issue #2317](https://github.com/TanStack/db/issues/2317) (`SQLite persistence: peer row notice drops metadata for another row`) | **OPEN** | **Closed in code; broader class now closed too (awaiting maintainer closure)** | Its literal witness (`#2317 P8 source-facing metadata witness` in `sync-metadata-session.persisted-peers`) passes on `17518af99` and after our fixes. The adjacent same-key metadata-free peer update defect (Bug #1) and retired-demand core-held peer validation defect (Bug #3) in the same bug class are now fixed and covered by generated + constructed oracles. |
+| Sister obligation | [Issue #2341](https://github.com/TanStack/db/issues/2341) (`Oracle: observe durable writes during sync-metadata read holds and abandonment`) | **OPEN** | **Closed in code (awaiting maintainer closure)** | `compareStoredMetadata` and `storedRows` now run on `readHold` grammars (`persisted-reads`, `persisted-reads-seeds`, `persisted-read-hold-durability`, `sqlite-read-hold-durability`). `SessionModel` defers durable storage commits until read-hold release and drops abandoned frames without touching durable storage. Permanent calibration in `sync-metadata-calibration.test.ts` rejects a wrong intermediate durable write followed by repair across read holds and abandonment. |
+| Sister obligation | [Issue #2272](https://github.com/TanStack/db/issues/2272) (`Oracle: two persisted Collections over one SQLite database with real coordinators`) | **OPEN** | **Partially advanced; remains open for broader cross-host/multi-tab scope** | Native two-tab `node:sqlite` + `BrowserCollectionCoordinator` receiving now additionally exercises `rowUpdate` (Bug #1 in `sqlite-missing-row-metadata`) and read-hold / abandonment / failed-load baseline recovery (`sqlite-read-hold-durability`). Full general peer grammar, Chromium OPFS, Electron IPC, and follower-routing multi-tab schedules remain open under #2272. |
+
+## Findings: Laws vs. Enforcement
+
+Authority: decisions **D4, D5, D9, D11, D12, D13, D15, D16, D18, D19–D22** in
+[2026-10-22-sync-metadata-session.md](2026-10-22-sync-metadata-session.md).
+
+No accepted law needed revision. The root causes were **three missing
+enforcement dimensions** in the oracle grammar/driver plus **three production
+violations of existing laws** in `packages/db-sqlite-persistence-core/src/persisted.ts`:
+
+### Bug #1 — Named metadata-free peer row update clobbers local/seed/D16 metadata (D5/D9/D11/D16/D18)
+
+- **Root cause (`src/persisted.ts` `invalidateFromCommittedTxUnsafe`):**
+  Every `txCommitted.changedRows` key was unconditionally recorded in
+  `this.runMetadataWriters.set(key, 'peer')`, even when `txCommitted.rowMetadataMutations`
+  was explicitly empty (`[]`), such as a peer `update` without metadata or equal
+  `reinsert` without metadata. On subsequent reload, `keepsMetadata(key)`
+  returned `false`, wiping D16 run-only metadata (`{"s":4}` → `<absent>`) or
+  overwriting a held `DbClient` bare/metadata seed with stale cached storage
+  (`{"cached":true}`).
+- **Interaction with D13/D15 discovered during full peer campaign verification:**
+  When an unknown-author full reload (`peer(..., 'reload')`) occurred while a
+  key was shielded by a held `DbClient` seed (D13), and no local write
+  re-established that key before a subsequent named `peer(key, 'rowUpdate')`
+  ended the held seed, D15 requires unmasking storage's differing metadata
+  (`peerWritesUnknown && !knownSincePeerWrites.has(key)`). `SessionModel` now
+  models `peerWritesUnknown` + `knownSincePeerWrites` directly from D13/D15.
+- **Repair:**
+  - `src/persisted.ts` (`invalidateFromCommittedTxUnsafe`): only add
+    `txCommitted.changedRows` keys to `runMetadataWriters` when
+    `txCommitted.rowMetadataMutations === undefined` (legacy/minimal notices
+    that omit the field); when `rowMetadataMutations` is present (all real
+    coordinators emit an array, `[]` for metadata-free updates), only
+    `deletedKeys` and `rowMetadataMutations` write row metadata.
+  - `src/broadcast-coordinator.ts` (`publishCommittedTx`): normalize
+    `rowMetadataMutations: tx.rowMetadataMutations ?? []` so real coordinator
+    broadcasts always distinguish metadata-free updates from omitted fields.
+
+### Bug #2 — Failed local `loadSubset` baseline recovery promotes cached seed metadata into a durable source write (D4/D9/D18)
+
+- **Root cause (`src/persisted.ts` `prependHydrationRows`):**
+  When a local `loadSubset` failed while a partial source `update` (without
+  metadata) was buffered, `applyBufferedTransactionsWithBaselineUnsafe` called
+  `prependHydrationRows`, which copied cached storage `metadata` onto
+  `baselineOperations[i].metadata` AND wrote it into
+  `openTransaction.rowMetadataWrites`. This:
+  1. Emitted spurious `rowMetadataMutations` to SQLite/peers on a metadata-free update;
+  2. Marked `runMetadataWriters` and core `appliedAdapterKeys`, causing later
+     `DbClient` seeds to be rejected (violating D4/D9/D18); and
+  3. Overwrote an already-present row's `DbClient` seed metadata (including bare
+     `<absent>`) with stale cached storage metadata.
+- **Repair:**
+  - `src/persisted.ts` (`prependHydrationRows`, `seedBaselineMetadata`,
+    `applyTransactionToCollection`): keep baseline cached metadata off
+    `baselineOperations` and `openTransaction.rowMetadataWrites` (store it in
+    `openTransaction.baselineMetadata`). Track keys whose durable baseline or
+    `DbClient` seed has already been observed via failed-load recovery or
+    seed-base handoff (`baselineHydratedKeys`, cleared on lifecycle reset in
+    `setCollection`).
+    Before `params.begin(...)` in `applyTransactionToCollection`, seed
+    `baselineMetadata` into core via a zero-row-change `beginStorageRead`
+    transaction only for keys not yet in `baselineHydratedKeys`, with absent
+    row metadata, and where `keepsMetadata(key)` holds. This preserves atomic
+    row publication, emits zero `rowMetadataMutations`, preserves `publicMetadata`
+    for `failed-hydration-ordinary-partial`, never overwrites already-hydrated,
+    bare-seeded, or late-seeded rows, and keeps core seed authority open to
+    later `DbClient` seeds.
+
+### Bug #3 — Retired on-demand validation ignores core-held accepted rows (D11/D15/D18)
+
+- **Root cause (`src/persisted.ts` `reloadActiveSubsetsUnsafe`, `applyRowsToCollection`):**
+  When all on-demand subsets were retired (`activeSubsets.size === 0`) while a
+  core hold kept newly accepted rows out of `collection.base`:
+  - `reloadActiveSubsetsUnsafe` checked `this.collection?.base.size` and
+    iterated `this.collection?.base` instead of
+    `this.collection!._state.acceptedSyncedEntries()`, skipping
+    `validationSnapshot` completely when `base.size === 0`; and
+  - `applyRowsToCollection` validated only `base?.keys()`, so a peer delete or
+    update observed via `requiresFullReload: true` failed to delete/update
+    core-held rows, letting deleted rows resurrect once the hold released.
+- **Repair:**
+  Use `this.collection._state.acceptedSyncedEntries()` in
+  `reloadActiveSubsetsUnsafe` and `applyRowsToCollection`, mirroring
+  `replaceCollectionSnapshot`. (Named `tx:committed` notices targeting a
+  core-held key already route to `reloadActiveSubsets()` via
+  `hasChangedPublicKey`, so `applyTargetedInvalidationUnsafe` required no edit.)
+
+### Enforcement Gaps Closed
+
+1. **Issue #2341 (`sync-metadata-session-oracle.ts`, drivers, calibration):**
+   - `SessionModel` now tracks `deferredDurableFrames` during read holds,
+     reverts abandoned commits without mutating `storage` or `durableTrace`,
+     and records `durableTrace` snapshots at every durable commit boundary.
+   - `compareStoredMetadata` and `storedRows` now run whenever
+     `grammar.peers === true || grammar.readHold === true`.
+   - New properties `sync-metadata-session.persisted-read-hold-durability` and
+     `sync-metadata-session.sqlite-read-hold-durability` exercise all 10
+     read-hold / abandonment / failed-load baseline recovery states across
+     controlled and real `node:sqlite` + `BrowserCollectionCoordinator`.
+   - Permanent calibration test in `sync-metadata-calibration.test.ts` proves
+     a wrong intermediate durable write followed by repair during a read hold
+     or abandonment is rejected.
+2. **`pnpm gap-report` unblocked on `packages/db-sqlite-persistence-core`:**
+   - Replaced dynamic ternary `owns` in `sync-metadata-missing-row-oracle.test.ts`
+     with two inline `oracleProperty` calls carrying literal `owns` arrays,
+     satisfying both `oracle-gaps` and `oracle/no-unit-test` / run-budget checks.
+
+## Evidence Block
+
+- **Law:** D4, D5, D9, D11, D12, D13, D15, D16, D18, D21, D22 in
+  [2026-10-22-sync-metadata-session.md](2026-10-22-sync-metadata-session.md).
+- **Reach (measured in both fixed and random campaigns):**
+  - `sync-metadata-session.persisted-missing-row-metadata` &
+    `sync-metadata-session.sqlite-missing-row-metadata`: 39 declared states
+    (13 cases including `peer row update keeps metadata` × 3 peer paths), each
+    reached 5/5 in constructed units and 8/8 in generated fixed/random units.
+  - `sync-metadata-session.persisted-peers`, `-full`, `-on-demand`: new
+    declared state `peer row update over a held seed` reached 5/5 in every
+    constructed fixed/random campaign.
+  - `sync-metadata-session.persisted-read-hold-durability` &
+    `sync-metadata-session.sqlite-read-hold-durability`: 10 declared states
+    (applied keep + repair × 2 seed forms, abandoned explicit write × 2 seed
+    forms, failed read over seeded row × 2 seed forms, failed read unhydrated
+    baseline recovery implicit keep & explicit metadata, failed read over
+    unhydrated bare seed, and failed read after late metadata seed on an
+    unhydrated row), each reached 1/1 in constructed fixed/random units and
+    8/8 in generated fixed/random units on both controlled and native SQLite
+    hosts.
+  - `sync-metadata-session.persisted-retired-demand-held-rows`: 4 declared
+    states (core-held row deleted by reload, updated by reload, metadata
+    updated by notice, metadata kept on peer `rowUpdate`), each reached 8/8 in
+    generated fixed/random units.
+- **RED (on unchanged `17518af99` before any edit to `src/`):**
+  - Bug #1 (controlled + native SQLite):
+    `sync-metadata-missing-row-oracle.test.ts -t "fixed seed 2220037: every missing-row case"`
+    — BOTH `persisted-missing-row-metadata` and `sqlite-missing-row-metadata`
+    failed at step 7 (`peer(1,rowUpdate)`): `expected {"1":{"s":4},"2":"<absent>"}`,
+    `actual {"1":"<absent>","2":"<absent>"}`.
+  - Bug #1 (held seed, controlled):
+    `sync-metadata-session-persisted-oracle.test.ts -t "fixed seed 2220018: peer row update over a held seed"`
+    — failed at step 7 (`peer(1,rowUpdate)`): `expected {"1":"<absent>","2":{"s":2}}`,
+    `actual {"1":{"cached":true},"2":{"s":2}}`.
+  - Bug #2 (controlled):
+    `sync-metadata-session-persisted-oracle.test.ts -t "fixed seed 2220039: read-hold"`
+    — failed at step 8 (`release`) on `failed read over seeded row: implicit keep (metadata seed)`:
+    `expected {"1":{"s":0},"2":"<absent>"}`, `actual {"1":{"cached":true},"2":"<absent>"}`.
+  - Bug #2 (native SQLite):
+    `sync-metadata-session-sqlite-oracle.test.ts -t "fixed seed 2220039: native SQLite read-hold"`
+    — failed at step 5 (`seed`) on `failed read unhydrated baseline recovery: implicit keep`:
+    `expected {"1":{"s":5},"2":"<absent>"}`, `actual {"1":{"cached":true},"2":"<absent>"}`.
+  - Bug #3 (controlled):
+    `sync-metadata-session-persisted-oracle.test.ts -t "fixed seed 2220041: every retired-demand"`
+    — failed at step 5 (`peer(2,reload)`) on `core-held row deleted by peer reload`:
+    `expected {"1":{"cached":true},"2":"<absent>"}`, `actual {"1":{"cached":true},"2":{"s":3}}`.
+- **GREEN (after minimal fixes in `src/persisted.ts` and `src/broadcast-coordinator.ts`):**
+  - Full `oracle-gaps` baseline across all 13 owning oracle files in
+    `packages/db-sqlite-persistence-core`: **3,617/3,617 passed** (0
+    nondeterministic across back-to-back determinism runs; includes
+    `sync-metadata-session-persisted-oracle.test.ts` 333/333,
+    `sync-metadata-session-sqlite-oracle.test.ts` 43/43,
+    `sync-metadata-missing-row-oracle.test.ts` 20/20,
+    `sync-metadata-recovery-oracle.test.ts` 9/9,
+    `persisted-oracle.test.ts` 1,778/1,778, and
+    `persisted-source-fifo-sqlite-oracle.test.ts` 574/574).
+  - Companion & regression suites (`sync-metadata-calibration.test.ts`,
+    `sync-metadata-write-work.test.ts`, `persisted-sync-metadata-session.test.ts`,
+    `persisted-demand.test.ts`, `persisted-reload-metadata.test.ts`): **226/226
+    passed** (including TS checks, new #2341 read-hold/abandonment calibration,
+    and 0-`rowMetadataMutations` assertion for failed-load baseline recovery).
+  - `packages/db` (`sync-metadata-session.test.ts`, `oracle-replay.test.ts`):
+    **136/136 passed** (`sync-metadata-session-oracle.property.test.ts` 124/124
+    also verified).
+  - Direct replays verified for `sqlite-read-hold-durability`,
+    `persisted-read-hold-durability`, and `persisted-retired-demand-held-rows`.
+  - `pnpm lint:changed` (including `oracle/*` rules and run budgets): exited 0
+    with zero errors/warnings.
+- **Mutant / Gap Report (`pnpm gap-report --package packages/db-sqlite-persistence-core --source src/persisted.ts --seed 20261128`):**
+  - Started with 69 changed-line mutants across `src/persisted.ts`. During
+    streaming review, removed redundant guards/bookkeeping (reducing to 54
+    changed-line mutants) and expanded `readHoldDurabilityBatch` from 8 to 10
+    declared states to kill the 4 surviving `baselineHydratedKeys` /
+    `rowMetadata.get(key)` mutants.
+  - Across all 54 changed-line mutants (30 judged in the first scoped pass +
+    24 judged in the final pass after the trim and 10-state expansion), **51/54
+    are killed**:
+    - Bug #1 (`invalidateFromCommittedTxUnsafe` `rowMetadataMutations === undefined`):
+      `M3171` (`=== -> !==`) killed by `sync-metadata-session.persisted-missing-row-metadata`;
+      `M3172` (`changedRows.map(...) -> undefined`) killed by `persisted-oracle.test.ts`.
+    - Bug #2 (`seedBaselineMetadata`, `noteBaselineHydrated`, `applyToCollection`,
+      `prependHydrationRows`): `M1712`, `M1718`, `M1720`, `M1728`, `M3791` all
+      killed by `sync-metadata-session.persisted-read-hold-durability`;
+      `M3776`–`M3781`, `M3788`–`M3790`, `M4211`, `M4214`, `M4234` all killed by
+      `persisted-demand-coverage`, `persisted-source-fifo-sqlite-oracle`, and
+      `sync-metadata-session.persisted-reads-seeds`.
+    - Bug #3 (`reloadActiveSubsetsUnsafe`, `applyRowsToCollection`): `M3312`,
+      `M3313`, `M3317` and all `acceptedSyncedEntries()` mutations killed.
+  - Remaining 3 non-semantic / boundary survivors (reported transparently, none
+    affecting the closed bug class):
+    1. `M749` (`L2348` `this.baselineHydratedKeys.clear()` in `setCollection` —
+       not-distinguished because `sync-metadata-session-oracle` is scoped to one
+       sync run per history, same as adjacent `runWrittenKeys.clear()` /
+       `runMetadataWriters.clear()`; kept to prevent cross-run state leaks on
+       sync restart).
+    2. `M3328` (`L5982` `acceptedEntries.length > 0 -> >= 0` in
+       `reloadActiveSubsetsUnsafe` — direct rename of `main`'s pre-existing
+       `collectionBaseSize > 0` empty-collection optimization guard).
+    3. `M2147` (`L4287` `equalPersistedSnapshotValues(currentValue, durable.value) -> undefined`
+       in `applyRowsToCollection` — direct rename of `main`'s pre-existing
+       `base?.get(key)` equality short-circuit).
+- **Limits:**
+  - One sync run per history; restart/resume snapshots belong to the SQLite resume-snapshot and Electric resume owners.
+  - Native SQLite receiving covers two real `BrowserCollectionCoordinator` tabs over one `node:sqlite` database in one process; Chromium OPFS, Electron IPC, and the full multi-tab general peer grammar remain open under `#2272`.
+  - Retired-demand core-held validation (`persisted-retired-demand-held-rows`) is exercised on the controlled persisted driver (core optimistic holds are not yet wired into `createSQLiteDriver`).
+
+## ORC-001 to ORC-016 Audit
+
+- **ORC-001/002 (Law & Authority):** Every new/extended property states its exact law, cites D4–D22 / `#2341`, and declares explicit limits.
+- **ORC-003/004 (Distinguishable responsibilities & independence):** `SessionModel` derives expectations purely from its independent event log and storage map; no production classifier or helper is imported by the model.
+- **ORC-005–008 (History grammar & legality):** `rowUpdate`, `readFails`, `deletes`, `retireDemand`, and `forceUpdate` are first-class typed actions with legality predicates and unmappers; constructed histories splice prefixes onto generated tails or vary random parameters (`narrow`, `repeats`) rather than fixed literals.
+- **ORC-009–011 (Production path & checkpoints):** Both controlled persisted and native `node:sqlite` + `BrowserCollectionCoordinator` drivers execute through public `persistedCollectionOptions` / `DbClient` / `SyncConfig` APIs; observations check source reads at every step, durable metadata traces at every unheld cut, and consumer/stored rows at settlement.
+- **ORC-012–015 (Calibrations, replay, reach):** Every new property includes `calibrations`, `fixedSeeds`, `states`, `constructed`, and registered IDs in both `oracle-config.ts` and `oracle-replay-manifest.ts`; direct replays and permanent read-hold durable-trace calibrations pass.
+- **ORC-016 (No unit tests inside oracle files):** All oracle files contain only `oracleProperty` registrations; the emitted-work assertion for failed-load baseline recovery lives in `sync-metadata-write-work.test.ts` (ordinary test file). `pnpm lint:changed` reports zero `oracle/*` findings.
