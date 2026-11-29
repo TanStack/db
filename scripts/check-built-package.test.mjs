@@ -16,7 +16,7 @@ const check = fileURLToPath(
   new URL('./check-built-package.mjs', import.meta.url),
 )
 
-test('preserves an existing tarball and rejects unexpected Svelte declaration errors', (t) => {
+test('preserves an existing tarball and rejects broken declaration imports', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'tanstack-db-pack-test-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, 'dist'))
@@ -42,12 +42,12 @@ test('preserves an existing tarball and rejects unexpected Svelte declaration er
 
   const declarations = join(cwd, 'dist/index.d.ts')
   const provider =
-    "export { default as DbProvider } from './DbProvider.svelte'\n"
+    "export declare const DbProvider: import('svelte').Component\n"
   const existingTarball = join(cwd, 'tanstack-svelte-db-0.0.0.tgz')
   writeFileSync(existingTarball, 'previous package')
 
   const runCheck = () =>
-    spawnSync(process.execPath, [check, '--allow-svelte-provider'], {
+    spawnSync(process.execPath, [check, '--profile', 'esm-only'], {
       cwd,
       encoding: 'utf8',
     })
@@ -60,6 +60,6 @@ test('preserves an existing tarball and rejects unexpected Svelte declaration er
   writeFileSync(declarations, provider + "export * from './missing.js'\n")
   const rejected = runCheck()
   assert.equal(rejected.status, 1, rejected.stderr + rejected.stdout)
-  assert.match(rejected.stderr, /Cannot resolve '\.\/missing\.js'/)
+  assert.match(rejected.stdout + rejected.stderr, /internal resolution error/i)
   assert.equal(readFileSync(existingTarball, 'utf8'), 'previous package')
 })
