@@ -565,6 +565,15 @@ fixed regression in the controlled campaign.
   histories reject five lookup mutants that both the earlier core cases and
   native recovery cases accepted, including one that gives a held seed the
   same authority as a source write.
+- **Detailed replay checkpoint.** The reload authority oracle adds 18
+  states for missed row and metadata-only notices. It drops the notice at
+  one receiver, then lets a later real peer notice expose the gap. The
+  receiver's optional replay response supplies SQLite's recorded deltas.
+  D5 and D11 govern the next insert or seed. All 135 tests in the property
+  passed. At seed `2220047`, the gap tool rejected dropping replay
+  application, dropping a delta, dropping its row list, and dropping its
+  metadata list. Native Browser coordinator responses supply the keys for
+  the ordinary reload path.
 - **Reentrant checkpoint.** A subscriber accepts a truncate and then
   submits a seed before its callback returns. The seed names an existing
   or unseen key. The independent D5 fold rejects restoration of either key

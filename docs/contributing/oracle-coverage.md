@@ -5826,6 +5826,10 @@ The typed SQLite reopen oracle also checks inline metadata in replay.
 `db-client-hydration.held-metadata-authority` checks the same D5 rule
 through bare core. A late seed preserves a held source write and replaces
 held seed metadata, including when the late seed names no metadata.
+The reload witness also covers a missed row or metadata-only notice followed
+by a gap on the next peer notice. Its optional detailed response carries real
+SQLite replay deltas. The witness checks the receiving source's row and metadata
+authority under active and retired demand.
 
 P6 bug-class closeout (2026-11-28,
 [review record](oracle-reviews/2026-11-28-p6-metadata-bug-class.md)): auditing

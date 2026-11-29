@@ -68,8 +68,10 @@ type RestartableRecoveryDriver = RecoveryDriver & {
   restoreDemand: () => Promise<void>
   retireDemand: () => void
   restoredRow: () => unknown
+  replayedDroppedNotice: () => boolean
   writeThroughPeerCoordinator: (
     writes: Pick<PersistedTx, `mutations` | `rowMetadataMutations`>,
+    dropNotice?: boolean,
   ) => Promise<PersistedTx[`rowMetadataMutations`]>
 }
 
@@ -89,6 +91,7 @@ export async function createSQLiteDriver(
     sourceCommitController?: () => AbortController
     onReceiptRejection?: (error: unknown) => void
     recordRecoveryInputs?: boolean
+    includeReplayDetails?: boolean
   } = {},
 ): Promise<RestartableRecoveryDriver> {
   const preloadDemand = options.preloadDemand !== false
@@ -153,8 +156,25 @@ export async function createSQLiteDriver(
     }
   }
   const pullSince = coordinators[0]!.pullSince.bind(coordinators[0])
+  const replayedPeerTransactions: Array<string> = []
+  let receivedWithoutNotice: string | undefined
   coordinators[0]!.pullSince = async (...args) => {
-    const response = await pullSince(...args)
+    let response = await pullSince(...args)
+    if (
+      options.includeReplayDetails &&
+      receivedWithoutNotice !== undefined &&
+      response.ok &&
+      !response.requiresFullReload
+    ) {
+      // The browser coordinator returns keys. Supply SQLite's real deltas to
+      // exercise the optional detailed-response path of the receiving wrapper.
+      const stored = await adapters[0]!.pullSince(target, args[1])
+      if (
+        !stored.requiresFullReload &&
+        stored.latestRowVersion === response.latestRowVersion
+      )
+        response = { ...response, deltas: stored.deltas }
+    }
     if (response.ok && (response.requiresFullReload || !response.deltas)) {
       if (options.recordRecoveryInputs !== false)
         recorder.delivered({
@@ -163,6 +183,10 @@ export async function createSQLiteDriver(
           latestRowVersion: response.latestRowVersion,
         })
       await boundary(`response`)
+    } else if (response.ok && response.deltas) {
+      replayedPeerTransactions.push(
+        ...response.deltas.map((delta) => delta.txId),
+      )
     }
     return response
   }
@@ -310,6 +334,22 @@ export async function createSQLiteDriver(
       for (const wake of noticeWaiters) wake()
     }
   })
+  let droppedTransaction: string | undefined
+  const subscribeSource = coordinators[0]!.subscribe.bind(coordinators[0])
+  coordinators[0]!.subscribe = (id, receive) =>
+    subscribeSource(id, (message) => {
+      const payload = message.payload as { type: string; txId?: string }
+      if (
+        droppedTransaction !== undefined &&
+        payload.type === `tx:committed` &&
+        payload.txId === droppedTransaction
+      ) {
+        receivedWithoutNotice = droppedTransaction
+        droppedTransaction = undefined
+        return
+      }
+      receive(message)
+    })
   let sourceStopped = false
   const quiesce = async () => {
     // Each empty source commit enters the wrapper after already delivered
@@ -518,18 +558,22 @@ export async function createSQLiteDriver(
       await collection._sync.loadSubset(demands[0]!)
     },
     retireDemand: () => collection._sync.unloadSubset(demands[0]!),
+    replayedDroppedNotice: () =>
+      receivedWithoutNotice !== undefined &&
+      replayedPeerTransactions.includes(receivedWithoutNotice),
     restoredRow: () =>
       clients[0]!
         .dehydrate()
         .collections.find((chunk) => chunk.collectionId === collectionId)
         ?.rows.find((row) => row.key === 1),
-    writeThroughPeerCoordinator: async (writes) => {
+    writeThroughPeerCoordinator: async (writes, dropNotice = false) => {
       const before = notices.length
       const { latestRowVersion } = await adapters[0]!.loadResumeSnapshot(
         target,
         { includeRows: false },
       )
       const txId = `direct-peer-write-${++nextDirectPeerTx}`
+      if (dropNotice) droppedTransaction = txId
       const result = await coordinators[1]!
         .requestApplyCommittedTx(storageId, {
           txId,
@@ -549,7 +593,14 @@ export async function createSQLiteDriver(
           `the peer coordinator rejected its write: ${result.code}`,
         )
       await awaitNotice(before, false, txId)
-      await quiesce()
+      await quiesce().catch((cause: unknown) => {
+        throw new PersistedOperationFailed(
+          `the receiving source failed to settle`,
+          {
+            cause,
+          },
+        )
+      })
       const replay = await adapters[0]!
         .pullSince(target, latestRowVersion)
         .catch((cause: unknown) => {
