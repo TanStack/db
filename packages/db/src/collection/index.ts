@@ -8,6 +8,7 @@ import {
 } from '../errors'
 import { devBuild } from '../error-message'
 import { getBuilderFromConfig } from '../query/live/collection-registry.js'
+import { loadOnDemandRuntime } from '../query/live/on-demand-runtime.js'
 import { validateCollectionIndexing } from './validate-indexing.js'
 import { validateCollectionConfig } from './validate-config'
 import { currentStateAsChanges } from './change-events'
@@ -458,6 +459,10 @@ export class CollectionImpl<
       this.id = config.id
     } else {
       this.id = safeRandomUUID()
+    }
+
+    if (config.syncMode === `on-demand`) {
+      void loadOnDemandRuntime()
     }
 
     // Set default values for optional config properties

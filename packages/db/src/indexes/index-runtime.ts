@@ -22,6 +22,8 @@ import type {
   ensureIndexForExpression,
   ensureIndexForField,
 } from './auto-index.js'
+import type { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
+import type { OrderedSourceLoader } from '../query/live/ordered-source-loader.js'
 
 export const INDEX_RUNTIME = Symbol(`tanstack_db_index_runtime`)
 
@@ -42,6 +44,9 @@ export interface IndexRuntime {
   cloneCollectionIndexMetadata: (
     metadata: CollectionIndexMetadata,
   ) => CollectionIndexMetadata
+  buildCursor: typeof buildCursor
+  buildCursorCurrent: typeof buildCursorCurrent
+  OrderedSourceLoader: typeof OrderedSourceLoader
 }
 
 export type IndexConstructorWithRuntime<
@@ -69,6 +74,14 @@ export function supportsOrderedRange<TKey extends string | number>(
   return (
     supportsOrderedIndexStructure(index) && !!index.supportsOrderOptimization
   )
+}
+
+export function getIndexRuntimeFromReader<
+  TKey extends string | number = string | number,
+>(reader: IndexReader<TKey> | undefined): IndexRuntime | undefined {
+  return (
+    reader as { readonly [INDEX_RUNTIME]?: IndexRuntime } | undefined
+  )?.[INDEX_RUNTIME]
 }
 
 export function getIndexRuntimeFromConstructor<

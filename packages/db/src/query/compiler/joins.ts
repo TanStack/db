@@ -26,6 +26,7 @@ import {
   getPropRefSourceAlias,
   requireCollectionSource,
 } from '../ir.js'
+import { SubsetDemandController } from '../live/subset-demand-controller.js'
 import { compileExpression } from './evaluators.js'
 import { getLazyLoadTargets } from './lazy-targets.js'
 import { queriesMatchForCaching } from './query-equivalence.js'
@@ -73,6 +74,7 @@ export type LazyDemandPlan = {
   path: Array<string>
   collectionId: string
   initialKeys: Set<unknown>
+  SubsetDemandController: typeof SubsetDemandController
 }
 
 /** Callbacks for managing lazy-loaded collections in optimized joins */
@@ -149,6 +151,7 @@ export function registerLazyDemandPlan(
     path: target.path,
     collectionId: target.collection.id,
     initialKeys: new Set(initialKeys),
+    SubsetDemandController,
   }
   const state = (callbacks[target.sourceId] ??= {})
   ;(state.plans ??= []).push(plan)

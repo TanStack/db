@@ -28,6 +28,7 @@ import {
 import { createWriteUtils } from './manual-sync'
 import { runCleanupWithLocalTeardown } from './cleanup'
 import type { UpdateCacheData } from './manual-sync'
+import type * as QueryExtensionsNS from './query-extensions'
 import type {
   BaseCollectionConfig,
   ChangeMessage,
@@ -69,9 +70,16 @@ type InferSchemaInput<T> = T extends StandardSchemaV1
 
 type TQueryKeyBuilder<TQueryKey> = (opts: LoadSubsetOptions) => TQueryKey
 
-function isStoredLoadSubsetOptions(value: unknown): value is LoadSubsetOptions {
-  // This adapter stores typed request options in its observer metadata.
-  return value !== null && typeof value === `object`
+type QueryExtensionsModule = typeof QueryExtensionsNS
+let cachedExtensions: QueryExtensionsModule | undefined
+let loadingExtensions: Promise<QueryExtensionsModule> | undefined
+
+function loadQueryExtensions(): Promise<QueryExtensionsModule> {
+  if (cachedExtensions) return Promise.resolve(cachedExtensions)
+  return (loadingExtensions ??= import(`./query-extensions`).then((mod) => {
+    cachedExtensions = mod
+    return mod
+  }))
 }
 
 const queryObserverOptionKeys = [
@@ -384,17 +392,6 @@ interface QueryCollectionState {
     QueryObserver<Array<any>, any, Array<any>, Array<any>, any>
   >
 }
-
-type PersistedQueryRetentionEntry =
-  | {
-      queryHash: string
-      mode: `ttl`
-      expiresAt: number
-    }
-  | {
-      queryHash: string
-      mode: `until-revalidated`
-    }
 
 const QUERY_COLLECTION_GC_PREFIX = `queryCollection:gc:`
 
@@ -743,6 +740,9 @@ export function queryCollectionOptions(
   const syncMode = baseCollectionConfig.syncMode ?? `eager`
   const isEager = syncMode === `eager`
   const isOnDemand = syncMode === `on-demand`
+  if (isOnDemand) {
+    void loadQueryExtensions()
+  }
 
   if (
     isOnDemand &&
@@ -1190,102 +1190,9 @@ export function queryCollectionOptions(
       return true
     }
 
-    /**
-     * The LoadSubset contract: a sync adapter that refetches loaded subsets on
-     * its own either keeps served prefixes whole, or reports that they may
-     * have shifted. Query DB refetches each ordered page alone, so after a
-     * refetch a row can sort between two served pages and be in neither
-     * result (#2136). It reports the shift; the ordered loader then
-     * re-establishes the window with a bounded repair.
-     *
-     * A gap has one of two shapes:
-     * - a page changes keys and has a later page, which still starts where
-     *   the page used to end; or
-     * - a page's end moves earlier in the order, even with the same keys.
-     *   A persisting optimistic write can hide that row's order change, so
-     *   the loader cannot rely on a visible update to repair the old boundary.
-     * A loader's own acquisition (`refetch: true`) never reports, so its
-     * repair cannot loop.
-     */
-    const orderedPageResults = new WeakMap<
-      AnyQuery,
-      {
-        readKey: string
-        leadingValue: ReturnType<typeof compileSingleRowExpression>
-        compare: (a: unknown, b: unknown) => number
-        // The page's keys as a set, and the leading order value of the row
-        // that sorts last. An empty page has no last row. Neither depends on
-        // the order in which the provider returned the rows.
-        keys: string
-        last: { value: unknown } | undefined
-      }
-    >()
     // Each running `refetch: true` acquisition on a Query hash.
     const acquisitionRefetches = new Map<string, number>()
-    let invalidationTimer: ReturnType<typeof setTimeout> | undefined
-    const recordOrderedPageResult = (
-      query: AnyQuery,
-      hashedQueryKey: string,
-      rows: Array<Record<string, unknown>>,
-    ): void => {
-      const options = query.meta?.loadSubsetOptions
-      if (
-        !isOnDemand ||
-        !isStoredLoadSubsetOptions(options) ||
-        !options.orderBy?.length
-      )
-        return
-      const previous = orderedPageResults.get(query)
-      const { where, orderBy } = options
-      const next = {
-        readKey:
-          previous?.readKey ?? getLoadSubsetDemandKey({ where, orderBy })!,
-        leadingValue:
-          previous?.leadingValue ??
-          compileSingleRowExpression(orderBy[0]!.expression),
-        compare:
-          previous?.compare ?? makeComparator(orderBy[0]!.compareOptions),
-        keys: JSON.stringify(
-          rows.map((row) => JSON.stringify(getKey(row))).sort(),
-        ),
-        last: undefined as { value: unknown } | undefined,
-      }
-      for (const row of rows) {
-        const value: unknown = next.leadingValue(row)
-        if (next.last === undefined || next.compare(value, next.last.value) > 0)
-          next.last = { value }
-      }
-      orderedPageResults.set(query, next)
-      if (
-        invalidationTimer !== undefined ||
-        acquisitionRefetches.has(hashedQueryKey) ||
-        previous?.last === undefined
-      )
-        return
-      const end = previous.last.value
-      const endMovedEarlier =
-        next.last === undefined || next.compare(next.last.value, end) < 0
-      // Another page with the same predicate and order ends deeper in the
-      // order. An empty page counts: it continues from an earlier page's end.
-      const hasLaterPage = () =>
-        [...observers.values()].some((observer) => {
-          const other = orderedPageResults.get(getQuery(observer))
-          return (
-            other !== undefined &&
-            other !== next &&
-            other.readKey === next.readKey &&
-            (other.last === undefined ||
-              next.compare(other.last.value, end) > 0)
-          )
-        })
-      // One report per burst of refetched pages, after their rows apply.
-      if (endMovedEarlier || (previous.keys !== next.keys && hasLaterPage())) {
-        invalidationTimer = setTimeout(() => {
-          invalidationTimer = undefined
-          if (activeSyncSession === syncSession) invalidateLoadedSubsets()
-        }, 0)
-      }
-    }
+    let ext: ReturnType<QueryExtensionsModule[`createQueryExtensions`]> | undefined
     const persistence =
       metadata === undefined
         ? null
@@ -1384,7 +1291,6 @@ export function queryCollectionOptions(
       string,
       ReturnType<typeof setTimeout>
     >()
-    let persistedRetentionMaintenance = Promise.resolve()
 
     const invalidatePendingResultApplication = (hashedQueryKey: string) => {
       const controller = resultApplicationControllers.get(hashedQueryKey)
@@ -1560,8 +1466,6 @@ export function queryCollectionOptions(
       return true
     }
 
-    // The sync session's read already falls back to applied metadata, and a
-    // staged clear reads as undefined, so it must not fall back again.
     const getRowMetadata = (rowKey: string | number) =>
       metadata?.row.get(rowKey) as Record<string, unknown> | undefined
 
@@ -1575,15 +1479,10 @@ export function queryCollectionOptions(
         .queryCollection
       if (!queryMetadata || typeof queryMetadata !== `object`)
         return new Set<string>()
-
       const owners = (queryMetadata as Record<string, unknown>).owners
       if (!owners || typeof owners !== `object`) return new Set<string>()
-
       const result = new Set(Object.keys(owners as Record<string, true>))
       if (rowKey === undefined) return result
-      // Resolved Queries supersede stale persisted edges. An owner set that a
-      // held sync transaction staged is readable here, because metadata reads
-      // include every accepted sync transaction in commit order.
       result.forEach((owner) => {
         const rows = queryToRows.get(owner)
         if (rows && !rows.has(rowKey)) result.delete(owner)
@@ -1598,10 +1497,7 @@ export function queryCollectionOptions(
       rowKey: string | number,
       owners: Set<string>,
     ) => {
-      if (!metadata) {
-        return
-      }
-
+      if (!metadata) return
       const currentMetadata = { ...(getRowMetadata(rowKey) ?? {}) }
       if (owners.size === 0) {
         delete currentMetadata.queryCollection
@@ -1612,7 +1508,6 @@ export function queryCollectionOptions(
         }
         return
       }
-
       metadata.row.set(rowKey, {
         ...currentMetadata,
         queryCollection: {
@@ -1626,23 +1521,16 @@ export function queryCollectionOptions(
     const parsePersistedQueryRetentionEntry = (
       value: unknown,
       expectedHash: string,
-    ): PersistedQueryRetentionEntry | undefined => {
-      if (!value || typeof value !== `object`) {
-        return undefined
-      }
-
+    ):
+      | { queryHash: string; mode: `until-revalidated` }
+      | { queryHash: string; mode: `ttl`; expiresAt: number }
+      | undefined => {
+      if (!value || typeof value !== `object`) return undefined
       const record = value as Record<string, unknown>
-      if (record.queryHash !== expectedHash) {
-        return undefined
-      }
-
+      if (record.queryHash !== expectedHash) return undefined
       if (record.mode === `until-revalidated`) {
-        return {
-          queryHash: expectedHash,
-          mode: `until-revalidated`,
-        }
+        return { queryHash: expectedHash, mode: `until-revalidated` }
       }
-
       if (
         record.mode === `ttl` &&
         typeof record.expiresAt === `number` &&
@@ -1654,32 +1542,12 @@ export function queryCollectionOptions(
           expiresAt: record.expiresAt,
         }
       }
-
       return undefined
-    }
-
-    const runPersistedRetentionMaintenance = (task: () => Promise<void>) => {
-      persistedRetentionMaintenance = persistedRetentionMaintenance.then(
-        task,
-        task,
-      )
-      return persistedRetentionMaintenance
-    }
-
-    const cancelPersistedRetentionExpiry = (hashedQueryKey: string) => {
-      const timer = persistedRetentionTimers.get(hashedQueryKey)
-      if (timer) {
-        clearTimeout(timer)
-        persistedRetentionTimers.delete(hashedQueryKey)
-      }
     }
 
     const getHydratedOwnedRowsForQueryBaseline = (hashedQueryKey: string) => {
       const knownRows = queryToRows.get(hashedQueryKey)
-      if (knownRows) {
-        return new Set(knownRows)
-      }
-
+      if (knownRows) return new Set(knownRows)
       const ownedRows = new Set<string | number>()
       const hydratedOwners = Array.from(
         collection._state.acceptedSyncedEntries(),
@@ -1687,9 +1555,6 @@ export function queryCollectionOptions(
       )
       for (const [rowKey, owners] of hydratedOwners) {
         if (owners.size === 0) {
-          // An eager result covers every row. A restored direct-write row has
-          // no owner or same-run write position; its omission is authoritative.
-          // Same-run direct writes keep their fetch-generation precedence.
           if (
             isEager &&
             persistence !== null &&
@@ -1698,204 +1563,122 @@ export function queryCollectionOptions(
             ownedRows.add(rowKey)
           continue
         }
-
         addRowOwners(rowKey, owners)
-
-        if (owners.has(hashedQueryKey)) {
-          ownedRows.add(rowKey)
-        }
+        if (owners.has(hashedQueryKey)) ownedRows.add(rowKey)
       }
       return ownedRows
     }
 
-    const loadPersistedBaselineForQuery = async (
+    // The sync session's read already falls back to applied metadata, and a
+    // staged clear reads as undefined, so it must not fall back again.
+    const ensureExtensions = (mod: QueryExtensionsModule) => {
+      if (ext) return ext
+      ext = mod.createQueryExtensions({
+        isEager,
+        isOnDemand,
+        metadata,
+        persistence,
+        collection,
+        getKey,
+        observers,
+        unsubscribes,
+        queryRefCounts,
+        effectivePersistedGcTimes,
+        fetchStartGenerations,
+        hashToQueryKey,
+        errorRevisions,
+        fullSourceDependents,
+        fullSourceHash,
+        queryToRows,
+        rowToQueries,
+        retainedQueriesPendingRevalidation,
+        directWriteKeyGenerations,
+        unownedDirectWritePositions,
+        acceptedRowPositions,
+        persistedRetentionTimers,
+        acquisitionRefetches,
+        getQuery,
+        addRowOwners,
+        removeRowOwner,
+        getOwnersFromMetadata,
+        getPersistedOwners,
+        setPersistedOwners,
+        parseRetention: parsePersistedQueryRetentionEntry,
+        getHydratedBaseline: getHydratedOwnedRowsForQueryBaseline,
+        begin,
+        write,
+        commit,
+        invalidateLoadedSubsets,
+        isSessionActive: () => activeSyncSession === syncSession,
+        getRecoveryState: () => [scopedRecoveryEpoch, scopedRecoveryPending],
+        beginRecovery: () => {
+          scopedRecoveryPending = true
+          return ++scopedRecoveryEpoch
+        },
+        finishRecovery: () => {
+          latestAcceptedRowPosition = 0
+          requiredCacheGenerationFetchStart =
+            nextQueryCollectionAuthorityPosition
+          scopedRecoveryPending = false
+        },
+        db: {
+          compileSingleRowExpression,
+          getLoadSubsetDemandKey,
+          makeComparator,
+          toBooleanPredicate,
+        },
+        hooks: {
+          genKey: (opts) => generateQueryKeyFromOptions(opts),
+          unsubPending: (h) => unsubscribePendingReadyListeners(h),
+          invalidateApp: (h) => invalidatePendingResultApplication(h),
+          recovered: (h) => reportRecovered(h),
+          cleanupOne: (h) => cleanupQueryInternal(h),
+          unsubAll: () => unsubscribeFromQueries(),
+          subOne: (obs, h) => subscribeToQuery(obs, h),
+        },
+      })
+      return ext
+    }
+    const startupRetentionEntries = metadata?.collection.list(
+      QUERY_COLLECTION_GC_PREFIX,
+    )
+    const hasStartupRetention =
+      startupRetentionEntries !== undefined && startupRetentionEntries.length > 0
+    const hasExpiredStartupRetention =
+      hasStartupRetention &&
+      startupRetentionEntries.some(({ key, value }) => {
+        const parsed = parsePersistedQueryRetentionEntry(
+          value,
+          key.slice(QUERY_COLLECTION_GC_PREFIX.length),
+        )
+        return parsed?.mode === `ttl` && parsed.expiresAt <= Date.now()
+      })
+    if (
+      cachedExtensions &&
+      (isOnDemand || persistence !== null || hasStartupRetention)
+    ) {
+      ensureExtensions(cachedExtensions)
+    } else if (persistence !== null || hasStartupRetention) {
+      void loadQueryExtensions().then((mod) => {
+        const loaded = ensureExtensions(mod)
+        if (hasStartupRetention && !hasExpiredStartupRetention) {
+          void loaded.runMaintenance(() => loaded.consumeStartupRetention())
+        }
+      })
+    }
+
+    const cancelPersistedRetentionExpiry = (hashedQueryKey: string) => {
+      ext?.cancelExpiry(hashedQueryKey)
+    }
+    const loadPersistedBaselineForQuery = (
       hashedQueryKey: string,
       incomingItemsAreEmpty = false,
-    ): Promise<
-      Map<
-        string | number,
-        {
-          value: any
-          owners: Set<string>
-        }
-      >
-    > => {
-      const recoveryEpoch = scopedRecoveryEpoch
-      const knownRows = queryToRows.get(hashedQueryKey)
-      // An empty result cannot collide with an unseen durable owner. A later
-      // nonempty result can, so scan storage before assigning its row owners.
-      if (
-        knownRows &&
-        (knownRows.size > 0 || incomingItemsAreEmpty) &&
-        Array.from(knownRows).every((rowKey) => collection.has(rowKey))
-      ) {
-        const baseline = new Map<
-          string | number,
-          { value: any; owners: Set<string> }
-        >()
-        knownRows.forEach((rowKey) => {
-          const value = collection.get(rowKey)
-          const owners = rowToQueries.get(rowKey)
-          if (value && owners) {
-            baseline.set(rowKey, {
-              value,
-              owners: new Set(owners),
-            })
-          }
-        })
-        return baseline
-      }
-
-      const scanPersisted = persistence?.scanPersistedRows
-      if (!scanPersisted) {
-        const baseline = new Map<
-          string | number,
-          { value: any; owners: Set<string> }
-        >()
-        getHydratedOwnedRowsForQueryBaseline(hashedQueryKey).forEach(
-          (rowKey) => {
-            const value = collection.get(rowKey)
-            const owners = rowToQueries.get(rowKey)
-            if (value && owners) {
-              baseline.set(rowKey, {
-                value,
-                owners: new Set(owners),
-              })
-            }
-          },
-        )
-        return baseline
-      }
-
-      const baseline = new Map<
-        string | number,
-        { value: any; owners: Set<string> }
-      >()
-      const scannedRows = await scanPersisted()
-      if (recoveryEpoch !== scopedRecoveryEpoch || scopedRecoveryPending) {
-        return baseline
-      }
-
-      // Project the whole scan before adding any reconstructed edges, so one
-      // row cannot make a persisted owner look resolved for the next row.
-      const scannedOwners = scannedRows.map((row) =>
-        getOwnersFromMetadata(row.metadata, row.key),
-      )
-      scannedRows.forEach((row, index) => {
-        const ownerSet = scannedOwners[index]!
-        if (ownerSet.size === 0) {
-          return
-        }
-
-        addRowOwners(row.key, ownerSet)
-
-        if (ownerSet.has(hashedQueryKey)) {
-          baseline.set(row.key, {
-            value: row.value,
-            owners: ownerSet,
-          })
-        }
-      })
-
-      return baseline
-    }
-
-    const cleanupPersistedPlaceholder = async (hashedQueryKey: string) => {
-      if (!metadata) {
-        return
-      }
-
-      const recoveryEpoch = scopedRecoveryEpoch
-      const baseline = await loadPersistedBaselineForQuery(hashedQueryKey)
-      if (recoveryEpoch !== scopedRecoveryEpoch || scopedRecoveryPending) {
-        return
-      }
-      const rowsToDelete: Array<any> = []
-
-      // Retention housekeeping is not a Query result, so it is no snapshot.
-      begin()
-
-      baseline.forEach(({ value: oldItem, owners }, rowKey) => {
-        owners.delete(hashedQueryKey)
-        setPersistedOwners(rowKey, owners)
-        const needToRemove = removeRowOwner(rowKey, hashedQueryKey)
-        if (needToRemove) {
-          rowsToDelete.push(oldItem)
-        }
-      })
-
-      rowsToDelete.forEach((row) => {
-        write({ type: `delete`, value: row })
-      })
-
-      metadata.collection.delete(
-        `${QUERY_COLLECTION_GC_PREFIX}${hashedQueryKey}`,
-      )
-      commit()
-      queryToRows.delete(hashedQueryKey)
-    }
-
-    const schedulePersistedRetentionExpiry = (
-      entry: PersistedQueryRetentionEntry,
-    ) => {
-      if (entry.mode !== `ttl`) {
-        return
-      }
-
-      cancelPersistedRetentionExpiry(entry.queryHash)
-
-      const delay = Math.max(0, entry.expiresAt - Date.now())
-      const timer = setTimeout(() => {
-        persistedRetentionTimers.delete(entry.queryHash)
-        void runPersistedRetentionMaintenance(async () => {
-          const currentEntry = metadata?.collection.get(
-            `${QUERY_COLLECTION_GC_PREFIX}${entry.queryHash}`,
+    ) =>
+      ext
+        ? ext.loadBaseline(hashedQueryKey, incomingItemsAreEmpty)
+        : Promise.resolve(
+            new Map<string | number, { value: any; owners: Set<string> }>(),
           )
-          const parsedCurrentEntry = parsePersistedQueryRetentionEntry(
-            currentEntry,
-            entry.queryHash,
-          )
-          if (parsedCurrentEntry?.mode !== `ttl`) {
-            return
-          }
-          // A timer can fire before Date.now() reaches its deadline (Node
-          // rounds to the millisecond, and the wall clock can be adjusted),
-          // and another tab can renew the entry. Either way it is not expired
-          // yet, so wait for its current expiry instead of dropping it.
-          if (parsedCurrentEntry.expiresAt > Date.now()) {
-            return schedulePersistedRetentionExpiry(parsedCurrentEntry)
-          }
-          await cleanupPersistedPlaceholder(entry.queryHash)
-        })
-      }, delay)
-
-      persistedRetentionTimers.set(entry.queryHash, timer)
-    }
-
-    const consumePersistedQueryRetentionAtStartup = async () => {
-      if (!metadata) {
-        return
-      }
-
-      const retentionEntries = metadata.collection.list(
-        QUERY_COLLECTION_GC_PREFIX,
-      )
-      const now = Date.now()
-
-      for (const { key, value } of retentionEntries) {
-        const hashedQueryKey = key.slice(QUERY_COLLECTION_GC_PREFIX.length)
-        const parsed = parsePersistedQueryRetentionEntry(value, hashedQueryKey)
-        if (!parsed) {
-          continue
-        }
-
-        if (parsed.mode === `ttl` && parsed.expiresAt <= now) {
-          await cleanupPersistedPlaceholder(parsed.queryHash)
-        } else if (parsed.mode === `ttl`) {
-          schedulePersistedRetentionExpiry(parsed)
-        }
-      }
-    }
 
     /**
      * Generate a consistent query key from LoadSubsetOptions.
@@ -1920,18 +1703,32 @@ export function queryCollectionOptions(
       }
     }
 
-    const startupRetentionEntries = metadata?.collection.list(
-      QUERY_COLLECTION_GC_PREFIX,
-    )
-    const startupRetentionMaintenancePromise =
-      !startupRetentionEntries || startupRetentionEntries.length === 0
+    const mustAwaitExtensionsAtStartup =
+      (isOnDemand || hasExpiredStartupRetention) && !ext
+    const startupRetentionMaintenancePromise = mustAwaitExtensionsAtStartup
+      ? loadQueryExtensions().then(async (mod) => {
+          const loaded = ensureExtensions(mod)
+          if (hasStartupRetention) {
+            try {
+              await loaded.runMaintenance(() => loaded.consumeStartupRetention())
+            } finally {
+              startupRetentionSettled = true
+            }
+          } else {
+            startupRetentionSettled = true
+          }
+        })
+      : !hasExpiredStartupRetention
         ? (() => {
             startupRetentionSettled = true
+            if (hasStartupRetention && ext) {
+              void ext.runMaintenance(() => ext!.consumeStartupRetention())
+            }
             return Promise.resolve()
           })()
-        : runPersistedRetentionMaintenance(async () => {
+        : ext!.runMaintenance(async () => {
             try {
-              await consumePersistedQueryRetentionAtStartup()
+              await ext!.consumeStartupRetention()
             } finally {
               startupRetentionSettled = true
             }
@@ -2610,36 +2407,12 @@ export function queryCollectionOptions(
         (unownedDirectWritePositions.size > 0 ||
           persistence?.scanPersistedRows !== undefined)
       ) {
-        // A complete later result settles ownerless direct rows in its scope.
-        // A window or cursor cannot prove omission outside the returned page.
-        const scope =
-          observers.get(hashedQueryKey)?.options.meta?.loadSubsetOptions
-        if (
-          isStoredLoadSubsetOptions(scope) &&
-          scope.limit === undefined &&
-          scope.offset === undefined &&
-          scope.cursor === undefined
-        ) {
-          const matches = scope.where
-            ? compileSingleRowExpression(scope.where)
-            : undefined
-          currentSyncedItems.forEach((row, key) => {
-            const directPosition = unownedDirectWritePositions.get(key)
-            if (
-              directPosition === undefined
-                ? !persistence?.scanPersistedRows ||
-                  getPersistedOwners(key).size > 0
-                : cachedRemoteFetchStart <= directPosition
-            )
-              return
-            try {
-              if (matches && !toBooleanPredicate(matches(row))) return
-            } catch {
-              return
-            }
-            previouslyOwnedRows.add(key)
-          })
-        }
+        ext?.collectScopedDirectRows(
+          hashedQueryKey,
+          currentSyncedItems,
+          cachedRemoteFetchStart,
+          previouslyOwnedRows,
+        )
       }
 
       const newItemsMap = new Map<string | number, any>()
@@ -2844,7 +2617,11 @@ export function queryCollectionOptions(
           // Record the page only once its rows are accepted. A failed
           // application keeps the previous page, so a retry still reports.
           if (currentQuery) {
-            recordOrderedPageResult(currentQuery, hashedQueryKey, newItemsArray)
+            ext?.recordOrderedPage(
+              currentQuery,
+              hashedQueryKey,
+              newItemsArray,
+            )
           }
           removedRows.forEach((key) => {
             if (collection._state.getAcceptedSyncedRow(key) === undefined)
@@ -2923,6 +2700,7 @@ export function queryCollectionOptions(
       const validatedItems =
         selectedItems ??
         validateSuccessfulResultItemsForApplication(queryKey, result)
+      if (!ext) ensureExtensions(await loadQueryExtensions())
       // Eager restore already owns the complete row read and its key evidence.
       // Await its acceptance before diffing, rather than scanning it again.
       // A persisting optimistic transaction can still hold its application.
@@ -3608,81 +3386,9 @@ export function queryCollectionOptions(
       effectivePersistedGcTimes.delete(hashedQueryKey)
     }
 
-    /**
-     * Attempt to cleanup a query when it appears unused.
-     * Respects refcounts and invalidateQueries cycles via hasListeners().
-     */
     const cleanupQueryIfIdle = (hashedQueryKey: string) => {
-      const refcount = queryRefCounts.get(hashedQueryKey) || 0
-      const observer = observers.get(hashedQueryKey)
-      const effectivePersistedGcTime =
-        effectivePersistedGcTimes.get(hashedQueryKey)
-
-      if (refcount <= 0) {
-        // Drop our subscription so hasListeners reflects only active consumers
-        unsubscribes.get(hashedQueryKey)?.()
-        unsubscribes.delete(hashedQueryKey)
-        unsubscribePendingReadyListeners(hashedQueryKey)
-      }
-
-      // Refcounts are explicit ownership tokens. A cache event can remove the
-      // observer while an active acquisition still owns this query.
-      if (refcount > 0) {
-        return
-      }
-
-      const hasListeners = observer?.hasListeners() ?? false
-      if (hasListeners) {
-        // During invalidateQueries, TanStack Query keeps internal listeners alive.
-        // Leave refcount at 0 but keep observer so it can resubscribe.
-        queryRefCounts.set(hashedQueryKey, 0)
-        return
-      }
-
-      if (
-        effectivePersistedGcTime !== undefined &&
-        metadata &&
-        persistence?.scanPersistedRows
-      ) {
-        invalidatePendingResultApplication(hashedQueryKey)
-        // Writing a retention entry is housekeeping, not a Query result.
-        begin()
-        metadata.collection.set(
-          `${QUERY_COLLECTION_GC_PREFIX}${hashedQueryKey}`,
-          {
-            queryHash: hashedQueryKey,
-            mode:
-              effectivePersistedGcTime === Number.POSITIVE_INFINITY
-                ? `until-revalidated`
-                : `ttl`,
-            ...(effectivePersistedGcTime === Number.POSITIVE_INFINITY
-              ? {}
-              : { expiresAt: Date.now() + effectivePersistedGcTime }),
-          },
-        )
-        commit()
-        if (effectivePersistedGcTime !== Number.POSITIVE_INFINITY) {
-          schedulePersistedRetentionExpiry({
-            queryHash: hashedQueryKey,
-            mode: `ttl`,
-            expiresAt: Date.now() + effectivePersistedGcTime,
-          })
-        }
-        unsubscribes.get(hashedQueryKey)?.()
-        unsubscribes.delete(hashedQueryKey)
-        observers.delete(hashedQueryKey)
-        reportRecovered(hashedQueryKey)
-        // Query Core may keep an empty-cache fetch alive without an observer.
-        // A later lease can reuse that request, so keep its start position.
-        if (observer?.getCurrentQuery().state.fetchStatus !== `fetching`)
-          fetchStartGenerations.delete(hashedQueryKey)
-        hashToQueryKey.delete(hashedQueryKey)
-        errorRevisions.delete(hashedQueryKey)
-        queryRefCounts.set(hashedQueryKey, 0)
-        return
-      }
-
-      cleanupQueryInternal(hashedQueryKey)
+      if (ext) ext.cleanupIfIdle(hashedQueryKey)
+      else cleanupQueryInternal(hashedQueryKey)
     }
 
     /**
@@ -3821,8 +3527,7 @@ export function queryCollectionOptions(
 
     const cleanup = () => {
       if (activeSyncSession === syncSession) activeSyncSession = undefined
-      clearTimeout(invalidationTimer)
-      invalidationTimer = undefined
+      ext?.clearTimers()
       pendingStartupLoads.clear()
       fullSourceDependents.clear()
       ensureEagerSubscription = () => {}
@@ -3914,70 +3619,16 @@ export function queryCollectionOptions(
         if (pending.size === 0) pendingStartupLoads.delete(options)
         return
       }
-      // 1. Same predicates → 2. Same queryKey
-      const requestedHash = hashKey(generateQueryKeyFromOptions(options))
-      const dependentCount = options.refetch
-        ? undefined
-        : fullSourceDependents.get(requestedHash)
-      if (dependentCount !== undefined) {
-        if (dependentCount === 1) fullSourceDependents.delete(requestedHash)
-        else fullSourceDependents.set(requestedHash, dependentCount - 1)
-      }
-      const hashedQueryKey =
-        dependentCount === undefined ? requestedHash : fullSourceHash!
-
-      // 3. Decrement refcount
-      const currentCount = queryRefCounts.get(hashedQueryKey) || 0
-      const newCount = currentCount - 1
-
-      // Update refcount
-      if (newCount <= 0) {
-        queryRefCounts.set(hashedQueryKey, 0)
-        cleanupQueryIfIdle(hashedQueryKey)
-      } else {
-        // Still have other references, just decrement
-        queryRefCounts.set(hashedQueryKey, newCount)
-      }
+      ext!.unloadSubset(options)
     }
 
-    const restartAfterScopedRecovery = async (
+    const restartAfterScopedRecovery = (
       cacheRotated: Promise<void>,
     ): Promise<void> => {
-      // This portion must run before the persistence wrapper yields for the
-      // rotation. Old Query callbacks and pending applications cannot write
-      // into the replacement persisted cache generation.
-      const recoveryEpoch = ++scopedRecoveryEpoch
-      scopedRecoveryPending = true
-      unsubscribeFromQueries()
-      for (const hashedQueryKey of observers.keys()) {
-        unsubscribePendingReadyListeners(hashedQueryKey)
-        invalidatePendingResultApplication(hashedQueryKey)
-      }
-
-      await cacheRotated
-      if (activeSyncSession !== syncSession) throw new CancelledError()
-      // An earlier rotation cannot reopen callbacks while a later rotation
-      // still owns the replacement cache boundary.
-      if (recoveryEpoch !== scopedRecoveryEpoch) return
-
-      // The wrapper has truncated the old public rows. Query's ownership and
-      // retention records describe those rows, not the new generation.
-      queryToRows.clear()
-      rowToQueries.clear()
-      retainedQueriesPendingRevalidation.clear()
-      directWriteKeyGenerations.clear()
-      unownedDirectWritePositions.clear()
-      acceptedRowPositions.clear()
-      latestAcceptedRowPosition = 0
-      persistedRetentionTimers.forEach((timer) => clearTimeout(timer))
-      persistedRetentionTimers.clear()
-      requiredCacheGenerationFetchStart = nextQueryCollectionAuthorityPosition
-      scopedRecoveryPending = false
-      observers.forEach((observer, hashedQueryKey) => {
-        if ((queryRefCounts.get(hashedQueryKey) ?? 0) > 0) {
-          subscribeToQuery(observer, hashedQueryKey)
-        }
-      })
+      if (ext) return ext.restartAfterScopedRecovery(cacheRotated)
+      return loadQueryExtensions().then((mod) =>
+        ensureExtensions(mod).restartAfterScopedRecovery(cacheRotated),
+      )
     }
 
     // Create deduplicated loadSubset wrapper for non-eager modes

@@ -1,4 +1,6 @@
 import { compareKeys } from '@tanstack/db-ivm'
+import { INDEX_RUNTIME } from './index-runtime.js'
+import type { IndexRuntime } from './index-runtime.js'
 import type { IndexInterface, IndexOperation, IndexReader } from './base-index'
 import type { RangeQueryOptions } from './btree-index'
 
@@ -6,6 +8,12 @@ export class ReverseIndex<
   TKey extends string | number,
 > implements IndexReader<TKey> {
   private originalIndex: IndexInterface<TKey>
+
+  get [INDEX_RUNTIME](): IndexRuntime | undefined {
+    return (
+      this.originalIndex as { readonly [INDEX_RUNTIME]?: IndexRuntime }
+    )[INDEX_RUNTIME]
+  }
 
   /**
    * @param nullsFirst - Whether nullish values come first in the reversed

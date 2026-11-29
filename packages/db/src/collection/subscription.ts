@@ -1,9 +1,11 @@
-import { ensureCollectionIndexForExpression } from '../indexes/index-runtime.js'
+import {
+  ensureCollectionIndexForExpression,
+  getIndexRuntimeFromReader,
+} from '../indexes/index-runtime.js'
 import { and, eq } from '../query/builder/functions.js'
 import { PropRef, Value, getPropRefPropertyPath } from '../query/ir.js'
 import { EventEmitter } from '../event-emitter.js'
 import { compileExpression } from '../query/compiler/evaluators.js'
-import { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
 import { sameRowValue } from '../utils.js'
 import { normalizeError } from '../utils/error.js'
 import { reportUncaught, runAllCallbacks } from '../utils/callbacks.js'
@@ -1645,8 +1647,9 @@ export class CollectionSubscription
     }
 
     // Validate cursor input before local delivery changes sent keys or calls user code.
+    const indexRuntime = getIndexRuntimeFromReader(this.orderByIndex)
     const whereFromCursor = minValues
-      ? buildCursor(orderBy, minValues)
+      ? indexRuntime?.buildCursor(orderBy, minValues)
       : undefined
 
     // Check if minValues has a first element (regardless of its value)
@@ -1770,7 +1773,10 @@ export class CollectionSubscription
       | undefined
 
     if (whereFromCursor && minValues) {
-      const whereCurrentCursor = buildCursorCurrent(orderBy, minValues)
+      const whereCurrentCursor = indexRuntime?.buildCursorCurrent(
+        orderBy,
+        minValues,
+      )
       if (whereCurrentCursor) {
         cursorExpressions = {
           whereFrom: whereFromCursor,

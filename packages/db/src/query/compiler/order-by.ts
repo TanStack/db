@@ -247,7 +247,12 @@ export function processOrderBy(
       )?.sourceId
     }
 
-    if (orderBySourceId && followRefResult) {
+    if (
+      orderBySourceId &&
+      followRefResult &&
+      (index !== undefined ||
+        followRefResult.collection.config.syncMode === `on-demand`)
+    ) {
       const sourceOrderBy = resolveOrderBy(
         orderByClause,
         collection.compareOptions,

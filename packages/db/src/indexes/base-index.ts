@@ -15,6 +15,8 @@ import {
   findIndexForField,
   optimizeExpressionWithIndexes,
 } from '../utils/index-optimization.js'
+import { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
+import { OrderedSourceLoader } from '../query/live/ordered-source-loader.js'
 import {
   ensureIndexForExpression,
   ensureIndexForField,
@@ -68,6 +70,9 @@ const baseIndexRuntime: IndexRuntime = {
   ensureIndexForExpression,
   createCollectionIndexMetadata,
   cloneCollectionIndexMetadata,
+  buildCursor,
+  buildCursorCurrent,
+  OrderedSourceLoader,
 }
 
 /**
