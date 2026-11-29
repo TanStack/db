@@ -574,6 +574,12 @@ fixed regression in the controlled campaign.
   application, dropping a delta, dropping its row list, and dropping its
   metadata list. Native Browser coordinator responses supply the keys for
   the ordinary reload path.
+- **Restart during replay.** The restart witness also waits with a detailed
+  response ready and restarts the receiving Collection before SQLite scope
+  entry. Removing the generation check before a delta lets the old metadata
+  claim the row in the new run. The witness rejects that result. The next
+  iteration and the check after the scope already handle a restart during
+  delta application, so the duplicate check at the end of the loop is gone.
 - **Reentrant checkpoint.** A subscriber accepts a truncate and then
   submits a seed before its callback returns. The seed names an existing
   or unseen key. The independent D5 fold rejects restoration of either key

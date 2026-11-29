@@ -5599,7 +5599,6 @@ class PersistedCollectionRuntime<
                   adapter,
                   true,
                 )
-                if (lifecycleGeneration !== this.lifecycleGeneration) return
               }
             })
           }

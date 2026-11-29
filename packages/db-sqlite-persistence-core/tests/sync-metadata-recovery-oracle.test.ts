@@ -714,13 +714,14 @@ oracleProperty<BaselineHistory, unknown>({
 })
 
 /**
- * Cleanup ends a sync run. A full-reload notice from that run cannot claim a
+ * Cleanup ends a sync run. A reload or replay from that run cannot claim a
  * row in the next run. A fresh subset restores a cache seed and a later
  * DbClient seed can supply its row and metadata under D4 and D15.
  */
 const noticeRestartStates = [
   `notice completes before cleanup`,
   `notice resumes after restart`,
+  `detailed replay resumes after restart`,
 ] as const
 type NoticeRestartHistory = {
   timing: (typeof noticeRestartStates)[number]
@@ -731,12 +732,13 @@ const noticeRestartLaw = `a retired notice cannot take authority in the restarte
 oracleProperty<NoticeRestartHistory, unknown>({
   id: `sync-metadata-session.sqlite-notice-across-restart`,
   law: {
-    statement: `An on-demand Collection can hydrate a cached row with a fresh DbClient seed after restarting, even if a full-reload notice from its old sync run was waiting to enter the SQLite hydration scope.`,
+    statement: `An on-demand Collection can hydrate a cached row with a fresh DbClient seed after restarting, even if a reload or replay from its old sync run was waiting to enter the SQLite hydration scope.`,
     authority: `Project glossary, cleanup and restart. Sync metadata session decisions D4, D9, and D15.`,
-    limits: `One cached row, one notice from a BrowserCollectionCoordinator peer on Node SQLite, one cleanup and restart of the same Collection, then one ordinary demand and DbClient seed.`,
+    limits: `One cached row on Node SQLite, one full reload or one missed notice recovered by a later peer notice and detailed replay, then a cleanup, restart, demand and DbClient seed.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.reloadUnknownWritesUnsafe`,
+    `src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`,
   ],
   histories: {
     arbitrary: fc.record({
@@ -766,10 +768,12 @@ oracleProperty<NoticeRestartHistory, unknown>({
   driver: async ({ timing, value }, observe) => {
     const entered = createEventGate()
     const released = createEventGate()
+    const replay = timing === `detailed replay resumes after restart`
     let hold = false
     const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
+      includeReplayDetails: replay,
       beforeHydrationScope: async () => {
-        if (!hold) return
+        if (!hold || (replay && !driver.replayedDroppedNotice())) return
         hold = false
         entered.resolve()
         await released.promise
@@ -777,15 +781,30 @@ oracleProperty<NoticeRestartHistory, unknown>({
     })
     let notice: Promise<void> | undefined
     try {
-      hold = timing === `notice resumes after restart`
-      notice = driver.peer!(
-        1,
-        `reload`,
-        cachedRow,
-        { peer: value },
-        false,
-        false,
-      )
+      if (replay) {
+        await driver.writeThroughPeerCoordinator({
+          mutations: [{ type: `insert`, key: 3, value: { id: 3, v: value } }],
+        })
+        await driver.writeThroughPeerCoordinator(
+          {
+            mutations: [],
+            rowMetadataMutations: [
+              { type: `set`, key: 1, value: { peer: value } },
+            ],
+          },
+          true,
+        )
+      }
+      hold = timing !== `notice completes before cleanup`
+      notice = replay
+        ? driver
+            .writeThroughPeerCoordinator({
+              mutations: [
+                { type: `insert`, key: 4, value: { id: 4, v: value } },
+              ],
+            })
+            .then(() => {})
+        : driver.peer!(1, `reload`, cachedRow, { peer: value }, false, false)
       if (hold) {
         await Promise.race([
           entered.promise,
