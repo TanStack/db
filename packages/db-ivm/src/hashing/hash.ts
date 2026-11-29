@@ -243,62 +243,73 @@ function enumerableKeys(value: object): Array<PropertyKey> {
   )
 }
 
-// Allocate pair memoization only when structural bodies need comparison. A
-// module-level recursion also avoids rebuilding the worker for every call.
-// With `signedZero`, it compares row values: a leaf tells -0 from 0. Headers
-// still compare with `===`: core's row equality ignores a RegExp's
-// `lastIndex`, so a change of only a header's zero sign never reaches here.
+// Allocate pair memoization and explicit work stack only when structural bodies
+// need comparison; iterative traversal avoids JS call-stack overflow on deep
+// values (including deep values whose hashes were cached bottom-up) while
+// preserving lazy left-to-right property reads. With `signedZero`, it compares
+// row values: a leaf tells -0 from 0. Headers still compare with `===`: core's
+// row equality ignores a RegExp's `lastIndex`, so a change of only a header's
+// zero sign never reaches here.
 /** @internal */
 export function compareHashValues(
   a: unknown,
   b: unknown,
   signedZero?: boolean,
-  compared?: Map<object, Set<object>>,
 ): boolean {
-  // `Object.is` also makes NaN equal to NaN; row values tell -0 from 0.
-  if ((!signedZero && a === b) || Object.is(a, b)) return true
-  if (
-    a === null ||
-    b === null ||
-    typeof a !== `object` ||
-    typeof b !== `object` ||
-    isReferenceHashedObject(a) ||
-    isReferenceHashedObject(b)
-  )
-    return false
-  // Arrays from another realm take the object marker but keep this check.
-  if (Array.isArray(a) && Array.isArray(b) && a.length !== b.length)
-    return false
+  let compared: Map<object, Set<object>> | undefined
+  let stack: Array<[object, object, Array<PropertyKey>, number]> | undefined
+  let left = a
+  let right = b
 
-  // Revisited pairs close cycles and avoid expanding shared subtrees. Check
-  // before objectParts copies Map or Set entries; record only pairs with a
-  // body, after their markers and headers match.
-  const peers = compared?.get(a)
-  if (peers?.has(b)) return true
-  const [aMarker, aHeader, aBody] = objectParts(a)
-  const [bMarker, bHeader, bBody] = objectParts(b)
-  if (
-    aMarker !== bMarker ||
-    !aHeader.every((value, index) => value === bHeader[index])
-  )
-    return false
-  if (!aBody || !bBody) return true
-  if (peers) peers.add(b)
-  else (compared ??= new Map()).set(a, new Set([b]))
-  const aKeys = enumerableKeys(aBody)
-  return (
-    aKeys.length === enumerableKeys(bBody).length &&
-    aKeys.every(
-      (key) =>
-        Object.prototype.propertyIsEnumerable.call(bBody, key) &&
-        compareHashValues(
-          aBody[key as keyof object],
-          bBody[key as keyof object],
-          signedZero,
-          compared,
-        ),
-    )
-  )
+  for (;;) {
+    // `Object.is` also makes NaN equal to NaN; row values tell -0 from 0.
+    if (!((!signedZero && left === right) || Object.is(left, right))) {
+      if (
+        left === null ||
+        right === null ||
+        typeof left !== `object` ||
+        typeof right !== `object` ||
+        isReferenceHashedObject(left) ||
+        isReferenceHashedObject(right) ||
+        // Arrays from another realm take the object marker but keep this check.
+        (Array.isArray(left) &&
+          Array.isArray(right) &&
+          left.length !== right.length)
+      )
+        return false
+
+      // Revisited pairs close cycles and avoid expanding shared subtrees. Check
+      // before objectParts copies Map or Set entries; record only pairs with a
+      // body, after their markers and headers match.
+      const peers = compared?.get(left)
+      if (!peers?.has(right)) {
+        const [aMarker, aHeader, aBody] = objectParts(left)
+        const [bMarker, bHeader, bBody] = objectParts(right)
+        if (
+          aMarker !== bMarker ||
+          !aHeader.every((value, index) => value === bHeader[index])
+        )
+          return false
+        if (aBody) {
+          if (peers) peers.add(right)
+          else (compared ??= new Map()).set(left, new Set([right]))
+          const aKeys = enumerableKeys(aBody)
+          if (aKeys.length !== enumerableKeys(bBody!).length) return false
+          if (aKeys.length > 0) (stack ??= []).push([aBody, bBody!, aKeys, 0])
+        }
+      }
+    }
+
+    if (!stack || stack.length === 0) return true
+    const frame = stack[stack.length - 1]!
+    const [aBody, bBody, keys, index] = frame
+    const key = keys[index]!
+    if (!Object.prototype.propertyIsEnumerable.call(bBody, key)) return false
+    if (index + 1 < keys.length) frame[3] = index + 1
+    else stack.pop()
+    left = aBody[key as keyof object]
+    right = bBody[key as keyof object]
+  }
 }
 
 let nextRefId = 1

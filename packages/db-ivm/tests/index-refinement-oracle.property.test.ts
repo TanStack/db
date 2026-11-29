@@ -857,6 +857,7 @@ type AtomicPromotionSnapshot = {
   threw: boolean
   getEntries: Array<[number, number]>
   iteratorEntries: Array<[number, number]>
+  iteratorOrderAgrees: boolean
   has: boolean
   presence: IndexPresence
 }
@@ -896,10 +897,17 @@ function driveAtomicPromotion(
     threw = error instanceof TypeError
   }
 
+  const rawGet = index.get(`k1`)
+  const rawIter = [...index.getIterator(`k1`)]
+  const iteratorOrderAgrees =
+    rawGet.length === rawIter.length &&
+    rawGet.every((e, i) => e[0] === rawIter[i]![0] && e[1] === rawIter[i]![1])
+
   observe(`after failed promotion`, {
     threw,
-    getEntries: projectAtomicEntries(index.get(`k1`)),
-    iteratorEntries: projectAtomicEntries(index.getIterator(`k1`)),
+    getEntries: projectAtomicEntries(rawGet),
+    iteratorEntries: projectAtomicEntries(rawIter),
+    iteratorOrderAgrees,
     has: index.has(`k1`),
     presence: {
       hasPresence: index.hasPresence(`k1`),
@@ -940,12 +948,203 @@ function checkAtomicPromotion(
         actual.iteratorEntries,
         expected.iteratorEntries,
       ) ??
+      differs(
+        checkpoint,
+        `iterator order agreement`,
+        actual.iteratorOrderAgrees,
+        expected.iteratorOrderAgrees,
+      ) ??
       differs(checkpoint, `key presence`, actual.has, expected.has) ??
       differs(
         checkpoint,
         `atomic presence retention`,
         actual.presence,
         expected.presence,
+      )
+    if (mismatch) return mismatch
+  }
+  return pass
+}
+
+// ---------------------------------------------------------------------------
+// Deep cached-hash value oracle: deep structural values whose hashes were
+// cached bottom-up (exceeding JS call-stack recursion depth, in both
+// single-key and multi-key chains) must retract cleanly against equal copies
+// and remain distinct from leaf-differing copies across single-value
+// transitions, PrefixMap entries, linear ValueMaps, and promoted ValueMaps.
+// ---------------------------------------------------------------------------
+
+type DeepCachedHistory = {
+  depth: number
+  shape: `chain` | `multi-key`
+  prefixed: boolean
+  mode: `retract-equal` | `keep-distinct` | `promote-and-retract`
+}
+
+const deepCachedArbitrary: fc.Arbitrary<DeepCachedHistory> = fc.record({
+  depth: fc.constantFrom(3000, 4000),
+  shape: fc.constantFrom(`chain`, `multi-key`),
+  prefixed: fc.boolean(),
+  mode: fc.constantFrom(`retract-equal`, `keep-distinct`, `promote-and-retract`),
+})
+
+type DeepCachedNode = {
+  leaf?: number
+  next?: DeepCachedNode
+  tag?: number
+}
+
+type DeepCachedValue = DeepCachedNode | [`p`, DeepCachedNode]
+
+type DeepCachedExpected = {
+  threw: boolean
+  leaves: Array<[number, number]>
+  has: boolean
+  presence: IndexPresence
+  iteratorAgrees: boolean
+}
+
+function buildDeepCached(
+  depth: number,
+  shape: `chain` | `multi-key`,
+  leaf: number,
+): DeepCachedNode {
+  let node: DeepCachedNode = { leaf }
+  hashing.hash(node)
+  for (let i = 0; i < depth; i++) {
+    node = shape === `multi-key` ? { next: node, tag: i } : { next: node }
+    if (i % 500 === 0) hashing.hash(node)
+  }
+  hashing.hash(node)
+  return node
+}
+
+function readDeepLeaf(value: DeepCachedValue): number {
+  let node: DeepCachedNode = Array.isArray(value) ? value[1] : value
+  while (node.next !== undefined) node = node.next
+  return node.leaf!
+}
+
+function expectedDeepCached(history: DeepCachedHistory): DeepCachedExpected {
+  if (history.mode === `retract-equal`) {
+    return {
+      threw: false,
+      leaves: [],
+      has: false,
+      presence: {
+        hasPresence: false,
+        consolidatedMultiplicity: 0,
+        inPresenceKeys: false,
+      },
+      iteratorAgrees: true,
+    }
+  }
+  if (history.mode === `keep-distinct`) {
+    return {
+      threw: false,
+      leaves: [[2, 1]],
+      has: true,
+      presence: {
+        hasPresence: true,
+        consolidatedMultiplicity: 1,
+        inPresenceKeys: true,
+      },
+      iteratorAgrees: true,
+    }
+  }
+  return {
+    threw: false,
+    leaves: [
+      [1, 1],
+      [3, 1],
+    ],
+    has: true,
+    presence: {
+      hasPresence: true,
+      consolidatedMultiplicity: 2,
+      inPresenceKeys: true,
+    },
+    iteratorAgrees: true,
+  }
+}
+
+function driveDeepCached(
+  history: DeepCachedHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const wrap = (leaf: number): DeepCachedValue => {
+    const deep = buildDeepCached(history.depth, history.shape, leaf)
+    return history.prefixed ? [`p`, deep] : deep
+  }
+
+  const index = new Index<string, DeepCachedValue>()
+  let threw = false
+  try {
+    if (history.mode === `retract-equal`) {
+      index.addValue(`k1`, [wrap(1), 1])
+      index.addValue(`k1`, [wrap(1), -1])
+    } else if (history.mode === `keep-distinct`) {
+      index.addValue(`k1`, [wrap(1), 1])
+      index.addValue(`k1`, [wrap(2), 1])
+      index.addValue(`k1`, [wrap(1), -1])
+    } else {
+      index.addValue(`k1`, [wrap(1), 1])
+      index.addValue(`k1`, [wrap(2), 1])
+      index.addValue(`k1`, [wrap(3), 1])
+      index.addValue(`k1`, [wrap(2), -1])
+    }
+  } catch {
+    threw = true
+  }
+
+  const raw = index.get(`k1`)
+  const iter = [...index.getIterator(`k1`)]
+  const iteratorAgrees =
+    raw.length === iter.length &&
+    raw.every((e, i) => e[0] === iter[i]![0] && e[1] === iter[i]![1])
+  const leaves: Array<[number, number]> = raw
+    .map(([v, m]): [number, number] => [readDeepLeaf(v), m])
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+
+  observe(`after deep cached history`, {
+    threw,
+    leaves,
+    has: index.has(`k1`),
+    presence: {
+      hasPresence: index.hasPresence(`k1`),
+      consolidatedMultiplicity: index.getConsolidatedMultiplicity(`k1`),
+      inPresenceKeys: new Set(index.getPresenceKeys()).has(`k1`),
+    },
+    iteratorAgrees,
+  } satisfies DeepCachedExpected)
+
+  observe(`reach`, history.mode)
+  if (history.shape === `multi-key`) observe(`reach`, `multi-key-stack`)
+}
+
+function checkDeepCached(
+  _history: DeepCachedHistory,
+  trace: ReadonlyArray<Observation>,
+  expected: DeepCachedExpected,
+): Verdict {
+  for (const { checkpoint, value } of trace) {
+    if (checkpoint === `reach`) continue
+    const actual = value as DeepCachedExpected
+    const mismatch =
+      differs(checkpoint, `no stack overflow`, actual.threw, expected.threw) ??
+      differs(checkpoint, `deep multiset entries`, actual.leaves, expected.leaves) ??
+      differs(checkpoint, `key presence`, actual.has, expected.has) ??
+      differs(
+        checkpoint,
+        `consolidated presence`,
+        actual.presence,
+        expected.presence,
+      ) ??
+      differs(
+        checkpoint,
+        `iterator agreement`,
+        actual.iteratorAgrees,
+        expected.iteratorAgrees,
       )
     if (mismatch) return mismatch
   }
@@ -1620,6 +1819,7 @@ describe(`Index refinement oracle`, () => {
         threw: true,
         getEntries: expectedEntries,
         iteratorEntries: expectedEntries,
+        iteratorOrderAgrees: true,
         has: true,
         presence: {
           hasPresence: true,
@@ -1818,6 +2018,109 @@ describe(`Index refinement oracle`, () => {
                   value: {
                     ...(entry.value as CollisionObserved),
                     joinIds: [`item-1`, `item-1`],
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  oracleProperty({
+    id: `ivm.index-deep-cached-values`,
+    law: {
+      statement: `Deep structural values whose hashes were cached bottom-up retract cleanly against structurally equal copies and remain distinct from leaf-differing copies across single-value transitions, PrefixMap entries, linear ValueMaps, and promoted ValueMaps without overflowing the call stack.`,
+      authority: `D2 value identity (glossary.md, hash-identity-oracle.property.test.ts) and Index multiset refinement (index-refinement-oracle.property.test.ts).`,
+      limits: `Single-key and multi-key deep chains of depth 3,000–4,000 with bottom-up cached hashes, in prefixed and unprefixed forms across retract-equal, keep-distinct, and promote-and-retract histories.`,
+    },
+    owns: [
+      `src/indexes.ts#Index.addValue`,
+      `src/hashing/hash.ts#equalHashValues`,
+      `src/hashing/hash.ts#compareHashValues`,
+    ],
+    histories: {
+      arbitrary: deepCachedArbitrary,
+      runs: 16,
+      fixedSeeds: [20261201],
+      states: [
+        `retract-equal`,
+        `keep-distinct`,
+        `promote-and-retract`,
+        `multi-key-stack`,
+      ],
+      constructed: [
+        {
+          name: `unprefixed deep chain retracts equal copy without stack overflow`,
+          enters: [`retract-equal`],
+          build: (history) => ({
+            ...history,
+            depth: 3000,
+            shape: `chain`,
+            prefixed: false,
+            mode: `retract-equal`,
+          }),
+        },
+        {
+          name: `prefixed multi-key deep chain keeps leaf-differing copy distinct`,
+          enters: [`keep-distinct`, `multi-key-stack`],
+          build: (history) => ({
+            ...history,
+            depth: 3000,
+            shape: `multi-key`,
+            prefixed: true,
+            mode: `keep-distinct`,
+          }),
+        },
+        {
+          name: `multi-key deep chain promotes past threshold and retracts equal copy`,
+          enters: [`promote-and-retract`, `multi-key-stack`],
+          build: (history) => ({
+            ...history,
+            depth: 3000,
+            shape: `multi-key`,
+            prefixed: false,
+            mode: `promote-and-retract`,
+          }),
+        },
+      ],
+    },
+    model: expectedDeepCached,
+    driver: driveDeepCached,
+    check: checkDeepCached,
+    calibrations: [
+      {
+        name: `rejects stack overflow on deep retraction`,
+        law: `no stack overflow`,
+        history: {
+          constructed: `unprefixed deep chain retracts equal copy without stack overflow`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after deep cached history`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as DeepCachedExpected),
+                    threw: true,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects merged leaf-differing deep entries`,
+        law: `deep multiset entries`,
+        history: {
+          constructed: `prefixed multi-key deep chain keeps leaf-differing copy distinct`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after deep cached history`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as DeepCachedExpected),
+                    leaves: [],
                   },
                 }
               : entry,
