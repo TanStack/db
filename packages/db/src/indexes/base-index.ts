@@ -57,10 +57,23 @@ export interface IndexComparisonOptions {
   compareOptions?: CompareOptions
 }
 
+/** Read-only O(1) size/membership view of an index equality bucket. */
+export interface ReadonlyKeyCollection<TKey> {
+  readonly size: number
+  has: (key: TKey) => boolean
+  keys: () => IterableIterator<TKey>
+}
+
+const EMPTY_KEY_SET = new Set<unknown>()
+export function emptyKeyCollection<TKey>(): ReadonlyKeyCollection<TKey> {
+  return EMPTY_KEY_SET as ReadonlyKeyCollection<TKey>
+}
+
 /** The read-side surface consumers use on a resolved (possibly reversed) index. */
 export type IndexReader<TKey extends string | number = string | number> = Pick<
   IndexInterface<TKey>,
   | `lookup`
+  | `exactBucket`
   | `rangeQuery`
   | `take`
   | `takeFromStart`
@@ -84,6 +97,8 @@ export interface IndexInterface<
   lookup: (operation: IndexOperation, value: any) => Set<TKey>
 
   equalityLookup: (value: any) => Set<TKey>
+  /** @internal Read-only view of an equality bucket without copying keys. */
+  exactBucket?: (value: any) => ReadonlyKeyCollection<TKey> | undefined
   inArrayLookup: (values: Array<any>) => Set<TKey>
 
   rangeQuery: (options: RangeQueryOptions) => Set<TKey>

@@ -1,5 +1,10 @@
 import { compareKeys } from '@tanstack/db-ivm'
-import type { IndexInterface, IndexOperation, IndexReader } from './base-index'
+import type {
+  IndexInterface,
+  IndexOperation,
+  IndexReader,
+  ReadonlyKeyCollection,
+} from './base-index'
 import type { RangeQueryOptions } from './btree-index'
 
 export class ReverseIndex<
@@ -36,6 +41,10 @@ export class ReverseIndex<
     return this.originalIndex.lookup(reverseOperation, value)
   }
 
+  exactBucket(value: any): ReadonlyKeyCollection<TKey> | undefined {
+    return this.originalIndex.exactBucket?.(value)
+  }
+
   rangeQuery(options: RangeQueryOptions = {}): Set<TKey> {
     return this.originalIndex.rangeQueryReversed(options)
   }
@@ -66,6 +75,24 @@ export class ReverseIndex<
     filterFn?: (key: TKey) => boolean,
     from?: unknown,
   ): Array<TKey> {
+    const nullBucket = this.originalIndex.exactBucket?.(null)
+    const undefBucket = this.originalIndex.exactBucket?.(undefined)
+    if (
+      nullBucket !== undefined &&
+      undefBucket !== undefined &&
+      nullBucket.size === 0 &&
+      undefBucket.size === 0
+    ) {
+      if (from === null) {
+        return this.nullsFirst && n > 0
+          ? this.originalIndex.takeReversedFromEnd(n, filterFn)
+          : []
+      }
+      if (n <= 0) return []
+      return from == null
+        ? this.originalIndex.takeReversedFromEnd(n, filterFn)
+        : this.originalIndex.takeReversed(n, from, filterFn)
+    }
     // Every index implements `equalityLookup`; an `eq` lookup need not be
     // advertised by an index that ordered reads accept.
     const nullish = new Set([

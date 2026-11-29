@@ -25,6 +25,15 @@ export function isUnorderable(value: any): boolean {
  * Always sorts null/undefined values first
  */
 export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
+  // Fast path for numbers (including NaN per PostgreSQL float semantics:
+  // NaN equals NaN and sorts greater than every other non-null number).
+  if (typeof a === `number` && typeof b === `number`) {
+    if (a < b) return -1
+    if (a > b) return 1
+    if (a === b) return 0
+    return a === a ? -1 : b === b ? 1 : 0
+  }
+
   const { nulls } = opts
 
   // Handle null/undefined
@@ -147,6 +156,12 @@ export function makeComparator(
 
   const direction = opts.direction === `asc` ? 1 : -1
   return (a, b) => {
+    if (typeof a === `number` && typeof b === `number`) {
+      if (a < b) return -direction
+      if (a > b) return direction
+      if (a === b) return 0
+      return (a === a ? -1 : b === b ? 1 : 0) * direction
+    }
     // An index needs one stable domain for each native comparison law. In
     // particular, Date order cannot be mixed with reference-object order.
     if (a != null && b != null) {

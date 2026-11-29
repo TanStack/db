@@ -1,8 +1,12 @@
 import { UnaryOperator } from '../graph.js'
 import { unaryOperator } from '../unary-operator.js'
-import { TopKState, topKBatch } from './topKState.js'
+import {
+  TopKState,
+  createExtractedKeyCompare,
+  topKBatch,
+} from './topKState.js'
 import { createKeyedComparator } from './topKArray.js'
-import type { IndexedValue } from './topKArray.js'
+import type { IndexedValue, TopKKeyCompare } from './topKArray.js'
 import type {
   DifferenceStreamReader,
   DifferenceStreamWriter,
@@ -21,6 +25,10 @@ export interface GroupedTopKWithFractionalIndexOptions<K, T> {
    * Elements with the same group key will be sorted and limited together.
    */
   groupKeyFn: (key: K, value: T) => unknown
+  /** @internal Pre-extract sort keys once per element when ordering by an expression. */
+  valueExtractor?: (value: any) => unknown
+  /** @internal Comparator for pre-extracted sort keys. */
+  valueComparator?: (a: any, b: any) => number
 }
 
 /**
@@ -39,6 +47,7 @@ export class GroupedTopKWithFractionalIndexOperator<
   #groupStates: Map<unknown, TopKState<K, T>> = new Map()
   #groupKeyFn: (key: K, value: T) => unknown
   #comparator: (a: [K, T], b: [K, T]) => number
+  #keyCompare: TopKKeyCompare<[K, T]> | undefined
   #window: { offset: number; limit: number }
 
   constructor(
@@ -55,6 +64,12 @@ export class GroupedTopKWithFractionalIndexOperator<
       offset: options.offset ?? 0,
     }
     this.#comparator = createKeyedComparator(comparator)
+    if (options.valueExtractor && options.valueComparator) {
+      this.#keyCompare = createExtractedKeyCompare(
+        options.valueExtractor,
+        options.valueComparator,
+      )
+    }
     options.setSizeCallback?.(() => {
       let size = 0
       for (const state of this.#groupStates.values()) {
@@ -96,6 +111,7 @@ export class GroupedTopKWithFractionalIndexOperator<
           this.#window.offset,
           this.#window.limit,
           this.#comparator,
+          this.#keyCompare,
         )
         this.#groupStates.set(groupKey, state)
       }

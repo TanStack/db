@@ -8,9 +8,14 @@ import {
 import {
   BaseIndex,
   builtInIndexResolverNames,
+  emptyKeyCollection,
   warnRemovalFailure,
 } from './base-index.js'
-import type { IndexComparisonOptions, IndexOperation } from './base-index.js'
+import type {
+  IndexComparisonOptions,
+  IndexOperation,
+  ReadonlyKeyCollection,
+} from './base-index.js'
 import type { RangeQueryOptions } from './btree-index.js'
 
 export type { RangeQueryOptions } from './btree-index.js'
@@ -241,6 +246,10 @@ export class BasicIndex<
   equalityLookup(value: any): Set<TKey> {
     const normalizedValue = normalizeValue(value)
     return this.valueMap.get(normalizedValue) ?? new Set()
+  }
+
+  exactBucket(value: any): ReadonlyKeyCollection<TKey> {
+    return this.valueMap.get(normalizeValue(value)) ?? emptyKeyCollection<TKey>()
   }
 
   /**

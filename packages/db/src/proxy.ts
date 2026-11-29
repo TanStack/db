@@ -208,6 +208,43 @@ function deepClone<T extends unknown>(
     return visited.get(obj as object) as T
   }
 
+  if (Array.isArray(obj)) {
+    const len = obj.length
+    const arrayClone = new Array<unknown>(len)
+    visited.set(obj as object, arrayClone)
+    for (let i = 0; i < len; i++) {
+      if (i in obj) {
+        arrayClone[i] = deepClone(obj[i], visited, detach)
+      }
+    }
+    return arrayClone as unknown as T
+  }
+
+  const prototype = Object.getPrototypeOf(obj)
+  if (prototype === Object.prototype || prototype === null) {
+    const clone = {} as Record<string | symbol, unknown>
+    visited.set(obj as object, clone)
+    const keys = Object.keys(obj)
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!
+      defineDataProperty(
+        clone,
+        key,
+        deepClone((obj as Record<string, unknown>)[key], visited, detach),
+      )
+    }
+    const symbols = Object.getOwnPropertySymbols(obj)
+    for (let i = 0; i < symbols.length; i++) {
+      const sym = symbols[i]!
+      defineDataProperty(
+        clone,
+        sym,
+        deepClone((obj as Record<symbol, unknown>)[sym], visited, detach),
+      )
+    }
+    return clone as T
+  }
+
   if (obj instanceof Date) {
     const clone = new Date(obj.getTime())
     visited.set(obj, clone)
@@ -225,15 +262,6 @@ function deepClone<T extends unknown>(
     const clone = new URL(obj.href)
     visited.set(obj, clone)
     return clone as T
-  }
-
-  if (Array.isArray(obj)) {
-    const arrayClone = new Array<unknown>(obj.length)
-    visited.set(obj as object, arrayClone)
-    obj.forEach((item, index) => {
-      arrayClone[index] = deepClone(item, visited, detach)
-    })
-    return arrayClone as unknown as T
   }
 
   const tag = Object.prototype.toString.call(obj)
@@ -374,6 +402,23 @@ function draftValuesEqual(
  * @param parent Optional parent information
  * @returns An object containing the proxy and a function to get the changes
  */
+function shallowCopyPlainRoot<T extends object>(target: T): T | undefined {
+  const proto = Object.getPrototypeOf(target)
+  if (proto !== Object.prototype && proto !== null) return undefined
+  if (Object.getOwnPropertySymbols(target).length > 0) return undefined
+  const copy = {} as Record<string, unknown>
+  const keys = Object.keys(target)
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!
+    const desc = Object.getOwnPropertyDescriptor(target, key)
+    if (!desc || desc.get || desc.set || !desc.configurable || !desc.writable) {
+      return undefined
+    }
+    defineDataProperty(copy, key, desc.value)
+  }
+  return copy as T
+}
+
 export function createChangeProxy<
   T extends Record<string | symbol, any | undefined>,
 >(
@@ -410,11 +455,13 @@ export function createChangeProxy<
   // retain normal references during the callback; the result is detached below.
   const valueCopies =
     parent?.tracker.valueCopies ?? new WeakMap<object, unknown>()
+  const shallowRoot = !parent ? shallowCopyPlainRoot(target) : undefined
+  let needsDeepCopy = shallowRoot !== undefined
   const changeTracker: ChangeTracker<T> = {
     valueCopies,
     copy_: parent
       ? ((valueCopies.get(target) ?? target) as T)
-      : deepClone(target, valueCopies),
+      : (shallowRoot ?? deepClone(target, valueCopies)),
     // The root target is the stored row, which the draft never writes, so it
     // is its own baseline. A nested target is a draft copy that writes reach.
     originalObject: parent ? deepClone(target) : target,
@@ -422,6 +469,20 @@ export function createChangeProxy<
     assigned_: Object.create(null),
     parent,
     target, // Store reference to the target object
+  }
+
+  // Materialize the deep copy lazily on the first trap that could expose an
+  // existing nested object, preserving shared-reference aliasing and isolation.
+  function ensureDeepCopy() {
+    if (!needsDeepCopy) return
+    needsDeepCopy = false
+    const cloned = deepClone(target, valueCopies) as Record<string, unknown>
+    const copy = changeTracker.copy_ as Record<string, unknown>
+    for (const key of Object.keys(cloned)) {
+      if (!Object.hasOwn(changeTracker.assigned_, key)) {
+        defineDataProperty(copy, key, cloned[key])
+      }
+    }
   }
 
   // Mark this object and all its ancestors as modified
@@ -538,7 +599,11 @@ export function createChangeProxy<
 
   const proxy = new Proxy(changeTracker.copy_, {
     get(ptarget, prop, receiver) {
-      const value = changeTracker.copy_[prop as keyof T]
+      let value = changeTracker.copy_[prop as keyof T]
+      if (needsDeepCopy && value !== null && typeof value === `object`) {
+        ensureDeepCopy()
+        value = changeTracker.copy_[prop as keyof T]
+      }
 
       // If it's a getter, return the value directly
       const desc = Object.getOwnPropertyDescriptor(ptarget, prop)
@@ -700,6 +765,7 @@ export function createChangeProxy<
     },
 
     defineProperty(ptarget, prop, descriptor) {
+      if (needsDeepCopy) ensureDeepCopy()
       // Forward the defineProperty to the target to maintain Proxy invariants
       // This allows Object.seal() and Object.freeze() to work on the proxy
       const result = Reflect.defineProperty(ptarget, prop, descriptor)
@@ -715,11 +781,13 @@ export function createChangeProxy<
     },
 
     getOwnPropertyDescriptor(ptarget, prop) {
+      if (needsDeepCopy) ensureDeepCopy()
       // Forward to target to maintain Proxy invariants for seal/freeze
       return Reflect.getOwnPropertyDescriptor(ptarget, prop)
     },
 
     preventExtensions(ptarget) {
+      if (needsDeepCopy) ensureDeepCopy()
       // Forward to target to allow Object.seal() and Object.preventExtensions()
       return Reflect.preventExtensions(ptarget)
     },
@@ -793,11 +861,13 @@ export function createChangeProxy<
       }
 
       const result: Record<string, any | undefined> = {}
-      const mayHaveChangedAliases = Object.keys(changeTracker.assigned_).some(
-        (key) =>
-          typeof changeTracker.copy_[key] === `object` ||
-          typeof changeTracker.originalObject[key] === `object`,
-      )
+      const mayHaveChangedAliases =
+        !needsDeepCopy &&
+        Object.keys(changeTracker.assigned_).some(
+          (key) =>
+            typeof changeTracker.copy_[key] === `object` ||
+            typeof changeTracker.originalObject[key] === `object`,
+        )
       const pairedRoots = new Map<object, object>([
         [changeTracker.copy_, changeTracker.originalObject],
       ])

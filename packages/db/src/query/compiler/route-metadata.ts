@@ -14,17 +14,18 @@ export type RowMetadata = Partial<
 >
 
 export const INCLUDES_ROUTING = Symbol(`includesRouting`)
-const INTERNAL_ROUTE_KEYS = new Set<PropertyKey>([
+const INTERNAL_ROUTE_KEYS_LIST: ReadonlyArray<PropertyKey> = [
   ROUTE_METADATA,
   INCLUDES_PUBLIC_KEY,
   SOURCE_METADATA,
   ROW_METADATA,
   SOURCE_ROUTING,
-])
-const INTERNAL_CALLBACK_KEYS = new Set<PropertyKey>([
-  ...INTERNAL_ROUTE_KEYS,
+]
+const INTERNAL_CALLBACK_KEYS_LIST: ReadonlyArray<PropertyKey> = [
+  ...INTERNAL_ROUTE_KEYS_LIST,
   INCLUDES_ROUTING,
-])
+]
+const INTERNAL_ROUTE_KEYS = new Set<PropertyKey>(INTERNAL_ROUTE_KEYS_LIST)
 
 type RoutedResult = {
   [ROUTED_SCALAR_VALUE]: unknown
@@ -65,26 +66,22 @@ export function attachRouteMetadata<T extends object>(
 }
 
 export function getRouteMetadata(value: unknown): RouteMetadata | undefined {
-  if (
-    value == null ||
-    typeof value !== `object` ||
-    !(ROUTE_METADATA in value)
-  ) {
+  if (value == null || typeof value !== `object`) {
     return undefined
   }
-  return (value as { [ROUTE_METADATA]: RouteMetadata })[ROUTE_METADATA]
+  return (value as { [ROUTE_METADATA]?: RouteMetadata })[ROUTE_METADATA]
 }
 
 export function getNamespacedRouteMetadata(
   row: unknown,
   source: string,
 ): RouteMetadata | undefined {
-  return (
-    getRouteMetadata(row) ??
-    (row != null && typeof row === `object`
-      ? getRouteMetadata((row as Record<string, unknown>)[source])
-      : undefined)
-  )
+  if (row == null || typeof row !== `object`) return undefined
+  const direct = (row as { [ROUTE_METADATA]?: RouteMetadata })[ROUTE_METADATA]
+  if (direct !== undefined) return direct
+  const sourceRow = (row as Record<string, unknown>)[source]
+  if (sourceRow == null || typeof sourceRow !== `object`) return undefined
+  return (sourceRow as { [ROUTE_METADATA]?: RouteMetadata })[ROUTE_METADATA]
 }
 
 export function attachRouteMetadataToResult(
@@ -210,29 +207,30 @@ export function restoreInternalRouteMetadata(
 
 /** Remove private route state from a known result root. */
 export function stripInternalRouteMetadata(value: unknown): unknown {
-  return stripInternalMetadata(value, INTERNAL_ROUTE_KEYS)
+  return stripInternalMetadata(value, INTERNAL_ROUTE_KEYS_LIST)
 }
 
 /** Remove compiler-owned keys before invoking user code, at the known scope. */
 export function stripInternalCallbackMetadata(value: unknown): unknown {
-  return stripInternalMetadata(value, INTERNAL_CALLBACK_KEYS)
+  return stripInternalMetadata(value, INTERNAL_CALLBACK_KEYS_LIST)
 }
 
 function stripInternalMetadata(
   value: unknown,
-  keys: ReadonlySet<PropertyKey>,
+  keys: ReadonlyArray<PropertyKey>,
 ): unknown {
   if (!isPublicContainer(value)) return value
-  for (const key of keys)
-    if (Object.hasOwn(value, key)) {
+  for (let i = 0; i < keys.length; i++) {
+    if (Object.hasOwn(value, keys[i]!)) {
       const properties: Record<PropertyKey, PropertyDescriptor> =
         Object.getOwnPropertyDescriptors(value)
-      for (const omitted of keys) delete properties[omitted]
+      for (let j = 0; j < keys.length; j++) delete properties[keys[j]!]
       return Object.defineProperties(
         createPublicContainerShell(value),
         properties,
       )
     }
+  }
   return value
 }
 

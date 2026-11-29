@@ -6,9 +6,14 @@ import { codedMessage, devBuild } from '../error-message.js'
 import {
   BaseIndex,
   builtInIndexResolverNames,
+  emptyKeyCollection,
   warnRemovalFailure,
 } from './base-index.js'
-import type { IndexComparisonOptions, IndexOperation } from './base-index.js'
+import type {
+  IndexComparisonOptions,
+  IndexOperation,
+  ReadonlyKeyCollection,
+} from './base-index.js'
 
 export type BTreeIndexOptions = IndexComparisonOptions
 export interface RangeQueryOptions {
@@ -167,6 +172,16 @@ export class BTreeIndex<
     return new Set(this.exactBucketKeys(value))
   }
 
+  exactBucket(value: any): ReadonlyKeyCollection<TKey> {
+    const exact = normalizeValue(value)
+    const group = this.valueMap.get(exact)
+    if (!group) return emptyKeyCollection<TKey>()
+    return (
+      (group.buckets ? group.buckets.get(exact) : group.keys) ??
+      emptyKeyCollection<TKey>()
+    )
+  }
+
   protected exactBucketKeys(value: any): Iterable<TKey> | undefined {
     const exact = normalizeValue(value)
     const group = this.valueMap.get(exact)
@@ -208,11 +223,17 @@ export class BTreeIndex<
       ? this.orderedEntries.nextLowerPair(from)
       : this.orderedEntries.nextHigherPair(from)
     while (pair && result.length < n) {
-      for (const key of [...pair[1].keys.keys()].sort(
-        reversed ? compareKeysReversed : compareKeys,
-      )) {
+      const groupKeys = pair[1].keys
+      if (groupKeys.size === 1) {
+        const key = pair[1].representativeKey
         if (filterFn?.(key) ?? true) result.push(key)
-        if (result.length >= n) break
+      } else {
+        for (const key of [...groupKeys.keys()].sort(
+          reversed ? compareKeysReversed : compareKeys,
+        )) {
+          if (filterFn?.(key) ?? true) result.push(key)
+          if (result.length >= n) break
+        }
       }
       if (result.length >= n) break
       pair = reversed

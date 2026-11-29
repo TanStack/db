@@ -35,7 +35,10 @@
 
 import { MultiSet } from './multiset.js'
 import { hash } from './hashing/index.js'
+import { equalHashValues } from './hashing/hash.js'
 import type { Hash } from './hashing/index.js'
+
+const VALUE_MAP_HASH_THRESHOLD = 8
 
 // We use a symbol to represent the absence of a prefix, unprefixed values a stored
 // against this key.
@@ -81,7 +84,7 @@ class PrefixMap<TValue, TPrefix> extends Map<
       if (
         currentValue === value ||
         (prefixIdentity && prefix !== NO_PREFIX) ||
-        hash(currentValue) === hash(value)
+        equalHashValues(currentValue, value)
       ) {
         // Same value, update multiplicity
         const newMultiplicity = currentMultiplicity + multiplicity
@@ -92,10 +95,10 @@ class PrefixMap<TValue, TPrefix> extends Map<
         }
       } else {
         // Different suffixes, need to create ValueMap
-        const valueMap = new ValueMap<TValue>()
-        valueMap.set(hash(currentValue), valueMapOrSingleValue)
-        valueMap.set(hash(value), [value, multiplicity])
-        this.set(prefix, valueMap)
+        this.set(
+          prefix,
+          new ValueMap<TValue>(valueMapOrSingleValue, [value, multiplicity]),
+        )
       }
     } else if (valueMapOrSingleValue === undefined) {
       // No existing value for this prefix
@@ -112,33 +115,85 @@ class PrefixMap<TValue, TPrefix> extends Map<
   }
 }
 
-// Third level map type for the index, stores single values or value maps against a hash.
-class ValueMap<TValue> extends Map<Hash, [TValue, number]> {
-  /**
-   * Add a value to the ValueMap. Returns true if the map becomes empty after the operation.
-   * @param value - The full value to store
-   * @param multiplicity - The multiplicity to add
-   * @param hashKey - Optional hash key to use instead of hashing the full value (used when in PrefixMap context)
-   */
+// Third level container for multiple values sharing a (key, prefix). Starts as
+// a small linear list compared via equalHashValues so 2-entry update deltas
+// avoid structural hashing; promotes to a hash Map once a bucket grows.
+class ValueMap<TValue> {
+  #entries: Array<[TValue, number]> | null
+  #hashed: Map<Hash, [TValue, number]> | null = null
+
+  constructor(first: [TValue, number], second: [TValue, number]) {
+    this.#entries = [first, second]
+  }
+
   addValue(value: TValue, multiplicity: number): boolean {
-    if (multiplicity === 0) return this.size === 0
-
-    const key = hash(value)
-    const currentValue = this.get(key)
-
-    if (currentValue) {
-      const [, currentMultiplicity] = currentValue
-      const newMultiplicity = currentMultiplicity + multiplicity
-      if (newMultiplicity === 0) {
-        this.delete(key)
-      } else {
-        this.set(key, [value, newMultiplicity])
-      }
-    } else {
-      this.set(key, [value, multiplicity])
+    if (multiplicity === 0) {
+      return this.#entries
+        ? this.#entries.length === 0
+        : this.#hashed!.size === 0
     }
 
-    return this.size === 0
+    const entries = this.#entries
+    if (entries !== null) {
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!
+        if (equalHashValues(entry[0], value)) {
+          const newMultiplicity = entry[1] + multiplicity
+          if (newMultiplicity === 0) {
+            entries.splice(i, 1)
+          } else {
+            entries[i] = [value, newMultiplicity]
+          }
+          return entries.length === 0
+        }
+      }
+      if (entries.length < VALUE_MAP_HASH_THRESHOLD) {
+        entries.push([value, multiplicity])
+        return false
+      }
+      const hashed = new Map<Hash, [TValue, number]>()
+      this.#entries = null
+      this.#hashed = hashed
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!
+        this.#addToHashed(hashed, entry[0], entry[1])
+      }
+      return this.#addToHashed(hashed, value, multiplicity)
+    }
+
+    return this.#addToHashed(this.#hashed!, value, multiplicity)
+  }
+
+  #addToHashed(
+    hashed: Map<Hash, [TValue, number]>,
+    value: TValue,
+    multiplicity: number,
+  ): boolean {
+    const key = hash(value)
+    const currentValue = hashed.get(key)
+
+    if (currentValue) {
+      const newMultiplicity = currentValue[1] + multiplicity
+      if (newMultiplicity === 0) {
+        hashed.delete(key)
+      } else {
+        hashed.set(key, [value, newMultiplicity])
+      }
+    } else {
+      hashed.set(key, [value, multiplicity])
+    }
+
+    return hashed.size === 0
+  }
+
+  toArray(): Array<[TValue, number]> {
+    return this.#entries !== null
+      ? this.#entries.slice()
+      : [...this.#hashed!.values()]
+  }
+
+  values(): Iterable<[TValue, number]> {
+    return this.#entries !== null ? this.#entries : this.#hashed!.values()
   }
 }
 
@@ -266,8 +321,7 @@ export class Index<TKey, TValue, TPrefix = any> {
     const mapOrSingleValue = this.#inner.get(key)
     if (mapOrSingleValue === undefined) return []
     if (isSingleValue(mapOrSingleValue)) return [mapOrSingleValue]
-    if (mapOrSingleValue instanceof ValueMap)
-      return [...mapOrSingleValue.values()]
+    if (mapOrSingleValue instanceof ValueMap) return mapOrSingleValue.toArray()
     const result: Array<[TValue, number]> = []
     for (const singleValueOrValueMap of mapOrSingleValue.values()) {
       if (isSingleValue(singleValueOrValueMap))
@@ -433,7 +487,7 @@ export class Index<TKey, TValue, TPrefix = any> {
     if (
       isSamePrefix(currentPrefix, newPrefix) &&
       ((this.#prefixIdentity && newPrefix !== NO_PREFIX) ||
-        hash(currentValue) === hash(newValue))
+        equalHashValues(currentValue, newValue))
     ) {
       const newMultiplicity = currentMultiplicity + multiplicity
       if (newMultiplicity === 0) {
@@ -447,20 +501,20 @@ export class Index<TKey, TValue, TPrefix = any> {
     // Different values - choose appropriate map type
     if (currentPrefix === NO_PREFIX && newPrefix === NO_PREFIX) {
       // Both have NO_PREFIX, use ValueMap directly
-      const valueMap = new ValueMap<TValue>()
-      valueMap.set(hash(currentValue), currentSingleValue)
-      valueMap.set(hash(newValue), [newValue, multiplicity])
-      this.#inner.set(key, valueMap)
+      this.#inner.set(
+        key,
+        new ValueMap<TValue>(currentSingleValue, [newValue, multiplicity]),
+      )
     } else {
       // At least one has a prefix, use PrefixMap
       const prefixMap = new PrefixMap<TValue, TPrefix>()
 
       if (isSamePrefix(currentPrefix, newPrefix)) {
         // Same prefix, different suffixes - need ValueMap within PrefixMap
-        const valueMap = new ValueMap<TValue>()
-        valueMap.set(hash(currentValue), currentSingleValue)
-        valueMap.set(hash(newValue), [newValue, multiplicity])
-        prefixMap.set(currentPrefix, valueMap)
+        prefixMap.set(
+          currentPrefix,
+          new ValueMap<TValue>(currentSingleValue, [newValue, multiplicity]),
+        )
       } else {
         // Different prefixes - store as separate single values
         prefixMap.set(currentPrefix, currentSingleValue)

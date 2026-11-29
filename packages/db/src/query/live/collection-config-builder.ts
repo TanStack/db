@@ -1733,9 +1733,9 @@ function hasOrderOnlyMove<T>(
     const isUpdate = changes.inserts > 0 && changes.deletes > 0
     if (
       isUpdate &&
+      changes.orderByIndex !== changes.previousOrderByIndex &&
       changes.previousValue !== undefined &&
-      deepEquals(changes.previousValue, changes.value) &&
-      changes.orderByIndex !== changes.previousOrderByIndex
+      deepEquals(changes.previousValue, changes.value)
     ) {
       return true
     }

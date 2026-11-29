@@ -1,6 +1,10 @@
 import { UnaryOperator } from '../graph.js'
 import { unaryOperator } from '../unary-operator.js'
-import { TopKState, topKBatch } from './topKState.js'
+import {
+  TopKState,
+  createExtractedKeyCompare,
+  topKBatch,
+} from './topKState.js'
 import { createKeyedComparator } from './topKArray.js'
 import type { IndexedValue } from './topKArray.js'
 import type {
@@ -16,6 +20,10 @@ export interface TopKWithFractionalIndexOptions {
   setWindowFn?: (
     windowFn: (options: { offset?: number; limit?: number }) => void,
   ) => void
+  /** @internal Pre-extract sort keys once per element when ordering by an expression. */
+  valueExtractor?: (value: any) => unknown
+  /** @internal Comparator for pre-extracted sort keys. */
+  valueComparator?: (a: any, b: any) => number
 }
 
 /**
@@ -49,6 +57,12 @@ export class TopKWithFractionalIndexOperator<
       options.offset ?? 0,
       options.limit ?? Infinity,
       createKeyedComparator(comparator),
+      options.valueExtractor && options.valueComparator
+        ? createExtractedKeyCompare(
+            options.valueExtractor,
+            options.valueComparator,
+          )
+        : undefined,
     )
     options.setSizeCallback?.((counts) =>
       counts
@@ -74,11 +88,7 @@ export class TopKWithFractionalIndexOperator<
 
   run(): void {
     const result: Array<[[K, IndexedValue<T>], number]> = []
-    for (const [[key, value], multiplicity] of topKBatch(
-      this.inputMessages(),
-    )) {
-      this.processElement(key, value, multiplicity, result)
-    }
+    this.#state.processBatch(topKBatch(this.inputMessages()), result)
 
     if (result.length > 0) {
       this.output.sendData(result)

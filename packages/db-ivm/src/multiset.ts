@@ -30,25 +30,41 @@ export class MultiSet<T> {
    * Apply a function to all records in the collection.
    */
   map<U>(f: (data: T) => U): MultiSet<U> {
-    return new MultiSet(
-      this.#inner.map(([data, multiplicity]) => [f(data), multiplicity]),
-    )
+    const inner = this.#inner
+    const len = inner.length
+    const out = new Array<[U, number]>(len)
+    for (let i = 0; i < len; i++) {
+      const entry = inner[i]!
+      out[i] = [f(entry[0]), entry[1]]
+    }
+    return new MultiSet(out)
   }
 
   /**
    * Filter out records for which a function f(record) evaluates to False.
    */
   filter(f: (data: T) => boolean): MultiSet<T> {
-    return new MultiSet(this.#inner.filter(([data, _]) => f(data)))
+    const inner = this.#inner
+    const out: MultiSetArray<T> = []
+    for (let i = 0; i < inner.length; i++) {
+      const entry = inner[i]!
+      if (f(entry[0])) out.push(entry)
+    }
+    return new MultiSet(out)
   }
 
   /**
    * Negate all multiplicities in the collection.
    */
   negate(): MultiSet<T> {
-    return new MultiSet(
-      this.#inner.map(([data, multiplicity]) => [data, -multiplicity]),
-    )
+    const inner = this.#inner
+    const len = inner.length
+    const out = new Array<[T, number]>(len)
+    for (let i = 0; i < len; i++) {
+      const entry = inner[i]!
+      out[i] = [entry[0], -entry[1]]
+    }
+    return new MultiSet(out)
   }
 
   /**

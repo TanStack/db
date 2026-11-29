@@ -31,13 +31,6 @@ export function orderedWindow<T extends KeyValue<unknown, unknown>, Ve>(
     | undefined,
   topK: OrderedTopK<T>,
 ) {
-  const windowOptions = {
-    limit: options?.limit ?? Infinity,
-    offset: options?.offset ?? 0,
-    setSizeCallback: options?.setSizeCallback,
-    setWindowFn: options?.setWindowFn,
-    groupKeyFn: options?.groupKeyFn,
-  }
   const comparator =
     options?.comparator ??
     ((a, b) => {
@@ -46,6 +39,15 @@ export function orderedWindow<T extends KeyValue<unknown, unknown>, Ve>(
       if (a < b) return -1
       return 1
     })
+  const windowOptions = {
+    limit: options?.limit ?? Infinity,
+    offset: options?.offset ?? 0,
+    setSizeCallback: options?.setSizeCallback,
+    setWindowFn: options?.setWindowFn,
+    groupKeyFn: options?.groupKeyFn,
+    valueExtractor,
+    valueComparator: comparator,
+  }
 
   return (stream: IStreamBuilder<T>): IStreamBuilder<OrderedRow<T>> =>
     stream.pipe(

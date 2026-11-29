@@ -217,6 +217,20 @@ export class SortedMap<TKey extends string | number, TValue> {
   }
 
   /**
+   * Iterates over entries in sorted order without allocating a generator or
+   * entry tuples.
+   */
+  forEachEntry(visit: (key: TKey, value: TValue) => void): void {
+    this.restoreOrder()
+    const keys = this.sortedKeys
+    const map = this.map
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!
+      visit(key, map.get(key)!)
+    }
+  }
+
+  /**
    * Default iterator that returns entries in sorted order
    *
    * @returns An iterator for the map's entries

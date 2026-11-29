@@ -188,6 +188,14 @@ export function createIndexUsageTracker(collection: any): {
     recordFullScan()
     yield* originalEntriesPassing.call(this, prefilter)
   }
+  const originalForEachPassing = state.forEachPassing
+  state.forEachPassing = function (
+    prefilter: (row: object) => boolean,
+    visit: (key: any, value: any) => void,
+  ) {
+    recordFullScan()
+    return originalForEachPassing.call(this, prefilter, visit)
+  }
 
   const restore = () => {
     // Remove the instance getter so the prototype getter applies again
@@ -198,6 +206,7 @@ export function createIndexUsageTracker(collection: any): {
     }
     collection.entries = originalEntries
     state.entriesPassing = originalEntriesPassing
+    state.forEachPassing = originalForEachPassing
   }
 
   return { stats, restore }

@@ -1,9 +1,24 @@
 import { compareHashValues } from '../hashing/hash.js'
+import { compareKeys } from '../utils.js'
 import { TopKArray } from './topKArray.js'
 import type { MultiSet } from '../multiset.js'
-import type { IndexedValue } from './topKArray.js'
+import type { IndexedValue, TopKKeyCompare } from './topKArray.js'
 
 type TopKOutput<K, T> = Array<[[K, IndexedValue<T>], number]>
+
+export function createExtractedKeyCompare<K extends string | number, T>(
+  valueExtractor: (value: T) => unknown,
+  valueComparator: (a: unknown, b: unknown) => number,
+): TopKKeyCompare<[K, T]> {
+  return {
+    extract: ([, value]) => valueExtractor(value),
+    compare: (aKey, bKey, [aRowKey], [bRowKey]) => {
+      const valueComparison = valueComparator(aKey, bKey)
+      if (valueComparison !== 0) return valueComparison
+      return compareKeys(aRowKey, bRowKey)
+    },
+  }
+}
 
 /** Apply a keyed batch's retractions before additions. An outer join can emit
  * a replacement in the opposite order; key multiplicity alone would hide it.
@@ -15,27 +30,63 @@ type TopKOutput<K, T> = Array<[[K, IndexedValue<T>], number]>
  * No state survives the run.
  */
 export function* topKBatch<K, T>(messages: Array<MultiSet<[K, T]>>) {
-  const keyed = new Map<K, Array<[[K, T], number]>>()
+  const keyed = new Map<K, [[K, T], number] | Array<[[K, T], number]>>()
+  let hasNegative = false
   for (const message of messages) {
     for (const [value, weight] of message.getInner()) {
-      const entries = keyed.get(value[0])
-      if (!entries) {
-        keyed.set(value[0], [[value, weight]])
+      const key = value[0]
+      const existing = keyed.get(key)
+      if (existing === undefined) {
+        keyed.set(key, [value, weight])
+        if (weight < 0) hasNegative = true
         continue
       }
+      if (typeof existing[1] === `number`) {
+        const single = existing as [[K, T], number]
+        if (compareHashValues(single[0][1], value[1], true)) {
+          single[1] += weight
+          if (single[1] < 0) hasNegative = true
+        } else {
+          keyed.set(key, [single, [value, weight]])
+          if (weight < 0) hasNegative = true
+        }
+        continue
+      }
+      const entries = existing as Array<[[K, T], number]>
       // Compare only versions of the same key. A per-key scan keeps normal
       // replacements cheap and never merges keys on a hash collision.
       const previous = entries.find(([candidate]) =>
         compareHashValues(candidate[1], value[1], true),
       )
-      if (previous) previous[1] += weight
-      else entries.push([value, weight])
+      if (previous) {
+        previous[1] += weight
+        if (previous[1] < 0) hasNegative = true
+      } else {
+        entries.push([value, weight])
+        if (weight < 0) hasNegative = true
+      }
     }
   }
-  for (const entries of keyed.values())
-    for (const entry of entries) if (entry[1] < 0) yield entry
-  for (const entries of keyed.values())
-    for (const entry of entries) if (entry[1] > 0) yield entry
+  if (hasNegative) {
+    for (const item of keyed.values()) {
+      if (typeof item[1] === `number`) {
+        if (item[1] < 0) yield item as [[K, T], number]
+      } else {
+        for (const entry of item as Array<[[K, T], number]>) {
+          if (entry[1] < 0) yield entry
+        }
+      }
+    }
+  }
+  for (const item of keyed.values()) {
+    if (typeof item[1] === `number`) {
+      if (item[1] > 0) yield item as [[K, T], number]
+    } else {
+      for (const entry of item as Array<[[K, T], number]>) {
+        if (entry[1] > 0) yield entry
+      }
+    }
+  }
 }
 
 /**
@@ -51,6 +102,54 @@ export class TopKState<K extends string | number, T> extends TopKArray<[K, T]> {
     // Installed rows are exactly the keys with positive support. Negative
     // support remains recorded, so an empty map also means an empty array.
     return this.#multiplicities.size === 0
+  }
+
+  /**
+   * Process a consolidated batch (retractions before additions). Batches of
+   * newly positive rows bulk-load or bulk-merge in O(m log m + n) instead of
+   * repeated O(n) array splices.
+   */
+  processBatch(
+    batch: Iterable<[[K, T], number]>,
+    result: TopKOutput<K, T>,
+  ): void {
+    let toInsert: Array<[K, T]> | undefined
+    const flushInserts = () => {
+      if (!toInsert || toInsert.length === 0) return
+      if (super.totalLength === 0) {
+        for (const movedIn of super.bulkLoad(toInsert)) {
+          appendMove(movedIn, result, 1)
+        }
+      } else if (toInsert.length >= 16) {
+        const { moveIns, moveOuts } = super.bulkMerge(toInsert)
+        for (const movedIn of moveIns) appendMove(movedIn, result, 1)
+        for (const movedOut of moveOuts) appendMove(movedOut, result, -1)
+      } else {
+        for (let i = 0; i < toInsert.length; i++) {
+          const changes = super.insert(toInsert[i]!)
+          appendMove(changes.moveIn, result, 1)
+          appendMove(changes.moveOut, result, -1)
+        }
+      }
+      toInsert = undefined
+    }
+
+    for (const [[key, value], multiplicity] of batch) {
+      if (multiplicity === 0) continue
+      if (multiplicity < 0) {
+        flushInserts()
+        this.processElement(key, value, multiplicity, result)
+        continue
+      }
+      const oldMultiplicity = this.#multiplicities.get(key) ?? 0
+      const newMultiplicity = oldMultiplicity + multiplicity
+      if (newMultiplicity === 0) this.#multiplicities.delete(key)
+      else this.#multiplicities.set(key, newMultiplicity)
+      if (oldMultiplicity <= 0 && newMultiplicity > 0) {
+        ;(toInsert ??= []).push([key, value])
+      }
+    }
+    flushInserts()
   }
 
   /**

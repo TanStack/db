@@ -333,12 +333,28 @@ export class CollectionStateManager<
     row: TOutput,
     virtualProps: VirtualRowProps<TKey>,
   ): WithVirtualProps<TOutput, TKey> {
+    return this.enrichWithVirtualPropsValues(
+      row,
+      virtualProps.$hasPendingWrites,
+      virtualProps.$origin,
+      virtualProps.$key,
+      virtualProps.$collectionId,
+    )
+  }
+
+  private enrichWithVirtualPropsValues(
+    row: TOutput,
+    defaultHasPendingWrites: boolean,
+    defaultOrigin: VirtualOrigin,
+    defaultKey: TKey,
+    defaultCollectionId: string,
+  ): WithVirtualProps<TOutput, TKey> {
     const existingRow = row as Partial<WithVirtualProps<TOutput, TKey>>
     const hasPendingWrites =
-      existingRow.$hasPendingWrites ?? virtualProps.$hasPendingWrites
-    const origin = existingRow.$origin ?? virtualProps.$origin
-    const resolvedKey = existingRow.$key ?? virtualProps.$key
-    const collectionId = existingRow.$collectionId ?? virtualProps.$collectionId
+      existingRow.$hasPendingWrites ?? defaultHasPendingWrites
+    const origin = existingRow.$origin ?? defaultOrigin
+    const resolvedKey = existingRow.$key ?? defaultKey
+    const collectionId = existingRow.$collectionId ?? defaultCollectionId
 
     const cached = this.virtualPropsCache.get(resolvedKey)
     if (
@@ -386,9 +402,19 @@ export class CollectionStateManager<
     row: TOutput,
     key: TKey,
   ): WithVirtualProps<TOutput, TKey> {
-    return this.enrichWithVirtualPropsSnapshot(
+    const hasOptimisticChange =
+      !this.isLocalOnly &&
+      (this.optimisticUpserts.has(key) || this.optimisticDeletes.has(key))
+    const origin: VirtualOrigin =
+      this.isLocalOnly || hasOptimisticChange
+        ? `local`
+        : (this.rowOrigins.get(key) ?? `remote`)
+    return this.enrichWithVirtualPropsValues(
       row,
-      this.getVirtualPropsSnapshotForState(key),
+      hasOptimisticChange,
+      origin,
+      key,
+      this.collection.id,
     )
   }
 
@@ -400,12 +426,67 @@ export class CollectionStateManager<
     prefilter: (row: object) => boolean,
   ): IterableIterator<[TKey, WithVirtualProps<TOutput, TKey>]> {
     // Without optimistic state, the visible rows are the synced rows in order.
-    const rows =
-      this.optimisticUpserts.size === 0 && this.optimisticDeletes.size === 0
-        ? this.syncedData
-        : this.entries()
-    for (const [key, row] of rows) {
+    if (this.optimisticUpserts.size === 0 && this.optimisticDeletes.size === 0) {
+      const isLocalOnly = this.isLocalOnly
+      const collectionId = this.collection.id
+      const rowOrigins = this.rowOrigins
+      for (const [key, row] of this.syncedData) {
+        if (prefilter(row)) {
+          const origin: VirtualOrigin = isLocalOnly
+            ? `local`
+            : (rowOrigins.get(key) ?? `remote`)
+          yield [
+            key,
+            this.enrichWithVirtualPropsValues(
+              row,
+              false,
+              origin,
+              key,
+              collectionId,
+            ),
+          ]
+        }
+      }
+      return
+    }
+    for (const [key, row] of this.entries()) {
       if (prefilter(row)) yield [key, this.enrichWithVirtualProps(row, key)]
+    }
+  }
+
+  /**
+   * Visits visible entries whose stored row passes `prefilter`, enriched with
+   * virtual properties, without allocating generator or tuple objects.
+   */
+  public forEachPassing(
+    prefilter: (row: object) => boolean,
+    visit: (key: TKey, value: WithVirtualProps<TOutput, TKey>) => void,
+  ): void {
+    if (this.optimisticUpserts.size === 0 && this.optimisticDeletes.size === 0) {
+      const isLocalOnly = this.isLocalOnly
+      const collectionId = this.collection.id
+      const rowOrigins = this.rowOrigins
+      this.syncedData.forEachEntry((key, row) => {
+        if (prefilter(row)) {
+          const origin: VirtualOrigin = isLocalOnly
+            ? `local`
+            : (rowOrigins.get(key) ?? `remote`)
+          visit(
+            key,
+            this.enrichWithVirtualPropsValues(
+              row,
+              false,
+              origin,
+              key,
+              collectionId,
+            ),
+          )
+        }
+      })
+      return
+    }
+    for (const [key, row] of this.entries()) {
+      if (prefilter(row)) visit(key, this.enrichWithVirtualProps(row, key))
     }
   }
 

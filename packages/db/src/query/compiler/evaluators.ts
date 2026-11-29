@@ -165,13 +165,6 @@ function compileRef(ref: PropRef): CompiledExpression {
   const projectedBindingKey = ref.bindingId
     ? JSON.stringify([ref.bindingId, propertyPath])
     : undefined
-  const projectedParentValue = projectedBindingKey
-    ? (row: NamespacedRow) =>
-        getParentContextProjectedValue(
-          getNamespacedRouteMetadata(row, namespace)?.parentContext,
-          projectedBindingKey,
-        )
-    : undefined
 
   // Handle $selected namespace - references SELECT result fields
   if (namespace === `$selected`) {
@@ -212,28 +205,54 @@ function compileRef(ref: PropRef): CompiledExpression {
   // Pre-compile the property path navigation
   if (propertyPath.length === 0) {
     // Simple table reference
+    if (!projectedBindingKey) {
+      return (namespacedRow) => namespacedRow[tableAlias]
+    }
     return (namespacedRow) => {
-      const projected = projectedParentValue?.(namespacedRow)
-      return projectedParentValue && projected !== PARENT_PROJECTION_NOT_FOUND
-        ? projected
-        : namespacedRow[tableAlias]
+      const route = getNamespacedRouteMetadata(namespacedRow, tableAlias)
+      if (route !== undefined) {
+        const projected = getParentContextProjectedValue(
+          route.parentContext,
+          projectedBindingKey,
+        )
+        if (projected !== PARENT_PROJECTION_NOT_FOUND) return projected
+      }
+      return namespacedRow[tableAlias]
     }
   } else if (propertyPath.length === 1) {
     // Single property access - most common case
     const prop = propertyPath[0]!
+    if (!projectedBindingKey) {
+      return (namespacedRow) => {
+        const tableData = namespacedRow[tableAlias]
+        return tableData?.[prop]
+      }
+    }
     return (namespacedRow) => {
-      const projected = projectedParentValue?.(namespacedRow)
-      if (projectedParentValue && projected !== PARENT_PROJECTION_NOT_FOUND)
-        return projected
+      const route = getNamespacedRouteMetadata(namespacedRow, tableAlias)
+      if (route !== undefined) {
+        const projected = getParentContextProjectedValue(
+          route.parentContext,
+          projectedBindingKey,
+        )
+        if (projected !== PARENT_PROJECTION_NOT_FOUND) return projected
+      }
       const tableData = namespacedRow[tableAlias]
       return tableData?.[prop]
     }
   } else {
     // Multiple property navigation
     return (namespacedRow) => {
-      const projected = projectedParentValue?.(namespacedRow)
-      if (projectedParentValue && projected !== PARENT_PROJECTION_NOT_FOUND)
-        return projected
+      if (projectedBindingKey) {
+        const route = getNamespacedRouteMetadata(namespacedRow, tableAlias)
+        if (route !== undefined) {
+          const projected = getParentContextProjectedValue(
+            route.parentContext,
+            projectedBindingKey,
+          )
+          if (projected !== PARENT_PROJECTION_NOT_FOUND) return projected
+        }
+      }
       const tableData = namespacedRow[tableAlias]
       if (tableData === undefined) {
         return undefined
@@ -256,6 +275,11 @@ function compileRef(ref: PropRef): CompiledExpression {
  */
 function compileSingleRowRef(ref: PropRef): CompiledSingleRowExpression {
   const propertyPath = getPropRefPropertyPath(ref)
+
+  if (propertyPath.length === 1) {
+    const prop = propertyPath[0]!
+    return (item) => (item == null ? item : item[prop])
+  }
 
   // This function works for all path lengths including empty path
   return (item) => {
@@ -292,11 +316,13 @@ function compileFunction(func: Func, isSingleRow: boolean): (data: any) => any {
         // Same-type strings and booleans need no normalization; this is the
         // hot path for predicate scans and change filtering.
         const typeA = typeof rawA
-        if (
-          typeA === typeof rawB &&
-          (typeA === `string` || typeA === `boolean`)
-        ) {
-          return rawA === rawB
+        if (typeA === typeof rawB) {
+          if (typeA === `string` || typeA === `boolean`) {
+            return rawA === rawB
+          }
+          if (typeA === `number`) {
+            return rawA === rawB || (rawA !== rawA && rawB !== rawB)
+          }
         }
         const a = normalizeEqualityOperand(rawA)
         const b = normalizeEqualityOperand(rawB)

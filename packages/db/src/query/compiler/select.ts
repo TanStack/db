@@ -23,14 +23,21 @@ type SelectOp =
       targetPath: Array<string>
       source: (row: NamespacedRow) => any
     }
-  | { kind: `field`; alias: string; compiled: (row: NamespacedRow) => any }
-  | { kind: `object`; targetPath: Array<string> }
+  | {
+      kind: `field`
+      targetPath: Array<string>
+      key: string
+      compiled: (row: NamespacedRow) => any
+    }
+  | { kind: `object`; targetPath: Array<string>; parentPath: Array<string>; key: string }
 
 /**
  * Unwraps any Value expressions
  */
 function unwrapVal(input: any): any {
-  if (input instanceof ValClass) return input.value
+  if (input !== null && typeof input === `object` && input instanceof ValClass) {
+    return input.value
+  }
   return input
 }
 
@@ -110,7 +117,6 @@ function processMerge(
   selectResults: Record<string, any>,
   owned: WeakSet<object>,
 ): void {
-  assertSafeAliasSegments(op.targetPath)
   const value = op.source(namespacedRow)
   if (value && typeof value === `object`) {
     mergeSourceFields(
@@ -129,15 +135,11 @@ function processNonMergeOp(
   selectResults: Record<string, any>,
   owned: WeakSet<object>,
 ): void {
-  // Support nested alias paths like "meta.author.name"
-  const path = op.alias.split(`.`)
-  assertSafeAliasSegments(path)
-  const target = ownedDestination(selectResults, path.slice(0, -1), owned)
-  defineSelectField(
-    target,
-    path[path.length - 1]!,
-    unwrapVal(op.compiled(namespacedRow)),
-  )
+  const target =
+    op.targetPath.length === 0
+      ? selectResults
+      : ownedDestination(selectResults, op.targetPath, owned)
+  defineSelectField(target, op.key, unwrapVal(op.compiled(namespacedRow)))
 }
 
 function evaluateSelectObject(
@@ -152,41 +154,46 @@ function evaluateSelectObject(
     } else if (op.kind === `field`) {
       processNonMergeOp(op, namespacedRow, selectResults, owned)
     } else {
-      assertSafeAliasSegments(op.targetPath)
-      const target = ownedDestination(
-        selectResults,
-        op.targetPath.slice(0, -1),
-        owned,
-      )
+      const target =
+        op.parentPath.length === 0
+          ? selectResults
+          : ownedDestination(selectResults, op.parentPath, owned)
       const destination = {}
       owned.add(destination)
-      defineSelectField(
-        target,
-        op.targetPath[op.targetPath.length - 1]!,
-        destination,
-      )
+      defineSelectField(target, op.key, destination)
     }
   }
   return selectResults
 }
 
-/**
- * Processes a single row to generate select results
- */
-function processRow(
-  [key, namespacedRow]: [unknown, NamespacedRow],
+function buildSelectEvaluator(
   ops: Array<SelectOp>,
-): [unknown, typeof namespacedRow & { $selected: any }] {
-  const selectResults = evaluateSelectObject(namespacedRow, ops)
-
-  // Return the namespaced row with $selected added
-  return [
-    key,
-    {
-      ...namespacedRow,
-      $selected: selectResults,
-    },
-  ] as [unknown, typeof namespacedRow & { $selected: typeof selectResults }]
+): (namespacedRow: NamespacedRow) => Record<string, unknown> {
+  let isFlat = true
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i]!
+    if (op.kind !== `field` || op.targetPath.length !== 0) {
+      isFlat = false
+      break
+    }
+  }
+  if (isFlat) {
+    const fields = ops as Array<Extract<SelectOp, { kind: `field` }>>
+    const len = fields.length
+    return (namespacedRow) => {
+      const selectResults: Record<string, unknown> = {}
+      for (let i = 0; i < len; i++) {
+        const op = fields[i]!
+        const raw = op.compiled(namespacedRow)
+        selectResults[op.key] =
+          raw !== null && typeof raw === `object` && raw instanceof ValClass
+            ? raw.value
+            : raw
+      }
+      return selectResults
+    }
+  }
+  return (namespacedRow) => evaluateSelectObject(namespacedRow, ops)
 }
 
 /**
@@ -212,8 +219,17 @@ export function processSelect(
   const ops: Array<SelectOp> = []
 
   addFromObject([], select, ops)
+  const evaluate = buildSelectEvaluator(ops)
 
-  return pipeline.pipe(map((row) => processRow(row, ops)))
+  return pipeline.pipe(
+    map(([key, namespacedRow]) => [
+      key,
+      {
+        ...namespacedRow,
+        $selected: evaluate(namespacedRow),
+      },
+    ]),
+  ) as NamespacedAndKeyedStream
 }
 
 function compileSelectObject(
@@ -222,7 +238,7 @@ function compileSelectObject(
   const ops: Array<SelectOp> = []
   addFromObject([], obj, ops)
 
-  return (row) => evaluateSelectObject(row, ops)
+  return buildSelectEvaluator(ops)
 }
 
 function compileSelectValue(
@@ -337,10 +353,16 @@ function addFromObject(
     }
 
     const expression = value as any
+    const keyParts = key.includes(`.`) ? key.split(`.`) : [key]
+    const fullPath =
+      prefixPath.length === 0 ? keyParts : [...prefixPath, ...keyParts]
+    const parentPath = fullPath.length === 1 ? [] : fullPath.slice(0, -1)
+    const leafKey = fullPath[fullPath.length - 1]!
     if (isConditionalSelectValue(expression)) {
       ops.push({
         kind: `field`,
-        alias: [...prefixPath, key].join(`.`),
+        targetPath: parentPath,
+        key: leafKey,
         compiled: compileConditionalSelect(expression),
       })
       continue
@@ -350,23 +372,29 @@ function addFromObject(
       // Placeholder — field will be set to a child Collection by the output layer
       ops.push({
         kind: `field`,
-        alias: [...prefixPath, key].join(`.`),
+        targetPath: parentPath,
+        key: leafKey,
         compiled: () => null,
       })
       continue
     }
     if (isNestedSelectObject(expression)) {
       // An authored object replaces any value supplied by an earlier spread.
-      const targetPath = [...prefixPath, ...key.split(`.`)]
-      ops.push({ kind: `object`, targetPath })
-      addFromObject(targetPath, expression, ops)
+      ops.push({
+        kind: `object`,
+        targetPath: fullPath,
+        parentPath,
+        key: leafKey,
+      })
+      addFromObject(fullPath, expression, ops)
       continue
     }
 
     if (expression === undefined || !isExpressionLike(expression)) {
       ops.push({
         kind: `field`,
-        alias: [...prefixPath, key].join(`.`),
+        targetPath: parentPath,
+        key: leafKey,
         compiled: () => expression,
       })
       continue
@@ -376,13 +404,15 @@ function addFromObject(
       const val = expression.value
       ops.push({
         kind: `field`,
-        alias: [...prefixPath, key].join(`.`),
+        targetPath: parentPath,
+        key: leafKey,
         compiled: () => val,
       })
     } else {
       ops.push({
         kind: `field`,
-        alias: [...prefixPath, key].join(`.`),
+        targetPath: parentPath,
+        key: leafKey,
         compiled: compileExpression(expression as BasicExpression),
       })
     }

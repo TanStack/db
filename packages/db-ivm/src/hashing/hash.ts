@@ -52,6 +52,60 @@ export function hash(input: any): number {
   return hasher.digest()
 }
 
+function hashBodyKeys(
+  hasher: Hasher,
+  body: object,
+  context: HashContext,
+  checkDenseArray: boolean,
+): void {
+  // String keys in UTF-16 code-unit order, then enumerable symbol keys by
+  // identity. Code-unit order is total; locale collation can rank two
+  // distinct keys as equal and leave their insertion order in the hash.
+  const keys = Object.keys(body)
+  // A dense array with no other keys lists its indices in one order for
+  // every equal array: integer keys come first, so the last key is the
+  // last index. Anything else sorts.
+  const denseArray =
+    checkDenseArray &&
+    Array.isArray(body) &&
+    keys.length === body.length &&
+    (keys.length === 0 || keys[keys.length - 1] === String(body.length - 1))
+  if (!denseArray && keys.length > 1) {
+    let sorted = true
+    for (let i = 1; i < keys.length; i++) {
+      if (keys[i - 1]! > keys[i]!) {
+        sorted = false
+        break
+      }
+    }
+    if (!sorted) keys.sort()
+  }
+  const record = body as Record<PropertyKey, unknown>
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!
+    hasher.update(KEY)
+    hasher.update(key)
+    updateHasher(hasher, record[key], context)
+  }
+  const symbols = Object.getOwnPropertySymbols(body)
+  if (symbols.length > 0) {
+    const enumSymbols = symbols.filter((key) =>
+      Object.prototype.propertyIsEnumerable.call(body, key),
+    )
+    if (enumSymbols.length > 1) {
+      enumSymbols.sort(
+        (left, right) => getSymbolIdentity(left) - getSymbolIdentity(right),
+      )
+    }
+    for (let i = 0; i < enumSymbols.length; i++) {
+      const sym = enumSymbols[i]!
+      hasher.update(KEY)
+      hasher.update(sym)
+      updateHasher(hasher, record[sym], context)
+    }
+  }
+}
+
 function hashObject(input: object, context: HashContext): number {
   if (context.activeObjects.size >= MAX_STRUCTURAL_HASH_DEPTH) {
     throw new RangeError(
@@ -63,40 +117,21 @@ function hashObject(input: object, context: HashContext): number {
 
   let valueHash: number | undefined
   try {
-    const [marker, header, body] = objectParts(input)
+    const proto = Object.getPrototypeOf(input)
     const hasher = new MurmurHashStream()
-    hasher.update(marker.hash)
-    // Header values of a type with a body (array length, RegExp fields)
-    // count toward the work cap; Date, binary, and Temporal headers do not.
-    for (const value of header)
-      if (body) updateHasher(hasher, value, context)
-      else hasher.update(value as string | number)
-    if (body) {
-      // String keys in UTF-16 code-unit order, then enumerable symbol keys by
-      // identity. Code-unit order is total; locale collation can rank two
-      // distinct keys as equal and leave their insertion order in the hash.
-      const keys: Array<string | symbol> = Object.keys(body)
-      // A dense array with no other keys lists its indices in one order for
-      // every equal array: integer keys come first, so the last key is the
-      // last index. Anything else sorts.
-      const denseArray =
-        Array.isArray(body) &&
-        keys.length === body.length &&
-        (keys.length === 0 || keys[keys.length - 1] === String(body.length - 1))
-      if (!denseArray) keys.sort()
-      keys.push(
-        ...Object.getOwnPropertySymbols(body)
-          .filter((key) =>
-            Object.prototype.propertyIsEnumerable.call(body, key),
-          )
-          .sort(
-            (left, right) => getSymbolIdentity(left) - getSymbolIdentity(right),
-          ),
-      )
-      for (const key of keys) {
-        hasher.update(KEY)
-        hasher.update(key)
-        updateHasher(hasher, body[key as keyof typeof body], context)
+    if (proto === Object.prototype || proto === null) {
+      hasher.update(OBJECT_MARKER.hash)
+      hashBodyKeys(hasher, input, context, false)
+    } else {
+      const [marker, header, body] = objectParts(input)
+      hasher.update(marker.hash)
+      // Header values of a type with a body (array length, RegExp fields)
+      // count toward the work cap; Date, binary, and Temporal headers do not.
+      for (const value of header)
+        if (body) updateHasher(hasher, value, context)
+        else hasher.update(value as string | number)
+      if (body) {
+        hashBodyKeys(hasher, body, context, true)
       }
     }
     valueHash = hasher.digest()
@@ -275,6 +310,77 @@ export function compareHashValues(
   // body, after their markers and headers match.
   const peers = compared?.get(a)
   if (peers?.has(b)) return true
+  const protoA = Object.getPrototypeOf(a)
+  const protoB = Object.getPrototypeOf(b)
+  if (
+    (protoA === Object.prototype || protoA === null) &&
+    (protoB === Object.prototype || protoB === null)
+  ) {
+    if (peers) peers.add(b)
+    else (compared ??= new Map()).set(a, new Set([b]))
+    const aKeys = Object.keys(a)
+    const bKeys = Object.keys(b)
+    if (aKeys.length !== bKeys.length) return false
+    const aRec = a as Record<PropertyKey, unknown>
+    const bRec = b as Record<PropertyKey, unknown>
+    for (let i = 0; i < aKeys.length; i++) {
+      const key = aKeys[i]!
+      if (
+        !Object.prototype.propertyIsEnumerable.call(b, key) ||
+        !compareHashValues(aRec[key], bRec[key], signedZero, compared)
+      ) {
+        return false
+      }
+    }
+    const aSyms = Object.getOwnPropertySymbols(a)
+    const bSyms = Object.getOwnPropertySymbols(b)
+    if (aSyms.length > 0 || bSyms.length > 0) {
+      let aEnumCount = 0
+      for (let i = 0; i < aSyms.length; i++) {
+        const sym = aSyms[i]!
+        if (!Object.prototype.propertyIsEnumerable.call(a, sym)) continue
+        aEnumCount++
+        if (
+          !Object.prototype.propertyIsEnumerable.call(b, sym) ||
+          !compareHashValues(aRec[sym], bRec[sym], signedZero, compared)
+        ) {
+          return false
+        }
+      }
+      let bEnumCount = 0
+      for (let i = 0; i < bSyms.length; i++) {
+        if (Object.prototype.propertyIsEnumerable.call(b, bSyms[i]!))
+          bEnumCount++
+      }
+      if (aEnumCount !== bEnumCount) return false
+    }
+    return true
+  }
+  if (protoA === Array.prototype && protoB === Array.prototype) {
+    const aArr = a as Array<unknown>
+    const bArr = b as Array<unknown>
+    const len = aArr.length
+    const aKeys = Object.keys(aArr)
+    const bKeys = Object.keys(bArr)
+    if (
+      aKeys.length === len &&
+      bKeys.length === len &&
+      (len === 0 ||
+        (aKeys[len - 1] === String(len - 1) &&
+          bKeys[len - 1] === String(len - 1))) &&
+      Object.getOwnPropertySymbols(aArr).length === 0 &&
+      Object.getOwnPropertySymbols(bArr).length === 0
+    ) {
+      if (peers) peers.add(b)
+      else (compared ??= new Map()).set(a, new Set([b]))
+      for (let i = 0; i < len; i++) {
+        if (!compareHashValues(aArr[i], bArr[i], signedZero, compared)) {
+          return false
+        }
+      }
+      return true
+    }
+  }
   const [aMarker, aHeader, aBody] = objectParts(a)
   const [bMarker, bHeader, bBody] = objectParts(b)
   if (

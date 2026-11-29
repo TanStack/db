@@ -20,7 +20,11 @@ import { ReverseIndex } from '../indexes/reverse-index.js'
 import { hasVirtualPropPath } from '../virtual-props.js'
 import { makeComparator } from './comparison.js'
 import type { CompareOptions } from '../query/builder/types.js'
-import type { IndexOperation, IndexReader } from '../indexes/base-index.js'
+import type {
+  IndexOperation,
+  IndexReader,
+  ReadonlyKeyCollection,
+} from '../indexes/base-index.js'
 import type { BasicExpression } from '../query/ir.js'
 import type { CollectionLike } from '../types.js'
 
@@ -86,24 +90,39 @@ export function findIndexForField<TKey extends string | number>(
   return undefined
 }
 
+function intersectReadonlyCollections<T>(
+  sets: Array<ReadonlyKeyCollection<T>>,
+): Set<T> {
+  if (sets.length === 0) return new Set()
+  if (sets.length === 1) return new Set(sets[0]!.keys())
+
+  let minIndex = 0
+  let minSize = sets[0]!.size
+  for (let i = 1; i < sets.length; i++) {
+    const size = sets[i]!.size
+    if (size < minSize) {
+      minSize = size
+      minIndex = i
+    }
+  }
+  const result = new Set<T>()
+  if (minSize === 0) return result
+
+  const smallest = sets[minIndex]!
+  outer: for (const item of smallest.keys()) {
+    for (let i = 0; i < sets.length; i++) {
+      if (i !== minIndex && !sets[i]!.has(item)) continue outer
+    }
+    result.add(item)
+  }
+  return result
+}
+
 /**
  * Intersects multiple sets (AND logic)
  */
 export function intersectSets<T>(sets: Array<Set<T>>): Set<T> {
-  if (sets.length === 0) return new Set()
-  if (sets.length === 1) return new Set(sets[0])
-
-  let result = new Set(sets[0])
-  for (let i = 1; i < sets.length; i++) {
-    const newResult = new Set<T>()
-    for (const item of result) {
-      if (sets[i]!.has(item)) {
-        newResult.add(item)
-      }
-    }
-    result = newResult
-  }
-  return result
+  return intersectReadonlyCollections(sets)
 }
 
 /**
@@ -209,6 +228,12 @@ function canRangeOptimize(
   )
 }
 
+interface ReadonlyOptimizationResult<TKey> {
+  canOptimize: boolean
+  matchingKeys: ReadonlyKeyCollection<TKey>
+  isExact: boolean
+}
+
 /**
  * Optimizes a query expression using available indexes to find matching keys
  */
@@ -229,6 +254,15 @@ function optimizeQueryRecursive<T extends object, TKey extends string | number>(
   expression: BasicExpression,
   collection: CollectionLike<T, TKey>,
 ): OptimizationResult<TKey> {
+  const result = optimizeQueryReadonly(expression, collection, false)
+  return result as OptimizationResult<TKey>
+}
+
+function optimizeQueryReadonly<T extends object, TKey extends string | number>(
+  expression: BasicExpression,
+  collection: CollectionLike<T, TKey>,
+  allowReadonly: boolean,
+): ReadonlyOptimizationResult<TKey> {
   if (expression.type === `func`) {
     switch (expression.name) {
       case `eq`:
@@ -236,7 +270,7 @@ function optimizeQueryRecursive<T extends object, TKey extends string | number>(
       case `gte`:
       case `lt`:
       case `lte`:
-        return optimizeSimpleComparison(expression, collection)
+        return optimizeSimpleComparison(expression, collection, allowReadonly)
 
       case `and`:
         return optimizeAndExpression(expression, collection)
@@ -499,7 +533,8 @@ function optimizeSimpleComparison<
 >(
   expression: BasicExpression,
   collection: CollectionLike<T, TKey>,
-): OptimizationResult<TKey> {
+  allowReadonly = false,
+): ReadonlyOptimizationResult<TKey> {
   if (expression.type !== `func` || expression.args.length !== 2) {
     return { canOptimize: false, matchingKeys: new Set(), isExact: false }
   }
@@ -568,7 +603,14 @@ function optimizeSimpleComparison<
         return { canOptimize: false, matchingKeys: new Set(), isExact: false }
       }
 
-      const matchingKeys = index.lookup(indexOperation, queryValue)
+      const matchingKeys =
+        allowReadonly &&
+        operation === `eq` &&
+        index.exactBucket &&
+        !Object.hasOwn(index, `lookup`)
+          ? (index.exactBucket(queryValue) ??
+            index.lookup(indexOperation, queryValue))
+          : index.lookup(indexOperation, queryValue)
 
       // A comparison against a nullish value is never true, but BTree indexes
       // store and return rows with nullish keys (they sort to the nulls end).
@@ -642,7 +684,7 @@ function optimizeAndExpression<T extends object, TKey extends string | number>(
     ? compoundRangeResult.coveredArgIndices
     : new Set<number>()
 
-  const results: Array<OptimizationResult<TKey>> = []
+  const results: Array<ReadonlyOptimizationResult<TKey>> = []
   if (compoundRangeResult.canOptimize) {
     results.push(compoundRangeResult)
   }
@@ -659,7 +701,7 @@ function optimizeAndExpression<T extends object, TKey extends string | number>(
     if (coveredArgIndices.has(argIndex)) {
       continue
     }
-    const result = optimizeQueryRecursive(arg, collection)
+    const result = optimizeQueryReadonly(arg, collection, true)
     if (result.canOptimize) {
       results.push(result)
       if (!result.isExact) {
@@ -671,9 +713,9 @@ function optimizeAndExpression<T extends object, TKey extends string | number>(
   }
 
   if (results.length > 0) {
-    // Use intersectSets utility for AND logic
+    // Use intersectReadonlyCollections utility for AND logic
     const allMatchingSets = results.map((r) => r.matchingKeys)
-    const intersectedKeys = intersectSets(allMatchingSets)
+    const intersectedKeys = intersectReadonlyCollections(allMatchingSets)
     return {
       canOptimize: true,
       matchingKeys: intersectedKeys,
