@@ -5772,12 +5772,15 @@ commits during read holds and drops abandoned frames without mutating durable
 storage; `compareStoredMetadata` and `storedRows` now run on `persisted-reads`,
 `persisted-reads-seeds`, and the new controlled + native SQLite campaigns
 `sync-metadata-session.persisted-read-hold-durability` and
-`sync-metadata-session.sqlite-read-hold-durability` (12 declared states each,
+`sync-metadata-session.sqlite-read-hold-durability` (13 declared states each,
 covering buffered keep + explicit repair, abandoned writes with late seeds, and
 failed-load baseline recovery over seeded, bare-seeded, and unhydrated rows).
 Late bare and metadata-bearing seeds cross partial row updates on the
 unhydrated path, with a no-seed control. The checker confirms the executed
-premise of each declared state in both constructed and generated units. Permanent
+premise of each declared state in both constructed and generated units. A
+failed read can also hold an abandoned partial update while an optimistic
+insert still delays publication. Both receivers check that the update
+never becomes durable under D21 and D22. Permanent
 calibration in `sync-metadata-calibration.test.ts` rejects a wrong intermediate
 durable write followed by repair during a read hold or abandonment. Cross-host
 recovery schedules still need actual Chromium OPFS and Electron IPC receiving
@@ -5825,13 +5828,16 @@ production defects in the same bug class across `src/persisted.ts` and
    `collection._state.acceptedSyncedEntries()` rather than `collection.base`,
    preventing core-held rows deleted or updated by peers while demand is retired
    from resurrecting after the hold releases.
-   Covered by `sync-metadata-session.persisted-retired-demand-held-rows` (4
-   declared states, 8 runs per campaign).
+   Covered by `sync-metadata-session.persisted-retired-demand-held-rows` (6
+   declared states, 8 runs per campaign). A cached row that changes during
+   an unknown-author read becomes a source row. A later equal reinsert
+   keeps its metadata. The unchanged cached row remains a seed, so a
+   fresh insert of the same value can still replace its metadata.
    The controlled `persistence.accepted-row-validation` campaign also checks
    that a complete durable read preserves an unchanged, locally confirmed
    row's `$origin`, and that a peer rescan after empty demand retires receives
-   collection metadata with no row reads. It generates three states across
-   row keys and limits, with a nonempty retired demand as a control. The
+   collection metadata with no row reads. Complete and bounded reads cross
+   row keys and limits, with changed-row and metadata-only controls. The
    equality-skip mutant M2147 reports a remote origin. The empty-baseline
    guard mutant M3328 records a full row read.
 

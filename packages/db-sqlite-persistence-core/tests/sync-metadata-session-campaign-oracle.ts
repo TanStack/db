@@ -399,6 +399,14 @@ function readHoldState({ grammar, history, preloadDemand }: ReadHoldCase) {
   }
 
   if (!grammar.unhydratedCached || preloadDemand) return undefined
+  if (
+    hold.optimistic &&
+    before.length === 0 &&
+    update.forceUpdate &&
+    !update.metadata &&
+    during.at(-1)?.type === `abandon`
+  )
+    return `abandoned partial update after a failed read with a pending optimistic insert`
   if (before.length === 0 && update.forceUpdate && seedAfter) {
     if (update.metadata)
       return `failed read unhydrated baseline recovery: explicit metadata`

@@ -303,7 +303,7 @@ export async function createPersistedDriver(
   let holdCount = 0
   // Signals of the outermost transactions committed during a read hold.
   let readCommits: Array<AbortController> = []
-  let blocker: { when: (state: 'settled') => Promise<unknown> } | undefined
+  let blocker: ReturnType<typeof collection.insert> | undefined
   const receipts: Array<Promise<void>> = []
   const rejections: Array<string> = []
   const receiptStates: Array<ReceiptState> = []
@@ -338,12 +338,14 @@ export async function createPersistedDriver(
   const metadata = () => sync.metadata!
   const read = (value: unknown) => (value === undefined ? absentMarker : value)
   let readGate: { resolve: () => void } | undefined
+  let readEntered: Promise<void> | undefined
   let reading: Promise<unknown> | undefined
   let storageHeld = false
   const accepted: Array<Promise<unknown>> = []
   const release = async () => {
     readGate?.resolve()
     readGate = undefined
+    readEntered = undefined
     readCommits = []
     await reading
     reading = undefined
@@ -419,16 +421,27 @@ export async function createPersistedDriver(
     truncate: () => sync.truncate(),
     collectionSet: (key, value) => metadata().collection.set(key, value),
     collectionDelete: (key) => metadata().collection.delete(key),
-    hold: (holdStore, holdRead, readFails) => {
+    hold: (holdStore, holdRead, readFails, optimistic) => {
       storageHeld = holdStore || holdRead === true
+      if (optimistic || !storageHeld) {
+        blocker = collection.insert({ id: 1000 + holdCount++, v: 0 })
+        if (optimistic && blocker.state !== `persisting`)
+          throw new Error(`the optimistic insert did not enter persistence`)
+      }
       if (holdRead) {
         let open!: () => void
         const gate = new Promise<void>((resolve) => {
           open = resolve
         })
         readGate = { resolve: open }
+        let enter: (() => void) | undefined
+        if (optimistic)
+          readEntered = new Promise<void>((resolve) => {
+            enter = resolve
+          })
         const loadSubset = store.adapter.loadSubset
         store.adapter.loadSubset = async (...args) => {
+          enter?.()
           await gate
           store.adapter.loadSubset = loadSubset
           if (readFails === true)
@@ -439,7 +452,6 @@ export async function createPersistedDriver(
           collection._sync.loadSubset({ limit: 100 + holdCount++ }),
         ).catch(() => undefined)
       } else if (holdStore) store.holdNextStore()
-      else blocker = collection.insert({ id: 1000 + holdCount++, v: 0 })
     },
     release,
     retireDemand: () => {
@@ -554,6 +566,17 @@ export async function createPersistedDriver(
       receipts: [...receiptStates],
     }),
     flush: async () => {
+      if (readEntered) {
+        await Promise.race([
+          readEntered,
+          reading?.then(() => {
+            throw new Error(
+              `held subset request settled before reaching storage`,
+            )
+          }),
+        ])
+        readEntered = undefined
+      }
       // Acceptance follows durability even when a core hold delays visibility.
       // A deliberately held store/read has no completed durable cut yet.
       if (!storageHeld) await Promise.all(accepted)

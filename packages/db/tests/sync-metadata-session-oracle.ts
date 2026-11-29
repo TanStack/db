@@ -165,7 +165,14 @@ export type SessionAction =
       undefinedValue?: boolean
     }
   | { type: `collectionDelete`; key: SessionCollectionKey }
-  | { type: `hold`; store?: boolean; read?: boolean; readFails?: boolean }
+  | {
+      type: `hold`
+      store?: boolean
+      read?: boolean
+      readFails?: boolean
+      /** A local insert remains persisting until the read releases. */
+      optimistic?: boolean
+    }
   | { type: `release` }
   /**
    * Unloads the active on-demand subset demand so subsequent peer reloads
@@ -1140,6 +1147,8 @@ export const missingRowMetadataHistoriesArbitrary =
  * Each batch crosses both seed metadata forms with:
  * - buffered implicit keep + explicit repair applied after read completion,
  * - buffered explicit write abandoned before handoff (including a late seed),
+ * - a partial update abandoned during a failed read while an optimistic
+ *   insert also delays core publication,
  * - failed local subset read recovering a cached row under a partial update,
  *   followed by a later `DbClient` seed (testing D9/D18 seed authority and
  *   zero spurious durable metadata mutation), and
@@ -1155,6 +1164,7 @@ export const readHoldDurabilityCaseNames = [
   `applied keep then explicit repair: bare seed`,
   `abandoned explicit write: metadata seed`,
   `abandoned explicit write: bare seed`,
+  `abandoned partial update after a failed read with a pending optimistic insert`,
   `failed read over seeded row: implicit keep (metadata seed)`,
   `failed read over seeded row: implicit keep (bare seed)`,
   `failed read unhydrated baseline recovery: implicit keep`,
@@ -1220,6 +1230,24 @@ export function readHoldDurabilityBatch({
         { type: `release` },
       ] as Array<SessionAction>,
     })),
+    {
+      name: `abandoned partial update after a failed read with a pending optimistic insert`,
+      grammar: persistedReadUnhydratedGrammar,
+      preloadDemand: false,
+      history: [
+        { type: `hold`, read: true, readFails: true, optimistic: true },
+        { type: `begin` },
+        ...Array.from({ length: repeats }, (): SessionAction => ({
+          type: `upsert`,
+          key: 1,
+          metadata: false,
+          forceUpdate: true,
+        })),
+        { type: `commit` },
+        { type: `abandon` },
+        { type: `release` },
+      ],
+    },
     // Already-present seeded row whose hydration seed cleared after a
     // metadata-free source update: a subsequent failed local read must not
     // overwrite its DbClient seed metadata with stale cached storage.
@@ -1346,7 +1374,7 @@ export const readHoldDurabilityHistoriesArbitrary =
  * full reload must converge after the hold releases (D11/D15), while an
  * unrelated named notice must preserve run-only metadata (D16/D18).
  */
-export const retiredDemandHeldRowCases: ReadonlyArray<{
+const retiredDemandHeldRowCases: ReadonlyArray<{
   name: string
   tail: ReadonlyArray<SessionAction>
 }> = [
@@ -1368,25 +1396,114 @@ export const retiredDemandHeldRowCases: ReadonlyArray<{
   },
 ]
 
+const retiredDemandReinsertCases = [
+  {
+    name: `observed changed row keeps metadata on equal source reinsert`,
+    notice: { type: `peer`, key: 1, notice: `reload` },
+  },
+  {
+    name: `unmodified cache seed clears metadata on source insert`,
+    notice: { type: `peer`, key: 2, notice: `reload`, deletes: true },
+  },
+] as const
+
+export const retiredDemandStates = [
+  ...retiredDemandHeldRowCases.map(({ name }) => name),
+  ...retiredDemandReinsertCases.map(({ name }) => name),
+]
+
 export const retiredDemandHeldRowInputArbitrary = fc.integer({ min: 1, max: 3 })
 
-export function retiredDemandHeldRowBatch(repeats: number) {
-  return retiredDemandHeldRowCases.map(({ name, tail }) => ({
-    name,
-    history: [
-      { type: `retireDemand` as const },
-      { type: `hold` as const, store: false },
-      { type: `begin` as const },
-      ...Array.from({ length: repeats }, (): SessionAction => ({
-        type: `upsert`,
-        key: 2,
-        metadata: true,
-      })),
-      { type: `commit` as const },
-      ...tail,
-      { type: `release` as const },
-    ],
-  }))
+export function retiredDemandHeldRowBatch(repeats: number): Array<{
+  name: string
+  history: Array<SessionAction>
+}> {
+  return [
+    ...retiredDemandReinsertCases.map(({ name, notice }) => ({
+      name,
+      history: [
+        { type: `retireDemand` as const },
+        notice,
+        { type: `begin` as const },
+        ...Array.from({ length: repeats }, (): SessionAction => ({
+          type: `reinsert`,
+          key: 1,
+          metadata: false,
+        })),
+        { type: `commit` as const },
+      ],
+    })),
+    ...retiredDemandHeldRowCases.map(({ name, tail }) => ({
+      name,
+      history: [
+        { type: `retireDemand` as const },
+        { type: `hold` as const, store: false },
+        { type: `begin` as const },
+        ...Array.from({ length: repeats }, (): SessionAction => ({
+          type: `upsert`,
+          key: 2,
+          metadata: true,
+        })),
+        { type: `commit` as const },
+        ...tail,
+        { type: `release` as const },
+      ],
+    })),
+  ]
+}
+
+/**
+ * A finished run owes the actual notice and its consequence. In the reinsert
+ * cases, a reload either changes the accepted cached row or leaves it equal.
+ * D15 establishes source authority only in the first case, so D9's implicit
+ * metadata keep must distinguish these histories at the next source insert.
+ */
+export function retiredDemandReached(
+  history: ReadonlyArray<SessionAction>,
+): string | undefined {
+  if (history[0]?.type !== `retireDemand`) return undefined
+  const event = history[1]
+  if (event?.type === `peer`) {
+    const writes = history.slice(3, -1)
+    if (
+      event.notice !== `reload` ||
+      history[2]?.type !== `begin` ||
+      history.at(-1)?.type !== `commit` ||
+      writes.length === 0 ||
+      !writes.every(
+        (action) =>
+          action.type === `reinsert` && action.key === 1 && !action.metadata,
+      )
+    )
+      return undefined
+    return retiredDemandReinsertCases.find(
+      ({ notice }) =>
+        notice.key === event.key &&
+        (`deletes` in notice && notice.deletes) === (event.deletes === true),
+    )?.name
+  }
+  const notice = history.at(-2)
+  if (
+    event?.type !== `hold` ||
+    event.store ||
+    event.read ||
+    history[2]?.type !== `begin` ||
+    history.at(-3)?.type !== `commit` ||
+    history.at(-1)?.type !== `release` ||
+    notice?.type !== `peer` ||
+    notice.key !== 2 ||
+    !history.some(
+      (action) =>
+        action.type === `upsert` && action.key === 2 && action.metadata,
+    )
+  )
+    return undefined
+  return retiredDemandHeldRowCases.find(
+    ({ tail: [expected] }) =>
+      expected?.type === `peer` &&
+      expected.notice === notice.notice &&
+      expected.deletes === notice.deletes,
+  )?.name
 }
 
 export const retiredDemandHeldRowHistoriesArbitrary =
@@ -3023,8 +3140,14 @@ export type SessionDriver = {
    * `store` holds a wrapping sync's next durable step instead of core;
    * `read` keeps a wrapping sync's storage read in flight (optionally failing
    * when released to exercise baseline recovery for buffered partial updates).
+   * `optimistic` starts a persisting local insert alongside that read.
    */
-  hold: (store: boolean, read?: boolean, readFails?: boolean) => void
+  hold: (
+    store: boolean,
+    read?: boolean,
+    readFails?: boolean,
+    optimistic?: boolean,
+  ) => void
   release: () => Promise<void>
   /** Unloads the active on-demand subset demand, leaving retired demand. */
   retireDemand?: () => void
@@ -3701,6 +3824,7 @@ export function planAction(
           action.store === true,
           action.read === true,
           action.readFails === true,
+          action.optimistic === true,
         )
     case `release`:
       model.release()

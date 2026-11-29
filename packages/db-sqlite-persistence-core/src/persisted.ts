@@ -4297,10 +4297,12 @@ class PersistedCollectionRuntime<
     row: { key: TKey; value: T; metadata?: unknown },
     currentValue: T | undefined,
   ): void {
-    if (!equalPersistedSnapshotValues(currentValue, row.value))
+    if (!equalPersistedSnapshotValues(currentValue, row.value)) {
+      if (this.writesUnknown(row.key)) this.runWrittenKeys.add(row.key)
       this.writeStoredRow(row, currentValue !== undefined)
-    else if (!this.keepsMetadata(row.key))
+    } else if (!this.keepsMetadata(row.key)) {
       this.writeStoredMetadata(row.key, row.metadata)
+    }
   }
 
   private getResumeSnapshotGeneration(snapshot: {
@@ -4609,11 +4611,12 @@ class PersistedCollectionRuntime<
       // visible, except one held by a persisting optimistic transaction,
       // which is stored now so a handler can await its acceptance.
       if (transaction.internal) await whenSyncAccepted(applied)
-      else if (
-        applied !== true &&
-        !this.collection?._state.hasPersistingTransaction()
-      )
-        await applied
+      else if (applied !== true) {
+        const receipt = this.collection?._state.hasPersistingTransaction()
+          ? whenSyncAccepted(applied)
+          : applied
+        if (receipt !== true) await receipt
+      }
       this.throwIfLifecycleReplaced(transaction.lifecycleGeneration)
 
       if (!transaction.internal) {

@@ -17,8 +17,9 @@ import {
   queuedMetadataRepairBatch,
   queuedMetadataRepairInputArbitrary,
   retiredDemandHeldRowBatch,
-  retiredDemandHeldRowCases,
   retiredDemandHeldRowInputArbitrary,
+  retiredDemandReached,
+  retiredDemandStates,
   runSessionHistory,
   seedReinsertReloadReplay,
   sessionHistoryArbitrary,
@@ -957,9 +958,18 @@ oracleProperty<RestartSeedInput, Array<OwedSessionRun>, Array<RestartSeedRun>>({
  * (`validationRows`), including rows kept out of `collection.base` by a core
  * hold. Peer deletes, updates, and metadata changes converge after release,
  * while metadata-free peer updates keep local metadata (D5/D9/D11/D15/D18).
+ * A changed cached row becomes a source row under D15, while an unchanged
+ * row stays a seed. A source insert of the same row tests D9 on both sides.
  */
 type RetiredDemandBatch = ReturnType<typeof retiredDemandHeldRowBatch>
-const retiredDemandStates = retiredDemandHeldRowCases.map(({ name }) => name)
+const retiredDemandConstruction = `every retired-demand core-held peer validation case`
+const retiredDemandReachLaw = `every declared retired-demand state is reached`
+const reachedRetiredDemandStates = (
+  trace: Parameters<typeof completedSessionRuns>[0],
+) =>
+  completedSessionRuns(trace).flatMap((run) =>
+    run.facts?.includes(run.name) ? [run.name] : [],
+  )
 const retiredDemandRuns = (batch: RetiredDemandBatch): Array<OwedSessionRun> =>
   batch.map(({ name, history }) => ({
     path: persistedPeerOnDemandGrammar.name,
@@ -969,9 +979,9 @@ const retiredDemandRuns = (batch: RetiredDemandBatch): Array<OwedSessionRun> =>
 oracleProperty<number, Array<OwedSessionRun>, RetiredDemandBatch>({
   id: `sync-metadata-session.persisted-retired-demand-held-rows`,
   law: {
-    statement: `Retired on-demand validation checks core-held accepted rows against durable storage: peer deletes, updates, and metadata writes observed via reload or notice converge after the hold releases, while metadata-free peer updates keep local metadata.`,
+    statement: `Retired on-demand validation checks accepted rows against durable storage, including core-held rows. Observed changes apply after a hold releases. An equal source reinsert after validation keeps metadata only if the row belongs to the source, including when an unknown observation found it had changed.`,
     authority: `Sync metadata session oracle decisions D5, D9, D11, D15 and D18 (packages/db/tests/sync-metadata-session-oracle.ts).`,
-    limits: `The controlled on-demand peer receiver with retired subset demand and a core hold; one sync run.`,
+    limits: `The controlled on-demand peer receiver with retired subset demand, with and without a core hold; one sync run.`,
   },
   owns: [`src/persisted.ts`],
   histories: {
@@ -981,7 +991,7 @@ oracleProperty<number, Array<OwedSessionRun>, RetiredDemandBatch>({
     states: retiredDemandStates,
     constructed: [
       {
-        name: `every retired-demand core-held peer validation case`,
+        name: retiredDemandConstruction,
         enters: retiredDemandStates,
         build: (repeats) => repeats,
       },
@@ -1003,12 +1013,48 @@ oracleProperty<number, Array<OwedSessionRun>, RetiredDemandBatch>({
           runSessionHistory(persistedPeerOnDemandGrammar, history, () =>
             createPersistedDriver(true, true, false, true, false, true, true),
           ),
+        () => {
+          const state = retiredDemandReached(history)
+          return state === undefined ? [] : [state]
+        },
       )
   },
-  check: (_batch, observations, owed) => checkSessionRuns(observations, owed),
-  reached: (_batch, trace) =>
-    completedSessionRuns(trace).map((run) => run.name),
-  calibrations: sessionRunCalibrations(),
+  check: (_batch, trace, owed) => {
+    const refinement = checkSessionRuns(trace, owed)
+    if (refinement.kind !== `pass`) return refinement
+    const entered = new Set(reachedRetiredDemandStates(trace))
+    const missing = retiredDemandStates.filter((state) => !entered.has(state))
+    return missing.length === 0
+      ? refinement
+      : violation(
+          `reach`,
+          `missing ${missing.join(`, `)}`,
+          retiredDemandReachLaw,
+        )
+  },
+  reached: (_batch, trace) => reachedRetiredDemandStates(trace),
+  calibrations: [
+    ...sessionRunCalibrations<number, RetiredDemandBatch>().map(
+      (calibration) => ({
+        ...calibration,
+        history: { constructed: retiredDemandConstruction },
+      }),
+    ),
+    {
+      name: `a construction omits its changed-row reinsert premise`,
+      law: retiredDemandReachLaw,
+      difference: `observed changed row keeps metadata on equal source reinsert`,
+      history: { constructed: retiredDemandConstruction },
+      corrupt: (trace) => {
+        const firstRun = trace.findIndex((entry) => entry.checkpoint === `run`)
+        return trace.map((entry, index) =>
+          index === firstRun
+            ? { ...entry, value: { ...(entry.value as SessionRun), facts: [] } }
+            : entry,
+        )
+      },
+    },
+  ],
   timeout: 120_000,
 })
 

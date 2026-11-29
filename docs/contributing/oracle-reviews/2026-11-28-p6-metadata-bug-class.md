@@ -352,6 +352,41 @@ CR2–CR5 repaired the comparison or its test fixture. The SQLite compiler
 also found an inference error in the restart oracle's input and resolved
 plan. The explicit input and plan types pass the package's compiler.
 
+### Follow-up findings on `044894673`
+
+**CR6.** The retired-demand validation path received a changed durable row
+and resolved its unknown observation. It omitted the row's new source
+authority. An equal source reinsert then cleared its metadata. The
+independent model owes a keep under D14, D15, and D18. The unchanged
+cached row remains a seed, so an insert over it clears metadata.
+
+The controlled oracle failed all four fixed and random campaign units at
+the reinsert, before the repair. It expected `{"peer":{"s":1}}` and read
+absence. The repaired oracle passed all 11 units. Both new states reached
+five constructions and eight generated histories in each fixed and
+random campaign. Removing the authority update restores the failure.
+Removing the reinsert while keeping its label fails the reach comparison.
+This retired-demand path uses the controlled receiver.
+
+**CR7.** A source commit abandoned during failed-read recovery could reach
+storage when an optimistic insert held publication. The old path skipped a
+rejected receipt as if it were accepted. The wrapper now waits for the
+acceptance facet of a held receipt before it persists the transaction, as
+D21 and D22 require.
+
+The added read-hold history starts an optimistic insert, fails a storage
+read, and abandons a buffered partial update before core accepts it.
+On the unchanged path, both fixed constructions failed. The controlled
+receiver found the abandoned value in durable storage. Native SQLite
+also published that value after the erroneous write produced recovery.
+Both receivers check this overlap beside ordinary application and
+abandonment histories at the existing run budgets.
+The new state reaches eight generated histories in both fixed and random
+campaigns per receiver. Five controlled constructions and one native
+construction reach it. Skipping the acceptance receipt again makes both
+fixed constructions fail at the original observations. The native SQLite
+source FIFO and fixture suites also pass.
+
 ### Recovery after cleanup and restart
 
 The glossary makes cleanup the end of the old sync run. D4, D9, and D18

@@ -377,7 +377,7 @@ export async function createSQLiteDriver(
   const rejections: Array<string> = []
   let depth = 0
   let holdCount = 0
-  let blocker: { when: (state: 'settled') => Promise<unknown> } | undefined
+  let blocker: ReturnType<typeof collection.insert> | undefined
   let activeReadRelease: (() => void) | undefined
   let readEnteredPromise: Promise<void> | undefined
   const bufferedAccepted: Array<Promise<unknown>> = []
@@ -516,9 +516,14 @@ export async function createSQLiteDriver(
     truncate: () => sync.truncate(),
     collectionSet: (key, value) => metadata.collection.set(key, value),
     collectionDelete: (key) => metadata.collection.delete(key),
-    hold: (store, readHold, readFails) => {
+    hold: (store, readHold, readFails, optimistic) => {
       if (store)
         throw new Error(`the SQLite session driver does not use store holds`)
+      if (optimistic || !readHold) {
+        blocker = collection.insert({ id: 1000 + holdCount++, v: 0 })
+        if (optimistic && blocker.state !== `persisting`)
+          throw new Error(`the optimistic insert did not enter persistence`)
+      }
       if (readHold) {
         let entered!: () => void
         readEnteredPromise = new Promise<void>((resolve) => {
@@ -538,9 +543,7 @@ export async function createSQLiteDriver(
         reading = Promise.resolve(
           collection._sync.loadSubset({ limit: 100 + holdCount++ }),
         ).catch(() => undefined)
-        return
       }
-      blocker = collection.insert({ id: 1000 + holdCount++, v: 0 })
     },
     release,
     seed: (key, value, meta) =>
