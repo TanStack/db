@@ -580,7 +580,9 @@ fixed regression in the controlled campaign.
   changed value supplied by an unresolved peer read. Direct source mutants
   for these rules fail the appropriate constructions. The installed runner
   rejected five corresponding operator mutants at seed `2220047`, with all
-  118 tests in its recovery-file baseline passing.
+  118 tests in its recovery-file baseline passing. The cached recovery also
+  reports an unexpected error on the source receipt as a law violation.
+  Removing optional access to the bare seed marker fails on that receipt.
 - **Peer request checkpoint.** A row-only delete is also a valid persisted
   transaction. The real coordinator must accept it and the receiver must
   observe the removal. The fixture records errors from the initial adapter

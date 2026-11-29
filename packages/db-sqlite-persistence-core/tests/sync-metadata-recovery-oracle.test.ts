@@ -480,6 +480,7 @@ oracleProperty<BaselineHistory, unknown>({
     let armed = false
     let stopping: Promise<void> | undefined
     let cleanupError: string | undefined
+    let rejectedReceipt: { error: unknown } | undefined
     const driver = await createSQLiteDriver(persistedReadUnhydratedGrammar, {
       preloadDemand: false,
       // The earlier no-demand reload reads collection metadata only. This
@@ -487,6 +488,7 @@ oracleProperty<BaselineHistory, unknown>({
       recordRecoveryInputs: false,
       sourceCommitController: () => controller,
       onReceiptRejection: (error) => {
+        rejectedReceipt = { error }
         if (cleanup)
           cleanupError = error instanceof Error ? error.name : String(error)
       },
@@ -565,7 +567,14 @@ oracleProperty<BaselineHistory, unknown>({
         driver.rowDelete(1)
       await driver.commit()
       armed = cleanup || mode === `abort before core acceptance`
-      await driver.release()
+      try {
+        await driver.release()
+      } catch (error) {
+        if (!rejectedReceipt || rejectedReceipt.error !== error) throw error
+        observe(`source receipt error`, String(error))
+        await driver.stopSource()
+        return
+      }
       await stopping
       if (unchangedAbsence || mode.endsWith(`followed by a late seed`))
         driver.seed!(1, { id: 1, v: { seed: value } }, { seed: value })
@@ -584,6 +593,16 @@ oracleProperty<BaselineHistory, unknown>({
     }
   },
   check: ({ mode }, trace, expected) => {
+    const receiptError = trace.find(
+      ({ checkpoint }) => checkpoint === `source receipt error`,
+    )
+    if (receiptError)
+      return violation(
+        receiptError.checkpoint,
+        `recovery failed with an unexpected source receipt error`,
+        baselineRecoveryLaw,
+        { actual: receiptError.value, expected: undefined },
+      )
     if (
       !trace.some(
         ({ checkpoint, value }) =>

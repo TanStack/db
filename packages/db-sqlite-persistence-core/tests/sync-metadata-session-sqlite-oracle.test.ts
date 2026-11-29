@@ -469,7 +469,7 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
         rejection.checkpoint,
         `a valid persisted transaction failed to commit or replay`,
         peerWriteLaw,
-        { actual: rejection.value },
+        { actual: rejection.value, expected: undefined },
       )
     if (
       !trace.some(

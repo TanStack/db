@@ -121,6 +121,7 @@ export async function createSQLiteDriver(
     })
   } catch (cause) {
     await dispose()
+    database.close()
     throw new PersistedOperationFailed(`the initial cache commit failed`, {
       cause,
     })
