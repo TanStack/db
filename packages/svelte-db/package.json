@@ -18,7 +18,7 @@
   ],
   "scripts": {
     "build": "svelte-package --input ./src --output ./dist --tsconfig ./tsconfig.build.json",
-    "test:build": "publint --strict && attw --pack . --profile esm-only --ignore-rules internal-resolution-error",
+    "test:build": "node ../../scripts/check-built-package.mjs --allow-svelte-provider",
     "lint": "eslint . --fix",
     "test": "vitest --run",
     "test:types": "svelte-check --tsconfig ./tsconfig.json"

@@ -6370,7 +6370,7 @@ packages:
       eslint: ^8.0.0 || ^9.0.0
 
   '@tanstack/eslint-plugin-oracles@https://pkg.pr.new/TanStack/oracles/@tanstack/eslint-plugin-oracles@b3dbde0':
-    resolution: {tarball: https://pkg.pr.new/TanStack/oracles/@tanstack/eslint-plugin-oracles@b3dbde0}
+    resolution: {integrity: sha512-PRwJgvOo/GetcmToMs8RCgQtnwLLMrkp2AZNDP0n/zFf+fGzhMcMwfMhryU9J3f3ALarAfJd+Z0JTW0P7PEK9Q==, tarball: https://pkg.pr.new/TanStack/oracles/@tanstack/eslint-plugin-oracles@b3dbde0}
     version: 0.0.0
     engines: {node: '>=20'}
     peerDependencies:
@@ -6381,7 +6381,7 @@ packages:
     engines: {node: '>=20.19'}
 
   '@tanstack/oracles@https://pkg.pr.new/TanStack/oracles/@tanstack/oracles@b3dbde0':
-    resolution: {tarball: https://pkg.pr.new/TanStack/oracles/@tanstack/oracles@b3dbde0}
+    resolution: {integrity: sha512-woTR5AxHJhj+p4jz6g/MX+1i2wIqiTaB3GbircEekrvfxx/AqRZOww2686FJNlcWe5H8xZSUO5/PN0cfclDBIg==, tarball: https://pkg.pr.new/TanStack/oracles/@tanstack/oracles@b3dbde0}
     version: 0.0.0
     engines: {node: '>=20'}
     hasBin: true

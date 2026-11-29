@@ -18,7 +18,7 @@
   ],
   "scripts": {
     "build": "vite build",
-    "test:build": "publint --strict && attw --pack .",
+    "test:build": "node ../../scripts/check-built-package.mjs",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest run",
