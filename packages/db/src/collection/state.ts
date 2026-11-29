@@ -104,9 +104,14 @@ export type StagedSyncTransaction<TKey extends string | number> = {
   sourceTruncate?: boolean
 }
 
+export type SourceTruncate<TKey extends string | number> = Pick<
+  StagedSyncTransaction<TKey>,
+  `truncate` | `preserveHydrationSeedKeys` | `sourceTruncate`
+>
+
 /** Whether a sync transaction truncates the source's state of this key. */
 export function truncatesSourceKey<TKey extends string | number>(
-  transaction: StagedSyncTransaction<TKey>,
+  transaction: SourceTruncate<TKey>,
   key: TKey,
 ): boolean {
   const kept = transaction.preserveHydrationSeedKeys

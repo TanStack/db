@@ -43,7 +43,7 @@ import type {
 import type {
   CollectionStateManager,
   PendingMetadataWrite,
-  StagedSyncTransaction,
+  SourceTruncate,
 } from './collection/state.js'
 
 const collectionConfigFactory: unique symbol = Symbol.for(
@@ -369,12 +369,10 @@ function createAdapterAuthorityLookups<TKey extends string | number>(
   const rowKeys = new Set<TKey>()
   const metadataKeys = new Set<TKey>()
   // The latest source truncate, with the held seeds a schema reset kept.
-  let truncate: StagedSyncTransaction<TKey> | undefined =
+  let truncate: SourceTruncate<TKey> | undefined =
     state.hasAppliedAdapterTruncate
       ? {
           truncate: true,
-          operations: [],
-          rowMetadataWrites: new Map(),
           preserveHydrationSeedKeys: state.adapterTruncateKeptKeys,
           sourceTruncate: true,
         }

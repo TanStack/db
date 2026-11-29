@@ -61,6 +61,8 @@ type Actions = Parameters<SyncConfig<Row, number>[`sync`]>[0]
 const collectionId = `metadata-items`
 let run = 0
 
+export class PeerCommitRejected extends Error {}
+
 type RestartableRecoveryDriver = RecoveryDriver & {
   restartSource: () => Promise<void>
   restoreDemand: () => Promise<void>
@@ -520,16 +522,20 @@ export async function createSQLiteDriver(
         { includeRows: false },
       )
       const txId = `direct-peer-write-${++nextDirectPeerTx}`
-      const result = await coordinators[1]!.requestApplyCommittedTx(storageId, {
-        txId,
-        term: 1,
-        seq: 1,
-        rowVersion: 1,
-        cacheGenerationClaimId: seedClaim?.claimId,
-        ...writes,
-      })
+      const result = await coordinators[1]!
+        .requestApplyCommittedTx(storageId, {
+          txId,
+          term: 1,
+          seq: 1,
+          rowVersion: 1,
+          cacheGenerationClaimId: seedClaim?.claimId,
+          ...writes,
+        })
+        .catch((cause: unknown) => {
+          throw new PeerCommitRejected(`the peer request threw`, { cause })
+        })
       if (!result.ok)
-        throw new Error(
+        throw new PeerCommitRejected(
           `the peer coordinator rejected its write: ${result.code}`,
         )
       await awaitNotice(before, false, txId)

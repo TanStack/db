@@ -702,3 +702,145 @@ oracleProperty<
     },
   ],
 })
+
+/**
+ * A subscriber can accept a source truncate and then hydrate before the
+ * publication callback returns. Under D5 the truncate already fixes the
+ * existing and unseen rows as absent. Later seeds cannot restore either.
+ */
+const queuedTruncateStates = [`existing key`, `unseen key`] as const
+type QueuedTruncate = {
+  key: (typeof queuedTruncateStates)[number]
+  value: number
+}
+const queuedTruncateLaw = `a source truncate closes keys to later seeds`
+
+oracleProperty<
+  QueuedTruncate,
+  ReadonlyArray<ObservedRow>,
+  { key: QueuedTruncate[`key`]; seed: SeedRow }
+>({
+  id: `db-client-hydration.queued-truncate-authority`,
+  law: {
+    statement: `A source truncate accepted during publication prevents a later hydration seed from restoring a key.`,
+    authority: `Sync metadata session decision D5 and the glossary's accepted sync transaction contract.`,
+    limits: `One source truncate and seed from a Collection change callback. The seed names one existing or one unseen key.`,
+  },
+  owns: [`src/client.ts#createAdapterAuthorityLookups`],
+  histories: {
+    arbitrary: fc.record({
+      key: fc.constantFrom(...queuedTruncateStates),
+      value: fc.integer({ min: -20, max: 20 }),
+    }),
+    fixedSeeds: [2_220_052],
+    runs: 8,
+    states: queuedTruncateStates,
+    constructed: queuedTruncateStates.map((key) => ({
+      name: key,
+      enters: [key],
+      build: ({ value }) => ({ value, key }),
+    })),
+  },
+  resolve: ({ key, value }) => ({
+    key,
+    seed: {
+      value: {
+        id: key === `existing key` ? target : `unseen`,
+        name: `seed-${value}`,
+      },
+      metadata: { source: `seed-${value}` },
+    },
+  }),
+  model: ({ seed }) =>
+    referenceRows(
+      initialRows,
+      [
+        { kind: `adapter`, op: `truncate` },
+        { kind: `hydrate`, rows: [seed] },
+      ],
+      `partial`,
+    ),
+  driver: async ({ key, seed }, observe) => {
+    let sync!: SyncActions
+    const client = new DbClient()
+    const descriptor = collectionOptions<Row, string>({
+      id: `queued-truncate-authority`,
+      getKey: (row) => row.id,
+      sync: {
+        sync: (actions) => {
+          sync = actions
+          actions.markReady()
+        },
+      },
+    })
+    const collection = client.collection(descriptor, {
+      initialData: initialRows.map((row) => row.value),
+    })
+    let truncate: ReturnType<SyncActions[`commit`]> | undefined
+    try {
+      await collection.preload()
+      const subscription = collection.subscribeChanges(
+        (changes) => {
+          if (
+            !changes.some(
+              (change) => change.key === `trigger` && change.type === `insert`,
+            )
+          )
+            return
+          truncate = applyAdapterAction(sync, {
+            kind: `adapter`,
+            op: `truncate`,
+          })
+          client.applyCollectionChunk({
+            collectionId: descriptor.id,
+            rows: [{ key: seed.value.id, ...seed }],
+          })
+          observe(`seed after truncate acceptance`, key)
+        },
+        { includeInitialState: false },
+      )
+      try {
+        await applyAdapterAction(sync, {
+          kind: `adapter`,
+          op: `insert`,
+          row: { id: `trigger`, name: `begin publication` },
+        })
+        await truncate
+        observe(`settled rows`, dehydratedRows(client, descriptor.id))
+      } finally {
+        subscription.unsubscribe()
+      }
+    } finally {
+      await client.cleanup()
+    }
+  },
+  check: ({ key }, trace, expected) => {
+    if (
+      !trace.some(
+        (entry) =>
+          entry.checkpoint === `seed after truncate acceptance` &&
+          entry.value === key,
+      )
+    )
+      return violation(
+        `seed after truncate acceptance`,
+        `the callback did not submit a seed`,
+        queuedTruncateLaw,
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `settled rows`,
+    )?.value
+    return isDeepStrictEqual(actual, expected)
+      ? pass
+      : violation(
+          `settled rows`,
+          `a seed survived the accepted truncate`,
+          queuedTruncateLaw,
+          { actual, expected },
+        )
+  },
+  reached: (_plan, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `seed after truncate acceptance` ? [value as string] : [],
+    ),
+})

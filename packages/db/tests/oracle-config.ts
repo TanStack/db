@@ -828,6 +828,7 @@ const staticOracleProperties = [
   `collection-publication.metadata-cancellation`,
   `collection-publication.metadata-only`,
   `db-client-hydration.held-metadata-authority`,
+  `db-client-hydration.queued-truncate-authority`,
   `sync-metadata-session.flat`,
   `sync-metadata-session.nested`,
   `sync-metadata-session.seeds`,

@@ -1899,7 +1899,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/db-client-hydration-authority-oracle.test.ts`,
     `db-client-hydration`,
-    `held-metadata-authority`,
+    `held-metadata-authority queued-truncate-authority`,
   ],
   [
     `db/tests/sync-metadata-session-oracle.property.test.ts`,

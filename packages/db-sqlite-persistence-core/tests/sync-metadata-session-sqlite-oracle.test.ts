@@ -21,6 +21,7 @@ import {
   registerSeedReinsertReloadProperty,
 } from './sync-metadata-session-campaign-oracle'
 import {
+  PeerCommitRejected,
   createSQLiteDriver,
   restoreMetadataKey,
   runSQLiteSessionWithRestore,
@@ -355,6 +356,7 @@ oracleProperty<RestoreInput, RestoreModel, RestorePlan>({
  */
 const peerWriteModes = [
   `row-only update`,
+  `row-only delete`,
   `inline set`,
   `inline clear`,
   `inline set with an empty explicit list`,
@@ -373,7 +375,7 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
   law: {
     statement: `A receiving source reads a peer's committed row metadata after the named notice. The replay delta carries the same metadata writes, including sets and clears supplied on a PersistedTx row mutation.`,
     authority: `Sync metadata session decisions D9, D11 and D18, and the PersistedTx row mutation contract.`,
-    limits: `Two real Node SQLite coordinators and an eager receiver. One update of an existing row, with inline and explicit metadata writes, an optional later row delete, and a row-only control.`,
+    limits: `Two real Node SQLite coordinators and an eager receiver. An update of an existing row with inline and explicit metadata writes, optionally followed by a delete, and row-only updates and deletes.`,
   },
   owns: [
     `src/broadcast-coordinator.ts#BroadcastCollectionCoordinator.publishCommittedTx`,
@@ -405,7 +407,10 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
   },
   model: ({ mode, value }) => {
     if (mode === `row-only update`) return { value: cachedMetadata, writes: [] }
-    if (mode === `inline set followed by row delete`)
+    if (
+      mode === `row-only delete` ||
+      mode === `inline set followed by row delete`
+    )
       return { value: absentMarker, writes: [] }
     if (mode === `inline clear`)
       return { value: absentMarker, writes: [{ type: `delete`, key: 1 }] }
@@ -428,11 +433,14 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
           ? { metadata: { inline: value } }
           : {}),
       }
+      const deletion = { type: `delete`, key: 1, value: write.value } as const
       const replay = await driver.writeThroughPeerCoordinator({
         mutations:
           mode === `inline set followed by row delete`
-            ? [write, { type: `delete`, key: 1, value: write.value }]
-            : [write],
+            ? [write, deletion]
+            : mode === `row-only delete`
+              ? [deletion]
+              : [write],
         rowMetadataMutations:
           mode === `explicit override`
             ? [{ type: `set`, key: 1, value: { explicit: value } }]
@@ -444,11 +452,24 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
       observe(`durable row metadata`, driver.storedRowMetadata?.()[1])
       observe(`receiving source metadata`, driver.observe().rowMetadata[1])
       observe(`metadata in the replay delta`, replay)
+    } catch (error) {
+      if (!(error instanceof PeerCommitRejected)) throw error
+      observe(`peer request rejected`, error.message)
     } finally {
       await driver.cleanup()
     }
   },
   check: ({ mode }, trace, expected) => {
+    const rejection = trace.find(
+      ({ checkpoint }) => checkpoint === `peer request rejected`,
+    )
+    if (rejection)
+      return violation(
+        rejection.checkpoint,
+        `a valid peer transaction was rejected`,
+        peerWriteLaw,
+        { actual: rejection.value },
+      )
     if (
       !trace.some(
         ({ checkpoint, value }) => checkpoint === `mode` && value === mode,
@@ -491,6 +512,15 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
       .filter(({ checkpoint }) => checkpoint === `mode`)
       .map(({ value }) => value as string),
   calibrations: [
+    {
+      name: `rejects a failed response to a valid peer transaction`,
+      history: { constructed: `row-only delete` },
+      law: peerWriteLaw,
+      difference: `a valid peer transaction was rejected`,
+      corrupt: () => [
+        { checkpoint: `peer request rejected`, value: `unexpected error` },
+      ],
+    },
     {
       name: `rejects a receiver that missed the inline write`,
       history: { constructed: `inline set` },

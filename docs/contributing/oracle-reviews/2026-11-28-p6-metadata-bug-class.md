@@ -565,6 +565,14 @@ fixed regression in the controlled campaign.
   histories reject five lookup mutants that both the earlier core cases and
   native recovery cases accepted, including one that gives a held seed the
   same authority as a source write.
+- **Reentrant checkpoint.** A subscriber accepts a truncate and then
+  submits a seed before its callback returns. The seed names an existing
+  or unseen key. The independent D5 fold rejects restoration of either key
+  after settlement. `db-client-hydration.queued-truncate-authority` passed
+  all 11 tests. At seed `2220047` the gap tool rejected the change that
+  ignores a pending source truncate. On the controlled SQLite path, the
+  on-demand reset oracle also rejected dropping the applied truncate's
+  kept seed keys.
 - **Recovery checkpoint.** Cleanup in the row-key callback rejects the
   source receipt with `AbortError` and leaves recovery metadata absent. An
   explicit source set or clear beats the recovered metadata. A late seed
@@ -573,8 +581,17 @@ fixed regression in the controlled campaign.
   for these rules fail the appropriate constructions. The installed runner
   rejected five corresponding operator mutants at seed `2220047`, with all
   118 tests in its recovery-file baseline passing.
+- **Peer request checkpoint.** A row-only delete is also a valid persisted
+  transaction. The real coordinator must accept it and the receiver must
+  observe the removal. The fixture records a rejection from the request API
+  as a law violation. Removing optional access to the inline metadata map
+  made the delete fail at that checkpoint. The unchanged implementation
+  passed all 33 tests in the inline metadata property.
+- **Runner.** The thread and fork baselines in core both reported `Digest
+  already called` in four oracle files. Their `afterAll` reach assertions
+  ran after the capture harness finalized the last test's hash. In a scratch
+  copy of the pinned gap tool, the matcher only records while a test runs.
+  The reach assertions still ran. The isolated 1,689-test oracle baseline
+  then passed, followed by all 69 files in the restarted core baseline.
 - **Limits.** The public witnesses observe core and Node SQLite paths. The
-  threaded and isolated-fork core sweeps both report `Digest already called`
-  in four oracle files without a mutant active. That baseline failure and
-  the scoped sweep status belong in the mutation evidence, apart from the
-  passing product witnesses.
+  scoped results do not establish closure over all changed functions.
