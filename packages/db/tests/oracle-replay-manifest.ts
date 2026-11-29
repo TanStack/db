@@ -1917,7 +1917,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability sqlite-read-hold-durability sqlite-observed-peer-metadata`,
+    `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability sqlite-read-hold-durability sqlite-observed-peer-metadata sqlite-fresh-restore-before-repair`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-recovery-oracle.test.ts`,
