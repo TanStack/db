@@ -141,7 +141,21 @@ it(`rejects a wrong intermediate durable write followed by repair during a read 
     })[0]!
     .filter(({ preloadDemand }) => preloadDemand)
   expect(cases).toHaveLength(6)
-  for (const { name, grammar, history } of cases) {
+  for (const { name, grammar, history: actions } of cases) {
+    const repairsKeep = name.startsWith(`applied keep then explicit repair`)
+    const history = [...actions]
+    if (repairsKeep) {
+      // A second row's metadata distinguishes the keep snapshot from the
+      // initial snapshot, even after the comparison removes duplicates.
+      const firstCommit = history.findIndex(
+        (action) => action.type === `commit`,
+      )
+      history.splice(firstCommit, 0, {
+        type: `upsert`,
+        key: 2,
+        metadata: true,
+      })
+    }
     const baseline = await runSessionHistory(grammar, history, () =>
       createPersistedDriver(true, true, true, false, false, true, true),
     )
@@ -168,14 +182,28 @@ it(`rejects a wrong intermediate durable write followed by repair during a read 
         const snapshots = trace()
         if (!released) return snapshots
         injected = true
-        // Inject a wrong intermediate durable write followed by the true
-        // final snapshot so final state still agrees while the trace fails.
         const last = snapshots.at(-1)!
-        return [
-          ...snapshots.slice(0, -1),
-          { ...last, 1: { corrupt: `transient read-hold durable write` } },
-          last,
-        ]
+        const wrong = { corrupt: `transient read-hold durable write` }
+        if (repairsKeep) {
+          const first = snapshots[0]!
+          const beforeRepair = snapshots.findIndex(
+            (snapshot) =>
+              JSON.stringify(snapshot[2]) !== JSON.stringify(first[2]),
+          )
+          const afterRepair = snapshots.findIndex(
+            (snapshot) =>
+              JSON.stringify(snapshot[1]) === JSON.stringify(last[1]),
+          )
+          expect(beforeRepair, name).toBeGreaterThan(0)
+          expect(afterRepair, name).toBeGreaterThan(beforeRepair)
+          return snapshots.map((snapshot, index) =>
+            index >= beforeRepair && index < afterRepair
+              ? { ...snapshot, 1: wrong }
+              : snapshot,
+          )
+        }
+        // An abandoned transaction must not add a durable write at all.
+        return [...snapshots.slice(0, -1), { ...last, 1: wrong }, last]
       }
       return driver
     })

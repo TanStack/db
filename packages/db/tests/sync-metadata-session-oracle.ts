@@ -863,6 +863,116 @@ export const keptMetadataDurabilityHistoriesArbitrary =
   keptMetadataDurabilityInputArbitrary.map(keptMetadataDurabilityBatch)
 
 /**
+ * D15 resolves an unknown notice for the rows whose durable state was
+ * observed. D18 keeps later hydration metadata through named notices on
+ * those keys. A held seed can still hide its durable row (D13); the first
+ * named row update then needs the deferred comparison.
+ */
+export const peerMetadataObservationInputArbitrary = fc.record({
+  narrow: fc.boolean(),
+  earlierSeed: fc.boolean(),
+})
+
+const peerMetadataObservationCases = [
+  `unrelated named notice keeps the newest seed`,
+  `same-key row update keeps the newest seed`,
+  `fresh unknown notice imports changed metadata`,
+  `named row update resolves a previously held seed`,
+] as const
+
+const peerObservationState = (
+  premise: (typeof peerMetadataObservationCases)[number],
+  bare: boolean,
+) => `${premise}: ${bare ? `bare` : `metadata`} seed`
+
+export const peerMetadataObservationStates =
+  peerMetadataObservationCases.flatMap((premise) =>
+    [false, true].map((bare) => peerObservationState(premise, bare)),
+  )
+
+export function peerMetadataObservationBatch({
+  narrow,
+  earlierSeed,
+}: {
+  narrow: boolean
+  earlierSeed: boolean
+}) {
+  const unknown: SessionAction = { type: `peer`, key: 2, notice: `reload` }
+  const rowOnly: SessionAction = { type: `peer`, key: 1, notice: `rowUpdate` }
+  const unrelated: SessionAction = {
+    type: `peer`,
+    key: 2,
+    notice: `row`,
+    keepsValue: true,
+  }
+  return [true, false].flatMap((bare) => {
+    const seed: SessionAction = { type: `seed`, key: 1, bare, narrow }
+    const oppositeSeed: SessionAction = { ...seed, bare: !bare }
+    const resolved = [
+      unknown,
+      rowOnly,
+      ...(earlierSeed ? [oppositeSeed] : []),
+      seed,
+    ]
+    const histories = [
+      [...resolved, unrelated],
+      [...resolved, rowOnly],
+      [...resolved, unknown],
+      [seed, unknown, unrelated, rowOnly, oppositeSeed],
+    ]
+    return peerMetadataObservationCases.map((premise, index) => ({
+      name: peerObservationState(premise, bare),
+      history: histories[index]!,
+    }))
+  })
+}
+
+/** Read a completed history's premise from the notice order and seed shape. */
+export function peerMetadataObservationReached(
+  history: ReadonlyArray<SessionAction>,
+): string | undefined {
+  const [first, second] = history
+  const last = history.at(-1)
+  const unknown = (action: SessionAction | undefined) =>
+    action?.type === `peer` && action.key === 2 && action.notice === `reload`
+  const rowOnly = (action: SessionAction | undefined) =>
+    action?.type === `peer` && action.key === 1 && action.notice === `rowUpdate`
+  const unrelated = (action: SessionAction | undefined) =>
+    action?.type === `peer` && action.key === 2 && action.notice === `row`
+  if (
+    first?.type === `seed` &&
+    first.key === 1 &&
+    unknown(second) &&
+    unrelated(history[2]) &&
+    rowOnly(history[3]) &&
+    last?.type === `seed` &&
+    last.key === 1 &&
+    last.bare !== first.bare
+  )
+    return peerObservationState(
+      peerMetadataObservationCases[3],
+      first.bare === true,
+    )
+
+  const seed = history.at(-2)
+  if (
+    !unknown(first) ||
+    !rowOnly(second) ||
+    seed?.type !== `seed` ||
+    seed.key !== 1
+  )
+    return undefined
+  const bare = seed.bare === true
+  if (unrelated(last))
+    return peerObservationState(peerMetadataObservationCases[0], bare)
+  if (rowOnly(last))
+    return peerObservationState(peerMetadataObservationCases[1], bare)
+  if (unknown(last))
+    return peerObservationState(peerMetadataObservationCases[2], bare)
+  return undefined
+}
+
+/**
  * A later explicit write can repair a wrong implicit durable keep. Cross both
  * seed metadata forms with immediate writes and writes queued behind a store
  * hold. Releasing that hold may complete both commits before the next action
@@ -2285,6 +2395,9 @@ export class SessionModel {
         this.peerWritesUnknown &&
         !this.knownSincePeerWrites.has(key)
       ) {
+        // The named row update ends the hold that could have hidden this
+        // key during the last unknown observation (D13). Compare once against
+        // storage under D15. A later named notice cannot reopen that cut (D18).
         const storedMetadata = this.storage.get(key)?.metadata ?? absent
         const currentMetadata = this.fold(
           `rowMetadata`,
@@ -2294,6 +2407,7 @@ export class SessionModel {
         if (canonical(storedMetadata) !== canonical(currentMetadata))
           rowUpdateWrites.push([`rowMetadata`, key, storedMetadata])
       }
+      this.knownSincePeerWrites.add(key)
       this.acceptPeerFrame(
         notice === `row`
           ? [
@@ -2375,11 +2489,16 @@ export class SessionModel {
       const { row: storedRow, metadata: storedMetadata } = this.storage.get(
         other,
       ) ?? { row: absent, metadata: absent }
+      const currentRow = this.fold(`row`, other, current)
+      // Comparing the durable row or detecting its deletion resolves the
+      // uncertainty for this key, even when D15 finds no new write. Held
+      // seeds skipped above owe this comparison after their hold ends.
+      if (storedRow.present || currentRow.present)
+        this.knownSincePeerWrites.add(other)
       // This tab cannot tell what a source wrote, so stored metadata that
       // differs is a source write too (decision 15). Only after a notice that
       // names its keys does a reload keep a seed's metadata (decision 18).
-      const rowChanged =
-        canonical(storedRow) !== canonical(this.fold(`row`, other, current))
+      const rowChanged = canonical(storedRow) !== canonical(currentRow)
       const metadataChanged =
         canonical(storedMetadata) !==
         canonical(this.fold(`rowMetadata`, other, current))

@@ -27,6 +27,7 @@ import { oracleProperty, violation } from '../../db/tests/oracle-property'
 import { createPersistedDriver } from './sync-metadata-session-persisted-driver'
 import {
   registerKeptMetadataDurabilityProperty,
+  registerPeerMetadataObservationProperty,
   registerReadHoldDurabilityProperty,
   registerSeedReinsertReloadProperty,
 } from './sync-metadata-session-campaign-oracle'
@@ -744,6 +745,22 @@ oracleProperty<
     completedSessionRuns(trace).map((run) => run.name),
   calibrations: sessionRunCalibrations(),
   timeout: 120_000,
+})
+
+registerPeerMetadataObservationProperty({
+  property: `sync-metadata-session.persisted-observed-peer-metadata`,
+  owns: [`src/persisted.ts`],
+  runHistory: (history, grammar) =>
+    runSessionHistory(grammar, history, () =>
+      createPersistedDriver(
+        true,
+        true,
+        false,
+        true,
+        grammar.fullRows,
+        grammar.onDemand,
+      ),
+    ),
 })
 
 /**

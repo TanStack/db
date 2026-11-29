@@ -303,6 +303,55 @@ it recovers the underlying durable row (D9 and D18).
   real coordinator schedule. Chromium OPFS, Electron IPC, and broader
   peer histories remain under #2272.
 
+## CI and CodeRabbit review on PR #2493
+
+The SQLite CI checkpoint `bb95320cd` reported a source read of stale
+metadata. An unnamed reload compared row 1's cached metadata with storage
+and found equality. A named metadata-free update then wrote row 1.
+The next bare seed could supply row 1's metadata. A named notice for row 2
+incorrectly caused another reload to restore row 1's older cached value.
+
+D15 permits a differing durable value to establish source authority when
+the read cannot determine its authorship. D18 preserves a seed's metadata
+across a later named notice. The model and wrapper now remember when the
+storage comparison resolves the earlier unknown observation for a key.
+The observation leaves a held row seed's key unresolved when it skips
+that key. The first later storage comparison can still receive its
+differing durable metadata. A fresh unnamed notice can open a new unknown
+observation.
+
+- **RED.** The controlled replay at seed `1196262590` failed at step 3
+  after `peer(2,reload) peer(1,rowUpdate) seed(1,bare) peer(2,row,keeps)`.
+  The model owed absent metadata for row 1 and read `{"cached":true}`.
+  The added observed-peer campaigns failed all ten selected units on the
+  unchanged production code across the controlled and SQLite receivers.
+- **Reach.** Each batch checks 24 states over three production paths and
+  two seed forms. Named same-key and unrelated notices compare source
+  metadata. Fresh unknown reads and held seeds that a named update
+  releases test the neighboring decisions.
+- **GREEN.** The original CI replay passes at its saved seed, path, and
+  unit. The observed-peer campaigns pass 26 units, including the fixed
+  history and the calibration that removes the named observation. Each
+  declared state reaches one construction and eight generated histories
+  on each host in each fixed and random campaign.
+- **Mutant.** Removing the code that records a key's storage comparison
+  restores the stale cached value in both receivers at the same checkpoint.
+
+CodeRabbit reviewed `bb95320cd`. Its five findings had these dispositions:
+
+| Item | Claim | Disposition and evidence |
+| --- | --- | --- |
+| CR1 | A bounded read rewrites an unchanged row and changes `$origin`. | Fixed. Seed `2220043`, path `0:1:1`, failed with `remote` where it owed `local`. The oracle crosses an unchanged row, changed row, and an equal row with changed authoritative metadata. The repair shares the same row comparison for bounded reads and full validation. |
+| CR2 | The durable trace calibration accepts a checker that only counts snapshots. | Fixed. The count-only checker passed the original calibration. The new control changes an intermediate value at the same normalized trace length and preserves the final snapshot. The abandonment control still checks extra durable writes. |
+| CR3 | A native diagnostic read can reject an already committed source apply. | Fixed in the driver. The native fixture induces the trace failure and verifies that the committed row and applied receipt survive. The diagnostic reports the failure separately. |
+| CR4 | The native driver can wait forever when the request settles before it enters the read hold. | Fixed in the driver. The early-settlement fixture reports the missing read-hold premise. The normal path still waits for storage entry before advancing the history. |
+| CR5 | The emitted-work test overlooks the legacy per-row `metadataChanged` flag. | Fixed. The negative control sets only that flag and the strengthened assertion rejects it. Both forms of durable metadata write are checked. |
+
+All five findings were substantiated. CR1 required a product repair.
+CR2–CR5 repaired the comparison or its test fixture. The SQLite compiler
+also found an inference error in the restart oracle's input and resolved
+plan. The explicit input and plan types pass the package's compiler.
+
 ### Recovery after cleanup and restart
 
 The glossary makes cleanup the end of the old sync run. D4, D9, and D18

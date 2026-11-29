@@ -3,6 +3,10 @@ import {
   completedSeedReinsertReloadRegime,
   keptMetadataDurabilityBatch,
   keptMetadataDurabilityInputArbitrary,
+  peerMetadataObservationBatch,
+  peerMetadataObservationInputArbitrary,
+  peerMetadataObservationReached,
+  peerMetadataObservationStates,
   persistedPeerFullGrammar,
   persistedPeerGrammar,
   persistedPeerOnDemandGrammar,
@@ -529,5 +533,136 @@ export function registerReadHoldDurabilityProperty({
       },
     ],
     timeout,
+  })
+}
+
+type PeerMetadataBatch = ReturnType<typeof peerMetadataObservationBatch>
+const peerMetadataConstruction = `named and unknown observations over both seed forms`
+const peerMetadataReachLaw = `every declared peer metadata observation is reached`
+
+/**
+ * Each generated batch varies the seed shape and its predecessor while
+ * exercising both metadata forms on all three receiving paths. Each completed
+ * run records the premise from its legal executed actions, so a label alone
+ * cannot claim coverage. The native host supplies actual coordinator notices.
+ */
+export function registerPeerMetadataObservationProperty({
+  property,
+  runHistory,
+  owns,
+}: {
+  property: string
+  runHistory: RunHistory
+  owns: ReadonlyArray<string>
+}): void {
+  const state = (path: string, name: string) => `${path}: ${name}`
+  const states = productionPaths.flatMap(({ name: path }) =>
+    peerMetadataObservationStates.map((name) => state(path, name)),
+  )
+  const owedRun = (
+    path: string,
+    entry: PeerMetadataBatch[number],
+  ): OwedSessionRun => ({
+    path,
+    name: entry.name,
+    actions: entry.history.length,
+  })
+  const reached = (trace: Parameters<typeof completedSessionRuns>[0]) =>
+    completedSessionRuns(trace).flatMap((run) =>
+      run.facts?.includes(run.name) ? [state(run.path, run.name)] : [],
+    )
+  oracleProperty<
+    { narrow: boolean; earlierSeed: boolean },
+    Array<OwedSessionRun>,
+    PeerMetadataBatch
+  >({
+    id: property,
+    law: {
+      statement: `After an unknown notice, a completed storage observation resolves the keys it compared. Named notices preserve newer seed metadata for those keys. A new unknown notice, or a named update that ends a held seed's row authority, can still establish differing durable metadata.`,
+      authority: `Sync metadata session decisions D5, D13, D15 and D18 (docs/contributing/oracle-reviews/2026-10-22-sync-metadata-session.md).`,
+      limits: `Two rows in one sync run with eager partial, eager full, or on-demand sync. The named updates reach storage through normal coordinator behavior.`,
+    },
+    owns: [...owns],
+    histories: {
+      arbitrary: peerMetadataObservationInputArbitrary,
+      runs: 8,
+      fixedSeeds: [2220047],
+      states,
+      constructed: [
+        {
+          name: peerMetadataConstruction,
+          enters: states,
+          build: (input) => input,
+        },
+      ],
+      bases: 1,
+      fixed: [
+        {
+          name: `#2493 CI replay: unknown reload, row-only notice, bare seed, named notice`,
+          history: { narrow: false, earlierSeed: false },
+        },
+      ],
+    },
+    resolve: peerMetadataObservationBatch,
+    model: (batch) =>
+      productionPaths.flatMap(({ name }) =>
+        batch.map((entry) => owedRun(name, entry)),
+      ),
+    driver: async (batch, observe) => {
+      for (const productionPath of productionPaths)
+        for (const entry of batch)
+          await observeSessionRun(
+            observe,
+            owedRun(productionPath.name, entry),
+            entry.history,
+            () => runHistory(entry.history, productionPath),
+            () => {
+              const premise = peerMetadataObservationReached(entry.history)
+              return premise === undefined ? [] : [premise]
+            },
+          )
+    },
+    check: (_batch, trace, owed) => {
+      const refinement = checkSessionRuns(trace, owed)
+      if (refinement.kind !== `pass`) return refinement
+      const entered = new Set(reached(trace))
+      const missing = states.filter((name) => !entered.has(name))
+      return missing.length === 0
+        ? refinement
+        : violation(
+            `reach`,
+            `missing ${missing.join(`, `)}`,
+            peerMetadataReachLaw,
+          )
+    },
+    reached: (_batch, trace) => reached(trace),
+    calibrations: [
+      ...sessionRunCalibrations<
+        { narrow: boolean; earlierSeed: boolean },
+        PeerMetadataBatch
+      >().map((calibration) => ({
+        ...calibration,
+        history: { constructed: peerMetadataConstruction },
+      })),
+      {
+        name: `a construction omits one peer metadata observation`,
+        law: peerMetadataReachLaw,
+        history: { constructed: peerMetadataConstruction },
+        corrupt: (trace) => {
+          const firstRun = trace.findIndex(
+            (entry) => entry.checkpoint === `run`,
+          )
+          return trace.map((entry, index) =>
+            index === firstRun
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as SessionRun), facts: [] },
+                }
+              : entry,
+          )
+        },
+      },
+    ],
+    timeout: 120_000,
   })
 }

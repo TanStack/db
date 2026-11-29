@@ -43,6 +43,7 @@ import type {
   RecoveryPhase,
 } from '../../db/tests/sync-metadata-recovery-oracle'
 import type { SyncConfig } from '@tanstack/db'
+import type { HydrationPersistenceAdapter } from '../src'
 import type {
   ReceiptState,
   SessionGrammar,
@@ -59,7 +60,10 @@ let run = 0
  */
 export async function createSQLiteDriver(
   productionPath: SessionGrammar,
-  options: { preloadDemand?: boolean } = {},
+  options: {
+    preloadDemand?: boolean
+    beforeMetadataTraceRead?: (scoped: boolean) => void
+  } = {},
 ): Promise<RecoveryDriver> {
   const preloadDemand = options.preloadDemand !== false
   const database = new DatabaseSync(`:memory:`)
@@ -139,8 +143,18 @@ export async function createSQLiteDriver(
   const metadataTrace: Array<Record<string, unknown>> = [
     { 1: cachedMetadata, 2: absentMarker },
   ]
-  const recordSQLiteMetadata = async () => {
-    const rows = await adapters[0]!.loadSubset(target, {})
+  const metadataTraceErrors: Array<unknown> = []
+  const scopedMetadataReaders = new WeakMap<
+    HydrationPersistenceAdapter,
+    HydrationPersistenceAdapter[`loadSubset`]
+  >()
+  const recordSQLiteMetadata = async (scoped?: HydrationPersistenceAdapter) => {
+    options.beforeMetadataTraceRead?.(scoped !== undefined)
+    const read = scoped
+      ? scopedMetadataReaders.get(scoped)
+      : adapters[0]!.loadSubset.bind(adapters[0])
+    if (!read) throw new Error(`the SQLite scope has no metadata trace reader`)
+    const rows = await read(target, {})
     metadataTrace.push(
       Object.fromEntries(
         [1, 2].map((key) => {
@@ -155,7 +169,7 @@ export async function createSQLiteDriver(
     hydrate(async (adapter) =>
       recorder.hydrate(async (read) => {
         const recovery = recorder.pendingCount() > 0
-        return task({
+        const scoped: HydrationPersistenceAdapter = {
           ...adapter,
           loadSubset: async (...args) => {
             if (readHoldGate) {
@@ -183,7 +197,11 @@ export async function createSQLiteDriver(
             if (recovery) await boundary(`application`)
             return snapshot
           },
-        })
+        }
+        // Keep the same SQLite scope for observations of buffered commits,
+        // while reserving the fixture gates for production reads.
+        scopedMetadataReaders.set(scoped, adapter.loadSubset.bind(adapter))
+        return task(scoped)
       }),
     )
   const pendingEnsures = new Set<Promise<unknown>>()
@@ -208,18 +226,13 @@ export async function createSQLiteDriver(
       reload: args[1].truncate === true,
     })
     const result = await sourceApply(...args)
-    if (args[2]) {
-      const rows = await args[2].loadSubset(target, {})
-      metadataTrace.push(
-        Object.fromEntries(
-          [1, 2].map((key) => {
-            const meta = rows.find((row) => row.key === key)?.metadata
-            return [key, meta === undefined ? absentMarker : meta]
-          }),
-        ),
-      )
-    } else {
-      await recordSQLiteMetadata()
+    if (productionPath.readHold && result.ok) {
+      try {
+        await recordSQLiteMetadata(args[2])
+      } catch (error) {
+        // The observation can fail after SQLite has committed.
+        metadataTraceErrors.push(error)
+      }
     }
     return result
   }
@@ -631,14 +644,23 @@ export async function createSQLiteDriver(
         ]),
       ),
     storedMetadataTrace: productionPath.readHold
-      ? () => metadataTrace
+      ? () => {
+          if (metadataTraceErrors.length > 0)
+            throw new AggregateError(
+              metadataTraceErrors,
+              `failed to observe durable metadata after a SQLite commit`,
+            )
+          return metadataTrace
+        }
       : undefined,
     takeRecoveryInputs: recorder.take,
     flush: async () => {
       if (readEnteredPromise) {
         const entered = readEnteredPromise
         readEnteredPromise = undefined
-        await entered
+        await Promise.race([entered, reading ?? entered])
+        if (readHoldGate)
+          throw new Error(`held subset request settled before reaching storage`)
         return
       }
       if (activeReadRelease) return

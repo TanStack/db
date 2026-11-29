@@ -2107,13 +2107,16 @@ describe(`persistedCollectionOptions`, () => {
     check: forwardAssertionJudgment,
   })
 
-  // A complete durable read supplies no new source write for an unchanged
+  // A durable read supplies no new source write for an unchanged
   // row (sync metadata session decision 15). VirtualOrigin therefore keeps
   // the attribution earned by its previous local confirmation. A peer
   // rescan with retired demand can validate only accepted keys. With none,
   // it still owes collection metadata but has no row domain to scan.
   const validationStates = [
     `complete read retains local confirmation`,
+    `bounded read retains local confirmation`,
+    `bounded read replaces a changed row`,
+    `bounded read replaces only row metadata`,
     `empty retired demand`,
     `retired demand with an accepted row`,
   ] as const
@@ -2131,8 +2134,16 @@ describe(`persistedCollectionOptions`, () => {
     id: `local-${rank}`,
     title: `Row ${rank}`,
   })
+  const changedValidationRow = (rank: number) => ({
+    ...localValidationRow(rank),
+    title: `Changed row ${rank}`,
+  })
   function validationModel({ state, rank }: ValidationHistory) {
+    const retired =
+      state === `empty retired demand` ||
+      state === `retired demand with an accepted row`
     const empty = state === `empty retired demand`
+    const changed = state === `bounded read replaces a changed row`
     const rows = empty ? [] : [{ ...localValidationRow(rank), origin: `local` }]
     const cuts: Array<{ checkpoint: string; law: string; value: unknown }> = [
       {
@@ -2140,15 +2151,38 @@ describe(`persistedCollectionOptions`, () => {
         law: `local confirmation`,
         value: rows,
       },
+      ...(state === `bounded read replaces only row metadata`
+        ? [
+            {
+              checkpoint: `old row metadata`,
+              law: `no old row metadata`,
+              value: undefined,
+            },
+            {
+              checkpoint: `new row metadata`,
+              law: `same-row validation receives authoritative row metadata`,
+              value: { revision: rank },
+            },
+          ]
+        : []),
       {
         checkpoint: `after validation`,
-        law: `unchanged accepted rows retain their origin`,
-        value: rows,
+        law: changed
+          ? `changed accepted rows receive durable values`
+          : `unchanged accepted rows retain their origin`,
+        value: changed
+          ? [{ ...changedValidationRow(rank), origin: `remote` }]
+          : rows,
+      },
+      {
+        checkpoint: `reach`,
+        law: `the selected validation path ran`,
+        value: state,
       },
     ]
     // A peer rescan owes its collection metadata even when there are no
     // accepted rows. It has no row work in the empty case.
-    if (state !== `complete read retains local confirmation`)
+    if (retired)
       cuts.push({
         checkpoint: `peer collection metadata`,
         law: `retired demand receives collection metadata`,
@@ -2168,7 +2202,7 @@ describe(`persistedCollectionOptions`, () => {
     law: {
       statement: `Validation preserves an unchanged accepted row's origin and does no row reads after demand retires from an empty Collection.`,
       authority: `Sync metadata session decision 15 (unchanged rows keep their status), VirtualOrigin (local confirmation), and scoped retired-demand validation (P6).`,
-      limits: `Settled rows and one complete demand or peer rescan, with a controlled adapter and coordinator. Core-held rows and native delivery are separate witnesses.`,
+      limits: `Settled rows and one complete or bounded demand, or one peer rescan, with a controlled adapter and coordinator. Core-held rows and native delivery are separate witnesses.`,
     },
     owns: [`src/persisted.ts`],
     histories: {
@@ -2195,8 +2229,14 @@ describe(`persistedCollectionOptions`, () => {
         return acknowledge(id, tx, scoped)
       }
       const complete = state === `complete read retains local confirmation`
+      const changed = state === `bounded read replaces a changed row`
+      const metadataOnly = state === `bounded read replaces only row metadata`
+      const bounded =
+        state === `bounded read retains local confirmation` ||
+        changed ||
+        metadataOnly
       const empty = state === `empty retired demand`
-      const demand = { limit }
+      const demand = { limit: bounded ? limit + 1 : limit }
       const started = createEventGate()
       let source!: TodoSyncParams
       const collection = createCollection(
@@ -2214,8 +2254,14 @@ describe(`persistedCollectionOptions`, () => {
           },
           onInsert: async ({ transaction }) => {
             source.begin()
+            // A source truncate leaves storage authorship unknown (D15).
+            // Confirm the local row with an update that writes no metadata.
+            if (metadataOnly) source.truncate({ markReady: false })
             for (const mutation of transaction.mutations)
-              source.write({ type: `insert`, value: mutation.modified })
+              source.write({
+                type: metadataOnly ? `update` : `insert`,
+                value: mutation.modified,
+              })
             await whenSyncAccepted(source.commit())
           },
           persistence: { adapter, coordinator },
@@ -2235,9 +2281,26 @@ describe(`persistedCollectionOptions`, () => {
           await collection.insert(localValidationRow(rank)).when(`settled`)
         const before = rows()
         observe(`before validation`, before)
-        if (complete) {
-          await collection._sync.loadSubset({})
-          if (before.some((row) => row.origin === `local`))
+        if (complete || bounded) {
+          if (changed) {
+            const row = changedValidationRow(rank)
+            adapter.rows.set(row.id, row)
+          }
+          const rowKey = localValidationRow(rank).id
+          if (metadataOnly) {
+            observe(`old row metadata`, source.metadata?.row.get(rowKey))
+            adapter.rowMetadata.set(rowKey, { revision: rank })
+          }
+          const reads = adapter.loadSubsetCalls.length
+          await collection._sync.loadSubset(bounded ? { limit } : {})
+          if (metadataOnly)
+            observe(`new row metadata`, source.metadata?.row.get(rowKey))
+          if (
+            adapter.loadSubsetCalls.length > reads &&
+            adapter.loadSubsetCalls.at(-1)?.options.limit ===
+              (bounded ? limit : undefined) &&
+            before.some((row) => row.origin === `local`)
+          )
             observe(`reach`, state)
         } else {
           collection._sync.unloadSubset(demand)

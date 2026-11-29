@@ -3837,6 +3837,10 @@ class PersistedCollectionRuntime<
   }
 
   private writeStoredMetadata(key: TKey, metadata: unknown): void {
+    // A storage comparison settles the earlier unknown peer observation for
+    // this key, even when it finds no change. Later named notices cannot give
+    // that earlier observation authority over a new metadata seed.
+    if (this.peerWritesUnknown) this.keysKnownSincePeerWrites.add(key)
     const rowMetadata = this.syncControls.metadata?.row
     if (equalPersistedSnapshotValues(rowMetadata?.get(key), metadata)) return
     if (metadata === undefined) rowMetadata?.delete(key)
@@ -4254,12 +4258,16 @@ class PersistedCollectionRuntime<
     }
     const readRows: typeof rows = []
     // An accepted row a hold keeps from consumers is this tab's too.
-    const held = new Set<TKey>()
+    const held = new Map<TKey, T>()
     for (const row of rows) {
-      const accepted = state.getAcceptedSyncedRow(row.key) !== undefined
-      if ((validation && accepted) || this.holdsHydrationSeed(row.key)) continue
+      const accepted = state.getAcceptedSyncedRow(row.key)
+      if (
+        (validation && accepted !== undefined) ||
+        this.holdsHydrationSeed(row.key)
+      )
+        continue
       readRows.push(row)
-      if (accepted) held.add(row.key)
+      if (accepted !== undefined) held.set(row.key, accepted)
     }
 
     return this.withInternalApply(() => {
@@ -4273,19 +4281,26 @@ class PersistedCollectionRuntime<
           if (this.holdsHydrationSeed(key)) continue
           const durable = validation.durable.get(key)
           if (!durable) this.syncControls.write?.({ type: `delete`, key })
-          else if (!equalPersistedSnapshotValues(currentValue, durable.value))
-            this.writeStoredRow(durable, true)
-          else if (!this.keepsMetadata(key))
-            this.writeStoredMetadata(key, durable.metadata)
+          else this.reconcileStoredRow(durable, currentValue)
         }
       }
       for (const row of readRows) {
-        this.writeStoredRow(row, held.has(row.key))
+        this.reconcileStoredRow(row, held.get(row.key))
       }
       if (collectionMetadata)
         this.applyCollectionMetadataSnapshot(collectionMetadata)
       return this.syncControls.commit?.() ?? true
     })
+  }
+
+  private reconcileStoredRow(
+    row: { key: TKey; value: T; metadata?: unknown },
+    currentValue: T | undefined,
+  ): void {
+    if (!equalPersistedSnapshotValues(currentValue, row.value))
+      this.writeStoredRow(row, currentValue !== undefined)
+    else if (!this.keepsMetadata(row.key))
+      this.writeStoredMetadata(row.key, row.metadata)
   }
 
   private getResumeSnapshotGeneration(snapshot: {

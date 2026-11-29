@@ -220,6 +220,12 @@ it(`emits zero rowMetadataMutations when failed-load baseline recovery folds cac
     await receipt
     expect(transactions).toHaveLength(1)
     expect(transactions[0]!.rowMetadataMutations?.length ?? 0).toBe(0)
+    expect(
+      transactions[0]!.mutations.some(
+        (mutation) =>
+          `metadataChanged` in mutation && mutation.metadataChanged === true,
+      ),
+    ).toBe(false)
     expect(source.metadata?.row.get(1)).toEqual({ cached: true })
   } finally {
     await collection.cleanup()

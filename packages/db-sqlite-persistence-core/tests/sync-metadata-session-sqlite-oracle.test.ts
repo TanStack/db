@@ -9,6 +9,7 @@ import {
 import { oracleProperty } from '../../db/tests/oracle-property'
 import {
   registerKeptMetadataDurabilityProperty,
+  registerPeerMetadataObservationProperty,
   registerReadHoldDurabilityProperty,
   registerSeedReinsertReloadProperty,
 } from './sync-metadata-session-campaign-oracle'
@@ -106,6 +107,13 @@ registerKeptMetadataDurabilityProperty({
       ? [recoveryState]
       : [],
   timeout: 240_000,
+})
+
+registerPeerMetadataObservationProperty({
+  property: `sync-metadata-session.sqlite-observed-peer-metadata`,
+  owns: [`src/persisted.ts`],
+  runHistory: (history, grammar) =>
+    runSessionHistory(grammar, history, () => createSQLiteDriver(grammar)),
 })
 
 /**

@@ -5784,6 +5784,16 @@ recovery schedules still need actual Chromium OPFS and Electron IPC receiving
 witnesses; their owner remains this session oracle with the broader receiving
 work tracked by #2272.
 
+The `persisted-observed-peer-metadata` and `sqlite-observed-peer-metadata`
+campaigns cross bare and metadata-bearing seeds with an earlier unnamed
+reload and a later named notice. A completed storage comparison resolves
+unknown authorship for the keys it observes, even if their values agree
+(D15/D18). A named notice then keeps an accepted seed for an object it does
+not write. A fresh unknown observation may still supply differing storage,
+and an earlier read that skipped a held row seed leaves its key unresolved.
+Both receivers cover partial, full, and on-demand paths. Each batch checks
+24 declared states and retains the CI history from PR #2493.
+
 P6 bug-class closeout (2026-11-28,
 [review record](oracle-reviews/2026-11-28-p6-metadata-bug-class.md)): auditing
 PR #2303's unreviewed commits (`60ace06b`, `12558a9d38`) closed three additional
