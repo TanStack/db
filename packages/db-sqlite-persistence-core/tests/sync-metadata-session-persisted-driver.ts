@@ -433,17 +433,21 @@ export async function createPersistedDriver(
         const gate = new Promise<void>((resolve) => {
           open = resolve
         })
-        readGate = { resolve: open }
+        const loadSubset = store.adapter.loadSubset
+        readGate = {
+          resolve: () => {
+            store.adapter.loadSubset = loadSubset
+            open()
+          },
+        }
         let enter: (() => void) | undefined
         if (optimistic)
           readEntered = new Promise<void>((resolve) => {
             enter = resolve
           })
-        const loadSubset = store.adapter.loadSubset
         store.adapter.loadSubset = async (...args) => {
           enter?.()
           await gate
-          store.adapter.loadSubset = loadSubset
           if (readFails === true)
             throw new Error(`simulated local loadSubset failure`)
           return loadSubset(...args)
@@ -590,7 +594,16 @@ export async function createPersistedDriver(
       await drainTurns()
       return rejections
     },
-    cleanup: () => collection.cleanup(),
+    cleanup: () => {
+      // A comparison can stop during a hold. Open fixture gates without
+      // waiting for successful settlement of the transaction under test.
+      readGate?.resolve()
+      readGate = undefined
+      store.releaseStore()
+      resolveMutation?.()
+      resolveMutation = undefined
+      return collection.cleanup()
+    },
   }
 }
 

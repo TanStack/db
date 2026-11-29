@@ -387,6 +387,41 @@ construction reach it. Skipping the acceptance receipt again makes both
 fixed constructions fail at the original observations. The native SQLite
 source FIFO and fixture suites also pass.
 
+### Follow-up findings on `75e29053b`
+
+D4 and D5 require partial row updates to retain their merge base when a
+late hydration seed cannot supply the row. In the controlled receiver,
+two source updates kept the cached field in durable storage. The old model
+expected the second update to drop it if a seed arrived between the commits.
+Both receivers submitted partial updates and kept the field. Native SQLite
+observed the durable row through recovery before the seed, which also made
+the old model's answer correct for that path.
+
+The model now tests whether the seed supplied the row before allowing it
+to displace the durable merge base. The existing read-hold campaign adds
+unhydrated partial updates with an early seed, a late seed, and no seed.
+Each state reaches eight generated histories per fixed and random campaign
+on both receivers. Five controlled constructions and one native construction
+reach each state in each campaign. A narrow early seed can still replace
+the cached field. Explicit replacement and deletion still end the merge.
+The old model failed seven controlled units with the new histories at fixed
+seed `2220039` and in the random campaign. The same read-hold and retired-demand
+campaigns pass after the model and classifier repairs.
+
+| Item | Claim | Disposition and evidence |
+| --- | --- | --- |
+| CR8 | A source remove before commit can make the retired-demand classifier report a row held at the peer notice when it is already absent. | Fixed. The original classifier credited the legal remove case after the run completed. The calibration now rejects it and credits both the original upsert and an upsert that restores the removed row. The classifier checks the last row write in the construction's single held frame. |
+| CR9 | An ignored late seed prevents the model from merging a partial update over the row in storage. | Fixed. The original model failed at the settled durable row on the controlled path. The early-seed, no-seed, and replacement controls passed. The added generated campaign compares the settled durable row on both receivers. |
+| CR10 | An early mismatch can leave the controlled fixture's read, store, and optimistic insert gates closed. | Fixed. A temporary gate probe returned a deliberate source metadata mismatch before release. The old fixture left the read and optimistic insert waiting in one history and the durable store waiting in another. Both probes now observe their gates opening during cleanup. Successful settlement still observes its receipts. |
+
+All three findings concerned the test instrument. The held-row result is
+calibrated against completed legal histories. The durable-row result uses
+the existing controlled and native receiving paths. The fixture probe
+observes entry and release signals. CodeRabbit found two practical ways
+the instrument could mislead and one real cleanup defect. Retain it as a
+test reviewer. Its durable-row claim needed a separate receiving-path
+check to distinguish the native recovery.
+
 ### Recovery after cleanup and restart
 
 The glossary makes cleanup the end of the old sync run. D4, D9, and D18

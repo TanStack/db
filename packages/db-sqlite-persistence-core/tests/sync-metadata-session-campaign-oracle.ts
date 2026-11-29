@@ -322,6 +322,41 @@ export function registerKeptMetadataDurabilityProperty({
 type ReadHoldBatch = ReturnType<typeof readHoldDurabilityBatch>
 type ReadHoldCase = ReadHoldBatch[number]
 
+function unhydratedPartialUpdatesState(history: ReadonlyArray<SessionAction>) {
+  const seedIndex = history.findIndex((action) => action.type === `seed`)
+  const writes = history.filter((action) => action.type !== `seed`)
+  const first = writes[1]
+  const remainder = writes.slice(4, -1)
+  if (
+    writes[0]?.type !== `begin` ||
+    first?.type !== `upsert` ||
+    first.key !== 1 ||
+    first.metadata ||
+    !first.forceUpdate ||
+    writes[2]?.type !== `commit` ||
+    writes[3]?.type !== `begin` ||
+    writes.at(-1)?.type !== `commit` ||
+    remainder.length === 0 ||
+    !remainder.every(
+      (action) =>
+        action.type === `upsert` && action.key === 1 && !action.metadata,
+    )
+  )
+    return undefined
+  if (seedIndex < 0) return `unhydrated partial updates: no seed`
+  const seed = history[seedIndex]
+  if (
+    writes.length !== history.length - 1 ||
+    seed?.type !== `seed` ||
+    seed.key !== 1 ||
+    !seed.bare
+  )
+    return undefined
+  if (seedIndex === 0) return `unhydrated partial updates: early seed`
+  if (seedIndex === 3) return `unhydrated partial updates: late seed`
+  return undefined
+}
+
 /**
  * Identify the premise from the actions that a completed run executed. The
  * authored case name is only the obligation. A failed read needs an actual
@@ -330,6 +365,8 @@ type ReadHoldCase = ReadHoldBatch[number]
  */
 function readHoldState({ grammar, history, preloadDemand }: ReadHoldCase) {
   const holdIndex = history.findIndex((action) => action.type === `hold`)
+  if (holdIndex < 0 && grammar.unhydratedCached && !preloadDemand)
+    return unhydratedPartialUpdatesState(history)
   const hold = history[holdIndex]
   if (hold?.type !== `hold` || !hold.read || hold.store) return undefined
   const releaseIndex = history.findIndex(
@@ -475,8 +512,8 @@ export function registerReadHoldDurabilityProperty({
   >({
     id: property,
     law: {
-      statement: `Buffered commits during a storage read hold preserve D9/D18/D21/D22 across application, abandonment, and failed-load baseline recovery. Source reads and durable metadata traces agree with the session model at each unheld cut and after settlement.`,
-      authority: `Sync metadata session decisions D4, D9, D12, D18, D21 and D22 (packages/db/tests/sync-metadata-session-oracle.ts) and issue #2341.`,
+      statement: `Buffered commits during a storage read hold preserve metadata through application, abandonment, and failed-load recovery. A late seed that supplies no row leaves the durable merge base of a partial update intact. Source reads and durable metadata traces agree with the model at each unheld cut. Durable rows agree at settlement.`,
+      authority: `Sync metadata session decisions D4, D5, D9, D12, D18, D21 and D22 (packages/db/tests/sync-metadata-session-oracle.ts) and issue #2341.`,
       limits,
     },
     owns: [...owns],

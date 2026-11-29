@@ -7,6 +7,8 @@ import {
   persistedPeerOnDemandGrammar,
   queuedMetadataRepairHistoriesArbitrary,
   readHoldDurabilityHistoriesArbitrary,
+  retiredDemandHeldRowBatch,
+  retiredDemandReached,
   runSessionHistory,
   seedReinsertReloadReplay,
 } from '../../db/tests/sync-metadata-session-oracle'
@@ -17,8 +19,46 @@ import {
 } from '../../db/tests/sync-metadata-recovery-oracle'
 import { createPersistedDriver } from './sync-metadata-session-persisted-driver'
 import { createSQLiteDriver } from './sync-metadata-session-sqlite-driver'
-import type { SessionDriver } from '../../db/tests/sync-metadata-session-oracle'
+import type {
+  SessionAction,
+  SessionDriver,
+} from '../../db/tests/sync-metadata-session-oracle'
 import type { RecoveryPhase } from '../../db/tests/sync-metadata-recovery-oracle'
+
+it(`credits a retired-demand delete only while the peer can delete the held row`, async () => {
+  const name = `core-held row deleted by peer reload`
+  for (const repeats of [1, 3]) {
+    const { history } = retiredDemandHeldRowBatch(repeats).find(
+      (entry) => entry.name === name,
+    )!
+    const prefix = history.slice(0, -3)
+    const suffix = history.slice(-3)
+    const remove = { type: `remove`, key: 2 } as const
+    const cases: Array<[Array<SessionAction>, string | undefined]> = [
+      [history, name],
+      [[...prefix, remove, ...suffix], undefined],
+      [
+        [
+          ...prefix,
+          remove,
+          { type: `upsert`, key: 2, metadata: true },
+          ...suffix,
+        ],
+        name,
+      ],
+    ]
+    for (const [actions, reached] of cases) {
+      const result = await runSessionHistory(
+        persistedPeerOnDemandGrammar,
+        actions,
+        () => createPersistedDriver(true, true, false, true, false, true, true),
+      )
+      expect(result.mismatch).toBeUndefined()
+      expect(result.steps).toBe(actions.length)
+      expect(retiredDemandReached(actions)).toBe(reached)
+    }
+  }
+})
 
 it(`retains missing-row metadata boundaries in every generated batch`, () => {
   const required = new Set([

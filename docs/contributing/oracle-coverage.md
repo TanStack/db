@@ -5817,6 +5817,9 @@ production defects in the same bug class across `src/persisted.ts` and
    already-seeded and unhydrated cached rows (`seedBaselineMetadata`). Covered
    by `sync-metadata-session.{persisted,sqlite}-read-hold-durability` and
    `sync-metadata-write-work.test.ts`.
+   Both session campaigns also check the settled durable value across
+   unhydrated partial updates with an early seed, a late seed, or no seed.
+   A late seed that supplied no row leaves the durable merge base intact.
    The controlled `sync-metadata-session.persisted-restart-seed-metadata`
    campaign compares two runs of the same Collection with the same durable
    adapter. After cleanup, a failed read recovers the cached row's metadata

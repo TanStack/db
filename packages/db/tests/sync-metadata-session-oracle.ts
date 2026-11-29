@@ -1152,7 +1152,9 @@ export const missingRowMetadataHistoriesArbitrary =
  * - failed local subset read recovering a cached row under a partial update,
  *   followed by a later `DbClient` seed (testing D9/D18 seed authority and
  *   zero spurious durable metadata mutation), and
- * - failed local subset read with an explicit metadata write (control).
+ * - failed local subset read with an explicit metadata write (control), and
+ * - ordinary partial updates against unhydrated storage, with and without a
+ *   seed that supplied the source row's merge base (D4/D5).
  */
 export const readHoldDurabilityInputArbitrary = fc.record({
   narrow: fc.boolean(),
@@ -1173,6 +1175,9 @@ export const readHoldDurabilityCaseNames = [
   `failed read after late metadata seed on unhydrated row: implicit keep`,
   `failed read after late bare seed on unhydrated row: implicit keep`,
   `failed read after partial source update without a seed: implicit keep`,
+  `unhydrated partial updates: early seed`,
+  `unhydrated partial updates: late seed`,
+  `unhydrated partial updates: no seed`,
 ] as const
 
 export function readHoldDurabilityBatch({
@@ -1361,6 +1366,28 @@ export function readHoldDurabilityBatch({
         { type: `release` },
       ] as Array<SessionAction>,
     })),
+    ...([`early seed`, `late seed`, `no seed`] as const).map((order) => {
+      const seed = { type: `seed`, key: 1, bare: true, narrow } as const
+      return {
+        name: `unhydrated partial updates: ${order}`,
+        grammar: persistedReadUnhydratedGrammar,
+        preloadDemand: false,
+        history: [
+          ...(order === `early seed` ? [seed] : []),
+          { type: `begin` },
+          { type: `upsert`, key: 1, metadata: false, forceUpdate: true },
+          { type: `commit` },
+          ...(order === `late seed` ? [seed] : []),
+          { type: `begin` },
+          ...Array.from({ length: repeats }, (): SessionAction => ({
+            type: `upsert`,
+            key: 1,
+            metadata: false,
+          })),
+          { type: `commit` },
+        ] as Array<SessionAction>,
+      }
+    }),
   ]
 }
 
@@ -1483,6 +1510,13 @@ export function retiredDemandReached(
     )?.name
   }
   const notice = history.at(-2)
+  // This construction has a single frame. A truncate would bypass the hold
+  // and a remove may leave no row for the notice to change.
+  const writes = history.slice(3, -3)
+  const lastRowWrite = writes
+    .filter((action) => action.type === `upsert` || action.type === `remove`)
+    .reverse()
+    .find((action) => action.key === 2)
   if (
     event?.type !== `hold` ||
     event.store ||
@@ -1492,10 +1526,11 @@ export function retiredDemandReached(
     history.at(-1)?.type !== `release` ||
     notice?.type !== `peer` ||
     notice.key !== 2 ||
-    !history.some(
-      (action) =>
-        action.type === `upsert` && action.key === 2 && action.metadata,
-    )
+    writes.some(
+      (action) => action.type !== `upsert` && action.type !== `remove`,
+    ) ||
+    lastRowWrite?.type !== `upsert` ||
+    !lastRowWrite.metadata
   )
     return undefined
   return retiredDemandHeldRowCases.find(
@@ -2278,21 +2313,24 @@ export class SessionModel {
       const foldedRow = writesRow
         ? this.fold(`row`, key, entries)
         : previous.row
+      // A late seed ignored by the source fold cannot displace storage's
+      // existing merge base. Only a seed that supplied the row can do that.
       const mergedPartialRow =
         writesRow &&
         !this.fullRows &&
         previous.row.present &&
         foldedRow.present &&
         !truncates &&
-        !entries.some(
-          (entry) =>
-            (`seed` in entry && entry.seed.key === key) ||
-            (`event` in entry &&
-              (entry.event.truncate
-                ? truncatesRow(entry.event, key)
-                : entry.event.store === `row` &&
-                  entry.event.key === key &&
-                  entry.event.rowWrite !== `update`)),
+        !entries.some((entry, index) =>
+          `seed` in entry
+            ? entry.seed.key === key &&
+              entry.seed.lost?.row !== true &&
+              !this.sourceWroteBefore(`row`, key, entries, index)
+            : entry.event.truncate
+              ? truncatesRow(entry.event, key)
+              : entry.event.store === `row` &&
+                entry.event.key === key &&
+                entry.event.rowWrite !== `update`,
         )
           ? {
               present: true as const,
