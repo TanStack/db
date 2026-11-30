@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/powersync-db-collection",
-  "version": "1.0.0-rc.1.5",
+  "version": "1.0.0-rc.1.6",
   "description": "PowerSync collection for TanStack DB",
   "author": "POWERSYNC",
   "license": "MIT",
@@ -25,9 +25,11 @@
   ],
   "scripts": {
     "build": "vite build",
+    "test:build": "node ../../scripts/check-built-package.mjs",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
-    "test": "vitest --run"
+    "test": "vitest --run",
+    "test:oracles": "vitest run --coverage.enabled=false tests/batch-decode-conformance-oracle.property.test.ts tests/demand-union-conformance-oracle.property.test.ts tests/eager-live-source-conformance-oracle.property.test.ts tests/eager-reload-conformance-oracle.property.test.ts tests/hook-lifecycle-conformance-oracle.property.test.ts tests/initial-receipt-conformance-oracle.property.test.ts tests/persisted-baseline-lifecycle-oracle.test.ts tests/persisted-capability-conformance-oracle.test.ts tests/persisted-startup-conformance-oracle.property.test.ts"
   },
   "type": "module",
   "main": "dist/cjs/index.cjs",
