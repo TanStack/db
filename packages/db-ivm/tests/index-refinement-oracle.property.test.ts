@@ -63,8 +63,10 @@
  * pair when the module's random constants make it collide, another pair
  * otherwise. Under both, `Index`, `D2` `reduce`, and `D2` `join` must keep
  * distinct structural values separate on both sides of promotion, cancel
- * matching copies, and preserve distinct `RegExp` instances with
- * `lastIndex: NaN`.
+ * matching copies, and emit each reduce summary and join row at its signed
+ * multiplicity. One more distinct value then hashes nothing below the
+ * threshold, every value once at promotion, and only itself in a promoted
+ * bucket.
  *
  * Update, threshold, reversed-field, and demotion work law
  * (`ivm.index-update-work`): a two-entry prefixed join update delta, its
@@ -106,9 +108,9 @@
  * Known omissions: compaction and structural payloads beyond scalars, prefixed
  * tuples, `RegExp` `lastIndex`, the update-work row shapes, colliding objects,
  * and cyclic or deep rejected objects remain outside this owner. The
- * reversed-field bound runs at one bucket size, and the `RegExp` and
- * rehash-count probes of `ivm.index-hash-collision` do not vary with the
- * history. Work counting, memory use, and speed are laws of the Index
+ * reversed-field bound runs at one bucket size, and `RegExp` values with a
+ * `NaN` `lastIndex` have an ordinary test in indexes.test.ts. Work counting,
+ * memory use, and speed are laws of the Index
  * (maintainer decision, 2026-11-30): `ivm.index-update-work` and the work
  * bound of `ivm.index-bucket-promotion` enforce the work laws, and no owner
  * yet measures memory.
@@ -532,10 +534,25 @@ const updateWorkArbitrary: fc.Arbitrary<UpdateWorkHistory> = fc.record({
   survivor: fc.integer({ min: 0, max: 7 }),
 })
 
+// An entry of the update delta or the appended state, as
+// `prefix/version/row/join-key`: the tuple's prefix, the row version, which
+// fixture row the tuple refers to (`old`, `new`, or `other`), and its trailing
+// join key. The Index stores the tuples it is given, so every part must come
+// back as added; the version alone would pass a tuple stored under another
+// prefix or join key.
 type UpdateWorkCut = {
-  entries: Array<[number, number]>
+  entries: Array<[string, number]>
   has: boolean
   untouchedReads: number
+}
+
+function updateEntryLabel(
+  prefix: Prefix,
+  version: number,
+  row: `old` | `new` | `other`,
+  joinKey: string,
+): string {
+  return `${String(prefix)}/${version}/${row}/${joinKey}`
 }
 
 type BucketWorkCut = {
@@ -544,9 +561,13 @@ type BucketWorkCut = {
   postPromotionPeerReads: number
 }
 
+// After the demotion history: the heavy reads of the last addition, and the
+// versions the bucket then holds, so a demotion that loses its surviving row
+// cannot pass on a cheap first-entry insert.
 type ReversedAndDemotionCut = {
   reversedBounded: boolean
   demotedHeavyReads: number
+  entries: Array<[number, number]>
 }
 
 type UpdateWorkExpected = {
@@ -606,11 +627,23 @@ function driveUpdateWorkCounted(
   const newRow = makeRow(history.after)
   type Tuple = [Prefix, { doc: ReturnType<typeof makeRow> }, string]
 
-  const entriesOf = (index: Index<string, Tuple>): Array<[number, number]> =>
+  const entriesOf = (index: Index<string, Tuple>): Array<[string, number]> =>
     index
       .get(`join-key`)
-      .map(([tuple, mult]): [number, number] => [tuple[1].doc.version, mult])
-      .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+      .map(([tuple, mult]): [string, number] => [
+        updateEntryLabel(
+          tuple[0],
+          tuple[1].doc.version,
+          tuple[1].doc === oldRow
+            ? `old`
+            : tuple[1].doc === newRow
+              ? `new`
+              : `other`,
+          tuple[2],
+        ),
+        mult,
+      ])
+      .sort(byLabel)
 
   const stateIndex = new Index<string, Tuple>()
   stateIndex.addValue(`join-key`, [
@@ -759,6 +792,10 @@ function driveUpdateWorkCounted(
   observe(`after reversed and demotion`, {
     reversedBounded: reversedHeavyReads <= reversedCount * 2,
     demotedHeavyReads,
+    entries: demoteIndex
+      .get(`demote-key`)
+      .map(([tuple, mult]): [number, number] => [tuple[1].version, mult])
+      .sort((a, b) => a[0] - b[0] || a[1] - b[1]),
   } satisfies ReversedAndDemotionCut)
 
   observe(
@@ -833,6 +870,12 @@ function checkUpdateWork(
           `demoted bucket work`,
           actual.demotedHeavyReads,
           expected.reversedAndDemotion.demotedHeavyReads,
+        ) ??
+        differs(
+          checkpoint,
+          `demoted bucket entries`,
+          actual.entries,
+          expected.reversedAndDemotion.entries,
         )
       if (mismatch) return mismatch
     }
@@ -985,22 +1028,22 @@ function driveAtomicPromotion(
 type AtomicExpectedStep = {
   label: string
   multiplicity: number
-  // `hash()` rejects only cyclic and deep values, so an addition may throw
-  // only once the history holds one.
-  mayThrow: boolean
 }
 
 function expectedAtomicPromotion(
   history: AtomicPromotionHistory,
 ): Array<AtomicExpectedStep> {
-  return history.steps.map((step, position) => ({
+  return history.steps.map((step) => ({
     label: atomicStepLabel(step),
     multiplicity: step.multiplicity,
-    mayThrow: history.steps
-      .slice(0, position + 1)
-      .some((earlier) => earlier.kind !== `row`),
   }))
 }
+
+// `hash()` rejects only cyclic and deep values, so an addition may throw only
+// when the incoming value is one, or the key holds one at that moment. A value
+// that an earlier addition rejected was never stored, so it authorizes
+// nothing later.
+const ordinary = (label: string): boolean => label.startsWith(`row-`)
 
 // The model sums the additions that returned. An addition that threw adds
 // nothing, so the expected observations after it are the ones before it. The
@@ -1016,7 +1059,9 @@ function checkAtomicPromotion(
   for (const { checkpoint, value } of trace) {
     if (checkpoint === `reach`) continue
     const actual = value as AtomicStepCut
-    const { label, multiplicity, mayThrow } = expected[position++]!
+    const { label, multiplicity } = expected[position++]!
+    const mayThrow =
+      !ordinary(label) || [...sums.keys()].some((held) => !ordinary(held))
     if (actual.threw === null) {
       const sum = (sums.get(label) ?? 0) + multiplicity
       if (sum === 0) sums.delete(label)
@@ -1107,11 +1152,25 @@ type DeepCachedNode = {
 
 type DeepCachedValue = DeepCachedNode | [`p`, DeepCachedNode]
 
+// An entry of the deep history as `prefix:depth:tags:leaf`: whether the value
+// carries the `p` prefix, how many links the chain has, how many of them carry
+// a multi-key tag, and the leaf. The Index stores the values it is given, so
+// the whole shape must come back; the leaf alone would pass a copy returned
+// under another prefix or with a shortened chain.
 type DeepCachedExpected = {
   threw: boolean
-  leaves: Array<[number, number]>
+  entries: Array<[string, number]>
   has: boolean
   presence: IndexPresence
+}
+
+function deepEntryLabel(
+  prefixed: boolean,
+  depth: number,
+  tags: number,
+  leaf: number,
+): string {
+  return `${prefixed ? `p` : `-`}:${depth}:${tags}:${leaf}`
 }
 
 function buildDeepCached(
@@ -1129,17 +1188,36 @@ function buildDeepCached(
   return node
 }
 
-function readDeepLeaf(value: DeepCachedValue): number {
+// Walk a stored value iteratively (the chain is deeper than the call stack
+// allows) and label its shape.
+function readDeepEntry(value: DeepCachedValue): string {
   let node: DeepCachedNode = Array.isArray(value) ? value[1] : value
-  while (node.next !== undefined) node = node.next
-  return node.leaf!
+  let depth = 0
+  let tags = 0
+  while (node.next !== undefined) {
+    depth++
+    if (node.tag !== undefined) tags++
+    node = node.next
+  }
+  return deepEntryLabel(Array.isArray(value), depth, tags, node.leaf!)
 }
 
 function expectedDeepCached(history: DeepCachedHistory): DeepCachedExpected {
+  // Every value of the history has the history's prefix, depth, and shape; a
+  // multi-key chain tags each of its links.
+  const entry = (leaf: number): [string, number] => [
+    deepEntryLabel(
+      history.prefixed,
+      history.depth,
+      history.shape === `multi-key` ? history.depth : 0,
+      leaf,
+    ),
+    1,
+  ]
   if (history.mode === `retract-equal`) {
     return {
       threw: false,
-      leaves: [],
+      entries: [],
       has: false,
       presence: {
         hasPresence: false,
@@ -1151,7 +1229,7 @@ function expectedDeepCached(history: DeepCachedHistory): DeepCachedExpected {
   if (history.mode === `keep-distinct`) {
     return {
       threw: false,
-      leaves: [[2, 1]],
+      entries: [entry(2)],
       has: true,
       presence: {
         hasPresence: true,
@@ -1162,10 +1240,7 @@ function expectedDeepCached(history: DeepCachedHistory): DeepCachedExpected {
   }
   return {
     threw: false,
-    leaves: [
-      [1, 1],
-      [3, 1],
-    ],
+    entries: [entry(1), entry(3)],
     has: true,
     presence: {
       hasPresence: true,
@@ -1204,14 +1279,14 @@ function driveDeepCached(
     threw = true
   }
 
-  const leaves: Array<[number, number]> = index
+  const entries: Array<[string, number]> = index
     .get(`k1`)
-    .map(([v, m]): [number, number] => [readDeepLeaf(v), m])
-    .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+    .map(([v, m]): [string, number] => [readDeepEntry(v), m])
+    .sort(byLabel)
 
   observe(`after deep cached history`, {
     threw,
-    leaves,
+    entries,
     has: index.has(`k1`),
     presence: {
       hasPresence: index.hasPresence(`k1`),
@@ -1237,8 +1312,8 @@ function checkDeepCached(
       differs(
         checkpoint,
         `deep multiset entries`,
-        actual.leaves,
-        expected.leaves,
+        actual.entries,
+        expected.entries,
       ) ??
       differs(checkpoint, `key presence`, actual.has, expected.has) ??
       differs(
@@ -1317,40 +1392,59 @@ function collisionRows(digest: CollisionDigest): ReadonlyArray<CollisionRow> {
   return realCollisionRows
 }
 
+// The observation after a colliding history. `reduceEntries` and
+// `joinEntries` are the consolidated outputs of the two operators, each
+// summary or row with its signed multiplicity, so a dropped negative result or
+// a doubled emission fails. `probeHashCalls` counts the `hash` calls that one
+// more distinct value costs after the history: the work law of the bucket.
 type CollisionExpected = {
   indexEntries: Array<[string, number]>
   has: boolean
   presence: IndexPresence
-  reduceIds: Array<string>
-  joinIds: Array<string>
-  regexpNaNDistinct: boolean
-  postDeleteRehashCalls: number
+  reduceEntries: Array<[string, number]>
+  joinEntries: Array<[string, number]>
+  probeHashCalls: number
 }
 
 type CollisionObserved = CollisionExpected
 
+// Hash work for one more distinct value (work counting is a law of the Index,
+// maintainer decision 2026-11-30). A bucket of at most two values hashes
+// nothing. The third distinct value promotes the bucket and hashes every value
+// once. A promoted bucket hashes only the new value, and it stays promoted
+// until one value remains, so a bucket that shrank to two or three still
+// hashes one. These are the counts that the storage strategy of `indexes.ts`
+// promises; the thresholds 3 and 1 are where it draws the lines.
+function hashCallsForOneMore(counts: Array<number>): number {
+  let promoted = false
+  for (const held of counts) {
+    if (held >= 3) promoted = true
+    if (held <= 1) promoted = false
+  }
+  const held = counts.at(-1) ?? 0
+  if (promoted) return 1
+  return held === 2 ? 3 : 0
+}
+
 function expectedCollision(history: CollisionHistory): CollisionExpected {
   const rows = collisionRows(history.digest)
   const counts = new Map<string, number>()
+  const heldCounts: Array<number> = []
   for (const { id, multiplicity } of history.steps) {
     const label = rows[id]!.id
     const next = (counts.get(label) ?? 0) + multiplicity
     if (next === 0) counts.delete(label)
     else counts.set(label, next)
+    heldCounts.push(counts.size)
   }
-  const indexEntries = [...counts.entries()].sort((a, b) =>
-    a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0,
-  )
+  const indexEntries = [...counts.entries()].sort(byLabel)
   let consolidatedMultiplicity = 0
   for (const [, mult] of indexEntries) consolidatedMultiplicity += mult
   const hasPresence = consolidatedMultiplicity !== 0
-  const positiveIds = indexEntries
-    .filter(([, mult]) => mult > 0)
-    .flatMap(([label, mult]) => Array.from({ length: mult }, () => label))
-  const reduceIds =
-    indexEntries.length > 0
-      ? [indexEntries.map(([label, mult]) => `${label}:${mult}`).join(`,`)]
-      : []
+  // The reducer summarizes the key's entries; its output holds the current
+  // summary once, earlier summaries having been retracted. The inner join
+  // pairs each entry with the one right row at +1, so it repeats the entries.
+  const summary = indexEntries.map(([label, mult]) => `${label}:${mult}`)
   return {
     indexEntries,
     has: indexEntries.length > 0,
@@ -1359,10 +1453,9 @@ function expectedCollision(history: CollisionHistory): CollisionExpected {
       consolidatedMultiplicity,
       inPresenceKeys: hasPresence,
     },
-    reduceIds,
-    joinIds: positiveIds,
-    regexpNaNDistinct: true,
-    postDeleteRehashCalls: 1,
+    reduceEntries: indexEntries.length > 0 ? [[summary.join(`,`), 1]] : [],
+    joinEntries: indexEntries,
+    probeHashCalls: hashCallsForOneMore(heldCounts),
   }
 }
 
@@ -1457,59 +1550,36 @@ function driveCollision(
     const indexEntries: Array<[string, number]> = index
       .get(`k1`)
       .map(([v, m]): [string, number] => [Array.isArray(v) ? v[1].id : v.id, m])
-      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-
-    // Separate RegExp instances with lastIndex = NaN remain distinct on both
-    // sides of promotion (matching D2 value identity / equalHashValues).
-    const reIndex = new Index<string, RegExp>()
-    const makeNaNRe = () => {
-      const re = /same/g
-      re.lastIndex = Number.NaN
-      return re
+      .sort(byLabel)
+    const has = index.has(`k1`)
+    const presence: IndexPresence = {
+      hasPresence: index.hasPresence(`k1`),
+      consolidatedMultiplicity: index.getConsolidatedMultiplicity(`k1`),
+      inPresenceKeys: new Set(index.getPresenceKeys()).has(`k1`),
     }
-    for (let i = 0; i < 4; i++) reIndex.addValue(`re`, [makeNaNRe(), 1])
-    const regexpNaNDistinct = reIndex.get(`re`).length === 4
 
-    // A promoted bucket that shrinks to three entries stays promoted: adding
-    // a fourth entry must hash only that entry, not demote and rehash.
-    const rehashIndex = new Index<string, CollisionRow>()
-    const rehashRows = Array.from({ length: 4 }, (_, i) => ({
-      id: `c-${i}`,
-      value: i,
-    }))
-    for (const row of rehashRows) rehashIndex.addValue(`k1`, [row, 1])
-    rehashIndex.addValue(`k1`, [rehashRows[0]!, -1])
+    // One more distinct value, after every observation of the history: the
+    // `hash` calls it costs are the bucket's work law.
+    const probe: CollisionRow = { id: `probe`, value: 1000 }
     spy.mockClear()
-    rehashIndex.addValue(`k1`, [{ id: `c-4`, value: 4 }, 1])
-    const postDeleteRehashCalls = spy.mock.calls.length
-
-    const reduceIds = [...reduceOut.entries()]
-      .filter(([, m]) => m > 0)
-      .map(([k]) => k)
-      .sort()
-    const joinIds = [...joinOut.entries()]
-      .filter(([, m]) => m > 0)
-      .flatMap(([k, m]) => Array.from({ length: m }, () => k))
-      .sort()
+    index.addValue(`k1`, [history.prefixed ? [`p`, probe] : probe, 1])
+    const probeHashCalls = spy.mock.calls.length
 
     observe(`after colliding history`, {
       indexEntries,
-      has: index.has(`k1`),
-      presence: {
-        hasPresence: index.hasPresence(`k1`),
-        consolidatedMultiplicity: index.getConsolidatedMultiplicity(`k1`),
-        inPresenceKeys: new Set(index.getPresenceKeys()).has(`k1`),
-      },
-      reduceIds,
-      joinIds,
-      regexpNaNDistinct,
-      postDeleteRehashCalls,
+      has,
+      presence,
+      reduceEntries: [...reduceOut.entries()].sort(byLabel),
+      joinEntries: [...joinOut.entries()].sort(byLabel),
+      probeHashCalls,
     } satisfies CollisionObserved)
 
     if (maxBucket === 2) observe(`reach`, `colliding-small-bucket`)
     if (maxBucket >= 3) {
       observe(`reach`, `colliding-small-bucket`)
       observe(`reach`, `colliding-promoted-bucket`)
+      if (indexEntries.length === 2)
+        observe(`reach`, `colliding-promoted-shrunk-to-two`)
     }
     if (drained) observe(`reach`, `colliding-drain`)
     if (heldRealPair) observe(`reach`, `real-digest-collision`)
@@ -1543,26 +1613,20 @@ function checkCollision(
       differs(
         checkpoint,
         `collision-safe reduce`,
-        actual.reduceIds,
-        expected.reduceIds,
+        actual.reduceEntries,
+        expected.reduceEntries,
       ) ??
       differs(
         checkpoint,
         `collision-safe join`,
-        actual.joinIds,
-        expected.joinIds,
+        actual.joinEntries,
+        expected.joinEntries,
       ) ??
       differs(
         checkpoint,
-        `regexp NaN consistency`,
-        actual.regexpNaNDistinct,
-        expected.regexpNaNDistinct,
-      ) ??
-      differs(
-        checkpoint,
-        `no colliding-bucket thrashing`,
-        actual.postDeleteRehashCalls,
-        expected.postDeleteRehashCalls,
+        `hash calls per addition`,
+        actual.probeHashCalls,
+        expected.probeHashCalls,
       )
     if (mismatch) return mismatch
   }
@@ -1598,9 +1662,11 @@ const snapshotArbitrary: fc.Arbitrary<SnapshotHistory> = fc.record({
 })
 
 type SnapshotCut = {
-  // Each entry of the `get` result as the caller's walk read it.
+  // The `get` result as returned, before the walk, in its own order.
+  returned: Array<[string, number]>
+  // Each entry of the `get` result as the caller's walk read it, in order.
   walked: Array<[string, number]>
-  // The same array, read again after the walk.
+  // The same array, read again after the walk, in order.
   after: Array<[string, number]>
   entries: Array<[string, number]>
 }
@@ -1657,6 +1723,7 @@ function driveSnapshot(
     const visit = history.visit % history.size
     const target = values[history.target % history.size]!
     const read = index.get(`k1`)
+    const returned = read.map(project)
     const walked: Array<[string, number]> = []
     for (let position = 0; position < read.length; position++) {
       walked.push(project(read[position]!))
@@ -1675,15 +1742,18 @@ function driveSnapshot(
     }
 
     observe(`after walk`, {
-      walked: walked.sort(byLabel),
-      after: read.map(project).sort(byLabel),
+      returned,
+      walked,
+      after: read.map(project),
       entries: index.get(`k1`).map(project).sort(byLabel),
     } satisfies SnapshotCut)
     observe(
       `reach`,
       history.size <= 2 ? `small-bucket-read` : `promoted-bucket-read`,
     )
-    if (history.collide && history.size >= 2)
+    // A bucket of two never hashes, so only a promoted bucket reads colliding
+    // storage.
+    if (history.collide && history.size >= 3)
       observe(`reach`, `colliding-bucket-read`)
   } finally {
     spy.mockRestore()
@@ -1698,9 +1768,22 @@ function checkSnapshot(
   for (const { checkpoint, value } of trace) {
     if (checkpoint === `reach`) continue
     const actual = value as SnapshotCut
+    // The result holds each row once (model), and the walk and the reread see
+    // it exactly as returned, entry for entry and in order (stability).
     const mismatch =
-      differs(checkpoint, `stable get result`, actual.walked, expected.read) ??
-      differs(checkpoint, `stable get result`, actual.after, expected.read) ??
+      differs(
+        checkpoint,
+        `read entries`,
+        [...actual.returned].sort(byLabel),
+        expected.read,
+      ) ??
+      differs(
+        checkpoint,
+        `stable get result`,
+        actual.walked,
+        actual.returned,
+      ) ??
+      differs(checkpoint, `stable get result`, actual.after, actual.returned) ??
       differs(
         checkpoint,
         `summed multiplicities`,
@@ -1960,15 +2043,38 @@ describe(`Index refinement oracle`, () => {
     },
     model: (history): UpdateWorkExpected => ({
       delta: {
-        entries: [
-          [history.before, -1],
-          [history.after, 1],
-        ],
+        entries: (
+          [
+            [
+              updateEntryLabel(
+                history.prefix,
+                history.before,
+                `old`,
+                `join-key`,
+              ),
+              -1,
+            ],
+            [
+              updateEntryLabel(
+                history.prefix,
+                history.after,
+                `new`,
+                `join-key`,
+              ),
+              1,
+            ],
+          ] as Array<[string, number]>
+        ).sort(byLabel),
         has: true,
         untouchedReads: 0,
       },
       appended: {
-        entries: [[history.after, 1]],
+        entries: [
+          [
+            updateEntryLabel(history.prefix, history.after, `new`, `join-key`),
+            1,
+          ],
+        ],
         has: true,
         untouchedReads: 0,
       },
@@ -1981,12 +2087,56 @@ describe(`Index refinement oracle`, () => {
       reversedAndDemotion: {
         reversedBounded: true,
         demotedHeavyReads: 0,
+        // The surviving row and the one added after demotion.
+        entries: [
+          [history.survivor % history.peak, 1],
+          [999, 1],
+        ],
       },
       kindTests: 0,
     }),
     driver: driveUpdateWork,
     check: checkUpdateWork,
     calibrations: [
+      {
+        name: `rejects a delta tuple stored under another join key`,
+        law: `delta versions`,
+        history: { constructed: `retract-first row update` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after delta`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as UpdateWorkCut),
+                    entries: (entry.value as UpdateWorkCut).entries.map(
+                      ([label, mult]): [string, number] => [
+                        label.replace(/join-key$/, `other-key`),
+                        mult,
+                      ],
+                    ),
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a demotion that loses the surviving row`,
+        law: `demoted bucket entries`,
+        history: { constructed: `promoted-bucket boundary at 3 distinct rows` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after reversed and demotion`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReversedAndDemotionCut),
+                    entries: [[999, 1]],
+                  },
+                }
+              : entry,
+          ),
+      },
       {
         name: `rejects an update that reads untouched trailing fields`,
         law: `bounded update work`,
@@ -2279,9 +2429,9 @@ describe(`Index refinement oracle`, () => {
   oracleProperty({
     id: `ivm.index-hash-collision`,
     law: {
-      statement: `Under 32-bit hash collisions, forced by a constant digest and real between a birthday-searched pair of rows, Index, D2 reduce, and D2 join keep distinct structural values separate on both sides of promotion, cancel equal values, and keep distinct NaN-lastIndex RegExps separate.`,
-      authority: `D2 value identity (glossary.md, hash-identity-oracle.property.test.ts) and D2 Index storage collision defect (oracle-coverage.md).`,
-      limits: `Up to 16 signed additions of 10 distinct object payloads under a forced constant digest or under the unreplaced hash with one colliding pair, plus fixed 4-entry NaN-lastIndex RegExp and rehash-count probes that do not vary with the history. A get result under later changes to the Index is covered by ivm.index-get-snapshot.`,
+      statement: `Under 32-bit hash collisions, forced by a constant digest and real between a birthday-searched pair of rows, Index, D2 reduce, and D2 join keep distinct structural values separate on both sides of promotion, cancel equal values, and emit each reduce summary and join row at its signed multiplicity; one more distinct value then hashes nothing below the threshold, every value once at promotion, and only itself in a promoted bucket.`,
+      authority: `D2 value identity (glossary.md, hash-identity-oracle.property.test.ts), D2 Index storage collision defect (oracle-coverage.md), and work counting as a law of the Index (maintainer decision, 2026-11-30).`,
+      limits: `Up to 16 signed additions of 10 distinct object payloads under a forced constant digest or under the unreplaced hash with one colliding pair. RegExp values with a NaN lastIndex, which collide by hash normalization, have an ordinary test in indexes.test.ts. A get result under later changes to the Index is covered by ivm.index-get-snapshot.`,
     },
     owns: [
       `src/indexes.ts#Index.addValue`,
@@ -2295,10 +2445,39 @@ describe(`Index refinement oracle`, () => {
       states: [
         `colliding-small-bucket`,
         `colliding-promoted-bucket`,
+        `colliding-promoted-shrunk-to-two`,
         `colliding-drain`,
         `real-digest-collision`,
       ],
       constructed: [
+        {
+          // A promoted bucket that shrank to two values stays promoted, so one
+          // more value hashes once; a bucket that demoted at two would hash
+          // all three.
+          name: `promoted colliding bucket shrunk to two values`,
+          enters: [
+            `colliding-small-bucket`,
+            `colliding-promoted-bucket`,
+            `colliding-promoted-shrunk-to-two`,
+          ],
+          build: (history) => ({
+            prefixed: history.prefixed,
+            digest: `forced`,
+            steps: [
+              { id: 0, multiplicity: 1 },
+              { id: 1, multiplicity: 1 },
+              { id: 2, multiplicity: 1 },
+              { id: 3, multiplicity: 1 },
+              { id: 0, multiplicity: -1 },
+              { id: 1, multiplicity: -1 },
+              {
+                id: 2,
+                multiplicity:
+                  Math.abs(history.steps[0]?.multiplicity ?? 1) || 1,
+              },
+            ],
+          }),
+        },
         {
           name: `unprefixed colliding rows promoted past threshold and drained`,
           enters: [
@@ -2400,7 +2579,50 @@ describe(`Index refinement oracle`, () => {
                   ...entry,
                   value: {
                     ...(entry.value as CollisionObserved),
-                    reduceIds: [`item-1:2`],
+                    reduceEntries: [[`item-1:2`, 1]],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a reduce summary emitted at weight 2`,
+        law: `collision-safe reduce`,
+        history: {
+          constructed: `prefixed colliding rows promoted past threshold`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after colliding history`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CollisionObserved),
+                    reduceEntries: (
+                      entry.value as CollisionObserved
+                    ).reduceEntries.map(([summary]): [string, number] => [
+                      summary,
+                      2,
+                    ]),
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a promoted bucket that rehashes every value`,
+        law: `hash calls per addition`,
+        history: {
+          constructed: `prefixed colliding rows promoted past threshold`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after colliding history`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CollisionObserved),
+                    probeHashCalls: 3,
                   },
                 }
               : entry,
@@ -2440,7 +2662,31 @@ describe(`Index refinement oracle`, () => {
                   ...entry,
                   value: {
                     ...(entry.value as CollisionObserved),
-                    joinIds: [`item-1`, `item-1`],
+                    joinEntries: [[`item-1`, 2]],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects join output whose multiplicities are off by one`,
+        law: `collision-safe join`,
+        history: {
+          constructed: `prefixed colliding rows promoted past threshold`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after colliding history`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CollisionObserved),
+                    joinEntries: (
+                      entry.value as CollisionObserved
+                    ).joinEntries.map(([label, mult]): [string, number] => [
+                      label,
+                      mult + 1,
+                    ]),
                   },
                 }
               : entry,
@@ -2543,7 +2789,31 @@ describe(`Index refinement oracle`, () => {
                   ...entry,
                   value: {
                     ...(entry.value as DeepCachedExpected),
-                    leaves: [],
+                    entries: [],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a deep entry returned without its prefix`,
+        law: `deep multiset entries`,
+        history: {
+          constructed: `prefixed multi-key deep chain keeps leaf-differing copy distinct`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after deep cached history`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as DeepCachedExpected),
+                    entries: (entry.value as DeepCachedExpected).entries.map(
+                      ([label, mult]): [string, number] => [
+                        label.replace(/^p:/, `-:`),
+                        mult,
+                      ],
+                    ),
                   },
                 }
               : entry,
@@ -2610,6 +2880,23 @@ describe(`Index refinement oracle`, () => {
                     after: (entry.value as SnapshotCut).after.map(
                       ([label, mult]): [string, number] => [label, mult + 1],
                     ),
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a get result whose order changed after the walk`,
+        law: `stable get result`,
+        history: { constructed: `later entry removed during the walk` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after walk`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SnapshotCut),
+                    after: [...(entry.value as SnapshotCut).after].reverse(),
                   },
                 }
               : entry,
