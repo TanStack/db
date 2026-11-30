@@ -5,7 +5,7 @@
 This record evaluates CodeRabbit review `6122081418`, submitted against
 `e606de8015339dff9e766e31b6fdf79cbb5de49f`. Evaluation started at
 `a670d26334598772f84c7c89b8bda90fe618b6ad`, a formatting-only successor.
-The implementation revision is recorded below after commit. Earlier evidence
+The implementation revision is `d66777f36c23ceaf69352f5c8896efe643665e26`. Earlier evidence
 in `2026-11-30-cold-receivers-and-startup-ownership.md` remains historical.
 
 Public inferred return types are part of the package surface. A minified
@@ -165,7 +165,14 @@ operation tracking. Public names remain intact to meet the size target.
   the existing cross-package receiving fixtures. Both pass.
 - Typed changed-file ESLint passes with existing warnings and no errors.
   Mangle validation and its source-parser calibrations pass.
-- Final full Query DB and changed-oracle lint outcomes are appended below.
+- Full Query DB: **7,789** passing checks and the same **two expected failures**,
+  across 95 files, with no type errors.
+- React window, infinite-query/conformance, and production-bundle receivers:
+  **1,591** passing checks across five files, with no type errors.
+- SSR bundle exclusion and positive transport controls pass for ordinary,
+  Suspense, and infinite React hooks.
+- `pnpm lint:changed`, final pre-commit oracle checks, and typed ESLint pass.
+  No lowered or removed run budget is reported.
 
 ORC-001/002: authorities appear above and beside the models. Expectations use
 scalar calculations, legal lifetime facts, adjacent-point cursor semantics,
@@ -207,3 +214,14 @@ Proposed fixes were useful without requiring a product-law change.
 **Loss audit:** 10 raw items = 10 `fixed-now`; zero in every other disposition.
 Sibling S1 is also repaired. Review completion and local checks do not establish
 whole-PR readiness. CI must run on the new head before that separate verdict.
+
+
+## Build identity
+
+All four measured package source fingerprints match the final implementation
+and the minified build stamps. Documentation-only follow-ups do not change them.
+
+- `db`: `daa24be069b383486f134e5b3ae2cf365a516b544526f41626bc7ca1258366f2`
+- `db-ivm`: `0e3d7570ae2ae8ecd50f39a8c4a2f3116978906ab574bf0b96d9ee1debf75dd2`
+- `react-db`: `98e6a798753e92241dcb5a97637872cb75fe3b9a88899d99af5324e84312c065`
+- `query-db-collection`: `39256b2c72c938a6574ee045dd24eda20cfaa490d46fcdf00a677465c9673cc6`
