@@ -983,3 +983,54 @@ ownership that a reentrant callback sees, and core uses successful application
 to return `true` after a subscriber restarts the Collection. The Query DB
 package build and the receiving handler type comparison pass with both
 checkpoints in place.
+
+### Ordinary source and facade callback publication
+
+An index comparator can author an optimistic mutation before the source
+batch finishes. With an existing built-in index, the ordinary source
+oracle observes the mutation's original row, the source base, every
+installed index, and subscriber events. It crosses immediate application,
+an existing persistence hold, and raw truncate. The raw callback still sees
+the synchronous base clear and its metadata, and index preparation then
+reads the last published rows. A new persistence hold delays an ordinary
+batch. A raw truncate keeps its existing bypass. The comparison rejected
+early visibility on main and on the previous branch head. After the
+repair, the selected Node and Chromium campaigns passed 1,502 and 114
+checks. The scoped gap CLI rejected three deliberate regressions.
+
+One registration question remains open. A raw truncate listener can create
+the first index and immediately read it. The unchanged code returns an
+empty index during the raw clear. A later comparator-authored mutation
+can see the proposed replacement rows alongside the incomplete index.
+The separate first-registration witness reproduced that callback in
+Node and Chromium. The current comparison covers indexes installed
+before raw clear. The first-registration repair depends on the required
+return value during the raw callback.
+
+The facade queue histories now run a healthy child-only write after an
+earlier standalone receipt rejects. They cover immediate, held, optimistic
+and grouped output, plus the same-facade and dependent-root controls. The
+failed write keeps its original rejection. The healthy facade can advance
+once its own conditions allow it. An optimistic row moves directly to
+the source row. Node passed 27 focused checks and Chromium passed nine.
+Five deliberate changes each failed their intended comparisons.
+
+Real staged facade transactions are row-only writes. Their
+readiness runs after installation. The new histories throw from the first
+of two callbacks and require both facades to become ready. When only the
+parent facade gets a row update and two nested facades are empty, the
+standalone publication must also deliver the parent change before giving
+the caller the original callback error. The repaired Node selection passed
+1,147 checks and Chromium passed 57, including the corresponding controls.
+
+A standalone facade with no registered indexes at immediate application
+uses the ordinary row application path. Its comparator reads the adapter's
+own order keys. A new history accepts a standalone offer while its facade
+persists, registers a custom index, and then releases persistence. The
+history compares the installed index on success and checks the original
+cause when preparation fails. Removing preparation for queued writes fails
+that comparison.
+Both full Node 22 benchmark comparisons with the eligibility check passed.
+The recent-comments write geomeans were +1.5% and +19.4% against main.
+One unoptimized control in the same experiment reproduced the CI gate
+failure at +31.1%.

@@ -408,12 +408,20 @@ export class CollectionIndexesManager<
     for (const index of this.indexes.values()) this.writeIndex(index, changes)
   }
 
+  public hasPrivateSyncIndexes(): boolean {
+    for (const index of this.indexes.values())
+      if (builtInIndexResolverNames.has(index.constructor)) return true
+    return false
+  }
+
   /** Keep successful built-in writes private until the whole sync batch can install. */
-  public applySyncIndexes(changes: Array<ChangeMessage<TOutput, TKey>>): void {
+  public applySyncIndexes(
+    changes: Array<ChangeMessage<TOutput, TKey>>,
+    plans: PreparedIndexUpdates<TKey>[`plans`] = new Map(),
+  ): void {
     if (this.indexes.size === 0) return
     this.syncIndexChanges = changes
     try {
-      const plans: PreparedIndexUpdates<TKey>[`plans`] = new Map()
       const legacy = new Set<BaseIndex<TKey>>()
       const hasDraft = (index: BaseIndex<TKey>) =>
         builtInIndexResolverNames.has(index.constructor)
@@ -470,9 +478,13 @@ export class CollectionIndexesManager<
   public prepareUpdates(
     changes: Array<ChangeMessage<TOutput, TKey>>,
     previous?: PreparedIndexUpdates<TKey>,
+    builtInsOnly = false,
   ): PreparedIndexUpdates<TKey> {
     const plans: PreparedIndexUpdates<TKey>[`plans`] = new Map()
+    const needsPlan = (index: BaseIndex<TKey>) =>
+      !builtInsOnly || builtInIndexResolverNames.has(index.constructor)
     for (const index of [...this.indexes.values()]) {
+      if (!needsPlan(index)) continue
       const prior = previous?.plans.get(index)
       plans.set(
         index,
@@ -481,12 +493,15 @@ export class CollectionIndexesManager<
     }
     return {
       plans,
-      isCurrent: () =>
-        this.indexes.size === plans.size &&
-        [...plans].every(
-          ([index, plan]) =>
-            this.indexes.get(index.id) === index && plan.isCurrent(),
-        ),
+      isCurrent: () => {
+        let count = 0
+        for (const index of this.indexes.values()) {
+          if (!needsPlan(index)) continue
+          if (!plans.get(index)?.isCurrent()) return false
+          count++
+        }
+        return count === plans.size
+      },
       install: () => {
         for (const plan of plans.values()) plan.install()
       },

@@ -232,6 +232,19 @@ export class SortedMap<TKey extends string | number, TValue> {
     this.dirtyKeys.clear()
   }
 
+  /** Give a raw truncate callback an empty view without discarding the rows. */
+  exposeClearedRows(): () => void {
+    const { map, sortedKeys, dirtyKeys } = this
+    this.map = new Map()
+    this.sortedKeys = []
+    this.dirtyKeys = new Set()
+    return () => {
+      this.map = map
+      this.sortedKeys = sortedKeys
+      this.dirtyKeys = dirtyKeys
+    }
+  }
+
   /**
    * Gets the number of key-value pairs in the map
    */

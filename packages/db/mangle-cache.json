@@ -15,7 +15,6 @@
   "collectionSources": "ai",
   "failedRequest": "aj",
   "getVirtualPropsSnapshotForState": "ak",
-  "sortedKeys": "am",
   "initialLoadComplete": "ao",
   "needsOrderingRepair": "ap",
   "pendingLoadSubsetParticipants": "aq",
@@ -377,7 +376,6 @@
   "includesRuntimeCache": "ch",
   "failSsrQueryWaiters": "cA",
   "gcGraceUntil": "aP",
-  "dirtyKeys": "bT",
   "unplace": "cz",
   "reloadSnapshotPending": "al",
   "publishedHealth": "aU",
@@ -493,5 +491,11 @@
   "syncIndexChanges": "h_",
   "removeOpenSyncTransaction": "h$",
   "subsetAcquisitionRevision": "h0",
-  "entriesBeforeSync": "h1"
+  "entriesBeforeSync": "h1",
+  "applySyncMetadataWrites": "am",
+  "clearTruncatedMetadata": "bT",
+  "dependsOnFacadeFailure": "h2",
+  "announceOrdinaryTruncates": "h3",
+  "hasPendingFacadeWrites": "h4",
+  "failSyncBatch": "h5"
 }

@@ -76,7 +76,8 @@ type PreparedSyncApplication<
   TOutput extends object,
 > = {
   isCurrent: () => boolean
-  installIndexes: () => void
+  installIndexes: (events: Array<ChangeMessage<TOutput, TKey>>) => void
+  usesLegacyIndexes: () => boolean
   orderedRows?: SortedMap<TKey, TOutput>
 }
 
@@ -1434,7 +1435,9 @@ export class CollectionStateManager<
   private prepareSyncIndexes(
     transactions: Array<PendingSyncedTransaction<TOutput, TKey>>,
     truncate: boolean,
+    batchKeys: SyncBatchKeys<TKey, TOutput>,
     preparation = transactions[0] as object,
+    ordinary = false,
   ): PreparedSyncApplication<TKey, TOutput> {
     const cached = this.preparedSyncIndexes.get(preparation)
     if (
@@ -1465,7 +1468,6 @@ export class CollectionStateManager<
       }
       orderedRows.restoreOrder()
     } else if (indexes) {
-      const batchKeys = this.syncBatchKeys(transactions)
       const { keys } = batchKeys
       const copyRows = <T>(values: ReadonlyMap<TKey, T>): Map<TKey, T> => {
         if (truncate) return new Map(values)
@@ -1536,9 +1538,14 @@ export class CollectionStateManager<
         prepared = this.indexes.prepareUpdates(
           events,
           unchanged ? cached?.indexes : undefined,
+          ordinary,
         )
       }
     }
+    const usesLegacyIndexes = () =>
+      ordinary &&
+      prepared !== undefined &&
+      prepared.plans.size !== this.indexes.indexes.size
     const plan = {
       isCurrent: () =>
         generation === this.syncRunGeneration &&
@@ -1546,7 +1553,12 @@ export class CollectionStateManager<
         stateRevision === this.changes.stateRevision &&
         (prepared?.isCurrent() ??
           (preview !== undefined || this.indexes.indexes.size === 0)),
-      installIndexes: () => prepared?.install(),
+      installIndexes: (events: Array<ChangeMessage<TOutput, TKey>>) => {
+        if (usesLegacyIndexes())
+          this.indexes.applySyncIndexes(events, prepared!.plans)
+        else prepared?.install()
+      },
+      usesLegacyIndexes,
       orderedRows,
     }
     this.preparedSyncIndexes.set(preparation, {
@@ -1566,6 +1578,8 @@ export class CollectionStateManager<
     commit()
 
     let plan: PreparedSyncApplication<TKey, TOutput> | undefined
+    const transactions = [transaction]
+    const batchKeys = this.syncBatchKeys(transactions)
     return {
       refresh: () => {
         if (
@@ -1573,7 +1587,12 @@ export class CollectionStateManager<
           this.willDeferSyncApplication()
         )
           return false
-        plan = this.prepareSyncIndexes([transaction], false, preparation)
+        plan = this.prepareSyncIndexes(
+          transactions,
+          false,
+          batchKeys,
+          preparation,
+        )
         return (
           generation === this.syncRunGeneration &&
           !this.willDeferSyncApplication()
@@ -1583,9 +1602,10 @@ export class CollectionStateManager<
       install: () => {
         this.preparedSyncIndexes.delete(preparation)
         this.stagedRelatedTransaction = undefined
-        const { failure } = this.commitNextPendingTransactionBatch(plan, [
-          transaction,
-        ])
+        const { failure } = this.commitNextPendingTransactionBatch(
+          plan,
+          transactions,
+        )
         if (failure) throw failure.error
       },
       discard: (error: unknown = new SyncTransactionAbortedError()) => {
@@ -1606,6 +1626,7 @@ export class CollectionStateManager<
     { keys: changedKeys, firstSyncOperations }: SyncBatchKeys<TKey, TOutput>,
     mode: `preview` | `ordinary` | `prepared` = `ordinary`,
     orderedRows?: SortedMap<TKey, TOutput>,
+    rawTruncateReplayStarts?: Array<() => void>,
   ) {
     const preparing = mode === `preview`
     const deferOrder =
@@ -1635,9 +1656,8 @@ export class CollectionStateManager<
     }
 
     const events: Array<ChangeMessage<TOutput, TKey>> = []
-    const truncateReplayStarts: Array<() => void> | undefined = hasTruncateSync
-      ? []
-      : undefined
+    const truncateReplayStarts =
+      rawTruncateReplayStarts ?? (hasTruncateSync ? [] : undefined)
     let reappliedKeys: ReadonlySet<TKey> | undefined
     if (hasTruncateSync) {
       // All queued transactions publish as one batch. Its clear prefix must
@@ -1667,14 +1687,12 @@ export class CollectionStateManager<
         // rows without truncating the source's authority over them or
         // their metadata. A schema reset on demand truncates all but its
         // kept seeds (decision 20).
-        const kept = transaction.sourceTruncate
-          ? transaction.preserveHydrationSeedKeys
-          : undefined
+        const kept = this.clearTruncatedMetadata(
+          this.syncedMetadata,
+          transaction,
+        )
         if (!transaction.preserveHydrationSeedKeys || kept) {
-          // A kept seed keeps the authority a source write fixed over
-          // one of its objects too.
           for (const keys of [
-            this.syncedMetadata,
             this.hydrationSeedKeys,
             this.hydratedKeys,
             this.appliedAdapterKeys ?? new Set<TKey>(),
@@ -1748,26 +1766,7 @@ export class CollectionStateManager<
         }
       }
 
-      for (const [key, metadataWrite] of transaction.rowMetadataWrites) {
-        if (
-          !transaction.preserveHydrationSeedKeys?.has(key) &&
-          !this.appliedAdapterKeys?.has(key)
-        )
-          this.appliedAdapterKeys?.set(key, false)
-        if (metadataWrite.type === `delete`) {
-          this.syncedMetadata.delete(key)
-          continue
-        }
-        this.syncedMetadata.set(key, metadataWrite.value)
-      }
-
-      for (const [key, metadataWrite] of transaction.collectionMetadataWrites) {
-        if (metadataWrite.type === `delete`) {
-          this.syncedCollectionMetadata.delete(key)
-          continue
-        }
-        this.syncedCollectionMetadata.set(key, metadataWrite.value)
-      }
+      this.applySyncMetadataWrites(transaction, this.appliedAdapterKeys)
     }
     if (orderedRows)
       this.syncedData.installPrepared(orderedRows, hasTruncateSync)
@@ -1892,7 +1891,7 @@ export class CollectionStateManager<
     replay: Array<() => void>,
     applyingTransactions?: Array<PendingSyncedTransaction<TOutput, TKey>>,
   ): void {
-    if (this.subsetAcquisitionRevisions) {
+    if (this.subsetAcquisitionRevisions || applyingTransactions) {
       const answers = (this.truncateAnswers ??= {
         acquisitionRevision: 0,
       })
@@ -1909,6 +1908,93 @@ export class CollectionStateManager<
       })
     } finally {
       this.truncateReplayStarts = undefined
+    }
+  }
+
+  private clearTruncatedMetadata(
+    metadata: Map<TKey, unknown>,
+    transaction: PendingSyncedTransaction<TOutput, TKey>,
+  ): ReadonlySet<TKey> | undefined {
+    const kept = transaction.sourceTruncate
+      ? transaction.preserveHydrationSeedKeys
+      : undefined
+    if (!transaction.preserveHydrationSeedKeys || kept)
+      for (const key of metadata.keys())
+        if (!kept?.has(key)) metadata.delete(key)
+    return kept
+  }
+
+  private applySyncMetadataWrites(
+    transaction: PendingSyncedTransaction<TOutput, TKey>,
+    rowAuthority?: Map<TKey, boolean>,
+  ): void {
+    for (const [key, metadataWrite] of transaction.rowMetadataWrites) {
+      if (
+        !transaction.preserveHydrationSeedKeys?.has(key) &&
+        !rowAuthority?.has(key)
+      )
+        rowAuthority?.set(key, false)
+      if (metadataWrite.type === `delete`) {
+        this.syncedMetadata.delete(key)
+        continue
+      }
+      this.syncedMetadata.set(key, metadataWrite.value)
+    }
+
+    for (const [key, metadataWrite] of transaction.collectionMetadataWrites) {
+      if (metadataWrite.type === `delete`) {
+        this.syncedCollectionMetadata.delete(key)
+        continue
+      }
+      this.syncedCollectionMetadata.set(key, metadataWrite.value)
+    }
+  }
+
+  private announceOrdinaryTruncates(
+    transactions: Array<PendingSyncedTransaction<TOutput, TKey>>,
+    generation: number,
+    replay: Array<() => void>,
+  ): void {
+    const restoreRows = this.syncedData.exposeClearedRows()
+    const rowMetadata = this.syncedMetadata
+    const collectionMetadata = this.syncedCollectionMetadata
+    this.syncedMetadata = new Map(rowMetadata)
+    this.syncedCollectionMetadata = new Map(collectionMetadata)
+    // Core still projects these accepted writes for admission. The raw
+    // listener reads applied metadata up to the clear, before replacement.
+    this.pendingSyncedTransactions.splice(0, transactions.length)
+    this.isCommittingSyncTransactions = true
+    for (const transaction of transactions)
+      transaction.applicationStarted = true
+    try {
+      for (const transaction of transactions) {
+        if (transaction.truncate) {
+          this.clearTruncatedMetadata(this.syncedMetadata, transaction)
+          this.emitTruncate(replay, transactions)
+          if (this.syncRunGeneration !== generation) break
+        }
+        for (const operation of transaction.operations)
+          if (operation.type === `delete`)
+            this.syncedMetadata.delete(operation.key as TKey)
+        this.applySyncMetadataWrites(transaction)
+      }
+    } finally {
+      this.isCommittingSyncTransactions = false
+      if (this.syncRunGeneration === generation) {
+        restoreRows()
+        this.syncedMetadata = rowMetadata
+        this.syncedCollectionMetadata = collectionMetadata
+        this.pendingSyncedTransactions = [
+          ...transactions,
+          ...this.pendingSyncedTransactions,
+        ]
+        if (this.truncateAnswers)
+          this.truncateAnswers.applyingTransactions = undefined
+      } else {
+        const aborted = new SyncTransactionAbortedError()
+        for (const transaction of transactions)
+          transaction.applied.reject(aborted)
+      }
     }
   }
 
@@ -1957,6 +2043,7 @@ export class CollectionStateManager<
         )
       )
         return { processed: false }
+      const batchKeys = this.syncBatchKeys(committedSyncedTransactions)
       let relatedPublications: Array<SyncApplicationPublication> | undefined
       try {
         for (const transaction of committedSyncedTransactions) {
@@ -1983,6 +2070,7 @@ export class CollectionStateManager<
             prepared = this.prepareSyncIndexes(
               committedSyncedTransactions,
               hasTruncateSync,
+              batchKeys,
             )
             if (this.syncRunGeneration !== syncRunGeneration) {
               rollbackSyncPublications(relatedPublications)
@@ -2010,7 +2098,47 @@ export class CollectionStateManager<
         this.lifecycle.crash(error)
         throw error
       }
-      const batchKeys = this.syncBatchKeys(committedSyncedTransactions)
+      let rawTruncateReplayStarts: Array<() => void> | undefined
+      if (!prepared && this.indexes.hasPrivateSyncIndexes()) {
+        try {
+          if (hasTruncateSync) {
+            rawTruncateReplayStarts = []
+            this.announceOrdinaryTruncates(
+              committedSyncedTransactions,
+              syncRunGeneration,
+              rawTruncateReplayStarts,
+            )
+            if (this.syncRunGeneration !== syncRunGeneration)
+              return { processed: true }
+          }
+          do {
+            prepared = this.prepareSyncIndexes(
+              committedSyncedTransactions,
+              hasTruncateSync,
+              batchKeys,
+              undefined,
+              true,
+            )
+            if (this.syncRunGeneration !== syncRunGeneration)
+              return { processed: true }
+            // A comparator can start a mutation on the prior public snapshot.
+            if (!canApply()) return { processed: false }
+          } while (!prepared.isCurrent())
+        } catch (error) {
+          if (this.syncRunGeneration !== syncRunGeneration)
+            return { processed: true }
+          this.pendingSyncedTransactions.splice(
+            0,
+            committedSyncedTransactions.length,
+          )
+          if (rawTruncateReplayStarts) this.rejectTruncateAnswers({ error })
+          this.refreshPendingSyncedProjection()
+          this.preSyncVisibleState.clear()
+          this.preSyncVirtualState.clear()
+          this.recentlySyncedKeys.clear()
+          return this.failSyncBatch(committedSyncedTransactions, error)
+        }
+      }
       // Separate offers can remove and reinsert a key without changing its
       // final row value. Compare order even when neither offer flags a move.
       const checkLayout =
@@ -2034,7 +2162,8 @@ export class CollectionStateManager<
 
       // A truncate listener can register an index before the new rows arrive.
       const restoreIndexedBatch =
-        !prepared && (hasTruncateSync || this.indexes.indexes.size)
+        (prepared?.usesLegacyIndexes() ??
+        (hasTruncateSync || this.indexes.indexes.size))
           ? this.rememberIndexedSyncBatch(
               batchKeys.keys,
               committedSyncedTransactions,
@@ -2050,21 +2179,24 @@ export class CollectionStateManager<
           batchKeys,
           prepared ? `prepared` : `ordinary`,
           prepared?.orderedRows,
+          rawTruncateReplayStarts,
         )
       } catch (error) {
-        if (hasTruncateSync && !prepared) this.rejectTruncateAnswers({ error })
+        if (hasTruncateSync && (!prepared || rawTruncateReplayStarts))
+          this.rejectTruncateAnswers({ error })
         throw error
       }
       const { events, truncateReplayStarts } = appliedRows
 
       let indexFailure: { error: unknown } | undefined
       try {
-        if (prepared) prepared.installIndexes()
+        if (prepared) prepared.installIndexes(events)
         else if (events.length > 0) this.indexes.applySyncIndexes(events)
       } catch (error) {
         indexFailure = { error }
       }
-      if (hasTruncateSync && !prepared) this.rejectTruncateAnswers(indexFailure)
+      if (hasTruncateSync && (!prepared || rawTruncateReplayStarts))
+        this.rejectTruncateAnswers(indexFailure)
       // Index callbacks can run cleanup before subscribers see this batch.
       // The in-flight transactions are already outside the cleanup queue.
       if (this.syncRunGeneration !== syncRunGeneration) {
@@ -2081,16 +2213,11 @@ export class CollectionStateManager<
           // or prevent the related Collections from rolling back.
         }
         rollbackSyncPublications(relatedPublications)
-        for (const transaction of committedSyncedTransactions)
-          transaction.applied.reject(indexFailure.error)
-        if (this.syncRunGeneration === syncRunGeneration) {
-          try {
-            this.lifecycle.crash(indexFailure.error)
-          } catch {
-            // Crash observers cannot replace the originating failure.
-          }
-        }
-        return { processed: true, failure: indexFailure }
+        return this.failSyncBatch(
+          committedSyncedTransactions,
+          indexFailure.error,
+          syncRunGeneration,
+        )
       }
       // End batching and emit all events (combines any batched events with sync events)
       // Subscribers and ready callbacks can throw. Keep the first error so
@@ -2125,7 +2252,7 @@ export class CollectionStateManager<
         if (relatedPublications)
           for (const publication of relatedPublications)
             capture(publication.ready)
-        if (prepared && truncateReplayStarts) {
+        if (prepared && truncateReplayStarts && !rawTruncateReplayStarts) {
           for (const transaction of committedSyncedTransactions)
             if (transaction.truncate)
               capture(() => this.emitTruncate(truncateReplayStarts))
@@ -2169,6 +2296,22 @@ export class CollectionStateManager<
     }
 
     return { processed: false }
+  }
+
+  private failSyncBatch(
+    transactions: Array<PendingSyncedTransaction<TOutput, TKey>>,
+    error: unknown,
+    generation = this.syncRunGeneration,
+  ): { processed: true; failure: { error: unknown } } {
+    for (const transaction of transactions) transaction.applied.reject(error)
+    if (this.syncRunGeneration === generation) {
+      try {
+        this.lifecycle.crash(error)
+      } catch {
+        // Crash observers cannot replace the originating failure.
+      }
+    }
+    return { processed: true, failure: { error } }
   }
 
   /**

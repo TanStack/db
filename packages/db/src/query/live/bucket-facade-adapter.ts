@@ -54,6 +54,8 @@ type FacadeEntry = {
 
 type QueuedFacadeWrite = {
   entry: FacadeEntry
+  edgeId: string
+  bucketKey: string
   failure?: { error: unknown }
 }
 
@@ -151,12 +153,12 @@ export class BucketFacadeAdapter {
   handleChildOnlyHold(resume: () => void): FacadeHold | undefined {
     let hold = this.held
     if (!hold) {
-      // A standalone write can use one facade's own queue. If a previous
-      // turn used that queue, its accepted writes still precede this result.
+      // A standalone write can use one facade's own queue. Pending writes
+      // from earlier turns still precede this result.
       let affectedCount = 0
       for (const buckets of this.pending.rows.values())
         affectedCount += buckets.size
-      if (affectedCount < 2 && this.queuedFacadeWrites.size === 0) return
+      if (affectedCount < 2 && !this.hasPendingFacadeWrites()) return
       hold = this.held = {
         changes: emptyFacadeChanges(),
         kind: `child-only`,
@@ -171,11 +173,17 @@ export class BucketFacadeAdapter {
     return hold
   }
 
+  private hasPendingFacadeWrites(): boolean {
+    for (const { failure } of this.queuedFacadeWrites) {
+      if (!failure) return true
+    }
+    return false
+  }
+
   /** Release only older complete child-only output while a root offer waits. */
   publishHeldChildOnlyIfReady(): void {
     const hold = this.held
-    if (hold?.kind !== `child-only` || this.updateEligibility(hold.changes))
-      return
+    if (hold?.kind !== `child-only` || this.updateEligibility(hold)) return
     const publication = this.prepareHeldChanges()
     if (!publication) return
     try {
@@ -205,8 +213,8 @@ export class BucketFacadeAdapter {
         let first =
           !deferred &&
           !this.held &&
-          this.applicationBlockers(offered).size === 0
-            ? this.prepareChanges(offered, canApply)
+          this.applicationBlockers(offered, `root`).size === 0
+            ? this.prepareChanges(offered, `root`, canApply)
             : undefined
         return Object.assign(
           (eligible?: () => boolean) => {
@@ -238,17 +246,36 @@ export class BucketFacadeAdapter {
     }
   }
 
-  private applicationBlockers(changes: FacadeChanges): Set<FacadeEntry> {
+  private dependsOnFacadeFailure(
+    { entry, edgeId, bucketKey }: QueuedFacadeWrite,
+    changes: FacadeChanges,
+    kind: FacadeHold[`kind`],
+  ): boolean {
+    // Root publication includes earlier child-only output. An independent
+    // child-only publication uses only the facades it writes or retires.
+    return (
+      kind === `root` ||
+      (this.entries.get(edgeId)?.get(bucketKey) === entry &&
+        (changes.rows.get(edgeId)?.has(bucketKey) === true ||
+          (changes.activity.get(edgeId)?.get(bucketKey) ?? 0) < 0))
+    )
+  }
+
+  private applicationBlockers(
+    changes: FacadeChanges,
+    kind: FacadeHold[`kind`],
+  ): Set<FacadeEntry> {
     const blockers = new Set<FacadeEntry>()
     // A previous child-only result can be committed to a single facade's
     // queue even when the new graph result has no more writes to that facade.
-    for (const { entry, failure } of this.queuedFacadeWrites) {
+    for (const write of this.queuedFacadeWrites) {
       // A rejected predecessor is eligible to reject the related application.
-      if (failure) {
+      if (write.failure) {
+        if (!this.dependsOnFacadeFailure(write, changes, kind)) continue
         blockers.clear()
         return blockers
       }
-      blockers.add(entry)
+      blockers.add(write.entry)
     }
     for (const [edgeId, buckets] of changes.rows) {
       for (const bucket of buckets.keys()) {
@@ -260,8 +287,8 @@ export class BucketFacadeAdapter {
     return blockers
   }
 
-  private updateEligibility(changes: FacadeChanges): boolean {
-    const blockers = this.applicationBlockers(changes)
+  private updateEligibility({ changes, kind }: FacadeHold): boolean {
+    const blockers = this.applicationBlockers(changes, kind)
     for (const [entry, stop] of this.watchedFacades) {
       if (!blockers.has(entry)) {
         stop()
@@ -285,7 +312,7 @@ export class BucketFacadeAdapter {
     queueMicrotask(() => {
       this.resumeQueued = false
       const hold = this.held
-      if (hold && !this.updateEligibility(hold.changes)) hold.resume()
+      if (hold && !this.updateEligibility(hold)) hold.resume()
     })
   }
 
@@ -362,9 +389,9 @@ export class BucketFacadeAdapter {
   ): PreparedFacadePublication | undefined => {
     const hold = this.held
     if (!hold || this.stagedHold === hold) return
-    const publication = this.prepareChanges(hold.changes, canApply)
+    const publication = this.prepareChanges(hold.changes, hold.kind, canApply)
     if (!publication) {
-      this.updateEligibility(hold.changes)
+      this.updateEligibility(hold)
       return
     }
     return this.stageHeldPublication(hold, publication)
@@ -386,7 +413,7 @@ export class BucketFacadeAdapter {
         try {
           publication.rollback()
         } finally {
-          if (this.held === hold) this.updateEligibility(hold.changes)
+          if (this.held === hold) this.updateEligibility(hold)
         }
       },
     }
@@ -395,19 +422,20 @@ export class BucketFacadeAdapter {
   private readonly heldApplication = Object.assign(this.prepareHeldChanges, {
     isBlocked: () => {
       const hold = this.held
-      return hold !== undefined && this.updateEligibility(hold.changes)
+      return hold !== undefined && this.updateEligibility(hold)
     },
   })
 
   private prepareChanges(
     changes: FacadeChanges,
+    kind: FacadeHold[`kind`],
     canApply?: () => boolean,
   ): PreparedFacadePublication | undefined {
     const pending = this.pending
     this.pending = changes
     let publication: PreparedFacadePublication | undefined
     try {
-      publication = this.flush(true)
+      publication = this.flush(true, kind)
       publication?.prepare()
       if (publication && canApply && !canApply()) {
         publication.rollback()
@@ -439,13 +467,21 @@ export class BucketFacadeAdapter {
     }
   }
 
-  flush(atomic: true): PreparedFacadePublication | undefined
+  flush(
+    atomic: true,
+    kind: FacadeHold[`kind`],
+  ): PreparedFacadePublication | undefined
   flush(): FacadePublication
   flush(
     atomic?: true,
+    kind: FacadeHold[`kind`] = `child-only`,
   ): PreparedFacadePublication | FacadePublication | undefined {
-    for (const { failure } of this.queuedFacadeWrites) {
-      if (failure) throw failure.error
+    for (const write of this.queuedFacadeWrites) {
+      if (
+        write.failure &&
+        this.dependsOnFacadeFailure(write, this.pending, kind)
+      )
+        throw write.failure.error
     }
     if (!this.hasPendingChanges()) return NO_FACADE_CHANGES
     const snapshot = this.snapshot()
@@ -549,7 +585,13 @@ export class BucketFacadeAdapter {
             ? undefined
             : entry.collection._sync.createPublicationIdentity({
                 layoutChanged: false,
-                stage: () => () => NO_FACADE_CHANGES,
+                // A standalone facade's comparator reads its internal order
+                // keys. Use ordinary sync application for immediate writes
+                // that still have no indexes when core applies them.
+                stage: (deferred) => () =>
+                  deferred || entry.collection.indexes.size > 0
+                    ? NO_FACADE_CHANGES
+                    : undefined,
               })
           sync.begin(publication ? { publication } : undefined)
           for (const change of changes.values()) {
@@ -575,7 +617,11 @@ export class BucketFacadeAdapter {
           const applied = sync.commit()
           if (this.cleanedUp) return NO_FACADE_CHANGES
           if (applied !== true) {
-            const write: QueuedFacadeWrite = { entry }
+            const write: QueuedFacadeWrite = {
+              entry,
+              edgeId: compilation.edgeId,
+              bucketKey,
+            }
             this.queuedFacadeWrites.add(write)
             void applied.then(
               () => {
@@ -616,19 +662,25 @@ export class BucketFacadeAdapter {
     let closed = false
     let prepared = false
     const prepare = () => {
-      if (closed || prepared) return
+      if (prepared) return
       prepared = true
-      for (const entry of newBaselines) entry.sync?.markReady()
+      if (newBaselines.length > 0)
+        runAllCallbacks(
+          newBaselines.map((entry) => () => entry.sync?.markReady()),
+        )
+    }
+    const ready = () => {
+      if (!closed) prepare()
     }
     const publication: FacadePublication = {
-      prepare: atomic ? () => {} : prepare,
+      prepare: atomic ? () => {} : ready,
       publish: () => {
         if (closed) return
-        prepare()
         closed = true
-        // A throwing subscriber of one facade must not hold back the others.
+        // Once installed, finish readiness and delivery even if a peer throws.
         try {
           runAllCallbacks([
+            prepare,
             notifyCrashes,
             ...publications.map(({ publish }) => publish),
           ])
@@ -663,7 +715,7 @@ export class BucketFacadeAdapter {
     return {
       ...publication,
       refresh,
-      ready: prepare,
+      ready,
       install: () => {
         for (const { entry, write } of staged) {
           publications.push(entry.collection._deferPublication())

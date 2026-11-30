@@ -1845,6 +1845,10 @@ index storage stay the same.
 Collection comparison also runs while retained bases expose the prior
 snapshot. Prepare the resulting row order before installation and make that
 order visible with the rest of the graph.
+An immediately applicable child-only write on one unindexed facade can use
+ordinary sync application. The facade comparator reads only the adapter's
+order keys. Core checks acceptance before application and defers the events
+until the facade is ready to publish.
 
 Index preparation uses isolated storage. BasicIndex and BTreeIndex prepare
 their own storage while retained index handles continue to read installed
@@ -1888,7 +1892,10 @@ rejects with the crash cause before acceptance. Pending and later window
 requests reject with the same cause without offering new root output or
 moving the settled window. Only
 cleanup can retire the crashed run. A subscriber exception after rows apply
-leaves the application's receipt fulfilled.
+leaves the application's receipt fulfilled. A throwing ready callback also
+leaves the installed rows and the applied receipt intact. Deliver readiness
+to every newly activated facade the graph still owns, then propagate the
+first callback error.
 
 A custom index installer that throws violates the installation contract.
 Discard the grouped change notifications and propagate the original error.

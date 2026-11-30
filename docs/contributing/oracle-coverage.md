@@ -9350,6 +9350,14 @@ wrapped root offer can wait for acceptance while older facade output applies.
 A throwing predecessor index checks the original failure, the accepted root's
 applied receipt, and its prior exposed authoritative base at crash callbacks.
 Node and Chromium share the corresponding comparisons.
+After a held standalone facade write rejects, child-only histories touch
+either that facade or a healthy one. The healthy facade publishes its row
+and callback once its own queue permits application. The successful local
+optimistic row transitions directly to the source row. A later two-facade
+publication also waits for its healthy participants and installs both rows
+before delivering callbacks. The failed write's applied receipt and an
+already accepted dependent root's applied receipt each reject with the
+original cause.
 Two further generated histories recheck facade eligibility before the
 accepted root applies. One inserts a child privately behind a facade's
 persisting mutation and retracts the child before that mutation settles.
@@ -9364,6 +9372,12 @@ listener through the second hold.
 The queue property follows a previously applied facade write through a later
 independent index crash and compares its applied receipt with the next
 unrelated root and sibling publication. It also starts a persisting mutation
+on an initially unindexed standalone facade, registers a custom index while
+its accepted write still waits, and releases persistence. The new index sees
+the prior state at registration and during preparation. A successful update
+publishes the installed rows and index together. A failure rejects the
+applied receipt with the original cause and leaves the prior rows and index
+visible. The same property starts a persisting mutation
 on a later affected facade from an earlier facade's custom index. Immediate,
 resumed, and child-only preparations exercise this reentry with optimism
 enabled and disabled. The model compares the retained graph and the local
@@ -9414,6 +9428,18 @@ in the publication or crash callback, and the final application verdict.
 Both built-in registration orders and ordinary legacy index writes run
 through the Node and Chromium comparison. The truncate histories first
 observe the existing synchronous clear callback.
+
+The ordinary source comparator histories start a persisting optimistic
+update or delete from BasicIndex or BTreeIndex while an immediate, already-held,
+or truncate sync transaction prepares. The shared Node and Chromium comparison
+reads the retained base, public rows, exact membership, and ordered indexes in
+the optimistic subscriber callback. It checks the mutation's original and both
+receipts through settlement. An ordinary truncate keeps its synchronous raw
+clear, including the row metadata check, and bypasses the optimistic hold. A
+returning non-truncate comparison leaves application pending. A throwing
+comparison preserves the original error. The driver uses direct Collection
+sync and mutation handlers with indexes registered before the raw clear. The
+legacy ordinary registration histories cover the existing live write methods.
 
 The index-update reentry histories require an independent insert from a
 comparison to survive the outer replacement. Repeating a truly unchanged

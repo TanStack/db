@@ -1050,6 +1050,7 @@ describe(`named oracle replay manifest`, () => {
     for (const property of [
       `index-update.queued-application`,
       `index-update.reentrant-registration`,
+      `index-update.source-comparator-publication`,
       `index-update.reentrant-comparator`,
       `index-update.prepared-point-write`,
       `index-update.prepared-order-branch`,

@@ -48,6 +48,16 @@ import {
   preparedOrderLaw,
   reachedPreparedIndex,
 } from './prepared-index-oracle'
+import {
+  checkSourceComparatorPublication,
+  driveSourceComparatorPublication,
+  modelSourceComparatorPublication,
+  reachedSourceComparatorPublication,
+  sourceComparatorArbitrary,
+  sourceComparatorCases,
+  sourceComparatorPublicationLaw,
+} from './index-source-comparator-publication-oracle'
+import type { SourceComparatorHistory } from './index-source-comparator-publication-oracle'
 import type {
   PreparedComparatorHistory,
   PreparedOrderHistory,
@@ -2664,6 +2674,31 @@ oracleProperty({
   driver: driveQueuedRegistration,
   reached: reachedQueuedRegistration,
   check: checkQueuedRegistration,
+})
+
+oracleProperty({
+  id: `index-update.source-comparator-publication`,
+  law: {
+    statement: sourceComparatorPublicationLaw,
+    authority: `Collection.base, the glossary's exposed authoritative base, public snapshot and applied receipt, and the existing index membership and ordinary truncate laws.`,
+    limits: `Numeric indexes on an ordinary source Collection. Immediate, already-held and truncate writes, both previously registered built-in index types, disjoint update and delete or same-key update, and returning or throwing comparisons. Persistence runs through the direct Collection mutation handler.`,
+  },
+  owns: [`src/collection/state.ts`, `src/collection/indexes.ts`],
+  histories: {
+    arbitrary: sourceComparatorArbitrary,
+    fixedSeeds: [20261130],
+    runs: 36,
+    states: sourceComparatorCases.map(({ name }) => name),
+    constructed: sourceComparatorCases.map((scenario) => ({
+      name: scenario.name,
+      enters: [scenario.name],
+      build: (history: SourceComparatorHistory) => ({ ...history, scenario }),
+    })),
+  },
+  model: modelSourceComparatorPublication,
+  driver: driveSourceComparatorPublication,
+  reached: reachedSourceComparatorPublication,
+  check: checkSourceComparatorPublication,
 })
 
 /**

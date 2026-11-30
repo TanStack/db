@@ -1482,7 +1482,6 @@ export class CollectionConfigBuilder<
               }),
             )
           : pendingChanges
-        facadePublication?.prepare()
         if (writesRoot) {
           const layoutChanged = mayChangeRootOrder(changesToApply)
           let publication: SyncPublicationIdentity | undefined
