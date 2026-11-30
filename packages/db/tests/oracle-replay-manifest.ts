@@ -636,7 +636,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sqlite-boolean-arity-oracle.test.ts`,
     `sqlite-persistence`,
-    `boolean-arity-fixed`,
+    `boolean-arity-fixed cold-received-predicate`,
   ],
   [
     `browser-db-sqlite-persistence/tests/opfs-page-lifecycle-oracle.test.ts`,
@@ -1214,7 +1214,7 @@ const ownerGroups: ReadonlyArray<
   [
     `query-db-collection/tests/ownership-lifecycle.oracle.test.ts`,
     `query-db.ownership`,
-    `reacquisition startup-retirement published-owners direct-lifetime direct-order overlap`,
+    `reacquisition startup-retirement cold-startup-retirement published-owners direct-lifetime direct-order overlap`,
   ],
   [
     `query-db-collection/tests/ownership-settlement.oracle.test.ts`,
@@ -1897,6 +1897,26 @@ const ownerGroups: ReadonlyArray<
   ],
   [`db/tests/query/compiler/evaluators-oracle.test.ts`, `evaluators`, `like`],
   [
+    `db/tests/collection-index-value-oracle.test.ts`,
+    `collection-index`,
+    `runtime-metadata`,
+  ],
+  [
+    `db/tests/query/subquery-user-value-oracle.test.ts`,
+    `subquery`,
+    `public-parent-routing include-payload-projection`,
+  ],
+  [
+    `query-db-collection/tests/reload-housekeeping-oracle.test.ts`,
+    `query-db.retention`,
+    `startup-expiry-race`,
+  ],
+  [
+    `db/tests/query/ordered-runtime-startup-oracle.test.ts`,
+    `ordered-runtime`,
+    `startup`,
+  ],
+  [
     `db/tests/query/compiler/cold-public-ir-oracle.test.ts`,
     `evaluators`,
     `cold-public-ir`,
@@ -2456,6 +2476,11 @@ const reseededProperties = new Set<string>()
 // receiving files and any shared source module.
 const enumeratedProperties = new Set([
   `evaluators.cold-public-ir`,
+  `ordered-runtime.startup`,
+  `query-db.retention.startup-expiry-race`,
+  `subquery.public-parent-routing`,
+  `subquery.include-payload-projection`,
+  `collection-index.runtime-metadata`,
   `adapter.convex.persisted-demand-peer.node-sqlite`,
   `adapter.convex.persisted-demand-peer.chromium-opfs`,
   ...[`query`, `electric`, `powersync`, `trailbase`, `convex`].flatMap(
@@ -2488,6 +2513,7 @@ const enumeratedProperties = new Set([
   `query-db.ownership.direct-order`,
   `query-db.ownership.overlap`,
   `query-db.ownership.application-failure`,
+  `query-db.ownership.cold-startup-retirement`,
   `query-db.ownership.cold-refetch`,
   `query-db.ownership.handler-failure`,
   `query-db.ownership.empty-result`,

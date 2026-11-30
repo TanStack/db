@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { vi } from 'vitest'
 import { differs, oracleProperty, pass } from '../../oracle-config.js'
+import type { BasicExpression, Func, PropRef } from '../../../src/query/ir.js'
 
 /**
  * Public expressions built by hand carry the same function names as the
@@ -9,8 +10,10 @@ import { differs, oracleProperty, pass } from '../../oracle-config.js'
  *
  * Each history supplies primitive operands for one supported function. The
  * reference's direct calculation is independent of the evaluator registry.
- * The driver constructs public IR using row references, compiles it in both
- * evaluator modes, and supplies the same expression to a public subscription.
+ * The driver uses either the public IR classes or the structural nodes a
+ * receiver gets after transport. Either public evaluator can be the first
+ * entry for received IR. A subscription receives constructed IR directly or
+ * a structural expression already admitted by a public compiler.
  */
 function rawFunctionCases(n: number, text: string) {
   const suffix = 'B'
@@ -65,12 +68,35 @@ function rawFunctionCases(n: number, text: string) {
     },
   ]
 }
-const coldRawHistories = [
+const functionCases = [
   ...rawFunctionCases(1, 'AbC'),
   ...rawFunctionCases(2, 'abc'),
   ...rawFunctionCases(3, 'Ë'),
 ]
-type ColdRawHistory = (typeof coldRawHistories)[number]
+const coldRawHistories = functionCases.flatMap((history) => [
+  { ...history, form: 'constructed' as const, first: 'subscription' as const },
+  { ...history, form: 'received' as const, first: 'single' as const },
+  { ...history, form: 'received' as const, first: 'namespaced' as const },
+])
+const dateHistories = (['gt', 'gte', 'lt', 'lte'] as const).flatMap((name) =>
+  [1, 2, 3].map((left) => ({
+    form: 'constructed' as const,
+    first: 'single' as const,
+    name,
+    args: [left, 2],
+    expected: { gt: left > 2, gte: left >= 2, lt: left < 2, lte: left <= 2 }[
+      name
+    ],
+    dates: true as const,
+  })),
+)
+const histories = [...coldRawHistories, ...dateHistories]
+type ColdRawHistory = (typeof histories)[number]
+
+const reachState = (history: ColdRawHistory) =>
+  'dates' in history
+    ? `date coercion ${history.name}`
+    : `${history.form} ${history.first} ${history.name}`
 
 oracleProperty({
   id: 'evaluators.cold-public-ir',
@@ -80,21 +106,23 @@ oracleProperty({
     authority:
       'The public IR.Func and compiler exports, and the SubscribeChangesOptions.whereExpression contract.',
     limits:
-      'All built-in scalar opcodes and three primitive inputs each. Does not judge broader SQL coercion or arbitrary serialization.',
+      'All built-in scalar opcodes and three primitive inputs each, through constructed and structural IR. Also checks native Date coercion order for relational operators.',
   },
   owns: [
     'src/query/compiler/evaluators.ts#compileExpression',
     'src/query/compiler/evaluators.ts#compileSingleRowExpression',
   ],
   histories: {
-    enumerated: coldRawHistories,
-    states: rawFunctionCases(1, '').map(({ name }) => name),
+    enumerated: histories,
+    states: [...new Set(histories.map(reachState))],
   },
-  model: ({ expected }: ColdRawHistory) => ({
-    single: expected,
-    namespaced: expected,
-    subscription: expected === null ? [] : [1],
+  model: (history: ColdRawHistory) => ({
+    single: history.expected,
+    namespaced: history.expected,
+    subscription: history.expected === null ? [] : [1],
     prototype: true,
+    // Native relational comparison reads the left operand before the right.
+    ...('dates' in history && { coercion: [0, 1] }),
   }),
   async driver(history: ColdRawHistory, observe) {
     vi.resetModules()
@@ -106,15 +134,37 @@ oracleProperty({
       eq,
       localOnlyCollectionOptions,
     } = await import('../../../src/index.js')
-    const { name, args } = history
-    const row = { id: 1, args }
+    const { name, args, form, first } = history
+    const readOrder: Array<number> = []
+    const row = {
+      id: 1,
+      args:
+        'dates' in history
+          ? history.args.map((value, index) => {
+              const date = new Date(value)
+              date.valueOf = () => {
+                readOrder.push(index)
+                return value
+              }
+              return date
+            })
+          : args,
+    }
+    const func = <T>(
+      opcode: string,
+      operands: Array<BasicExpression>,
+    ): Func<T> =>
+      form === 'received'
+        ? ({ type: 'func', name: opcode, args: operands } as Func<T>)
+        : new IR.Func<T>(opcode, operands)
+    const ref = (path: Array<string>): PropRef =>
+      form === 'received'
+        ? ({ type: 'ref', path } as PropRef)
+        : new IR.PropRef(path)
     const expr = (prefix: Array<string>) =>
-      new IR.Func(
+      func(
         name,
-        args.map(
-          (_argument, index) =>
-            new IR.PropRef([...prefix, 'args', String(index)]),
-        ),
+        args.map((_argument, index) => ref([...prefix, 'args', String(index)])),
       )
     const single = expr([])
     const log = (checkpoint: string, read: () => unknown) => {
@@ -126,9 +176,17 @@ oracleProperty({
         })
       }
     }
-    observe('reach', name)
-    log('single', () => compileSingleRowExpression(single)(row))
-    log('namespaced', () => compileNamespaced(expr(['items']))({ items: row }))
+    observe('reach', reachState(history))
+    const readSingle = () => {
+      log('single', () => compileSingleRowExpression(single)(row))
+      if ('dates' in history) observe('coercion', readOrder.slice(0, 2))
+    }
+    const readNamespaced = () =>
+      log('namespaced', () =>
+        compileNamespaced(expr(['items']))({ items: row }),
+      )
+    if (first === 'namespaced') readNamespaced()
+    if (first !== 'subscription') readSingle()
     const collection = createCollection(
       localOnlyCollectionOptions({
         getKey: (item) => item.id,
@@ -142,19 +200,21 @@ oracleProperty({
           (changes) => ids.push(...changes.map(({ value }) => value.id)),
           {
             includeInitialState: true,
-            whereExpression: new IR.Func<boolean>('not', [
-              new IR.Func('isNull', [single]),
-            ]),
+            whereExpression: func<boolean>('not', [func('isNull', [single])]),
           },
         )
         subscription.unsubscribe()
         return ids
       })
+      if (first === 'subscription') readSingle()
+      if (first !== 'namespaced') readNamespaced()
       const built = eq(1, 1)
+      const constructed =
+        form === 'constructed' ? single : new IR.Func(name, [])
       observe(
         'prototype',
         built instanceof IR.Func &&
-          Object.getPrototypeOf(built) === Object.getPrototypeOf(single),
+          Object.getPrototypeOf(built) === Object.getPrototypeOf(constructed),
       )
     } finally {
       await collection.cleanup()

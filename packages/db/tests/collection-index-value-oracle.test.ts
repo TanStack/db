@@ -17,9 +17,9 @@
  */
 import { afterEach, expect } from 'vitest'
 import { Temporal } from 'temporal-polyfill'
-import { IR, coalesce } from '../src'
+import { BTreeIndex, BasicIndex, IR, coalesce } from '../src'
 import { collections, createSource } from './collection-index-value-fixture.js'
-import { oracleProperty } from './oracle-config.js'
+import { differs, oracleProperty, pass } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -114,4 +114,81 @@ oracleProperty({
       () => plan.run(),
     ),
   check: forwardAssertionJudgment,
+})
+
+// An index constructor may return the actual reader. Metadata and events
+// describe the index that was installed, regardless of where it carries its
+// runtime. The observation keeps the add and remove cuts separate.
+const indexRuntimeHistories = (['basic', 'btree'] as const).flatMap((index) =>
+  [false, true].map((factory) => ({ index, factory })),
+)
+oracleProperty({
+  id: 'collection-index.runtime-metadata',
+  law: {
+    statement:
+      'An installed index has metadata and publishes corresponding add and remove events, including a reader returned by a constructor.',
+    authority:
+      'Collection createIndex, getIndexMetadata, index:added and index:removed; persistence bootstraps from those observations.',
+    limits:
+      'A basic or B-tree index created and removed on one Collection, with or without a constructible factory.',
+  },
+  owns: ['src/collection/indexes.ts#createIndex'],
+  histories: {
+    enumerated: indexRuntimeHistories,
+    states: ['direct', 'factory'],
+  },
+  model: () => ({
+    added: ['rank'],
+    removed: ['rank'],
+    metadata: ['rank'],
+    remaining: [],
+  }),
+  driver({ index: kind, factory }, observe) {
+    const Index = kind === 'basic' ? BasicIndex<string> : BTreeIndex<string>
+    function makeIndex(...args: ConstructorParameters<typeof Index>) {
+      return new Index(...args)
+    }
+    const source = createSource()
+    const added: Array<string | undefined> = []
+    const removed: Array<string | undefined> = []
+    const stopAdded = source.on('index:added', ({ index }) =>
+      added.push(index.name),
+    )
+    const stopRemoved = source.on('index:removed', ({ index }) =>
+      removed.push(index.name),
+    )
+    try {
+      observe('reach', factory ? 'factory' : 'direct')
+      const handle = source.createIndex((row) => row.stamp, {
+        name: 'rank',
+        indexType: factory ? (makeIndex as unknown as typeof Index) : Index,
+      })
+      observe(
+        'metadata',
+        source.getIndexMetadata().map(({ name }) => name),
+      )
+      observe('added', added)
+      source.removeIndex(handle)
+      observe(
+        'remaining',
+        source.getIndexMetadata().map(({ name }) => name),
+      )
+      observe('removed', removed)
+    } finally {
+      stopRemoved()
+      stopAdded()
+    }
+  },
+  check(_history, trace, expected) {
+    for (const [checkpoint, value] of Object.entries(expected)) {
+      const mismatch = differs(
+        checkpoint,
+        'index metadata publication',
+        trace.find((entry) => entry.checkpoint === checkpoint)?.value,
+        value,
+      )
+      if (mismatch) return mismatch
+    }
+    return pass
+  },
 })

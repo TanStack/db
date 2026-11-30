@@ -1213,11 +1213,17 @@ const startupRetirementStates = [
 ] as const
 
 const distinctPartialRelease = `partial release of distinct requests`
+const distinctTailRelease = `release of a later distinct request`
+
+function observesDistinctRelease(history: StartupRetirementHistory) {
+  return !history.sharedOptions && history.retirement === `partial release`
+}
 
 const startupRetirementHistory = fc.record({
   requests: fc.integer({ min: 2, max: 5 }),
   sharedOptions: fc.boolean(),
   keepOne: fc.boolean(),
+  releaseTail: fc.boolean(),
   retirement: fc.constantFrom(...startupRetirementStates),
 })
 
@@ -1251,7 +1257,11 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
     arbitrary: startupRetirementHistory,
     runs: 12,
     fixedSeeds: [2492],
-    states: [...startupRetirementStates, distinctPartialRelease],
+    states: [
+      ...startupRetirementStates,
+      distinctPartialRelease,
+      distinctTailRelease,
+    ],
     constructed: [
       ...startupRetirementStates.map((retirement) => ({
         name: retirement,
@@ -1268,6 +1278,24 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
             [`partial release`, distinctPartialRelease],
           ),
       },
+      {
+        name: distinctTailRelease,
+        enters: [
+          `partial release`,
+          distinctPartialRelease,
+          distinctTailRelease,
+        ],
+        build: (history) =>
+          rememberStartupConstruction(
+            {
+              ...history,
+              sharedOptions: false,
+              retirement: `partial release`,
+              releaseTail: true,
+            },
+            [`partial release`, distinctPartialRelease, distinctTailRelease],
+          ),
+      },
     ],
   },
   model(history) {
@@ -1281,8 +1309,13 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
     return [
       { checkpoint: `before retirement`, value: 0 },
       { checkpoint: `reach`, value: history.retirement },
-      ...(!history.sharedOptions && history.retirement === `partial release`
-        ? [{ checkpoint: `reach`, value: distinctPartialRelease }]
+      ...(observesDistinctRelease(history)
+        ? [
+            { checkpoint: `reach`, value: distinctPartialRelease },
+            ...(history.releaseTail
+              ? [{ checkpoint: `reach`, value: distinctTailRelease }]
+              : []),
+          ]
         : []),
       {
         checkpoint: `settlement`,
@@ -1292,7 +1325,9 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
           outcomes: history.sharedOptions
             ? undefined
             : Array.from({ length: history.requests }, (_, i) =>
-                i < retired ? `AbortError` : `fulfilled`,
+                (history.releaseTail ? i >= active : i < retired)
+                  ? `AbortError`
+                  : `fulfilled`,
               ),
           calls: Number(active > 0),
           ids: active > 0 ? [shared.id] : [],
@@ -1337,15 +1372,19 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
           : history.keepOne
             ? requests.length - 1
             : 1
-      for (const request of requests.slice(0, retired))
+      for (const request of history.releaseTail
+        ? requests.slice(-retired)
+        : requests.slice(0, retired))
         collection._sync.unloadSubset(request)
       record(
         `reach`,
         retired === requests.length ? `full release` : `partial release`,
       )
     }
-    if (!history.sharedOptions && history.retirement === `partial release`)
+    if (observesDistinctRelease(history)) {
       record(`reach`, distinctPartialRelease)
+      if (history.releaseTail) record(`reach`, distinctTailRelease)
+    }
     const outcomes = await settlements
     record(`settlement`, {
       fulfilled: outcomes.filter(({ status }) => status === `fulfilled`).length,
@@ -1411,4 +1450,132 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
         }),
     },
   ],
+})
+
+// Cold start keeps the same leases as warm startup. Each cancellation must
+// finish while the runtime delivery is still held. The other leases remain
+// pending and can share one provider fetch after delivery.
+const coldRetirementActions = ['release', 'abort', 'cleanup'] as const
+const coldRetirementHistories = coldRetirementActions.flatMap((action) =>
+  [1, 2, 3].flatMap((count) =>
+    Array.from({ length: action === 'cleanup' ? 1 : count }, (_, index) => ({
+      action,
+      count,
+      index,
+    })),
+  ),
+)
+
+oracleProperty({
+  id: 'query-db.ownership.cold-startup-retirement',
+  law: {
+    statement:
+      'Retired acquisitions reject before a held startup runtime is delivered, and surviving acquisitions can still apply one shared fetch.',
+    authority:
+      'Live-query materialization architecture, Replay participants and failure, and the Query ownership startup-retirement law.',
+    limits:
+      'One on-demand Collection, held runtime delivery, and up to three distinct acquisitions for the same demand.',
+  },
+  owns: ['src/query.ts#queryCollectionOptions'],
+  histories: {
+    enumerated: coldRetirementHistories,
+    states: [...coldRetirementActions],
+  },
+  model({ action, count, index }) {
+    const retired = (candidate: number) =>
+      action === 'cleanup' || candidate === index
+    const outcomes = Array.from({ length: count }, (_, candidate) =>
+      retired(candidate) ? 'AbortError' : 'fulfilled',
+    )
+    const surviving = outcomes.includes('fulfilled')
+    return [
+      { checkpoint: 'reach', value: action },
+      {
+        checkpoint: 'while runtime is held',
+        value: {
+          outcomes: outcomes.map((outcome) =>
+            outcome === 'AbortError' ? outcome : 'pending',
+          ),
+          calls: 0,
+        },
+      },
+      {
+        checkpoint: 'after delivery',
+        value: {
+          outcomes,
+          calls: Number(surviving),
+          keys: surviving ? [shared.id] : [],
+        },
+      },
+    ]
+  },
+  async driver({ action, count, index }, observe) {
+    vi.resetModules()
+    const { queryCollectionOptions: coldOptions } =
+      await import('../src/query.js')
+    const { createCollection: makeCollection } = await import('@tanstack/db')
+    const runtimeRequested = createDeferred<void>()
+    const deliverRuntime = createDeferred<void>()
+    vi.doMock('../src/query-sync', async (importOriginal) => {
+      runtimeRequested.resolve()
+      await deliverRuntime.promise
+      return importOriginal()
+    })
+    const queryClient = createQueryClient()
+    const queryFn = vi.fn(() => Promise.resolve([shared]))
+    const collection = makeCollection(
+      coldOptions({
+        queryKey: ['cold-startup-retirement'],
+        queryClient,
+        queryFn,
+        getKey: (row) => row.id,
+        syncMode: 'on-demand',
+      }),
+    )
+    try {
+      collection.startSyncImmediate()
+      await runtimeRequested.promise
+      const controllers = Array.from(
+        { length: count },
+        () => new AbortController(),
+      )
+      const options = controllers.map(({ signal }) => ({ signal }))
+      const outcomes = options.map(() => 'pending')
+      const loads = options.map(async (request, candidate) => {
+        try {
+          await collection._sync.loadSubset(request)
+          outcomes[candidate] = 'fulfilled'
+        } catch (error) {
+          outcomes[candidate] =
+            error instanceof Error ? error.name : String(error)
+        }
+      })
+      if (action === 'cleanup') await collection.cleanup()
+      else if (action === 'abort') controllers[index]!.abort()
+      else collection._sync.unloadSubset(options[index]!)
+      observe('reach', action)
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe('while runtime is held', {
+        outcomes: [...outcomes],
+        calls: queryFn.mock.calls.length,
+      })
+      deliverRuntime.resolve()
+      await Promise.all(loads)
+      observe('after delivery', {
+        outcomes,
+        calls: queryFn.mock.calls.length,
+        keys: [...collection.keys()],
+      })
+    } finally {
+      deliverRuntime.resolve()
+      vi.doUnmock('../src/query-sync')
+      try {
+        await collection.cleanup()
+      } finally {
+        queryClient.clear()
+      }
+    }
+  },
+  check: (_history, trace, expected) =>
+    checkCuts(trace, expected, 'cold startup acquisition cancellation'),
 })

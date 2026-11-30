@@ -87,3 +87,51 @@ test(`starts persisted eager transport and accepts on-demand writes while the ru
     vi.doUnmock('../src/query-sync')
   }
 })
+
+test('a failed speculative import leaves unused options able to start later', async () => {
+  vi.resetModules()
+  const { queryCollectionOptions: coldOptions } = await import('../src/query')
+  const { createCollection: makeCollection } = await import('@tanstack/db')
+  let started!: () => void
+  const requested = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  let deliver!: (ok: boolean) => void
+  const delivery = new Promise<boolean>((resolve) => {
+    deliver = resolve
+  })
+  vi.doMock('../src/query-sync', async (original) => {
+    started()
+    if (!(await delivery)) throw new Error('speculative import failed')
+    return original()
+  })
+  const client = new QueryClient()
+  const queryFn = vi.fn(() => Promise.resolve([{ id: 1 }]))
+  const options = coldOptions({
+    queryClient: client,
+    queryKey: ['prepared-but-idle'],
+    queryFn,
+    getKey: (row) => row.id,
+    syncMode: 'on-demand',
+  })
+  try {
+    await requested
+    deliver(false)
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(queryFn).not.toHaveBeenCalled()
+    vi.doUnmock('../src/query-sync')
+    const collection = makeCollection(options)
+    try {
+      await collection.preload()
+      await collection._sync.loadSubset({})
+      expect([...collection.keys()]).toEqual([1])
+      expect(queryFn).toHaveBeenCalledOnce()
+    } finally {
+      await collection.cleanup()
+    }
+  } finally {
+    deliver(true)
+    vi.doUnmock('../src/query-sync')
+    client.clear()
+  }
+})

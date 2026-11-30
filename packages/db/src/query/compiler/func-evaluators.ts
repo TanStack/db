@@ -89,8 +89,8 @@ function compileComparison(
         ? isUnorderable(primary)
         : isUnorderable(primary) && !isUnorderable(secondary)
     }
-    const cmp = isGt ? compareValues(a, b) : compareValues(b, a)
-    return allowEq ? cmp >= 0 : cmp > 0
+    const cmp = compareValues(a, b)
+    return cmp === 0 ? allowEq : isGt ? cmp > 0 : cmp < 0
   }
 }
 

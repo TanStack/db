@@ -1747,6 +1747,7 @@ oracleProperty({
  * callback, before awaiting preload or releasing any other operation.
  */
 const startupRefetchModes = [
+  'runtime refusal',
   'manual',
   'select refusal',
   'join first fetch',
@@ -1762,6 +1763,13 @@ type StartupRefetchHistory = {
 }
 
 function startupRefetchModel({ mode, throwOnError }: StartupRefetchHistory) {
+  if (mode === 'runtime refusal') {
+    return [
+      fact('reach', mode),
+      fact('retired bootstrap', { status: 'error', observers: 0, calls: 1 }),
+      fact('restart', { status: 'ready', rows: ['second'], calls: 2 }),
+    ]
+  }
   const applied =
     mode !== 'select refusal' && mode !== 'handler' && mode !== 'cleanup'
   const result =
@@ -1779,7 +1787,11 @@ function startupRefetchModel({ mode, throwOnError }: StartupRefetchHistory) {
             ...(mode === 'handler' ? { beforeRuntime: true } : {}),
           }
   return [
+    ...(mode === 'join first fetch'
+      ? [fact('provider calls before refetch', 1)]
+      : []),
     fact('reach', mode),
+    ...(mode === 'superseded' ? [fact('superseded row publications', 0)] : []),
     fact(
       'settlements',
       mode === 'superseded'
@@ -1809,6 +1821,7 @@ async function driveStartupRefetch(
     await import('../../db-sqlite-persistence-core/src/index.js')
   const moduleRequested = createDeferred<void>()
   const deliverModule = createDeferred<void>()
+  const runtimeError = new Error('runtime import failed')
   vi.doMock('../src/query-sync', async (importOriginal) => {
     moduleRequested.resolve()
     await deliverModule.promise
@@ -1839,7 +1852,7 @@ async function driveStartupRefetch(
     queryClient,
     queryKey,
     queryFn,
-    enabled: mode === 'join first fetch',
+    enabled: mode === 'join first fetch' || mode === 'runtime refusal',
     select,
     getKey: (row) => row.id,
     onInsert: async ({ collection }) => {
@@ -1863,6 +1876,8 @@ async function driveStartupRefetch(
     }),
   )
   let moduleDelivered = false
+  let supersededPublications = 0
+  let stopRecording: (() => void) | undefined
   const snapshot = (
     call: ReturnType<typeof collection.utils.refetch>,
     canBeSuperseded = false,
@@ -1901,6 +1916,47 @@ async function driveStartupRefetch(
     const preload = settle(collection.preload())
     await entered.promise
     await moduleRequested.promise
+    if (mode === 'runtime refusal') {
+      observe('reach', mode)
+      deliverModule.reject(runtimeError)
+      await preload
+      observe('retired bootstrap', {
+        status: collection.status,
+        observers:
+          queryClient.getQueryCache().find({ queryKey })?.getObserversCount() ??
+          0,
+        calls: queryFn.mock.calls.length,
+      })
+      await collection.cleanup()
+      vi.doUnmock('../src/query-sync')
+      secondReply.resolve(second)
+      const restarted = settle(collection.preload())
+      if (!(await boundary(() => collection.status !== 'loading'))) {
+        observe('restart', { status: collection.status })
+        return
+      }
+      await restarted
+      observe('restart', {
+        status: collection.status,
+        rows: [...collection.base.keys()],
+        calls: queryFn.mock.calls.length,
+      })
+      return
+    }
+    if (mode === 'join first fetch')
+      observe('provider calls before refetch', queryFn.mock.calls.length)
+    if (mode === 'superseded') {
+      const subscription = collection.subscribeChanges(
+        (changes) => {
+          for (const change of changes) {
+            if (change.type !== 'delete' && change.key === first[0]!.id)
+              supersededPublications++
+          }
+        },
+        { includeInitialState: false },
+      )
+      stopRecording = () => subscription.unsubscribe()
+    }
     const mutation =
       mode === 'handler' ? collection.insert(first[0]!) : undefined
     const mutationSettled =
@@ -1940,9 +1996,12 @@ async function driveStartupRefetch(
     moduleDelivered = true
     deliverModule.resolve()
     observe('reach', mode)
-    observe('settlements', await Promise.all(refetches))
+    const settlements = await Promise.all(refetches)
     await mutationSettled
     await preload
+    if (mode === 'superseded')
+      observe('superseded row publications', supersededPublications)
+    observe('settlements', settlements)
     observe('provider calls', queryFn.mock.calls.length)
     observe('final rows', [...collection.base.keys()])
   } finally {
@@ -1950,6 +2009,7 @@ async function driveStartupRefetch(
     firstReply.resolve(first)
     secondReply.resolve(second)
     vi.doUnmock('../src/query-sync')
+    stopRecording?.()
     try {
       await collection.cleanup()
     } finally {
@@ -1959,6 +2019,16 @@ async function driveStartupRefetch(
   }
 }
 
+const startupRefetchHistories = (['fake', 'sqlite'] as const).flatMap(
+  (storage) =>
+    startupRefetchModes.flatMap((mode): Array<StartupRefetchHistory> => [
+      { mode, storage, throwOnError: true },
+      ...(mode === 'select refusal'
+        ? [{ mode, storage, throwOnError: false }]
+        : []),
+    ]),
+)
+
 oracleProperty({
   id: 'query-db.ownership.cold-refetch',
   law: {
@@ -1967,22 +2037,33 @@ oracleProperty({
     authority:
       'docs/collections/query-collection.md#explicit-refetch-inside-a-handler',
     limits:
-      'Held eager runtime import, one Query, memory or Node SQLite persistence, controlled fetches and six startup schedules.',
+      'Held eager runtime import, one Query, memory or Node SQLite persistence, controlled fetches, refetch schedules and runtime failure followed by restart.',
   },
   owns: ['src/query.ts#queryCollectionOptions'],
   histories: {
-    enumerated: (['fake', 'sqlite'] as const).flatMap((storage) =>
-      startupRefetchModes.flatMap((mode): Array<StartupRefetchHistory> => [
-        { mode, storage, throwOnError: true },
-        ...(mode === 'select refusal'
-          ? [{ mode, storage, throwOnError: false }]
-          : []),
-      ]),
-    ),
+    enumerated: startupRefetchHistories,
     states: startupRefetchModes,
   },
   model: startupRefetchModel,
   driver: driveStartupRefetch,
   check: (_history, trace, expected) =>
     checkCuts(trace, expected, 'cold refetch settlement'),
+  calibrations: (
+    [
+      ['join first fetch', 'provider calls before refetch', 0],
+      ['superseded', 'superseded row publications', 1],
+    ] as const
+  ).map(([mode, checkpoint, value]) => ({
+    name: `rejects a false observation at ${checkpoint}`,
+    history: {
+      enumerated: startupRefetchHistories.findIndex(
+        (history) => history.mode === mode && history.storage === 'fake',
+      ),
+    },
+    law: 'cold refetch settlement',
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.map((entry) =>
+        entry.checkpoint === checkpoint ? { ...entry, value } : entry,
+      ),
+  })),
 })

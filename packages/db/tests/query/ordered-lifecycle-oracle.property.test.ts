@@ -10,6 +10,7 @@ import {
 } from '../../src/query/index.js'
 import { createCollection } from '../../src/collection/index.js'
 import { createDeferred } from '../../src/deferred.js'
+import { getLoadedOnDemandRuntime } from '../../src/query/live/on-demand-runtime.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
 import { captureMicrotaskErrors, flushPromises } from '../utils.js'
@@ -905,6 +906,7 @@ async function observeInitialSettlement(
         .orderBy(({ row }) => row.rank)
         .limit(2),
   })
+  const loaderCold = autoIndex === `off` && !getLoadedOnDemandRuntime()
   const subscription = live.subscribeChanges(() => {}, {
     includeInitialState: false,
   })
@@ -915,6 +917,7 @@ async function observeInitialSettlement(
 
   let observation:
     | {
+        loaderCold: boolean
         immediate: InitialSettlementObservation
         settled: InitialSettlementObservation
         requests: Array<LoadSubsetOptions>
@@ -926,7 +929,7 @@ async function observeInitialSettlement(
     const preload = live.preload()
     const immediate = observeCurrent()
     assertInitialSettlementObservation(immediate, settlement, {
-      allowColdLoaderAsync: autoIndex === `off`,
+      allowColdLoaderAsync: loaderCold,
     })
     await preload
     const settled = observeCurrent()
@@ -935,7 +938,7 @@ async function observeInitialSettlement(
       autoIndex === `eager` ? `page` : `prefix`,
     )
     assertInitialBoundaryContinuation(requests)
-    observation = { immediate, settled, requests, releases }
+    observation = { loaderCold, immediate, settled, requests, releases }
   } catch (error) {
     primaryFailure = { error }
   }
@@ -960,7 +963,7 @@ describe(`synchronous initial settlement refinement`, () => {
   }: (typeof initialSettlementCells)[number]): Promise<void> {
     const observed = await observeInitialSettlement(settlement, autoIndex)
     assertInitialSettlementObservation(observed.immediate, settlement, {
-      allowColdLoaderAsync: autoIndex === `off`,
+      allowColdLoaderAsync: observed.loaderCold,
     })
     expect(observed.settled).toEqual({
       rows: [1, 2],
@@ -1244,6 +1247,7 @@ async function observeInitialFallback(
   let observer: ReturnType<typeof live.subscribeChanges> | undefined
   let observation:
     | {
+        loaderCold: boolean
         immediate: InitialSettlementObservation
         settled: InitialSettlementObservation
         atFallbackEntry: InitialSettlementObservation | undefined
@@ -1256,12 +1260,14 @@ async function observeInitialFallback(
     | undefined
   let primaryFailure: CapturedOracleFailure | undefined
   try {
+    const loaderCold = autoIndex === `off` && !getLoadedOnDemandRuntime()
     const preload = live.preload()
     const immediate = observeCurrent()
     const requestsAtCut = [...requests]
     const publicationsAtCut = [...publications]
     await preload
     observation = {
+      loaderCold,
       immediate,
       settled: observeCurrent(),
       atFallbackEntry,
@@ -1295,7 +1301,7 @@ describe(`initial locale-string fallback oracle`, () => {
     const observed = await observeInitialFallback(autoIndex, settlement, order)
     expect(observed.commitReturnedImmediately).toEqual([true, true])
     const coldAsync =
-      autoIndex === `off` &&
+      observed.loaderCold &&
       observed.requestsAtCut.length === 0 &&
       isDeepStrictEqual(observed.immediate, { rows: [], status: `loading` })
     const checkedRequests = coldAsync
@@ -1359,7 +1365,7 @@ describe(`initial locale-string fallback oracle`, () => {
     expect(observed.commitReturnedImmediately).toEqual([true, true])
     const id = order === `tied` ? 1 : 2
     const coldAsync =
-      autoIndex === `off` &&
+      observed.loaderCold &&
       observed.requestsAtCut.length === 0 &&
       isDeepStrictEqual(observed.immediate, { rows: [], status: `loading` })
     expect(coldAsync ? observed.requests : observed.requestsAtCut).toHaveLength(
@@ -2529,7 +2535,7 @@ describe(`synchronous initial full-source settlement refinement`, () => {
     const observed = await observeFullSourceSettlement(feature, settlement)
     assertFullSourceRequest(observed.requests[0])
     assertInitialSettlementObservation(observed.immediate, settlement, {
-      allowColdLoaderAsync: true,
+      allowColdLoaderAsync: observed.loaderCold,
     })
     expect(observed.settled).toEqual({ rows: [1, 2], status: `ready` })
   }

@@ -12,6 +12,62 @@ import type { LoadSubsetOptions } from '../src/types.js'
 
 describe(`CollectionSubscription status tracking`, () => {
   it.each(
+    [false, true].flatMap((boundedPrefix) =>
+      [false, true].map((trackLoadSubsetPromise) => ({
+        boundedPrefix,
+        trackLoadSubsetPromise,
+      })),
+    ),
+  )(
+    `honors public snapshot options at the call boundary: %j`,
+    async ({ boundedPrefix, trackLoadSubsetPromise }) => {
+      const pending = createDeferred<void>()
+      const collection = createCollection<{ id: number; rank: number }, number>({
+        getKey: (row) => row.id,
+        syncMode: `on-demand`,
+        sync: {
+          sync: ({ begin, write, commit, markReady }) => {
+            begin()
+            write({ type: `insert`, value: { id: 1, rank: 2 } })
+            write({ type: `insert`, value: { id: 2, rank: 1 } })
+            commit()
+            markReady()
+            return { loadSubset: () => pending.promise }
+          },
+        },
+      })
+      collection.createIndex((row) => row.rank, { indexType: BTreeIndex })
+      const keys: Array<number> = []
+      const subscription = collection.subscribeChanges((changes) => {
+        keys.push(...changes.map(({ key }) => key))
+      })
+      try {
+        expect(
+          subscription.requestSnapshot({
+            boundedPrefix,
+            trackLoadSubsetPromise,
+            limit: 1,
+            orderBy: [
+              {
+                expression: new PropRef([`rank`]),
+                compareOptions: { direction: `asc`, nulls: `first` },
+              },
+            ],
+          }),
+        ).toBe(true)
+        expect(keys.sort()).toEqual(boundedPrefix ? [2] : [1, 2])
+        expect(subscription.status).toBe(
+          trackLoadSubsetPromise ? `loadingSubset` : `ready`,
+        )
+      } finally {
+        pending.resolve()
+        subscription.unsubscribe()
+        await collection.cleanup()
+      }
+    },
+  )
+
+  it.each(
     ([`release`, `restart`] as const).flatMap((boundary) =>
       [false, true].flatMap((rejectOld) =>
         [false, true].map((oldFirst) => ({ boundary, rejectOld, oldFirst })),
@@ -1778,7 +1834,7 @@ describe(`CollectionSubscription status tracking`, () => {
         commit: () => void
       }
       const collection = createCollection<Row>({
-        id: `limited-offset-dropped-change-${grouping}-${String(where.name)}`,
+        id: `limited-offset-dropped-change-${grouping}-${where.type === `func` ? where.name : where.type}`,
         getKey: ({ id }) => id,
         syncMode: `on-demand`,
         sync: {

@@ -19,13 +19,18 @@ export function getLoadedOnDemandRuntime(): OnDemandRuntime | undefined {
  * downloads in parallel with startup and initial network fetches.
  */
 export function loadOnDemandRuntime(): Promise<OnDemandRuntime> {
-  if (cached) return Promise.resolve(cached)
-  return (loading ??= import(`./ordered-source-loader.js`).then((mod) => {
-    cached = {
-      OrderedSourceLoader: mod.OrderedSourceLoader,
-    }
-    return cached
-  }))
+  if (!loading) {
+    loading = import(`./ordered-source-loader.js`).then(
+      (runtime) => (cached = runtime),
+      (error: unknown) => {
+        loading = undefined
+        throw error
+      },
+    )
+    // Construction may prefetch without ever creating an ordered consumer.
+    void loading.catch(() => {})
+  }
+  return loading
 }
 
 /** An ordered filter waits only for demand on its joined source. */

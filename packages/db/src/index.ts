@@ -132,3 +132,5 @@ export { compareTemporalValues } from './utils/comparison'
 export { makeComparator } from './utils/comparison'
 /** @internal Used by first-party persistence to evaluate wire-deserialized IR. */
 export { registerAllFuncEvaluators } from './query/compiler/func-evaluators.js'
+/** @internal Compiler for first-party adapter expressions authored in this runtime. */
+export { compileSingleRowExpression as compileAuthoredExpression } from './query/compiler/evaluators.js'

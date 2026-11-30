@@ -815,10 +815,14 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
         if (LoaderCtor) {
           startLoader(LoaderCtor)
         } else {
-          const pendingStart = loadOnDemandRuntime().then((runtime) => {
-            startLoader(runtime.OrderedSourceLoader)
-            if (!this.disposed) this.scheduleGraphRun()
-          })
+          const pendingStart = loadOnDemandRuntime()
+            .then((runtime) => {
+              startLoader(runtime.OrderedSourceLoader)
+              if (!this.disposed) this.scheduleGraphRun()
+            })
+            .catch((error: unknown) =>
+              this.onSourceError(normalizeError(error)),
+            )
           this.trackInitialLoad(pendingStart)
           this.trackOrderedPublication(
             pendingStart,

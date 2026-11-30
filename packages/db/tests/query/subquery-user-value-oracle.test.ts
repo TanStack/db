@@ -5,12 +5,15 @@ import {
   createLiveQueryCollection,
   eq,
   materialize,
+  compileQuery as publicCompileQuery,
+  toArray,
 } from '../../src/query/index.js'
-import { buildQuery } from '../../src/query/builder/index.js'
+import { BaseQueryBuilder, buildQuery } from '../../src/query/builder/index.js'
+import { getQueryIR } from '../../src/query/builder/query-ir.js'
 import { compileQuery } from '../../src/query/compiler/index.js'
-import { collectCollectionSources } from '../../src/query/ir.js'
+import { PropRef, collectCollectionSources } from '../../src/query/ir.js'
 import { withHistoryCleanup } from '../optimistic-history-oracle.js'
-import { oracleProperty } from '../oracle-config.js'
+import { differs, oracleProperty, pass } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -764,4 +767,186 @@ describe('subquery boundaries preserve operators and user rows', () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+// The public compiler's established routed signature filters by the
+// supplied parent keys. The independent row-list model also covers the
+// ordinary call, where there is no parent route restriction.
+const parentKeyHistories = [undefined, [], [1], [2], [1, 2]]
+const routedRows = [
+  { id: 1, groupId: 2 },
+  { id: 2, groupId: 1 },
+  { id: 3, groupId: 2 },
+]
+oracleProperty({
+  id: 'subquery.public-parent-routing',
+  law: {
+    statement:
+      'A public compileQuery call with a parent-key stream returns children only for active parent keys.',
+    authority:
+      'The public compileQuery signature and its documented parent-key stream behavior.',
+    limits:
+      'A direct child source with one correlation field and finite numeric parent keys.',
+  },
+  histories: {
+    enumerated: parentKeyHistories.map((keys) => ({ keys })),
+    states: ['ordinary', 'routed'],
+  },
+  owns: ['src/query/compiler/index.ts#compileQuery'],
+  model: ({ keys }) =>
+    routedRows
+      .filter((row) => !keys || keys.includes(row.groupId))
+      .map(({ id }) => id),
+  async driver({ keys }, observe) {
+    const source = createControlledCollection(
+      'public-parent-routing',
+      routedRows,
+    ).collection
+    try {
+      const query = buildQuery((q) =>
+        q.from({ child: source }).select(({ child }) => ({ id: child.id })),
+      )
+      const graph = new D2()
+      const input = graph.newInput<[number, (typeof routedRows)[number]]>()
+      const parent = graph.newInput<[number, Record<string, unknown>]>()
+      const ref = collectCollectionSources(query)[0]!
+      const ids: Array<number> = []
+      observe('reach', keys ? 'routed' : 'ordinary')
+      publicCompileQuery(
+        query,
+        { [ref.sourceId]: input, [ref.alias]: input },
+        { [source.id]: source },
+        {},
+        {},
+        new Set(),
+        {},
+        () => {},
+        undefined,
+        undefined,
+        keys ? parent : undefined,
+        keys ? new PropRef(['child', 'groupId']) : undefined,
+      ).pipeline.pipe(
+        output((message) => {
+          for (const [[, [row]], weight] of message.getInner())
+            for (let i = 0; i < weight; i++) ids.push(row.id)
+        }),
+      )
+      graph.finalize()
+      input.sendData(new MultiSet(routedRows.map((row) => [[row.id, row], 1])))
+      if (keys) parent.sendData(new MultiSet(keys.map((key) => [[key, {}], 1])))
+      graph.run()
+      observe('rows', ids.sort())
+    } finally {
+      await source.cleanup()
+    }
+  },
+  check(_history, trace, expected) {
+    return (
+      differs(
+        'rows',
+        'public parent routing',
+        trace.find(({ checkpoint }) => checkpoint === 'rows')?.value,
+        expected,
+      ) ?? pass
+    )
+  },
+})
+
+// A QueryRef which projects a real include can also project an ordinary
+// object whose type and path happen to resemble a reference. Their authorship
+// distinguishes them. Moving the parent row's property names is immaterial.
+const projectedPayloadHistories = (['from', 'joined'] as const).flatMap(
+  (boundary) => [false, true].map((hasPath) => ({ boundary, hasPath })),
+)
+oracleProperty({
+  id: 'subquery.include-payload-projection',
+  law: {
+    statement:
+      'A plain record projected beside a real inline include remains user data even when it resembles a reference.',
+    authority:
+      'Live-query materialization architecture, Route-context transport and the public value boundary.',
+    limits:
+      'One inline include, hand-built projection, direct and joined QueryRef placement.',
+  },
+  histories: {
+    enumerated: projectedPayloadHistories,
+    states: ['from', 'joined'],
+  },
+  owns: ['src/query/compiler/includes-compiler.ts'],
+  model: ({ hasPath }) => [
+    {
+      id: 1,
+      kids: [{ id: 2 }],
+      payload: {
+        type: 'ref',
+        ...(hasPath && { path: { 0: 'parent', 1: 'kids', length: 2 } }),
+      },
+    },
+  ],
+  async driver({ boundary, hasPath }, observe) {
+    const parents = createControlledCollection('payload-parent', [{ id: 1 }])
+    const children = createControlledCollection('payload-child', [
+      { id: 2, parentId: 1 },
+    ])
+    const anchor = createControlledCollection('payload-anchor', [{ id: 1 }])
+    let cleanupLive: (() => Promise<void>) | undefined
+    try {
+      observe('reach', boundary)
+      const live = createLiveQueryCollection((q) => {
+        const inner = q.from({ p: parents.collection }).select(({ p }) => ({
+          id: p.id,
+          kids: toArray(
+            q
+              .from({ c: children.collection })
+              .where(({ c }) => eq(c.parentId, p.id))
+              .select(({ c }) => ({ id: c.id })),
+          ),
+        }))
+        const selected =
+          boundary === 'from'
+            ? q
+                .from({ parent: inner })
+                .select(({ parent }) => ({ id: parent.id, kids: parent.kids }))
+            : q
+                .from({ anchor: anchor.collection })
+                .innerJoin({ parent: inner }, ({ anchor: row, parent }) =>
+                  eq(row.id, parent.id),
+                )
+                .select(({ parent }) => ({ id: parent.id, kids: parent.kids }))
+        const ir = getQueryIR(selected)
+        return new BaseQueryBuilder({
+          ...ir,
+          select: {
+            ...ir.select,
+            payload: {
+              type: 'ref',
+              ...(hasPath && { path: { 0: 'parent', 1: 'kids', length: 2 } }),
+            } as unknown as PropRef,
+          },
+        }) as typeof selected
+      })
+      cleanupLive = () => live.cleanup()
+      await live.preload()
+      observe('rows', live.toArray.map(stripVirtualProps))
+    } catch (error) {
+      observe('rows', String(error))
+    } finally {
+      await cleanupLive?.()
+      await Promise.all([
+        parents.collection.cleanup(),
+        children.collection.cleanup(),
+        anchor.collection.cleanup(),
+      ])
+    }
+  },
+  check(_history, trace, expected) {
+    return (
+      differs(
+        'rows',
+        'include projection keeps user data',
+        trace.find(({ checkpoint }) => checkpoint === 'rows')?.value,
+        expected,
+      ) ?? pass
+    )
+  },
 })

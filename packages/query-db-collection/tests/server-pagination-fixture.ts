@@ -1,6 +1,7 @@
 import { QueryClient } from '@tanstack/query-core'
 import {
   BTreeIndex,
+  IR,
   and,
   createCollection,
   eq,
@@ -14,9 +15,7 @@ import {
 } from '@tanstack/db'
 import { queryCollectionOptions } from '../src/index'
 import { evaluateReferenceExpression } from '../../db/tests/reference-expression-oracle'
-import { PropRef, Value } from '../../db/src/query/ir'
 import type { LoadSubsetOptions } from '@tanstack/db'
-import type { BasicExpression } from '../../db/src/query/ir'
 
 export { QueryClient }
 
@@ -59,19 +58,19 @@ function numeric(value: unknown): value is number {
 function expression(
   input: unknown,
   kind: `number` | `numbers` | `boolean`,
-): BasicExpression {
+): IR.BasicExpression {
   const node = record(input, [`type`, `path`, `value`, `name`, `args`])
   if (node.type === `val`) {
     record(input, [`type`, `value`])
     if (kind === `numbers`) {
       const values = list(node.value)
       if (!values.every(numeric)) return invalid()
-      return new Value([...values])
+      return new IR.Value([...values])
     }
     if (
       kind === `number` ? numeric(node.value) : typeof node.value === `boolean`
     )
-      return new Value(node.value)
+      return new IR.Value(node.value)
     return invalid()
   }
   if (node.type === `ref` && kind === `number`) {
@@ -79,7 +78,7 @@ function expression(
     const path = list(node.path)
     if (path.length !== 1 || (path[0] !== `id` && path[0] !== `rank`))
       return invalid()
-    return new PropRef([path[0]])
+    return new IR.PropRef([path[0]])
   }
   if (node.type !== `func` || kind !== `boolean`) return invalid()
   record(input, [`type`, `name`, `args`])

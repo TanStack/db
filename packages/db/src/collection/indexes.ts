@@ -3,7 +3,10 @@ import {
   toExpression,
 } from '../query/builder/ref-proxy'
 import { CollectionConfigurationError } from '../errors'
-import { getIndexRuntimeFromConstructor } from '../indexes/index-runtime'
+import {
+  getIndexRuntimeFromConstructor,
+  getIndexRuntimeFromReader,
+} from '../indexes/index-runtime'
 import { codedMessage, devBuild } from '../error-message'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import type { BaseIndex, IndexConstructor } from '../indexes/base-index'
@@ -95,7 +98,9 @@ export class CollectionIndexesManager<
 
     this.indexes.set(indexId, index)
 
-    const runtime = getIndexRuntimeFromConstructor(IndexType)
+    const runtime =
+      getIndexRuntimeFromConstructor(IndexType) ??
+      getIndexRuntimeFromReader(index)
     if (runtime) {
       this.indexRuntime ??= runtime
       const metadata = runtime.createCollectionIndexMetadata(

@@ -96,12 +96,12 @@ export { include, materialize, toArray } from './builder/include-functions.js'
 export type { Ref } from './builder/types.js'
 
 // Compiler
-export { compileQuery } from './compiler/index.js'
+export { compileQuery } from './compiler/public-compiler.js'
 export {
   compileExpression,
   compileSingleRowExpression,
-  toBooleanPredicate,
-} from './compiler/evaluators.js'
+} from './compiler/public-evaluators.js'
+export { toBooleanPredicate } from './compiler/evaluators.js'
 
 // Live query collection utilities
 export {

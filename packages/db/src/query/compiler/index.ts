@@ -1076,7 +1076,8 @@ function validateQueryStructure(
   }
   if (query.select) {
     validateSelectBindings(query.select, availableBindings)
-    visitSelectIncludes(query.select, (subquery) => {
+    visitSelectIncludes(query.select, (subquery, path) => {
+      const runtime = requireIncludesRuntime(subquery, path)
       validateExpressionBindings(subquery.correlationField, availableBindings)
       const childBindings = new Set(availableBindings)
       for (const source of getAllSources(subquery.query)) {
@@ -1093,11 +1094,7 @@ function validateQueryStructure(
         ),
       )
       const required = [
-        ...((subquery.runtime as IncludesRuntime | undefined)
-          ? subquery.runtime.builder.collectExternalRefsFromQuery(
-              subquery.query,
-            )
-          : []),
+        ...runtime.builder.collectExternalRefsFromQuery(subquery.query),
         ...(subquery.parentFilters ?? []).flatMap((where) =>
           collectPropRefs(getWhereExpression(where)),
         ),
@@ -1645,15 +1642,24 @@ function findSelectIncludesRuntime(
 ): IncludesRuntime | undefined {
   let found: IncludesRuntime | undefined
   visitSelectIncludes(select, (value, path) => {
-    const runtime = value.runtime as Partial<IncludesRuntime> | undefined
-    if (
-      typeof runtime?.materializeCompilation !== `function` ||
-      typeof runtime.compiler?.compileIncludesStage !== `function`
-    )
-      throw new IncludeOperatorRequiredError(path)
-    found ??= value.runtime
+    const runtime = requireIncludesRuntime(value, path)
+    found ??= runtime
   })
   return found
+}
+
+function requireIncludesRuntime(
+  value: IncludesSubquery,
+  path: string,
+): IncludesRuntime {
+  const runtime = value.runtime as Partial<IncludesRuntime> | undefined
+  if (
+    typeof runtime?.materializeCompilation !== `function` ||
+    typeof runtime.builder?.collectExternalRefsFromQuery !== `function` ||
+    typeof runtime.compiler?.compileIncludesStage !== `function`
+  )
+    throw new IncludeOperatorRequiredError(path)
+  return runtime as IncludesRuntime
 }
 
 /** Only the query's own top-K answers setWindow; subqueries never do. */

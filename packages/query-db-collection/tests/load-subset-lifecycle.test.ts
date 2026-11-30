@@ -1586,6 +1586,9 @@ async function expectDeferredStartupReadyDoesNotOverrideError(): Promise<void> {
     await scanReleased
     return []
   })
+  const expiredKey = `queryCollection:gc:expired`
+  const expiredEntry = { queryHash: `expired`, mode: `ttl`, expiresAt: 0 }
+  let hasExpiredEntry = true
   const metadata: SyncMetadataApi<string | number> = {
     row: {
       get: () => undefined,
@@ -1593,17 +1596,17 @@ async function expectDeferredStartupReadyDoesNotOverrideError(): Promise<void> {
       delete: () => {},
     },
     collection: {
-      get: () => undefined,
+      get: (key) =>
+        key === expiredKey && hasExpiredEntry ? expiredEntry : undefined,
       set: () => {},
-      delete: () => {
-        resolveMaintenanceDelete()
+      delete: (key) => {
+        if (key === expiredKey) {
+          hasExpiredEntry = false
+          resolveMaintenanceDelete()
+        }
       },
-      list: () => [
-        {
-          key: `queryCollection:gc:expired`,
-          value: { queryHash: `expired`, mode: `ttl`, expiresAt: 0 },
-        },
-      ],
+      list: () =>
+        hasExpiredEntry ? [{ key: expiredKey, value: expiredEntry }] : [],
     },
     persistence: {
       protocol: `@tanstack/db/sync-persistence`,

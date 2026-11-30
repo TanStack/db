@@ -8,7 +8,8 @@ import {
   inArray,
 } from '@tanstack/db'
 import { expect, vi } from 'vitest'
-import { QueryClient } from '@tanstack/query-core'
+import { QueryClient, hashKey } from '@tanstack/query-core'
+import { createDeferred } from '../../db/src/deferred.js'
 import {
   differs,
   oracleProperty,
@@ -17,6 +18,8 @@ import {
 } from '../../db/tests/oracle-property'
 import { queryCollectionOptions } from '../src/query'
 import { createInMemorySyncMetadataApi } from './query-persistence-harness'
+import { createStorage } from './persisted-direct-write-support'
+import type { SyncMetadataApi } from '@tanstack/db'
 import type { Observation, Verdict } from '../../db/tests/oracle-property'
 
 /**
@@ -615,4 +618,208 @@ oracleProperty({
   model: modelHousekeeping,
   driver: recordHousekeeping,
   check: checkHousekeeping,
+})
+
+// Retention expiry has authority over its old claims. An eager result
+// committed after the expiry read began establishes a new owner even for a
+// key in that read. A peer's retention retains only its own authority.
+const expiryRaces = (['fake', 'sqlite'] as const).flatMap((storage) =>
+  (['same query', 'peer query'] as const).map((owner) => ({
+    storage,
+    owner,
+    reach: `${storage} ${owner}`,
+  })),
+)
+oracleProperty({
+  id: 'query-db.retention.startup-expiry-race',
+  law: {
+    statement:
+      'An expiry read in flight cannot retire an eager Query result committed after that read began.',
+    authority:
+      'Live-query materialization architecture norm 11, explicit Query ownership, and the persisted retention contract.',
+    limits:
+      'A held startup module and held retention scan, one reused key, same and peer Query ownership, in-memory metadata and Node SQLite persistence.',
+  },
+  owns: ['src/query-extensions.ts'],
+  histories: {
+    enumerated: expiryRaces,
+    states: expiryRaces.map(({ reach }) => reach),
+  },
+  model: ({ storage }) => ({
+    applied: { rows: ['fresh'], fetches: 1 },
+    afterExpiry: { rows: ['fresh'], retained: false, owners: ['current'] },
+    ...(storage === 'sqlite' && {
+      durable: { rows: ['fresh'], retained: false, owners: ['current'] },
+    }),
+  }),
+  async driver({ owner, storage: kind, reach }, observe) {
+    vi.resetModules()
+    const { queryCollectionOptions: optionsFor } = await import('../src/query')
+    const { createCollection: makeCollection } = await import('@tanstack/db')
+    const { persistedCollectionOptions } =
+      await import('../../db-sqlite-persistence-core/src/index.js')
+    const id = 'startup-expiry-race'
+    const storage = kind === 'sqlite' ? createStorage(kind, [], id) : undefined
+    const target = { kind: 'eager', collectionId: id } as const
+    const deliverRuntime = createDeferred<void>()
+    const retentionScanStarted = createDeferred<void>()
+    const finishRetentionScan = createDeferred<void>()
+    const reply = createDeferred<Array<Row>>()
+    vi.doMock('../src/query-sync', async (original) => {
+      await deliverRuntime.promise
+      return original()
+    })
+    const queryKey = ['startup-expiry-race']
+    const current = hashKey(queryKey)
+    const old = owner === 'same query' ? current : hashKey(['old-peer'])
+    const retentionKey = `queryCollection:gc:${old}`
+    const originalNow = Date.now()
+    const expiryAt = originalNow + 100_000
+    let now = originalNow
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const persistedRow = { id: 1, v: 'old' }
+    const retainedMetadata = { queryCollection: { owners: { [old]: true } } }
+    const retentionEntry = { mode: 'ttl', queryHash: old, expiresAt: expiryAt }
+    const harness = createInMemorySyncMetadataApi<number, Row>({
+      rowMetadata: new Map([[1, retainedMetadata]]),
+      persistedRows: new Map([[1, persistedRow]]),
+      collectionMetadata: new Map([[retentionKey, retentionEntry]]),
+    })
+    let retentionReads = 0
+    let scans = 0
+    const holdExpiryRead = (
+      api: SyncMetadataApi<number>,
+    ): SyncMetadataApi<number> => {
+      const persistence = api.persistence!
+      return {
+        ...api,
+        collection: {
+          ...api.collection,
+          list(prefix) {
+            if (++retentionReads === 2) now = expiryAt
+            return api.collection.list(prefix)
+          },
+        },
+        persistence: {
+          ...persistence,
+          async scanPersistedRows() {
+            const rows = await persistence.scanPersistedRows()
+            if (++scans === 1) {
+              retentionScanStarted.resolve()
+              await finishRetentionScan.promise
+            }
+            return rows
+          },
+        },
+      }
+    }
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const queryFn = vi.fn(() => reply.promise)
+    const base = optionsFor({
+      id,
+      queryKey,
+      queryClient,
+      queryFn,
+      getKey: (item: Row) => item.id,
+    })
+    const options = {
+      ...base,
+      sync: {
+        ...base.sync,
+        sync: (params: Parameters<typeof base.sync.sync>[0]) =>
+          base.sync.sync({
+            ...params,
+            metadata: holdExpiryRead(storage ? params.metadata! : harness.api),
+          }),
+      },
+    }
+    const collection = makeCollection(
+      storage
+        ? persistedCollectionOptions({
+            ...options,
+            persistence: storage.persistence,
+          })
+        : options,
+    )
+    const rows = () => collection.toArray.map(({ v }) => v)
+    const ownerNames = (metadata: unknown) =>
+      Object.keys(
+        (metadata as Partial<typeof retainedMetadata> | undefined)
+          ?.queryCollection?.owners ?? {},
+      ).map((hash) => (hash === current ? 'current' : 'peer'))
+    try {
+      await storage?.persistence.adapter.applyCommittedTx(target, {
+        txId: 'seed',
+        term: 1,
+        seq: 1,
+        rowVersion: 1,
+        mutations: [
+          {
+            type: 'insert',
+            key: 1,
+            value: persistedRow,
+            metadata: retainedMetadata,
+            metadataChanged: true,
+          },
+        ],
+        collectionMetadataMutations: [
+          { type: 'set', key: retentionKey, value: retentionEntry },
+        ],
+      })
+      const preload = collection.preload()
+      deliverRuntime.resolve()
+      await retentionScanStarted.promise
+      observe('reach', reach)
+      reply.resolve([{ id: 1, v: 'fresh' }])
+      await preload
+      observe('applied', { rows: rows(), fetches: queryFn.mock.calls.length })
+      finishRetentionScan.resolve()
+      await flushPromises()
+      const durable =
+        await storage?.persistence.adapter.loadResumeSnapshot(target)
+      observe('afterExpiry', {
+        rows: rows(),
+        retained: durable
+          ? durable.collectionMetadata.some(({ key }) => key === retentionKey)
+          : harness.collectionMetadata.has(retentionKey),
+        owners: ownerNames(
+          durable ? durable.rows[0]?.metadata : harness.rowMetadata.get(1),
+        ),
+      })
+      if (durable)
+        observe('durable', {
+          rows: durable.rows.map(({ value }) => value.v),
+          retained: durable.collectionMetadata.some(
+            ({ key }) => key === retentionKey,
+          ),
+          owners: ownerNames(durable.rows[0]?.metadata),
+        })
+    } finally {
+      deliverRuntime.resolve()
+      reply.resolve([])
+      finishRetentionScan.resolve()
+      clock.mockRestore()
+      vi.doUnmock('../src/query-sync')
+      try {
+        await collection.cleanup()
+      } finally {
+        queryClient.clear()
+        await storage?.close()
+      }
+    }
+  },
+  check(_history, trace, expected) {
+    for (const [checkpoint, value] of Object.entries(expected)) {
+      const mismatch = differs(
+        checkpoint,
+        'startup retention authority',
+        trace.find((entry) => entry.checkpoint === checkpoint)?.value,
+        value,
+      )
+      if (mismatch) return mismatch
+    }
+    return pass
+  },
 })

@@ -9560,3 +9560,75 @@ behavior claim. The original next-receipt guard fails the generated instrument;
 a targeted mutant accepting an unrelated receipt and a mutant losing the final
 observation both fail. This targeted evidence is not a complete mutation audit of
 the lifecycle driver. See [issue #2484 evidence](oracle-reviews/issue-2484-event-checkpoint.md).
+
+### Cold Query DB and ordered loader startup
+
+- **Law.** An acquisition retired before runtime delivery settles as an abort
+  and starts no provider request. Surviving acquisitions of one demand may
+  share a fetch. A live query awaiting its ordered loader rejects initial
+  readiness on failure. An Effect reports that failure and releases its
+  source. A failed persisted eager bootstrap releases its observer before
+  reporting the failure. See the live-query architecture's *Source cancellation
+  and applied settlement*, *Initial readiness*, and laws 6, 10, 14 and 16.
+- **Reach.** The cold Query DB owner compares 15 histories with up to three
+  distinct acquisitions, at the held delivery cut and after delivery. The
+  warm owner also retires a later distinct request. The cold refetch owner
+  crosses memory and Node SQLite, checks observer count before cleanup after
+  import failure, and restarts after the host can import the runtime. It
+  records provider calls before refetch and all superseded row publications.
+  The ordered runtime owner crosses active and retired live-query and Effect
+  consumers, plus speculative loading without a consumer.
+- **RED and GREEN.** Run the Query DB ownership lifecycle and settlement
+  oracle files and the core ordered runtime startup oracle. On `14e99f779`
+  retirement fails to settle at the held cut, the failed bootstrap leaves a
+  Query observer attached, and ordered startup fails to settle or restart.
+  The repaired receivers satisfy those cuts. Restoring a stuck import cache
+  or bypassing the startup-error path fails the corresponding comparison.
+- **Limits.** The host's module cache and arbitrary provider schedules remain
+  outside these histories. The ordered lifecycle owner checks the synchronous
+  cut whenever an index or the loaded runtime supplies the loader.
+
+### Eager results during retention expiry
+
+- **Law.** Expiring a retention entry releases its own claims. A result
+  accepted while the expiry read is held retains its ownership, including
+  when the read already contains its key. See the live-query architecture's
+  ownership law and the Query DB persisted retention contract.
+- **Reach.** Four histories in `query-db.retention.startup-expiry-race`
+  cross same-Query and peer ownership with controlled metadata and Node
+  SQLite. They hold a cold-start expiry scan, apply a fresh result, then
+  release the scan. The SQLite receiver compares both public and durable
+  rows, owners, and retention metadata.
+- **RED and GREEN.** Run `tests/reload-housekeeping-oracle.test.ts` in
+  Query DB. The original expiry uses the scan's old owner set and deletes
+  the fresh row. The repair checks the current entry and merges current
+  owners before retiring the expired claim. The neighboring housekeeping
+  histories also check ordinary expiry and a lagging clock.
+- **Limits.** The race covers one reused key and one expired claim. It does
+  not model multi-process write ordering.
+
+### Cold public IR and compiler compatibility
+
+- **Law.** Public evaluator exports accept transported built-in IR. Public
+  snapshot option names survive the minified build. Plain projected records
+  remain data beside real includes, malformed include runtimes fail at
+  admission, and public parent-key streams still route children. Metadata
+  and events describe an installed index even if its constructor returns a
+  reader. The public signatures and the live-query architecture authorize
+  these contracts.
+- **Reach.** The evaluator owner covers 27 scalar functions through each cold
+  entry point and a constructed subscription path. Date comparison histories
+  observe coercion order for all four relational operators. The SQLite owner
+  crosses a custom subset owner and native fallback, using three predicates
+  and three Boolean forms. The compiler owners run actual D2 parent routing,
+  FROM and joined projections, and legacy and incomplete runtime admissions.
+  Index metadata, additions and removals cross two readers and two
+  constructor forms. Four snapshot cases use the built package.
+- **RED and GREEN.** The corresponding owners reject unknown built-ins,
+  reversed Date operands, lost routes, misclassified projected records,
+  malformed runtime errors, and missing metadata on the parent. The
+  minified distribution rejects mangled snapshot option names. The same
+  comparisons pass with the repaired production paths.
+- **Limits.** These finite histories cover the named public and SQLite
+  receivers, simple projection and routing shapes, and one index lifecycle.
+  They do not establish arbitrary wire transport or cross-process indexes.

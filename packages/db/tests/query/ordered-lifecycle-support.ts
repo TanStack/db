@@ -4,6 +4,7 @@
 // Effects. Ordinary tests here state their expectations by hand.
 import { expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
+import { getLoadedOnDemandRuntime } from '../../src/query/live/on-demand-runtime.js'
 import { createLiveQueryCollection, eq } from '../../src/query/index.js'
 import { flushPromises } from '../utils.js'
 import type { Collection } from '../../src/collection/index.js'
@@ -214,6 +215,7 @@ export async function observeFullSourceSettlement(
     },
   })
   const live = createFullSourceQuery(feature, source, tags)
+  const loaderCold = !getLoadedOnDemandRuntime()
   const subscription = live.subscribeChanges(() => {}, {
     includeInitialState: false,
   })
@@ -223,6 +225,7 @@ export async function observeFullSourceSettlement(
   })
   let observation:
     | {
+        loaderCold: boolean
         immediate: InitialSettlementObservation
         settled: InitialSettlementObservation
         requests: Array<LoadSubsetOptions>
@@ -233,7 +236,7 @@ export async function observeFullSourceSettlement(
     const preload = live.preload()
     const immediate = observeCurrent()
     await preload
-    observation = { immediate, settled: observeCurrent(), requests }
+    observation = { loaderCold, immediate, settled: observeCurrent(), requests }
   } catch (error) {
     primaryFailure = { error }
   }

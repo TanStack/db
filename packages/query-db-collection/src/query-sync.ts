@@ -641,7 +641,7 @@ export function startQuerySync(
         scopedRecoveryPending[0] = false
       },
       db: {
-        compileSingleRowExpression: compileSingleRowExpression,
+        compileSingleRowExpression,
         getLoadSubsetDemandKey: getLoadSubsetDemandKey,
         makeComparator: makeComparator,
         toBooleanPredicate: toBooleanPredicate,

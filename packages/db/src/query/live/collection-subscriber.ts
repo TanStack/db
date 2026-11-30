@@ -482,14 +482,20 @@ export class CollectionSubscriber<
     if (LoaderCtor) {
       startLoader(LoaderCtor)
     } else {
-      const pendingStart = loadOnDemandRuntime().then((runtime) => {
-        startLoader(runtime.OrderedSourceLoader)
-        if (subscriptionHolder.current) {
-          this.collectionConfigBuilder.scheduleGraphRunIfSyncRunCurrent(
-            this.collectionConfigBuilder.getSyncRunGeneration(),
-          )
-        }
-      })
+      const pendingStart = loadOnDemandRuntime()
+        .then((runtime) => {
+          startLoader(runtime.OrderedSourceLoader)
+          if (subscriptionHolder.current) {
+            this.collectionConfigBuilder.scheduleGraphRunIfSyncRunCurrent(
+              this.collectionConfigBuilder.getSyncRunGeneration(),
+            )
+          }
+        })
+        .catch((error: unknown) => {
+          if (subscriptionHolder.current)
+            this.collectionConfigBuilder.recordSubsetError(error, true)
+          throw error
+        })
       this.collectionConfigBuilder.trackOrderedLoadPromise(pendingStart, true)
       this.collectionConfigBuilder.trackSubsetLoadPromise(pendingStart)
     }

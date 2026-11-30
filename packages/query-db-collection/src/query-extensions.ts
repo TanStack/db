@@ -242,6 +242,7 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
   const loadBaseline = async (
     hashedQueryKey: string,
     incomingItemsAreEmpty = false,
+    installOwners = true,
   ): Promise<Map<string | number, { value: any; owners: Set<string> }>> => {
     const [recoveryEpoch] = c.getRecoveryState()
     const knownRows = c.queryToRows.get(hashedQueryKey)
@@ -294,7 +295,7 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     scannedRows.forEach((row, index) => {
       const ownerSet = scannedOwners[index]!
       if (ownerSet.size === 0) return
-      c.addRowOwners(row.key, ownerSet)
+      if (installOwners) c.addRowOwners(row.key, ownerSet)
       if (ownerSet.has(hashedQueryKey)) {
         baseline.set(row.key, { value: row.value, owners: ownerSet })
       }
@@ -321,23 +322,43 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     record()
   }
 
-  const cleanupPlaceholder = async (hashedQueryKey: string) => {
+  const cleanupPlaceholder = async ({
+    queryHash: hashedQueryKey,
+    expiresAt,
+  }: Extract<PersistedQueryRetentionEntry, { mode: `ttl` }>) => {
     if (!c.metadata) return
     const [recoveryEpoch] = c.getRecoveryState()
-    const baseline = await loadBaseline(hashedQueryKey)
+    const baseline = await loadBaseline(hashedQueryKey, false, false)
     const [curEpoch, curPending] = c.getRecoveryState()
-    if (recoveryEpoch !== curEpoch || curPending) return
+    const retentionKey = `${QUERY_COLLECTION_GC_PREFIX}${hashedQueryKey}`
+    const current = c.parseRetention(
+      c.metadata.collection.get(retentionKey),
+      hashedQueryKey,
+    )
+    // A result can apply or another release can establish fresh expiry while
+    // the read is held. Its entry and owner metadata have current authority.
+    if (
+      !c.isSessionActive() ||
+      recoveryEpoch !== curEpoch ||
+      curPending ||
+      current?.mode !== `ttl` ||
+      current.expiresAt !== expiresAt
+    )
+      return
     const rowsToDelete: Array<any> = []
     c.begin()
     baseline.forEach(({ value: oldItem, owners }, rowKey) => {
-      owners.delete(hashedQueryKey)
-      c.setPersistedOwners(rowKey, owners)
+      const currentOwners = new Set([
+        ...owners,
+        ...c.getPersistedOwners(rowKey),
+      ])
+      c.addRowOwners(rowKey, currentOwners)
+      currentOwners.delete(hashedQueryKey)
+      c.setPersistedOwners(rowKey, currentOwners)
       if (c.removeRowOwner(rowKey, hashedQueryKey)) rowsToDelete.push(oldItem)
     })
     rowsToDelete.forEach((row) => c.write({ type: `delete`, value: row }))
-    c.metadata.collection.delete(
-      `${QUERY_COLLECTION_GC_PREFIX}${hashedQueryKey}`,
-    )
+    c.metadata.collection.delete(retentionKey)
     c.commit()
     c.queryToRows.delete(hashedQueryKey)
   }
@@ -355,7 +376,7 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
         const parsed = c.parseRetention(currentEntry, entry.queryHash)
         if (parsed?.mode !== `ttl`) return
         if (parsed.expiresAt > Date.now()) return scheduleExpiry(parsed)
-        await cleanupPlaceholder(entry.queryHash)
+        await cleanupPlaceholder(parsed)
       })
     }, delay)
     persistedRetentionTimers.set(entry.queryHash, timer)
@@ -370,7 +391,7 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
       const parsed = c.parseRetention(value, hashedQueryKey)
       if (!parsed) continue
       if (parsed.mode === `ttl` && parsed.expiresAt <= now) {
-        await cleanupPlaceholder(parsed.queryHash)
+        await cleanupPlaceholder(parsed)
       } else if (parsed.mode === `ttl`) {
         scheduleExpiry(parsed)
       }

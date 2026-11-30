@@ -23,6 +23,7 @@ import {
 import {
   ConditionalSelect,
   IncludesSubquery,
+  PropRef,
   Value as ValClass,
   getWhereExpression,
   isExpressionLike,
@@ -43,7 +44,7 @@ import {
 } from './route-metadata.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
 import type { IncludesRuntime } from '../live/includes-runtime.js'
-import type { BasicExpression, PropRef, QueryIR } from '../ir.js'
+import type { BasicExpression, QueryIR } from '../ir.js'
 import type { LazyCollectionCallbacks } from './joins.js'
 import type {
   CompilationResult,
@@ -342,14 +343,8 @@ function findProjectedIncludePaths(
     const rest = key.slice(`__SPREAD_SENTINEL__`.length)
     const splitIndex = rest.lastIndexOf(`__`)
     const pathStr = splitIndex >= 0 ? rest.slice(0, splitIndex) : rest
-    const isRefExpr =
-      value &&
-      typeof value === `object` &&
-      `type` in value &&
-      value.type === `ref`
-    const sourcePath = isRefExpr
-      ? (value as PropRef).path
-      : pathStr.split(`.`).filter(Boolean)
+    const sourcePath =
+      value instanceof PropRef ? value.path : pathStr.split(`.`).filter(Boolean)
 
     if (pathStartsWith(targetPath, sourcePath)) {
       resultPaths.push({
@@ -364,7 +359,7 @@ function findProjectedIncludePaths(
     path: Array<string>,
     guards: Array<ConditionalSelectGuard>,
   ) => {
-    if (value?.type === `ref` && pathStartsWith(targetPath, value.path)) {
+    if (value instanceof PropRef && pathStartsWith(targetPath, value.path)) {
       resultPaths.push({
         path: [...path, ...targetPath.slice(value.path.length)],
         guards,

@@ -108,7 +108,7 @@ function sourceHash(dir, pkg) {
   const hash = createHash(`sha256`)
   const files = [
     ...walk(join(pkgDir, `src`), () => true),
-    ...[`vite.config.ts`, `package.json`, `tsconfig.json`]
+    ...[`vite.config.ts`, `package.json`, `tsconfig.json`, `mangle-cache.json`]
       .map((name) => join(pkgDir, name))
       .filter(existsSync),
   ].sort()
