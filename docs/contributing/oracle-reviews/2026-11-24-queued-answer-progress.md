@@ -998,14 +998,18 @@ early visibility on main and on the previous branch head. After the
 repair, the selected Node and Chromium campaigns passed 1,502 and 114
 checks. The scoped gap CLI rejected three deliberate regressions.
 
-One registration question remains open. A raw truncate listener can create
-the first index and immediately read it. The unchanged code returns an
-empty index during the raw clear. A later comparator-authored mutation
-can see the proposed replacement rows alongside the incomplete index.
-The separate first-registration witness reproduced that callback in
-Node and Chromium. The current comparison covers indexes installed
-before raw clear. The first-registration repair depends on the required
-return value during the raw callback.
+The maintainer chose the last published rows for a built-in index
+registered in the raw truncate callback. The raw Collection base still
+shows the temporary clear. Generated Node and Chromium histories capture
+the registration return, the base and its metadata inside the raw
+callback, and a later comparator-authored mutation. On the unchanged
+code, the new index returned empty and the later publication could
+expose proposed rows alongside incomplete indexes.
+The callback can also start cleanup or reload. Either action retires
+the registration view immediately. The two paths still settle the
+accepted replacement according to their existing laws. The final
+selection passed 920 Node checks and 130 Chromium histories. The gap
+CLI rejected all five selected deliberate regressions with zero gaps.
 
 The facade queue histories now run a healthy child-only write after an
 earlier standalone receipt rejects. They cover immediate, held, optimistic

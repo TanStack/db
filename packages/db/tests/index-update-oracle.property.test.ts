@@ -2680,8 +2680,8 @@ oracleProperty({
   id: `index-update.source-comparator-publication`,
   law: {
     statement: sourceComparatorPublicationLaw,
-    authority: `Collection.base, the glossary's exposed authoritative base, public snapshot and applied receipt, and the existing index membership and ordinary truncate laws.`,
-    limits: `Numeric indexes on an ordinary source Collection. Immediate, already-held and truncate writes, both previously registered built-in index types, disjoint update and delete or same-key update, and returning or throwing comparisons. Persistence runs through the direct Collection mutation handler.`,
+    authority: `Collection.base, the glossary's exposed authoritative base, public snapshot and applied receipt, the ordinary truncate law, and the 2026-11-30 maintainer decision on built-in index registration in the raw truncate callback.`,
+    limits: `Numeric indexes on an ordinary source Collection. Immediate, already-held and truncate writes, both built-in index types before the write or first registered in the raw truncate callback, disjoint update and delete or same-key update, and returning or throwing comparisons. Persistence runs through the direct Collection mutation handler. Raw listeners can also run cleanup or reload before the first index registers.`,
   },
   owns: [`src/collection/state.ts`, `src/collection/indexes.ts`],
   histories: {
@@ -2699,6 +2699,31 @@ oracleProperty({
   driver: driveSourceComparatorPublication,
   reached: reachedSourceComparatorPublication,
   check: checkSourceComparatorPublication,
+  calibrations: [
+    {
+      name: `rejects a newly registered companion index missing the prior rows`,
+      law: sourceComparatorPublicationLaw,
+      history: {
+        constructed: sourceComparatorCases.find(
+          (scenario) =>
+            scenario.index === `BasicIndex` &&
+            scenario.schedule === `truncate with first registration` &&
+            scenario.mutation === `update a peer` &&
+            scenario.outcome === `returns`,
+        )!.name,
+      },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint ===
+          `indexes return from raw truncate registration`
+            ? {
+                ...observation,
+                value: { ...(observation.value as object), byId: [] },
+              }
+            : observation,
+        ),
+    },
+  ],
 })
 
 /**

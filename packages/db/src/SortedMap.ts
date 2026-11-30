@@ -232,17 +232,18 @@ export class SortedMap<TKey extends string | number, TValue> {
     this.dirtyKeys.clear()
   }
 
-  /** Give a raw truncate callback an empty view without discarding the rows. */
-  exposeClearedRows(): () => void {
+  /** Exchange storage without comparing values or changing either handle. */
+  swapRows(
+    other = new SortedMap<TKey, TValue>(this.comparator),
+  ): SortedMap<TKey, TValue> {
     const { map, sortedKeys, dirtyKeys } = this
-    this.map = new Map()
-    this.sortedKeys = []
-    this.dirtyKeys = new Set()
-    return () => {
-      this.map = map
-      this.sortedKeys = sortedKeys
-      this.dirtyKeys = dirtyKeys
-    }
+    this.map = other.map
+    this.sortedKeys = other.sortedKeys
+    this.dirtyKeys = other.dirtyKeys
+    other.map = map
+    other.sortedKeys = sortedKeys
+    other.dirtyKeys = dirtyKeys
+    return other
   }
 
   /**

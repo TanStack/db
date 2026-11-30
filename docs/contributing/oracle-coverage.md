@@ -9438,8 +9438,14 @@ receipts through settlement. An ordinary truncate keeps its synchronous raw
 clear, including the row metadata check, and bypasses the optimistic hold. A
 returning non-truncate comparison leaves application pending. A throwing
 comparison preserves the original error. The driver uses direct Collection
-sync and mutation handlers with indexes registered before the raw clear. The
-legacy ordinary registration histories cover the existing live write methods.
+sync and mutation handlers. It registers both built-in index types before the
+write or for the first time in the raw clear. The new indexes expose the last
+published rows at registration return while the raw `Collection.base` is empty
+(maintainer decision, 2026-11-30). Cleanup and reload from that callback close
+its registration view synchronously. The comparison checks the retained handle
+and the original replacement's applied verdict through both lifetime changes.
+The legacy ordinary registration histories cover the existing live write
+methods.
 
 The index-update reentry histories require an independent insert from a
 comparison to survive the outer replacement. Repeating a truly unchanged

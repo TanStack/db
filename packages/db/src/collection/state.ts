@@ -369,6 +369,7 @@ export class CollectionStateManager<
   >()
   private syncApplicationWaiters?: Set<() => void>
   private truncateReplayStarts?: Array<() => void>
+  private rowsBeforeRawTruncate?: SortedMap<TKey, TOutput>
   private subsetAcquisitionRevisions?: WeakMap<AbortSignal, number>
   private subsetAcquisitionRevision = 0
   private truncateAnswers?: {
@@ -625,8 +626,8 @@ export class CollectionStateManager<
   /**
    * Get all keys (virtual derived state)
    */
-  public *keys(): IterableIterator<TKey> {
-    const { syncedData, optimisticDeletes, optimisticUpserts } = this
+  public *keys(syncedData = this.syncedData): IterableIterator<TKey> {
+    const { optimisticDeletes, optimisticUpserts } = this
     // Yield keys from synced data, skipping any that are deleted.
     for (const key of syncedData.keys()) {
       if (!optimisticDeletes.has(key)) {
@@ -658,9 +659,11 @@ export class CollectionStateManager<
   /**
    * Get all entries (virtual derived state)
    */
-  public *entries(): IterableIterator<[TKey, TOutput]> {
-    for (const key of this.keys()) {
-      const value = this.get(key)
+  public *entries(usePublishedRows = false): IterableIterator<[TKey, TOutput]> {
+    const syncedData =
+      (usePublishedRows && this.rowsBeforeRawTruncate) || this.syncedData
+    for (const key of this.keys(syncedData)) {
+      const value = this.optimisticUpserts.get(key) ?? syncedData.get(key)
       if (value !== undefined) {
         yield [key, value]
       }
@@ -1030,6 +1033,7 @@ export class CollectionStateManager<
 
   /** A retired sync run's open transaction can never commit. */
   discardOpenSyncTransactions(): void {
+    this.rowsBeforeRawTruncate = undefined
     this.rejectTruncateAnswers()
     const committed = this.pendingSyncedTransactions.filter(
       (transaction) => transaction.committed,
@@ -1509,7 +1513,7 @@ export class CollectionStateManager<
         preSyncVisibleState: new Map(this.preSyncVisibleState),
         virtualPropsCache: new Map(),
       }) as this
-      const { events } = draft.applySyncRows(
+      const events = draft.applySyncRows(
         transactions,
         truncate,
         batchKeys,
@@ -1624,9 +1628,8 @@ export class CollectionStateManager<
     committedSyncedTransactions: Array<PendingSyncedTransaction<TOutput, TKey>>,
     hasTruncateSync: boolean,
     { keys: changedKeys, firstSyncOperations }: SyncBatchKeys<TKey, TOutput>,
-    mode: `preview` | `ordinary` | `prepared` = `ordinary`,
+    mode: `preview` | `apply`,
     orderedRows?: SortedMap<TKey, TOutput>,
-    rawTruncateReplayStarts?: Array<() => void>,
   ) {
     const preparing = mode === `preview`
     const deferOrder =
@@ -1656,8 +1659,6 @@ export class CollectionStateManager<
     }
 
     const events: Array<ChangeMessage<TOutput, TKey>> = []
-    const truncateReplayStarts =
-      rawTruncateReplayStarts ?? (hasTruncateSync ? [] : undefined)
     let reappliedKeys: ReadonlySet<TKey> | undefined
     if (hasTruncateSync) {
       // All queued transactions publish as one batch. Its clear prefix must
@@ -1713,12 +1714,6 @@ export class CollectionStateManager<
         for (const key of changedKeys) {
           currentVisibleState.delete(key)
         }
-
-        // Public truncate listeners can change optimistic transactions at
-        // this cut. Replay waits for index installation before aborting its
-        // existing acquisitions or starting a replacement attempt.
-        if (mode === `ordinary`)
-          this.emitTruncate(truncateReplayStarts!, committedSyncedTransactions)
       }
 
       // Attribution belongs to the whole atomic batch. A repeated write must
@@ -1774,11 +1769,7 @@ export class CollectionStateManager<
 
     // The retained base now includes every removed committed transaction.
     // Rebuild only the projection for still-open transactions.
-    if (!preparing) {
-      if (mode === `ordinary` && hasTruncateSync && this.truncateAnswers)
-        this.truncateAnswers.applyingTransactions = undefined
-      this.refreshPendingSyncedProjection()
-    }
+    if (!preparing) this.refreshPendingSyncedProjection()
 
     // Maintain optimistic state appropriately
     // Clear optimistic state since sync operations will now provide the authoritative data.
@@ -1884,7 +1875,7 @@ export class CollectionStateManager<
     // Update cached size after synced data changes
     if (!preparing) this.size = this.calculateSize()
 
-    return { events, truncateReplayStarts }
+    return events
   }
 
   private emitTruncate(
@@ -1955,7 +1946,12 @@ export class CollectionStateManager<
     generation: number,
     replay: Array<() => void>,
   ): void {
-    const restoreRows = this.syncedData.exposeClearedRows()
+    if (!this._events.hasTruncateListeners()) {
+      this.emitTruncate(replay)
+      return
+    }
+    const publishedRows = this.syncedData.swapRows()
+    this.rowsBeforeRawTruncate = publishedRows
     const rowMetadata = this.syncedMetadata
     const collectionMetadata = this.syncedCollectionMetadata
     this.syncedMetadata = new Map(rowMetadata)
@@ -1980,8 +1976,9 @@ export class CollectionStateManager<
       }
     } finally {
       this.isCommittingSyncTransactions = false
+      this.rowsBeforeRawTruncate = undefined
       if (this.syncRunGeneration === generation) {
-        restoreRows()
+        this.syncedData.swapRows(publishedRows)
         this.syncedMetadata = rowMetadata
         this.syncedCollectionMetadata = collectionMetadata
         this.pendingSyncedTransactions = [
@@ -2099,7 +2096,7 @@ export class CollectionStateManager<
         throw error
       }
       let rawTruncateReplayStarts: Array<() => void> | undefined
-      if (!prepared && this.indexes.hasPrivateSyncIndexes()) {
+      if (!prepared) {
         try {
           if (hasTruncateSync) {
             rawTruncateReplayStarts = []
@@ -2111,19 +2108,22 @@ export class CollectionStateManager<
             if (this.syncRunGeneration !== syncRunGeneration)
               return { processed: true }
           }
-          do {
-            prepared = this.prepareSyncIndexes(
-              committedSyncedTransactions,
-              hasTruncateSync,
-              batchKeys,
-              undefined,
-              true,
-            )
-            if (this.syncRunGeneration !== syncRunGeneration)
-              return { processed: true }
-            // A comparator can start a mutation on the prior public snapshot.
-            if (!canApply()) return { processed: false }
-          } while (!prepared.isCurrent())
+          // A raw listener can register a Collection's first built-in index.
+          if (this.indexes.hasPrivateSyncIndexes()) {
+            do {
+              prepared = this.prepareSyncIndexes(
+                committedSyncedTransactions,
+                hasTruncateSync,
+                batchKeys,
+                undefined,
+                true,
+              )
+              if (this.syncRunGeneration !== syncRunGeneration)
+                return { processed: true }
+              // A comparator can start a mutation on the prior public snapshot.
+              if (!canApply()) return { processed: false }
+            } while (!prepared.isCurrent())
+          }
         } catch (error) {
           if (this.syncRunGeneration !== syncRunGeneration)
             return { processed: true }
@@ -2171,22 +2171,22 @@ export class CollectionStateManager<
             )
           : undefined
 
-      let appliedRows: ReturnType<typeof this.applySyncRows>
+      let events: Array<ChangeMessage<TOutput, TKey>>
       try {
-        appliedRows = this.applySyncRows(
+        events = this.applySyncRows(
           committedSyncedTransactions,
           hasTruncateSync,
           batchKeys,
-          prepared ? `prepared` : `ordinary`,
+          `apply`,
           prepared?.orderedRows,
-          rawTruncateReplayStarts,
         )
       } catch (error) {
         if (hasTruncateSync && (!prepared || rawTruncateReplayStarts))
           this.rejectTruncateAnswers({ error })
         throw error
       }
-      const { events, truncateReplayStarts } = appliedRows
+      const truncateReplayStarts =
+        rawTruncateReplayStarts ?? (hasTruncateSync ? [] : undefined)
 
       let indexFailure: { error: unknown } | undefined
       try {
@@ -2448,6 +2448,7 @@ export class CollectionStateManager<
    */
   public cleanup(): void {
     this.syncRunGeneration++
+    this.rowsBeforeRawTruncate = undefined
     this.rejectTruncateAnswers()
     this.syncApplicationWaiters = undefined
     this.stagedRelatedTransaction = undefined

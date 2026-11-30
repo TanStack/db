@@ -14,6 +14,10 @@ export class EventEmitter<TEvents extends Record<string, any>> {
     (event: TEvents[keyof TEvents]) => void
   >()
 
+  protected hasListeners(event: keyof TEvents): boolean {
+    return (this.listeners.get(event)?.size ?? 0) > 0
+  }
+
   /**
    * Subscribe to an event
    * @param event - Event name to listen for

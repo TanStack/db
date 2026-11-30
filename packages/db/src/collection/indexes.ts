@@ -335,7 +335,9 @@ export class CollectionIndexesManager<
     // It starts with the same snapshot as the already registered indexes.
     const changes = this.syncIndexChanges
     index.build(
-      changes ? this.entriesBeforeSync(changes) : this.state.entries(),
+      changes
+        ? this.entriesBeforeSync(changes)
+        : this.state.entries(builtInIndexResolverNames.has(IndexType)),
     )
 
     this.indexes.set(indexId, index)

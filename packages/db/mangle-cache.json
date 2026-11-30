@@ -497,5 +497,7 @@
   "dependsOnFacadeFailure": "h2",
   "announceOrdinaryTruncates": "h3",
   "hasPendingFacadeWrites": "h4",
-  "failSyncBatch": "h5"
+  "failSyncBatch": "h5",
+  "rowsBeforeRawTruncate": "h6",
+  "truncateReplayStarts": "h7"
 }
