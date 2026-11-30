@@ -9846,3 +9846,40 @@ validated revision. It preserves the earlier startup-refusal evidence above.
   module delivery. These checks establish no browser network-delivery,
   multi-process, arbitrary custom-alphabet, or arbitrary callback-program claim.
   No accepted comparison or random run budget was relaxed.
+
+### Public inferred returns and cold window operations
+
+The [2026-11-30 review record](oracle-reviews/2026-11-30-public-returns-and-cold-windows.md)
+preserves the joint pre-edit gate for review 6122081418 and its ten-item audit.
+
+- **Law and authority.** Public inferred compiler/subscription return shapes
+  retain their declared names in a minified consumer. A cold window move waits
+  for startup and its complete acquisition/publication chain. Atomic window
+  publication, cleanup, and the approved cold initial cut authorize these laws.
+- **Primary owners.** `evaluators.cold-public-ir` retains 613 histories and adds
+  a built compiler-result surface observation. Query DB WHERE reconciliation
+  keeps a nonmatching direct row after an empty provider response; ordered
+  receiving separately measures a leading-value read. `ordered-runtime.window-startup`
+  adds 24 enumerated histories, each with reach one: cold/warm module delivery,
+  success/refusal, literal/Promise provider, retirement, and superseding moves.
+  Immediate, held-provider, and settlement cuts compare completion and windows.
+- **Ownership and cursor reach.** Startup refusal now has 81 histories,
+  separating advanced option refusal from an actual prepared-observer
+  subscription refusal. Existing ordinary states have two peer witnesses;
+  adoption states each have one. The 40 startup-maintenance histories observe
+  deferred eager Collection listeners before cleanup. Eight cursor-capability
+  histories cross native/bare readers with absent/1/2/3 boundaries; independent
+  continuation/equality observations cover each adjacent numeric point.
+- **RED and sensitivity.** Unchanged a670d2633 fails twelve built public-result
+  checks and sixteen cold-window histories. Five mutants passed the old checks
+  and fail the improved comparisons: skipped WHERE reconciliation (80), skipped
+  ordered evaluation (80), replacement of the prepared observer (8), omitted
+  deferred listener disposal (14), and a defaulted positional receiver (1).
+  Inclusive cursor continuation fails three native boundary histories. A
+  nested public-result rename absent from receiver strings fails the scanner.
+  Two corrupted traces reject import-only and provider-early completion.
+- **GREEN and limits.** The review record lists final commands and results.
+  Scalar kernels, existing fixed/random budgets, and accepted contracts remain.
+  The histories bound numeric values, one startup, one/two moves, and peers.
+  They use actual core, Query Core and native SQLite with controlled failures.
+  They establish no browser network, multi-process, or arbitrary callback law.
