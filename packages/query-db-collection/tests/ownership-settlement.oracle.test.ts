@@ -2218,40 +2218,56 @@ oracleProperty({
 
 /**
  * A QueryClient mount and manual-write context belong to one active sync run.
- * A synchronous start refusal leaves neither resource behind. A second
- * Collection's ownership survives refusal and remains usable.
+ * A start refusal leaves no cache watcher, Collection listener, or observer
+ * from partial admission. Existing Query cache data and a second Collection's
+ * observer survive refusal. Import failure and installation failure occur
+ * after sync returns, so their mount and write context remain until cleanup.
  */
 const syncRefusals = ['key factory', 'persistence capability'] as const
 const bootstrapRefusals = [
   'bootstrap key factory',
   'bootstrap subscribe',
+  'install subscribe',
+  'runtime import',
+  'warm subscribe',
 ] as const
+// The same refusal law crosses ordinary eager, cold advanced and warm
+// advanced starts. Existing cache and peer ownership distinguish rollback
+// from successful-run cleanup. Each refusal occurs before provider work can begin.
 const startRefusalHistories = [false, true].flatMap((peer) => [
   ...syncRefusals.map((refusal) => ({ refusal, peer })),
+  ...[false, true].map((cached) => ({
+    refusal: 'eager subscribe' as const,
+    peer,
+    cached,
+  })),
   ...bootstrapRefusals.flatMap((refusal) =>
-    (['fake', 'sqlite'] as const).map((storage) => ({
-      refusal,
-      peer,
-      storage,
-    })),
+    (['fake', 'sqlite'] as const).flatMap((storage) =>
+      [false, true].map((cached) => ({
+        refusal,
+        peer,
+        storage,
+        cached,
+      })),
+    ),
   ),
 ])
 type StartRefusalHistory = (typeof startRefusalHistories)[number]
 
 function refusalReach(history: StartRefusalHistory): string {
-  return 'storage' in history
-    ? `${history.storage} ${history.refusal}`
+  return 'cached' in history
+    ? `${'storage' in history ? history.storage : 'eager'} ${history.refusal} ${history.cached ? 'cached' : 'new query'}`
     : history.refusal
 }
 oracleProperty({
   id: 'query-db.ownership.sync-start-refusal',
   law: {
     statement:
-      'A synchronous Query sync start refusal propagates the failure, releases its mount, cache watcher and observer, and grants no manual-write context.',
+      'Query sync start refusal preserves its cause and existing cache data, retires partial listeners and observers, and releases resources owned by the refused start.',
     authority:
       'Collection sync-run lifecycle, QueryClient mount/unmount ownership, and the Query guide’s documented standalone focus and reconnect behavior.',
     limits:
-      'One failed eager start, with or without a ready peer. Cold bootstrap refusal before and after observer admission, including a peer sharing the same Query in memory and Node SQLite.',
+      'One failed ordinary eager, cold advanced, or warm advanced start. New and cached Queries, with or without a peer sharing the actual Query, in memory and Node SQLite. No arbitrary user callback failures.',
   },
   owns: ['src/query.ts#queryCollectionOptions'],
   histories: {
@@ -2262,11 +2278,25 @@ oracleProperty({
     fact('reach', refusalReach(history)),
     fact('startup refusal', history.refusal),
     fact('resources after refusal', {
-      mounts: Number(history.peer),
+      mounts:
+        Number(history.peer) +
+        Number(
+          history.refusal === 'runtime import' ||
+            history.refusal === 'install subscribe',
+        ),
       watchers: Number(history.peer),
-      observers: Number(history.peer && 'storage' in history),
-      write: 'SyncNotInitializedError',
+      listeners: 0,
+      observers: Number(history.peer && 'cached' in history),
+      ...(!['runtime import', 'install subscribe'].includes(
+        history.refusal,
+      ) && {
+        write: 'SyncNotInitializedError',
+      }),
       providerCalls: 0,
+      ...('cached' in history && {
+        cache: history.peer ? ['peer'] : history.cached ? ['cached'] : [],
+        cacheExists: history.peer || history.cached,
+      }),
     }),
     fact('resources after cleanup', { mounts: 0, watchers: 0 }),
   ],
@@ -2284,11 +2314,28 @@ oracleProperty({
     const id = 'startup-refusal'
     const storage =
       'storage' in history ? createStorage(history.storage, [], id) : undefined
+    let installing = false
     if (storage) {
       vi.doMock('../src/query-sync', async (original) => {
         await delivery.promise
+        installing = true
+        if (refusal === 'runtime import') throw keyError
         return original()
       })
+    }
+    if (refusal === 'warm subscribe') {
+      delivery.resolve()
+      // Constructing on-demand options starts the actual advanced runtime
+      // import. This receiver then starts after that same module is warm.
+      optionsFor({
+        queryClient: createQueryClient(),
+        queryKey: ['warm-runtime'],
+        syncMode: 'on-demand',
+        queryFn: async () => [],
+        getKey: (row: { id: string }) => row.id,
+      })
+      await import('../src/query-sync')
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
     }
     const client = createQueryClient()
     const mount = vi.spyOn(client, 'mount')
@@ -2299,7 +2346,10 @@ oracleProperty({
     const watchers = new Set<() => void>()
     let observerAdded = false
     let armed = false
+    const retireObservers = new Set<() => void>()
     const stopRecording = subscribe((event) => {
+      if (event.type === 'observerAdded')
+        retireObservers.add(() => event.observer.destroy())
       if (
         armed &&
         event.type === 'observerAdded' &&
@@ -2319,7 +2369,7 @@ oracleProperty({
       ? makeCollection(
           optionsFor({
             queryClient: client,
-            queryKey: [storage ? id : 'startup-peer'],
+            queryKey: ['cached' in history ? id : 'startup-peer'],
             queryFn: async () => [{ id: 'peer' }],
             getKey: ({ id }) => id,
           }),
@@ -2343,8 +2393,18 @@ oracleProperty({
         return [id]
       },
       enabled: () => {
-        if (refusal === 'bootstrap subscribe' && observerAdded) throw keyError
-        return true
+        if (
+          armed &&
+          (([
+            'bootstrap subscribe',
+            'eager subscribe',
+            'warm subscribe',
+          ].includes(refusal) &&
+            observerAdded) ||
+            (refusal === 'install subscribe' && installing))
+        )
+          throw keyError
+        return false
       },
       queryFn,
       getKey: ({ id: key }) => key,
@@ -2371,12 +2431,30 @@ oracleProperty({
             },
           },
     )
+    const listeners = new Set<() => void>()
+    const on = collection.on.bind(collection)
+    vi.spyOn(collection, 'on').mockImplementation(
+      (...args: Parameters<typeof collection.on>) => {
+        const off = on(...args)
+        if (args[0] !== 'subscribers:change') return off
+        listeners.add(off)
+        return () => {
+          listeners.delete(off)
+          off()
+        }
+      },
+    )
     try {
       await peer?.preload()
+      if ('cached' in history && history.cached && !hasPeer)
+        client.setQueryData([id], [{ id: 'cached' }])
       armed = true
-      const started = await settle(
+      const starting = settle(
         Promise.resolve().then(() => collection.preload()),
       )
+      if (refusal === 'install subscribe' || refusal === 'runtime import')
+        delivery.resolve()
+      const started = await starting
       const error = started.outcome === 'rejected' ? started.error : undefined
       const errorName = diagnosticField(error, 'name')
       observe('reach', refusalReach(history))
@@ -2389,21 +2467,36 @@ oracleProperty({
             ? 'persistence capability'
             : errorName,
       )
-      const write = await settle(
-        Promise.resolve().then(() =>
-          options.utils.writeInsert({ id: 'write' }),
-        ),
-      )
+      const failedInstallation =
+        refusal === 'runtime import' || refusal === 'install subscribe'
+      const write = failedInstallation
+        ? undefined
+        : await settle(
+            Promise.resolve().then(() =>
+              options.utils.writeInsert({ id: 'write' }),
+            ),
+          )
       observe('resources after refusal', {
         mounts: mounts(),
         watchers: watchers.size,
+        listeners: listeners.size,
         observers:
           cache.find({ queryKey: [id], exact: true })?.getObserversCount() ?? 0,
-        write:
-          write.outcome === 'rejected'
-            ? diagnosticField(write.error, 'name')
-            : 'accepted',
+        ...(write && {
+          write:
+            write.outcome === 'rejected'
+              ? diagnosticField(write.error, 'name')
+              : 'accepted',
+        }),
         providerCalls: queryFn.mock.calls.length,
+        ...('cached' in history && {
+          cacheExists:
+            cache.find({ queryKey: [id], exact: true }) !== undefined,
+          cache:
+            client
+              .getQueryData<Array<{ id: string }>>([id])
+              ?.map(({ id: key }) => key) ?? [],
+        }),
       })
       await collection.cleanup()
       await peer?.cleanup()
@@ -2412,11 +2505,15 @@ oracleProperty({
         watchers: watchers.size,
       })
     } finally {
+      armed = false
+      installing = false
       delivery.resolve()
       vi.doUnmock('../src/query-sync')
       await Promise.allSettled([collection.cleanup(), peer?.cleanup()])
       stopRecording()
+      for (const retire of retireObservers) retire()
       for (const detach of watchers) detach()
+      for (const off of listeners) off()
       while (mounts() > 0) client.unmount()
       client.clear()
       await storage?.close()

@@ -866,9 +866,9 @@ function createQueryRuntime(
   // Query-cache ownership is scoped to this sync run and keyed by the
   // actual Query object. Weak membership survives subset unload without
   // retaining entries after Query Core garbage-collects them.
-  const ownedCacheQueries = [new WeakSet<AnyQuery>()] as [WeakSet<AnyQuery>]
+  let ownedCacheQueries = new WeakSet<AnyQuery>()
   const cacheOwnerToken = {}
-  const trackedCacheQueries: [Set<AnyQuery>] = [new Set<AnyQuery>()]
+  let trackedCacheQueries = new Set<AnyQuery>()
   const logicalHashesByQuery = new WeakMap<AnyQuery, Set<string>>()
 
   // A rotated persisted cache generation requires a successful fetch that
@@ -877,7 +877,7 @@ function createQueryRuntime(
   const scopedRecoveryEpoch = [0] as [number]
   const scopedRecoveryPending = [false] as [boolean]
   const trackCacheQuery = (query: AnyQuery, logicalHash?: string): void => {
-    trackedCacheQueries[0].add(query)
+    trackedCacheQueries.add(query)
     if (logicalHash !== undefined) {
       const hashes = logicalHashesByQuery.get(query) ?? new Set<string>()
       hashes.add(logicalHash)
@@ -886,7 +886,7 @@ function createQueryRuntime(
   }
 
   const trackOwnedCacheQuery = (query: AnyQuery, logicalHash: string): void => {
-    ownedCacheQueries[0].add(query)
+    ownedCacheQueries.add(query)
     trackCacheQuery(query, logicalHash)
     const owners = queryCollectionCacheOwners.get(query) ?? new Set<object>()
     owners.add(cacheOwnerToken)
@@ -1424,7 +1424,7 @@ function createQueryRuntime(
       pendingDirectWrites[0] !== undefined ||
       pendingResultApplications.size > 0
     if (!older) {
-      for (const query of trackedCacheQueries[0]) {
+      for (const query of trackedCacheQueries) {
         if (query.state.fetchStatus === `fetching`) {
           older = true
           break
@@ -1523,7 +1523,7 @@ function createQueryRuntime(
     if (isOnDemand) {
       const activeQueries = patchScopedCaches[0]?.(changedKeys, patchRows)
 
-      for (const query of [...trackedCacheQueries[0]]) {
+      for (const query of [...trackedCacheQueries]) {
         if (activeQueries?.has(query)) continue
         if (ownedByAnotherCollection(query) || query.getObserversCount() > 0)
           continue
@@ -1532,7 +1532,7 @@ function createQueryRuntime(
       return
     }
 
-    const allCached = [...trackedCacheQueries[0]]
+    const allCached = [...trackedCacheQueries]
 
     if (allCached.length > 0) {
       for (const query of allCached) {
@@ -1576,13 +1576,13 @@ function createQueryRuntime(
   } | null = null
 
   const watchQueryCache = (remove: (hash: string) => void) =>
-    queryClient.getQueryCache().subscribe((event) => {
+    getQueryCache().subscribe((event) => {
       const query = event.query
       if (event.type === `added` && partialMatchKey(query.queryKey, baseKey)) {
         trackCacheQuery(query)
       }
 
-      if (!trackedCacheQueries[0].has(query)) return
+      if (!trackedCacheQueries.has(query)) return
 
       let hashedKey: string | undefined
       if (event.type === `updated`) {
@@ -1658,7 +1658,7 @@ function createQueryRuntime(
         fetchStartGenerations.delete(hashedKey)
       }
       if (event.type === `removed`) {
-        trackedCacheQueries[0].delete(query)
+        trackedCacheQueries.delete(query)
         if (hashToQueryKey.has(hashedKey)) remove(hashedKey)
       }
     })
@@ -1673,23 +1673,23 @@ function createQueryRuntime(
     latestAcceptedRowPosition[0] = 0
     // Removing a Query destroys it and synchronously cancels its retryer.
     // Finish this before a later collection sync can create a replacement.
-    for (const query of [...trackedCacheQueries[0]]) {
+    for (const query of [...trackedCacheQueries]) {
       const belongsToCleanup = [...getLogicalHashes(query)].some((hash) =>
         allHashedKeys.has(hash),
       )
       if (
         belongsToCleanup &&
         (removeObserved ||
-          (ownedCacheQueries[0].has(query) && query.getObserversCount() === 0))
+          (ownedCacheQueries.has(query) && query.getObserversCount() === 0))
       ) {
         getQueryCache().remove(query)
       }
     }
-    for (const query of trackedCacheQueries[0]) {
+    for (const query of trackedCacheQueries) {
       queryCollectionCacheOwners.get(query)?.delete(cacheOwnerToken)
     }
-    trackedCacheQueries[0].clear()
-    ownedCacheQueries[0] = new WeakSet<AnyQuery>()
+    trackedCacheQueries.clear()
+    ownedCacheQueries = new WeakSet<AnyQuery>()
   }
 
   const openQueryObserver = (
@@ -1893,10 +1893,10 @@ function createQueryRuntime(
         : undefined
     requiredCacheGenerationFetchStart[0] = rotationPosition
     // Rebuild on every start so caches created while sync was stopped are owned.
-    trackedCacheQueries[0] = new Set(
+    trackedCacheQueries = new Set(
       getQueryCache().findAll({ queryKey: baseKey }),
     )
-    for (const query of trackedCacheQueries[0]) {
+    for (const query of trackedCacheQueries) {
       const fetchStart = queryCollectionCurrentFetchStarts.get(query)
       const fetchStatus = query.state.fetchStatus
       if (fetchStatus === `fetching`) {
@@ -1936,140 +1936,143 @@ function createQueryRuntime(
       retention,
       onDemand,
     ]
-    if (!onDemand && capability === null && !retention?.length)
-      return startEagerSync(input, bindings)
-
-    const runtime = loadAdvancedSync()
-    const run = (module: AdvancedSyncModule) =>
-      module.startQuerySync(input, bindings)
-    if (!(runtime instanceof Promise)) return run(runtime)
-
-    const expired = retention?.some(({ key, value }) => {
-      if (!value || typeof value !== `object`) return false
-      const entry = value as {
-        queryHash?: unknown
-        mode?: unknown
-        expiresAt: number
-      }
-      return (
-        entry.queryHash === key.slice(QUERY_COLLECTION_GC_PREFIX.length) &&
-        entry.mode === `ttl` &&
-        Number.isFinite(entry.expiresAt) &&
-        entry.expiresAt <= Date.now()
-      )
-    })
-    let removeQuery: ((hash: string) => void) | undefined
-    const stopWatching = watchQueryCache((hash) => removeQuery?.(hash))
-    input[6] = (remove) => {
-      removeQuery = remove
-      return stopWatching
-    }
+    const existingQueries = [...trackedCacheQueries]
+    let stopWatching: (() => void) | undefined
     const isCurrentRun = () => activeSyncSession[0] === session
     const stopBeforeInstall = () => {
       if (!isCurrentRun()) return
       activeSyncSession[0] = undefined
       eagerStartup[0] = undefined
-      stopWatching()
+      stopWatching?.()
       // A subscription can throw after Query Core attaches the observer.
       observers.forEach((observer) => observer.destroy())
       const hashes = new Set(hashToQueryKey.keys())
       observers.clear()
       hashToQueryKey.clear()
       queryRefCounts.clear()
+      for (const query of existingQueries) ownedCacheQueries.delete(query)
       releaseQueryCache(hashes, false)
     }
     try {
+      if (!onDemand && capability === null && !retention?.length)
+        return startEagerSync(input, bindings)
+
+      const runtime = loadAdvancedSync()
+      const run = (module: AdvancedSyncModule) =>
+        module.startQuerySync(input, bindings)
+      if (!(runtime instanceof Promise)) return run(runtime)
+
+      const expired = retention?.some(({ key, value }) => {
+        if (!value || typeof value !== `object`) return false
+        const entry = value as {
+          queryHash?: unknown
+          mode?: unknown
+          expiresAt: number
+        }
+        return (
+          entry.queryHash === key.slice(QUERY_COLLECTION_GC_PREFIX.length) &&
+          entry.mode === `ttl` &&
+          Number.isFinite(entry.expiresAt) &&
+          entry.expiresAt <= Date.now()
+        )
+      })
+      let removeQuery: ((hash: string) => void) | undefined
+      stopWatching = watchQueryCache((hash) => removeQuery?.(hash))
+      input[6] = (remove) => {
+        removeQuery = remove
+        return stopWatching!
+      }
       if (!onDemand && !expired) {
         const key = getBaseQueryKey()
         const observer = openQueryObserver(key, hashKey(key))
         // Hold the Query lease until the installed runtime subscribes.
         input[5] = [key, observer, observer.subscribe(() => {})]
       }
+
+      let installed: SyncConfigRes | undefined
+      let retireStartup!: () => void
+      const pending = new Map<LoadSubsetOptions, Set<() => void>>()
+      const startup = new Promise<SyncConfigRes | void>((resolve, reject) => {
+        retireStartup = resolve
+        void runtime
+          .then((module) => {
+            if (isCurrentRun()) {
+              eagerStartup[0] = undefined
+              installed = run(module)
+              input[5]?.[2]()
+            }
+            resolve(installed)
+          })
+          .catch(reject)
+      })
+      if (!onDemand) eagerStartup[0] = startup
+      void startup.catch((error: unknown) => {
+        if (!isCurrentRun()) return
+        stopBeforeInstall()
+        params.fail(error)
+      })
+
+      return {
+        loadSubset: onDemand
+          ? (options) => {
+              if (installed) return installed.loadSubset!(options)
+              return new Promise<void>((resolve, reject) => {
+                const owners = pending.get(options) ?? new Set()
+                const signal = options.signal
+                const detach = () => {
+                  if (!owners.delete(abort)) return false
+                  if (owners.size === 0) pending.delete(options)
+                  signal?.removeEventListener(`abort`, abort)
+                  return true
+                }
+                const abort = () => {
+                  if (detach()) reject(new LoadSubsetOperationAbortedError())
+                }
+                owners.add(abort)
+                pending.set(options, owners)
+                signal?.addEventListener(`abort`, abort, { once: true })
+                void startup
+                  .then((result) => {
+                    if (signal?.aborted) return abort()
+                    if (!detach()) return
+                    const settled = result?.loadSubset?.(options)
+                    resolve(settled === true ? undefined : settled)
+                  })
+                  .catch((error: unknown) => {
+                    detach()
+                    reject(error)
+                  })
+              })
+            }
+          : undefined,
+        unloadSubset: onDemand
+          ? (options) => {
+              const abort = pending.get(options)?.values().next().value
+              if (abort) abort()
+              else installed?.unloadSubset?.(options)
+            }
+          : undefined,
+        restartAfterScopedRecovery: onDemand
+          ? (rotated) =>
+              installed
+                ? installed.restartAfterScopedRecovery?.(rotated)
+                : startup.then((result) =>
+                    result?.restartAfterScopedRecovery?.(rotated),
+                  )
+          : undefined,
+        cleanup: () => {
+          for (const owners of pending.values())
+            for (const abort of owners) abort()
+          if (!installed) {
+            retireStartup()
+            stopBeforeInstall()
+          }
+          return installed?.cleanup?.()
+        },
+      }
     } catch (error) {
       stopBeforeInstall()
       throw error
-    }
-
-    let installed: SyncConfigRes | undefined
-    let retireStartup!: () => void
-    const pending = new Map<LoadSubsetOptions, Set<() => void>>()
-    const startup = new Promise<SyncConfigRes | void>((resolve, reject) => {
-      retireStartup = resolve
-      void runtime
-        .then((module) => {
-          if (isCurrentRun()) {
-            eagerStartup[0] = undefined
-            installed = run(module)
-            input[5]?.[2]()
-          }
-          resolve(installed)
-        })
-        .catch(reject)
-    })
-    if (!onDemand) eagerStartup[0] = startup
-    void startup.catch((error: unknown) => {
-      if (!isCurrentRun()) return
-      stopBeforeInstall()
-      params.fail(error)
-    })
-
-    return {
-      loadSubset: onDemand
-        ? (options) => {
-            if (installed) return installed.loadSubset!(options)
-            return new Promise<void>((resolve, reject) => {
-              const owners = pending.get(options) ?? new Set()
-              const signal = options.signal
-              const detach = () => {
-                if (!owners.delete(abort)) return false
-                if (owners.size === 0) pending.delete(options)
-                signal?.removeEventListener(`abort`, abort)
-                return true
-              }
-              const abort = () => {
-                if (detach()) reject(new LoadSubsetOperationAbortedError())
-              }
-              owners.add(abort)
-              pending.set(options, owners)
-              signal?.addEventListener(`abort`, abort, { once: true })
-              void startup
-                .then((result) => {
-                  if (signal?.aborted) return abort()
-                  if (!detach()) return
-                  const settled = result?.loadSubset?.(options)
-                  resolve(settled === true ? undefined : settled)
-                })
-                .catch((error: unknown) => {
-                  detach()
-                  reject(error)
-                })
-            })
-          }
-        : undefined,
-      unloadSubset: onDemand
-        ? (options) => {
-            const abort = pending.get(options)?.values().next().value
-            if (abort) abort()
-            else installed?.unloadSubset?.(options)
-          }
-        : undefined,
-      restartAfterScopedRecovery: onDemand
-        ? (rotated) =>
-            installed
-              ? installed.restartAfterScopedRecovery?.(rotated)
-              : startup.then((result) =>
-                  result?.restartAfterScopedRecovery?.(rotated),
-                )
-        : undefined,
-      cleanup: () => {
-        for (const owners of pending.values())
-          for (const abort of owners) abort()
-        if (!installed) {
-          retireStartup()
-          stopBeforeInstall()
-        }
-        return installed?.cleanup?.()
-      },
     }
   }
 

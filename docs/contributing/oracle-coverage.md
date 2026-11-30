@@ -9731,3 +9731,60 @@ The cold refetch owner also compares retired runs with `throwOnError` true
 and false. The default returns the completed Query result while the retired
 Collection publishes no rows. This follows *Explicit Refetch Inside a
 Handler* in the Query Collection guide.
+
+
+### Startup maintenance rejection and partial admission
+
+- **Law.** A retired or aborted source acquisition keeps its abort outcome
+  when startup maintenance rejects. A live acquisition keeps the original
+  failure. Eager admission after maintenance reports its original failure
+  and rejects waiting refetches before a provider result. Partial startup
+  preserves pre-existing Query cache data and leaves no Collection listener
+  or Query observer from the failed installation. Collection sync-run
+  ownership, initial readiness, and the Query guide's refetch contract
+  authorize these laws.
+- **Reach.** `query-db.retention.startup-scan-refusal` enumerates 32 histories
+  across memory and native Node SQLite. They cross eager and on-demand
+  startup, run retirement, request cancellation, source and persisted-wrapper
+  entry points, and scan, key factory, and observer subscription refusals.
+  Each declared state is reached once. The source continuation checks load
+  outcomes directly because the persisted wrapper has its own fallback
+  settlement. `query-db.ownership.sync-start-refusal` enumerates 48 histories:
+  four validation controls, 32 cold bootstrap histories, eight warm-runtime
+  subscription refusals and four ordinary eager subscription refusals.
+  Its 24 declared states each have two witnesses, with and without a peer. The cold histories
+  cross new and existing cache entries, both storage hosts, bootstrap key
+  generation, bootstrap subscription, installation subscription, and import
+  rejection. They observe error identity, cache contents, mounts, watchers,
+  Collection listeners, observers, and direct-write admission where sync
+  throws before returning.
+- **RED.** On unchanged `c260e11de`, the extended owners expose lost cache
+  data, leaked Collection listeners, discarded eager admission failures,
+  and original scan errors delivered to cancelled or retired acquisitions.
+  The final scan-refusal run has ten failed histories: four eager admission
+  refusals and six cancelled or retired source loads. The earlier startup
+  ownership run exposes twelve failed histories across both storage hosts.
+  Extending the same grammar to warm advanced and ordinary eager startup
+  exposes twelve more observer leaks. They fail before the shared rollback
+  repair. The new-entry observations also reject retained empty Query entries.
+  Partial subscription refusal could additionally orphan a readiness rejection.
+  Admitting the main subscription before creating the wait removes that path.
+- **GREEN and mutants.** The review record for this repair records the exact
+  commands, final source revision, successful campaigns, and four production
+  mutants. The surrounding cold-refetch and retention-expiry histories also
+  check disabled Queries, result application, cleanup and successful startup.
+- **Limits.** These finite histories use one failed startup, one retained
+  entry, controlled provider results and injected refusals. Native SQLite
+  supplies the real persistence scan and durable storage, while the driver
+  supplies identical expired retention metadata at the source sync boundary.
+  The source load comparison does not define the persisted wrapper's fallback
+  policy. Arbitrary user callbacks, multiple processes and browser chunk
+  transport are outside these owner claims.
+The IR identity oracle's output-denotation driver now invokes public
+`compileExpression`. Its finite literal/wrapper model and all comparisons
+remain unchanged. The internal evaluator does not promise cold registration.
+On `c260e11de`, the old internal entry point fails 19 tests with unknown
+`concat`, `coalesce`, or `caseWhen`. The public-path driver passes the existing
+metamorphic, denotation, fixed-history, determinism and corrupted-trace checks.
+This repairs the test's production boundary after evaluator registration moved
+to public entries. It adds no production fallback and changes no product law.

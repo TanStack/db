@@ -858,15 +858,24 @@ export function startQuerySync(
       const pending = pendingStartupLoads.get(opts) ?? new Set<object>()
       pending.add(acquisition)
       pendingStartupLoads.set(opts, pending)
-      return startupRetentionMaintenancePromise.then(() => {
+      const retirePending = () => {
         if (!pendingStartupLoads.get(opts)?.delete(acquisition)) {
           throw new LoadSubsetOperationAbortedError()
         }
         if (pending.size === 0) pendingStartupLoads.delete(opts)
         if (opts.signal?.aborted) throw new LoadSubsetOperationAbortedError()
-        const resumed = createQueryFromOpts(opts)
-        return resumed === true ? undefined : resumed
-      })
+      }
+      return startupRetentionMaintenancePromise.then(
+        () => {
+          retirePending()
+          const resumed = createQueryFromOpts(opts)
+          return resumed === true ? undefined : resumed
+        },
+        (error: unknown) => {
+          retirePending()
+          throw error
+        },
+      )
     }
 
     const installed = ext
@@ -1033,19 +1042,15 @@ export function startQuerySync(
       return refetchOrWaitForEnabledQuery(localObserver, hashedQueryKey)
     }
 
-    // Create a promise that resolves when the query result is first available
-    const readyPromise = waitForQueryReadyAndApplied(
-      localObserver,
-      hashedQueryKey,
-    )
-
     // If sync has started or there are subscribers to the collection, subscribe to the query straight away
     // This creates the main subscription that handles data updates
     if (syncStarted || collection.subscriberCount > 0) {
       subscribeToQuery(localObserver, hashedQueryKey)
     }
 
-    return readyPromise
+    // Admit the main subscription before creating a waiting caller. If
+    // admission throws, no orphaned readiness rejection escapes rollback.
+    return waitForQueryReadyAndApplied(localObserver, hashedQueryKey)
   }
 
   type UpdateHandler = Parameters<QueryObserverType[`subscribe`]>[0]
@@ -2021,43 +2026,36 @@ export function startQuerySync(
   // Mark that sync has started
   syncStarted = true
 
-  // Set up event listener for subscriber changes
-  const unsubscribeFromCollectionEvents = collection.on(
-    `subscribers:change`,
-    ({ subscriberCount }) => {
-      if (subscriberCount > 0) {
-        subscribeToQueries()
-      } else if (subscriberCount === 0) {
-        unsubscribeFromQueries()
-      }
-    },
-  )
-
   let retireEagerStartup: (() => void) | undefined
-  // If syncMode is eager, create the initial query without any predicates
+  // Admission settles before the first fetch, including disabled Queries.
   if (isEager) {
-    const result = createQueryFromOpts({})
-    if (result instanceof Promise) {
-      void result.catch(() => {
-        // Errors are handled by the query result handler.
-      })
+    const start = () => {
+      const result = createQueryFromOpts({})
+      if (result instanceof Promise) {
+        // Fetch and application errors are reported by the result handler.
+        void result.catch(() => {})
+      }
+      return true as const
     }
     if (advancedRuntime && waitForStartup) {
-      // The continuation in createQueryFromOpts installs the observer before
-      // this promise settles. It need not wait for the first Query result.
       const ready = new Promise<true | void>((resolve, reject) => {
         retireEagerStartup = () => resolve()
-        void startupRetentionMaintenancePromise.then(
-          () => resolve(true),
-          reject,
-        )
+        void startupRetentionMaintenancePromise
+          .then(() => {
+            if (activeSyncSession[0] === syncSession) resolve(start())
+          })
+          .catch(reject)
       })
       eagerStartup[0] = ready
       const clearStartup = () => {
         if (eagerStartup[0] === ready) eagerStartup[0] = undefined
       }
-      void ready.then(clearStartup, clearStartup)
-    }
+      void ready.then(clearStartup, (error: unknown) => {
+        clearStartup()
+        if (activeSyncSession[0] === syncSession && !runFailed)
+          failBeforeReady(error)
+      })
+    } else start()
   } else if (startupRetentionSettled) {
     readyRun()
   }
@@ -2067,7 +2065,6 @@ export function startQuerySync(
         if (isOnDemand) readyRun()
       },
       (error: unknown) => {
-        pendingStartupLoads.clear()
         if (activeSyncSession[0] !== syncSession) return
         if (!waitForStartup || !failBeforeReady(error)) reportError(error)
       },
@@ -2290,6 +2287,18 @@ export function startQuerySync(
   // This prevents redundant snapshot requests when multiple concurrent
   // live queries request overlapping or subset predicates
   const loadSubsetDedupe = isEager ? undefined : createQueryFromOpts
+
+  // Install this listener only after synchronous admission has succeeded.
+  const unsubscribeFromCollectionEvents = collection.on(
+    `subscribers:change`,
+    ({ subscriberCount }) => {
+      if (subscriberCount > 0) {
+        subscribeToQueries()
+      } else if (subscriberCount === 0) {
+        unsubscribeFromQueries()
+      }
+    },
+  )
 
   return {
     loadSubset: advancedRuntime ? loadSubsetDedupe : undefined,
