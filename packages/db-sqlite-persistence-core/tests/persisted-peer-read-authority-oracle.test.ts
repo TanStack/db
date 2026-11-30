@@ -662,3 +662,126 @@ oracleProperty<OldReplay, Array<string>>({
         : [],
     ),
 })
+
+const newerMetadataLaw = `a covered key takes the metadata from its later durable read`
+const rereadDemands = [`active demand`, `retired demand`] as const
+type RereadMetadata = {
+  demand: (typeof rereadDemands)[number]
+  rank: number
+}
+oracleProperty<RereadMetadata, unknown>({
+  id: `persistence.covered-metadata-from-newer-read`,
+  law: {
+    statement: `When an older named notice forces a row reread, any metadata that reread supplies comes from the newer durable write. The older notice cannot overwrite it.`,
+    authority: `Sync metadata session decisions D15 and D18.`,
+    limits: `Two durable writes to one row, an older notice, and active or retired on-demand validation over a controlled adapter.`,
+  },
+  owns: [`src/persisted.ts#PersistedCollectionRuntime.applyStoredRow`],
+  histories: {
+    arbitrary: fc.record({
+      demand: fc.constantFrom(...rereadDemands),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_060],
+    runs: 8,
+    states: rereadDemands,
+    constructed: rereadDemands.map((demand) => ({
+      name: demand,
+      enters: [demand],
+      build: (history: RereadMetadata) => ({ ...history, demand }),
+    })),
+  },
+  model: ({ rank }) => ({
+    row: { id: `row`, title: `New durable row ${rank}` },
+    metadata: { revision: rank + 1 },
+  }),
+  driver: async ({ demand, rank }, observe) => {
+    const id = `row`
+    const adapter = createRecordingAdapter([{ id, title: `Initial row` }])
+    const coordinator = createCoordinatorHarness()
+    let source!: TodoSyncParams
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: `covered-metadata-${rank}`,
+        syncMode: `on-demand`,
+        getKey: (row) => row.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            source.markReady()
+            return { loadSubset: () => true }
+          },
+        },
+        persistence: { adapter, coordinator },
+      }),
+    )
+    try {
+      collection.startSyncImmediate()
+      const subset = { limit: 1 }
+      await collection._sync.loadSubset(subset)
+      if (demand === `retired demand`) collection._sync.unloadSubset(subset)
+
+      const older = { id, title: `Earlier row ${rank}` }
+      const newer = { id, title: `New durable row ${rank}` }
+      const target = { kind: `eager` as const, collectionId: collection.id }
+      for (const [index, row] of [older, newer].entries()) {
+        await adapter.applyCommittedTx(target, {
+          txId: row.title,
+          term: 1,
+          seq: index + 1,
+          rowVersion: index + 1,
+          mutations: [{ type: `update`, key: id, value: row }],
+          rowMetadataMutations: [
+            { type: `set`, key: id, value: { revision: rank + index } },
+          ],
+        })
+      }
+
+      const reads =
+        adapter.loadSubsetCalls.length + adapter.loadResumeSnapshotCalls.length
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          term: 1,
+          seq: 1,
+          latestRowVersion: 1,
+          txId: older.title,
+          requiresFullReload: false,
+          changedRows: [{ key: id, value: older }],
+          deletedKeys: [],
+          rowMetadataMutations: [
+            { type: `set`, key: id, value: { revision: rank } },
+          ],
+        },
+        undefined,
+        collection.id,
+      )
+      source.begin()
+      await whenSyncAccepted(source.commit())
+      if (
+        adapter.loadSubsetCalls.length +
+          adapter.loadResumeSnapshotCalls.length >
+        reads
+      )
+        observe(`reread demand`, demand)
+      observe(`exposed row and metadata`, {
+        row: collection.base.get(id),
+        metadata: source.metadata?.row.get(id),
+      })
+    } finally {
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `reread demand` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `exposed row and metadata`,
+      newerMetadataLaw,
+      trace.find(({ checkpoint }) => checkpoint === `exposed row and metadata`)
+        ?.value,
+      expected,
+    ) ?? pass,
+})

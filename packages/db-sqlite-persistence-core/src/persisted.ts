@@ -3850,10 +3850,11 @@ class PersistedCollectionRuntime<
     unreadPeerMetadata?: Map<TKey, PersistedRowMetadataMutation<TKey>>,
   ): void {
     const { row, writeRow, metadata } = edit
+    // A row the read covers follows its own metadata decision.
+    unreadPeerMetadata?.delete(row.key)
     if (writeRow) this.writeStorageRow(row.value)
     if (metadata === undefined) return
     const { key } = row
-    unreadPeerMetadata?.delete(key)
     // A completed comparison settles the earlier unknown observation even
     // when the metadata agrees. Compare after any truncate in this read.
     if (this.peerWritesUnknown) this.keysKnownSincePeerWrites.set(key, `both`)
@@ -5897,12 +5898,8 @@ class PersistedCollectionRuntime<
     // Metadata can exist without a durable row. Preserve names for which
     // the row read supplied no evidence, in that read's own transaction.
     if (!mutations) return
-    const pending = this.collection?._state.pendingSyncedTransactions.at(-1)
-    for (const [key, mutation] of mutations) {
+    for (const mutation of mutations.values())
       this.applyNamedPeerMetadata(mutation)
-      if (pending?.preserveHydrationSeedKeys?.has(key))
-        (pending.preserveHydrationMetadata ??= new Map()).set(key, false)
-    }
   }
 
   /**

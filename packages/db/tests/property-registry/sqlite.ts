@@ -54,6 +54,7 @@ export const properties: ReadonlyArray<string> = [
   `persistence.accepted-row-validation`,
   `persistence.same-term-notice-after-reset`,
   `persistence.bounded-read-source-authority-during-hold`,
+  `persistence.covered-metadata-from-newer-read`,
   `persistence.gap-snapshot-validates-held-row`,
   `persistence.known-reload-after-held-delete`,
   `persistence.restarted-receiver-accepts-current-notice`,
@@ -136,7 +137,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db-sqlite-persistence-core/tests/persisted-peer-read-authority-oracle.test.ts`,
     `persistence`,
-    `bounded-read-source-authority-during-hold gap-snapshot-validates-held-row known-reload-after-held-delete restarted-receiver-accepts-current-notice`,
+    `bounded-read-source-authority-during-hold covered-metadata-from-newer-read gap-snapshot-validates-held-row known-reload-after-held-delete restarted-receiver-accepts-current-notice`,
   ],
   [
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,

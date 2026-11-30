@@ -98,6 +98,13 @@ Run the native oracle at seed 2220047:
 TANSTACK_DB_ORACLE_SEED=2220047 pnpm --filter @tanstack/db-sqlite-persistence-core exec vitest run tests/sync-metadata-recovery-oracle.test.ts -t sqlite-named-metadata-alongside-row-reload --coverage.enabled=false
 ```
 
+A delayed notice and a later durable write can name the same key. The
+active- and retired-demand histories in
+`persistence.covered-metadata-from-newer-read` compare the exposed row and
+the source metadata. They reject restoring the older named value over the
+value from the reread. Any key the read covers follows the resolver's
+metadata decision. Only names outside the read's edits use the notice.
+
 ## Other original anchors
 
 Five operators affect private representation on the paths checked. These
@@ -137,3 +144,18 @@ The frozen unfiltered run passed all 17 owner baselines. Its mutation phase
 was stopped to free resources for the fixed-route sweep and Chromium
 verification. An earlier run loaded new tests after baselining older
 files and reported at least 250 false kills. Its results were excluded.
+
+The follow-up sweep checked all 444 candidates in the functions
+changed by the two repairs in `0c3ba6df8`. A narrower receiving run
+supplied the four final hydration-context results. The sweep found 202
+assertion kills, 165 survivors, 51 unreached mutants, 14 crashes, and 12
+timeouts. The added covered-row witness rejects the surviving operator
+that replayed older notice metadata over the reread. The repair also
+removes the pending-transaction lookup for keys outside the read's edits.
+The sweep of both changed functions ran all 41 candidates and found 16
+assertion kills, including the covered-row mutant.
+
+The full Chromium OPFS witness passed against the leaner repair. Earlier
+full attempts had timed out during generation rotation. The isolated
+generation-rotation history passed on the baseline and on repeats with
+the repairs.
