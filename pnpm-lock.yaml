@@ -23,6 +23,9 @@ overrides:
   metro-transform-plugins: 0.82.5
   metro-transform-worker: 0.82.5
 
+patchedDependencies:
+  '@tanstack/oracles': 11ac4fb7285fcf6c1c75927f6bad2e9d60bdfe0b4f24faafc372f40521ceb89c
+
 importers:
 
   .:
@@ -68,7 +71,7 @@ importers:
         version: https://pkg.pr.new/TanStack/oracles/@tanstack/eslint-plugin-oracles@b3dbde0(eslint@9.39.5(jiti@2.7.0))
       '@tanstack/oracles':
         specifier: https://pkg.pr.new/TanStack/oracles/@tanstack/oracles@b3dbde0
-        version: https://pkg.pr.new/TanStack/oracles/@tanstack/oracles@b3dbde0(fast-check@4.10.2)(vitest@5.1.0)
+        version: https://pkg.pr.new/TanStack/oracles/@tanstack/oracles@b3dbde0(patch_hash=11ac4fb7285fcf6c1c75927f6bad2e9d60bdfe0b4f24faafc372f40521ceb89c)(fast-check@4.10.2)(vitest@5.1.0)
       '@tanstack/typedoc-config':
         specifier: 0.3.5
         version: 0.3.5(typescript@5.9.3)
@@ -1320,7 +1323,7 @@ importers:
         version: 0.22.2(@types/node@25.2.2)(@typescript-eslint/utils@8.72.1(eslint@9.39.5(jiti@2.7.0))(typescript@5.9.3))(eslint@9.39.5(jiti@2.7.0))(rollup@4.64.12)(typescript@5.9.3)(vite@8.3.6(@types/node@25.2.2)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.90.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1))
       '@tanstack/oracles':
         specifier: https://pkg.pr.new/TanStack/oracles/@tanstack/oracles@b3dbde0
-        version: https://pkg.pr.new/TanStack/oracles/@tanstack/oracles@b3dbde0(fast-check@4.10.2)(vitest@5.1.0)
+        version: https://pkg.pr.new/TanStack/oracles/@tanstack/oracles@b3dbde0(patch_hash=11ac4fb7285fcf6c1c75927f6bad2e9d60bdfe0b4f24faafc372f40521ceb89c)(fast-check@4.10.2)(vitest@5.1.0)
       '@vitest/coverage-istanbul':
         specifier: ^5.1.0
         version: 5.1.0(vitest@5.1.0)
@@ -18785,7 +18788,7 @@ snapshots:
 
   '@tanstack/history@1.162.5': {}
 
-  '@tanstack/oracles@https://pkg.pr.new/TanStack/oracles/@tanstack/oracles@b3dbde0(fast-check@4.10.2)(vitest@5.1.0)':
+  '@tanstack/oracles@https://pkg.pr.new/TanStack/oracles/@tanstack/oracles@b3dbde0(patch_hash=11ac4fb7285fcf6c1c75927f6bad2e9d60bdfe0b4f24faafc372f40521ceb89c)(fast-check@4.10.2)(vitest@5.1.0)':
     dependencies:
       fast-check: 4.10.2
       typescript-for-tanstack-oracles: typescript@5.9.3

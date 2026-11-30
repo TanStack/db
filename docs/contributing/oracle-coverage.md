@@ -9603,4 +9603,4 @@ the generated suffix. Each campaign enforces all four receiving paths: scan,
 BasicIndex, BTreeIndex and comparator-group BTreeIndex. Missing-state
 calibrations reject omitted paths. These extend the existing owners; no new
 oracle is introduced. See the [review evidence](oracle-reviews/2026-11-30-core-index-oracle-review.md)
-for source-mutant results, finite limits and the gap runner's baseline issue.
+for source-mutant results, finite limits and the gap runner's baseline repair.

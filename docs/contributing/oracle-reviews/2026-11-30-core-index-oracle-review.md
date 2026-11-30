@@ -152,45 +152,58 @@ Local experiment artifacts are `/tmp/2502-evaluate-final-green.log`,
 The append-only raw-review ledger is retained outside the repository at
 `/tmp/2502-parallel-oracle-review-ledger.md`.
 
-## Gap-runner limitation
+## Gap-runner baseline repair
 
-The selected authored-mutant gap run is provisional. Its instrumented WHERE
-baseline fails before mutation with
-`TypeError: Cannot read properties of undefined (reading 'add')`; the cursor
-baseline passes. Normal Vitest with the same oracle/configuration passes.
-Repeating the gap run with a diagnostic configuration reproduces the baseline
-failure. No production repair or oracle relaxation was made to clear it.
+The original selected gap run was provisional: its instrumented WHERE baseline
+failed before mutation with `Cannot read properties of undefined (reading
+'add')`. The cursor baseline and normal Vitest passed. The old reports remain
+at `/tmp/2502-evaluate-gap-{final,diagnostic}` and are not mutation evidence.
 
-The report credits three selected mutants and leaves the two BTree mutants
-`not-judged`. That is an open instrument/evidence problem, not evidence of a
-production defect, a valid surviving mutant, or a clean gap audit. The final
-direct-source experiments above reject all five selected wrong implementations,
-but do not replace an exhaustive generated-mutant search.
+The cause was the framework's `value-undefined` instrumentation of a call used
+as a receiver through a TypeScript non-null assertion:
 
-The attempted command was:
+```ts
+group.buckets?.get(exact)!.add(key)
+```
+
+Its wrapper ended the optional chain before `.add`, introducing a throw when
+`buckets` was absent. The repair follows a call through expression wrappers
+before deciding whether the call is a receiver or callee. It preserves the
+original source text, including parentheses that can legally end a chain.
+The upstream framework owner now generates wrapper depth, wrapper kind and
+property/element/call/method continuations. Its original-source execution is
+independent of the instrumenter's AST decisions. Nullish receivers establish
+the failure; present receivers and parenthesized forms are nearby controls.
+
+The framework fix is carried here as a pnpm patch on the existing oracle-tool
+version. No package version, production source or product expectation changes.
+The committed lockfile records the patch hash, and a frozen install applies it.
+The config and five authored mutants now live in this repository, so this
+command needs no scratch files or separate framework checkout:
 
 ```sh
 pnpm gap-report --package packages/db \
   --source src/collection/change-events.ts,src/indexes/btree-index.ts \
-  --config vitest.2502-gap.local.mts \
-  --mutants /tmp/2502-evaluate-mutants \
+  --config vitest.index-scans.config.ts \
+  --mutants scripts/oracle-mutants/core-index-scans \
   --only authored:review-zero-limit,authored:review-wrong-leading-path,authored:review-entering-update,authored:review-comparator-group,authored:review-stale-bucket \
-  --diff-base HEAD --seed 44500301 --out /tmp/2502-evaluate-gap-final
+  --contexts 2 --diff-base HEAD --seed 44500301 \
+  --out /tmp/core-index-scans-gap-report
 ```
 
-The temporary package-local configuration was removed after the experiment;
-its diagnostic copy is `/tmp/2502-evaluate-gap-diagnostic.config.mts`.
-Reports are `/tmp/2502-evaluate-gap-{final,diagnostic}/results.json` and
-`summary.md`. The gap attempt predates the last fixed-history additions and
-the scratch stale-mutant correction; it supplies only the baseline diagnosis,
-not final mutation evidence. Resume the automated gap audit when that
-instrumented baseline passes; do not use its provisional counts as closure.
+Final installed-tool result: both instrumented baselines pass (76 cursor and
+29 WHERE tests), no nondeterministic tests, five authored mutants killed on
+reproducible routes, zero crashes, zero unowned warnings and zero gaps. This
+closes the selected review-mutant audit and its baseline blocker. It remains a
+selected five-mutant audit, not an exhaustive generated-mutant search.
+The executed report is `/tmp/2502-gap-installed-patch/summary.md` with structured
+results beside it. The normal five-file run still passes all 623 tests.
 
 ## Loss audit and reviewer assessment
 
 Raw findings: eight. Dispositions: eight `fixed-now`; zero `confirmed-open`,
 `stale`, `refuted`, `accepted-design`, `design-decision` or `duplicate` findings.
-The separate gap-runner evidence problem remains open. No product-law decision
+The separate gap-runner evidence problem is repaired and the selected audit passes. No product-law decision
 or maintainer allowance was used to close a finding.
 
 The raw reviews also examined these hypotheses without promoting them to bugs:
@@ -231,5 +244,5 @@ quality support using all four again for oracle review. Their proposals were
 small extensions to existing owners, with explicit finite limits.
 
 This record establishes the eight repairs and their targeted controls. Whole-PR
-readiness remains unproven by this record: it is not a full local suite run or a
-complete mutation audit, and CI must judge the pushed follow-up independently.
+readiness remains unproven by this record: this is a selected mutation audit
+and a five-file local test run. CI judges the pushed follow-up independently.

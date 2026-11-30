@@ -51,3 +51,6 @@ allowBuilds:
   sharp: false
   unrs-resolver: false
   workerd: false
+
+patchedDependencies:
+  '@tanstack/oracles': patches/@tanstack__oracles@0.0.0.patch
