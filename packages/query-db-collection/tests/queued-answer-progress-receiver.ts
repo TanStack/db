@@ -55,7 +55,7 @@ export function observeQueuedAnswer(
 ) {
   return new Promise<void>((resolve, reject) => {
     let finished = false
-    let stop: (() => void) | undefined
+    const receiver: { stop?: () => void } = {}
     let afterQueue: ReturnType<typeof setTimeout> | undefined
     let afterAnswer: ReturnType<typeof setTimeout> | undefined
     function finish(error?: Error) {
@@ -64,7 +64,7 @@ export function observeQueuedAnswer(
       clearTimeout(total)
       clearTimeout(afterQueue)
       clearTimeout(afterAnswer)
-      stop?.()
+      receiver.stop?.()
       if (error) reject(error)
       else resolve()
     }
@@ -72,7 +72,7 @@ export function observeQueuedAnswer(
       () => finish(new Error('receiver did not finish')),
       8000,
     )
-    stop = receive(({ checkpoint, value }) => {
+    receiver.stop = receive(({ checkpoint, value }) => {
       observe(checkpoint, value)
       switch (checkpoint) {
         case 'answer-enqueued':

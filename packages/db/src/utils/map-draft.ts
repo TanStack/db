@@ -2,13 +2,13 @@ const deleted = Symbol()
 
 export interface MutableMap<K, V> {
   readonly size: number
-  get(key: K): V | undefined
-  has(key: K): boolean
-  set(key: K, value: V): void
-  delete(key: K): boolean
-  clear(): void
-  entries(): IterableIterator<[K, V]>
-  keys(): IterableIterator<K>
+  get: (key: K) => V | undefined
+  has: (key: K) => boolean
+  set: (key: K, value: V) => void
+  delete: (key: K) => boolean
+  clear: () => void
+  entries: () => IterableIterator<[K, V]>
+  keys: () => IterableIterator<K>
 }
 
 /** Point changes over an installed map. Iteration preserves insertion order. */

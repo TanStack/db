@@ -134,9 +134,8 @@ export async function driveOrderedSourceTruncate(
     rank: index + 1,
   }))
   const requests: Array<Request> = []
-  let returnedAfterReplacing = false
+  const replacement = { commitReturned: false, replayReleased: false }
   let replacedAt: number | undefined
-  let replayReleased = false
   let releaseReplay!: () => void
   const replay = new Promise<void>((resolve) => {
     releaseReplay = resolve
@@ -152,7 +151,8 @@ export async function driveOrderedSourceTruncate(
         return {
           loadSubset(options) {
             requests.push(requestRole(options))
-            if (replacedAt !== undefined) return replayReleased ? true : replay
+            if (replacedAt !== undefined)
+              return replacement.replayReleased ? true : replay
             if (requests.length !== 1) return true
             begin()
             if (history.replaceDuringPage) {
@@ -165,7 +165,7 @@ export async function driveOrderedSourceTruncate(
               write({ type: 'insert', value })
             }
             const receipt = commit()
-            returnedAfterReplacing =
+            replacement.commitReturned =
               replacedAt === requests.length && receipt === true
             return receipt
           },
@@ -190,12 +190,12 @@ export async function driveOrderedSourceTruncate(
     await nextTask()
     observe(
       'heldReplacement',
-      returnedAfterReplacing &&
-        !replayReleased &&
+      replacement.commitReturned &&
+        !replacement.replayReleased &&
         requests.includes('full source') &&
         live.toArray.length === 0,
     )
-    replayReleased = true
+    replacement.replayReleased = true
     releaseReplay()
     // The controlled source has answered every request at this point. Its
     // responses and all resulting graph jobs run before the following host task.
@@ -208,7 +208,7 @@ export async function driveOrderedSourceTruncate(
       live.toArray.map(({ id }) => id),
     )
   } finally {
-    replayReleased = true
+    replacement.replayReleased = true
     releaseReplay()
     try {
       await live.cleanup()
@@ -302,17 +302,17 @@ export async function driveOrderedSourceWidening(
   const firstPage = createDeferred()
   const widening = createDeferred()
   const requests: Array<[Request, number | null]> = []
-  let readCallback: (() => void) | undefined
   let armed = false
   let insideWidening = false
   let heldWidening = false
   let move: true | Promise<void> | undefined
+  const isWideningHeld = () => heldWidening && move instanceof Promise
   class ObservedIndex extends BTreeIndex<number> {
     takeFromStart(...args: Parameters<BTreeIndex<number>['takeFromStart']>) {
       const keys = super.takeFromStart(...args)
       if (armed) {
         armed = false
-        readCallback?.()
+        readCallback()
       }
       return keys
     }
@@ -375,7 +375,7 @@ export async function driveOrderedSourceWidening(
       .orderBy(({ row }) => row.rank)
       .limit(1),
   )
-  readCallback = () => {
+  function readCallback() {
     insideWidening = true
     try {
       move = live.utils.setWindow({ limit: history.width })
@@ -387,7 +387,7 @@ export async function driveOrderedSourceWidening(
     const preload = live.preload()
     firstPage.resolve()
     await nextTask()
-    observe('heldWidening', heldWidening && move instanceof Promise)
+    observe('heldWidening', isWideningHeld())
     observe('requestsBeforeRelease', [...requests])
     observe('windowBeforeRelease', live.utils.getWindow()?.limit)
     widening.resolve()

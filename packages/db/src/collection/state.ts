@@ -107,11 +107,11 @@ export type StageSyncApplication = (
 /** Keep the prior entries of an indexed batch until index installation succeeds. */
 function rememberMap<TKey, TValue>(
   map: Iterable<[TKey, TValue]> & {
-    has(key: TKey): boolean
-    get(key: TKey): TValue | undefined
-    set(key: TKey, value: TValue): unknown
-    delete(key: TKey): unknown
-    clear(): void
+    has: (key: TKey) => boolean
+    get: (key: TKey) => TValue | undefined
+    set: (key: TKey, value: TValue) => unknown
+    delete: (key: TKey) => unknown
+    clear: () => void
   },
   keys?: ReadonlySet<TKey>,
 ): () => void {
@@ -1364,6 +1364,25 @@ export class CollectionStateManager<
     return { keys, firstSyncOperations }
   }
 
+  private writeSyncedRow(
+    rows: SortedMap<TKey, TOutput>,
+    operation: PendingSyncOperation<TOutput, TKey>,
+    deferOrder: boolean,
+  ): void {
+    const key = operation.key as TKey
+    if (operation.type === `delete`) {
+      rows.delete(key, deferOrder)
+    } else {
+      rows.set(
+        key,
+        this.mergesOverRow(operation)
+          ? { ...rows.get(key), ...operation.value }
+          : operation.value,
+        deferOrder,
+      )
+    }
+  }
+
   private prepareSyncIndexes(
     transactions: Array<PendingSyncedTransaction<TOutput, TKey>>,
     truncate: boolean,
@@ -1387,7 +1406,17 @@ export class CollectionStateManager<
     let prepared: PreparedIndexUpdates<TKey> | undefined
     let preview: Array<ChangeMessage<TOutput, TKey>> | undefined
     let orderedRows: SortedMap<TKey, TOutput> | undefined
-    if (indexes || prepareOrder) {
+    if (!indexes && prepareOrder) {
+      // The comparator needs the authoritative rows. Only indexes need the
+      // optimistic overlay and visible changes from the full row transition.
+      orderedRows = this.syncedData.fork()
+      for (const transaction of transactions) {
+        if (transaction.truncate) orderedRows.clear()
+        for (const operation of transaction.operations)
+          this.writeSyncedRow(orderedRows, operation, true)
+      }
+      orderedRows.restoreOrder()
+    } else if (indexes) {
       const batchKeys = this.syncBatchKeys(transactions)
       const { keys } = batchKeys
       const copyRows = <T>(values: ReadonlyMap<TKey, T>): Map<TKey, T> => {
@@ -1642,19 +1671,12 @@ export class CollectionStateManager<
         // enriched snapshot cached for an earlier publication stale.
         this.virtualPropsCache.delete(key)
 
+        if (!orderedRows)
+          this.writeSyncedRow(this.syncedData, operation, deferOrder)
         if (operation.type === `delete`) {
-          if (!orderedRows) this.syncedData.delete(key, deferOrder)
           this.syncedMetadata.delete(key)
           this.rowOrigins.delete(key)
         } else {
-          if (!orderedRows)
-            this.syncedData.set(
-              key,
-              this.mergesOverRow(operation)
-                ? { ...this.syncedData.get(key), ...operation.value }
-                : operation.value,
-              deferOrder,
-            )
           this.rowOrigins.set(key, origin)
         }
         // Sync has confirmed the key, so local tracking for it ends. A

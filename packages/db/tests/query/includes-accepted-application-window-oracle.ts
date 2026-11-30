@@ -360,7 +360,7 @@ export async function driveAcceptedApplicationWindow(
             changes: changes.map(({ type, key: changed, value }) => [
               type,
               changed,
-              value?.value,
+              value.value,
             ]),
             rows: rows(),
           })
@@ -374,7 +374,7 @@ export async function driveAcceptedApplicationWindow(
             changes: changes.map(({ type, key: changed, value }) => [
               type,
               changed,
-              value?.value,
+              value.value,
             ]),
             rows: rows(),
           })
@@ -466,7 +466,7 @@ export async function driveAcceptedApplicationWindow(
     writer.write({ type: `update`, value: { ...parent, value: replacement } })
     writer.write({ type: `update`, value: { ...child, value: replacement } })
     writer.commit()
-    const offered = receipt as SyncAppliedReceipt
+    const offered = receipt
     const accepted = track(() => whenSyncAccepted(offered))
     const applied = track(() => offered)
     await turn()

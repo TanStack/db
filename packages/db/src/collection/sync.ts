@@ -421,15 +421,11 @@ export class CollectionSyncManager<
               this.applications?.delete(publication)
             pendingTransaction.publication = undefined
 
-            if (
-              signal?.aborted ||
-              pendingTransaction.invalidationError !== undefined
-            ) {
+            const initialInvalidation = pendingTransaction.invalidationError
+            if (signal?.aborted || initialInvalidation !== undefined) {
               this.state.cancelPendingSyncedTransaction(
                 pendingTransaction,
-                signal?.aborted
-                  ? undefined
-                  : pendingTransaction.invalidationError,
+                signal?.aborted ? undefined : initialInvalidation,
               )
               return pendingTransaction.applied.promise
             }

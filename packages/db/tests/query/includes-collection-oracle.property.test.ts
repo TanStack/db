@@ -49,9 +49,6 @@ import {
   heldRootFacadeLaw,
   reachedHeldRootFacade,
 } from './includes-held-root-publication-oracle.js'
-import type { HeldRootHistory } from './includes-held-root-publication-oracle.js'
-import type { FacadeQueuePublicationHistory } from './includes-facade-queue-publication-oracle.js'
-import type { AcceptedApplicationWindowHistory } from './includes-accepted-application-window-oracle.js'
 import {
   assertDeleteIdentityEvents,
   assertFacadeRootSnapshots,
@@ -67,6 +64,9 @@ import {
   projectLive,
   recompute,
 } from './includes-collection-driver-oracle.js'
+import type { HeldRootHistory } from './includes-held-root-publication-oracle.js'
+import type { FacadeQueuePublicationHistory } from './includes-facade-queue-publication-oracle.js'
+import type { AcceptedApplicationWindowHistory } from './includes-accepted-application-window-oracle.js'
 import type {
   CollectionAction,
   CollectionContext,

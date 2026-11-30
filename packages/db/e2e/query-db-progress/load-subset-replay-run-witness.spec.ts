@@ -9,15 +9,15 @@ import {
   modelIndexedReplacement,
   reachedIndexedReplacement,
 } from '../../tests/query/load-subset-indexed-replacement-receiving-oracle.js'
-import type { IndexedReplacementHistory } from '../../tests/query/load-subset-indexed-replacement-receiving-oracle.js'
 import {
   checkReplayRun,
   modelReplayRun,
   reachedReplayRun,
   replayRunArbitrary,
-  replayRunCases,
   replayRunCaseName,
+  replayRunCases,
 } from '../../tests/query/load-subset-replay-run-receiving-oracle.js'
+import type { IndexedReplacementHistory } from '../../tests/query/load-subset-indexed-replacement-receiving-oracle.js'
 import type { ReplayRunHistory } from '../../tests/query/load-subset-replay-run-receiving-oracle.js'
 import type { Observation } from '../../tests/oracle-property.js'
 

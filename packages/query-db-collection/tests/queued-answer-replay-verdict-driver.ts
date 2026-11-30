@@ -197,6 +197,7 @@ export async function driveReplayVerdict(
     const track = live._sync.trackLoadSubsetOperationPromise
     let paused = false
     let readGraph: (() => ReceiptVerdict) | undefined
+    const isGraphPaused = () => paused && readGraph?.() === 'pending'
     graph.run = function (shouldPause) {
       run.call(this, shouldPause)
       paused ||= Boolean(shouldPause && this.pendingWork())
@@ -223,7 +224,7 @@ export async function driveReplayVerdict(
         Boolean(sibling && !sibling.signal?.aborted),
       distinctAliases: Boolean(oldOwner && newOwner && oldOwner !== newOwner),
       liveDemand: Boolean(newDemand),
-      paused: paused && readGraph?.() === 'pending',
+      paused: isGraphPaused(),
       acceptedRootHeld: live._state.pendingSyncedTransactions.some(
         (transaction) =>
           transaction.committed && transaction.applied.isPending(),

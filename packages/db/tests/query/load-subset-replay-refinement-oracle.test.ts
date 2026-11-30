@@ -52,7 +52,6 @@ import {
   replayRunCases,
   replayRunLaw,
 } from './load-subset-replay-run-receiving-oracle.js'
-import type { ReplayRunHistory } from './load-subset-replay-run-receiving-oracle.js'
 import {
   checkJoinedDemand,
   checkWindowApplication,
@@ -71,13 +70,6 @@ import {
   windowApplicationLaw,
   windowApplicationState,
 } from './load-subset-window-application-receiving-oracle.js'
-import type {
-  JoinedDemandHistory,
-  WindowApplicationHistory,
-} from './load-subset-window-application-receiving-oracle.js'
-import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
-import type { ReplayRaceHistory } from './load-subset-replay-race-receiving-oracle.js'
-import type { ReplayWindowHistory } from './load-subset-replay-window-receiving-oracle.js'
 import {
   checkIndexedReplacement,
   driveIndexedReplacement,
@@ -87,6 +79,14 @@ import {
   modelIndexedReplacement,
   reachedIndexedReplacement,
 } from './load-subset-indexed-replacement-receiving-oracle.js'
+import type { ReplayRunHistory } from './load-subset-replay-run-receiving-oracle.js'
+import type {
+  JoinedDemandHistory,
+  WindowApplicationHistory,
+} from './load-subset-window-application-receiving-oracle.js'
+import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
+import type { ReplayRaceHistory } from './load-subset-replay-race-receiving-oracle.js'
+import type { ReplayWindowHistory } from './load-subset-replay-window-receiving-oracle.js'
 import type { IndexedReplacementHistory } from './load-subset-indexed-replacement-receiving-oracle.js'
 
 oracleProperty({

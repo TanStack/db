@@ -537,7 +537,7 @@ class BNodeInternal<K, V> extends BNode<K, V> {
       left.mergeSibling(children[i + 1]!, maxSize)
       children.splice(i + 1, 1)
       this.keys.splice(i + 1, 1)
-      this.keys[i] = children[i]!.maxKey()!
+      this.keys[i] = children[i].maxKey()!
     }
   }
 

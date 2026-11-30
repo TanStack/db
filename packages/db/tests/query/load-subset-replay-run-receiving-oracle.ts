@@ -351,7 +351,7 @@ export async function driveReplayRun(
   )
   const rows = () => live.toArray.map((row) => row.id)
   let verdict = 'pending'
-  let close: { unsubscribe(): void } | undefined
+  let close: { unsubscribe: () => void } | undefined
   let stopHealth: (() => void) | undefined
   let retirement: Promise<unknown> | undefined
   let restarted: Promise<void> | undefined

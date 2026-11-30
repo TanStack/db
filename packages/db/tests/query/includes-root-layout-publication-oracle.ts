@@ -142,6 +142,7 @@ export async function driveRootLayoutPublication(
   let recordCoreReturn: (() => void) | undefined
   let gate: ReturnType<typeof createDeferred<void>> | undefined
   let offered: SyncAppliedReceipt | undefined
+  const readOffered = () => offered
   let forwardedLayoutIdentity = false
   const live = createCollection(
     delivery === 'direct'
@@ -249,10 +250,10 @@ export async function driveRootLayoutPublication(
       source.get(first.id)?.rank === moved.rank &&
         facades[0] !== facades[1] &&
         facades.every((facade) => facade?.size === 1) &&
-        (delivery === 'direct' || offered !== undefined),
+        (delivery === 'direct' || readOffered() !== undefined),
     )
     gate?.resolve()
-    await offered
+    await readOffered()
     if (delivery !== 'direct')
       observe(
         'wrapper forwarded the root layout identity',

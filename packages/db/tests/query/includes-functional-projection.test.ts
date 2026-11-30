@@ -287,7 +287,7 @@ describe(`functional projection output compatibility`, () => {
               ) {
                 const publication = Reflect.apply(originalFlush, this, [
                   atomic,
-                ]) as ReturnType<typeof originalFlush>
+                ]) as ReturnType<typeof originalFlush> | undefined
                 if (!publication) return publication
                 return {
                   ...publication,

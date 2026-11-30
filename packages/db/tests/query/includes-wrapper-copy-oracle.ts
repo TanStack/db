@@ -364,7 +364,7 @@ export async function driveFacadeWrapperCopy(
                   : undefined
                 reusedOfferSignal =
                   independentSignal === acceptedSignal &&
-                  independentSignal?.aborted === false
+                  acceptedSignal.aborted === false
                 observeIndependentCommitReturn?.(
                   params.commit(independentSignal),
                 )
@@ -382,7 +382,7 @@ export async function driveFacadeWrapperCopy(
                 activeCancellation = undefined
               }
               if (nextAfterAbort) nextReceipt = watchReceipt(receipt)
-              if (configured && plan.reuseSignal && acceptedSignal) {
+              if (configured && plan.reuseSignal) {
                 reuseSignal = () => {
                   const row = params.collection.base.get(1)!
                   params.begin()
@@ -506,7 +506,7 @@ export async function driveFacadeWrapperCopy(
     writer.write({ type: 'update', value: { ...child, value: value + 1 } })
     writer.commit()
     observe('offered source rows', [source.get(1)?.value, source.get(2)?.value])
-    const receipt = offered as SyncAppliedReceipt | undefined
+    const receipt = offered
     observe(
       'wrapper received a root offer',
       receipt !== undefined && (!plan.delayed || deliver !== undefined),

@@ -5,6 +5,7 @@ import {
   compareKeysReversed,
   findInsertPositionInArray,
 } from '../utils/array-utils.js'
+import { MapDraft } from '../utils/map-draft.js'
 import {
   BaseIndex,
   builtInIndexResolverNames,
@@ -12,7 +13,6 @@ import {
 } from './base-index.js'
 import type { IndexComparisonOptions, IndexOperation } from './base-index.js'
 import type { RangeQueryOptions } from './btree-index.js'
-import { MapDraft } from '../utils/map-draft.js'
 import type { MutableMap } from '../utils/map-draft.js'
 
 export type { RangeQueryOptions } from './btree-index.js'

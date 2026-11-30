@@ -161,6 +161,10 @@ export class CollectionConfigBuilder<
 
   // Error state tracking
   private fatalQueryError: { error: unknown } | undefined
+
+  private hasFatalQueryError(): boolean {
+    return this.fatalQueryError !== undefined
+  }
   private lastSubsetError: unknown | undefined
   // The query's own reload: its new run publishes nothing until its graph
   // result is complete (law 9), then commits that result as the snapshot
@@ -604,9 +608,9 @@ export class CollectionConfigBuilder<
     demand.settled = true
     try {
       this.maybeRunGraphFn?.()
-      demand.participant?.resolve()
+      demand.participant.resolve()
     } catch (error) {
-      demand.participant?.reject(error)
+      demand.participant.reject(error)
       throw error
     }
   }
@@ -630,7 +634,7 @@ export class CollectionConfigBuilder<
     const demand = this.activeDemands.get(planId)
     if (!demand || demand.generation !== generation) return
     const normalized = this.recordSubsetError(error)
-    demand.participant?.reject(normalized)
+    demand.participant.reject(normalized)
     if (this.liveQueryCollection?._lifecycle.status === `ready`) {
       // The failure settles the demand: the request errors of its keys show
       // it, and ordered work must not wait for a load that already ended.
@@ -750,7 +754,7 @@ export class CollectionConfigBuilder<
   retireDemand(planId: string): void {
     const demand = this.activeDemands.get(planId)
     this.activeDemands.delete(planId)
-    demand?.participant?.resolve()
+    demand?.participant.resolve()
   }
 
   /** A root load of an eager source failed. */
@@ -1010,7 +1014,7 @@ export class CollectionConfigBuilder<
         this.currentSyncConfig === config &&
         this.currentSyncState === syncState
 
-      if (this.fatalQueryError) {
+      if (this.hasFatalQueryError()) {
         return
       }
 
@@ -1038,7 +1042,7 @@ export class CollectionConfigBuilder<
               throw error
             }
             if (!isCurrentSyncRun() || this.fatalQueryError) return
-            if (this.pauseGraphRequested) {
+            if (this.shouldPauseGraph()) {
               // Only a lazy-demand tap requests this pause. The tap forwards
               // its input to a connected operator before D2 returns here.
               this.pauseGraph()
@@ -1262,7 +1266,7 @@ export class CollectionConfigBuilder<
     // Reset lazy source alias state
     this.lazySources.clear()
     for (const demand of this.activeDemands.values()) {
-      demand.participant?.reject(new LoadSubsetOperationAbortedError())
+      demand.participant.reject(new LoadSubsetOperationAbortedError())
     }
     this.activeDemands.clear()
     this.pendingOrderedLoads.clear()
@@ -1491,8 +1495,9 @@ export class CollectionConfigBuilder<
             const current = () =>
               this.currentSyncState === syncState && rootOffer === offer
             const finish = () => {
+              const finished = rootOffer
               rootOffer = undefined
-              if (offer.hasNewOutput)
+              if (finished?.hasNewOutput)
                 queueMicrotask(() =>
                   this.scheduleGraphRunIfSyncRunCurrent(generation),
                 )

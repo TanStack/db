@@ -21,19 +21,16 @@ import {
   modelFacadePersistence,
   reachedFacadePersistence,
 } from './includes-facade-persistence-oracle.js'
-import type { FacadePersistencePlan } from './includes-facade-persistence-oracle.js'
 import {
   driveQueuedRootMembership,
   modelQueuedRootMembership,
   reachedQueuedRootMembership,
 } from './includes-queued-root-membership-oracle.js'
-import type { QueuedRootMembership } from './includes-queued-root-membership-oracle.js'
 import {
   driveRootLayoutPublication,
   modelRootLayoutPublication,
   reachedRootLayoutPublication,
 } from './includes-root-layout-publication-oracle.js'
-import type { RootLayoutDelivery } from './includes-root-layout-publication-oracle.js'
 import {
   driveFacadeWrapperCopy,
   modelFacadeWrapperCopy,
@@ -43,15 +40,18 @@ import {
   wrapperPublicationCases,
   wrapperSharedSignalCases,
 } from './includes-wrapper-copy-oracle.js'
-import type { FacadeWrapperCopyPlan } from './includes-wrapper-copy-oracle.js'
-import type { Collection } from '../../src/collection/index.js'
-import type { SyncAppliedReceipt, SyncConfig } from '../../src/types.js'
-import type { Observation, Verdict } from '../oracle-property.js'
 import {
   driveGraphPreparation,
   graphPreparationCases,
   modelGraphPreparation,
 } from './includes-graph-preparation-oracle.js'
+import type { FacadePersistencePlan } from './includes-facade-persistence-oracle.js'
+import type { QueuedRootMembership } from './includes-queued-root-membership-oracle.js'
+import type { RootLayoutDelivery } from './includes-root-layout-publication-oracle.js'
+import type { FacadeWrapperCopyPlan } from './includes-wrapper-copy-oracle.js'
+import type { Collection } from '../../src/collection/index.js'
+import type { SyncAppliedReceipt, SyncConfig } from '../../src/types.js'
+import type { Observation, Verdict } from '../oracle-property.js'
 import type { GraphPreparationCase } from './includes-graph-preparation-oracle.js'
 
 /**

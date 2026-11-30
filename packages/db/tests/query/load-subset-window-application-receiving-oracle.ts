@@ -604,7 +604,7 @@ export async function driveJoinedDemand(
   let stageAnswer = false
   let acquisitions = 0
   let signal: AbortSignal | undefined
-  let candidateRequested = false
+  const demand = { candidateRequested: false }
   let answerApplied = false
   const right = createCollection<{ id: number }>({
     getKey: (row) => row.id,
@@ -631,7 +631,7 @@ export async function driveJoinedDemand(
             const matchesCandidate =
               where !== undefined &&
               evaluateReferenceExpression(where, { id: candidate.id }) === true
-            candidateRequested =
+            demand.candidateRequested =
               matchesCandidate &&
               evaluateReferenceExpression(where, { id }) === false
             return gate.promise.then(async () => {
@@ -685,7 +685,7 @@ export async function driveJoinedDemand(
     const current = root.get(candidate.id)
     observe('joined demand', {
       sameLease:
-        candidateRequested &&
+        demand.candidateRequested &&
         acquisitions === 1 &&
         originalSignal === signal &&
         signal?.aborted === false,

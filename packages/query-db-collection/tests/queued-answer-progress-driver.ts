@@ -1,14 +1,14 @@
 import { QueryClient, hashKey } from '@tanstack/query-core'
 import {
   BTreeIndex,
+  LoadSubsetOperationAbortedError,
   createCollection,
   createLiveQueryCollection,
-  liveQueryCollectionOptions,
   eq,
-  isUndefined,
-  toArray,
   include,
-  LoadSubsetOperationAbortedError,
+  isUndefined,
+  liveQueryCollectionOptions,
+  toArray,
 } from '@tanstack/db'
 import { evaluateReferenceExpression } from '../../db/tests/reference-expression-oracle.js'
 import { D2 } from '../../db-ivm/src/d2.js'
@@ -39,7 +39,7 @@ type ResultRow = {
 }
 type Request = {
   atom: string
-  scope: number[]
+  scope: Array<number>
   pending: boolean
   signal: AbortSignal | undefined
   query: object
@@ -120,7 +120,7 @@ export async function driveQueuedAnswer(
   })
   const owners = new WeakMap<object, number>()
   let ownerCount = 0
-  const pending: Request[] = []
+  const pending: Array<Request> = []
   const queryIds = new WeakMap<object, number>()
   let nextQueryId = 0
   const queryId = (query: object) => {
@@ -159,7 +159,7 @@ export async function driveQueuedAnswer(
     string,
     {
       version: number
-      ids: number[]
+      ids: Array<number>
       query: object
       startCount: number
     }
@@ -267,6 +267,9 @@ export async function driveQueuedAnswer(
   })
   let windowSettled = false
   let queued = false
+  const isQueued = () => queued
+  const didWindowSettle = () => windowSettled
+  const didSiblingReportFailure = () => siblingFailureReported
   let queuedAttempt = 0
   let queuedRelease = 0
   let conflictObserved = false
@@ -294,7 +297,7 @@ export async function driveQueuedAnswer(
             true,
       )
       .map(({ id }) => id)
-  const exact = (ids: number[], scope: number[]) =>
+  const exact = (ids: Array<number>, scope: Array<number>) =>
     ids.length === scope.length && ids.every((id, index) => id === scope[index])
 
   function requestWindow(offset = 0, limit?: number) {
@@ -522,7 +525,7 @@ export async function driveQueuedAnswer(
           query.state.status === 'success' &&
           rowIds(query.state.data)?.length === 0 &&
           Array.isArray(query.queryKey.at(-1)) &&
-          exact(query.queryKey.at(-1) as number[], [pivot]) &&
+          exact(query.queryKey.at(-1) as Array<number>, [pivot]) &&
           answer?.query === query &&
           answer.version === 1 &&
           answer.ids.length === 0 &&
@@ -573,8 +576,7 @@ export async function driveQueuedAnswer(
     autoIndex: 'eager',
     defaultIndexType: BTreeIndex,
     queryFn: (context) => {
-      const options =
-        (context.meta?.loadSubsetOptions as LoadSubsetOptions | undefined) ?? {}
+      const options = context.meta?.loadSubsetOptions ?? {}
       if (
         options.orderBy !== undefined ||
         options.limit !== undefined ||
@@ -611,7 +613,7 @@ export async function driveQueuedAnswer(
       }
       if (!holding) return Promise.resolve(result())
       emit('held-fetch', { scope, key: context.queryKey })
-      return new Promise<Marker[]>((resolve, reject) => {
+      return new Promise<Array<Marker>>((resolve, reject) => {
         const request: Request = {
           atom,
           scope,
@@ -1156,7 +1158,7 @@ export async function driveQueuedAnswer(
     void reload.catch(() => {})
     await hostTurn()
     await releaseOrderedMarkerRequests()
-    if (!queued) enqueue('control')
+    if (!isQueued()) enqueue('control')
     await answer
     await reload
     for (let turn = 0; turn < 6; turn++) await hostTurn()
@@ -1309,7 +1311,7 @@ export async function driveQueuedAnswer(
       })
     }
     await releaseOrderedMarkerRequests()
-    if (!queued) enqueue(route === 'peer' ? 'peer-release' : 'control')
+    if (!isQueued()) enqueue(route === 'peer' ? 'peer-release' : 'control')
     await answerFinished
     if (terminalSource) {
       // Keep the marker provider held until the terminal verdict is visible.
@@ -1370,7 +1372,7 @@ export async function driveQueuedAnswer(
       return
     }
     if (siblingFails) {
-      for (let turn = 0; turn < 5 && !siblingFailureReported; turn++)
+      for (let turn = 0; turn < 5 && !didSiblingReportFailure(); turn++)
         await hostTurn()
       await hostTurn()
       emit('late-sibling-failure', {
@@ -1550,14 +1552,15 @@ export async function driveQueuedAnswer(
       }
     }
     if (repeatPause) {
-      for (let turn = 0; turn < 8 && !windowSettled; turn++) await hostTurn()
+      for (let turn = 0; turn < 8 && !didWindowSettle(); turn++)
+        await hostTurn()
       emit('window after repeated pause', {
         windowSettled,
         window: live.utils.getWindow(),
         live: payload(live.toArray),
         rawHasPivot: markers.has(pivot),
       })
-      if (!windowSettled) return
+      if (!didWindowSettle()) return
     }
     if (siblingReplay === 'abort-error') {
       for (

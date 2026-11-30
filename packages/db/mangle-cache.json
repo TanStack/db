@@ -482,5 +482,7 @@
   "writeIndex": "hP",
   "clearHold": "hQ",
   "editOrder": "hR",
-  "pauseGraph": "hS"
+  "pauseGraph": "hS",
+  "writeSyncedRow": "hT",
+  "hasFatalQueryError": "hU"
 }

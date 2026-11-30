@@ -3,13 +3,13 @@ import { compareKeysReversed } from '../utils/array-utils.js'
 import { BTree } from '../utils/btree.js'
 import { areSameValueZeroEqual, normalizeValue } from '../utils/comparison.js'
 import { codedMessage, devBuild } from '../error-message.js'
+import { MapDraft } from '../utils/map-draft.js'
 import {
   BaseIndex,
   builtInIndexResolverNames,
   warnRemovalFailure,
 } from './base-index.js'
 import type { IndexComparisonOptions, IndexOperation } from './base-index.js'
-import { MapDraft } from '../utils/map-draft.js'
 import type { MutableMap } from '../utils/map-draft.js'
 
 export type BTreeIndexOptions = IndexComparisonOptions
