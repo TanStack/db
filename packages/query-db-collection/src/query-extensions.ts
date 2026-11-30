@@ -1,5 +1,10 @@
 import { CancelledError, hashKey } from '@tanstack/query-core'
-import type { Query, QueryKey, QueryObserver } from '@tanstack/query-core'
+import type {
+  Query,
+  QueryKey,
+  QueryObserver,
+  QueryObserverResult,
+} from '@tanstack/query-core'
 import type {
   Collection,
   LoadSubsetOptions,
@@ -28,9 +33,12 @@ type AnyQuery = Query<any, any, any, any>
 type AnyObserver = QueryObserver<Array<any>, any, Array<any>, Array<any>, any>
 type SyncParams = Parameters<SyncConfig<any>[`sync`]>[0]
 type SyncMetadata = NonNullable<SyncParams[`metadata`]>
+type PersistedBaseline = Map<
+  string | number,
+  { value: any; owners: Set<string> }
+>
 
 export interface QueryExtensionsContext {
-  isEager: boolean
   isOnDemand: boolean
   metadata: SyncMetadata | undefined
   persistence: SyncPersistenceCapabilityV1 | null
@@ -39,21 +47,42 @@ export interface QueryExtensionsContext {
   observers: Map<string, AnyObserver>
   unsubscribes: Map<string, () => void>
   queryRefCounts: Map<string, number>
-  effectivePersistedGcTimes: Map<string, number>
-  fetchStartGenerations: Map<string, number>
-  hashToQueryKey: Map<string, QueryKey>
-  errorRevisions: Map<string, number>
-  fullSourceDependents: Map<string, number>
+  getPersistedGcTime: (key: QueryKey) => number | undefined
   fullSourceHash: string | undefined
+  baseKey: QueryKey
+  newObserver: (
+    key: QueryKey,
+    hash: string,
+    opts: LoadSubsetOptions,
+  ) => true | Promise<void>
+  recordRetention: (hash: string, entry: unknown) => void
+  validateQueryKeyPrefix: (key: QueryKey) => void
+  refetchAcquisition: (
+    observer: AnyObserver,
+    hash: string,
+    force: boolean,
+  ) => Promise<void>
+  waitForApplication: (observer: AnyObserver, hash: string) => Promise<void>
+  getResultApplicationSettlement: (hash: string) => true | Promise<void>
+  needsFreshResult: (query: AnyQuery) => boolean
+  hasAppliedFullSource: (
+    hash: string,
+    query: AnyQuery,
+    result: QueryObserverResult,
+  ) => boolean
+  devBuild: () => boolean
   queryToRows: Map<string, Set<string | number>>
   rowToQueries: Map<string | number, Set<string>>
   retainedQueriesPendingRevalidation: Set<string>
   directWriteKeyGenerations: Map<string | number, number>
   unownedDirectWritePositions: Map<string | number, number>
   acceptedRowPositions: Map<string | number, number>
-  persistedRetentionTimers: Map<string, ReturnType<typeof setTimeout>>
   acquisitionRefetches: Map<string, number>
   getQuery: (observer: AnyObserver) => AnyQuery
+  retireObserver: (
+    hash: string,
+    getRetiredQuery: () => AnyQuery | undefined,
+  ) => void
   addRowOwners: (rowKey: string | number, owners: Set<string>) => void
   removeRowOwner: (rowKey: string | number, hashedQueryKey: string) => boolean
   getOwnersFromMetadata: (
@@ -85,7 +114,6 @@ export interface QueryExtensionsContext {
     genKey: (opts: LoadSubsetOptions) => QueryKey
     unsubPending: (hash: string) => void
     invalidateApp: (hash: string) => void
-    recovered: (hash: string) => void
     cleanupOne: (hash: string) => void
     unsubAll: () => void
     subOne: (observer: AnyObserver, hash: string) => void
@@ -97,6 +125,84 @@ function isStoredLoadSubsetOptions(value: unknown): value is LoadSubsetOptions {
 }
 
 export function createQueryExtensions(c: QueryExtensionsContext) {
+  // Keep an existing demand on its full-source observer until its last release.
+  const fullSourceDependents = new Map<string, number>()
+  const sharesFullSource = (
+    options: LoadSubsetOptions,
+    requestedHash: string,
+    retainedRequestedEntry: unknown,
+  ) => {
+    const fullHash = c.fullSourceHash
+    const fullObserver =
+      fullHash === undefined ? undefined : c.observers.get(fullHash)
+    const hasDependent = fullSourceDependents.has(requestedHash)
+    if (hasDependent && fullObserver === undefined) {
+      throw new Error(
+        c.devBuild() && process.env.NODE_ENV !== `production`
+          ? `A full-source dependent lost its Query observer`
+          : `MissingQueryObserver`,
+      )
+    }
+    if (options.refetch || fullHash === undefined || fullHash === requestedHash)
+      return false
+    // A refetch can create an exact observer without transferring existing
+    // acquisitions away from the full-source observer.
+    if (hasDependent) return true
+    if (
+      fullObserver === undefined ||
+      c.parseRetention(retainedRequestedEntry, requestedHash) !== undefined ||
+      c.observers.has(requestedHash) ||
+      (c.queryRefCounts.get(fullHash) ?? 0) <= 0
+    ) {
+      return false
+    }
+    const query = fullObserver.getCurrentQuery()
+    const result = fullObserver.getCurrentResult()
+    return (
+      result.isSuccess &&
+      query.state.fetchStatus === `idle` &&
+      c.hasAppliedFullSource(fullHash, query, result)
+    )
+  }
+
+  const acquireSubset = (options: LoadSubsetOptions): true | Promise<void> => {
+    const requestedKey = c.hooks.genKey(options)
+    const requestedHash = hashKey(requestedKey)
+    const retained = c.metadata?.collection.get(
+      `${QUERY_COLLECTION_GC_PREFIX}${requestedHash}`,
+    )
+    const shares = sharesFullSource(options, requestedHash, retained)
+    const key = shares ? c.baseKey : requestedKey
+    const hash = shares ? c.fullSourceHash! : requestedHash
+    c.recordRetention(
+      hash,
+      shares
+        ? c.metadata?.collection.get(`${QUERY_COLLECTION_GC_PREFIX}${hash}`)
+        : retained,
+    )
+    const observer = c.observers.get(hash)
+    if (!observer) return c.newObserver(key, hash, options)
+
+    c.validateQueryKeyPrefix(key)
+    c.queryRefCounts.set(hash, (c.queryRefCounts.get(hash) || 0) + 1)
+    if (shares) {
+      fullSourceDependents.set(
+        requestedHash,
+        (fullSourceDependents.get(requestedHash) ?? 0) + 1,
+      )
+    }
+
+    const result = observer.getCurrentResult()
+    const force = options.refetch === true
+    if (force || c.needsFreshResult(c.getQuery(observer)))
+      return c.refetchAcquisition(observer, hash, force)
+    if (result.isSuccess && !c.collection.deferDataRefresh)
+      return c.getResultApplicationSettlement(hash)
+    if (result.isError && !result.isFetching)
+      return Promise.reject(result.error)
+    return c.waitForApplication(observer, hash)
+  }
+
   let maintenance: Promise<void> = Promise.resolve()
   const orderedPageResults = new WeakMap<
     AnyQuery,
@@ -108,6 +214,11 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
       last: { value: unknown } | undefined
     }
   >()
+  const effectivePersistedGcTimes = new Map<string, number>()
+  const persistedRetentionTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >()
   let invalidationTimer: ReturnType<typeof setTimeout> | undefined
 
   const runMaintenance = (task: () => Promise<void>) => {
@@ -115,20 +226,23 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     return maintenance
   }
 
+  const clearRetentionTimers = () => {
+    persistedRetentionTimers.forEach((timer) => clearTimeout(timer))
+    persistedRetentionTimers.clear()
+  }
+
   const cancelExpiry = (hashedQueryKey: string) => {
-    const timer = c.persistedRetentionTimers.get(hashedQueryKey)
+    const timer = persistedRetentionTimers.get(hashedQueryKey)
     if (timer) {
       clearTimeout(timer)
-      c.persistedRetentionTimers.delete(hashedQueryKey)
+      persistedRetentionTimers.delete(hashedQueryKey)
     }
   }
 
   const loadBaseline = async (
     hashedQueryKey: string,
     incomingItemsAreEmpty = false,
-  ): Promise<
-    Map<string | number, { value: any; owners: Set<string> }>
-  > => {
+  ): Promise<Map<string | number, { value: any; owners: Set<string> }>> => {
     const [recoveryEpoch] = c.getRecoveryState()
     const knownRows = c.queryToRows.get(hashedQueryKey)
     if (
@@ -188,6 +302,25 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     return baseline
   }
 
+  const reconcileResult = async (
+    hash: string,
+    empty: boolean,
+    prepare: () => {
+      apply: (baseline: PersistedBaseline | undefined) => true | Promise<void>
+      record: () => void
+    },
+  ) => {
+    let baseline: PersistedBaseline | undefined
+    // Eager restore already owns the complete row read and its key evidence.
+    // Await its acceptance before diffing rather than scanning it again.
+    if (!c.isOnDemand && !c.retainedQueriesPendingRevalidation.has(hash))
+      await c.persistence?.hydrateBaseline()
+    else baseline = await loadBaseline(hash, empty)
+    const { apply, record } = prepare()
+    await apply(baseline)
+    record()
+  }
+
   const cleanupPlaceholder = async (hashedQueryKey: string) => {
     if (!c.metadata) return
     const [recoveryEpoch] = c.getRecoveryState()
@@ -214,7 +347,7 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     cancelExpiry(entry.queryHash)
     const delay = Math.max(0, entry.expiresAt - Date.now())
     const timer = setTimeout(() => {
-      c.persistedRetentionTimers.delete(entry.queryHash)
+      persistedRetentionTimers.delete(entry.queryHash)
       void runMaintenance(async () => {
         const currentEntry = c.metadata?.collection.get(
           `${QUERY_COLLECTION_GC_PREFIX}${entry.queryHash}`,
@@ -225,7 +358,7 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
         await cleanupPlaceholder(entry.queryHash)
       })
     }, delay)
-    c.persistedRetentionTimers.set(entry.queryHash, timer)
+    persistedRetentionTimers.set(entry.queryHash, timer)
   }
 
   const consumeStartupRetention = async () => {
@@ -306,7 +439,8 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     cachedRemoteFetchStart: number,
     previouslyOwnedRows: Set<string | number>,
   ) => {
-    const scope = c.observers.get(hashedQueryKey)?.options.meta?.loadSubsetOptions
+    const scope =
+      c.observers.get(hashedQueryKey)?.options.meta?.loadSubsetOptions
     if (
       !isStoredLoadSubsetOptions(scope) ||
       scope.limit !== undefined ||
@@ -340,7 +474,7 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     const refcount = c.queryRefCounts.get(hashedQueryKey) || 0
     const observer = c.observers.get(hashedQueryKey)
     const effectivePersistedGcTime =
-      c.effectivePersistedGcTimes.get(hashedQueryKey)
+      effectivePersistedGcTimes.get(hashedQueryKey)
 
     if (refcount <= 0) {
       c.unsubscribes.get(hashedQueryKey)?.()
@@ -382,12 +516,7 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
       }
       c.unsubscribes.get(hashedQueryKey)?.()
       c.unsubscribes.delete(hashedQueryKey)
-      c.observers.delete(hashedQueryKey)
-      c.hooks.recovered(hashedQueryKey)
-      if (observer?.getCurrentQuery().state.fetchStatus !== `fetching`)
-        c.fetchStartGenerations.delete(hashedQueryKey)
-      c.hashToQueryKey.delete(hashedQueryKey)
-      c.errorRevisions.delete(hashedQueryKey)
+      c.retireObserver(hashedQueryKey, () => observer?.getCurrentQuery())
       c.queryRefCounts.set(hashedQueryKey, 0)
       return
     }
@@ -398,10 +527,10 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     const requestedHash = hashKey(c.hooks.genKey(options))
     const dependentCount = options.refetch
       ? undefined
-      : c.fullSourceDependents.get(requestedHash)
+      : fullSourceDependents.get(requestedHash)
     if (dependentCount !== undefined) {
-      if (dependentCount === 1) c.fullSourceDependents.delete(requestedHash)
-      else c.fullSourceDependents.set(requestedHash, dependentCount - 1)
+      if (dependentCount === 1) fullSourceDependents.delete(requestedHash)
+      else fullSourceDependents.set(requestedHash, dependentCount - 1)
     }
     const hashedQueryKey =
       dependentCount === undefined ? requestedHash : c.fullSourceHash!
@@ -436,8 +565,7 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     c.directWriteKeyGenerations.clear()
     c.unownedDirectWritePositions.clear()
     c.acceptedRowPositions.clear()
-    c.persistedRetentionTimers.forEach((timer) => clearTimeout(timer))
-    c.persistedRetentionTimers.clear()
+    clearRetentionTimers()
     c.finishRecovery()
     c.observers.forEach((observer, hashedQueryKey) => {
       if ((c.queryRefCounts.get(hashedQueryKey) ?? 0) > 0) {
@@ -447,16 +575,30 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
   }
 
   return {
+    acquireSubset,
+    hasFullSourceDependents(hash: string) {
+      return hash === c.fullSourceHash && fullSourceDependents.size > 0
+    },
+    recordGcTime(hash: string, key: QueryKey) {
+      const duration = c.getPersistedGcTime(key)
+      if (duration === undefined) effectivePersistedGcTimes.delete(hash)
+      else effectivePersistedGcTimes.set(hash, duration)
+    },
+    forgetGcTime(hash: string) {
+      effectivePersistedGcTimes.delete(hash)
+    },
     runMaintenance,
     cancelExpiry,
-    loadBaseline,
+    clearRetentionTimers,
+    reconcileResult,
     consumeStartupRetention,
     recordOrderedPage,
     collectScopedDirectRows,
     cleanupIfIdle,
     unloadSubset,
     restartAfterScopedRecovery,
-    clearTimers() {
+    clearOnDemandState() {
+      fullSourceDependents.clear()
       clearTimeout(invalidationTimer)
       invalidationTimer = undefined
     },

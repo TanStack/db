@@ -1733,3 +1733,256 @@ oracleProperty({
   check: (_h, trace, expected) =>
     checkCuts(trace, expected, 'public result settlement'),
 })
+
+/**
+ * A refetch during persisted eager startup owes the same application boundary
+ * as a refetch in an installed sync run. The first provider request can already
+ * be running. Joining it preserves that request, and a later physical fetch
+ * can supersede its still-unapplied result. A mutation handler waits for the
+ * provider only, so it can finish while runtime delivery is held.
+ *
+ * Enumerate each schedule with memory persistence and real SQLite. The module
+ * gate controls installation while the provider and SQLite run normally. Capture
+ * the exact promise outcome and base rows inside each refetch's settlement
+ * callback, before awaiting preload or releasing any other operation.
+ */
+const startupRefetchModes = [
+  'manual',
+  'select refusal',
+  'join first fetch',
+  'superseded',
+  'cleanup',
+  'handler',
+] as const
+
+type StartupRefetchHistory = {
+  mode: (typeof startupRefetchModes)[number]
+  storage: 'fake' | 'sqlite'
+  throwOnError: boolean
+}
+
+function startupRefetchModel({ mode, throwOnError }: StartupRefetchHistory) {
+  const applied =
+    mode !== 'select refusal' && mode !== 'handler' && mode !== 'cleanup'
+  const result =
+    mode === 'select refusal'
+      ? {
+          outcome: throwOnError ? 'select error' : 'fulfilled',
+          ids: [],
+          selectionObserved: true,
+        }
+      : mode === 'cleanup'
+        ? { outcome: 'AbortError', ids: [], beforeRuntime: true }
+        : {
+            outcome: 'fulfilled',
+            ids: applied ? [mode === 'superseded' ? 'second' : 'first'] : [],
+            ...(mode === 'handler' ? { beforeRuntime: true } : {}),
+          }
+  return [
+    fact('reach', mode),
+    fact(
+      'settlements',
+      mode === 'superseded'
+        ? [{ outcome: 'AbortError', stalePublished: false }, result]
+        : [result],
+    ),
+    fact('provider calls', mode === 'superseded' ? 2 : 1),
+    fact(
+      'final rows',
+      mode === 'select refusal' || mode === 'cleanup'
+        ? []
+        : [mode === 'superseded' ? 'second' : 'first'],
+    ),
+  ]
+}
+
+async function driveStartupRefetch(
+  { mode, storage: kind, throwOnError }: StartupRefetchHistory,
+  observe: RecordFact,
+) {
+  vi.resetModules()
+  const { queryCollectionOptions: coldOptions } =
+    await import('../src/query.js')
+  const { createCollection: makeCollection } = await import('@tanstack/db')
+  const { createStorage } = await import('./persisted-direct-write-support.js')
+  const { persistedCollectionOptions } =
+    await import('../../db-sqlite-persistence-core/src/index.js')
+  const moduleRequested = createDeferred<void>()
+  const deliverModule = createDeferred<void>()
+  vi.doMock('../src/query-sync', async (importOriginal) => {
+    moduleRequested.resolve()
+    await deliverModule.promise
+    return importOriginal()
+  })
+
+  const first = [{ id: 'first', value: 1 }]
+  const second = [{ id: 'second', value: 2 }]
+  const firstReply = createDeferred<typeof first>()
+  const secondReply = createDeferred<typeof second>()
+  const queryClient = createQueryClient()
+  const queryKey = ['cold-refetch', mode]
+  const queryFn = vi
+    .fn<() => Promise<typeof first>>()
+    .mockReturnValueOnce(firstReply.promise)
+    .mockReturnValueOnce(secondReply.promise)
+  const selectError = new Error('select refused the first provider response')
+  const select = vi.fn((response: typeof first) => {
+    if (mode === 'select refusal') throw selectError
+    return response
+  })
+  const id = 'cold-refetch'
+  const storage = createStorage(kind, [], id)
+  const entered = createDeferred<void>()
+  const handlerResult = createDeferred<unknown>()
+  const options = coldOptions({
+    id,
+    queryClient,
+    queryKey,
+    queryFn,
+    enabled: mode === 'join first fetch',
+    select,
+    getKey: (row) => row.id,
+    onInsert: async ({ collection }) => {
+      handlerResult.resolve(
+        await snapshot(collection.utils.refetch({ throwOnError })),
+      )
+    },
+  })
+  const collection = makeCollection(
+    persistedCollectionOptions({
+      ...options,
+      persistence: storage.persistence,
+      sync: {
+        ...options.sync,
+        sync(params) {
+          const configured = options.sync.sync(params)
+          entered.resolve()
+          return configured
+        },
+      },
+    }),
+  )
+  let moduleDelivered = false
+  const snapshot = (
+    call: ReturnType<typeof collection.utils.refetch>,
+    canBeSuperseded = false,
+  ) => {
+    const atSettlement = (outcome: string | undefined) => ({
+      outcome,
+      ...(canBeSuperseded
+        ? { stalePublished: collection.base.has(first[0]!.id) }
+        : { ids: [...collection.base.keys()] }),
+      ...(mode === 'handler' || mode === 'cleanup'
+        ? { beforeRuntime: !moduleDelivered }
+        : {}),
+      ...(mode === 'select refusal'
+        ? { selectionObserved: select.mock.calls.length > 0 }
+        : {}),
+    })
+    return call.then(
+      ([result]) =>
+        atSettlement(
+          result?.isError
+            ? 'error result'
+            : result?.isSuccess
+              ? 'fulfilled'
+              : 'missing result',
+        ),
+      (error: unknown) =>
+        atSettlement(
+          error === selectError
+            ? 'select error'
+            : diagnosticField(error, 'name'),
+        ),
+    )
+  }
+
+  try {
+    const preload = settle(collection.preload())
+    await entered.promise
+    await moduleRequested.promise
+    const mutation =
+      mode === 'handler' ? collection.insert(first[0]!) : undefined
+    const mutationSettled =
+      mutation && settle<unknown>(mutation.when('settled'))
+    const refetches = [
+      mutation
+        ? handlerResult.promise
+        : snapshot(
+            collection.utils.refetch({ throwOnError }),
+            mode === 'superseded',
+          ),
+    ]
+    firstReply.resolve(first)
+    if (!(await boundary(() => queryClient.getQueryData(queryKey) === first))) {
+      throw new Error('first provider result did not reach Query cache')
+    }
+    if (mode === 'superseded') {
+      refetches.push(snapshot(collection.utils.refetch({ throwOnError })))
+      secondReply.resolve(second)
+      if (
+        !(await boundary(
+          () =>
+            queryClient.getQueryData<typeof second>(queryKey)?.[0]?.id ===
+            'second',
+        ))
+      ) {
+        throw new Error('second provider result did not reach Query cache')
+      }
+    }
+    // Finish the fetch's synchronous notifications and queued promise jobs
+    // without giving the adapter its result handlers yet.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    if (mode === 'cleanup') {
+      await collection.cleanup()
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    }
+    moduleDelivered = true
+    deliverModule.resolve()
+    observe('reach', mode)
+    observe('settlements', await Promise.all(refetches))
+    await mutationSettled
+    await preload
+    observe('provider calls', queryFn.mock.calls.length)
+    observe('final rows', [...collection.base.keys()])
+  } finally {
+    deliverModule.resolve()
+    firstReply.resolve(first)
+    secondReply.resolve(second)
+    vi.doUnmock('../src/query-sync')
+    try {
+      await collection.cleanup()
+    } finally {
+      queryClient.clear()
+      await storage.close()
+    }
+  }
+}
+
+oracleProperty({
+  id: 'query-db.ownership.cold-refetch',
+  law: {
+    statement:
+      'Cold refetches settle after their own application, except inside mutation handlers.',
+    authority:
+      'docs/collections/query-collection.md#explicit-refetch-inside-a-handler',
+    limits:
+      'Held eager runtime import, one Query, memory or Node SQLite persistence, controlled fetches and six startup schedules.',
+  },
+  owns: ['src/query.ts#queryCollectionOptions'],
+  histories: {
+    enumerated: (['fake', 'sqlite'] as const).flatMap((storage) =>
+      startupRefetchModes.flatMap((mode): Array<StartupRefetchHistory> => [
+        { mode, storage, throwOnError: true },
+        ...(mode === 'select refusal'
+          ? [{ mode, storage, throwOnError: false }]
+          : []),
+      ]),
+    ),
+    states: startupRefetchModes,
+  },
+  model: startupRefetchModel,
+  driver: driveStartupRefetch,
+  check: (_history, trace, expected) =>
+    checkCuts(trace, expected, 'cold refetch settlement'),
+})

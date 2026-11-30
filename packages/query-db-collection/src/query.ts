@@ -27,8 +27,9 @@ import {
 } from './errors'
 import { createWriteUtils } from './manual-sync'
 import { runCleanupWithLocalTeardown } from './cleanup'
+import { startQuerySync as startEagerSync } from './query-eager-sync'
 import type { UpdateCacheData } from './manual-sync'
-import type * as QueryExtensionsNS from './query-extensions'
+import type * as AdvancedSync from './query-sync'
 import type {
   BaseCollectionConfig,
   ChangeMessage,
@@ -38,11 +39,14 @@ import type {
   LoadSubsetOptions,
   SyncAppliedReceipt,
   SyncConfig,
+  SyncConfigRes,
+  SyncPersistenceCapabilityV1,
   UpdateMutationFnParams,
 } from '@tanstack/db'
 import type {
   FetchStatus,
   Query,
+  QueryCache,
   QueryClient,
   QueryFunctionContext,
   QueryKey,
@@ -70,15 +74,14 @@ type InferSchemaInput<T> = T extends StandardSchemaV1
 
 type TQueryKeyBuilder<TQueryKey> = (opts: LoadSubsetOptions) => TQueryKey
 
-type QueryExtensionsModule = typeof QueryExtensionsNS
-let cachedExtensions: QueryExtensionsModule | undefined
-let loadingExtensions: Promise<QueryExtensionsModule> | undefined
+type AdvancedSyncModule = typeof AdvancedSync
+let cachedAdvancedSync: AdvancedSyncModule | undefined
+let advancedSync: Promise<AdvancedSyncModule> | undefined
 
-function loadQueryExtensions(): Promise<QueryExtensionsModule> {
-  if (cachedExtensions) return Promise.resolve(cachedExtensions)
-  return (loadingExtensions ??= import(`./query-extensions`).then((mod) => {
-    cachedExtensions = mod
-    return mod
+function loadAdvancedSync() {
+  return (advancedSync ??= import('./query-sync').then((module) => {
+    cachedAdvancedSync = module
+    return module
   }))
 }
 
@@ -395,9 +398,17 @@ interface QueryCollectionState {
 
 const QUERY_COLLECTION_GC_PREFIX = `queryCollection:gc:`
 
-type AnyQuery = Query<any, any, any, any>
+export type AnyQuery = Query<any, any, any, any>
 
-let nextQueryCollectionAuthorityPosition = 0
+export type ExceptionalResultSettlement =
+  | {
+      type: `pending`
+      promise: Promise<QueryObserverResult<unknown, unknown>>
+      reject: (error: unknown) => void
+    }
+  | { type: `rejected`; error: unknown }
+
+const nextQueryCollectionAuthorityPosition = [0] as [number]
 const queryCollectionFetchActionStarts = new WeakMap<object, number>()
 const queryCollectionCurrentFetchStarts = new WeakMap<AnyQuery, number>()
 const queryCollectionSuccessfulFetchStarts = new WeakMap<AnyQuery, number>()
@@ -710,6 +721,15 @@ export function queryCollectionOptions(
 > & {
   utils: QueryCollectionUtils
 } {
+  return createQueryRuntime(config).options
+}
+
+function createQueryRuntime(
+  config: QueryCollectionConfig<
+    Record<string, unknown>,
+    (context: QueryFunctionContext<any>) => any
+  >,
+) {
   const {
     queryKey,
     queryFn,
@@ -741,7 +761,7 @@ export function queryCollectionOptions(
   const isEager = syncMode === `eager`
   const isOnDemand = syncMode === `on-demand`
   if (isOnDemand) {
-    void loadQueryExtensions()
+    void loadAdvancedSync()
   }
 
   if (
@@ -751,27 +771,12 @@ export function queryCollectionOptions(
     throw new InitialDataInOnDemandModeError()
   }
 
-  const initialDataObserverOptions =
-    isEager
-      ? {
-          ...(initialData !== undefined && { initialData }),
-          ...(initialDataUpdatedAt !== undefined && {
-            initialDataUpdatedAt,
-          }),
-          // Placeholder data is observer-local UI state in TanStack Query. It
-          // must not be exposed as collection-wide normalized rows, including
-          // when supplied through QueryClient defaults.
-          placeholderData: undefined,
-        }
-      : {
-          // A collection-wide initializer cannot establish membership for
-          // arbitrary on-demand subsets. A defined initializer is needed to
-          // override a QueryClient default because Query Core can apply
-          // defaults again while constructing each Query.
-          initialData: () => undefined,
-          initialDataUpdatedAt: undefined,
-          placeholderData: undefined,
-        }
+  const initialDataObserverOptions = {
+    ...(initialData !== undefined && { initialData }),
+    ...(initialDataUpdatedAt !== undefined && { initialDataUpdatedAt }),
+    // Observer-local placeholder data never becomes a Collection snapshot.
+    placeholderData: undefined,
+  }
 
   // Compute the base query key once for cache lookups.
   // All derived keys (from on-demand predicates or function-based queryKey) must
@@ -780,11 +785,6 @@ export function queryCollectionOptions(
     typeof queryKey === `function`
       ? (queryKey({}) as unknown as QueryKey)
       : (queryKey as unknown as QueryKey)
-  const fullSourceKey =
-    isOnDemand && typeof queryKey !== `function`
-      ? baseKey
-      : undefined
-  const fullSourceHash = fullSourceKey && hashKey(fullSourceKey)
 
   /**
    * Validates that a derived query key extends the base key prefix.
@@ -835,14 +835,17 @@ export function queryCollectionOptions(
     QueryObserver<Array<any>, any, Array<any>, Array<any>, any>
   >()
   const state: QueryCollectionState = { observers }
-  const getQueryCache = () => queryClient.getQueryCache()
+  const getQueryCache = (): QueryCache => queryClient.getQueryCache()
+  const findCachedQuery = (queryKey: QueryKey): AnyQuery | undefined =>
+    getQueryCache().find({ queryKey, exact: true })
   const getQuery = (
     observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
-  ) => observer.getCurrentQuery()
+  ): AnyQuery => observer.getCurrentQuery()
   const getResult = (
     observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
-  ) => observer.getCurrentResult()
+  ): QueryObserverResult<Array<any>, any> => observer.getCurrentResult()
   let activeMutationHandlerCount = 0
+  let eagerStartup: Promise<SyncConfigRes | void> | undefined
 
   // Query Cache fetch actions give each request a stable identity. Observer
   // results and their exact Collection applications are attached to that
@@ -863,18 +866,18 @@ export function queryCollectionOptions(
   // Query-cache ownership is scoped to this sync run and keyed by the
   // actual Query object. Weak membership survives subset unload without
   // retaining entries after Query Core garbage-collects them.
-  let ownedCacheQueries = new WeakSet<AnyQuery>()
+  const ownedCacheQueries = [new WeakSet<AnyQuery>()] as [WeakSet<AnyQuery>]
   const cacheOwnerToken = {}
-  let trackedCacheQueries: Set<AnyQuery>
+  const trackedCacheQueries: [Set<AnyQuery>] = [new Set<AnyQuery>()]
   const logicalHashesByQuery = new WeakMap<AnyQuery, Set<string>>()
 
   // A rotated persisted cache generation requires a successful fetch that
   // started after rotation. Direct writes have no such fetch requirement.
-  let requiredCacheGenerationFetchStart: number | undefined
-  let scopedRecoveryEpoch = 0
-  let scopedRecoveryPending = false
+  const requiredCacheGenerationFetchStart: [number | undefined] = [void 0]
+  const scopedRecoveryEpoch = [0] as [number]
+  const scopedRecoveryPending = [false] as [boolean]
   const trackCacheQuery = (query: AnyQuery, logicalHash?: string): void => {
-    trackedCacheQueries.add(query)
+    trackedCacheQueries[0].add(query)
     if (logicalHash !== undefined) {
       const hashes = logicalHashesByQuery.get(query) ?? new Set<string>()
       hashes.add(logicalHash)
@@ -883,7 +886,7 @@ export function queryCollectionOptions(
   }
 
   const trackOwnedCacheQuery = (query: AnyQuery, logicalHash: string): void => {
-    ownedCacheQueries.add(query)
+    ownedCacheQueries[0].add(query)
     trackCacheQuery(query, logicalHash)
     const owners = queryCollectionCacheOwners.get(query) ?? new Set<object>()
     owners.add(cacheOwnerToken)
@@ -974,9 +977,9 @@ export function queryCollectionOptions(
   }
 
   const hasCurrentCacheGenerationFetch = (query: AnyQuery): boolean =>
-    requiredCacheGenerationFetchStart === undefined ||
+    requiredCacheGenerationFetchStart[0] === undefined ||
     (queryCollectionSuccessfulFetchStarts.get(query) ?? 0) >
-      requiredCacheGenerationFetchStart
+      requiredCacheGenerationFetchStart[0]
 
   // hashedQueryKey → queryKey
   const hashToQueryKey = new Map<string, QueryKey>()
@@ -1001,14 +1004,14 @@ export function queryCollectionOptions(
   const pendingReadyUnsubscribes = new Map<string, Set<() => void>>()
   // A fetch that started before a direct write returns older server data.
   // Compare their positions when the fetched result is applied.
-  let directWriteGeneration = 0
+  const directWriteGeneration = [0] as [number]
   // Only live rows with no subset owner need a position after acceptance.
   // A later cached result can then be compared with that row's last write,
   // without retaining positions for every key ever written.
   const unownedDirectWritePositions = new Map<string | number, number>()
   // The accepted value of a live key keeps the position of its latest source.
   const acceptedRowPositions = new Map<string | number, number>()
-  let latestAcceptedRowPosition = 0
+  const latestAcceptedRowPosition = [0] as [number]
   const awaitingFetchSuccessNotification = new WeakSet<object>()
   const awaitingFetchSuccessVersions = new WeakMap<AnyQuery, number>()
   const fetchStartGenerations = new Map<string, number>()
@@ -1021,7 +1024,7 @@ export function queryCollectionOptions(
       fetchStartGenerations.get(hashedQueryKey)
     if (
       query.state.fetchStatus === `fetching` &&
-      (fetchStart ?? directWriteGeneration) < directWriteGeneration
+      (fetchStart ?? directWriteGeneration[0]) < directWriteGeneration[0]
     ) {
       // Query Core otherwise reuses an empty-cache request from before the write.
       void query.cancel({ silent: true })
@@ -1032,14 +1035,14 @@ export function queryCollectionOptions(
   const directWriteKeyGenerations = new Map<string | number, number>()
   // Direct writes that wait for earlier commits. A result that arrives
   // meanwhile is handled after them.
-  let pendingDirectWrites: Promise<void> | undefined
+  const pendingDirectWrites: [Promise<void> | undefined] = [void 0]
   // True while a direct write puts its accepted rows into the cache.
-  let writingDirectCache = false
+  const writingDirectCache = [false] as [boolean]
   // A derived select can leave an older cache envelope untouched. Its current
   // successful result must not be replayed after a direct write.
   const unpatchedCacheVersions = new WeakMap<AnyQuery, number>()
   // Results deferred behind direct writes that have not applied yet.
-  let deferredResults = 0
+  const deferredResults = [0] as [number]
 
   // queryKey → reference count (how many loadSubset calls are active)
   // Reference counting for QueryObserver lifecycle management
@@ -1057,29 +1060,29 @@ export function queryCollectionOptions(
   // 2. Uses existing machinery (queryToRows map) to find rows that query loaded
   // 3. Decrements refcount and GCs rows where count reaches 0
   const queryRefCounts = new Map<string, number>()
-  // A completed full-source Query can own narrower demands without a second
-  // transport. Pin each demand to its chosen Query until its final release.
-  const fullSourceDependents = new Map<string, number>()
 
   // Eager startup holds one reference until cleanup. Cache removal detaches
   // observation, not that ownership or its rows.
-  let ensureEagerSubscription = () => {}
-  let applyRefetchResultWhenUnsubscribed = (
-    _hashedQueryKey: string,
-    _result: QueryObserverResult<any, any>,
-  ): boolean => false
+  const ensureEagerSubscription: [() => void] = [() => {}]
+  const applyRefetchResultWhenUnsubscribed: [
+    (hash: string, result: QueryObserverResult<any, any>) => boolean,
+  ] = [
+    (
+      _hashedQueryKey: string,
+      _result: QueryObserverResult<any, any>,
+    ): boolean => false,
+  ]
 
-  type ExceptionalResultSettlement =
-    | {
-        type: `pending`
-        promise: Promise<QueryObserverResult<unknown, unknown>>
-        reject: (error: unknown) => void
-      }
-    | { type: `rejected`; error: unknown }
-  let getExceptionalResultSettlement = (
-    _result: QueryObserverResult<unknown, unknown>,
-  ): ExceptionalResultSettlement | undefined => undefined
-  let activeSyncSession: object | undefined
+  const getExceptionalResultSettlement: [
+    (
+      result: QueryObserverResult<unknown, unknown>,
+    ) => ExceptionalResultSettlement | undefined,
+  ] = [
+    (
+      _result: QueryObserverResult<unknown, unknown>,
+    ): ExceptionalResultSettlement | undefined => undefined,
+  ]
+  const activeSyncSession: [object | undefined] = [void 0]
 
   const addRowOwner = (rowKey: string | number, hashedQueryKey: string) => {
     const owners = rowToQueries.get(rowKey) || new Set<string>()
@@ -1090,20 +1093,6 @@ export function queryCollectionOptions(
       queryToRows.get(hashedQueryKey) || new Set<string | number>()
     ownedRows.add(rowKey)
     queryToRows.set(hashedQueryKey, ownedRows)
-  }
-
-  const addRowOwners = (rowKey: string | number, owners: Set<string>) => {
-    if (owners.size === 0) {
-      rowToQueries.delete(rowKey)
-      return
-    }
-
-    rowToQueries.set(rowKey, new Set(owners))
-    owners.forEach((owner) => {
-      const ownedRows = queryToRows.get(owner) || new Set<string | number>()
-      ownedRows.add(rowKey)
-      queryToRows.set(owner, ownedRows)
-    })
   }
 
   const removeRowOwner = (rowKey: string | number, hashedQueryKey: string) => {
@@ -1136,2516 +1125,6 @@ export function queryCollectionOptions(
     return nextOwnersByRow
   }
 
-  const internalSync: SyncConfig<any>[`sync`] = (params) => {
-    const syncSession = {}
-    activeSyncSession = syncSession
-    pendingResultApplications.clear()
-    requiredCacheGenerationFetchStart = undefined
-    scopedRecoveryPending = false
-    // Rebuild on every start so caches created while sync was stopped are owned.
-    trackedCacheQueries = new Set(
-      getQueryCache().findAll({ queryKey: baseKey }),
-    )
-    for (const query of trackedCacheQueries) {
-      if (query.state.fetchStatus === `fetching`) {
-        fetchStartGenerations.set(
-          hashKey(query.queryKey),
-          queryCollectionCurrentFetchStarts.get(query) ??
-            fetchStartGenerations.get(hashKey(query.queryKey)) ??
-            directWriteGeneration,
-        )
-      }
-    }
-    const {
-      begin,
-      write,
-      commit,
-      markReady,
-      fail,
-      reportError,
-      reportHealthy,
-      invalidateLoadedSubsets,
-      collection,
-      metadata,
-    } = params
-
-    // Readiness of this sync run. A reload calls `sync` again while the
-    // Collection still shows the previous run's status, so status cannot say
-    // whether this run has reached its first ready.
-    let runReady = false
-    let runFailed = false
-    const readyRun = () => {
-      if (runReady || runFailed) return
-      runReady = true
-      markReady()
-    }
-    // A failure before this run's first ready fails its load; after it, a
-    // failureReason, since TanStack Query fetches again. Core ignores a later
-    // fail() in the same run; `runFailed` keeps a failed run from becoming
-    // ready.
-    const failBeforeReady = (error: unknown): boolean => {
-      if (runReady) return false
-      runFailed = true
-      fail(error)
-      return true
-    }
-
-    // Each running `refetch: true` acquisition on a Query hash.
-    const acquisitionRefetches = new Map<string, number>()
-    let ext: ReturnType<QueryExtensionsModule[`createQueryExtensions`]> | undefined
-    const persistence =
-      metadata === undefined
-        ? null
-        : validateSyncPersistenceCapability(metadata.persistence)
-    if (persistence?.startupCacheGenerationRotated === true) {
-      requiredCacheGenerationFetchStart = nextQueryCollectionAuthorityPosition
-      for (const query of trackedCacheQueries) {
-        if (
-          query.state.fetchStatus !== `idle` &&
-          queryCollectionCurrentFetchStarts.get(query) === undefined
-        ) {
-          // This Query fetch began before our cache listener existed. It
-          // cannot establish the replacement persisted cache generation.
-          queryCollectionCurrentFetchStarts.set(
-            query,
-            requiredCacheGenerationFetchStart,
-          )
-        }
-      }
-    }
-
-    // Track whether sync has been started
-    let syncStarted = false
-    let startupRetentionSettled = false
-    const pendingStartupLoads = new Map<LoadSubsetOptions, Set<object>>()
-    const retainedQueriesPendingRevalidation = new Set<string>()
-    const observedErrorUpdates = new WeakMap<AnyQuery, number>()
-    // Per Query: a result application that started before that Query's
-    // latest failure does not establish its recovery.
-    const errorRevisions = new Map<string, number>()
-    const errorRevisionOf = (hashedQueryKey: string) =>
-      errorRevisions.get(hashedQueryKey) ?? 0
-    const bumpErrorRevision = (hashedQueryKey: string) => {
-      errorRevisions.set(hashedQueryKey, errorRevisionOf(hashedQueryKey) + 1)
-    }
-    const failedResultApplications = new Map<string, unknown>()
-    // A failed fetch or result application after Collection readiness is a
-    // failureReason, since TanStack Query fetches again. Each observed Query
-    // still failing keeps one failure listed: its latest error, so a Query
-    // that fails on every refetch does not grow the list. A Query that
-    // recovers removes its own failure, so the other Queries' failures keep
-    // their places; once no Query fails, the failureReason clears. Core lists
-    // one failure per error value, so a value stays listed while any failing
-    // Query still holds it.
-    const failingQueries = new Map<string, unknown>()
-    const reportUnheld = (error: unknown) => {
-      for (const held of failingQueries.values()) if (held === error) return
-      reportHealthy(error)
-    }
-    const reportFailing = (hashedQueryKey: string, error: unknown) => {
-      const previous = failingQueries.get(hashedQueryKey)
-      failingQueries.set(hashedQueryKey, error)
-      if (!runReady) return
-      // Announce the new failure before removing the replaced one, so the
-      // failureReason never clears in between.
-      reportError(error)
-      if (previous !== undefined) reportUnheld(previous)
-    }
-    const reportRecovered = (hashedQueryKey: string) => {
-      const error = failingQueries.get(hashedQueryKey)
-      if (!failingQueries.delete(hashedQueryKey) || !runReady) return
-      if (failingQueries.size === 0) reportHealthy()
-      else reportUnheld(error)
-    }
-    const exceptionalResultSettlements = new WeakMap<
-      QueryObserverResult<unknown, unknown>,
-      ExceptionalResultSettlement
-    >()
-    const pendingExceptionalResultSettlements = new Set<
-      ExceptionalResultSettlement & { type: `pending` }
-    >()
-    const deferredRefreshes = new Map<
-      Promise<void>,
-      Map<string, Promise<QueryObserverResult<unknown, unknown>>>
-    >()
-    const readExceptionalResultSettlement = (
-      result: QueryObserverResult<unknown, unknown>,
-    ) => exceptionalResultSettlements.get(result)
-    const writeExceptionalResultSettlement = (
-      result: QueryObserverResult<unknown, unknown>,
-      settlement: ExceptionalResultSettlement,
-    ) => {
-      exceptionalResultSettlements.set(result, settlement)
-    }
-    getExceptionalResultSettlement = readExceptionalResultSettlement
-    type ResultApplicationController = AbortController & {
-      rollback?: () => void
-      settleRefetchAtFetchBoundary?: () => void
-    }
-    const resultApplicationControllers = new Map<
-      string,
-      ResultApplicationController
-    >()
-    const effectivePersistedGcTimes = new Map<string, number>()
-    const persistedRetentionTimers = new Map<
-      string,
-      ReturnType<typeof setTimeout>
-    >()
-
-    const invalidatePendingResultApplication = (hashedQueryKey: string) => {
-      const controller = resultApplicationControllers.get(hashedQueryKey)
-      controller?.rollback?.()
-      pendingResultApplications.delete(hashedQueryKey)
-      failedResultApplications.delete(hashedQueryKey)
-      resultApplicationControllers.delete(hashedQueryKey)
-      controller?.abort()
-    }
-
-    const waitForCurrentResultApplication = async (
-      hashedQueryKey: string,
-    ): Promise<void> => {
-      for (;;) {
-        const application = pendingResultApplications.get(hashedQueryKey)
-        if (!application) return
-        try {
-          await application
-        } catch (error) {
-          if (
-            pendingResultApplications.get(hashedQueryKey) === application ||
-            (failedResultApplications.has(hashedQueryKey) &&
-              failedResultApplications.get(hashedQueryKey) === error)
-          ) {
-            throw error
-          }
-        }
-      }
-    }
-
-    const waitForAuthoritativeObserverResult = (
-      observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
-      hashedQueryKey: string,
-      createCancellationError: () => Error,
-      acceptsResult: (result: QueryObserverResult<any, any>) => boolean = () =>
-        true,
-    ): Promise<QueryObserverResult<Array<any>, any>> =>
-      new Promise((resolve, reject) => {
-        let active = true
-        let unsubscribe = () => {}
-        const pending =
-          pendingReadyUnsubscribes.get(hashedQueryKey) ?? new Set()
-        const finish = (settle: () => void) => {
-          if (!active) return
-          active = false
-          unsubscribe()
-          pending.delete(cancel)
-          if (pending.size === 0) {
-            pendingReadyUnsubscribes.delete(hashedQueryKey)
-          }
-          settle()
-        }
-        const cancel = () => {
-          finish(() => reject(createCancellationError()))
-        }
-        pending.add(cancel)
-        pendingReadyUnsubscribes.set(hashedQueryKey, pending)
-
-        unsubscribe = observer.subscribe((result) => {
-          queueMicrotask(() => {
-            if (
-              (result.isSuccess && !collection.deferDataRefresh) ||
-              (result.isError && !result.isFetching)
-            ) {
-              if (acceptsResult(result)) finish(() => resolve(result))
-            }
-          })
-        })
-      })
-
-    const getDeferredRefresh = (
-      hashedQueryKey: string,
-      barrier: Promise<void>,
-    ): Promise<QueryObserverResult<unknown, unknown>> => {
-      const barrierRefreshes = deferredRefreshes.get(barrier) ?? new Map()
-      const existing = barrierRefreshes.get(hashedQueryKey)
-      if (existing) return existing
-
-      const refresh = barrier.then(async () => {
-        const observer = observers.get(hashedQueryKey)
-        if (!observer) throw new CancelledError()
-
-        let replacement = await observer.refetch()
-        for (;;) {
-          if (!replacement.isSuccess) return replacement
-          // Let the result handler classify the replacement before reading
-          // its Collection application settlement.
-          await new Promise<void>((resolve) => queueMicrotask(resolve))
-          if (collection.deferDataRefresh) {
-            replacement = await waitForAuthoritativeObserverResult(
-              observer,
-              hashedQueryKey,
-              () => new CancelledError(),
-            )
-            continue
-          }
-          const replacementSettlement =
-            readExceptionalResultSettlement(replacement)
-          if (replacementSettlement?.type === `rejected`) {
-            throw replacementSettlement.error
-          }
-          if (replacementSettlement?.type === `pending`) {
-            return replacementSettlement.promise
-          }
-          const application = getResultApplicationSettlement(hashedQueryKey)
-          if (application !== true) await application
-          return replacement
-        }
-      })
-
-      barrierRefreshes.set(hashedQueryKey, refresh)
-      deferredRefreshes.set(barrier, barrierRefreshes)
-      const removeRefresh = () => {
-        if (barrierRefreshes.get(hashedQueryKey) !== refresh) return
-        barrierRefreshes.delete(hashedQueryKey)
-        if (barrierRefreshes.size === 0) deferredRefreshes.delete(barrier)
-      }
-      void refresh.then(removeRefresh, removeRefresh)
-      return refresh
-    }
-
-    const scheduleDeferredResultSettlement = (
-      hashedQueryKey: string,
-      result: QueryObserverResult<unknown, unknown>,
-      refresh: Promise<QueryObserverResult<unknown, unknown>>,
-    ): ExceptionalResultSettlement & { type: `pending` } => {
-      const existing = readExceptionalResultSettlement(result)
-      if (existing?.type === `pending`) return existing
-
-      let rejectSettlement!: (error: unknown) => void
-      const promise = new Promise<QueryObserverResult<unknown, unknown>>(
-        (resolve, reject) => {
-          rejectSettlement = reject
-          void refresh.then(resolve, reject)
-        },
-      )
-      // Automatic refreshes may have no public waiter. Their Query and
-      // application paths retain diagnostics; this prevents an unhandled
-      // rejection while preserving the rejection for a public refetch waiter.
-      void promise.catch(() => {})
-      const settlement = {
-        type: `pending` as const,
-        promise,
-        reject: rejectSettlement,
-      }
-      writeExceptionalResultSettlement(result, settlement)
-      pendingExceptionalResultSettlements.add(settlement)
-
-      void promise.then(
-        () => {
-          pendingExceptionalResultSettlements.delete(settlement)
-        },
-        () => {
-          pendingExceptionalResultSettlements.delete(settlement)
-        },
-      )
-
-      return settlement
-    }
-
-    const getResultApplicationSettlement = (
-      hashedQueryKey: string,
-    ): true | Promise<void> => {
-      const pending = pendingResultApplications.get(hashedQueryKey)
-      if (pending) {
-        return waitForCurrentResultApplication(hashedQueryKey)
-      }
-
-      if (failedResultApplications.has(hashedQueryKey)) {
-        return Promise.reject(failedResultApplications.get(hashedQueryKey))
-      }
-
-      return true
-    }
-
-    const getRowMetadata = (rowKey: string | number) =>
-      metadata?.row.get(rowKey) as Record<string, unknown> | undefined
-
-    const getOwnersFromMetadata = (
-      rowMetadata: unknown,
-      rowKey?: string | number,
-    ) => {
-      if (!rowMetadata || typeof rowMetadata !== `object`)
-        return new Set<string>()
-      const queryMetadata = (rowMetadata as Record<string, unknown>)
-        .queryCollection
-      if (!queryMetadata || typeof queryMetadata !== `object`)
-        return new Set<string>()
-      const owners = (queryMetadata as Record<string, unknown>).owners
-      if (!owners || typeof owners !== `object`) return new Set<string>()
-      const result = new Set(Object.keys(owners as Record<string, true>))
-      if (rowKey === undefined) return result
-      result.forEach((owner) => {
-        const rows = queryToRows.get(owner)
-        if (rows && !rows.has(rowKey)) result.delete(owner)
-      })
-      return result
-    }
-
-    const getPersistedOwners = (rowKey: string | number) =>
-      getOwnersFromMetadata(getRowMetadata(rowKey), rowKey)
-
-    const setPersistedOwners = (
-      rowKey: string | number,
-      owners: Set<string>,
-    ) => {
-      if (!metadata) return
-      const currentMetadata = { ...(getRowMetadata(rowKey) ?? {}) }
-      if (owners.size === 0) {
-        delete currentMetadata.queryCollection
-        if (Object.keys(currentMetadata).length === 0) {
-          metadata.row.delete(rowKey)
-        } else {
-          metadata.row.set(rowKey, currentMetadata)
-        }
-        return
-      }
-      metadata.row.set(rowKey, {
-        ...currentMetadata,
-        queryCollection: {
-          owners: Object.fromEntries(
-            Array.from(owners.values()).map((owner) => [owner, true]),
-          ),
-        },
-      })
-    }
-
-    const parsePersistedQueryRetentionEntry = (
-      value: unknown,
-      expectedHash: string,
-    ):
-      | { queryHash: string; mode: `until-revalidated` }
-      | { queryHash: string; mode: `ttl`; expiresAt: number }
-      | undefined => {
-      if (!value || typeof value !== `object`) return undefined
-      const record = value as Record<string, unknown>
-      if (record.queryHash !== expectedHash) return undefined
-      if (record.mode === `until-revalidated`) {
-        return { queryHash: expectedHash, mode: `until-revalidated` }
-      }
-      if (
-        record.mode === `ttl` &&
-        typeof record.expiresAt === `number` &&
-        Number.isFinite(record.expiresAt)
-      ) {
-        return {
-          queryHash: expectedHash,
-          mode: `ttl`,
-          expiresAt: record.expiresAt,
-        }
-      }
-      return undefined
-    }
-
-    const getHydratedOwnedRowsForQueryBaseline = (hashedQueryKey: string) => {
-      const knownRows = queryToRows.get(hashedQueryKey)
-      if (knownRows) return new Set(knownRows)
-      const ownedRows = new Set<string | number>()
-      const hydratedOwners = Array.from(
-        collection._state.acceptedSyncedEntries(),
-        ([rowKey]) => [rowKey, getPersistedOwners(rowKey)] as const,
-      )
-      for (const [rowKey, owners] of hydratedOwners) {
-        if (owners.size === 0) {
-          if (
-            isEager &&
-            persistence !== null &&
-            !unownedDirectWritePositions.has(rowKey)
-          )
-            ownedRows.add(rowKey)
-          continue
-        }
-        addRowOwners(rowKey, owners)
-        if (owners.has(hashedQueryKey)) ownedRows.add(rowKey)
-      }
-      return ownedRows
-    }
-
-    // The sync session's read already falls back to applied metadata, and a
-    // staged clear reads as undefined, so it must not fall back again.
-    const ensureExtensions = (mod: QueryExtensionsModule) => {
-      if (ext) return ext
-      ext = mod.createQueryExtensions({
-        isEager,
-        isOnDemand,
-        metadata,
-        persistence,
-        collection,
-        getKey,
-        observers,
-        unsubscribes,
-        queryRefCounts,
-        effectivePersistedGcTimes,
-        fetchStartGenerations,
-        hashToQueryKey,
-        errorRevisions,
-        fullSourceDependents,
-        fullSourceHash,
-        queryToRows,
-        rowToQueries,
-        retainedQueriesPendingRevalidation,
-        directWriteKeyGenerations,
-        unownedDirectWritePositions,
-        acceptedRowPositions,
-        persistedRetentionTimers,
-        acquisitionRefetches,
-        getQuery,
-        addRowOwners,
-        removeRowOwner,
-        getOwnersFromMetadata,
-        getPersistedOwners,
-        setPersistedOwners,
-        parseRetention: parsePersistedQueryRetentionEntry,
-        getHydratedBaseline: getHydratedOwnedRowsForQueryBaseline,
-        begin,
-        write,
-        commit,
-        invalidateLoadedSubsets,
-        isSessionActive: () => activeSyncSession === syncSession,
-        getRecoveryState: () => [scopedRecoveryEpoch, scopedRecoveryPending],
-        beginRecovery: () => {
-          scopedRecoveryPending = true
-          return ++scopedRecoveryEpoch
-        },
-        finishRecovery: () => {
-          latestAcceptedRowPosition = 0
-          requiredCacheGenerationFetchStart =
-            nextQueryCollectionAuthorityPosition
-          scopedRecoveryPending = false
-        },
-        db: {
-          compileSingleRowExpression,
-          getLoadSubsetDemandKey,
-          makeComparator,
-          toBooleanPredicate,
-        },
-        hooks: {
-          genKey: (opts) => generateQueryKeyFromOptions(opts),
-          unsubPending: (h) => unsubscribePendingReadyListeners(h),
-          invalidateApp: (h) => invalidatePendingResultApplication(h),
-          recovered: (h) => reportRecovered(h),
-          cleanupOne: (h) => cleanupQueryInternal(h),
-          unsubAll: () => unsubscribeFromQueries(),
-          subOne: (obs, h) => subscribeToQuery(obs, h),
-        },
-      })
-      return ext
-    }
-    const startupRetentionEntries = metadata?.collection.list(
-      QUERY_COLLECTION_GC_PREFIX,
-    )
-    const hasStartupRetention =
-      startupRetentionEntries !== undefined && startupRetentionEntries.length > 0
-    const hasExpiredStartupRetention =
-      hasStartupRetention &&
-      startupRetentionEntries.some(({ key, value }) => {
-        const parsed = parsePersistedQueryRetentionEntry(
-          value,
-          key.slice(QUERY_COLLECTION_GC_PREFIX.length),
-        )
-        return parsed?.mode === `ttl` && parsed.expiresAt <= Date.now()
-      })
-    if (
-      cachedExtensions &&
-      (isOnDemand || persistence !== null || hasStartupRetention)
-    ) {
-      ensureExtensions(cachedExtensions)
-    } else if (persistence !== null || hasStartupRetention) {
-      void loadQueryExtensions().then((mod) => {
-        const loaded = ensureExtensions(mod)
-        if (hasStartupRetention && !hasExpiredStartupRetention) {
-          void loaded.runMaintenance(() => loaded.consumeStartupRetention())
-        }
-      })
-    }
-
-    const cancelPersistedRetentionExpiry = (hashedQueryKey: string) => {
-      ext?.cancelExpiry(hashedQueryKey)
-    }
-    const loadPersistedBaselineForQuery = (
-      hashedQueryKey: string,
-      incomingItemsAreEmpty = false,
-    ) =>
-      ext
-        ? ext.loadBaseline(hashedQueryKey, incomingItemsAreEmpty)
-        : Promise.resolve(
-            new Map<string | number, { value: any; owners: Set<string> }>(),
-          )
-
-    /**
-     * Generate a consistent query key from LoadSubsetOptions.
-     * CRITICAL: Must use identical logic in both createQueryFromOpts and unloadSubset
-     * so that refcount increment/decrement operations target the same hashedQueryKey.
-     * Inconsistent keys would cause refcount leaks and prevent proper cleanup.
-     */
-    const generateQueryKeyFromOptions = (opts: LoadSubsetOptions): QueryKey => {
-      if (typeof queryKey === `function`) {
-        // Refetch starts another acquisition for the same semantic demand. It
-        // must not create a second Query cache or unload identity.
-        const { refetch: _refetch, ...queryKeyOptions } = opts
-        return queryKey(queryKeyOptions)
-      } else if (isOnDemand) {
-        // A static on-demand key is extended by exact semantic demand so
-        // equivalent predicates share one entry while distinct windows do not.
-        const demandKey = getLoadSubsetDemandKey(opts)
-        return demandKey !== undefined ? [...queryKey, demandKey] : queryKey
-      } else {
-        // Static queryKey in eager mode: use as-is
-        return queryKey
-      }
-    }
-
-    const mustAwaitExtensionsAtStartup =
-      (isOnDemand || hasExpiredStartupRetention) && !ext
-    const startupRetentionMaintenancePromise = mustAwaitExtensionsAtStartup
-      ? loadQueryExtensions().then(async (mod) => {
-          const loaded = ensureExtensions(mod)
-          if (hasStartupRetention) {
-            try {
-              await loaded.runMaintenance(() => loaded.consumeStartupRetention())
-            } finally {
-              startupRetentionSettled = true
-            }
-          } else {
-            startupRetentionSettled = true
-          }
-        })
-      : !hasExpiredStartupRetention
-        ? (() => {
-            startupRetentionSettled = true
-            if (hasStartupRetention && ext) {
-              void ext.runMaintenance(() => ext!.consumeStartupRetention())
-            }
-            return Promise.resolve()
-          })()
-        : ext!.runMaintenance(async () => {
-            try {
-              await ext!.consumeStartupRetention()
-            } finally {
-              startupRetentionSettled = true
-            }
-          })
-
-    const waitForQueryReady = (
-      observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
-      hashedQueryKey: string,
-      acceptsResult?: (result: QueryObserverResult<any, any>) => boolean,
-    ): Promise<void> =>
-      waitForAuthoritativeObserverResult(
-        observer,
-        hashedQueryKey,
-        () => new LoadSubsetOperationAbortedError(),
-        acceptsResult,
-      ).then((result) => {
-        if (result.isError) throw result.error
-      })
-
-    const waitForQueryReadyAndApplied = (
-      observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
-      hashedQueryKey: string,
-      acceptsResult?: (result: QueryObserverResult<any, any>) => boolean,
-    ): Promise<void> =>
-      waitForQueryReady(observer, hashedQueryKey, acceptsResult).then(() => {
-        const settlement = getResultApplicationSettlement(hashedQueryKey)
-        return settlement === true ? undefined : settlement
-      })
-
-    const refetchAndWaitForApplication = async (
-      observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
-      hashedQueryKey: string,
-    ): Promise<void> =>
-      new Promise<void>((resolve, reject) => {
-        let active = true
-        const pending =
-          pendingReadyUnsubscribes.get(hashedQueryKey) ?? new Set()
-        const finish = (settle: () => void) => {
-          if (!active) return
-          active = false
-          const refetches = acquisitionRefetches.get(hashedQueryKey)! - 1
-          if (refetches === 0) acquisitionRefetches.delete(hashedQueryKey)
-          else acquisitionRefetches.set(hashedQueryKey, refetches)
-          pending.delete(cancel)
-          if (pending.size === 0) {
-            pendingReadyUnsubscribes.delete(hashedQueryKey)
-          }
-          settle()
-        }
-        const cancel = () => {
-          finish(() => reject(new LoadSubsetOperationAbortedError()))
-        }
-        pending.add(cancel)
-        pendingReadyUnsubscribes.set(hashedQueryKey, pending)
-        // This acquisition's result answers the loader; it reports no shift.
-        acquisitionRefetches.set(
-          hashedQueryKey,
-          (acquisitionRefetches.get(hashedQueryKey) ?? 0) + 1,
-        )
-
-        const refetch = async () => {
-          const waitsForDeferredApplication = !!collection.deferDataRefresh
-          cancelPreWriteFetch(getQuery(observer), hashedQueryKey)
-          for (;;) {
-            if (!active) return
-            try {
-              await observer.refetch({ throwOnError: true })
-            } catch (error) {
-              const fetchStart = queryCollectionCurrentFetchStarts.get(
-                getQuery(observer),
-              )
-              if (
-                requiredCacheGenerationFetchStart === undefined ||
-                fetchStart === undefined ||
-                fetchStart > requiredCacheGenerationFetchStart
-              ) {
-                throw error
-              }
-              // An old in-flight fetch may fail after the cache rotates. Its
-              // failure cannot settle the replacement generation's demand.
-              continue
-            }
-            // A refetch may join an old in-flight Query fetch. Its result does
-            // not establish the new persisted cache generation, so start a
-            // fetch after that old work settles instead of waiting forever for
-            // a notification no one has arranged.
-            await new Promise<void>((resume) => queueMicrotask(resume))
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Cancellation can run while the refetch or microtask is pending.
-            if (!active) return
-            if (hasCurrentCacheGenerationFetch(getQuery(observer))) {
-              break
-            }
-          }
-          if (
-            waitsForDeferredApplication ||
-            !hasCurrentCacheGenerationFetch(getQuery(observer))
-          ) {
-            await waitForQueryReadyAndApplied(observer, hashedQueryKey)
-            return
-          }
-          const settlement = getResultApplicationSettlement(hashedQueryKey)
-          if (settlement !== true) await settlement
-        }
-        void refetch().then(
-          () => finish(resolve),
-          (error: unknown) => finish(() => reject(error)),
-        )
-      })
-
-    const refetchOrWaitForEnabledQuery = (
-      observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
-      hashedQueryKey: string,
-    ): Promise<void> => {
-      const query = getQuery(observer)
-      const queryEnabled =
-        typeof enabled === `function` ? enabled(query) : enabled !== false
-      if (queryEnabled)
-        return refetchAndWaitForApplication(observer, hashedQueryKey)
-
-      // An explicit utility refetch can still start this disabled Query. Until
-      // then, neither a locally edited cache nor an old cache generation may
-      // settle its acquisition as though a physical result had arrived.
-      const cachedVersion = query.state.dataUpdateCount
-      return waitForQueryReadyAndApplied(observer, hashedQueryKey, (result) => {
-        if (result.isError) return true
-        const current = getQuery(observer)
-        return (
-          current.state.dataUpdateCount > cachedVersion &&
-          queryCollectionSuccessfulFetchVersions.get(current) ===
-            current.state.dataUpdateCount &&
-          hasCurrentCacheGenerationFetch(current)
-        )
-      })
-    }
-
-    const createQueryFromOpts = (
-      opts: LoadSubsetOptions = {},
-      queryFunction: typeof queryFn = queryFn,
-    ): true | Promise<void> => {
-      if (!startupRetentionSettled) {
-        // Immutable request data may be reused; ownership belongs to each call.
-        const acquisition = {}
-        const pending = pendingStartupLoads.get(opts) ?? new Set<object>()
-        pending.add(acquisition)
-        pendingStartupLoads.set(opts, pending)
-        return startupRetentionMaintenancePromise.then(() => {
-          if (!pendingStartupLoads.get(opts)?.delete(acquisition)) {
-            throw new LoadSubsetOperationAbortedError()
-          }
-          if (pending.size === 0) pendingStartupLoads.delete(opts)
-          const resumed = createQueryFromOpts(opts, queryFunction)
-          return resumed === true ? undefined : resumed
-        })
-      }
-
-      const requestedKey = generateQueryKeyFromOptions(opts)
-      const requestedHash = hashKey(requestedKey)
-      const fullObserver =
-        fullSourceHash === undefined
-          ? undefined
-          : observers.get(fullSourceHash)
-      const hasFullSourceDependent = fullSourceDependents.has(requestedHash)
-      if (hasFullSourceDependent && fullObserver === undefined) {
-        throw new Error(
-          devBuild() && process.env.NODE_ENV !== `production`
-            ? `A full-source dependent lost its Query observer`
-            : `MissingQueryObserver`,
-        )
-      }
-      const fullQuery = fullObserver?.getCurrentQuery()
-      const fullResult = fullObserver?.getCurrentResult()
-      const appliedFullResult =
-        fullResult !== undefined &&
-        getRecordedResultApplicationSettlement(fullSourceHash!, fullResult) !==
-          undefined
-      const retainedRequestedEntry = metadata?.collection.get(
-        `${QUERY_COLLECTION_GC_PREFIX}${requestedHash}`,
-      )
-      const requestedScopeNeedsRevalidation =
-        parsePersistedQueryRetentionEntry(
-          retainedRequestedEntry,
-          requestedHash,
-        ) !== undefined
-      // Existing dependents keep their original observer lease even if an
-      // explicit refetch creates an exact Query for the same requested scope.
-      const sharesFullSource =
-        !opts.refetch &&
-        fullSourceKey !== undefined &&
-        fullSourceHash !== requestedHash &&
-        (hasFullSourceDependent ||
-          (!requestedScopeNeedsRevalidation &&
-            !observers.has(requestedHash) &&
-            (queryRefCounts.get(fullSourceHash!) ?? 0) > 0 &&
-            fullResult?.isSuccess === true &&
-            fullQuery?.state.fetchStatus === `idle` &&
-            hasCurrentCacheGenerationFetch(fullQuery) &&
-            !pendingResultApplications.has(fullSourceHash!) &&
-            !failedResultApplications.has(fullSourceHash!) &&
-            appliedFullResult))
-      const key = sharesFullSource ? fullSourceKey : requestedKey
-      const hashedQueryKey = sharesFullSource ? fullSourceHash! : requestedHash
-      const {
-        subscription: _subscription,
-        refetch: _refetch,
-        ...requestOptions
-      } = opts
-      const extendedMeta = { ...meta }
-      // Query functions need request options, but SSR must not serialize them.
-      Object.defineProperty(extendedMeta, `loadSubsetOptions`, {
-        value: requestOptions,
-        enumerable: false,
-        configurable: true,
-        writable: true,
-      })
-      const retainedEntry =
-        hashedQueryKey === requestedHash
-          ? retainedRequestedEntry
-          : metadata?.collection.get(
-              `${QUERY_COLLECTION_GC_PREFIX}${hashedQueryKey}`,
-            )
-      if (
-        parsePersistedQueryRetentionEntry(retainedEntry, hashedQueryKey) !==
-        undefined
-      ) {
-        retainedQueriesPendingRevalidation.add(hashedQueryKey)
-      }
-      cancelPersistedRetentionExpiry(hashedQueryKey)
-
-      validateQueryKeyPrefix(key)
-
-      if (observers.has(hashedQueryKey)) {
-        // We already have a query for this queryKey
-        // Increment reference count since another consumer is using this observer
-        queryRefCounts.set(
-          hashedQueryKey,
-          (queryRefCounts.get(hashedQueryKey) || 0) + 1,
-        )
-        if (sharesFullSource) {
-          fullSourceDependents.set(
-            requestedHash,
-            (fullSourceDependents.get(requestedHash) ?? 0) + 1,
-          )
-        }
-
-        // Get the current result and return based on its state
-        const observer = observers.get(hashedQueryKey)!
-        const currentResult = getResult(observer)
-
-        if (opts.refetch) {
-          return refetchAndWaitForApplication(observer, hashedQueryKey)
-        }
-
-        const query = getQuery(observer)
-        const directPatch = queryCollectionDirectCachePatches.get(query)
-        if (
-          unpatchedCacheVersions.has(query) ||
-          (isOnDemand &&
-            directPatch !== undefined &&
-            (directPatch.owner !== cacheOwnerToken ||
-              directPatch.session !== syncSession)) ||
-          (directWriteGeneration > 0 &&
-            query.state.dataUpdateCount >
-              (queryCollectionSuccessfulFetchVersions.get(query) ?? 0))
-        ) {
-          return refetchOrWaitForEnabledQuery(observer, hashedQueryKey)
-        }
-
-        if (!hasCurrentCacheGenerationFetch(getQuery(observer))) {
-          return refetchOrWaitForEnabledQuery(observer, hashedQueryKey)
-        }
-
-        if (currentResult.isSuccess) {
-          if (collection.deferDataRefresh) {
-            return waitForQueryReadyAndApplied(observer, hashedQueryKey)
-          }
-          return getResultApplicationSettlement(hashedQueryKey)
-        } else if (currentResult.isError && !currentResult.isFetching) {
-          // Error already occurred, reject immediately
-          return Promise.reject(currentResult.error)
-        } else {
-          return waitForQueryReadyAndApplied(observer, hashedQueryKey)
-        }
-      }
-
-      const observerOptions: QueryObserverOptions<
-        Array<any>,
-        any,
-        Array<any>,
-        Array<any>,
-        any
-      > = {
-        ...pickDefinedQueryObserverOptions({
-          enabled,
-          refetchInterval,
-          retry,
-          retryDelay,
-          staleTime,
-          gcTime,
-          refetchOnWindowFocus,
-          refetchOnReconnect,
-          refetchOnMount,
-          networkMode,
-        }),
-        ...initialDataObserverOptions,
-        queryKey: key,
-        queryFn: (context: Parameters<typeof queryFunction>[0]) => {
-          const logicalHash = hashKey(context.queryKey)
-          const physicalQuery = getQueryCache().find({
-            queryKey: context.queryKey,
-            exact: true,
-          })
-          fetchStartGenerations.set(
-            logicalHash,
-            Math.max(
-              fetchStartGenerations.get(logicalHash) ?? 0,
-              directWriteGeneration,
-            ),
-          )
-          // A shared Query can outlive the acquisition that installed this
-          // queryFn. Use the Query signal for shared fetches, but preserve its
-          // lazy getter so an ignoring provider does not cause Query Core to
-          // cancel an unobserved fetch.
-          const queryWithSharedSignal = () => {
-            const sharedContext = Object.defineProperties(
-              {} as typeof context,
-              Object.getOwnPropertyDescriptors(context),
-            )
-            sharedContext.meta = {
-              ...context.meta,
-              loadSubsetOptions: {
-                ...requestOptions,
-                get signal() {
-                  return context.signal
-                },
-              },
-            }
-            return queryFunction(sharedContext)
-          }
-          if (
-            (queryRefCounts.get(logicalHash) ?? 0) > 1 ||
-            (physicalQuery?.getObserversCount() ?? 0) > 1 ||
-            (hashedQueryKey === fullSourceHash && fullSourceDependents.size) ||
-            requestOptions.signal?.aborted
-          ) {
-            return queryWithSharedSignal()
-          }
-          const recoverReleasedSignal = (error: unknown) => {
-            // A peer can acquire the Query after this request starts with the
-            // first acquisition's signal. Retry only that signal's rejection
-            // or an AbortError while the same physical Query still has a live
-            // owner. A fresh AbortError has no provider provenance, so this
-            // bounded retry can also include an unrelated AbortError.
-            const isAbortError =
-              typeof error === `object` &&
-              error !== null &&
-              `name` in error &&
-              error.name === `AbortError`
-            if (
-              !requestOptions.signal?.aborted ||
-              (error !== requestOptions.signal.reason && !isAbortError) ||
-              !physicalQuery ||
-              physicalQuery.getObserversCount() === 0 ||
-              getQueryCache().find({
-                queryKey: context.queryKey,
-                exact: true,
-              }) !== physicalQuery ||
-              physicalQuery.state.fetchStatus !== `fetching`
-            ) {
-              throw error
-            }
-            return queryWithSharedSignal()
-          }
-          try {
-            return Promise.resolve(queryFunction(context)).catch(
-              recoverReleasedSignal,
-            )
-          } catch (error) {
-            return recoverReleasedSignal(error)
-          }
-        },
-        meta: extendedMeta,
-        structuralSharing: true,
-        notifyOnChangeProps: `all`,
-      }
-
-      const localObserver = new QueryObserver<
-        Array<any>,
-        any,
-        Array<any>,
-        Array<any>,
-        any
-      >(queryClient, observerOptions)
-      const localQuery = getQuery(localObserver)
-      trackOwnedCacheQuery(localQuery, hashedQueryKey)
-      const resolvedQueryGcTime = getQueryCache().find({
-        queryKey: key,
-        exact: true,
-      })?.gcTime
-      const effectivePersistedGcTime = persistedGcTime ?? resolvedQueryGcTime
-
-      hashToQueryKey.set(hashedQueryKey, key)
-      observers.set(hashedQueryKey, localObserver)
-      const physicalFetchStart =
-        queryCollectionCurrentFetchStarts.get(localQuery)
-      if (
-        physicalFetchStart !== undefined &&
-        (localQuery.state.fetchStatus === `fetching` ||
-          queryCollectionSuccessfulFetchData.get(localQuery) ===
-            localQuery.state.data)
-      ) {
-        fetchStartGenerations.set(hashedQueryKey, physicalFetchStart)
-      }
-      if (effectivePersistedGcTime !== undefined) {
-        effectivePersistedGcTimes.set(hashedQueryKey, effectivePersistedGcTime)
-      } else {
-        effectivePersistedGcTimes.delete(hashedQueryKey)
-      }
-
-      // Increment reference count for this query
-      queryRefCounts.set(
-        hashedQueryKey,
-        (queryRefCounts.get(hashedQueryKey) || 0) + 1,
-      )
-
-      // Check if data already exists in QueryClient cache (persisted within gcTime from
-      // a previous observer). This avoids creating unnecessary promises and subscription
-      // delays when recreating an observer for data that's already cached.
-      const cachedData = queryClient.getQueryData(key)
-      if (cachedData !== undefined) {
-        const directPatch = queryCollectionDirectCachePatches.get(localQuery)
-        const foreignDirectPatch =
-          isOnDemand &&
-          directPatch !== undefined &&
-          (directPatch.owner !== cacheOwnerToken ||
-            directPatch.session !== syncSession)
-        const unverifiedCacheEdit =
-          directWriteGeneration > 0 &&
-          localQuery.state.dataUpdateCount >
-            (queryCollectionSuccessfulFetchVersions.get(localQuery) ?? 0)
-        // A fresh persisted Collection has no in-memory position for a row
-        // written by a prior instance, whether that row has a subset owner
-        // or not. If it collides with cached Query data, fetch on acquisition
-        // to establish their order. The write itself starts no request.
-        const cachedRows =
-          persistence?.scanPersistedRows === undefined
-            ? undefined
-            : select
-              ? select(cachedData)
-              : cachedData
-        const unknownPersistedRowOrder =
-          persistence?.scanPersistedRows !== undefined &&
-          Array.isArray(cachedRows) &&
-          cachedRows.some((row) => {
-            const rowKey = getKey(row)
-            return (
-              collection._state.getAcceptedSyncedRow(rowKey) !== undefined &&
-              !unownedDirectWritePositions.has(rowKey) &&
-              !rowToQueries.has(rowKey)
-            )
-          })
-        // Still subscribe if sync is active so we receive future updates
-        if (syncStarted || collection.subscriberCount > 0) {
-          subscribeToQuery(
-            localObserver,
-            hashedQueryKey,
-            foreignDirectPatch ||
-              unverifiedCacheEdit ||
-              unknownPersistedRowOrder
-              ? {
-                  data: localQuery.state.data,
-                  version: localQuery.state.dataUpdateCount,
-                  fetchStart: queryCollectionCurrentFetchStarts.get(localQuery),
-                }
-              : undefined,
-          )
-        }
-        const currentResult = getResult(localObserver)
-        if (
-          opts.refetch ||
-          unpatchedCacheVersions.has(localQuery) ||
-          foreignDirectPatch ||
-          unverifiedCacheEdit ||
-          unknownPersistedRowOrder
-        ) {
-          return opts.refetch
-            ? refetchAndWaitForApplication(localObserver, hashedQueryKey)
-            : refetchOrWaitForEnabledQuery(localObserver, hashedQueryKey)
-        }
-        if (!hasCurrentCacheGenerationFetch(getQuery(localObserver))) {
-          return refetchOrWaitForEnabledQuery(localObserver, hashedQueryKey)
-        }
-        if (currentResult.isError && !currentResult.isFetching) {
-          return Promise.reject(currentResult.error)
-        }
-        if (!currentResult.isSuccess) {
-          return waitForQueryReadyAndApplied(localObserver, hashedQueryKey)
-        }
-        if (collection.deferDataRefresh) {
-          return waitForQueryReadyAndApplied(localObserver, hashedQueryKey)
-        }
-        return getResultApplicationSettlement(hashedQueryKey)
-      }
-
-      // A pending Query fetch may have started before a private startup cache
-      // rotation. Subscribe first, then join it and require another fetch if
-      // its result cannot establish the replacement generation.
-      if (requiredCacheGenerationFetchStart !== undefined) {
-        if (syncStarted || collection.subscriberCount > 0) {
-          subscribeToQuery(localObserver, hashedQueryKey)
-        }
-        return refetchOrWaitForEnabledQuery(localObserver, hashedQueryKey)
-      }
-
-      // Create a promise that resolves when the query result is first available
-      const readyPromise = waitForQueryReadyAndApplied(
-        localObserver,
-        hashedQueryKey,
-      )
-
-      // If sync has started or there are subscribers to the collection, subscribe to the query straight away
-      // This creates the main subscription that handles data updates
-      if (syncStarted || collection.subscriberCount > 0) {
-        subscribeToQuery(localObserver, hashedQueryKey)
-      }
-
-      return readyPromise
-    }
-
-    type UpdateHandler = Parameters<QueryObserver[`subscribe`]>[0]
-
-    const validateSuccessfulResultItems = (
-      resultQueryKey: QueryKey,
-      result: QueryObserverResult<any, any>,
-    ): { items: Array<any> } | { error: InvalidQueryResultError } => {
-      const rawData = result.data
-      const newItemsArray = select ? select(rawData) : rawData
-
-      const source = select ? `select()` : `queryFn`
-      if (!Array.isArray(newItemsArray)) {
-        return {
-          error: new InvalidQueryResultError(
-            devBuild() && process.env.NODE_ENV !== `production`
-              ? `@tanstack/query-db-collection: ${source} must return an array of objects. Got: ${typeof newItemsArray} for queryKey ${JSON.stringify(resultQueryKey)}`
-              : `InvalidQueryResultError`,
-          ),
-        }
-      }
-
-      const invalidItemIndex = newItemsArray.findIndex(
-        (item) => item === null || typeof item !== `object`,
-      )
-      if (invalidItemIndex !== -1) {
-        const invalidItem = newItemsArray[invalidItemIndex]
-        const invalidItemDescription =
-          invalidItem === null ? `null` : typeof invalidItem
-        return {
-          error: new InvalidQueryResultError(
-            devBuild() && process.env.NODE_ENV !== `production`
-              ? `@tanstack/query-db-collection: ${source} must return an array of objects. Invalid item at index ${invalidItemIndex}: ${invalidItemDescription} for queryKey ${JSON.stringify(resultQueryKey)}`
-              : `InvalidQueryResultError(${invalidItemIndex})`,
-          ),
-        }
-      }
-
-      return { items: newItemsArray }
-    }
-
-    /**
-     * Rows of a fetch that started at `fetchStart`: each key that an accepted
-     * direct write claimed after that start takes its accepted row, and every
-     * other key takes the fetched row.
-     */
-    const mergeOlderRows = (
-      items: Array<any>,
-      fetchStart: number,
-      hashedQueryKey: string,
-    ): Array<any> => {
-      const rows = new Map(items.map((row) => [getKey(row), row]))
-      for (const [key, generation] of directWriteKeyGenerations) {
-        if (generation <= fetchStart) continue
-        // A scoped result must not acquire an unrelated direct insert.
-        if (
-          isOnDemand &&
-          !rows.has(key) &&
-          !queryToRows.get(hashedQueryKey)?.has(key)
-        )
-          continue
-        const accepted = collection._state.getAcceptedSyncedRow(key)
-        if (accepted === undefined) rows.delete(key)
-        else rows.set(key, accepted)
-      }
-      return Array.from(rows.values())
-    }
-
-    /** Settles once no direct write waits for earlier commits. */
-    const directWritesSettled = async (): Promise<void> => {
-      while (pendingDirectWrites) await pendingDirectWrites
-    }
-
-    const validateSuccessfulResultItemsForApplication = (
-      resultQueryKey: QueryKey,
-      result: QueryObserverResult<any, any>,
-    ): Array<any> => {
-      const validation = validateSuccessfulResultItems(resultQueryKey, result)
-      if (`error` in validation) {
-        writeExceptionalResultSettlement(result, {
-          type: `rejected`,
-          error: validation.error,
-        })
-        throw validation.error
-      }
-      return validation.items
-    }
-
-    const applySuccessfulResult = (
-      queryKey: QueryKey,
-      result: QueryObserverResult<any, any>,
-      applicationToken: ResultApplicationController,
-      persistedBaseline?: Map<
-        string | number,
-        {
-          value: any
-          owners: Set<string>
-        }
-      >,
-      signal?: AbortSignal,
-      validatedItems?: Array<any>,
-    ): true | Promise<void> => {
-      const hashedQueryKey = hashKey(queryKey)
-
-      if (collection.status === `cleaned-up` || signal?.aborted) {
-        throw new LoadSubsetOperationAbortedError()
-      }
-
-      if (isMutationPublicationBlocked()) {
-        applicationToken.settleRefetchAtFetchBoundary?.()
-      }
-
-      const newItemsArray =
-        validatedItems ??
-        validateSuccessfulResultItemsForApplication(queryKey, result)
-
-      // Diff against accepted rows: an earlier result or direct write can be
-      // accepted while it waits behind a persisting optimistic transaction.
-      // During a reload these are the kept rows, which the result edits as a
-      // refetch does.
-      const currentSyncedItems: Map<string | number, any> = new Map(
-        collection._state.acceptedSyncedEntries(),
-      )
-      const shouldUsePersistedBaseline = persistedBaseline !== undefined
-      const previouslyOwnedRows = shouldUsePersistedBaseline
-        ? new Set(persistedBaseline.keys())
-        : getHydratedOwnedRowsForQueryBaseline(hashedQueryKey)
-      const currentQuery = queryClient
-        .getQueryCache()
-        .find({ queryKey, exact: true })
-      const cachedRemoteFetchStart =
-        currentQuery !== undefined &&
-        queryCollectionSuccessfulFetchData.get(currentQuery) ===
-          currentQuery.state.data
-          ? queryCollectionSuccessfulFetchStarts.get(currentQuery)
-          : undefined
-      if (isEager) {
-        // A later complete fetch also settles same-run ownerless direct rows.
-        // Restored ownerless rows are included in the hydrated baseline above.
-        unownedDirectWritePositions.forEach((directPosition, key) => {
-          if (
-            currentSyncedItems.has(key) &&
-            cachedRemoteFetchStart !== undefined &&
-            cachedRemoteFetchStart > directPosition
-          )
-            previouslyOwnedRows.add(key)
-        })
-      } else if (
-        cachedRemoteFetchStart !== undefined &&
-        (unownedDirectWritePositions.size > 0 ||
-          persistence?.scanPersistedRows !== undefined)
-      ) {
-        ext?.collectScopedDirectRows(
-          hashedQueryKey,
-          currentSyncedItems,
-          cachedRemoteFetchStart,
-          previouslyOwnedRows,
-        )
-      }
-
-      const newItemsMap = new Map<string | number, any>()
-      newItemsArray.forEach((item) => {
-        const key = getKey(item)
-        const acceptedPosition = acceptedRowPositions.get(key)
-        newItemsMap.set(
-          key,
-          cachedRemoteFetchStart !== undefined &&
-            acceptedPosition !== undefined &&
-            acceptedPosition > cachedRemoteFetchStart &&
-            currentSyncedItems.has(key)
-            ? currentSyncedItems.get(key)
-            : item,
-        )
-      })
-      const settledDirectPositions = new Map<string | number, number>()
-      const removedRows = new Set<string | number>()
-
-      // Application replaces this entry rather than mutating it.
-      const previousOwnedRows = queryToRows.get(hashedQueryKey)
-      const affectedRowKeys = new Set([
-        ...previouslyOwnedRows,
-        ...newItemsMap.keys(),
-      ])
-      const previousOwnersByRow = new Map<
-        string | number,
-        Set<string> | undefined
-      >()
-      affectedRowKeys.forEach((key) => {
-        const owners = rowToQueries.get(key)
-        previousOwnersByRow.set(key, owners ? new Set(owners) : undefined)
-      })
-      let transactionActive = false
-      let resultTransaction: { applicationStarted: boolean } | undefined
-
-      const restoreOwnershipTracking = () => {
-        // Core flips this at its no-cancel point before publication can reenter.
-        if (resultTransaction?.applicationStarted) return
-        // A wrapped sync may reserve and apply its core transaction entirely
-        // inside commit(), so there is no pending transaction to capture above.
-        // In that case the collection's committed metadata is the publication
-        // boundary; pending wrapper metadata is intentionally not consulted.
-        if (
-          resultTransaction === undefined &&
-          Array.from(affectedRowKeys).every((key) => {
-            const trackedOwners = rowToQueries.get(key) ?? new Set<string>()
-            const publishedOwners = getOwnersFromMetadata(
-              collection._state.syncedMetadata.get(key),
-            )
-            return (
-              trackedOwners.size === publishedOwners.size &&
-              Array.from(trackedOwners).every((owner) =>
-                publishedOwners.has(owner),
-              )
-            )
-          })
-        ) {
-          return
-        }
-        if (!observers.has(hashedQueryKey)) return
-        if (
-          resultApplicationControllers.get(hashedQueryKey) !== applicationToken
-        ) {
-          return
-        }
-
-        if (previousOwnedRows === undefined) {
-          queryToRows.delete(hashedQueryKey)
-        } else {
-          queryToRows.set(hashedQueryKey, previousOwnedRows)
-        }
-        previousOwnersByRow.forEach((owners, key) => {
-          if (owners === undefined) {
-            rowToQueries.delete(key)
-          } else {
-            rowToQueries.set(key, owners)
-          }
-        })
-      }
-      applicationToken.rollback = restoreOwnershipTracking
-
-      const failApplication = (error: unknown): never => {
-        restoreOwnershipTracking()
-
-        if (transactionActive) {
-          const cancellation = new AbortController()
-          cancellation.abort()
-          try {
-            commit(cancellation.signal)
-          } catch {
-            // Preserve the application error that caused the rollback.
-          }
-        }
-        throw error
-      }
-
-      try {
-        // From this point onward the result, including an empty result, is the
-        // authoritative ownership baseline until this query is cleaned up.
-        queryToRows.set(hashedQueryKey, new Set(previouslyOwnedRows))
-
-        begin()
-        transactionActive = true
-        if (metadata) {
-          metadata.collection.delete(
-            `${QUERY_COLLECTION_GC_PREFIX}${hashedQueryKey}`,
-          )
-        }
-
-        previouslyOwnedRows.forEach((key) => {
-          const oldItem =
-            persistedBaseline?.get(key)?.value ?? currentSyncedItems.get(key)
-          const newItem = newItemsMap.get(key)
-          if (!newItem) {
-            const directPosition = unownedDirectWritePositions.get(key)
-            if (directPosition !== undefined)
-              settledDirectPositions.set(key, directPosition)
-            const owners = getPersistedOwners(key)
-            owners.delete(hashedQueryKey)
-            setPersistedOwners(key, owners)
-            const needToRemove = removeRowOwner(key, hashedQueryKey)
-            // A superseded result's row can still be waiting for durable
-            // storage, so delete by key even when no stored row is known.
-            if (needToRemove) {
-              write({ type: `delete`, key })
-              removedRows.add(key)
-            }
-          } else if (oldItem && !deepEquals(oldItem, newItem)) {
-            write({ type: `update`, value: newItem })
-          }
-        })
-
-        newItemsMap.forEach((newItem, key) => {
-          const directPosition = unownedDirectWritePositions.get(key)
-          if (
-            !previouslyOwnedRows.has(key) &&
-            directPosition !== undefined &&
-            (cachedRemoteFetchStart ?? 0) <= directPosition
-          ) {
-            // Replaying a pre-write cache entry cannot claim a direct row's
-            // lifetime. A later physical fetch may claim it.
-            return
-          }
-          if (
-            directPosition !== undefined &&
-            cachedRemoteFetchStart !== undefined &&
-            cachedRemoteFetchStart > directPosition
-          ) {
-            settledDirectPositions.set(key, directPosition)
-          }
-          const owners = getPersistedOwners(key)
-          const addsOwner = !owners.has(hashedQueryKey)
-          const insertsRow = !currentSyncedItems.has(key)
-          if (addsOwner) {
-            owners.add(hashedQueryKey)
-          }
-          addRowOwner(key, hashedQueryKey)
-          if (insertsRow) {
-            write({ type: `insert`, value: newItem })
-          } else if (
-            !previouslyOwnedRows.has(key) &&
-            (result.isFetchedAfterMount ||
-              (isEager &&
-                persistence !== null &&
-                directPosition === undefined) ||
-              (directPosition !== undefined &&
-                cachedRemoteFetchStart !== undefined &&
-                cachedRemoteFetchStart > directPosition)) &&
-            !deepEquals(currentSyncedItems.get(key), newItem)
-          ) {
-            // A result that first claims a restored peer row must apply its
-            // returned value too. Same-run direct rows retain fetch precedence.
-            write({ type: `update`, value: newItem })
-          }
-          if (addsOwner || insertsRow) {
-            // An insert clears stale metadata for its key. Stage ownership
-            // afterward so rows and ownership commit as one state change.
-            setPersistedOwners(key, owners)
-          }
-        })
-
-        resultTransaction = collection._state.pendingSyncedTransactions.at(-1)
-        // No asynchronous work occurs between this check and commit. If a
-        // mutation started during fetch or baseline loading, explicit refetch
-        // callers stop at the Query fetch boundary while the application stays
-        // in the normal publication queue.
-        if (isMutationPublicationBlocked()) {
-          applicationToken.settleRefetchAtFetchBoundary?.()
-        }
-        // An accepted sync transaction always applies, so a later result or
-        // cleanup must not cancel it or roll back the ownership it records.
-        const applied = commit()
-        applicationToken.rollback = undefined
-        transactionActive = false
-        retainedQueriesPendingRevalidation.delete(hashedQueryKey)
-        cancelPersistedRetentionExpiry(hashedQueryKey)
-
-        // Readiness counts accepted rows; the application, which settles a
-        // subset load, waits for them to be visible.
-        const finishApplication = () => {
-          // Record the page only once its rows are accepted. A failed
-          // application keeps the previous page, so a retry still reports.
-          if (currentQuery) {
-            ext?.recordOrderedPage(
-              currentQuery,
-              hashedQueryKey,
-              newItemsArray,
-            )
-          }
-          removedRows.forEach((key) => {
-            if (collection._state.getAcceptedSyncedRow(key) === undefined)
-              acceptedRowPositions.delete(key)
-          })
-          const recordFetchPosition = (position: number) => {
-            newItemsMap.forEach((_item, key) => {
-              if (collection._state.getAcceptedSyncedRow(key) === undefined)
-                return
-              if (position > (acceptedRowPositions.get(key) ?? 0))
-                acceptedRowPositions.set(key, position)
-            })
-            latestAcceptedRowPosition = Math.max(
-              latestAcceptedRowPosition,
-              position,
-            )
-          }
-          if (cachedRemoteFetchStart !== undefined) {
-            recordFetchPosition(cachedRemoteFetchStart)
-          } else if (currentQuery) {
-            // Observer callbacks run before QueryCache's success notification.
-            // Only that physical success can assign a fetch position.
-            const appliedData = currentQuery.state.data
-            queueMicrotask(() => {
-              if (
-                queryCollectionSuccessfulFetchData.get(currentQuery) ===
-                appliedData
-              ) {
-                const position =
-                  queryCollectionSuccessfulFetchStarts.get(currentQuery)
-                if (position !== undefined) recordFetchPosition(position)
-              }
-            })
-          }
-          settledDirectPositions.forEach((position, key) => {
-            if (unownedDirectWritePositions.get(key) === position)
-              unownedDirectWritePositions.delete(key)
-          })
-          if (!signal?.aborted) {
-            // A later successful refetch does not revive a failed initial
-            // load; only a reload does.
-            readyRun()
-          }
-        }
-        const accepted = whenSyncAccepted(applied)
-        if (accepted === true) finishApplication()
-        else void accepted.then(finishApplication, () => undefined)
-        if (applied !== true) {
-          return applied.then(() => undefined, failApplication)
-        }
-        return true
-      } catch (error) {
-        return failApplication(error)
-      }
-    }
-
-    // The first eager result can arrive before persisted restore publishes.
-    // Its ownership baseline must include durable rows still absent in memory.
-    const needsPersistedBaseline = (queryHash: string) =>
-      retainedQueriesPendingRevalidation.has(queryHash) ||
-      (isEager &&
-        persistence !== null &&
-        !queryToRows.has(queryHash))
-
-    const reconcileSuccessfulResult = async (
-      queryKey: QueryKey,
-      result: QueryObserverResult<any, any>,
-      applicationToken: ResultApplicationController,
-      signal: AbortSignal,
-      selectedItems?: Array<any>,
-      fetchStart?: number,
-    ) => {
-      const hashedQueryKey = hashKey(queryKey)
-      // Validate before persistence I/O so the public refetch can observe this
-      // result's application rejection instead of fulfilling early.
-      const validatedItems =
-        selectedItems ??
-        validateSuccessfulResultItemsForApplication(queryKey, result)
-      if (!ext) ensureExtensions(await loadQueryExtensions())
-      // Eager restore already owns the complete row read and its key evidence.
-      // Await its acceptance before diffing, rather than scanning it again.
-      // A persisting optimistic transaction can still hold its application.
-      const useHydratedBaseline =
-        isEager &&
-        !retainedQueriesPendingRevalidation.has(hashedQueryKey)
-      if (useHydratedBaseline) await persistence?.hydrateBaseline()
-      const persistedBaseline = useHydratedBaseline
-        ? undefined
-        : await loadPersistedBaselineForQuery(
-            hashedQueryKey,
-            validatedItems.length === 0,
-          )
-      if (
-        collection.status === `cleaned-up` ||
-        resultApplicationControllers.get(hashedQueryKey) !== applicationToken
-      ) {
-        throw new LoadSubsetOperationAbortedError()
-      }
-      const appliedThroughGeneration = directWriteGeneration
-      const query = getQueryCache().find({ queryKey, exact: true })
-      const physicalFetchStart = query
-        ? queryCollectionCurrentFetchStarts.get(query)
-        : undefined
-      const currentItems =
-        fetchStart !== undefined && fetchStart < appliedThroughGeneration
-          ? mergeOlderRows(validatedItems, fetchStart, hashedQueryKey)
-          : validatedItems
-      await applySuccessfulResult(
-        queryKey,
-        result,
-        applicationToken,
-        persistedBaseline,
-        signal,
-        currentItems,
-      )
-      if (
-        fetchStart !== undefined &&
-        fetchStart < appliedThroughGeneration &&
-        fetchStartGenerations.get(hashedQueryKey) === fetchStart &&
-        query &&
-        queryCollectionCurrentFetchStarts.get(query) === physicalFetchStart
-      ) {
-        fetchStartGenerations.set(hashedQueryKey, appliedThroughGeneration)
-      }
-    }
-
-    const trackResultApplication = (
-      hashedQueryKey: string,
-      application: Promise<void>,
-      isFetching: boolean,
-      applicationErrorRevision: number,
-    ): void => {
-      pendingResultApplications.set(hashedQueryKey, application)
-      const finish = () => {
-        if (pendingResultApplications.get(hashedQueryKey) === application) {
-          pendingResultApplications.delete(hashedQueryKey)
-          return true
-        }
-        return false
-      }
-      void application.then(
-        () => {
-          if (finish()) {
-            failedResultApplications.delete(hashedQueryKey)
-            // Applying cached data during a fetch does not establish recovery.
-            if (
-              !isFetching &&
-              applicationErrorRevision === errorRevisionOf(hashedQueryKey)
-            ) {
-              reportRecovered(hashedQueryKey)
-            }
-          }
-        },
-        (error) => {
-          if (!finish()) return
-          failedResultApplications.set(hashedQueryKey, error)
-          bumpErrorRevision(hashedQueryKey)
-          console.error(
-            devBuild() && process.env.NODE_ENV !== `production`
-              ? `[QueryCollection] Error applying query ${String(hashToQueryKey.get(hashedQueryKey))}:`
-              : `QueryCollection`,
-            error,
-          )
-          if (!failBeforeReady(error)) reportFailing(hashedQueryKey, error)
-        },
-      )
-    }
-
-    const enqueueResultApplication = (
-      hashedQueryKey: string,
-      result: QueryObserverResult<any, any>,
-      apply: (
-        signal: AbortSignal,
-        applicationToken: ResultApplicationController,
-      ) => true | Promise<void>,
-    ): void => {
-      invalidatePendingResultApplication(hashedQueryKey)
-      const currentErrorRevision = errorRevisionOf(hashedQueryKey)
-      const controller: ResultApplicationController = new AbortController()
-      let settleRefetchAtFetchBoundary = () => {}
-      const fetchBoundary = new Promise<void>((resolve) => {
-        settleRefetchAtFetchBoundary = resolve
-      })
-      controller.settleRefetchAtFetchBoundary = settleRefetchAtFetchBoundary
-      resultApplicationControllers.set(hashedQueryKey, controller)
-      let application: true | Promise<void>
-      try {
-        application = apply(controller.signal, controller)
-      } catch (error) {
-        application = Promise.reject(error)
-      }
-      if (application === true) {
-        // Keep a causal witness for refetch callers without turning the
-        // Collection's synchronous readiness signal back into a Promise.
-        if (resultApplicationControllers.get(hashedQueryKey) === controller) {
-          recordResultApplicationSettlement(
-            hashedQueryKey,
-            result,
-            Promise.resolve(),
-          )
-          resultApplicationControllers.delete(hashedQueryKey)
-          failedResultApplications.delete(hashedQueryKey)
-          if (
-            !result.isFetching &&
-            currentErrorRevision === errorRevisionOf(hashedQueryKey)
-          ) {
-            reportRecovered(hashedQueryKey)
-          }
-        }
-        return
-      }
-      const refetchSettlement = Promise.race([application, fetchBoundary])
-      // Most applications are observer-driven and have no explicit refetch
-      // caller. Keep their derived settlement from becoming an unhandled
-      // rejection; a refetch that captures this promise still observes the
-      // original rejection when throwOnError is enabled.
-      void refetchSettlement.catch(() => undefined)
-      recordResultApplicationSettlement(
-        hashedQueryKey,
-        result,
-        refetchSettlement,
-      )
-      const cleanupController = () => {
-        if (resultApplicationControllers.get(hashedQueryKey) === controller) {
-          resultApplicationControllers.delete(hashedQueryKey)
-        }
-      }
-      void application.then(cleanupController, cleanupController)
-      if (resultApplicationControllers.get(hashedQueryKey) === controller) {
-        trackResultApplication(
-          hashedQueryKey,
-          application,
-          result.isFetching,
-          currentErrorRevision,
-        )
-      }
-    }
-
-    // eslint-disable-next-line no-shadow
-    const makeQueryResultHandler = (queryKey: QueryKey) => {
-      const hashedQueryKey = hashKey(queryKey)
-      const observerEpoch = scopedRecoveryEpoch
-      const handleQueryResult: UpdateHandler = (result) => {
-        if (
-          activeSyncSession !== syncSession ||
-          scopedRecoveryPending ||
-          observerEpoch !== scopedRecoveryEpoch
-        ) {
-          return
-        }
-        const observer = observers.get(hashedQueryKey)
-        const observedQuery = observer?.getCurrentQuery()
-        if (observer && observedQuery) {
-          trackOwnedCacheQuery(observedQuery, hashedQueryKey)
-        }
-        // A direct cache write cannot establish fetched result authority or
-        // clear a recorded fetch error.
-        if (writingDirectCache) return
-        if (observedQuery) {
-          const fetchStart =
-            queryCollectionCurrentFetchStarts.get(observedQuery)
-          if (
-            result.isError &&
-            requiredCacheGenerationFetchStart !== undefined &&
-            fetchStart !== undefined &&
-            fetchStart <= requiredCacheGenerationFetchStart
-          ) {
-            return
-          }
-          if (result.isSuccess) {
-            if (
-              result.isFetching &&
-              !collection.deferDataRefresh &&
-              hasAppliedOwnership(hashedQueryKey) &&
-              queryCollectionSuccessfulFetchData.get(observedQuery) ===
-                observedQuery.state.data
-            ) {
-              // Fetch startup repeats the last cached server result. An
-              // already-owned scope has applied it; replay cannot undo a
-              // direct write that is still waiting for its sync commit.
-              return
-            }
-            if (!hasCurrentCacheGenerationFetch(observedQuery)) {
-              // Observer callbacks precede the cache success event that
-              // records this fetch's persisted cache generation.
-              queueMicrotask(() => {
-                const currentObserver = observers.get(hashedQueryKey)
-                if (
-                  currentObserver &&
-                  currentObserver === observer &&
-                  hasCurrentCacheGenerationFetch(
-                    getQuery(currentObserver),
-                  )
-                ) {
-                  handleQueryResult(getResult(currentObserver))
-                }
-              })
-              return
-            }
-            if (
-              (directWriteGeneration > 0 ||
-                latestAcceptedRowPosition >
-                  (queryCollectionCurrentFetchStarts.get(observedQuery) ??
-                    latestAcceptedRowPosition)) &&
-              observedQuery.state.dataUpdateCount >
-                (queryCollectionSuccessfulFetchVersions.get(observedQuery) ?? 0)
-            ) {
-              // Query observers run before the cache success event. Wait for
-              // that event to distinguish a physical fetch from a local
-              // setQueryData edit. The latter cannot replace a direct write.
-              const version = observedQuery.state.dataUpdateCount
-              if (awaitingFetchSuccessVersions.get(observedQuery) !== version) {
-                awaitingFetchSuccessVersions.set(observedQuery, version)
-                queueMicrotask(() => {
-                  const currentObserver = observers.get(hashedQueryKey)
-                  if (
-                    currentObserver === observer &&
-                    observedQuery.state.data === result.data &&
-                    observedQuery.state.dataUpdateCount === version
-                  )
-                    handleQueryResult(result)
-                })
-                return
-              }
-              if (
-                directWriteGeneration > 0 &&
-                queryCollectionSuccessfulFetchData.get(observedQuery) !==
-                  observedQuery.state.data
-              )
-                return
-            }
-            const currentFetchStart =
-              queryCollectionCurrentFetchStarts.get(observedQuery)
-            if (
-              !result.isFetching &&
-              (unownedDirectWritePositions.size > 0 ||
-                persistence?.scanPersistedRows !== undefined) &&
-              currentFetchStart !== undefined &&
-              currentFetchStart !==
-                queryCollectionSuccessfulFetchStarts.get(observedQuery) &&
-              !awaitingFetchSuccessNotification.has(result)
-            ) {
-              // Query observers run before the cache success event. Let that
-              // event identify whether this result came from a physical fetch
-              // or a local cache edit before assigning direct-row authority.
-              awaitingFetchSuccessNotification.add(result)
-              queueMicrotask(() => {
-                const currentObserver = observers.get(hashedQueryKey)
-                if (currentObserver?.getCurrentResult() === result)
-                  handleQueryResult(result)
-              })
-              return
-            }
-            const unpatchedVersion = unpatchedCacheVersions.get(observedQuery)
-            if (unpatchedVersion !== undefined) {
-              if (observedQuery.state.dataUpdateCount <= unpatchedVersion)
-                return
-              unpatchedCacheVersions.delete(observedQuery)
-            }
-          }
-        }
-        if (result.isSuccess && collection.deferDataRefresh) {
-          // A direct write cannot bypass the held publication boundary, even
-          // when a derived select needs its fetched rows merged later.
-          if (result.isFetching) {
-            void getDeferredRefresh(hashedQueryKey, collection.deferDataRefresh)
-            return
-          }
-          scheduleDeferredResultSettlement(
-            hashedQueryKey,
-            result,
-            getDeferredRefresh(hashedQueryKey, collection.deferDataRefresh),
-          )
-          return
-        }
-        if (
-          result.isSuccess &&
-          !result.isFetching &&
-          (pendingDirectWrites !== undefined ||
-            (fetchStartGenerations.get(hashedQueryKey) ??
-              directWriteGeneration) < directWriteGeneration)
-        ) {
-          // This fetch started before a direct write, or a direct write still
-          // waits. Once no write waits, take the keys that accepted writes
-          // claimed after this fetch started from the accepted rows, and the
-          // rest from this result. Settle its waiter after those rows apply.
-          const query = observer?.getCurrentQuery()
-          const fetchStart = fetchStartGenerations.get(hashedQueryKey) ?? 0
-          if (readExceptionalResultSettlement(result)?.type === `pending`)
-            return
-          const validation = validateSuccessfulResultItems(queryKey, result)
-          if (query && `items` in validation) {
-            deferredResults++
-            const refresh = (async () => {
-              await directWritesSettled()
-              const current = observers.get(hashedQueryKey)
-              if (current?.getCurrentQuery() !== query) {
-                throw new CancelledError()
-              }
-              const merged = mergeOlderRows(
-                validation.items,
-                fetchStart,
-                hashedQueryKey,
-              )
-              // Subscribe before the cache update, so its notification
-              // cannot be missed.
-              let unsubscribe = () => {}
-              const notified = new Promise<void>((resolve) => {
-                unsubscribe = current.subscribe(() => resolve())
-              })
-              const before = getResult(current)
-              try {
-                fetchStartGenerations.set(hashedQueryKey, directWriteGeneration)
-                const patched = updateCacheDataForKey(queryKey, merged)
-                if (!patched) {
-                  // A derived select has no inverse into its response. Apply
-                  // the merged rows directly while leaving its cache envelope
-                  // intact and marked against later stale replay.
-                  enqueueResultApplication(
-                    hashedQueryKey,
-                    result,
-                    (signal, token) =>
-                      needsPersistedBaseline(hashedQueryKey)
-                        ? reconcileSuccessfulResult(
-                            queryKey,
-                            result,
-                            token,
-                            signal,
-                            merged,
-                            fetchStart,
-                          )
-                        : applySuccessfulResult(
-                            queryKey,
-                            result,
-                            token,
-                            undefined,
-                            signal,
-                            merged,
-                          ),
-                  )
-                  const application =
-                    getResultApplicationSettlement(hashedQueryKey)
-                  if (application !== true) await application
-                  return getResult(current)
-                }
-                // Rows equal to the cache leave the current result unchanged,
-                // so no notification follows. Handle it now: it is no longer
-                // stale.
-                if (getResult(current) === before)
-                  handleQueryResult(before)
-                else await notified
-              } finally {
-                unsubscribe()
-              }
-              // Let the handler classify the merged result first.
-              await new Promise<void>((resolve) => queueMicrotask(resolve))
-              const application = getResultApplicationSettlement(hashedQueryKey)
-              if (application !== true) await application
-              return getResult(current)
-            })()
-            const settled = () => {
-              deferredResults--
-            }
-            void refresh.then(settled, settled)
-            scheduleDeferredResultSettlement(hashedQueryKey, result, refresh)
-            return
-          }
-        }
-        if (result.isSuccess) {
-          if (retainedQueriesPendingRevalidation.has(hashedQueryKey)) {
-            const query = getQueryCache().find({
-              queryKey,
-              exact: true,
-            })
-            if (query?.state.dataUpdateCount === 0) {
-              // Initial data seeds Query state without a fetch. It must not
-              // satisfy persistence retention that lasts until revalidation.
-              if (!result.isFetching) {
-                observers
-                  .get(hashedQueryKey)
-                  ?.refetch()
-                  .catch(() => {
-                    // Errors handled by the next handleQueryResult invocation
-                  })
-              }
-              return
-            }
-            if (result.isFetching) return
-          }
-          enqueueResultApplication(hashedQueryKey, result, (signal, token) =>
-            needsPersistedBaseline(hashedQueryKey)
-              ? reconcileSuccessfulResult(
-                  queryKey,
-                  result,
-                  token,
-                  signal,
-                  undefined,
-                  fetchStartGenerations.get(hashedQueryKey) ??
-                    directWriteGeneration,
-                )
-              : applySuccessfulResult(
-                  queryKey,
-                  result,
-                  token,
-                  undefined,
-                  signal,
-                ),
-          )
-        }
-
-        if (
-          observedQuery &&
-          result.errorUpdateCount <
-            (observedErrorUpdates.get(observedQuery) ?? 0)
-        ) {
-          observedErrorUpdates.delete(observedQuery)
-        }
-        // Retry attempts can re-notify the previous error before the fetch settles.
-        if (result.isError && result.fetchStatus === `idle`) {
-          const isNewError =
-            !observedQuery ||
-            result.errorUpdateCount !== observedErrorUpdates.get(observedQuery)
-          if (isNewError) {
-            if (observedQuery) {
-              observedErrorUpdates.set(observedQuery, result.errorUpdateCount)
-            }
-            bumpErrorRevision(hashedQueryKey)
-          }
-
-          console.error(
-            devBuild() && process.env.NODE_ENV !== `production`
-              ? `[QueryCollection] Error observing query ${String(queryKey)}:`
-              : `QueryCollection`,
-            result.error,
-          )
-
-          // A failure before the first successful snapshot leaves no usable
-          // collection state. Later refetch failures keep the last ready
-          // snapshot available and report a failureReason.
-          // A re-notified error is the same failure, so it is not reported
-          // again.
-          if (!failBeforeReady(result.error) && isNewError)
-            reportFailing(hashedQueryKey, result.error)
-        }
-      }
-      return handleQueryResult
-    }
-
-    const isSubscribed = (hashedQueryKey: string) => {
-      return unsubscribes.has(hashedQueryKey)
-    }
-
-    applyRefetchResultWhenUnsubscribed = (hashedQueryKey, result) => {
-      if (isSubscribed(hashedQueryKey)) return false
-      const trackedQueryKey = hashToQueryKey.get(hashedQueryKey)
-      if (!trackedQueryKey) return false
-      makeQueryResultHandler(trackedQueryKey)(result)
-      return true
-    }
-
-    const subscribeToQuery = (
-      observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
-      hashedQueryKey: string,
-      ignoredCacheSnapshot?: {
-        data: unknown
-        version: number
-        fetchStart: number | undefined
-      },
-    ) => {
-      if (!isSubscribed(hashedQueryKey)) {
-        // Cache removal does not retire eager ownership. Reattach the observer
-        // to the current cache entry before subscribing to its updates.
-        if (isEager) observer.setOptions(observer.options)
-        const cachedQueryKey = hashToQueryKey.get(hashedQueryKey)!
-        const handleQueryResult = makeQueryResultHandler(cachedQueryKey)
-        const applyResult = (result: QueryObserverResult<any, any>) => {
-          if (ignoredCacheSnapshot && result.isSuccess) {
-            const query = getQuery(observer)
-            if (
-              query.state.data === ignoredCacheSnapshot.data &&
-              query.state.dataUpdateCount === ignoredCacheSnapshot.version &&
-              (query.state.fetchStatus !== `idle` ||
-                queryCollectionCurrentFetchStarts.get(query) ===
-                  ignoredCacheSnapshot.fetchStart)
-            )
-              return
-          }
-          handleQueryResult(result)
-        }
-        const unsubscribeFn = observer.subscribe(applyResult)
-        unsubscribes.set(hashedQueryKey, unsubscribeFn)
-
-        // Process the current result immediately if available
-        // This ensures data is synced when resubscribing to a query with cached data
-        const currentResult = getResult(observer)
-        if (currentResult.isSuccess || currentResult.isError) {
-          applyResult(currentResult)
-        }
-      }
-    }
-
-    const subscribeToQueries = () => {
-      observers.forEach((observer, hashedQueryKey) =>
-        subscribeToQuery(observer, hashedQueryKey),
-      )
-    }
-
-    const unsubscribeFromQueries = () => {
-      unsubscribes.forEach((unsubscribeFn) => {
-        unsubscribeFn()
-      })
-      unsubscribes.clear()
-    }
-
-    ensureEagerSubscription = () => {
-      if (!isEager) return
-      observers.forEach((observer, key) => {
-        const query = getQuery(observer)
-        if (getQueryCache().get(query.queryHash) !== query) {
-          subscribeToQuery(observer, key)
-        }
-      })
-    }
-
-    // Mark that sync has started
-    syncStarted = true
-
-    // Set up event listener for subscriber changes
-    const unsubscribeFromCollectionEvents = collection.on(
-      `subscribers:change`,
-      ({ subscriberCount }) => {
-        if (subscriberCount > 0) {
-          subscribeToQueries()
-        } else if (subscriberCount === 0) {
-          unsubscribeFromQueries()
-        }
-      },
-    )
-
-    // If syncMode is eager, create the initial query without any predicates
-    if (isEager) {
-      const result = createQueryFromOpts({})
-      if (result instanceof Promise) {
-        void result.catch(() => {
-          // Errors are handled by the query result handler.
-        })
-      }
-    } else {
-      if (startupRetentionSettled) {
-        readyRun()
-      } else {
-        // In on-demand mode, there is no initial query, but retained-placeholder
-        // maintenance still needs to finish before the collection is treated as ready.
-        void startupRetentionMaintenancePromise.then(readyRun)
-      }
-    }
-
-    // Always subscribe when sync starts (this could be from preload(), startSync config, or first subscriber)
-    // We'll dynamically unsubscribe/resubscribe based on subscriber count to maintain staleTime behavior
-    subscribeToQueries()
-
-    // Ensure we process any existing query data (QueryObserver doesn't invoke its callback automatically with initial state)
-    observers.forEach((observer, hashedQueryKey) => {
-      const query = getQuery(observer)
-      const directPatch = queryCollectionDirectCachePatches.get(query)
-      if (
-        isOnDemand &&
-        directPatch &&
-        (directPatch.owner !== cacheOwnerToken ||
-          directPatch.session !== syncSession)
-      )
-        return
-      const cachedQueryKey = hashToQueryKey.get(hashedQueryKey)!
-      const handleQueryResult = makeQueryResultHandler(cachedQueryKey)
-      handleQueryResult(getResult(observer))
-    })
-
-    /**
-     * Perform row-level cleanup and remove all tracking for a query.
-     * Callers are responsible for ensuring the query is safe to cleanup.
-     */
-    const unsubscribePendingReadyListeners = (hashedQueryKey: string) => {
-      pendingReadyUnsubscribes.get(hashedQueryKey)?.forEach((unsubscribe) => {
-        unsubscribe()
-      })
-      pendingReadyUnsubscribes.delete(hashedQueryKey)
-    }
-
-    const cleanupQueryInternal = (hashedQueryKey: string) => {
-      const query = observers.get(hashedQueryKey)?.getCurrentQuery()
-      unsubscribes.get(hashedQueryKey)?.()
-      unsubscribes.delete(hashedQueryKey)
-      unsubscribePendingReadyListeners(hashedQueryKey)
-      cancelPersistedRetentionExpiry(hashedQueryKey)
-      retainedQueriesPendingRevalidation.delete(hashedQueryKey)
-      invalidatePendingResultApplication(hashedQueryKey)
-
-      const nextOwnersByRow = removeQueryOwnership(hashedQueryKey)
-      const ownershipTombstone = queryToRows.get(hashedQueryKey)
-      const retireOwnership = () => {
-        if (queryToRows.get(hashedQueryKey) === ownershipTombstone)
-          queryToRows.delete(hashedQueryKey)
-      }
-      const rowsToDelete: Array<any> = []
-
-      nextOwnersByRow.forEach((nextOwners, rowKey) => {
-        const row = collection._state.getAcceptedSyncedRow(rowKey)
-        if (nextOwners.size === 0 && row) {
-          rowsToDelete.push(row)
-        }
-      })
-
-      const shouldWriteMetadata =
-        metadata !== undefined && nextOwnersByRow.size > 0
-      const retentionKey = `${QUERY_COLLECTION_GC_PREFIX}${hashedQueryKey}`
-      const hasRetentionMarker =
-        metadata?.collection.get(retentionKey) !== undefined
-      const needsTransaction =
-        shouldWriteMetadata || rowsToDelete.length > 0 || hasRetentionMarker
-      if (needsTransaction) {
-        // Releasing a Query's rows is housekeeping, not a Query result.
-        begin()
-      }
-
-      nextOwnersByRow.forEach((owners, rowKey) => {
-        if (shouldWriteMetadata) {
-          setPersistedOwners(rowKey, owners)
-        }
-      })
-
-      if (rowsToDelete.length > 0) {
-        rowsToDelete.forEach((row) => {
-          write({ type: `delete`, value: row })
-        })
-      }
-
-      if (hasRetentionMarker) {
-        metadata.collection.delete(retentionKey)
-      }
-
-      const applied = needsTransaction ? commit() : true
-      const retireDeletedPositions = () => {
-        rowsToDelete.forEach((row) => {
-          const key = getKey(row)
-          if (collection._state.getAcceptedSyncedRow(key) === undefined)
-            acceptedRowPositions.delete(key)
-        })
-      }
-      const accepted = whenSyncAccepted(applied)
-      if (accepted === true) retireDeletedPositions()
-      else void accepted.then(retireDeletedPositions, () => undefined)
-      if (applied === true) retireOwnership()
-      else void applied.then(retireOwnership, () => undefined)
-
-      observers.delete(hashedQueryKey)
-      reportRecovered(hashedQueryKey)
-      if (query?.state.fetchStatus !== `fetching`)
-        fetchStartGenerations.delete(hashedQueryKey)
-      hashToQueryKey.delete(hashedQueryKey)
-      errorRevisions.delete(hashedQueryKey)
-      queryRefCounts.delete(hashedQueryKey)
-      effectivePersistedGcTimes.delete(hashedQueryKey)
-    }
-
-    const cleanupQueryIfIdle = (hashedQueryKey: string) => {
-      if (ext) ext.cleanupIfIdle(hashedQueryKey)
-      else cleanupQueryInternal(hashedQueryKey)
-    }
-
-    /**
-     * Force cleanup used by explicit collection cleanup.
-     * Ignores refcounts/hasListeners and removes everything.
-     */
-    const forceCleanupQuery = (hashedQueryKey: string) => {
-      cleanupQueryInternal(hashedQueryKey)
-    }
-
-    // Subscribe to the query client's cache to handle queries that are GCed by tanstack query
-    const unsubscribeQueryCache = queryClient
-      .getQueryCache()
-      .subscribe((event) => {
-        if (
-          event.type === `added` &&
-          partialMatchKey(event.query.queryKey, baseKey)
-        ) {
-          trackCacheQuery(event.query)
-        }
-
-        if (!trackedCacheQueries.has(event.query)) return
-
-        if (event.type === `updated`) {
-          if (event.action.type === `fetch`) {
-            // Every Collection observing a shared Query records this physical
-            // fetch's position, regardless of whose queryFn starts it.
-            let fetchStart = queryCollectionFetchActionStarts.get(event.action)
-            if (fetchStart === undefined) {
-              fetchStart = ++nextQueryCollectionAuthorityPosition
-              queryCollectionFetchActionStarts.set(event.action, fetchStart)
-            }
-            fetchStartGenerations.set(hashKey(event.query.queryKey), fetchStart)
-            // Query Core can coalesce distinct logical subset keys into one
-            // physical Query. Every observer must use that fetch's position.
-            observers.forEach((observer, logicalHash) => {
-              if (getQuery(observer) === event.query)
-                fetchStartGenerations.set(logicalHash, fetchStart)
-            })
-            queryCollectionCurrentFetchStarts.set(event.query, fetchStart)
-            const obsoleteFetchStarts = [
-              ...(fetchApplicationRecords.get(event.query)?.keys() ?? []),
-            ].filter((start) => start !== fetchStart)
-            if (obsoleteFetchStarts.length > 0) {
-              queueMicrotask(() =>
-                retireFetchApplicationRecords(event.query, obsoleteFetchStarts),
-              )
-            }
-            captureFetchResult(event.query, fetchStart)
-          } else if (event.action.type === `success` && !event.action.manual) {
-            // An observer can directly edit this Query while Query Core is
-            // still notifying observers of the fetch. Its success action is
-            // the fetched payload; the current Query state may already hold
-            // the later local edit and must keep that provenance.
-            if (event.query.state.data === event.action.data)
-              queryCollectionDirectCachePatches.delete(event.query)
-            queryCollectionSuccessfulFetchData.set(
-              event.query,
-              event.action.data,
-            )
-            queryCollectionSuccessfulFetchVersions.set(
-              event.query,
-              event.query.state.dataUpdateCount,
-            )
-            const fetchStart = queryCollectionCurrentFetchStarts.get(
-              event.query,
-            )
-            if (fetchStart !== undefined) {
-              queryCollectionSuccessfulFetchStarts.set(event.query, fetchStart)
-              captureFetchResult(event.query, fetchStart)
-              // The observer result handler may attach its application promise
-              // after the cache success action. Capture again in the microtask.
-              queueMicrotask(() => {
-                captureFetchApplications(event.query, fetchStart)
-                retireFetchApplicationRecords(event.query, [fetchStart])
-              })
-            }
-          } else if (event.action.type === `error`) {
-            const fetchStart = queryCollectionCurrentFetchStarts.get(
-              event.query,
-            )
-            if (fetchStart !== undefined) {
-              captureFetchResult(event.query, fetchStart)
-              queueMicrotask(() =>
-                retireFetchApplicationRecords(event.query, [fetchStart]),
-              )
-            }
-          } else if (
-            event.action.type === `setState` &&
-            event.action.state.fetchStatus === `idle`
-          ) {
-            // Query Core uses a setState action, not an error action, when a
-            // reverted cancellation restores the pre-fetch state. Reset also
-            // reaches this terminal state. Neither path should retain causal
-            // fetch records until another fetch happens.
-            const fetchStart = queryCollectionCurrentFetchStarts.get(
-              event.query,
-            )
-            if (fetchStart !== undefined) {
-              queueMicrotask(() =>
-                retireFetchApplicationRecords(event.query, [fetchStart]),
-              )
-            }
-          }
-        }
-
-        // Ownership uses our stable key, not the Query client's optional
-        // custom cache hash function.
-        const hashedKey = hashKey(event.query.queryKey)
-        // A retained fetch no longer needs its start position once it settles
-        // or leaves the cache while the subset has no observer lease.
-        if (
-          !observers.has(hashedKey) &&
-          (event.type === `removed` ||
-            event.query.state.fetchStatus !== `fetching`)
-        ) {
-          fetchStartGenerations.delete(hashedKey)
-        }
-        if (event.type === `removed`) {
-          trackedCacheQueries.delete(event.query)
-          // Only cleanup if this is OUR query (we track it)
-          if (hashToQueryKey.has(hashedKey)) {
-            if (isEager) {
-              unsubscribes.get(hashedKey)?.()
-              unsubscribes.delete(hashedKey)
-              unsubscribePendingReadyListeners(hashedKey)
-              if (collection.subscriberCount > 0) ensureEagerSubscription()
-              return
-            }
-            // TanStack Query GC'd this query after gcTime expired.
-            // Use the guarded cleanup path to avoid deleting rows for active queries.
-            cleanupQueryIfIdle(hashedKey)
-          }
-        }
-      })
-
-    const cleanup = () => {
-      if (activeSyncSession === syncSession) activeSyncSession = undefined
-      ext?.clearTimers()
-      pendingStartupLoads.clear()
-      fullSourceDependents.clear()
-      ensureEagerSubscription = () => {}
-      applyRefetchResultWhenUnsubscribed = () => false
-      unsubscribeFromCollectionEvents()
-      unsubscribeFromQueries()
-      persistedRetentionTimers.forEach((timer) => {
-        clearTimeout(timer)
-      })
-      persistedRetentionTimers.clear()
-      pendingExceptionalResultSettlements.forEach((settlement) => {
-        settlement.reject(new CancelledError())
-      })
-      pendingExceptionalResultSettlements.clear()
-      deferredRefreshes.clear()
-      if (getExceptionalResultSettlement === readExceptionalResultSettlement) {
-        getExceptionalResultSettlement = () => undefined
-      }
-
-      const allHashedKeys = new Set([
-        ...observers.keys(),
-        ...queryToRows.keys(),
-      ])
-
-      // Force cleanup all queries (explicit cleanup path)
-      // This ignores hasListeners and always cleans up
-      for (const hashedKey of allHashedKeys) {
-        forceCleanupQuery(hashedKey)
-      }
-      fetchStartGenerations.clear()
-      unownedDirectWritePositions.clear()
-      acceptedRowPositions.clear()
-      latestAcceptedRowPosition = 0
-
-      // Unsubscribe from cache events (cleanup already happened above)
-      unsubscribeQueryCache()
-
-      // Removing a Query destroys it and synchronously cancels its retryer.
-      // Finish this before a later collection sync can create a replacement.
-      for (const query of [...trackedCacheQueries]) {
-        const belongsToCleanup = [...getLogicalHashes(query)].some((hash) =>
-          allHashedKeys.has(hash),
-        )
-        if (
-          belongsToCleanup &&
-          (isEager ||
-            (ownedCacheQueries.has(query) && query.getObserversCount() === 0))
-        ) {
-          getQueryCache().remove(query)
-        }
-      }
-      for (const query of trackedCacheQueries) {
-        queryCollectionCacheOwners.get(query)?.delete(cacheOwnerToken)
-      }
-      trackedCacheQueries.clear()
-      ownedCacheQueries = new WeakSet<AnyQuery>()
-    }
-
-    /**
-     * Unload a query subset - the subscription-based cleanup path (on-demand mode).
-     *
-     * Called when a live query subscription unsubscribes (via collection._sync.unloadSubset()).
-     *
-     * Flow:
-     * 1. Receives the same predicates that were passed to loadSubset
-     * 2. Computes the queryKey using generateQueryKeyFromOptions (same logic as loadSubset)
-     * 3. Decrements refcount
-     * 4. If refcount reaches 0:
-     *    - Checks hasListeners() to detect invalidateQueries cycles
-     *    - If hasListeners is true: resets refcount (TanStack Query keeping observer alive)
-     *    - If hasListeners is false: calls forceCleanupQuery() to perform row-level GC
-     *
-     * The hasListeners() check prevents premature cleanup during invalidateQueries:
-     * - invalidateQueries causes temporary unsubscribe/resubscribe
-     * - During unsubscribe, our refcount drops to 0
-     * - But observer.hasListeners() is still true (TanStack Query's internal listeners)
-     * - We skip cleanup and reset refcount, allowing resubscribe to succeed
-     *
-     * Ordinary in-flight requests may continue after this observer unsubscribes and remain
-     * cached by TanStack Query. A pending explicit refetch is acquisition-scoped: releasing
-     * its final owner rejects that caller and unsubscribes this observer, which lets Query
-     * cancel the transport when no peer observer still owns it.
-     */
-    const unloadSubset = (options: LoadSubsetOptions) => {
-      // No observer lease exists until startup maintenance has finished.
-      const pending = pendingStartupLoads.get(options)
-      if (pending) {
-        pending.delete(pending.values().next().value!)
-        if (pending.size === 0) pendingStartupLoads.delete(options)
-        return
-      }
-      ext!.unloadSubset(options)
-    }
-
-    const restartAfterScopedRecovery = (
-      cacheRotated: Promise<void>,
-    ): Promise<void> => {
-      if (ext) return ext.restartAfterScopedRecovery(cacheRotated)
-      return loadQueryExtensions().then((mod) =>
-        ensureExtensions(mod).restartAfterScopedRecovery(cacheRotated),
-      )
-    }
-
-    // Create deduplicated loadSubset wrapper for non-eager modes
-    // This prevents redundant snapshot requests when multiple concurrent
-    // live queries request overlapping or subset predicates
-    const loadSubsetDedupe =
-      isEager ? undefined : createQueryFromOpts
-
-    return {
-      loadSubset: loadSubsetDedupe,
-      unloadSubset: isEager ? undefined : unloadSubset,
-      restartAfterScopedRecovery:
-        isOnDemand ? restartAfterScopedRecovery : undefined,
-      cleanup,
-    }
-  }
-
   /**
    * Refetch the query data
    *
@@ -3673,27 +1152,31 @@ export function queryCollectionOptions(
     awaitApplications: boolean,
   ): ReturnType<RefetchFn> => {
     const allQueryKeys = [...hashToQueryKey.values()]
+    const startup = awaitApplications ? eagerStartup : undefined
 
     // A replaced eager Query must reattach before refetch. An idle observer
     // on the same Query is applied explicitly below to avoid an extra fetch.
-    ensureEagerSubscription()
-    const syncSession = activeSyncSession
-    const recoveryEpoch = scopedRecoveryEpoch
+    ensureEagerSubscription[0]()
+    const syncSession = activeSyncSession[0]
+    const recoveryEpoch = scopedRecoveryEpoch[0]
+    const recoveryChanged = () =>
+      scopedRecoveryPending[0] || recoveryEpoch !== scopedRecoveryEpoch[0]
     const refetchPromises = allQueryKeys.map(async (trackedQueryKey) => {
-      if (scopedRecoveryPending) throw new CancelledError()
+      if (scopedRecoveryPending[0]) throw new CancelledError()
       const hashedQueryKey = hashKey(trackedQueryKey)
       const queryObserver = observers.get(hashedQueryKey)
       if (!queryObserver) return undefined
-      const readExceptionalSettlement = getExceptionalResultSettlement
+      let readExceptionalSettlement = getExceptionalResultSettlement[0]
 
       let query = getQuery(queryObserver)
       let startingResult: QueryObserverResult<any, any>
+      let fetchStart: number | undefined
       let fetchRecord: FetchApplicationRecord | undefined
       let result: QueryObserverResult<any, any>
       const recordCausalResult = (
         observedResult: QueryObserverResult<any, any>,
       ): QueryObserverResult<any, any> => {
-        const appliedUnsubscribed = applyRefetchResultWhenUnsubscribed(
+        const appliedUnsubscribed = applyRefetchResultWhenUnsubscribed[0](
           hashedQueryKey,
           observedResult,
         )
@@ -3716,7 +1199,7 @@ export function queryCollectionOptions(
         })
         query = getQuery(queryObserver)
         startingResult = getResult(queryObserver)
-        const fetchStart = queryCollectionCurrentFetchStarts.get(query)
+        fetchStart = queryCollectionCurrentFetchStarts.get(query)
         if (fetchStart !== undefined) {
           fetchRecord = getFetchApplicationRecord(
             query,
@@ -3725,19 +1208,33 @@ export function queryCollectionOptions(
           )
         }
         result = await fetch
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Recovery can start while this fetch is pending.
-        if (scopedRecoveryPending || recoveryEpoch !== scopedRecoveryEpoch) {
+
+        if (recoveryChanged()) {
           throw new CancelledError()
         }
       } catch (error) {
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Recovery can start while this fetch is pending.
-        if (scopedRecoveryPending || recoveryEpoch !== scopedRecoveryEpoch) {
+        if (recoveryChanged()) {
           throw new CancelledError()
         }
         recordCausalResult(getResult(queryObserver))
         throw error
       }
 
+      if (startup && !isMutationPublicationBlocked()) {
+        // The cold eager observer starts transport before the persisted
+        // result handlers are installed. Keep the physical fetch, then join
+        // its application. A newer fetch may have superseded it in the gap.
+        const installed = await startup
+        readExceptionalSettlement = getExceptionalResultSettlement[0]
+        if (
+          !installed ||
+          (fetchStart !== queryCollectionCurrentFetchStarts.get(query) &&
+            !getRecordedResultApplicationSettlement(hashedQueryKey, result))
+        ) {
+          if (opts?.throwOnError) throw new LoadSubsetOperationAbortedError()
+          return result
+        }
+      }
       const causalResult = recordCausalResult(result)
 
       // Query observers can report success before the Query cache records the
@@ -3752,7 +1249,7 @@ export function queryCollectionOptions(
         getRecordedResultApplicationSettlement(hashedQueryKey, result) ??
         getRecordedResultApplicationSettlement(hashedQueryKey, startingResult)
       if (
-        activeSyncSession !== syncSession &&
+        activeSyncSession[0] !== syncSession &&
         exceptionalSettlement === undefined &&
         settlement === undefined
       ) {
@@ -3764,7 +1261,7 @@ export function queryCollectionOptions(
         }
         if (exceptionalSettlement?.type === `pending`) {
           const replacement = await exceptionalSettlement.promise
-          if (recoveryEpoch !== scopedRecoveryEpoch) {
+          if (recoveryEpoch !== scopedRecoveryEpoch[0]) {
             throw new CancelledError()
           }
           if (!replacement.isSuccess && opts?.throwOnError) {
@@ -3781,7 +1278,7 @@ export function queryCollectionOptions(
           await settlement.catch(() => undefined)
         }
       }
-      if (recoveryEpoch !== scopedRecoveryEpoch) throw new CancelledError()
+      if (recoveryEpoch !== scopedRecoveryEpoch[0]) throw new CancelledError()
       return causalResult
     })
 
@@ -3816,9 +1313,7 @@ export function queryCollectionOptions(
     items: Array<any>,
     selectedItems?: Array<any>,
   ): boolean => {
-    const query = queryClient
-      .getQueryCache()
-      .find({ queryKey: key, exact: true })
+    const query = findCachedQuery(key)
     const markUnpatchable = (): void => {
       if (query) unpatchedCacheVersions.set(query, query.state.dataUpdateCount)
     }
@@ -3841,7 +1336,7 @@ export function queryCollectionOptions(
       if (query) {
         queryCollectionDirectCachePatches.set(query, {
           owner: cacheOwnerToken,
-          session: activeSyncSession,
+          session: activeSyncSession[0],
         })
         // An idle eager seed needs a coherent Query status. Keep its zero
         // freshness timestamp; other edits preserve fetch and error state.
@@ -3853,13 +1348,11 @@ export function queryCollectionOptions(
         unpatchedCacheVersions.delete(query)
       } else {
         queryClient.setQueryData(key, data)
-        const seededQuery = queryClient
-          .getQueryCache()
-          .find({ queryKey: key, exact: true })
+        const seededQuery = findCachedQuery(key)
         if (seededQuery)
           queryCollectionDirectCachePatches.set(seededQuery, {
             owner: cacheOwnerToken,
-            session: activeSyncSession,
+            session: activeSyncSession[0],
           })
       }
     }
@@ -3905,7 +1398,7 @@ export function queryCollectionOptions(
   // A direct write takes its position when it is called, so a fetch that
   // starts later counts as newer even if the write applies later.
   const reserveDirectWrite = (): number => {
-    directWriteGeneration = ++nextQueryCollectionAuthorityPosition
+    directWriteGeneration[0] = ++nextQueryCollectionAuthorityPosition[0]
     // A query that is not fetching holds no rows older than this write. A
     // deferred result keeps its own fetch start until it is merged.
     for (const [hashedQueryKey, observer] of observers) {
@@ -3913,9 +1406,9 @@ export function queryCollectionOptions(
         getQuery(observer).state.fetchStatus !== `fetching` &&
         !pendingResultApplications.has(hashedQueryKey)
       )
-        fetchStartGenerations.set(hashedQueryKey, directWriteGeneration)
+        fetchStartGenerations.set(hashedQueryKey, directWriteGeneration[0])
     }
-    return directWriteGeneration
+    return directWriteGeneration[0]
   }
 
   // Only an accepted write gains precedence over an older fetch.
@@ -3926,11 +1419,11 @@ export function queryCollectionOptions(
     // Only a fetch in flight, or a deferred result, can return rows older
     // than this write. Without one, the per-key positions are not needed.
     let older =
-      deferredResults > 0 ||
-      pendingDirectWrites !== undefined ||
+      deferredResults[0] > 0 ||
+      pendingDirectWrites[0] !== undefined ||
       pendingResultApplications.size > 0
     if (!older) {
-      for (const query of trackedCacheQueries) {
+      for (const query of trackedCacheQueries[0]) {
         if (query.state.fetchStatus === `fetching`) {
           older = true
           break
@@ -3942,18 +1435,14 @@ export function queryCollectionOptions(
   }
 
   const noteWaitingDirectWrite = (waiting: Promise<void>): void => {
-    const tail: Promise<void> = Promise.all([
-      pendingDirectWrites,
-      waiting,
-    ]).then(
-      () => {
-        if (pendingDirectWrites === tail) pendingDirectWrites = undefined
-      },
-      () => {
-        if (pendingDirectWrites === tail) pendingDirectWrites = undefined
-      },
+    const clear = () => {
+      if (pendingDirectWrites[0] === tail) pendingDirectWrites[0] = undefined
+    }
+    const tail = Promise.all([pendingDirectWrites[0], waiting]).then(
+      clear,
+      clear,
     )
-    pendingDirectWrites = tail
+    pendingDirectWrites[0] = tail
   }
 
   const updateCacheData: UpdateCacheData<any> = (
@@ -3961,7 +1450,7 @@ export function queryCollectionOptions(
     changedKeys,
     position,
   ) => {
-    writingDirectCache = true
+    writingDirectCache[0] = true
     try {
       const acceptedItems = getItems(changedKeys)
       const accepted = new Map(
@@ -3973,8 +1462,8 @@ export function queryCollectionOptions(
       for (const key of changedKeys) {
         if (accepted.has(key)) {
           acceptedRowPositions.set(key, position)
-          latestAcceptedRowPosition = Math.max(
-            latestAcceptedRowPosition,
+          latestAcceptedRowPosition[0] = Math.max(
+            latestAcceptedRowPosition[0],
             position,
           )
           if ((rowToQueries.get(key)?.size ?? 0) === 0)
@@ -3989,9 +1478,20 @@ export function queryCollectionOptions(
         }
       }
     } finally {
-      writingDirectCache = false
+      writingDirectCache[0] = false
     }
   }
+
+  const patchScopedCaches: [
+    | ((
+        keys: Array<string | number>,
+        patch: (rows: Array<any>) => {
+          patched: Array<any>
+          touched: boolean
+        },
+      ) => Set<AnyQuery>)
+    | undefined,
+  ] = [undefined]
 
   // A direct write patches keys already present in active on-demand cache
   // entries. It cannot infer membership or window replacements from one row,
@@ -4020,35 +1520,10 @@ export function queryCollectionOptions(
     }
 
     if (isOnDemand) {
-      const affectedOwners = new Set(
-        changedKeys.flatMap((key) => [...(rowToQueries.get(key) ?? [])]),
-      )
-      const activeQueries = new Set<AnyQuery>()
+      const activeQueries = patchScopedCaches[0]?.(changedKeys, patchRows)
 
-      for (const [hashedQueryKey, observer] of observers) {
-        const query = getQuery(observer)
-        if (activeQueries.has(query)) continue
-        // Resolved disjoint scopes cannot contain this accepted key. A query
-        // still fetching or awaiting its first result may hold provisional
-        // cached rows, so inspect those entries before their owner is known.
-        if (
-          !affectedOwners.has(hashedQueryKey) &&
-          hasAppliedOwnership(hashedQueryKey) &&
-          query.state.fetchStatus !== `fetching` &&
-          !pendingResultApplications.has(hashedQueryKey)
-        )
-          continue
-        activeQueries.add(query)
-        const data = query.state.data
-        const rows = select && data !== undefined ? select(data) : data
-        if (!Array.isArray(rows)) continue
-        const { patched, touched } = patchRows(rows)
-        if (!touched) continue
-        updateCacheDataForKey(query.queryKey, patched, rows)
-      }
-
-      for (const query of [...trackedCacheQueries]) {
-        if (activeQueries.has(query)) continue
+      for (const query of [...trackedCacheQueries[0]]) {
+        if (activeQueries?.has(query)) continue
         if (ownedByAnotherCollection(query) || query.getObserversCount() > 0)
           continue
         getQueryCache().remove(query)
@@ -4056,7 +1531,7 @@ export function queryCollectionOptions(
       return
     }
 
-    const allCached = [...trackedCacheQueries]
+    const allCached = [...trackedCacheQueries[0]]
 
     if (allCached.length > 0) {
       for (const query of allCached) {
@@ -4100,153 +1575,685 @@ export function queryCollectionOptions(
   } | null = null
 
   // Enhanced internalSync that captures write functions for manual use
-  const enhancedInternalSync: SyncConfig<any>[`sync`] = (syncParams) => {
-    // A direct write validates against every earlier commit, so track when
-    // the last commit is accepted.
-    let earlierCommits: Promise<void> | undefined
-    const commit: typeof syncParams.commit = (signal) => {
-      const applied = syncParams.commit(signal)
-      const accepted = whenSyncAccepted(applied)
-      if (accepted !== true) {
-        const tail = accepted.then(
-          () => {
-            if (earlierCommits === tail) earlierCommits = undefined
-          },
-          () => {
-            if (earlierCommits === tail) earlierCommits = undefined
-          },
+  const makeOptions = (
+    start: (params: QuerySyncParams) => SyncConfigRes,
+  ): CollectionConfig<
+    Record<string, unknown>,
+    string | number,
+    never,
+    QueryCollectionUtils
+  > & { utils: QueryCollectionUtils } => {
+    const enhancedInternalSync: SyncConfig<any>[`sync`] = (syncParams) => {
+      // A direct write validates against every earlier commit, so track when
+      // the last commit is accepted.
+      let earlierCommits: Promise<void> | undefined
+      const commit: typeof syncParams.commit = (signal) => {
+        const applied = syncParams.commit(signal)
+        const accepted = whenSyncAccepted(applied)
+        if (accepted !== true) {
+          const tail = accepted.then(
+            () => {
+              if (earlierCommits === tail) earlierCommits = undefined
+            },
+            () => {
+              if (earlierCommits === tail) earlierCommits = undefined
+            },
+          )
+          earlierCommits = tail
+        }
+        return applied
+      }
+      const params = { ...syncParams, commit }
+      const { begin, write, collection } = params
+      let queryClientMounted = false
+
+      const mountQueryClient = () => {
+        if (!queryClientMounted) {
+          queryClient.mount()
+          queryClientMounted = true
+        }
+      }
+
+      const unmountQueryClient = () => {
+        if (queryClientMounted) {
+          queryClient.unmount()
+          queryClientMounted = false
+        }
+      }
+
+      mountQueryClient()
+
+      // Get the base query key for the context (handle both static and function-based keys)
+      const contextQueryKey =
+        typeof queryKey === `function`
+          ? (queryKey({}) as unknown as Array<unknown>)
+          : (queryKey as unknown as Array<unknown>)
+
+      // Store references for manual write operations
+      const currentWriteContext = {
+        collection,
+        queryClient,
+        queryKey: contextQueryKey,
+        getKey: getKey as (item: any) => string | number,
+        begin,
+        write,
+        commit,
+        updateCacheData,
+        reserveDirectWrite,
+        claimDirectWriteKeys,
+        noteWaitingDirectWrite,
+        earlierCommits: () => earlierCommits,
+      }
+      writeContext = currentWriteContext
+
+      // Call the original internalSync logic, pairing QueryClient mount with the
+      // collection sync lifecycle so focus/reconnect managers dispatch events for
+      // standalone QueryClient usage.
+      const sync = start(params)
+
+      return {
+        ...sync,
+        cleanup: () => {
+          if (writeContext === currentWriteContext) writeContext = null
+          return runCleanupWithLocalTeardown(sync.cleanup, unmountQueryClient)
+        },
+      }
+    }
+
+    // Create write utils using the manual-sync module
+    const writeUtils = createWriteUtils<any, string | number, any>(
+      () => writeContext,
+    )
+
+    // Explicit refetches use the fetch boundary while any handler is active.
+    const runMutationHandler = <TParams>(
+      handler: ((params: TParams) => Promise<void>) | undefined,
+    ): ((params: TParams) => Promise<void>) | undefined =>
+      handler &&
+      (async (params) => {
+        activeMutationHandlerCount++
+        try {
+          await handler(params)
+        } finally {
+          activeMutationHandlerCount--
+        }
+      })
+
+    // Create utils instance with state and dependencies passed explicitly
+    const utils: QueryCollectionUtils = new QueryCollectionUtilsImpl(
+      state,
+      refetch,
+      writeUtils,
+    )
+
+    const sync = withCollectionSyncConfigFactory(
+      { sync: enhancedInternalSync },
+      (source, utilities, startSyncIfIdle) => {
+        const boundUtilities = utilities as Record<
+          string,
+          (...args: Array<any>) => any
+        >
+        for (const name of Object.keys(writeUtils)) {
+          const write = boundUtilities[name]!
+          boundUtilities[name] = (...args) => {
+            startSyncIfIdle()
+            return write(...args)
+          }
+        }
+        return source
+      },
+    )
+
+    const options = {
+      ...baseCollectionConfig,
+      getKey,
+      syncMode,
+      sync,
+      onInsert: runMutationHandler(onInsert),
+      onUpdate: runMutationHandler(onUpdate),
+      onDelete: runMutationHandler(onDelete),
+      utils,
+    }
+
+    return withCollectionConfigFactory(
+      options,
+      (client) =>
+        queryCollectionOptions({
+          ...config,
+          queryClient:
+            client.getDependency<QueryClient>(`queryClient`) ??
+            config.queryClient,
+          id: options.id,
+        }) as typeof options,
+    )
+  }
+
+  const watchQueryCache = (remove: (hash: string) => void) =>
+    queryClient.getQueryCache().subscribe((event) => {
+      if (
+        event.type === `added` &&
+        partialMatchKey(event.query.queryKey, baseKey)
+      ) {
+        trackCacheQuery(event.query)
+      }
+
+      if (!trackedCacheQueries[0].has(event.query)) return
+
+      if (event.type === `updated`) {
+        if (event.action.type === `fetch`) {
+          // Every Collection observing a shared Query records this physical
+          // fetch's position, regardless of whose queryFn starts it.
+          let fetchStart = queryCollectionFetchActionStarts.get(event.action)
+          if (fetchStart === undefined) {
+            fetchStart = ++nextQueryCollectionAuthorityPosition[0]
+            queryCollectionFetchActionStarts.set(event.action, fetchStart)
+          }
+          fetchStartGenerations.set(hashKey(event.query.queryKey), fetchStart)
+          // Query Core can coalesce distinct logical subset keys into one
+          // physical Query. Every observer must use that fetch's position.
+          observers.forEach((observer, logicalHash) => {
+            if (getQuery(observer) === event.query)
+              fetchStartGenerations.set(logicalHash, fetchStart)
+          })
+          queryCollectionCurrentFetchStarts.set(event.query, fetchStart)
+          const obsoleteFetchStarts = [
+            ...(fetchApplicationRecords.get(event.query)?.keys() ?? []),
+          ].filter((start) => start !== fetchStart)
+          if (obsoleteFetchStarts.length > 0) {
+            queueMicrotask(() =>
+              retireFetchApplicationRecords(event.query, obsoleteFetchStarts),
+            )
+          }
+          captureFetchResult(event.query, fetchStart)
+        } else if (event.action.type === `success` && !event.action.manual) {
+          // An observer can directly edit this Query while Query Core is
+          // still notifying observers of the fetch. Its success action is
+          // the fetched payload; the current Query state may already hold
+          // the later local edit and must keep that provenance.
+          if (event.query.state.data === event.action.data)
+            queryCollectionDirectCachePatches.delete(event.query)
+          queryCollectionSuccessfulFetchData.set(event.query, event.action.data)
+          queryCollectionSuccessfulFetchVersions.set(
+            event.query,
+            event.query.state.dataUpdateCount,
+          )
+        }
+        const success = event.action.type === `success` && !event.action.manual
+        const failure = event.action.type === `error`
+        const fetchStart = queryCollectionCurrentFetchStarts.get(event.query)
+        if (
+          fetchStart !== undefined &&
+          (success ||
+            failure ||
+            (event.action.type === `setState` &&
+              event.action.state.fetchStatus === `idle`))
+        ) {
+          if (success)
+            queryCollectionSuccessfulFetchStarts.set(event.query, fetchStart)
+          if (success || failure) captureFetchResult(event.query, fetchStart)
+          // The observer can attach its receipt after this cache notification.
+          queueMicrotask(() => {
+            if (success) captureFetchApplications(event.query, fetchStart)
+            retireFetchApplicationRecords(event.query, [fetchStart])
+          })
+        }
+      }
+
+      // Ownership uses our stable key, not the Query client's optional
+      // custom cache hash function.
+      const hashedKey = hashKey(event.query.queryKey)
+      // A retained fetch no longer needs its start position once it settles
+      // or leaves the cache while the subset has no observer lease.
+      if (
+        !observers.has(hashedKey) &&
+        (event.type === `removed` ||
+          event.query.state.fetchStatus !== `fetching`)
+      ) {
+        fetchStartGenerations.delete(hashedKey)
+      }
+      if (event.type === `removed`) {
+        trackedCacheQueries[0].delete(event.query)
+        if (hashToQueryKey.has(hashedKey)) remove(hashedKey)
+      }
+    })
+
+  const releaseQueryCache = (allHashedKeys: ReadonlySet<string>) => {
+    fetchStartGenerations.clear()
+    unownedDirectWritePositions.clear()
+    acceptedRowPositions.clear()
+    latestAcceptedRowPosition[0] = 0
+    // Removing a Query destroys it and synchronously cancels its retryer.
+    // Finish this before a later collection sync can create a replacement.
+    for (const query of [...trackedCacheQueries[0]]) {
+      const belongsToCleanup = [...getLogicalHashes(query)].some((hash) =>
+        allHashedKeys.has(hash),
+      )
+      if (
+        belongsToCleanup &&
+        (isEager ||
+          (ownedCacheQueries[0].has(query) && query.getObserversCount() === 0))
+      ) {
+        getQueryCache().remove(query)
+      }
+    }
+    for (const query of trackedCacheQueries[0]) {
+      queryCollectionCacheOwners.get(query)?.delete(cacheOwnerToken)
+    }
+    trackedCacheQueries[0].clear()
+    ownedCacheQueries[0] = new WeakSet<AnyQuery>()
+  }
+
+  const disposeBeforeSync = (session: object) => {
+    if (activeSyncSession[0] !== session) return
+    activeSyncSession[0] = undefined
+    eagerStartup = undefined
+    const hashes = new Set(hashToQueryKey.keys())
+    observers.clear()
+    hashToQueryKey.clear()
+    queryRefCounts.clear()
+    releaseQueryCache(hashes)
+  }
+
+  const openQueryObserver = (
+    key: QueryKey,
+    hashedQueryKey: string,
+    subset?: QuerySubsetRequest,
+  ): QueryObserver<Array<any>, any, Array<any>, Array<any>, any> => {
+    const requestOptions = subset?.options ?? {}
+    const extendedMeta = { ...meta }
+    // Query functions need request options, but SSR must not serialize them.
+    Object.defineProperty(extendedMeta, `loadSubsetOptions`, {
+      value: requestOptions,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    })
+    validateQueryKeyPrefix(key)
+
+    const observerOptions: QueryObserverOptions<
+      Array<any>,
+      any,
+      Array<any>,
+      Array<any>,
+      any
+    > = {
+      ...pickDefinedQueryObserverOptions({
+        enabled: enabled,
+        refetchInterval: refetchInterval,
+        retry: retry,
+        retryDelay: retryDelay,
+        staleTime: staleTime,
+        gcTime: gcTime,
+        refetchOnWindowFocus: refetchOnWindowFocus,
+        refetchOnReconnect: refetchOnReconnect,
+        refetchOnMount: refetchOnMount,
+        networkMode: networkMode,
+      }),
+      ...(subset?.initialDataOptions ?? initialDataObserverOptions),
+      queryKey: key,
+      queryFn: (context: Parameters<typeof queryFn>[0]) => {
+        const logicalHash = hashKey(context.queryKey)
+        const physicalQuery = findCachedQuery(context.queryKey)
+        fetchStartGenerations.set(
+          logicalHash,
+          Math.max(
+            fetchStartGenerations.get(logicalHash) ?? 0,
+            directWriteGeneration[0],
+          ),
         )
-        earlierCommits = tail
-      }
-      return applied
+        // A shared Query can outlive the acquisition that installed this
+        // queryFn. Use the Query signal for shared fetches, but preserve its
+        // lazy getter so an ignoring provider does not cause Query Core to
+        // cancel an unobserved fetch.
+        const queryWithSharedSignal = () => {
+          const sharedContext = Object.defineProperties(
+            {} as typeof context,
+            Object.getOwnPropertyDescriptors(context),
+          )
+          sharedContext.meta = {
+            ...context.meta,
+            loadSubsetOptions: {
+              ...requestOptions,
+              get signal() {
+                return context.signal
+              },
+            },
+          }
+          return queryFn(sharedContext)
+        }
+        if (
+          (queryRefCounts.get(logicalHash) ?? 0) > 1 ||
+          (physicalQuery?.getObserversCount() ?? 0) > 1 ||
+          subset?.hasDependents() ||
+          requestOptions.signal?.aborted
+        ) {
+          return queryWithSharedSignal()
+        }
+        const recoverReleasedSignal = (error: unknown) => {
+          if (subset?.canRetry(error, physicalQuery, context.queryKey))
+            return queryWithSharedSignal()
+          throw error
+        }
+        try {
+          return Promise.resolve(queryFn(context)).catch(recoverReleasedSignal)
+        } catch (error) {
+          return recoverReleasedSignal(error)
+        }
+      },
+      meta: extendedMeta,
+      structuralSharing: true,
+      notifyOnChangeProps: `all`,
     }
-    const params = { ...syncParams, commit }
-    const { begin, write, collection } = params
-    let queryClientMounted = false
 
-    const mountQueryClient = () => {
-      if (!queryClientMounted) {
-        queryClient.mount()
-        queryClientMounted = true
-      }
+    const localObserver = new QueryObserver<
+      Array<any>,
+      any,
+      Array<any>,
+      Array<any>,
+      any
+    >(queryClient, observerOptions)
+    const localQuery = getQuery(localObserver)
+    trackOwnedCacheQuery(localQuery, hashedQueryKey)
+
+    hashToQueryKey.set(hashedQueryKey, key)
+    observers.set(hashedQueryKey, localObserver)
+    const physicalFetchStart = queryCollectionCurrentFetchStarts.get(localQuery)
+    if (
+      physicalFetchStart !== undefined &&
+      (localQuery.state.fetchStatus === `fetching` ||
+        queryCollectionSuccessfulFetchData.get(localQuery) ===
+          localQuery.state.data)
+    ) {
+      fetchStartGenerations.set(hashedQueryKey, physicalFetchStart)
     }
 
-    const unmountQueryClient = () => {
-      if (queryClientMounted) {
-        queryClient.unmount()
-        queryClientMounted = false
-      }
-    }
+    // Increment reference count for this query
+    queryRefCounts.set(
+      hashedQueryKey,
+      (queryRefCounts.get(hashedQueryKey) || 0) + 1,
+    )
 
-    mountQueryClient()
+    return localObserver
+  }
 
-    // Get the base query key for the context (handle both static and function-based keys)
-    const contextQueryKey =
-      typeof queryKey === `function`
-        ? (queryKey({}) as unknown as Array<unknown>)
-        : (queryKey as unknown as Array<unknown>)
+  const startEagerProvider = (): PreparedEagerQuery => {
+    const key = typeof queryKey === `function` ? queryKey({}) : queryKey
+    const query = openQueryObserver(key, hashKey(key))
+    // Hold the Query lease while the persisted result handlers load. The
+    // installed sync run subscribes before this bootstrap lease is released.
+    const release = query.subscribe(() => {})
+    return [key, query, release]
+  }
 
-    // Store references for manual write operations
-    const currentWriteContext = {
-      collection,
+  const bindSync = () =>
+    [
+      releaseQueryCache,
+      nextQueryCollectionAuthorityPosition,
+      watchQueryCache,
+      patchScopedCaches,
+      openQueryObserver,
+      activeSyncSession,
+      pendingResultApplications,
+      requiredCacheGenerationFetchStart,
+      scopedRecoveryPending,
+      findCachedQuery,
+      baseKey,
+      fetchStartGenerations,
+      hashKey as (key: QueryKey) => string,
+      queryCollectionCurrentFetchStarts,
+      directWriteGeneration,
+      getQuery,
+      observers,
+      hashToQueryKey,
+      getExceptionalResultSettlement,
+      pendingReadyUnsubscribes,
+      CancelledError,
+      queryToRows,
+      unownedDirectWritePositions,
+      getKey,
+      unsubscribes,
+      queryRefCounts,
+      persistedGcTime,
+      validateQueryKeyPrefix,
+      queryCollectionDirectCachePatches,
+      unpatchedCacheVersions,
+      cacheOwnerToken,
+      queryCollectionSuccessfulFetchVersions,
+      hasCurrentCacheGenerationFetch,
+      getRecordedResultApplicationSettlement,
+      devBuild,
+      rowToQueries,
+      directWriteKeyGenerations,
+      acceptedRowPositions,
+      removeRowOwner,
+      scopedRecoveryEpoch,
+      latestAcceptedRowPosition,
+      compileSingleRowExpression,
+      getLoadSubsetDemandKey,
+      makeComparator,
+      toBooleanPredicate,
+      QUERY_COLLECTION_GC_PREFIX,
+      queryKey,
+      LoadSubsetOperationAbortedError,
+      cancelPreWriteFetch,
+      enabled,
       queryClient,
-      queryKey: contextQueryKey,
-      getKey: getKey as (item: any) => string | number,
-      begin,
-      write,
-      commit,
-      updateCacheData,
-      reserveDirectWrite,
-      claimDirectWriteKeys,
-      noteWaitingDirectWrite,
-      earlierCommits: () => earlierCommits,
-    }
-    writeContext = currentWriteContext
+      trackOwnedCacheQuery,
+      queryCollectionSuccessfulFetchData,
+      select,
+      getResult,
+      InvalidQueryResultError,
+      pendingDirectWrites,
+      isMutationPublicationBlocked,
+      queryCollectionSuccessfulFetchStarts,
+      deepEquals,
+      addRowOwner,
+      whenSyncAccepted,
+      recordResultApplicationSettlement,
+      writingDirectCache,
+      hasAppliedOwnership,
+      awaitingFetchSuccessVersions,
+      awaitingFetchSuccessNotification,
+      deferredResults,
+      updateCacheDataForKey,
+      applyRefetchResultWhenUnsubscribed,
+      ensureEagerSubscription,
+      removeQueryOwnership,
+    ] as const
 
-    // Call the original internalSync logic, pairing QueryClient mount with the
-    // collection sync lifecycle so focus/reconnect managers dispatch events for
-    // standalone QueryClient usage.
-    const syncResult = internalSync(params)
-    const sync =
-      typeof syncResult === `function`
-        ? { cleanup: syncResult }
-        : typeof syncResult === `object`
-          ? syncResult
-          : {}
+  const openSyncRun = (persistence: SyncPersistenceCapabilityV1 | null) => {
+    const syncSession = {}
+    patchScopedCaches[0] = undefined
+    activeSyncSession[0] = syncSession
+    eagerStartup = undefined
+    pendingResultApplications.clear()
+    scopedRecoveryPending[0] = false
+    const rotationPosition =
+      persistence?.startupCacheGenerationRotated === true
+        ? nextQueryCollectionAuthorityPosition[0]
+        : undefined
+    requiredCacheGenerationFetchStart[0] = rotationPosition
+    // Rebuild on every start so caches created while sync was stopped are owned.
+    trackedCacheQueries[0] = new Set(
+      getQueryCache().findAll({ queryKey: baseKey }),
+    )
+    for (const query of trackedCacheQueries[0]) {
+      const fetchStart = queryCollectionCurrentFetchStarts.get(query)
+      const fetchStatus = query.state.fetchStatus
+      if (fetchStatus === `fetching`) {
+        const queryHash = hashKey(query.queryKey)
+        fetchStartGenerations.set(
+          queryHash,
+          fetchStart ??
+            fetchStartGenerations.get(queryHash) ??
+            directWriteGeneration[0],
+        )
+      }
+      if (
+        rotationPosition !== undefined &&
+        fetchStatus !== `idle` &&
+        fetchStart === undefined
+      ) {
+        // Work started before the cache listener cannot establish a
+        // replacement persisted cache generation.
+        queryCollectionCurrentFetchStarts.set(query, rotationPosition)
+      }
+    }
+
+    return syncSession
+  }
+  const startCollectionSync = (params: QuerySyncParams): SyncConfigRes => {
+    const metadata = params.metadata
+    const capability = metadata
+      ? validateSyncPersistenceCapability(metadata.persistence)
+      : null
+    const retention = metadata?.collection.list(QUERY_COLLECTION_GC_PREFIX)
+    const onDemand = isOnDemand
+    const session = openSyncRun(capability)
+    const input: QuerySyncStart = [
+      params,
+      session,
+      capability,
+      retention,
+      onDemand,
+    ]
+    if (!onDemand && capability === null && !retention?.length)
+      return startEagerSync(input, bindSync())
+
+    const bindings = bindSync()
+    const run = (module: AdvancedSyncModule) =>
+      module.startQuerySync(input, bindings)
+    if (cachedAdvancedSync) return run(cachedAdvancedSync)
+
+    const expired = retention?.some(({ key, value }) => {
+      if (!value || typeof value !== `object`) return false
+      const entry = value as Record<string, unknown>
+      return (
+        entry.queryHash === key.slice(QUERY_COLLECTION_GC_PREFIX.length) &&
+        entry.mode === `ttl` &&
+        typeof entry.expiresAt === `number` &&
+        Number.isFinite(entry.expiresAt) &&
+        entry.expiresAt <= Date.now()
+      )
+    })
+    let removeQuery = (_hash: string) => {}
+    const stopWatching = watchQueryCache((hash) => removeQuery(hash))
+    input[6] = (remove) => {
+      removeQuery = remove
+      return stopWatching
+    }
+    const prepared = !onDemand && !expired ? startEagerProvider() : undefined
+    input[5] = prepared
+
+    let active = true
+    let installed: SyncConfigRes | undefined
+    let retireStartup: (() => void) | undefined
+    const pending = new Map<LoadSubsetOptions, Set<object>>()
+    const startup = new Promise<SyncConfigRes | void>((resolve, reject) => {
+      if (prepared) retireStartup = resolve
+      void loadAdvancedSync()
+        .then((module) => {
+          if (active) {
+            try {
+              installed = run(module)
+            } finally {
+              if (activeSyncSession[0] === session) eagerStartup = undefined
+              prepared?.[2]()
+            }
+          }
+          resolve(installed)
+        })
+        .catch(reject)
+    })
+    if (prepared) eagerStartup = startup
+    void startup.catch((error: unknown) => {
+      if (active) params.fail(error)
+    })
 
     return {
-      ...sync,
+      loadSubset: onDemand
+        ? (options) => {
+            if (installed) return installed.loadSubset!(options)
+            const token = {}
+            const owners = pending.get(options) ?? new Set()
+            owners.add(token)
+            pending.set(options, owners)
+            return startup.then((result) => {
+              if (!active || !owners.delete(token))
+                throw new LoadSubsetOperationAbortedError()
+              if (owners.size === 0) pending.delete(options)
+              const settled = result?.loadSubset?.(options)
+              return settled === true ? undefined : settled
+            })
+          }
+        : undefined,
+      unloadSubset: onDemand
+        ? (options) => {
+            const owners = pending.get(options)
+            if (owners) {
+              owners.delete(owners.values().next().value!)
+              if (owners.size === 0) pending.delete(options)
+            } else installed?.unloadSubset?.(options)
+          }
+        : undefined,
+      restartAfterScopedRecovery: onDemand
+        ? (rotated) =>
+            installed
+              ? installed.restartAfterScopedRecovery?.(rotated)
+              : startup.then((result) =>
+                  result?.restartAfterScopedRecovery?.(rotated),
+                )
+        : undefined,
       cleanup: () => {
-        if (writeContext === currentWriteContext) writeContext = null
-        return runCleanupWithLocalTeardown(sync.cleanup, unmountQueryClient)
+        active = false
+        pending.clear()
+        if (!installed) {
+          retireStartup?.()
+          stopWatching()
+          prepared?.[2]()
+          disposeBeforeSync(session)
+        }
+        return installed?.cleanup?.()
       },
     }
   }
 
-  // Create write utils using the manual-sync module
-  const writeUtils = createWriteUtils<any, string | number, any>(
-    () => writeContext,
-  )
-
-  // Explicit refetches use the fetch boundary while any handler is active.
-  const runMutationHandler = <TParams>(
-    handler: ((params: TParams) => Promise<void>) | undefined,
-  ): ((params: TParams) => Promise<void>) | undefined =>
-    handler &&
-    (async (params) => {
-      activeMutationHandlerCount++
-      try {
-        await handler(params)
-      } finally {
-        activeMutationHandlerCount--
-      }
-    })
-
-  // Create utils instance with state and dependencies passed explicitly
-  const utils: QueryCollectionUtils = new QueryCollectionUtilsImpl(
-    state,
-    refetch,
-    writeUtils,
-  )
-
-  const sync = withCollectionSyncConfigFactory(
-    { sync: enhancedInternalSync },
-    (source, utilities, startSyncIfIdle) => {
-      const boundUtilities = utilities as Record<
-        string,
-        (...args: Array<any>) => any
-      >
-      for (const name of Object.keys(writeUtils)) {
-        const write = boundUtilities[name]!
-        boundUtilities[name] = (...args) => {
-          startSyncIfIdle()
-          return write(...args)
-        }
-      }
-      return source
-    },
-  )
-
-  const options = {
-    ...baseCollectionConfig,
-    getKey,
-    syncMode,
-    sync,
-    onInsert: runMutationHandler(onInsert),
-    onUpdate: runMutationHandler(onUpdate),
-    onDelete: runMutationHandler(onDelete),
-    utils,
-  }
-
-  return withCollectionConfigFactory(
-    options,
-    (client) =>
-      queryCollectionOptions({
-        ...config,
-        queryClient:
-          client.getDependency<QueryClient>(`queryClient`) ??
-          config.queryClient,
-        id: options.id,
-      }) as typeof options,
-  )
+  return { bindSync, options: makeOptions(startCollectionSync) }
 }
+
+type PreparedEagerQuery = [
+  key: QueryKey,
+  query: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
+  release: () => void,
+]
+
+type QueryRuntime = ReturnType<typeof createQueryRuntime>
+export type QuerySyncBindings = ReturnType<QueryRuntime[`bindSync`]>
+export interface QuerySubsetRequest {
+  options: LoadSubsetOptions
+  initialDataOptions: {
+    initialData: () => undefined
+    initialDataUpdatedAt: undefined
+    placeholderData: undefined
+  }
+  hasDependents: () => boolean
+  canRetry: (
+    error: unknown,
+    query: AnyQuery | undefined,
+    key: QueryKey,
+  ) => boolean
+}
+
+type QuerySyncParams = Parameters<SyncConfig<any>[`sync`]>[0]
+type RetentionEntries = ReturnType<
+  NonNullable<QuerySyncParams[`metadata`]>[`collection`][`list`]
+>
+export type QuerySyncStart = [
+  params: QuerySyncParams,
+  session: object,
+  capability: SyncPersistenceCapabilityV1 | null,
+  retention: RetentionEntries | undefined,
+  onDemand: boolean,
+  prepared?: PreparedEagerQuery,
+  adoptCacheWatch?: (remove: (hash: string) => void) => () => void,
+]

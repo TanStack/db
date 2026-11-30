@@ -16,6 +16,7 @@
  * Collection, metadata and dehydrate/hydrate paths record the original cuts.
  * Native SQLite and arbitrary transport retries are separate receiving paths.
  */
+import fc from 'fast-check'
 import { hashKey } from '@tanstack/query-core'
 import {
   DbClient,
@@ -1200,4 +1201,214 @@ oracleProperty({
   },
   check: (_h, trace, expected) =>
     checkCuts(trace, expected, 'overlapping fetch values'),
+})
+
+// Each call made during startup retention maintenance has its own acquisition.
+// The model counts authored releases, even when the calls reused one options
+// object. Only surviving acquisitions can start the shared provider fetch.
+const startupRetirementStates = [
+  `partial release`,
+  `full release`,
+  `cleanup`,
+] as const
+
+const distinctPartialRelease = `partial release of distinct requests`
+
+const startupRetirementHistory = fc.record({
+  requests: fc.integer({ min: 2, max: 5 }),
+  sharedOptions: fc.boolean(),
+  keepOne: fc.boolean(),
+  retirement: fc.constantFrom(...startupRetirementStates),
+})
+
+type StartupRetirementHistory =
+  typeof startupRetirementHistory extends fc.Arbitrary<infer History>
+    ? History
+    : never
+
+const startupConstructionStates = new WeakMap<
+  StartupRetirementHistory,
+  ReadonlyArray<string>
+>()
+
+function rememberStartupConstruction(
+  history: StartupRetirementHistory,
+  states: ReadonlyArray<string>,
+) {
+  startupConstructionStates.set(history, states)
+  return history
+}
+
+oracleProperty<StartupRetirementHistory, Array<Observation>>({
+  id: `query-db.ownership.startup-retirement`,
+  law: {
+    statement: `An acquisition released during startup retention maintenance rejects with AbortError and cannot start provider work. Cleanup releases all pending acquisitions. Surviving acquisitions of the same demand share one fetch.`,
+    authority: `Collection subscription lifecycle acquisition cancellation and the Query DB ownership lifecycle startup retention and per-call ownership contracts.`,
+    limits: `A warm Query DB module, one on-demand Collection, until-revalidated metadata, identical semantic demands, and a controlled provider.`,
+  },
+  owns: [`src/query.ts#queryCollectionOptions`],
+  histories: {
+    arbitrary: startupRetirementHistory,
+    runs: 12,
+    fixedSeeds: [2492],
+    states: [...startupRetirementStates, distinctPartialRelease],
+    constructed: [
+      ...startupRetirementStates.map((retirement) => ({
+        name: retirement,
+        enters: [retirement],
+        build: (history: StartupRetirementHistory) =>
+          rememberStartupConstruction({ ...history, retirement }, [retirement]),
+      })),
+      {
+        name: distinctPartialRelease,
+        enters: [`partial release`, distinctPartialRelease],
+        build: (history) =>
+          rememberStartupConstruction(
+            { ...history, sharedOptions: false, retirement: `partial release` },
+            [`partial release`, distinctPartialRelease],
+          ),
+      },
+    ],
+  },
+  model(history) {
+    const active =
+      history.retirement === `partial release`
+        ? history.keepOne
+          ? 1
+          : history.requests - 1
+        : 0
+    const retired = history.requests - active
+    return [
+      { checkpoint: `before retirement`, value: 0 },
+      { checkpoint: `reach`, value: history.retirement },
+      ...(!history.sharedOptions && history.retirement === `partial release`
+        ? [{ checkpoint: `reach`, value: distinctPartialRelease }]
+        : []),
+      {
+        checkpoint: `settlement`,
+        value: {
+          fulfilled: active,
+          aborts: retired,
+          outcomes: history.sharedOptions
+            ? undefined
+            : Array.from({ length: history.requests }, (_, i) =>
+                i < retired ? `AbortError` : `fulfilled`,
+              ),
+          calls: Number(active > 0),
+          ids: active > 0 ? [shared.id] : [],
+        },
+      },
+    ]
+  },
+  async driver(history, record) {
+    // A completed on-demand startup warms the same extension import used by
+    // subsequent sync runs, independently of test execution order.
+    const warm = createOwnershipFixture({
+      id: `warm-startup-module`,
+      results: [],
+    })
+    await warm.collection.preload()
+    const id = `startup-retirement`
+    const subset = categorySubset(`detail`)
+    const key = hashKey([id, getLoadSubsetDemandKey(subset)])
+    const { collection, queryFn } = createOwnershipFixture({
+      id,
+      results: [[shared]],
+      setupMetadata: (metadata) =>
+        metadata.collection.set(`queryCollection:gc:${key}`, {
+          queryHash: key,
+          mode: `until-revalidated`,
+        }),
+    })
+    const requests = Array.from({ length: history.requests }, () =>
+      history.sharedOptions ? subset : { ...subset },
+    )
+    const settlements = Promise.allSettled(
+      requests.map((request) => collection._sync.loadSubset(request)),
+    )
+    record(`before retirement`, queryFn.mock.calls.length)
+    if (history.retirement === `cleanup`) {
+      await collection.cleanup()
+      record(`reach`, `cleanup`)
+    } else {
+      const retired =
+        history.retirement === `full release`
+          ? requests.length
+          : history.keepOne
+            ? requests.length - 1
+            : 1
+      for (const request of requests.slice(0, retired))
+        collection._sync.unloadSubset(request)
+      record(
+        `reach`,
+        retired === requests.length ? `full release` : `partial release`,
+      )
+    }
+    if (!history.sharedOptions && history.retirement === `partial release`)
+      record(`reach`, distinctPartialRelease)
+    const outcomes = await settlements
+    record(`settlement`, {
+      fulfilled: outcomes.filter(({ status }) => status === `fulfilled`).length,
+      aborts: outcomes.filter(
+        (result) =>
+          result.status === `rejected` && result.reason?.name === `AbortError`,
+      ).length,
+      outcomes: history.sharedOptions
+        ? undefined
+        : outcomes.map((result) =>
+            result.status === `fulfilled` ? `fulfilled` : result.reason?.name,
+          ),
+      calls: queryFn.mock.calls.length,
+      ids: rows(collection),
+    })
+  },
+  check(history, trace, expected) {
+    const verdict = checkCuts(
+      trace,
+      expected,
+      `startup acquisition cancellation`,
+    )
+    if (verdict !== pass) return verdict
+    const reached = new Set(
+      trace
+        .filter((entry) => entry.checkpoint === `reach`)
+        .map((entry) => entry.value),
+    )
+    const missing = startupConstructionStates
+      .get(history)
+      ?.find((state) => !reached.has(state))
+    return missing === undefined
+      ? pass
+      : violation(
+          `reach`,
+          `constructed history did not enter ${missing}`,
+          `startup acquisition cancellation`,
+        )
+  },
+  calibrations: [
+    ...startupRetirementStates.map((retirement) => ({
+      name: `omits the ${retirement} observation`,
+      history: { constructed: retirement },
+      law: `startup acquisition cancellation`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    {
+      name: `exchanges the released and surviving acquisition outcomes`,
+      history: { constructed: distinctPartialRelease },
+      law: `startup acquisition cancellation`,
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `settlement`) return entry
+          const settlement = entry.value as { outcomes: Array<string> }
+          return {
+            ...entry,
+            value: {
+              ...settlement,
+              outcomes: [...settlement.outcomes].reverse(),
+            },
+          }
+        }),
+    },
+  ],
 })

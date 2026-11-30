@@ -1,8 +1,25 @@
+import { readFile } from 'node:fs/promises'
 import { defineConfig, mergeConfig } from 'vitest/config'
 import { tanstackViteConfig } from '@tanstack/vite-config'
 import packageJson from './package.json'
 
 const config = defineConfig({
+  plugins: [
+    {
+      name: `query-eager-runtime`,
+      enforce: `pre`,
+      async load(id) {
+        if (!id.endsWith(`/src/query-eager-sync.ts`)) return
+        const runtime = id.replace(/query-eager-sync\.ts$/, `query-sync.ts`)
+        this.addWatchFile(runtime)
+        const source = await readFile(runtime, `utf8`)
+        const marker = `const advancedRuntime = true as boolean`
+        if (!source.includes(marker))
+          this.error(`Cannot specialize the eager Query DB runtime`)
+        return source.replace(marker, `const advancedRuntime = false as boolean`)
+      },
+    },
+  ],
   test: {
     name: packageJson.name,
     include: [`tests/**/*.test.ts`],

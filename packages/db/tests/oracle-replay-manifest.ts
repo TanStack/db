@@ -1897,6 +1897,11 @@ const ownerGroups: ReadonlyArray<
   ],
   [`db/tests/query/compiler/evaluators-oracle.test.ts`, `evaluators`, `like`],
   [
+    `db/tests/query/compiler/cold-public-ir-oracle.test.ts`,
+    `evaluators`,
+    `cold-public-ir`,
+  ],
+  [
     `db/tests/sync-metadata-session-oracle.property.test.ts`,
     `sync-metadata-session`,
     [
@@ -2477,11 +2482,13 @@ const enumeratedProperties = new Set([
   `query-db.failing-queries`,
   `collection-lifecycle.gc-retention-boundaries.electric-postgres`,
   `query-db.ownership.reacquisition`,
+  `query-db.ownership.startup-retirement`,
   `query-db.ownership.published-owners`,
   `query-db.ownership.direct-lifetime`,
   `query-db.ownership.direct-order`,
   `query-db.ownership.overlap`,
   `query-db.ownership.application-failure`,
+  `query-db.ownership.cold-refetch`,
   `query-db.ownership.handler-failure`,
   `query-db.ownership.empty-result`,
   `query-db.ownership.reentrant-receipt`,
