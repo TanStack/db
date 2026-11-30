@@ -67,6 +67,11 @@ let run = 0
 
 export class PersistedOperationFailed extends Error {}
 
+type PeerCommit = Pick<
+  PersistedTx,
+  `mutations` | `rowMetadataMutations` | `collectionMetadataMutations`
+>
+
 type RestartableRecoveryDriver = RecoveryDriver & {
   restartSource: () => Promise<void>
   reloadSource: () => Promise<void>
@@ -75,6 +80,8 @@ type RestartableRecoveryDriver = RecoveryDriver & {
   subscribeRows: (notify: () => void) => () => void
   restoredRow: () => unknown
   replayedDroppedNotice: () => boolean
+  holdNextSourceNotice: () => () => number
+  sourceCommitIds: () => ReadonlyArray<string>
   writeThroughPeerLocalMutations: (
     mutations: Array<PersistedMutationEnvelope>,
   ) => Promise<{
@@ -82,12 +89,13 @@ type RestartableRecoveryDriver = RecoveryDriver & {
     replay: PersistedTx[`rowMetadataMutations`]
   }>
   writeThroughPeerCoordinator: (
-    writes: Pick<
-      PersistedTx,
-      `mutations` | `rowMetadataMutations` | `collectionMetadataMutations`
-    >,
+    writes: PeerCommit,
     dropNotice?: boolean,
   ) => Promise<PersistedTx[`rowMetadataMutations`]>
+  submitPeerCommit: (
+    writes: PeerCommit,
+    dropNotice?: boolean,
+  ) => Promise<number>
 }
 
 /**
@@ -104,10 +112,14 @@ export async function createSQLiteDriver(
     beforeHydrationScope?: () => Promise<void>
     afterHydrationScope?: (error?: unknown) => void
     beforePullSince?: () => void | Promise<void>
+    observePullSince?: (
+      response: Awaited<ReturnType<BrowserCollectionCoordinator[`pullSince`]>>,
+    ) => void
     beforeRowKeyLookup?: (row: Row) => void
     sourceCommitController?: () => AbortController | null
     onReceiptRejection?: (error: unknown) => void
     onReceiptApplied?: () => void
+    onHeldSubsetReadFailure?: () => void
     recordRecoveryInputs?: boolean
     includeReplayDetails?: boolean
   } = {},
@@ -194,6 +206,7 @@ export async function createSQLiteDriver(
       )
         response = { ...response, deltas: stored.deltas }
     }
+    options.observePullSince?.(response)
     if (response.ok && (response.requiresFullReload || !response.deltas)) {
       if (options.recordRecoveryInputs !== false)
         recorder.delivered({
@@ -256,8 +269,10 @@ export async function createSQLiteDriver(
               readHoldGate = undefined
               current.entered()
               await current.gate
-              if (current.fails)
+              if (current.fails) {
+                options.onHeldSubsetReadFailure?.()
                 throw new Error(`simulated local loadSubset failure`)
+              }
             }
             if (recovery) await boundary(`read`)
             const rows = await adapter.loadSubset(...args)
@@ -373,9 +388,38 @@ export async function createSQLiteDriver(
   })
   let droppedTransaction: string | undefined
   const subscribeSource = coordinators[0]!.subscribe.bind(coordinators[0])
-  coordinators[0]!.subscribe = (id, receive) =>
-    subscribeSource(id, (message) => {
-      const payload = message.payload as { type: string; txId?: string }
+  type ReceiveNotice = Parameters<typeof subscribeSource>[1]
+  let receiveCurrentNotice: ReceiveNotice | undefined
+  let heldSourceNotice:
+    | {
+        sourceIndex: number
+        captured?: {
+          receive: ReceiveNotice
+          message: Parameters<ReceiveNotice>[0]
+          rowVersion: number
+        }
+      }
+    | undefined
+  coordinators[0]!.subscribe = (subscribedCollectionId, receive) => {
+    receiveCurrentNotice = receive
+    return subscribeSource(subscribedCollectionId, (message) => {
+      const payload = message.payload as {
+        type: string
+        txId?: string
+        latestRowVersion: number
+      }
+      if (
+        heldSourceNotice &&
+        payload.type === `tx:committed` &&
+        payload.txId === sourceTransactions[heldSourceNotice.sourceIndex]?.txId
+      ) {
+        heldSourceNotice.captured = {
+          receive,
+          message,
+          rowVersion: payload.latestRowVersion,
+        }
+        return
+      }
       if (
         droppedTransaction !== undefined &&
         payload.type === `tx:committed` &&
@@ -387,6 +431,7 @@ export async function createSQLiteDriver(
       }
       receive(message)
     })
+  }
   let sourceStopped = false
   const quiesce = async () => {
     // Each empty source commit enters the wrapper after already delivered
@@ -520,6 +565,32 @@ export async function createSQLiteDriver(
   const currentMetadata = () => currentSource().metadata!
   const collection = collections[0]!
   let nextDirectPeerTx = 0
+  // A history can commit a later peer write during a receiver pull. Wait for
+  // its notice without draining the receiver whose recovery is still held.
+  const submitPeerCommit = async (writes: PeerCommit, dropNotice = false) => {
+    const before = notices.length
+    const txId = `direct-peer-write-${++nextDirectPeerTx}`
+    if (dropNotice) droppedTransaction = txId
+    const result = await coordinators[1]!
+      .requestApplyCommittedTx(storageId, {
+        txId,
+        term: 1,
+        seq: 1,
+        rowVersion: 1,
+        cacheGenerationClaimId: seedClaim?.claimId,
+        ...writes,
+      })
+      .catch((cause: unknown) => {
+        throw new PersistedOperationFailed(`the peer request threw`, {
+          cause,
+        })
+      })
+    if (!result.ok)
+      throw new PersistedOperationFailed(
+        `the peer coordinator rejected its write: ${result.code}`,
+      )
+    return awaitNotice(before, false, txId)
+  }
   const receipts: Array<Promise<void>> = []
   const receiptStates: Array<ReceiptState> = []
   const rejections: Array<string> = []
@@ -624,6 +695,23 @@ export async function createSQLiteDriver(
     replayedDroppedNotice: () =>
       receivedWithoutNotice !== undefined &&
       replayedPeerTransactions.includes(receivedWithoutNotice),
+    sourceCommitIds: () => sourceTransactions.map(({ txId }) => txId),
+    holdNextSourceNotice: () => {
+      if (heldSourceNotice) throw new Error(`a source notice is already held`)
+      heldSourceNotice = { sourceIndex: sourceTransactions.length }
+      return () => {
+        const captured = heldSourceNotice?.captured
+        heldSourceNotice = undefined
+        if (!captured || !receiveCurrentNotice)
+          throw new Error(
+            `the coordinator did not deliver the held source notice`,
+          )
+        if (receiveCurrentNotice === captured.receive)
+          throw new Error(`the source did not replace its receiver`)
+        receiveCurrentNotice(captured.message)
+        return captured.rowVersion
+      }
+    },
     subscribeRows: (notify) => {
       const subscription = collection.subscribeChanges(notify, {
         includeInitialState: false,
@@ -657,33 +745,14 @@ export async function createSQLiteDriver(
         replay: await readReplayRowMetadata(latestRowVersion, notice.txId),
       }
     },
-    writeThroughPeerCoordinator: async (writes, dropNotice = false) => {
-      const before = notices.length
+    submitPeerCommit: async (writes, dropNotice) =>
+      (await submitPeerCommit(writes, dropNotice)).rowVersion,
+    writeThroughPeerCoordinator: async (writes, dropNotice) => {
       const { latestRowVersion } = await adapters[0]!.loadResumeSnapshot(
         target,
         { includeRows: false },
       )
-      const txId = `direct-peer-write-${++nextDirectPeerTx}`
-      if (dropNotice) droppedTransaction = txId
-      const result = await coordinators[1]!
-        .requestApplyCommittedTx(storageId, {
-          txId,
-          term: 1,
-          seq: 1,
-          rowVersion: 1,
-          cacheGenerationClaimId: seedClaim?.claimId,
-          ...writes,
-        })
-        .catch((cause: unknown) => {
-          throw new PersistedOperationFailed(`the peer request threw`, {
-            cause,
-          })
-        })
-      if (!result.ok)
-        throw new PersistedOperationFailed(
-          `the peer coordinator rejected its write: ${result.code}`,
-        )
-      await awaitNotice(before, false, txId)
+      const { txId } = await submitPeerCommit(writes, dropNotice)
       await quiesce().catch((cause: unknown) => {
         throw new PersistedOperationFailed(
           `the receiving source failed to settle`,

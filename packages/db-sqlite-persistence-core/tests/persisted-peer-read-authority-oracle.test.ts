@@ -457,11 +457,11 @@ type OldReplay = {
   timing: (typeof oldReplayStates)[number]
   version: number
 }
-const oldReplayLaw = `an old replay cannot hide a current commit after storage resets`
-oracleProperty<OldReplay, Array<string>>({
+const oldReplayLaw = `an old replay cannot publish in the replacement sync run`
+oracleProperty<OldReplay, Array<string | undefined>>({
   id: `persistence.restarted-receiver-accepts-current-notice`,
   law: {
-    statement: `An old replay still waiting to enter storage cannot prevent the restarted Collection from accepting a commit from the replacement storage epoch.`,
+    statement: `An old replay still waiting to enter storage cannot restore retired metadata or prevent the restarted Collection from accepting a commit from the replacement storage epoch.`,
     authority: `The collection reset contract and sync-run invalidation (project glossary).`,
     limits: `Controlled coordinator and storage with an eager receiving Collection. The old reply is available before scope admission, or the pull rejects and uses the durable fallback.`,
   },
@@ -485,8 +485,8 @@ oracleProperty<OldReplay, Array<string>>({
   },
   model: ({ timing }) =>
     timing === `detailed response arrives after cleanup`
-      ? [`current`, `peer metadata`]
-      : [`current`],
+      ? [`current`, `peer metadata`, undefined]
+      : [`current`, undefined],
   driver: async ({ timing, version }, observe) => {
     const adapter = createRecordingAdapter([{ id: `old`, title: `old epoch` }])
     const coordinator = createCoordinatorHarness()
@@ -581,7 +581,9 @@ oracleProperty<OldReplay, Array<string>>({
               latestRowVersion: version,
               changedRows: [{ key: retired.id, value: retired }],
               deletedKeys: [],
-              rowMetadataMutations: [],
+              rowMetadataMutations: [
+                { type: `set`, key: `retired-only`, value: `old metadata` },
+              ],
               collectionMetadataMutations: [],
             },
           ],
@@ -640,6 +642,7 @@ oracleProperty<OldReplay, Array<string>>({
       observe(`live rows after current notice`, [
         ...[...collection.keys()].sort(),
         ...(lateResponse ? [source.metadata?.row.get(`undemanded`)] : []),
+        source.metadata?.row.get(`retired-only`),
       ])
       observe(`retired replay timing`, timing)
     } finally {
@@ -666,40 +669,70 @@ oracleProperty<OldReplay, Array<string>>({
 
 const newerMetadataLaw = `a covered key takes the metadata from its later durable read`
 const rereadDemands = [`active demand`, `retired demand`] as const
+const rereadNotices = [
+  `explicit metadata`,
+  `legacy row`,
+  `row deletion`,
+] as const
 type RereadMetadata = {
   demand: (typeof rereadDemands)[number]
+  notice: (typeof rereadNotices)[number]
   rank: number
 }
+const rereadState = ({ demand, notice }: Omit<RereadMetadata, `rank`>) =>
+  notice === `explicit metadata` ? demand : `${demand}, ${notice}`
+const rereadCases = rereadDemands.flatMap((demand) =>
+  rereadNotices.map((notice) => ({ demand, notice })),
+)
 oracleProperty<RereadMetadata, unknown>({
   id: `persistence.covered-metadata-from-newer-read`,
   law: {
     statement: `When an older named notice forces a row reread, any metadata that reread supplies comes from the newer durable write. The older notice cannot overwrite it.`,
     authority: `Sync metadata session decisions D15 and D18.`,
-    limits: `Two durable writes to one row, an older notice, and active or retired on-demand validation over a controlled adapter.`,
+    limits: `Two durable writes to one row, an older notice, and active or retired on-demand validation over a controlled adapter. A legacy row notice omits the row metadata field. A delete notice rereads because it also changes another row.`,
   },
-  owns: [`src/persisted.ts#PersistedCollectionRuntime.applyStoredRow`],
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.applyStoredRow`,
+    `src/persisted.ts#PersistedCollectionRuntime.noteNamedPeerWrites`,
+  ],
   histories: {
     arbitrary: fc.record({
       demand: fc.constantFrom(...rereadDemands),
+      notice: fc.constantFrom(...rereadNotices),
       rank: fc.integer({ min: 1, max: 100 }),
     }),
     fixedSeeds: [2_220_060],
     runs: 8,
-    states: rereadDemands,
-    constructed: rereadDemands.map((demand) => ({
-      name: demand,
-      enters: [demand],
-      build: (history: RereadMetadata) => ({ ...history, demand }),
+    states: rereadCases.map(rereadState),
+    constructed: rereadCases.map((scenario) => ({
+      name: rereadState(scenario),
+      enters: [rereadState(scenario)],
+      build: (history: RereadMetadata) => ({ ...history, ...scenario }),
     })),
   },
   model: ({ rank }) => ({
     row: { id: `row`, title: `New durable row ${rank}` },
     metadata: { revision: rank + 1 },
   }),
-  driver: async ({ demand, rank }, observe) => {
+  driver: async ({ demand, notice, rank }, observe) => {
     const id = `row`
-    const adapter = createRecordingAdapter([{ id, title: `Initial row` }])
+    const deleting = notice === `row deletion`
+    const signal = { id: `signal`, title: `The other row changed` }
+    const adapter = createRecordingAdapter([
+      { id, title: `Initial row` },
+      ...(deleting ? [{ ...signal, title: `Initial other row` }] : []),
+    ])
     const coordinator = createCoordinatorHarness()
+    const acknowledge = coordinator.requestApplyCommittedTx
+    let localVersion = 0
+    coordinator.requestApplyCommittedTx = async (collectionId, tx, scoped) => {
+      await (scoped ?? adapter).applyCommittedTx(
+        { kind: `eager`, collectionId },
+        tx,
+      )
+      localVersion = tx.rowVersion
+      return acknowledge(collectionId, tx, scoped)
+    }
     let source!: TodoSyncParams
     const collection = createCollection(
       persistedCollectionOptions<Todo, string>({
@@ -718,23 +751,42 @@ oracleProperty<RereadMetadata, unknown>({
     )
     try {
       collection.startSyncImmediate()
-      const subset = { limit: 1 }
+      const subset = { limit: 2 }
       await collection._sync.loadSubset(subset)
       if (demand === `retired demand`) collection._sync.unloadSubset(subset)
 
+      if (notice !== `explicit metadata`) {
+        // A previously written value has source authority. A peer deletion or
+        // legacy write ends that value's hold on the later durable read.
+        source.begin()
+        source.metadata!.row.set(id, { local: rank })
+        await source.commit()
+        if (source.metadata?.row.get(id) === undefined || localVersion === 0)
+          throw new Error(`The source metadata write did not settle`)
+      }
       const older = { id, title: `Earlier row ${rank}` }
       const newer = { id, title: `New durable row ${rank}` }
       const target = { kind: `eager` as const, collectionId: collection.id }
       for (const [index, row] of [older, newer].entries()) {
+        const olderDelete = deleting && index === 0
         await adapter.applyCommittedTx(target, {
           txId: row.title,
           term: 1,
-          seq: index + 1,
-          rowVersion: index + 1,
-          mutations: [{ type: `update`, key: id, value: row }],
-          rowMetadataMutations: [
-            { type: `set`, key: id, value: { revision: rank + index } },
-          ],
+          seq: localVersion + index + 1,
+          rowVersion: localVersion + index + 1,
+          mutations: olderDelete
+            ? [
+                {
+                  type: `delete`,
+                  key: id,
+                  value: { id, title: `Initial row` },
+                },
+                { type: `update`, key: signal.id, value: signal },
+              ]
+            : [{ type: `insert`, key: id, value: row }],
+          rowMetadataMutations: olderDelete
+            ? []
+            : [{ type: `set`, key: id, value: { revision: rank + index } }],
         })
       }
 
@@ -744,15 +796,21 @@ oracleProperty<RereadMetadata, unknown>({
         {
           type: `tx:committed`,
           term: 1,
-          seq: 1,
-          latestRowVersion: 1,
+          seq: localVersion + 1,
+          latestRowVersion: localVersion + 1,
           txId: older.title,
           requiresFullReload: false,
-          changedRows: [{ key: id, value: older }],
-          deletedKeys: [],
-          rowMetadataMutations: [
-            { type: `set`, key: id, value: { revision: rank } },
-          ],
+          changedRows: deleting
+            ? [{ key: signal.id, value: signal }]
+            : [{ key: id, value: older }],
+          deletedKeys: deleting ? [id] : [],
+          ...(notice !== `legacy row`
+            ? {
+                rowMetadataMutations: deleting
+                  ? []
+                  : [{ type: `set`, key: id, value: { revision: rank } }],
+              }
+            : {}),
         },
         undefined,
         collection.id,
@@ -764,7 +822,7 @@ oracleProperty<RereadMetadata, unknown>({
           adapter.loadResumeSnapshotCalls.length >
         reads
       )
-        observe(`reread demand`, demand)
+        observe(`reread demand`, rereadState({ demand, notice }))
       observe(`exposed row and metadata`, {
         row: collection.base.get(id),
         metadata: source.metadata?.row.get(id),

@@ -1765,6 +1765,7 @@ class PersistedCollectionRuntime<
   private localTerm = 1
   private localSeq = 0
   private localRowVersion = 0
+  private sourceTxIdPrefix: string | undefined
 
   constructor(
     private readonly mode: PersistedMode,
@@ -3865,8 +3866,9 @@ class PersistedCollectionRuntime<
   ): void {
     if (controls !== this.syncControls) return
     const { row, writeRow, claimsSourceRow, metadata } = edit
-    // A row the read covers follows its own metadata decision.
-    unreadPeerMetadata?.delete(row.key)
+    // A covered name uses the durable value. Its authorship matters even
+    // when that value equals the metadata already visible to the receiver.
+    const metadataWasNamed = unreadPeerMetadata?.delete(row.key)
     if (writeRow) this.writeStorageRow(row.value, controls)
     // getKey can synchronously reload the Collection during write().
     if (controls !== this.syncControls) return
@@ -3879,7 +3881,8 @@ class PersistedCollectionRuntime<
     const rowMetadata = controls.metadata?.row
     if (
       !rowMetadata ||
-      equalPersistedSnapshotValues(rowMetadata.get(key), row.metadata)
+      (!metadataWasNamed &&
+        equalPersistedSnapshotValues(rowMetadata.get(key), row.metadata))
     )
       return
     if (metadata === `source` && transaction.preserveHydrationSeedKeys.has(key))
@@ -4846,8 +4849,11 @@ class PersistedCollectionRuntime<
             value: operation.value as Record<string, unknown>,
           }
     })
+    // A leader can forward this transaction after a gap. Its ID still
+    // identifies this source when the message sender is another node.
+    const prefix = (this.sourceTxIdPrefix ??= `${safeRandomUUID()}:`)
     return {
-      txId: safeRandomUUID(),
+      txId: `${prefix}${safeRandomUUID()}`,
       term: streamPosition.term,
       seq: streamPosition.seq,
       rowVersion: streamPosition.rowVersion,
@@ -5466,7 +5472,10 @@ class PersistedCollectionRuntime<
       hasGapAcrossTerms
 
     if (hasGap) {
-      if (!(await this.recoverFromSeqGapUnsafe(lifecycleGeneration))) return
+      if (
+        !(await this.recoverFromSeqGapUnsafe(lifecycleGeneration, txCommitted))
+      )
+        return
       if (lifecycleGeneration !== this.lifecycleGeneration) return
       if (txCommitted.latestRowVersion <= this.publicRowVersion) return
     }
@@ -5513,6 +5522,7 @@ class PersistedCollectionRuntime<
 
   private async recoverFromSeqGapUnsafe(
     lifecycleGeneration: number,
+    trigger: TxCommitted,
   ): Promise<true | undefined> {
     if (lifecycleGeneration !== this.lifecycleGeneration) return
     // Gap recovery waits for a reserved commit before it asks the leader. It
@@ -5539,7 +5549,11 @@ class PersistedCollectionRuntime<
       // The replay read may have started under a live claim and returned
       // after expiry. Recovery needs the apply mutex held by this callback,
       // so schedule it after discarding the old response.
-      if (this.scopedRecoveryPending) return
+      if (
+        lifecycleGeneration !== this.lifecycleGeneration ||
+        this.scopedRecoveryPending
+      )
+        return
       if (
         this.cacheGenerationClaim &&
         !(await this.renewCacheClaim(this.persistence.adapter))
@@ -5548,54 +5562,63 @@ class PersistedCollectionRuntime<
         return
       }
 
-      if (pullResponse) {
-        if (lifecycleGeneration !== this.lifecycleGeneration) return
-
-        if (pullResponse.ok) {
-          this.beginHydrationCycle()
-          this.observeStreamPosition(
-            pullResponse.latestTerm,
-            pullResponse.latestSeq,
-            pullResponse.latestRowVersion,
+      if (lifecycleGeneration !== this.lifecycleGeneration) return
+      if (pullResponse?.ok) {
+        this.beginHydrationCycle()
+        this.observeStreamPosition(
+          pullResponse.latestTerm,
+          pullResponse.latestSeq,
+          pullResponse.latestRowVersion,
+        )
+        const deltas = pullResponse.requiresFullReload
+          ? undefined
+          : pullResponse.deltas
+        if (!deltas) {
+          // The pull identifies the end of the gap. At the trigger's
+          // position, a peer still names writes the pull cannot see.
+          const isSourceEcho =
+            this.sourceTxIdPrefix !== undefined &&
+            trigger.txId.startsWith(this.sourceTxIdPrefix)
+          const namedTrigger =
+            !trigger.requiresFullReload &&
+            !isSourceEcho &&
+            trigger.latestRowVersion === pullResponse.latestRowVersion
+              ? trigger
+              : undefined
+          await this.runInHydrationScope((adapter) =>
+            this.reloadUnknownWritesUnsafe(
+              adapter,
+              lifecycleGeneration,
+              false,
+              true,
+              namedTrigger,
+            ),
           )
-          const deltas = pullResponse.requiresFullReload
-            ? undefined
-            : pullResponse.deltas
-          if (!deltas) {
-            await this.runInHydrationScope((adapter) =>
-              this.reloadUnknownWritesUnsafe(
+        } else {
+          await this.runInHydrationScope(async (adapter) => {
+            for (const delta of deltas) {
+              if (lifecycleGeneration !== this.lifecycleGeneration) return
+              await this.invalidateFromCommittedTxUnsafe(
+                {
+                  requiresFullReload: false,
+                  changedRows: delta.changedRows,
+                  deletedKeys: delta.deletedKeys,
+                  rowMetadataMutations: delta.rowMetadataMutations,
+                  collectionMetadataMutations:
+                    delta.collectionMetadataMutations,
+                },
                 adapter,
-                lifecycleGeneration,
-                false,
                 true,
-              ),
-            )
-          } else {
-            await this.runInHydrationScope(async (adapter) => {
-              for (const delta of deltas) {
-                if (lifecycleGeneration !== this.lifecycleGeneration) return
-                await this.invalidateFromCommittedTxUnsafe(
-                  {
-                    requiresFullReload: false,
-                    changedRows: delta.changedRows,
-                    deletedKeys: delta.deletedKeys,
-                    rowMetadataMutations: delta.rowMetadataMutations,
-                    collectionMetadataMutations:
-                      delta.collectionMetadataMutations,
-                  },
-                  adapter,
-                  true,
-                )
-              }
-            })
-          }
-          if (lifecycleGeneration !== this.lifecycleGeneration) return
-          this.publicRowVersion = Math.max(
-            this.publicRowVersion,
-            pullResponse.latestRowVersion,
-          )
-          return true
+              )
+            }
+          })
         }
+        if (lifecycleGeneration !== this.lifecycleGeneration) return
+        this.publicRowVersion = Math.max(
+          this.publicRowVersion,
+          pullResponse.latestRowVersion,
+        )
+        return true
       }
     }
 
@@ -5723,34 +5746,30 @@ class PersistedCollectionRuntime<
     )
   }
 
+  private noteNamedPeerWrites(notice: TargetedTxInvalidation): void {
+    for (const row of notice.changedRows) {
+      const key = row.key as TKey
+      this.runWrittenKeys.add(key)
+      // Legacy notices omit rowMetadataMutations and name both objects.
+      if (notice.rowMetadataMutations === undefined)
+        this.runMetadataWriters.set(key, `peer`)
+    }
+    for (const deletedKey of notice.deletedKeys) {
+      const key = deletedKey as TKey
+      this.runWrittenKeys.add(key)
+      this.runMetadataWriters.set(key, `peer`)
+    }
+    for (const { key } of notice.rowMetadataMutations ?? [])
+      this.runMetadataWriters.set(key as TKey, `peer`)
+  }
+
   private async invalidateFromCommittedTxUnsafe(
     txCommitted: FullReloadInvalidation | TargetedTxInvalidation,
     adapter: HydrationPersistenceAdapter,
     continuesHydrationCycle = false,
   ): Promise<void> {
     const lifecycleGeneration = this.lifecycleGeneration
-    if (!txCommitted.requiresFullReload) {
-      for (const key of [
-        ...txCommitted.changedRows.map((row) => row.key),
-        ...txCommitted.deletedKeys,
-      ])
-        this.runWrittenKeys.add(key as TKey)
-      // Row data and row metadata are separate objects (D5/D9/D11/D18): when a
-      // notice reports rowMetadataMutations (all current coordinators do, with
-      // [] for metadata-free row updates), only deleted keys and those
-      // explicit mutations write row metadata. When the field is omitted,
-      // changed rows conservatively retain peer metadata authorship (D11).
-      for (const key of [
-        ...(txCommitted.rowMetadataMutations === undefined
-          ? txCommitted.changedRows.map((row) => row.key)
-          : []),
-        ...txCommitted.deletedKeys,
-        ...(txCommitted.rowMetadataMutations ?? []).map(
-          (mutation) => mutation.key,
-        ),
-      ])
-        this.runMetadataWriters.set(key as TKey, `peer`)
-    }
+    if (!txCommitted.requiresFullReload) this.noteNamedPeerWrites(txCommitted)
     if (this.scopedRecovery) {
       if (txCommitted.requiresFullReload) this.runWritesUnknown = true
       this.refreshScopedSubsets()
@@ -5779,7 +5798,9 @@ class PersistedCollectionRuntime<
             /* restoreResetBaseline */ false,
             /* replayDemand */ false,
             continuesHydrationCycle,
-            txCommitted.rowMetadataMutations,
+            txCommitted.rowMetadataMutations?.length
+              ? { mutations: txCommitted.rowMetadataMutations }
+              : undefined,
           ),
         adapter,
       )
@@ -5930,8 +5951,11 @@ class PersistedCollectionRuntime<
     lifecycleGeneration: number,
     skipUnchangedReplace = false,
     continuesHydrationCycle = false,
+    namedTrigger?: TargetedTxInvalidation &
+      Pick<TxCommitted, `latestRowVersion`>,
   ): Promise<void> {
     if (lifecycleGeneration !== this.lifecycleGeneration) return
+    if (namedTrigger) this.noteNamedPeerWrites(namedTrigger)
     this.peerWritesUnknown = true
     this.keysKnownSincePeerWrites.clear()
     await this.reloadActiveSubsetsUnsafe(
@@ -5941,6 +5965,12 @@ class PersistedCollectionRuntime<
       /* restoreResetBaseline */ false,
       /* replayDemand */ false,
       continuesHydrationCycle,
+      namedTrigger?.rowMetadataMutations?.length
+        ? {
+            mutations: namedTrigger.rowMetadataMutations,
+            throughRowVersion: namedTrigger.latestRowVersion,
+          }
+        : undefined,
     )
   }
 
@@ -5952,7 +5982,10 @@ class PersistedCollectionRuntime<
     replayDemand = false,
     // A reset's reload continues the cycle its truncate began.
     continuesHydrationCycle = false,
-    peerMetadata?: ReadonlyArray<PersistedRowMetadataMutation>,
+    peerMetadata?: {
+      mutations: ReadonlyArray<PersistedRowMetadataMutation>
+      throughRowVersion?: number
+    },
   ): Promise<void> {
     // The SQLite scope can admit this call after cleanup or a restart.
     const collection = this.collection
@@ -6002,6 +6035,7 @@ class PersistedCollectionRuntime<
       let validationSnapshot:
         Awaited<ReturnType<typeof adapter.loadResumeSnapshot>> | undefined
       let collectionMetadata: Array<{ key: string; value: unknown }> = []
+      let namedMetadata = peerMetadata?.mutations
       try {
         validationSnapshot = needsValidationSnapshot
           ? await adapter.loadResumeSnapshot(this.storageTargetFor(), {
@@ -6039,7 +6073,28 @@ class PersistedCollectionRuntime<
             }
           }
         }
+        if (peerMetadata?.throughRowVersion !== undefined) {
+          // The pull and the durable read take separate turns. Once the read
+          // can include a later write, an old set must not restore metadata
+          // after a row was deleted.
+          const target = this.storageTargetFor()
+          const context = {
+            cacheGenerationClaimId: this.cacheGenerationClaim?.claimId,
+          }
+          const position =
+            !hasActiveDemand && validationSnapshot
+              ? validationSnapshot
+              : await (adapter.getStreamPosition?.(target, context) ??
+                  adapter.loadResumeSnapshot(target, {
+                    ...context,
+                    includeRows: false,
+                  }))
+          if (lifecycleGeneration !== this.lifecycleGeneration) return
+          if (position.latestRowVersion > peerMetadata.throughRowVersion)
+            namedMetadata = undefined
+        }
       } catch (error) {
+        if (lifecycleGeneration !== this.lifecycleGeneration) return
         // Recovery may have started while the adapter read was awaited.
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
         if (this.scopedRecovery) return
@@ -6067,9 +6122,9 @@ class PersistedCollectionRuntime<
       )
         return
 
-      const unreadPeerMetadata = peerMetadata?.length
+      const unreadPeerMetadata = namedMetadata
         ? new Map(
-            peerMetadata.map((mutation) => {
+            namedMetadata.map((mutation) => {
               const typed = mutation as PersistedRowMetadataMutation<TKey>
               return [typed.key, typed]
             }),

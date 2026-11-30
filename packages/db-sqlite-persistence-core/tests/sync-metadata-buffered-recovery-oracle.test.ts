@@ -1,0 +1,325 @@
+// @vitest-environment node
+/**
+ * D4, D9, D18 and D21 govern a partial source update buffered behind a failed
+ * subset read. The applied receipt stays pending while the read holds the
+ * update. Its first subscriber callback sees the recovered row with the
+ * latest durable metadata. If abandoned before handoff, the update publishes
+ * nothing and an independently committed peer edit stays durable.
+ *
+ * This history crosses a silent peer metadata set or clear with source apply
+ * or abandonment. The peer commits before the read. SQLite holds just one
+ * cached row, initially outside demand in the receiving Collection.
+ */
+import { isDeepStrictEqual } from 'node:util'
+import { fc } from '@fast-check/vitest'
+import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import {
+  absentMarker,
+  cachedRow,
+  createSessionModel,
+  persistedReadUnhydratedGrammar,
+} from '../../db/tests/sync-metadata-session-oracle'
+import { createSQLiteDriver } from './sync-metadata-session-sqlite-driver'
+import type { Observation } from '../../db/tests/oracle-property'
+import type { SessionObservation } from '../../db/tests/sync-metadata-session-oracle'
+import type { PersistedTx } from '../src'
+
+const edits = [`set`, `clear`] as const
+const endings = [`apply`, `abandon`] as const
+type History = {
+  edit: (typeof edits)[number]
+  ending: (typeof endings)[number]
+  peerValue: number
+  sourceValue: number
+}
+type PublishedRow = { row: unknown; metadata: unknown }
+type Expected = {
+  cuts: Array<[string, string, unknown]>
+  publication: PublishedRow | undefined
+}
+
+const stateOf = ({ edit, ending }: Pick<History, `edit` | `ending`>) =>
+  `silent peer ${edit} and buffered source ${ending}`
+const cases = edits.flatMap((edit) =>
+  endings.map((ending) => ({ edit, ending })),
+)
+const states = cases.map(stateOf)
+const heldRowCut = `row and metadata during failed read hold`
+const heldReceiptCut = `applied receipt during failed read hold`
+const settledReceiptCut = `applied receipt after release`
+const peerEditCut = `durable peer edit before the failed read`
+const failedReadCut = `held SQLite subset read failed`
+const publicationsCut = `subscriber callbacks through recovery`
+const heldRowLaw = `a buffered sync transaction cannot publish before handoff`
+const receiptLaw = `an applied receipt settles when its sync transaction applies or is abandoned`
+const recoveryLaw = `recovery publishes the row with its durable metadata`
+const reachLaw = `the durable peer edit and failed SQLite read both ran`
+
+// Keep what a subscriber read at the time of the callback.
+const publishedRow = (observation: SessionObservation): PublishedRow =>
+  structuredClone({
+    row: observation.base[1],
+    metadata: observation.rowMetadata[1],
+  })
+
+oracleProperty<History, Expected>({
+  id: `sync-metadata-session.sqlite-buffered-source-after-silent-peer`,
+  law: {
+    statement: `The applied receipt and public row wait for the buffered partial update. After a failed read, recovery publishes the row with its durable metadata or abandons the update without undoing the peer edit.`,
+    authority: `SyncConfig.commit and sync metadata session decisions D4, D9, D18 and D21.`,
+    limits: `One Node SQLite database, two coordinators and one cached row. The peer commits before the held read and its notice is dropped at the receiver.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.seedBaselineMetadata`,
+    `src/persisted.ts#PersistedCollectionRuntime.applyBufferedTransactionsWithBaselineUnsafe`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      edit: fc.constantFrom(...edits),
+      ending: fc.constantFrom(...endings),
+      peerValue: fc.integer({ min: 0, max: 100 }),
+      sourceValue: fc.integer({ min: 0, max: 100 }),
+    }),
+    fixedSeeds: [2_220_063],
+    runs: 8,
+    states,
+    constructed: cases.map((mode) => ({
+      name: stateOf(mode),
+      enters: [stateOf(mode)],
+      build: (history) => ({ ...history, ...mode }),
+    })),
+  },
+  model: ({ edit, ending, peerValue, sourceValue }) => {
+    const model = createSessionModel(persistedReadUnhydratedGrammar)
+    // The independent edit changes storage before the receiver acquires any
+    // row or authorship evidence. Begin the shared model with that baseline.
+    const metadata =
+      edit === `set`
+        ? { present: true as const, value: { peer: peerValue } }
+        : { present: false as const }
+    model.seedStorageOnly(1, cachedRow, metadata)
+    const before = model.observe()
+    const durableMetadata = model.storedRowMetadata()[1]
+    model.hold(true, true, true)
+    model.begin()
+    model.writeRow(1, { id: 1, v: { source: sourceValue } }, `update`)
+    model.commit()
+    const held = model.observe()
+    if (ending === `abandon`) model.abandon()
+    model.release()
+    const after = model.observe()
+    return {
+      publication: ending === `apply` ? publishedRow(after) : undefined,
+      cuts: [
+        [
+          peerEditCut,
+          reachLaw,
+          {
+            durableMetadata,
+            replay: [
+              metadata.present
+                ? { type: `set`, key: 1, value: metadata.value }
+                : { type: `delete`, key: 1 },
+            ],
+            receiver: publishedRow(before),
+          },
+        ],
+        [
+          heldRowCut,
+          heldRowLaw,
+          { receiver: publishedRow(held), publications: [] },
+        ],
+        [heldReceiptCut, receiptLaw, held.receipts],
+        [failedReadCut, reachLaw, 1],
+        [settledReceiptCut, receiptLaw, after.receipts],
+        [`receiver at receipt settlement`, recoveryLaw, publishedRow(after)],
+        [
+          `receipt rejection`,
+          receiptLaw,
+          ending === `abandon` ? `AbortError` : undefined,
+        ],
+        [
+          `receiver and storage after release`,
+          recoveryLaw,
+          {
+            receiver: publishedRow(after),
+            durableRow: model.storedRows()[1],
+            durableMetadata: model.storedRowMetadata()[1],
+          },
+        ],
+      ],
+    }
+  },
+  driver: async ({ edit, ending, peerValue, sourceValue }, observe) => {
+    let failedReads = 0
+    const receiptSettled = (error?: unknown) => {
+      observe(`receiver at receipt settlement`, publishedRow(driver.observe()))
+      observe(`receipt rejection`, error instanceof Error ? error.name : error)
+    }
+    const driver = await createSQLiteDriver(persistedReadUnhydratedGrammar, {
+      preloadDemand: false,
+      recordRecoveryInputs: false,
+      onHeldSubsetReadFailure: () => {
+        failedReads++
+      },
+      onReceiptApplied: () => receiptSettled(),
+      onReceiptRejection: receiptSettled,
+    })
+    const publications: Array<PublishedRow> = []
+    const unsubscribe = driver.subscribeRows(() => {
+      publications.push(publishedRow(driver.observe()))
+    })
+    try {
+      const replay = await driver.writeThroughPeerCoordinator(
+        {
+          mutations: [],
+          rowMetadataMutations: [
+            edit === `set`
+              ? { type: `set`, key: 1, value: { peer: peerValue } }
+              : { type: `delete`, key: 1 },
+          ],
+        },
+        true,
+      )
+      observe(peerEditCut, {
+        durableMetadata: driver.storedRowMetadata?.()[1],
+        replay,
+        receiver: publishedRow(driver.observe()),
+      })
+      // flush waits for the subset request to enter the real SQLite scope.
+      driver.hold(false, true, true)
+      await driver.flush()
+      driver.begin()
+      driver.update(1, { id: 1, v: { source: sourceValue } }, undefined)
+      await driver.commit()
+      const held = driver.observe()
+      observe(heldRowCut, {
+        receiver: publishedRow(held),
+        publications: [...publications],
+      })
+      observe(heldReceiptCut, held.receipts)
+      if (ending === `abandon`) driver.abandon!()
+      await driver.release()
+      await driver.settle()
+      observe(failedReadCut, failedReads)
+      const after = driver.observe()
+      observe(settledReceiptCut, after.receipts)
+      observe(`receiver and storage after release`, {
+        receiver: publishedRow(after),
+        durableRow: driver.storedRows?.()[1],
+        durableMetadata: driver.storedRowMetadata?.()[1],
+      })
+      observe(publicationsCut, publications)
+    } finally {
+      unsubscribe()
+      await driver.cleanup()
+    }
+  },
+  check: (_history, trace, expected) => {
+    for (const [checkpoint, law, value] of expected.cuts) {
+      const entries = trace.filter((entry) => entry.checkpoint === checkpoint)
+      if (entries.length === 1 && isDeepStrictEqual(entries[0]!.value, value))
+        continue
+      return violation(checkpoint, `wrong observation at ${checkpoint}`, law, {
+        expected: value,
+        actual: entries.map((entry) => entry.value),
+      })
+    }
+    const publications = trace.filter(
+      ({ checkpoint }) => checkpoint === publicationsCut,
+    )
+    const publicRows = publications[0]?.value as Array<PublishedRow> | undefined
+    // Recovery may notify subscribers again. Each callback must see the
+    // whole public snapshot. An abandoned update supplies no row to publish.
+    return publications.length === 1 &&
+      publicRows &&
+      (expected.publication
+        ? publicRows.length > 0 &&
+          publicRows.every((row) =>
+            isDeepStrictEqual(row, expected.publication),
+          )
+        : publicRows.length === 0)
+      ? pass
+      : violation(
+          publicationsCut,
+          `the subscriber saw an incomplete or missing recovered row`,
+          recoveryLaw,
+          { expected: expected.publication, actual: publicRows },
+        )
+  },
+  reached: (_history, trace) => {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) => checkpoint === failedReadCut && value === 1,
+      )
+    )
+      return []
+    const peer = trace.find(({ checkpoint }) => checkpoint === peerEditCut)
+      ?.value as { replay: PersistedTx[`rowMetadataMutations`] } | undefined
+    const edit = peer?.replay?.[0]?.type
+    const receipt = trace.find(
+      ({ checkpoint }) => checkpoint === settledReceiptCut,
+    )?.value
+    if (!edit) return []
+    if (isDeepStrictEqual(receipt, [`applied`]))
+      return [
+        stateOf({ edit: edit === `set` ? `set` : `clear`, ending: `apply` }),
+      ]
+    if (isDeepStrictEqual(receipt, [`rejected`]))
+      return [
+        stateOf({ edit: edit === `set` ? `set` : `clear`, ending: `abandon` }),
+      ]
+    return []
+  },
+  calibrations: [
+    ...[
+      {
+        name: `a buffered row appears while the read is held`,
+        checkpoint: heldRowCut,
+        law: heldRowLaw,
+        value: {
+          receiver: { row: cachedRow, metadata: absentMarker },
+          publications: [],
+        },
+      },
+      {
+        name: `an applied receipt fulfills while its source update is buffered`,
+        checkpoint: heldReceiptCut,
+        law: receiptLaw,
+        value: [`applied`],
+      },
+    ].map(({ name, checkpoint, law, value }) => ({
+      name,
+      law,
+      history: { constructed: states[0]! },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((entry) =>
+          entry.checkpoint === checkpoint ? { ...entry, value } : entry,
+        ),
+    })),
+    ...states.map((state) => ({
+      name: `${state} omits the failed subset read`,
+      law: reachLaw,
+      history: { constructed: state },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== failedReadCut),
+    })),
+    {
+      name: `the first subscriber callback is missing the durable metadata`,
+      law: recoveryLaw,
+      history: { constructed: states[0]! },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === publicationsCut
+            ? {
+                ...entry,
+                value: (entry.value as Array<PublishedRow>).map((row, index) =>
+                  index === 0 ? { ...row, metadata: absentMarker } : row,
+                ),
+              }
+            : entry,
+        ),
+    },
+  ],
+  timeout: 120_000,
+})

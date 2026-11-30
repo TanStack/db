@@ -1,19 +1,21 @@
 /**
- * Cleanup retires the old sync run. A restarted Collection can preload its
- * durable rows while a provider gate still holds a read the retired run
- * would have started. This checks a controlled provider, with no claim
- * about how a particular SQLite host schedules its own work.
+ * Cleanup and reload retire the old sync run. A replacement run can preload
+ * durable rows and accept source transactions without waiting for new provider
+ * work caused by a retired peer notice. The gates exercise a controlled
+ * provider. Storage hosts schedule their own work.
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { fc } from '@fast-check/vitest'
-import { createCollection } from '@tanstack/db'
+import { createCollection, whenSyncAccepted } from '@tanstack/db'
 import { persistedCollectionOptions } from '../src'
 import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
 import {
   atPersistedOracleCheckpoint,
   createCoordinatorHarness,
   createEventGate,
+  createFailStopCoordinatorHarness,
   createRecordingAdapter,
+  flushAsyncWork,
 } from './persisted-support'
 import type { Todo, TodoSyncParams } from './persisted-support'
 
@@ -166,17 +168,352 @@ oracleProperty({
     ),
 })
 
+const replyScenarios = [
+  { cache: `managed`, boundary: `cleanup`, reply: `detailed` },
+  { cache: `managed`, boundary: `cleanup`, reply: `full` },
+  { cache: `managed`, boundary: `cleanup`, reply: `rejected` },
+  { cache: `managed`, boundary: `reload`, reply: `detailed` },
+  { cache: `managed`, boundary: `reload`, reply: `full` },
+  { cache: `managed`, boundary: `reload`, reply: `rejected` },
+  { cache: `unmanaged`, boundary: `cleanup`, reply: `full` },
+  { cache: `unmanaged`, boundary: `reload`, reply: `full` },
+  { cache: `managed`, boundary: `same run`, reply: `full` },
+] as const
+const replayScenarios = [
+  ...replyScenarios.map((scenario) => ({
+    ...scenario,
+    retireAt: `reply` as const,
+  })),
+  ...replyScenarios
+    .filter(
+      ({ cache, boundary }) => cache === `managed` && boundary !== `same run`,
+    )
+    .map((scenario) => ({ ...scenario, retireAt: `renewal` as const })),
+  {
+    cache: `managed`,
+    boundary: `cleanup`,
+    reply: `full`,
+    retireAt: `stream position`,
+  } as const,
+  {
+    cache: `managed`,
+    boundary: `reload`,
+    reply: `full`,
+    retireAt: `stream position`,
+  } as const,
+]
+type ReplayScenario = (typeof replayScenarios)[number]
+type ReplayHistory = { scenario: ReplayScenario; value: number }
+const replayState = ({ cache, boundary, reply, retireAt }: ReplayScenario) =>
+  `${cache} cache, ${boundary}, ${reply} replay reply${retireAt === `reply` ? `` : ` during ${retireAt}`}`
+const replayLaw = `a retired run cannot make a fresh source commit wait for new provider work`
+
+oracleProperty({
+  id: `persistence.retired-replay-cannot-hold-fresh-source-commit`,
+  law: {
+    statement: `Once a pending peer replay reply, authority check, or stream position read returns to a retired sync run, the replacement source can commit without waiting for provider work that the retired run starts next. A reply for the current run may finish its own authority check first.`,
+    authority: `Project glossary, sync run, cleanup, reload, persisted cache claim, and accepted sync transaction.`,
+    limits: `Controlled on-demand receiving Collection with unscheduled hydration. Both runs use the same durable cache, with distinct claims when managed. Stream position histories use a full reply at the notice's watermark and explicit row metadata.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`,
+    `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      scenario: fc.constantFrom(...replayScenarios),
+      value: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_064],
+    runs: 8,
+    states: replayScenarios.map(replayState),
+    constructed: replayScenarios.map((scenario) => ({
+      name: replayState(scenario),
+      enters: [replayState(scenario)],
+      build: (history: ReplayHistory) => ({ ...history, scenario }),
+    })),
+  },
+  // The replacement source owns the only new write in this history. Its
+  // applied receipt owes the row regardless of work the previous run did.
+  // The same-run control allows its active reply to check authority first.
+  model: ({ scenario, value }: ReplayHistory) => ({
+    allowRenewalBeforeAcceptance: scenario.boundary === `same run`,
+    row: { id: `current`, title: `Source ${value}` },
+  }),
+  driver: async ({ scenario, value }: ReplayHistory, observe) => {
+    const { cache, boundary, reply, retireAt } = scenario
+    const collectionId = `retired-replay-${value}`
+    const adapter = createRecordingAdapter()
+    const coordinator = createFailStopCoordinatorHarness(collectionId)
+    const noticeContext = new AsyncLocalStorage<boolean>()
+    const replyPending = createEventGate()
+    const returnReply = createEventGate()
+    const renewalStarted = createEventGate()
+    const finishRenewal = createEventGate()
+    const scopeStarted = createEventGate()
+    const finishScope = createEventGate()
+    const positionStarted = createEventGate()
+    const finishPosition = createEventGate()
+    const acknowledge = coordinator.requestApplyCommittedTx
+    coordinator.requestApplyCommittedTx = async (id, tx, scoped) => {
+      await (scoped ?? adapter).applyCommittedTx(
+        { kind: `eager`, collectionId: id },
+        tx,
+      )
+      return acknowledge(id, tx, scoped)
+    }
+
+    let claims = 0
+    const expiresAt = () => Date.now() + 59_000
+    if (retireAt === `renewal`) {
+      // This provider has no scheduler. Restart proceeds while the old
+      // renewal waits. Only a scope started after retirement is held.
+      adapter.isHydrationScopeScheduled = () => false
+      adapter.runInHydrationScope = async (task) => {
+        if (noticeContext.getStore() && claims === 2) {
+          scopeStarted.resolve()
+          await finishScope.promise
+        }
+        return task(adapter)
+      }
+    }
+    if (retireAt === `stream position`) {
+      adapter.getStreamPosition = async (_target, context) => {
+        if (
+          noticeContext.getStore() &&
+          context?.cacheGenerationClaimId === `1`
+        ) {
+          positionStarted.resolve()
+          await finishPosition.promise
+          if (claims === 2)
+            observe(`provider callback returns`, replayState(scenario))
+        }
+        return { latestTerm: 1, latestSeq: 2, latestRowVersion: 2 }
+      }
+    }
+    if (cache === `managed`) {
+      adapter.claimCacheGeneration = () =>
+        Promise.resolve({
+          storageCollectionId: collectionId,
+          claimId: String(++claims),
+          expiresAtMs: expiresAt(),
+        })
+      adapter.renewCacheGenerationClaim = async (_id, claimId) => {
+        // Only the reply callback can hold this gate. The current source
+        // and claim timer take the ordinary provider path.
+        if (
+          noticeContext.getStore() &&
+          claimId === String(claims) &&
+          (retireAt !== `stream position` || claimId === `2`)
+        ) {
+          renewalStarted.resolve()
+          await finishRenewal.promise
+          if (retireAt === `renewal` && claimId === `1` && claims === 2)
+            observe(`provider callback returns`, replayState(scenario))
+        }
+        return expiresAt()
+      }
+      adapter.releaseCacheGenerationClaim = () => Promise.resolve()
+      adapter.rotateCacheGeneration = () =>
+        Promise.reject(
+          new Error(`Replay schedule unexpectedly rotated the cache`),
+        )
+    }
+    coordinator.pullSince = async (_id, _version, _scope, claimId) => {
+      if (claimId !== (cache === `managed` ? `1` : undefined))
+        throw new Error(`Replay did not start with the initial run's authority`)
+      replyPending.resolve()
+      await returnReply.promise
+      if (retireAt === `reply`)
+        observe(`provider callback returns`, replayState(scenario))
+      if (reply === `rejected`) throw new Error(`Peer replay failed`)
+      const position = {
+        type: `rpc:pullSince:res`,
+        rpcId: `retiring-replay`,
+        ok: true,
+        latestRowVersion: 2,
+        latestTerm: 1,
+        latestSeq: 2,
+      } as const
+      return reply === `full`
+        ? { ...position, requiresFullReload: true }
+        : {
+            ...position,
+            requiresFullReload: false,
+            changedKeys: [],
+            deletedKeys: [],
+            deltas: [],
+          }
+    }
+    let source!: TodoSyncParams
+    let started = createEventGate()
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: collectionId,
+        syncMode: `on-demand`,
+        getKey: (row) => row.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            source.markReady()
+            started.resolve()
+            return { loadSubset: () => true }
+          },
+        },
+        persistence: { adapter, coordinator },
+      }),
+    )
+
+    try {
+      collection.startSyncImmediate()
+      await atPersistedOracleCheckpoint(started.promise, `initial source ready`)
+      const original = source
+      if (retireAt === `stream position`) {
+        adapter.rows.set(`peer`, { id: `peer`, title: `Peer row` })
+        adapter.rowMetadata.set(`peer`, { value })
+      }
+      noticeContext.run(true, () =>
+        coordinator.emit({
+          type: `tx:committed`,
+          term: 1,
+          seq: 2,
+          latestRowVersion: 2,
+          txId: `notice-after-gap`,
+          requiresFullReload: false,
+          changedRows: [],
+          deletedKeys: [],
+          ...(retireAt === `stream position`
+            ? {
+                rowMetadataMutations: [
+                  { type: `set`, key: `peer`, value: { value } },
+                ],
+              }
+            : {}),
+        }),
+      )
+      await atPersistedOracleCheckpoint(
+        replyPending.promise,
+        `replay is in flight`,
+      )
+      if (retireAt === `renewal`) {
+        returnReply.resolve()
+        await atPersistedOracleCheckpoint(
+          renewalStarted.promise,
+          `old claim renewal is in flight`,
+        )
+      }
+      if (retireAt === `stream position`) {
+        returnReply.resolve()
+        await atPersistedOracleCheckpoint(
+          positionStarted.promise,
+          `old stream position read is in flight`,
+        )
+      }
+      if (boundary !== `same run`) {
+        started = createEventGate()
+        if (boundary === `cleanup`) {
+          await collection.cleanup()
+          collection.startSyncImmediate()
+        } else {
+          await collection.reload()
+        }
+        await atPersistedOracleCheckpoint(
+          started.promise,
+          `replacement source ready`,
+        )
+        if (source === original)
+          throw new Error(`The original source controls survived retirement`)
+      }
+      const expectedClaims =
+        cache === `managed` ? (boundary === `same run` ? 1 : 2) : 0
+      if (claims !== expectedClaims)
+        throw new Error(`The current source has the wrong cache authority`)
+
+      const row = { id: `current`, title: `Source ${value}` }
+      source.begin()
+      source.write({ type: `insert`, value: row })
+      const applied = source.commit()
+      void Promise.resolve(applied).catch(() => undefined)
+      const accepted = Promise.resolve(whenSyncAccepted(applied))
+      const nextProviderWork =
+        retireAt === `renewal` ? scopeStarted.promise : renewalStarted.promise
+      if (retireAt === `renewal`) finishRenewal.resolve()
+      else if (retireAt === `stream position`) finishPosition.resolve()
+      else returnReply.resolve()
+      // A concurrent provider call may enter its gate while the source
+      // still progresses. Leave the gate closed through the next event
+      // turn so all runnable source work on this adapter can finish.
+      const acceptedBeforeProviderRelease = await atPersistedOracleCheckpoint(
+        Promise.race([
+          accepted.then(() => true),
+          nextProviderWork.then(async () => {
+            await flushAsyncWork()
+            return false
+          }),
+        ]),
+        `source acceptance or new replay provider work`,
+      )
+      finishRenewal.resolve()
+      finishScope.resolve()
+      await atPersistedOracleCheckpoint(
+        Promise.resolve(applied),
+        `source applied receipt`,
+      )
+      observe(`source acceptance`, acceptedBeforeProviderRelease)
+      observe(`visible row at receipt`, collection.base.get(row.id))
+      observe(`durable row at receipt`, adapter.rows.get(row.id))
+    } finally {
+      returnReply.resolve()
+      finishRenewal.resolve()
+      finishScope.resolve()
+      finishPosition.resolve()
+      await collection.cleanup()
+    }
+  },
+  check: (_history, trace, expected) => {
+    const at = (cut: string) =>
+      trace.find(({ checkpoint }) => checkpoint === cut)?.value
+    return (
+      (expected.allowRenewalBeforeAcceptance
+        ? undefined
+        : differs(
+            `source acceptance`,
+            replayLaw,
+            at(`source acceptance`),
+            true,
+          )) ??
+      differs(
+        `visible row at receipt`,
+        replayLaw,
+        at(`visible row at receipt`),
+        expected.row,
+      ) ??
+      differs(
+        `durable row at receipt`,
+        replayLaw,
+        at(`durable row at receipt`),
+        expected.row,
+      ) ??
+      pass
+    )
+  },
+  reached: (_history, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `provider callback returns` ? [value as string] : [],
+    ),
+})
+
 const baselineCuts = [
   `cleanup during resume position read`,
   `ordinary resume`,
 ] as const
 type BaselineHistory = { cut: (typeof baselineCuts)[number]; value: number }
-const baselineLaw = `reading the resume position may retire the baseline without a persistence error`
+const baselineLaw = `a current baseline fulfills and a retired baseline may settle without a persistence error`
 
 oracleProperty({
   id: `persistence.resume-baseline-cleanup-settlement`,
   law: {
-    statement: `A resume baseline whose sync run retires after the provider returns its snapshot cannot surface a persistence failure caused by that retirement. A fresh run can read its own baseline.`,
+    statement: `An ordinary resume baseline fulfills after the provider returns its snapshot. A baseline whose run retires at that cut may fulfill or abort. A fresh run can read its own baseline.`,
     authority: `Project glossary, cleanup and sync run. The persistence capability reads the baseline on behalf of one sync run.`,
     limits: `An on-demand source and controlled adapter. The adapter supplies the snapshot position through an accessor that synchronously requests cleanup on its first read.`,
   },
@@ -195,8 +532,10 @@ oracleProperty({
       build: (history: BaselineHistory) => ({ ...history, cut }),
     })),
   },
+  // The current source can continue its reconciliation only after its
+  // baseline fulfills. A request owned by a retired run may abort.
   model: ({ cut, value }: BaselineHistory) => ({
-    settlement: `accepted or retired`,
+    mayAbort: cut === `cleanup during resume position read`,
     rows: [
       cut === `ordinary resume`
         ? { id: `old`, title: `Old ${value}` }
@@ -210,6 +549,7 @@ oracleProperty({
     let started = createEventGate()
     let source!: TodoSyncParams
     let retireOnRead = false
+    const readResumePosition = createEventGate()
     let cleanup: Promise<void> | undefined
     const collection = createCollection(
       persistedCollectionOptions<Todo, string>({
@@ -232,8 +572,10 @@ oracleProperty({
       return {
         ...snapshot,
         get latestSeq() {
-          if (retireOnRead && args[1]?.includeRows)
-            cleanup ??= collection.cleanup()
+          if (args[1]?.includeRows) {
+            readResumePosition.resolve()
+            if (retireOnRead) cleanup ??= collection.cleanup()
+          }
           return snapshot.latestSeq
         },
       }
@@ -246,12 +588,16 @@ oracleProperty({
       const settlement = await source
         .metadata!.persistence!.hydrateBaseline()
         .then(
-          () => `accepted or retired`,
+          () => `fulfilled`,
           (error: unknown) =>
             error instanceof Error && error.name === `AbortError`
-              ? `accepted or retired`
+              ? `aborted`
               : String(error),
         )
+      await atPersistedOracleCheckpoint(
+        readResumePosition.promise,
+        `baseline read its resume position`,
+      )
       if (retireOnRead) {
         if (!cleanup)
           throw new Error(`Resume position reader did not request cleanup`)
@@ -264,22 +610,30 @@ oracleProperty({
         await atPersistedOracleCheckpoint(started.promise, `fresh source ready`)
         await source.metadata!.persistence!.hydrateBaseline()
       }
-      observe(`baseline settlement`, {
-        settlement,
-        rows: [...collection.base.values()],
-      })
+      observe(`baseline receipt`, settlement)
+      observe(`baseline rows`, [...collection.base.values()])
       observe(`reached`, cut)
     } finally {
       await collection.cleanup()
     }
   },
-  check: (_plan, trace, expected) =>
-    differs(
-      `baseline settlement`,
-      baselineLaw,
-      trace.find((entry) => entry.checkpoint === `baseline settlement`)?.value,
-      expected,
-    ) ?? pass,
+  check: (_plan, trace, expected) => {
+    const settlement = trace.find(
+      (entry) => entry.checkpoint === `baseline receipt`,
+    )?.value
+    return (
+      (expected.mayAbort && settlement === `aborted`
+        ? undefined
+        : differs(`baseline receipt`, baselineLaw, settlement, `fulfilled`)) ??
+      differs(
+        `baseline rows`,
+        baselineLaw,
+        trace.find((entry) => entry.checkpoint === `baseline rows`)?.value,
+        expected.rows,
+      ) ??
+      pass
+    )
+  },
   reached: (_history, trace) =>
     trace.flatMap(({ checkpoint, value }) =>
       checkpoint === `reached` ? [value as string] : [],

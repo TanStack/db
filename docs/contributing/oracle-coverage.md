@@ -5704,6 +5704,17 @@ snapshots from empty commits. A constructive immediate/store-held ×
 bare/metadata-bearing repair campaign declares all four regimes, eight times
 each. Native commits are individually awaited, so its action cuts already
 separate these writes. No claim covers intermediate SQL statements.
+
+The [buffered recovery receiver](../../packages/db-sqlite-persistence-core/tests/sync-metadata-buffered-recovery-oracle.test.ts)
+checks the public row and applied receipt while SQLite still holds a failed
+subset read. A peer first commits a set or clear on the same unhydrated row,
+and the receiving Collection misses that notice. The source lets the buffered
+partial update apply or abandons it before handoff. The oracle checks
+every subscriber callback, the row and metadata at receipt settlement, and
+the independently committed SQLite edit after either outcome. The fixed and
+random campaigns construct all four peer edit and source outcome combinations.
+The peer commits before the held read on this single-connection driver.
+
 The ordinary campaigns retain this serialized schedule. A separate fixed/random
 recovery campaign constructs all 18 response/read/application × seed/peer/cleanup
 × bare/non-bare states per batch. Every state reaches its held source comparison
@@ -5835,6 +5846,15 @@ by a gap on the next peer notice. Its optional detailed response carries real
 SQLite replay deltas. The witness checks the receiving source's row and metadata
 authority under active and retired demand.
 
+The `sqlite-named-gap-trigger` campaign checks that a keys-only recovery
+through a delivered notice keeps the named writes. A peer can replace the
+receiver's own rowless metadata, and an equal named row still defeats a later
+seed. Later writes and deletes can enter before the pull reply or before the
+SQLite read. `sqlite-notice-across-restart` also holds a real source notice
+for an old rowless write, then delivers it to the replacement receiver
+before its first demand. It checks the same-version keys-only reply and
+the absence of old run-only metadata from both SQLite and the restarted source.
+
 The [public mutation audit](oracle-reviews/2026-11-30-p6-public-mutation-audit.md)
 checks the source receipt and metadata after a failed gap pull or omitted
 optional sync control. It also checks the exposed authoritative base after
@@ -5849,6 +5869,15 @@ preload while retired work is gated, and source acceptance after a cache
 rotation. The controlled and native SQLite row-key cases compare
 retirement of a storage read and its next sync run. The controlled
 provider schedules do not establish native multi-tab timing.
+
+The [targeted review](oracle-reviews/2026-11-30-p6-public-mutation-audit.md#targeted-review-of-cb7a23a23)
+adds detailed and rejected gap controls that check the earlier source
+publication. A named metadata reread compares equal and changed values and
+clears against a later seed. An older deletion and a legacy notice use the
+newer durable metadata over a prior source write. The controlled retirement
+property holds a gap reply, claim renewal, or position read across cleanup
+or reload and compares fresh source acceptance. The resume property checks
+ordinary fulfillment even when its public rows already agree.
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces
 it. The named and unknown-author neighbors establish source authority.

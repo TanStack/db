@@ -26,6 +26,7 @@ const config = defineConfig({
         `tests/persisted-demand-coverage-campaign-oracle.test.ts`,
         `tests/sync-metadata-session-persisted-oracle.test.ts`,
         `tests/sync-metadata-session-sqlite-oracle.test.ts`,
+        `tests/sync-metadata-buffered-recovery-oracle.test.ts`,
         `tests/shared-logical-scheduling-oracle.test.ts`,
         `tests/persisted-peer-read-authority-oracle.test.ts`,
         `tests/persisted-retired-peer-work-oracle.test.ts`,

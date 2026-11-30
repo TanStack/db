@@ -309,3 +309,117 @@ The native receiver runs in one process. Chromium OPFS covers real browser
 reload and source handoff through its existing witnesses. The run-order
 probe for accepted rows measures visits in the retired-demand case.
 It supplies no general latency or table-scan bound.
+
+## Targeted review of `cb7a23a23`
+
+The review confirmed three violations of the existing guarantees and two
+ways an oracle could pass while those guarantees failed. The sixth finding
+identified an untested crossing that the reviewed implementation handles.
+
+**Law.** A named peer write takes precedence over a later hydration seed,
+even if the write leaves the value equal (D4, D11, D15 and D18). A named
+metadata set can also have meaning for the current run when SQLite has no
+row to store it on (D16). A newer durable write or delete takes precedence.
+Cleanup and reload retire a sync run and its cache claim. A buffered source
+transaction's public row and applied receipt wait for handoff. An ordinary
+baseline resume fulfills its provider promise. These checks follow the
+[metadata decisions](2026-10-22-sync-metadata-session.md), the glossary's
+sync-run and claim boundaries, and `SyncConfig.commit`.
+
+**Reach and experiment.** The native keys-only campaign constructs 22
+states. It crosses active and retired demand with the successful keys-only,
+detailed, and rejected pulls. It tests a later write and delete on either
+side of a keys-only reply. The detailed and rejected controls observe the
+earlier missed row in a subscriber before the later metadata-only notice
+takes effect. The keys-only path can publish a single recovered snapshot.
+The named metadata campaign constructs 28 states. It crosses set and clear
+with direct delivery, rereads, and equality to earlier seed metadata. The
+retired-work campaign constructs 17 states for managed and unmanaged
+claims and cleanup, reload, or continuation of the same run. It also
+retires a run during claim renewal and during the durable position read.
+The buffered source campaign crosses a silent durable peer set or clear
+with source apply or abandonment. Every constructed state in these four
+properties reaches five generated histories in each fixed and random
+campaign.
+
+| Finding | Disposition | RED and hostile check |
+| --- | --- | --- |
+| A1. Keys-only gap replay discards the triggering notice | Fixed. A same-position read keeps the delivered names while using durable values for rows it covers. The receiver preserves a newer durable row or deletion. | The reviewed production fails 10 of 65 tests in the original matrix at settlement or after a late seed. It also fails all four later controls for a real peer set over local rowless metadata. Dropping either the recovered names or the metadata payload reproduces the corresponding failure. |
+| A2. A retired pull can renew the replacement claim | Fixed. The reply checks its lifetime before touching the claim. It checks again after renewal and after the newer durable position read. The ordinary live-run control can still await its own provider. | Removing the first check reproduces the public acceptance failures. Removing either later check also delays fresh acceptance in its distinct schedule. A detached renewal calibration passes when fresh source work proceeds while the obsolete provider is held. |
+| A3. A covered equal metadata value loses named authority | Fixed. A reread records authorship of a named set or clear even when its durable value already agrees. | All four constructed set and clear cases under active and retired demand fail in both campaigns. The two generated units fail too. Restoring the unconditional equality exit reproduces all 10 failures. |
+| A4. A final-only comparison can miss early publication and receipt fulfillment | Fixed in the oracle. The native buffered history observes the public base, subscribers, and applied receipt while the read holds the source edit. | The earlier comparison accepted separate corruptions that published a row or fulfilled the receipt while held. The new comparisons reject both. |
+| A5. Ordinary baseline resume can falsely reject after publishing | Fixed in the oracle. It now judges the provider promise separately from the public baseline and allows cancellation on retirement. | A forced ordinary `AbortError` leaves the row checks green. The tightened receipt comparison rejects it in four fixed and random units. |
+| A6. The grammar misses a durable same-key peer edit before failed-read handoff | Fixed in the oracle. All four combinations pass on the reviewed implementation. It checks durable metadata and the full row at the actual source receipt and in every subscriber callback. | Removing the recovered baseline write fails at the receipt. Removing the failed-read event or changing the first subscriber's metadata also fails. |
+
+**Sibling found by A1.** The first repair could restore a metadata set
+after a durable row deletion. The later peer delete commits after the
+keys-only reply returns and before the recovery snapshot starts. The
+reply still has the trigger's position. The newer SQLite read has no row
+or metadata. Both demand modes exposed the old metadata in the receiving
+source. The repair guards the durable cut as well as the reply. An
+off-by-one in the read-position guard reproduces the four constructed
+failures.
+
+**Source echo found by SQLite CI.** The keys-only repair initially gave
+peer authority to a local source transaction that the leader had forwarded
+back to its source. The source had committed a delete and a metadata set
+for the same key. The later local update recreated the row without naming
+metadata. An unrelated peer notice then cleared that live-only metadata
+when it reread SQLite. The existing missing-row campaign reproduced the
+loss at seed 2220037. Source transaction IDs now let the originating
+Collection recognize its forwarded commit while still recovering the gap.
+Removing the echo check reproduces the local metadata loss. Clearing the
+identity at cleanup lets an earlier forwarded notice restore retired
+metadata. The real peer control replaces the local value for the same key.
+It sends two distinct accepted source commits and checks their IDs at the
+provider boundary. Sharing an origin across Collections or reusing an ID
+within one origin fails the control.
+
+**Named read controls.** The covered-reread property now crosses a legacy
+notice and a row deletion with an older local metadata writer. An older
+delete can trigger a reread by also changing a different row. The newer
+durable value wins in both routes. Removing the record of either kind of
+peer write fails six comparisons under active and retired demand.
+The replacement-epoch property also checks run-only metadata from a detailed
+replay. Bypassing the guard that admits a delta can restore that metadata.
+Bypassing the later watermark guard can hide the next commit. Each mutant
+fails four comparisons.
+
+**GREEN.** The combined focused run passed 304 tests. The native
+buffered recovery property passed 24 tests on the reviewed commit and after
+the repair. Its neighboring native session and calibration suites passed
+152 tests combined. The full SQLite core CI group passed, including 5,865
+tests in the main package job and each separate campaign job. The existing
+Chromium OPFS witnesses passed 26 cases on both the parent and the repair.
+The registered Chromium claim test passed the four selected units. The
+focused reproduction uses this command.
+
+```sh
+TANSTACK_DB_ORACLE_SEED=2220047 pnpm --filter @tanstack/db-sqlite-persistence-core exec \
+  vitest run --coverage.enabled=false --maxWorkers=2 \
+  tests/sync-metadata-recovery-oracle.test.ts tests/sync-metadata-buffered-recovery-oracle.test.ts \
+  tests/persisted-retired-peer-work-oracle.test.ts tests/persisted-peer-read-authority-oracle.test.ts \
+  tests/sync-metadata-missing-row-oracle.test.ts \
+  -t 'named-gap-trigger|sqlite-notice-across-restart|sqlite-named-metadata-alongside-row-reload|covered-metadata-from-newer-read|retired-replay-cannot-hold-fresh-source-commit|resume-baseline-cleanup|sqlite-buffered-source-after-silent-peer|sqlite-missing-row-metadata'
+```
+
+**Inference and limits.** The tests judge public source reads, subscriber
+callbacks, durable SQLite values, and applied receipts. They permit different
+callback grouping when the keys-only response supplies no transaction
+boundaries. The real SQLite driver exercises the native coordinator in one
+process. The claim-delay schedule uses controlled storage. The Chromium OPFS
+receiving witnesses retain their browser scheduling checks. The new tests
+cover a delivered trigger and a dropped predecessor, including observed
+newer durable writes. They have no way to recover rowless metadata from
+an entirely missing notice when the provider supplies only changed keys.
+
+**Anchored mutation scan.** The fixed-route scan at seed 2220047 judged all
+105 candidates on changed lines before the final lint cleanup. It recorded
+59 assertion kills, 16 crashes, 7 unreached candidates, and 23 survivors.
+Direct replays of the surviving
+identity, retired replay, equality, and row-deletion variants add evidence
+the fixed selection missed. The automated report includes open candidates
+such as the fallback snapshot with a provider that omits stream position
+and the next notice after an earlier recovery advances the stream. The
+targeted public comparisons resolve the six reviewed findings. The complete
+changed-function mutation closure remains open.
