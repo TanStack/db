@@ -122,7 +122,10 @@ async function expectLocalTupleOrder(
     { id: `earlier`, values: boundary },
   ]
   const firstTermReads = new Map<string, number>()
-  const collection = createCollection<{ id: string; [key: string]: unknown }>({
+  const collection = createCollection<
+    { id: string; [key: string]: unknown },
+    string
+  >({
     getKey: (value) => value.id,
     autoIndex: `off`,
     sync: {
