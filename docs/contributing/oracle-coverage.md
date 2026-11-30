@@ -5878,6 +5878,19 @@ newer durable metadata over a prior source write. The controlled retirement
 property holds a gap reply, claim renewal, or position read across cleanup
 or reload and compares fresh source acceptance. The resume property checks
 ordinary fulfillment even when its public rows already agree.
+
+The [remaining-anchor review](oracle-reviews/2026-11-30-p6-public-mutation-audit.md#public-guarantees-in-the-46-remaining-results)
+checks the next contiguous notice while replay is held, the live notice
+after an older certified prefix, and an equal durable read with a named
+rowless set. Its native recovery histories preserve a named set through
+an unrelated later write, a metadata-free creation, and another reread.
+They also apply a newer same-key named edit when the scoped replay covers
+that cut. The controlled receiver crosses position and snapshot provider
+capabilities, active filters, retired demand, and expired or missing
+replay evidence. Public row and receipt comparisons detect failures from
+broken reply routing. A controlled lifetime test stops obsolete replay
+before it can renew the replacement claim.
+
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces
 it. The named and unknown-author neighbors establish source authority.

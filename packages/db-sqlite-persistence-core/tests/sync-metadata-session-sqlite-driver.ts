@@ -71,6 +71,7 @@ type PeerCommit = Pick<
   PersistedTx,
   `mutations` | `rowMetadataMutations` | `collectionMetadataMutations`
 >
+type PeerReplay = Awaited<ReturnType<BrowserCollectionCoordinator[`pullSince`]>>
 
 type RestartableRecoveryDriver = RecoveryDriver & {
   restartSource: () => Promise<void>
@@ -96,6 +97,10 @@ type RestartableRecoveryDriver = RecoveryDriver & {
     writes: PeerCommit,
     dropNotice?: boolean,
   ) => Promise<number>
+  peerNoticePosition: (
+    rowVersion: number,
+  ) => { term: number; seq: number } | undefined
+  replyNextPullWithCurrentPrefix: (fromRowVersion: number) => Promise<void>
 }
 
 /**
@@ -112,9 +117,7 @@ export async function createSQLiteDriver(
     beforeHydrationScope?: () => Promise<void>
     afterHydrationScope?: (error?: unknown) => void
     beforePullSince?: () => void | Promise<void>
-    observePullSince?: (
-      response: Awaited<ReturnType<BrowserCollectionCoordinator[`pullSince`]>>,
-    ) => void
+    observePullSince?: (response: PeerReplay) => void
     beforeRowKeyLookup?: (row: Row) => void
     sourceCommitController?: () => AbortController | null
     onReceiptRejection?: (error: unknown) => void
@@ -188,9 +191,12 @@ export async function createSQLiteDriver(
   const pullSince = coordinators[0]!.pullSince.bind(coordinators[0])
   const replayedPeerTransactions: Array<string> = []
   let receivedWithoutNotice: string | undefined
+  let certifiedPrefix: PeerReplay | undefined
   coordinators[0]!.pullSince = async (...args) => {
     await options.beforePullSince?.()
-    let response = await pullSince(...args)
+    const prefix = certifiedPrefix
+    certifiedPrefix = undefined
+    let response = prefix ?? (await pullSince(...args))
     if (
       options.includeReplayDetails &&
       receivedWithoutNotice !== undefined &&
@@ -359,6 +365,8 @@ export async function createSQLiteDriver(
     reload: boolean
     txId: string
     rowVersion: number
+    term: number
+    seq: number
     rowMetadata: PersistedTx[`rowMetadataMutations`]
   }> = []
   const noticeWaiters = new Set<() => void>()
@@ -374,6 +382,8 @@ export async function createSQLiteDriver(
       txId: string
       requiresFullReload?: boolean
       latestRowVersion: number
+      term: number
+      seq: number
       rowMetadataMutations?: PersistedTx[`rowMetadataMutations`]
     }
     if (payload.type === `tx:committed`) {
@@ -381,6 +391,8 @@ export async function createSQLiteDriver(
         reload: payload.requiresFullReload === true,
         txId: payload.txId,
         rowVersion: payload.latestRowVersion,
+        term: payload.term,
+        seq: payload.seq,
         rowMetadata: payload.rowMetadataMutations,
       })
       for (const wake of noticeWaiters) wake()
@@ -747,6 +759,18 @@ export async function createSQLiteDriver(
     },
     submitPeerCommit: async (writes, dropNotice) =>
       (await submitPeerCommit(writes, dropNotice)).rowVersion,
+    peerNoticePosition: (rowVersion) =>
+      notices.find((notice) => notice.rowVersion === rowVersion),
+    // A coordinator may certify only a prefix. Keep its exact SQLite reply
+    // from before the live trigger. The later read still uses current SQLite.
+    replyNextPullWithCurrentPrefix: async (fromRowVersion) => {
+      certifiedPrefix = await pullSince(
+        storageId,
+        fromRowVersion,
+        undefined,
+        seedClaim?.claimId,
+      )
+    },
     writeThroughPeerCoordinator: async (writes, dropNotice) => {
       const { latestRowVersion } = await adapters[0]!.loadResumeSnapshot(
         target,

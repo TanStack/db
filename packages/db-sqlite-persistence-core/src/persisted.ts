@@ -1337,6 +1337,9 @@ type StorageReadTransaction<TKey> = {
   preserveHydrationMetadata?: Map<TKey, boolean>
 }
 
+type ReadPeerMetadata<TKey extends string | number = string | number> =
+  PersistedRowMetadataMutation<TKey> & { confirmedByReplay?: true }
+
 type StoredRowEdit<T, TKey> = {
   row: StoredRow<T, TKey>
   writeRow: boolean
@@ -1712,7 +1715,7 @@ class PersistedCollectionRuntime<
   // Row metadata is a separate object (D5). Its latest writer distinguishes
   // local metadata, which can exist only in this run for a missing row (D16),
   // from a peer's named replacement that a storage read must receive (D11).
-  private runMetadataWriters = new Map<TKey, `local` | `peer`>()
+  private runMetadataWriters = new Map<TKey, `retained` | `peer`>()
   private runWritesUnknown = false
   private peerWritesUnknown = false
   private keysKnownSincePeerWrites = new Map<TKey, `metadata` | `both`>()
@@ -3716,7 +3719,7 @@ class PersistedCollectionRuntime<
       this.keysKnownSincePeerWrites.set(key, `both`)
     }
     for (const key of metadataKeys) {
-      this.runMetadataWriters.set(key, `local`)
+      this.runMetadataWriters.set(key, `retained`)
       this.keysKnownSincePeerWrites.set(key, `both`)
     }
   }
@@ -3801,11 +3804,11 @@ class PersistedCollectionRuntime<
         preserveRow = `seed`
     }
     const writeRow = reset || replace || changed
-    // A local source value may be absent from storage (D16). Only an
-    // unresolved peer write can displace it. A known read keeps seed metadata.
+    // A local source value or replay-confirmed run-only set may be absent
+    // from storage (D16). Only an unresolved peer write can displace it.
     const writer = this.runMetadataWriters.get(row.key)
     const sourceMetadata =
-      writer === `local` ? peerUnknown : writer === `peer` || unknown
+      writer === `retained` ? peerUnknown : writer === `peer` || unknown
     const held = !reset && (current !== undefined || (replace && applied))
     const metadata = sourceMetadata
       ? `source`
@@ -3862,12 +3865,14 @@ class PersistedCollectionRuntime<
     edit: StoredRowEdit<T, TKey>,
     controls: SyncControlFns<T, TKey>,
     transaction: StorageReadTransaction<TKey>,
-    unreadPeerMetadata?: Map<TKey, PersistedRowMetadataMutation<TKey>>,
+    unreadPeerMetadata?: Map<TKey, ReadPeerMetadata<TKey>>,
   ): void {
     if (controls !== this.syncControls) return
     const { row, writeRow, claimsSourceRow, metadata } = edit
-    // A covered name uses the durable value. Its authorship matters even
-    // when that value equals the metadata already visible to the receiver.
+    // A covered row normally supplies the durable value. Complete replay
+    // can establish a live set that preceded the row's creation and was
+    // never stored on that row.
+    const named = unreadPeerMetadata?.get(row.key)
     const metadataWasNamed = unreadPeerMetadata?.delete(row.key)
     if (writeRow) this.writeStorageRow(row.value, controls)
     // getKey can synchronously reload the Collection during write().
@@ -3879,16 +3884,24 @@ class PersistedCollectionRuntime<
     // when the metadata agrees. Compare after any truncate in this read.
     if (this.peerWritesUnknown) this.keysKnownSincePeerWrites.set(key, `both`)
     const rowMetadata = controls.metadata?.row
+    const retainedSet =
+      row.metadata === undefined &&
+      named?.type === `set` &&
+      named.confirmedByReplay
+        ? named
+        : undefined
+    const value = retainedSet ? retainedSet.value : row.metadata
     if (
       !rowMetadata ||
       (!metadataWasNamed &&
-        equalPersistedSnapshotValues(rowMetadata.get(key), row.metadata))
+        equalPersistedSnapshotValues(rowMetadata.get(key), value))
     )
       return
     if (metadata === `source` && transaction.preserveHydrationSeedKeys.has(key))
       (transaction.preserveHydrationMetadata ??= new Map()).set(key, false)
-    if (row.metadata === undefined) rowMetadata.delete(key)
-    else rowMetadata.set(key, row.metadata)
+    if (retainedSet) this.runMetadataWriters.set(key, `retained`)
+    if (value === undefined) rowMetadata.delete(key)
+    else rowMetadata.set(key, value)
   }
 
   private withInternalApply<TResult>(task: () => TResult): TResult {
@@ -4268,7 +4281,7 @@ class PersistedCollectionRuntime<
     rows: Array<StoredRow<T, TKey>>,
     validationRows?: Array<StoredRow<T, TKey>>,
     collectionMetadata?: Array<{ key: string; value: unknown }>,
-    unreadPeerMetadata?: Map<TKey, PersistedRowMetadataMutation<TKey>>,
+    unreadPeerMetadata?: Map<TKey, ReadPeerMetadata<TKey>>,
   ): SyncAppliedReceipt {
     const state = this.collection?._state
     if (!state) return true
@@ -4391,7 +4404,7 @@ class PersistedCollectionRuntime<
     rows: Array<StoredRow<T, TKey>>,
     collectionMetadata: Array<{ key: string; value: unknown }>,
     replayDemand: boolean,
-    unreadPeerMetadata?: Map<TKey, PersistedRowMetadataMutation<TKey>>,
+    unreadPeerMetadata?: Map<TKey, ReadPeerMetadata<TKey>>,
   ): SyncAppliedReceipt {
     const state = this.collection?._state
     if (!state) return true
@@ -5574,15 +5587,15 @@ class PersistedCollectionRuntime<
           ? undefined
           : pullResponse.deltas
         if (!deltas) {
-          // The pull identifies the end of the gap. At the trigger's
-          // position, a peer still names writes the pull cannot see.
+          // Once the pull covers the trigger, carry its named writes into
+          // the read. Replay can distinguish later writes to those keys.
           const isSourceEcho =
             this.sourceTxIdPrefix !== undefined &&
             trigger.txId.startsWith(this.sourceTxIdPrefix)
           const namedTrigger =
             !trigger.requiresFullReload &&
             !isSourceEcho &&
-            trigger.latestRowVersion === pullResponse.latestRowVersion
+            trigger.latestRowVersion <= pullResponse.latestRowVersion
               ? trigger
               : undefined
           await this.runInHydrationScope((adapter) =>
@@ -6035,7 +6048,8 @@ class PersistedCollectionRuntime<
       let validationSnapshot:
         Awaited<ReturnType<typeof adapter.loadResumeSnapshot>> | undefined
       let collectionMetadata: Array<{ key: string; value: unknown }> = []
-      let namedMetadata = peerMetadata?.mutations
+      let namedMetadata: ReadonlyArray<ReadPeerMetadata> | undefined =
+        peerMetadata?.mutations
       try {
         validationSnapshot = needsValidationSnapshot
           ? await adapter.loadResumeSnapshot(this.storageTargetFor(), {
@@ -6090,8 +6104,40 @@ class PersistedCollectionRuntime<
                     includeRows: false,
                   }))
           if (lifecycleGeneration !== this.lifecycleGeneration) return
-          if (position.latestRowVersion > peerMetadata.throughRowVersion)
-            namedMetadata = undefined
+          if (position.latestRowVersion > peerMetadata.throughRowVersion) {
+            // A complete replay can keep unrelated named writes and settle
+            // writes to the same key through the position this read observed.
+            const later = await adapter.pullSince?.(
+              target,
+              peerMetadata.throughRowVersion,
+              context,
+            )
+            if (lifecycleGeneration !== this.lifecycleGeneration) return
+            if (
+              !later ||
+              later.requiresFullReload ||
+              !later.deltas ||
+              later.latestRowVersion < position.latestRowVersion
+            ) {
+              namedMetadata = undefined
+            } else {
+              const mutations = new Map(
+                peerMetadata.mutations.map((edit) => [edit.key, edit]),
+              )
+              for (const delta of later.deltas) {
+                if (delta.latestRowVersion > position.latestRowVersion) continue
+                for (const key of delta.deletedKeys)
+                  if (mutations.has(key))
+                    mutations.set(key, { type: `delete`, key })
+                for (const edit of delta.rowMetadataMutations)
+                  if (mutations.has(edit.key)) mutations.set(edit.key, edit)
+              }
+              namedMetadata = Array.from(mutations.values(), (edit) => ({
+                ...edit,
+                confirmedByReplay: true,
+              }))
+            }
+          }
         }
       } catch (error) {
         if (lifecycleGeneration !== this.lifecycleGeneration) return
@@ -6125,7 +6171,7 @@ class PersistedCollectionRuntime<
       const unreadPeerMetadata = namedMetadata
         ? new Map(
             namedMetadata.map((mutation) => {
-              const typed = mutation as PersistedRowMetadataMutation<TKey>
+              const typed = mutation as ReadPeerMetadata<TKey>
               return [typed.key, typed]
             }),
           )

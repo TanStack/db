@@ -7,11 +7,13 @@
 import { fc } from '@fast-check/vitest'
 import {
   DbClient,
+  IR,
   collectionOptions,
   createCollection,
   whenSyncAccepted,
 } from '@tanstack/db'
 import { persistedCollectionOptions } from '../src'
+import { resolvePersistedStorageTarget } from '../src/persisted'
 import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
 import {
   atPersistedOracleCheckpoint,
@@ -21,6 +23,7 @@ import {
   createRecordingAdapter,
   flushAsyncWork,
 } from './persisted-support'
+import type { Observation } from '../../db/tests/oracle-property'
 import type { Todo, TodoSyncParams } from './persisted-support'
 
 const heldBoundedLaw = `a seed leaves an accepted durable row and its metadata authoritative`
@@ -445,6 +448,210 @@ oracleProperty<number, unknown>({
     ) ?? pass,
 })
 
+/**
+ * A full notice requires a durable read. After a sequence gap, a keys-only
+ * reply requires that read and a detailed reply supplies named row changes
+ * and deletes. Compare the public row after a following empty source commit
+ * has crossed the apply queue, even if the expected publication never came.
+ */
+const peerReplayRoutes = [
+  `full notice`,
+  `keys-only reply`,
+  `detailed row change`,
+  `detailed row deletion`,
+] as const
+type PeerReplay = {
+  route: (typeof peerReplayRoutes)[number]
+  value: number
+}
+const peerReplayLaw = `a receiving Collection publishes the peer's row outcome`
+const peerReplayReachLaw = `the expected peer recovery route ran`
+const peerReplayCut = `row after the peer notice has drained`
+const peerReplayRow = (value: number): Todo => ({
+  id: `target`,
+  title: `peer ${value}`,
+})
+oracleProperty<PeerReplay, { row: Todo | undefined; pulls: number }>({
+  id: `persistence.peer-replay-publishes-row-outcome`,
+  law: {
+    statement: `After a full notice or a gap reply drains, the receiving Collection shows the changed peer row or its deletion.`,
+    authority: `Sync metadata session decisions D11 and D15, and the public Collection.base view.`,
+    limits: `One eager Collection, controlled coordinator and storage, one cached row. A full notice is contiguous; the keys-only and detailed replies recover a two-position gap.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`,
+    `src/persisted.ts#PersistedCollectionRuntime.invalidateFromCommittedTxUnsafe`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      route: fc.constantFrom(...peerReplayRoutes),
+      value: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_069],
+    runs: 8,
+    states: peerReplayRoutes,
+    constructed: peerReplayRoutes.map((route) => ({
+      name: route,
+      enters: [route],
+      build: (history) => ({ ...history, route }),
+    })),
+  },
+  // The peer is the only writer. Its change replaces the cached row; its
+  // deletion removes it. Source acceptance is only a barrier for observation.
+  model: ({ route, value }) => ({
+    row: route === `detailed row deletion` ? undefined : peerReplayRow(value),
+    pulls: route === `full notice` ? 0 : 1,
+  }),
+  driver: async ({ route, value }, observe) => {
+    const initial = peerReplayRow(0)
+    const adapter = createRecordingAdapter([initial])
+    const coordinator = createCoordinatorHarness()
+    const full = route === `full notice`
+    const deletion = route === `detailed row deletion`
+    const detailed = route.startsWith(`detailed`)
+    let version = 0
+    const resume = adapter.loadResumeSnapshot.bind(adapter)
+    adapter.loadResumeSnapshot = async (...args) => ({
+      ...(await resume(...args)),
+      latestTerm: 1,
+      latestSeq: version,
+      latestRowVersion: version,
+    })
+    let source!: TodoSyncParams
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: `peer-replay-outcome-${value}`,
+        getKey: (row) => row.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            source.markReady()
+          },
+        },
+        persistence: { adapter, coordinator },
+      }),
+    )
+    try {
+      await collection.preload()
+      if (!collection.base.has(initial.id))
+        throw new Error(`the peer recovery fixture has no cached row`)
+      const updated = peerReplayRow(value)
+      if (deletion) adapter.rows.delete(initial.id)
+      else adapter.rows.set(updated.id, updated)
+      version = full ? 1 : 2
+      const changedRows = deletion ? [] : [{ key: updated.id, value: updated }]
+      const deletedKeys = deletion ? [initial.id] : []
+      if (!full) {
+        adapter.collectionMetadata.set(`cursor`, value)
+        coordinator.setPullSinceResponse({
+          type: `rpc:pullSince:res`,
+          rpcId: `recover-peer`,
+          ok: true,
+          latestTerm: 1,
+          latestSeq: version,
+          latestRowVersion: version,
+          requiresFullReload: false,
+          changedKeys: changedRows.map(({ key }) => key),
+          deletedKeys,
+          deltas: detailed
+            ? [
+                {
+                  txId: `peer-cursor`,
+                  latestRowVersion: 1,
+                  changedRows: [],
+                  deletedKeys: [],
+                  rowMetadataMutations: [],
+                  collectionMetadataMutations: [
+                    { type: `set`, key: `cursor`, value },
+                  ],
+                },
+                {
+                  txId: `peer-edit`,
+                  latestRowVersion: version,
+                  changedRows,
+                  deletedKeys,
+                  rowMetadataMutations: [],
+                  collectionMetadataMutations: [],
+                },
+              ]
+            : undefined,
+        })
+      }
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          term: 1,
+          seq: version,
+          latestRowVersion: version,
+          txId: `peer-edit`,
+          ...(full
+            ? { requiresFullReload: true }
+            : { requiresFullReload: false, changedRows, deletedKeys }),
+        },
+        undefined,
+        collection.id,
+      )
+      let receipt = `accepted`
+      try {
+        source.begin()
+        await whenSyncAccepted(source.commit())
+      } catch (error) {
+        receipt = error instanceof Error ? error.name : String(error)
+      }
+      observe(peerReplayCut, { row: collection.base.get(initial.id), receipt })
+      observe(`peer pull attempts`, coordinator.pullSinceCalls)
+    } finally {
+      await collection.cleanup()
+    }
+  },
+  check: (_history, trace, expected) =>
+    differs(
+      peerReplayCut,
+      peerReplayLaw,
+      trace.find(({ checkpoint }) => checkpoint === peerReplayCut)?.value,
+      { row: expected.row, receipt: `accepted` },
+    ) ??
+    differs(
+      `peer pull attempts`,
+      peerReplayReachLaw,
+      trace.find(({ checkpoint }) => checkpoint === `peer pull attempts`)
+        ?.value,
+      expected.pulls,
+    ) ??
+    pass,
+  reached: ({ route }, trace) =>
+    trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `peer pull attempts` &&
+        value === (route === `full notice` ? 0 : 1),
+    )
+      ? [route]
+      : [],
+  calibrations: [
+    ...peerReplayRoutes.map((route) => ({
+      name: `${route} omits its route evidence`,
+      history: { constructed: route },
+      law: peerReplayReachLaw,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `peer pull attempts`),
+    })),
+    {
+      name: `the receiver keeps the cached row after replay`,
+      history: { constructed: `detailed row change` },
+      law: peerReplayLaw,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === peerReplayCut
+            ? {
+                ...entry,
+                value: { row: peerReplayRow(0), receipt: `accepted` },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
 // An unmounted receiver does not see the database reset. The next run
 // starts on the replacement epoch, where row versions start over. Delayed
 // replay of the earlier epoch cannot hide a current commit from this run.
@@ -711,6 +918,8 @@ oracleProperty<RereadMetadata, unknown>({
     })),
   },
   model: ({ rank }) => ({
+    status: `ready`,
+    receipt: `accepted`,
     row: { id: `row`, title: `New durable row ${rank}` },
     metadata: { revision: rank + 1 },
   }),
@@ -815,8 +1024,13 @@ oracleProperty<RereadMetadata, unknown>({
         undefined,
         collection.id,
       )
-      source.begin()
-      await whenSyncAccepted(source.commit())
+      let receipt = `accepted`
+      try {
+        source.begin()
+        await whenSyncAccepted(source.commit())
+      } catch {
+        receipt = `rejected`
+      }
       if (
         adapter.loadSubsetCalls.length +
           adapter.loadResumeSnapshotCalls.length >
@@ -824,6 +1038,8 @@ oracleProperty<RereadMetadata, unknown>({
       )
         observe(`reread demand`, rereadState({ demand, notice }))
       observe(`exposed row and metadata`, {
+        status: collection.status,
+        receipt,
         row: collection.base.get(id),
         metadata: source.metadata?.row.get(id),
       })
@@ -1481,6 +1697,355 @@ oracleProperty<BaselineHandoff, unknown>({
       `source after failed read`,
       baselineHandoffLaw,
       trace.find(({ checkpoint }) => checkpoint === `source after failed read`)
+        ?.value,
+      expected,
+    ) ?? pass,
+})
+
+// The pull establishes which writes it can name. The receiving read can
+// observe a later durable delete. A provider that omits getStreamPosition
+// still supplies that cut through loadResumeSnapshot.
+const positionProviders = [`stream position`, `resume snapshot`] as const
+const positionDemands = [
+  `active filter`,
+  `retired row`,
+  `retired empty`,
+] as const
+const positionReplay = [
+  `beyond the read`,
+  `short prefix`,
+  `keys only`,
+  `full reload`,
+] as const
+type PositionHistory = {
+  provider: (typeof positionProviders)[number]
+  demand: (typeof positionDemands)[number]
+  advanced: boolean
+  managed: boolean
+  replay?: (typeof positionReplay)[number]
+  value: number
+}
+const positionState = ({
+  provider,
+  demand,
+  advanced,
+  managed,
+  replay,
+}: Omit<PositionHistory, `value`>) =>
+  `${provider}, ${demand}, ${advanced ? `later delete` : `no later write`}, ${managed ? `managed` : `unmanaged`}${replay ? `, replay ${replay}` : ``}`
+const positionScenarios: Array<Omit<PositionHistory, `value`>> = [
+  ...positionProviders.flatMap((provider) =>
+    positionDemands.flatMap((demand) =>
+      [false, true].flatMap((advanced) =>
+        [false, true].map((managed) => ({
+          provider,
+          demand,
+          advanced,
+          managed,
+          replay: undefined,
+        })),
+      ),
+    ),
+  ),
+  ...positionReplay.map((replay) => ({
+    provider: `stream position` as const,
+    demand: `active filter` as const,
+    advanced: true,
+    managed: false,
+    replay,
+  })),
+]
+const positionLaw = `the receiver keeps a named set at its durable cut and honors a later delete`
+
+oracleProperty<PositionHistory, unknown>({
+  id: `persistence.gap-trigger-across-provider-positions`,
+  law: {
+    statement: `A keys-only gap keeps a delivered rowless metadata set until a later durable delete supersedes it. A provider can supply the read position with its optional stream position operation or its resume snapshot. The receiver stays ready and its source can commit.`,
+    authority: `PersistenceAdapter capability contract, sync metadata session decisions D11 and D16, and the Collection's applied receipt.`,
+    limits: `Controlled on-demand provider, a complete or filtered validation, and one later delete. Active filtering keeps an accepted row outside the predicate. The later delete then commits after validation and before reading the active subset. Replay can supply a complete suffix, provide only partial information, or include another write after that read.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`,
+    `src/persisted.ts#PersistedCollectionRuntime.reloadUnknownWritesUnsafe`,
+    `src/persisted.ts#PersistedCollectionRuntime.invalidateFromCommittedTxUnsafe`,
+  ],
+  histories: {
+    arbitrary: fc.oneof(
+      ...positionScenarios.map(
+        ({ provider, demand, advanced, managed, replay }) =>
+          fc.record({
+            provider: fc.constant(provider),
+            demand: fc.constant(demand),
+            advanced: fc.constant(advanced),
+            managed: fc.constant(managed),
+            replay: fc.constant(replay),
+            value: fc.integer({ min: 0, max: 100 }),
+          }),
+      ),
+    ),
+    fixedSeeds: [2_220_068],
+    runs: 8,
+    states: positionScenarios.map(positionState),
+    constructed: positionScenarios.map((scenario) => ({
+      name: positionState(scenario),
+      enters: [positionState(scenario)],
+      build: (history) => ({ ...history, ...scenario }),
+    })),
+  },
+  model: ({ demand, advanced, value }) => ({
+    status: `ready`,
+    receipt: `applied`,
+    row: demand === `retired empty` ? undefined : `missed row ${value}`,
+    metadata: advanced ? undefined : { peer: value },
+  }),
+  driver: async (history, observe) => {
+    const { provider, demand, advanced, managed, replay, value } = history
+    const id = `gap-position-${value}`
+    const signal = { id: `signal`, title: `missed row ${value}` }
+    const ghost = { id: `ghost`, title: `absent` }
+    const adapter = createRecordingAdapter([
+      { ...signal, title: `before the missed notice` },
+      { id: `outside`, title: `outside the active filter` },
+    ])
+    const coordinator = createCoordinatorHarness()
+    const target = managed
+      ? { kind: `managed` as const, storageCollectionId: id, claimId: id }
+      : { kind: `eager` as const, collectionId: id }
+    if (managed) {
+      const expiresAt = () => Date.now() + 120_000
+      adapter.claimCacheGeneration = () =>
+        Promise.resolve({
+          storageCollectionId: id,
+          claimId: id,
+          expiresAtMs: expiresAt(),
+        })
+      adapter.renewCacheGenerationClaim = () => Promise.resolve(expiresAt())
+      adapter.rotateCacheGeneration = () =>
+        Promise.reject(new Error(`The provider claim must stay live`))
+      adapter.releaseCacheGenerationClaim = () => Promise.resolve()
+    }
+    let version = 0
+    const providerReads = { gap: false, replay: false }
+    const validateTarget = (actual: typeof target, claimId?: string) => {
+      const resolved = resolvePersistedStorageTarget(actual, claimId)
+      if (
+        resolved.collectionId !== id ||
+        resolved.claimId !== (managed ? id : undefined)
+      )
+        throw new Error(`The provider cannot read a different storage target`)
+    }
+    if (provider === `stream position`) {
+      adapter.getStreamPosition = (actual, context) => {
+        validateTarget(actual, context?.cacheGenerationClaimId)
+        return Promise.resolve({
+          latestTerm: 1,
+          latestSeq: version,
+          latestRowVersion: version,
+        })
+      }
+    }
+    if (replay) {
+      adapter.runInHydrationScope = (task) =>
+        task({
+          ...adapter,
+          pullSince: async (actual, fromRowVersion, context) => {
+            validateTarget(actual, context?.cacheGenerationClaimId)
+            if (fromRowVersion !== 2 || version !== 3)
+              throw new Error(
+                `Expected replay from the named write after reading the delete`,
+              )
+            providerReads.replay = true
+            if (replay === `full reload`)
+              return { requiresFullReload: true, latestRowVersion: version }
+            const changes = {
+              requiresFullReload: false as const,
+              changedKeys: [],
+              deletedKeys: [ghost.id],
+            }
+            if (replay === `keys only`)
+              return { ...changes, latestRowVersion: version }
+            if (replay === `short prefix`)
+              return {
+                ...changes,
+                deletedKeys: [],
+                latestRowVersion: fromRowVersion,
+                deltas: [],
+              }
+            const rowMetadataMutations = [
+              { type: `set` as const, key: ghost.id, value: { future: value } },
+            ]
+            version = 4
+            await adapter.applyCommittedTx(target, {
+              txId: `future set`,
+              term: 1,
+              seq: version,
+              rowVersion: version,
+              mutations: [],
+              rowMetadataMutations,
+            })
+            return {
+              ...changes,
+              latestRowVersion: version,
+              deltas: [
+                {
+                  txId: `later delete`,
+                  latestRowVersion: 3,
+                  changedRows: [],
+                  deletedKeys: [ghost.id],
+                  rowMetadataMutations: [],
+                  collectionMetadataMutations: [],
+                },
+                {
+                  txId: `future set`,
+                  latestRowVersion: 4,
+                  changedRows: [],
+                  deletedKeys: [],
+                  rowMetadataMutations,
+                  collectionMetadataMutations: [],
+                },
+              ],
+            }
+          },
+        })
+    }
+    const laterDelete = async () => {
+      if (!advanced || version !== 2) return
+      version = 3
+      await adapter.applyCommittedTx(target, {
+        txId: `later delete`,
+        term: 1,
+        seq: version,
+        rowVersion: version,
+        mutations: [{ type: `delete`, key: ghost.id, value: ghost }],
+      })
+    }
+    const read = adapter.loadSubset
+    adapter.loadSubset = async (actual, options, context) => {
+      if (providerReads.gap && options.where) await laterDelete()
+      const rows = await read(actual, options, context)
+      return options.where ? rows.filter(({ key }) => key === signal.id) : rows
+    }
+    const pull = coordinator.pullSince!
+    coordinator.pullSince = async (...args) => {
+      providerReads.gap = true
+      const response = await pull(...args)
+      // With retired demand the later write precedes the validation read.
+      // With active demand it follows validation and precedes subset rows.
+      if (demand !== `active filter`) await laterDelete()
+      return response
+    }
+    let source!: TodoSyncParams
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id,
+        syncMode: `on-demand`,
+        getKey: (row) => row.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            controls.markReady()
+            return { loadSubset: () => true }
+          },
+        },
+        persistence: { adapter, coordinator },
+      }),
+    )
+    try {
+      collection.startSyncImmediate()
+      const complete = {}
+      if (demand !== `retired empty`) {
+        await collection._sync.loadSubset(complete)
+        collection._sync.unloadSubset(complete)
+      } else await collection.preload()
+      if (demand === `active filter`) {
+        await collection._sync.loadSubset({
+          where: new IR.Func(`eq`, [
+            new IR.PropRef([`id`]),
+            new IR.Value(signal.id),
+          ]),
+        })
+        if (!collection.base.has(`outside`))
+          throw new Error(
+            `The prior accepted row must be outside the active filter`,
+          )
+      }
+      version = 1
+      await adapter.applyCommittedTx(target, {
+        txId: `missed row`,
+        term: 1,
+        seq: version,
+        rowVersion: version,
+        mutations: [{ type: `update`, key: signal.id, value: signal }],
+      })
+      version = 2
+      await adapter.applyCommittedTx(target, {
+        txId: `named metadata`,
+        term: 1,
+        seq: version,
+        rowVersion: version,
+        mutations: [],
+      })
+      coordinator.setPullSinceResponse({
+        type: `rpc:pullSince:res`,
+        rpcId: `gap`,
+        ok: true,
+        latestTerm: 1,
+        latestSeq: 2,
+        latestRowVersion: 2,
+        requiresFullReload: false,
+        changedKeys: [signal.id],
+        deletedKeys: [],
+      })
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          txId: `named metadata`,
+          term: 1,
+          seq: 2,
+          latestRowVersion: 2,
+          requiresFullReload: false,
+          changedRows: [],
+          deletedKeys: [],
+          rowMetadataMutations: [
+            { type: `set`, key: ghost.id, value: { peer: value } },
+          ],
+        },
+        undefined,
+        id,
+      )
+      await flushAsyncWork()
+      let receipt = `applied`
+      try {
+        source.begin()
+        await source.commit()
+      } catch {
+        receipt = `rejected`
+      }
+      if (
+        providerReads.gap &&
+        (!replay || providerReads.replay) &&
+        version === (replay === `beyond the read` ? 4 : advanced ? 3 : 2)
+      )
+        observe(`gap read position`, positionState(history))
+      observe(`receiver after the gap`, {
+        status: collection.status,
+        receipt,
+        row: collection.base.get(signal.id)?.title,
+        metadata: source.metadata?.row.get(ghost.id),
+      })
+    } finally {
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `gap read position` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `receiver after the gap`,
+      positionLaw,
+      trace.find(({ checkpoint }) => checkpoint === `receiver after the gap`)
         ?.value,
       expected,
     ) ?? pass,

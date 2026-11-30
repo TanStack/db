@@ -56,12 +56,14 @@ export const properties: ReadonlyArray<string> = [
   `persistence.same-term-notice-after-reset`,
   `persistence.bounded-read-source-authority-during-hold`,
   `persistence.covered-metadata-from-newer-read`,
+  `persistence.gap-trigger-across-provider-positions`,
   `persistence.failed-read-recovery-during-reload`,
   `persistence.gap-snapshot-validates-held-row`,
   `persistence.gap-reply-during-cache-rotation`,
   `persistence.known-reload-after-held-delete`,
   `persistence.reset-after-reload-with-held-delete`,
   `persistence.restarted-receiver-accepts-current-notice`,
+  `persistence.peer-replay-publishes-row-outcome`,
   `persistence.retired-peer-work-leaves-fresh-preload-unblocked`,
   `persistence.retired-replay-cannot-hold-fresh-source-commit`,
   `persistence.resume-baseline-cleanup-settlement`,
@@ -150,7 +152,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db-sqlite-persistence-core/tests/persisted-peer-read-authority-oracle.test.ts`,
     `persistence`,
-    `bounded-read-source-authority-during-hold covered-metadata-from-newer-read failed-read-recovery-during-reload gap-reply-during-cache-rotation gap-snapshot-validates-held-row known-reload-after-held-delete reset-after-reload-with-held-delete restarted-receiver-accepts-current-notice`,
+    `bounded-read-source-authority-during-hold covered-metadata-from-newer-read failed-read-recovery-during-reload gap-reply-during-cache-rotation gap-snapshot-validates-held-row known-reload-after-held-delete reset-after-reload-with-held-delete restarted-receiver-accepts-current-notice peer-replay-publishes-row-outcome gap-trigger-across-provider-positions`,
   ],
   [
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,

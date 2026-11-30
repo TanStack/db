@@ -1,7 +1,12 @@
 // @vitest-environment node
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
-import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-property'
 import {
   RecoveryComparisonError,
   recoveryInterruptions,
@@ -1250,6 +1255,16 @@ type NamedMetadataReload = {
   edit: (typeof peerMetadataEdits)[number]
   value: number
 }
+type NamedMetadataReloadExpected = {
+  beforeNotice?: { row: unknown; metadata: unknown }
+  received: {
+    row: unknown
+    metadata: unknown
+    subscriber: Array<unknown>
+    afterLateSeed?: { row: unknown; metadata: unknown }
+  }
+}
+const keepsSeedMetadataLaw = `a source row-only update keeps its seed metadata`
 const namedMetadataReloadState = ({
   demand,
   changesRow,
@@ -1277,7 +1292,7 @@ const namedMetadataReloadCases = peerMetadataDemands.flatMap((demand) =>
     ),
   ),
 )
-oracleProperty<NamedMetadataReload, unknown>({
+oracleProperty<NamedMetadataReload, NamedMetadataReloadExpected>({
   id: `sync-metadata-session.sqlite-named-metadata-alongside-row-reload`,
   law: {
     statement: `A named metadata write reaches the receiving source even when its value already agrees or the same notice requires a reread of a different row. Subscribers see the named metadata with the changed row. A later seed can supply unwritten row data while preserving named metadata.`,
@@ -1325,16 +1340,29 @@ oracleProperty<NamedMetadataReload, unknown>({
   model: ({ changesRow, covered, edit, heldSeed, value }) => {
     const metadata = edit === `set` ? { peer: value } : absentMarker
     return {
-      row: changesRow ? { ...cachedRow, v: { peer: value } } : cachedRow,
-      metadata,
-      subscriber: changesRow ? [metadata] : [],
-      afterLateSeed:
-        heldSeed || covered
-          ? {
-              row: { id: 2, v: covered ? { source: value } : { later: value } },
-              metadata,
-            }
-          : undefined,
+      // The source updates only the row. Before the peer's metadata write,
+      // D9 and D18 still give this tab the metadata supplied by its seed.
+      beforeNotice: covered
+        ? {
+            row: { id: 2, v: { source: value } },
+            metadata: covered === `different` ? { older: value } : metadata,
+          }
+        : undefined,
+      received: {
+        row: changesRow ? { ...cachedRow, v: { peer: value } } : cachedRow,
+        metadata,
+        subscriber: changesRow ? [metadata] : [],
+        afterLateSeed:
+          heldSeed || covered
+            ? {
+                row: {
+                  id: 2,
+                  v: covered ? { source: value } : { later: value },
+                },
+                metadata,
+              }
+            : undefined,
+      },
     }
   },
   driver: async (history, observe) => {
@@ -1368,16 +1396,13 @@ oracleProperty<NamedMetadataReload, unknown>({
         driver.update(2, sourceRow, undefined)
         await driver.commit()
         const before = driver.observe()
-        if (
-          !isDeepStrictEqual(before.base[2], sourceRow) ||
-          !isDeepStrictEqual(
-            before.rowMetadata[2],
-            firstMetadata ?? absentMarker,
-          )
+        observe(
+          `before the named metadata write`,
+          structuredClone({
+            row: before.base[2],
+            metadata: before.rowMetadata[2],
+          }),
         )
-          throw new Error(
-            `Expected the source row with its original seed metadata`,
-          )
       } else if (heldSeed) {
         driver.seed!(2, { id: 2, v: { first: value } }, { older: value })
       } else {
@@ -1427,22 +1452,51 @@ oracleProperty<NamedMetadataReload, unknown>({
     }
   },
   check: (_history, trace, expected) => {
+    const before = trace.find(
+      ({ checkpoint }) => checkpoint === `before the named metadata write`,
+    )?.value
+    if (!isDeepStrictEqual(before, expected.beforeNotice))
+      return violation(
+        `before the named metadata write`,
+        `the earlier source row-only update changed its seed metadata`,
+        keepsSeedMetadataLaw,
+        { actual: before, expected: expected.beforeNotice },
+      )
     const actual = trace.find(
       ({ checkpoint }) => checkpoint === `received`,
     )?.value
-    return isDeepStrictEqual(actual, expected)
+    return isDeepStrictEqual(actual, expected.received)
       ? pass
       : violation(
           `received`,
           `the receiving source lost the named metadata at publication or after settling`,
           namedMetadataOnReloadLaw,
-          { actual, expected },
+          { actual, expected: expected.received },
         )
   },
   reached: (_history, trace) =>
     trace.flatMap(({ checkpoint, value }) =>
       checkpoint === `route` ? [value as string] : [],
     ),
+  calibrations: [
+    {
+      name: `a later named write hides seed metadata lost by a row-only update`,
+      law: keepsSeedMetadataLaw,
+      history: { constructed: `active / set / metadata alone / covered equal` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `before the named metadata write`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as { row: unknown }),
+                  metadata: absentMarker,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })
 
 /**
@@ -1617,7 +1671,12 @@ oracleProperty<OrderedPeerMetadata, unknown>({
 // information. A keys-only pull can repair the missed durable row, but only
 // the delivered notice names a rowless metadata write or an equal row write.
 // At a newer watermark, a later durable write to that key must win.
-const namedGapRoutes = [`keys only`, `detailed`, `rejected`] as const
+const namedGapRoutes = [
+  `keys only`,
+  `detailed`,
+  `rejected`,
+  `certified prefix`,
+] as const
 const namedGapDemands = [`active`, `retired`] as const
 const laterWriteCuts = [`before pull reply`, `after pull reply`] as const
 type NamedGapHistory = {
@@ -1625,6 +1684,11 @@ type NamedGapHistory = {
   route: (typeof namedGapRoutes)[number]
   trigger:
     | `rowless metadata`
+    | `rowless metadata after equal row`
+    | `rowless metadata before unrelated write`
+    | `rowless metadata before later set`
+    | `rowless metadata before later clear`
+    | `rowless metadata before metadata-free insert`
     | `equal row`
     | `metadata before a later write`
     | `metadata before a later delete`
@@ -1647,6 +1711,13 @@ const namedGapCases = namedGapDemands.flatMap((demand) => {
     {
       demand,
       route: `keys only`,
+      trigger: `rowless metadata after equal row`,
+      laterWriteCut: null,
+      priorLocalMetadata: false,
+    },
+    {
+      demand,
+      route: `keys only`,
       trigger: `rowless metadata`,
       laterWriteCut: null,
       priorLocalMetadata: true,
@@ -1656,6 +1727,10 @@ const namedGapCases = namedGapDemands.flatMap((demand) => {
         [
           `metadata before a later write`,
           `metadata before a later delete`,
+          `rowless metadata before unrelated write`,
+          `rowless metadata before later set`,
+          `rowless metadata before later clear`,
+          `rowless metadata before metadata-free insert`,
         ] as const
       ).map((trigger) => ({
         demand,
@@ -1684,15 +1759,26 @@ const namedGapNewerRow = (value: number) => ({
   ...cachedRow,
   v: { newer: value },
 })
+const laterMetadataFreeRow = (value: number) => ({
+  id: 2,
+  v: { newer: value },
+})
+const rereadPeerRow = (value: number) => ({
+  ...cachedRow,
+  v: { followup: value },
+})
 const observesEarlierPublication = ({ route, trigger }: NamedGapHistory) =>
-  route !== `keys only` && trigger === `rowless metadata`
+  (route === `detailed` || route === `rejected`) &&
+  trigger === `rowless metadata`
+const namesRowlessMetadata = ({ trigger }: NamedGapHistory) =>
+  trigger.startsWith(`rowless metadata`)
 
 oracleProperty<NamedGapHistory, unknown>({
   id: `sync-metadata-session.sqlite-named-gap-trigger`,
   law: {
-    statement: `A storage read that repairs a missed notice through the delivered notice's watermark preserves the delivered notice's named row and metadata authority. Rowless metadata remains visible in the live sync run and a named peer write can replace local metadata for a missing row. A later hydration chunk cannot replace a named row even if its write left the row equal. A recovery that reads a newer write to the same key preserves that newer value.`,
+    statement: `Gap recovery preserves the delivered notice's named row and metadata authority, even when the coordinator certifies only an earlier prefix. Rowless metadata remains visible in the live sync run, including after a metadata-free insert, and a named peer write can replace local metadata for a missing row. A later write to an unrelated key leaves that named metadata in place. A later metadata write or clear of the same key wins. After recovery, the next contiguous metadata-only notice can publish while the pull service is held. A later hydration chunk cannot replace a named row even if its write left the row equal.`,
     authority: `Sync metadata session decisions D4, D5, D9, D11, D15 and D16, and the project glossary's exact-ID reconciliation boundary.`,
-    limits: `The native SQLite coordinator drops one real notice before a live trigger. Both active and retired demand cover the cached row. The detailed control supplies real stored deltas; the rejected control fails the pull. Both observe the earlier row's publication separately from the metadata trigger. The ahead cuts add a later durable write or delete before the keys-only reply or after it and before the snapshot read. Every route compares settled source reads, and equal-row histories compare a later hydration chunk.`,
+    limits: `The native SQLite coordinator drops one real notice before a live trigger. Both active and retired demand cover the cached row. The detailed control supplies real stored deltas; the rejected control fails the pull. Both observe the earlier row's separate publication. The controlled prefix reply was captured from SQLite before the trigger. The ahead cuts add a durable write or delete around the reply. A metadata-free insert before the reply is followed by an unrelated row reread. The equal missed row has a contiguous follow-up notice while any additional pull is held. Equal named-row histories compare a later hydration chunk.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.processCommittedTxUnsafe`,
@@ -1733,33 +1819,48 @@ oracleProperty<NamedGapHistory, unknown>({
     // rowless metadata set never creates a durable row. A later durable write
     // to a covered row replaces both its value and the earlier named metadata.
     const equal = trigger === `equal row`
+    const equalMissedRow = trigger === `rowless metadata after equal row`
+    const unrelated = trigger === `rowless metadata before unrelated write`
     const newer = trigger === `metadata before a later write`
     const removed = trigger === `metadata before a later delete`
-    const row = equal
-      ? cachedRow
-      : newer
-        ? namedGapNewerRow(value)
-        : removed
-          ? absentMarker
-          : namedGapMissedRow(value)
+    const laterSet = trigger === `rowless metadata before later set`
+    const laterClear = trigger === `rowless metadata before later clear`
+    const laterInsert =
+      trigger === `rowless metadata before metadata-free insert`
+    const checksFollowingReread =
+      laterInsert && history.laterWriteCut === `before pull reply`
+    const row =
+      equal || equalMissedRow
+        ? cachedRow
+        : newer || unrelated
+          ? namedGapNewerRow(value)
+          : removed
+            ? absentMarker
+            : namedGapMissedRow(value)
     return {
       rowBeforeNotice: cachedRow,
-      rowlessMetadataBeforeNotice:
-        trigger === `rowless metadata`
-          ? priorLocalMetadata
-            ? { local: value }
-            : absentMarker
-          : undefined,
+      rowBeforeInsert: laterInsert ? absentMarker : undefined,
+      rowlessMetadataBeforeNotice: namesRowlessMetadata(history)
+        ? priorLocalMetadata
+          ? { local: value }
+          : absentMarker
+        : undefined,
       earlierPublication: observesEarlierPublication(history)
         ? { row: namedGapMissedRow(value), metadata: absentMarker }
         : undefined,
       settlement: {
         row,
+        addedRow: laterInsert
+          ? history.demand === `active`
+            ? laterMetadataFreeRow(value)
+            : absentMarker
+          : undefined,
+        durableAddedRow: laterInsert ? laterMetadataFreeRow(value) : undefined,
         metadata: equal
           ? undefined
-          : newer
+          : newer || laterSet
             ? { newer: value }
-            : removed
+            : removed || laterClear
               ? absentMarker
               : { trigger: value },
         durableMetadata: equal
@@ -1769,6 +1870,14 @@ oracleProperty<NamedGapHistory, unknown>({
             : absentMarker,
       },
       afterSeed: equal ? row : undefined,
+      afterContiguousNotice: equalMissedRow ? { next: value } : undefined,
+      afterKnownReread: checksFollowingReread
+        ? {
+            row: rereadPeerRow(value),
+            liveMetadata: { trigger: value },
+            durableMetadata: absentMarker,
+          }
+        : undefined,
     }
   },
   driver: async (history, observe) => {
@@ -1776,7 +1885,17 @@ oracleProperty<NamedGapHistory, unknown>({
       history
     const removed = trigger === `metadata before a later delete`
     const equal = trigger === `equal row`
-    const metadataKey = trigger === `rowless metadata` ? 2 : 1
+    const equalMissedRow = trigger === `rowless metadata after equal row`
+    const laterSet = trigger === `rowless metadata before later set`
+    const laterClear = trigger === `rowless metadata before later clear`
+    const laterInsert =
+      trigger === `rowless metadata before metadata-free insert`
+    const checksFollowingReread =
+      laterInsert && laterWriteCut === `before pull reply`
+    const metadataKey = namesRowlessMetadata(history) ? 2 : 1
+    const nextPullEntered = createEventGate()
+    const allowNextPull = createEventGate()
+    let following = false
     let observing = false
     let pulls = 0
     let rejected = false
@@ -1788,20 +1907,35 @@ oracleProperty<NamedGapHistory, unknown>({
     }> = []
     const commitLaterWrite = async () => {
       laterVersion = await driver.submitPeerCommit(
-        removed
+        laterInsert
           ? {
               mutations: [
-                { type: `delete`, key: 1, value: namedGapMissedRow(value) },
+                { type: `insert`, key: 2, value: laterMetadataFreeRow(value) },
               ],
             }
-          : {
-              mutations: [
-                { type: `insert`, key: 1, value: namedGapNewerRow(value) },
-              ],
-              rowMetadataMutations: [
-                { type: `set`, key: 1, value: { newer: value } },
-              ],
-            },
+          : laterSet || laterClear
+            ? {
+                mutations: [],
+                rowMetadataMutations: [
+                  laterClear
+                    ? { type: `delete`, key: 2 }
+                    : { type: `set`, key: 2, value: { newer: value } },
+                ],
+              }
+            : removed
+              ? {
+                  mutations: [
+                    { type: `delete`, key: 1, value: namedGapMissedRow(value) },
+                  ],
+                }
+              : {
+                  mutations: [
+                    { type: `insert`, key: 1, value: namedGapNewerRow(value) },
+                  ],
+                  rowMetadataMutations: [
+                    { type: `set`, key: 1, value: { newer: value } },
+                  ],
+                },
         true,
       )
     }
@@ -1809,6 +1943,10 @@ oracleProperty<NamedGapHistory, unknown>({
       recordRecoveryInputs: false,
       includeReplayDetails: route === `detailed`,
       beforePullSince: async () => {
+        if (following) {
+          nextPullEntered.resolve()
+          await allowNextPull.promise
+        }
         if (!observing) return
         pulls++
         if (route === `rejected`) {
@@ -1846,13 +1984,32 @@ oracleProperty<NamedGapHistory, unknown>({
       await driver.flush()
       if (demand === `retired`) driver.retireDemand()
       if (priorLocalMetadata) {
-        for (const local of [value + 1, value]) {
-          driver.begin()
-          driver.rowSet(2, { local })
-          await driver.commit()
+        try {
+          for (const local of [value + 1, value]) {
+            driver.begin()
+            driver.rowSet(2, { local })
+            await driver.commit()
+          }
+        } catch (error) {
+          const id: unknown = driver.sourceCommitIds().at(-1)
+          if (
+            typeof id === `string` &&
+            !driver.observe().receipts.includes(`rejected`)
+          )
+            throw error
         }
-        const ids = driver.sourceCommitIds()
-        observe(`source transaction identities`, new Set(ids).size)
+        const ids: ReadonlyArray<unknown> = driver.sourceCommitIds()
+        const valid = ids.filter(
+          (id) => typeof id === `string` && id.length > 0,
+        )
+        const outcome = {
+          applied: driver
+            .observe()
+            .receipts.filter((receipt) => receipt === `applied`).length,
+          identities: new Set(valid).size,
+        }
+        observe(`source transaction identities`, outcome)
+        if (outcome.applied !== 2 || outcome.identities !== 2) return
       }
       const missedKey = equal ? 3 : 1
       const missedVersion = await driver.submitPeerCommit(
@@ -1863,13 +2020,17 @@ oracleProperty<NamedGapHistory, unknown>({
               key: missedKey,
               value: equal
                 ? { id: 3, v: { missed: value } }
-                : namedGapMissedRow(value),
+                : equalMissedRow
+                  ? cachedRow
+                  : namedGapMissedRow(value),
             },
           ],
         },
         true,
       )
       await driver.flush()
+      if (route === `certified prefix`)
+        await driver.replyNextPullWithCurrentPrefix(streamVersion)
       const beforeNotice = driver.observe()
       let earlierPublication: { row: unknown; metadata: unknown } | undefined
       if (observesEarlierPublication(history))
@@ -1930,29 +2091,87 @@ oracleProperty<NamedGapHistory, unknown>({
       const source = driver.observe()
       const settlement = {
         row: source.base[1],
+        addedRow: laterInsert ? source.base[2] : undefined,
+        durableAddedRow: laterInsert ? driver.storedRows?.()[2] : undefined,
         metadata: equal ? undefined : source.rowMetadata[metadataKey],
         durableMetadata: equal
           ? undefined
           : driver.storedRowMetadata?.()[metadataKey],
       }
+      let afterKnownReread
+      let rereadContiguous = false
+      if (checksFollowingReread && laterVersion !== undefined) {
+        // The first reply already certifies the insert, so this new notice
+        // directly triggers a read for the unrelated public key.
+        const rereadVersion = await driver.submitPeerCommit({
+          mutations: [{ type: `update`, key: 1, value: rereadPeerRow(value) }],
+        })
+        const earlier = driver.peerNoticePosition(laterVersion)
+        const current = driver.peerNoticePosition(rereadVersion)
+        rereadContiguous =
+          rereadVersion === laterVersion + 1 &&
+          earlier !== undefined &&
+          current?.term === earlier.term &&
+          current.seq === earlier.seq + 1
+        await driver.flush()
+        const reread = driver.observe()
+        afterKnownReread = {
+          row: reread.base[1],
+          liveMetadata: reread.rowMetadata[2],
+          durableMetadata: driver.storedRowMetadata?.()[2],
+        }
+      }
       if (equal) {
         driver.seed!(1, { id: 1, v: { seed: value } }, undefined)
         await driver.flush()
       }
+      let afterContiguousNotice: unknown
+      let nextVersion: number | undefined
+      let contiguous = false
+      if (equalMissedRow) {
+        following = true
+        nextVersion = await driver.submitPeerCommit({
+          mutations: [],
+          rowMetadataMutations: [
+            { type: `set`, key: 2, value: { next: value } },
+          ],
+        })
+        const triggerPosition = driver.peerNoticePosition(triggerVersion)
+        const nextPosition = driver.peerNoticePosition(nextVersion)
+        contiguous =
+          triggerPosition !== undefined &&
+          nextPosition?.term === triggerPosition.term &&
+          nextPosition.seq === triggerPosition.seq + 1
+        const settled = driver.flush()
+        try {
+          // Compare the source while a pull would still be blocked. The
+          // contiguous notice is enough to publish its own metadata.
+          await Promise.race([nextPullEntered.promise, settled])
+          afterContiguousNotice = driver.observe().rowMetadata[2]
+        } finally {
+          allowNextPull.resolve()
+          await settled
+        }
+      }
       observe(`source cuts`, {
         rowBeforeNotice: beforeNotice.base[1],
-        rowlessMetadataBeforeNotice:
-          trigger === `rowless metadata`
-            ? beforeNotice.rowMetadata[2]
-            : undefined,
+        rowBeforeInsert: laterInsert ? beforeNotice.base[2] : undefined,
+        rowlessMetadataBeforeNotice: namesRowlessMetadata(history)
+          ? beforeNotice.rowMetadata[2]
+          : undefined,
         earlierPublication,
         settlement,
         afterSeed: equal ? driver.observe().base[1] : undefined,
+        afterContiguousNotice,
+        afterKnownReread,
       })
       observe(`gap reply`, {
         streamVersion,
         missedVersion,
         triggerVersion,
+        nextVersion,
+        contiguous,
+        rereadContiguous,
         laterVersion,
         missedKey,
         pulls,
@@ -1961,22 +2180,23 @@ oracleProperty<NamedGapHistory, unknown>({
         replayed: driver.replayedDroppedNotice(),
       })
     } finally {
+      allowNextPull.resolve()
       unsubscribe?.()
       await driver.cleanup()
     }
   },
   check: (history, trace, expected) => {
-    if (
-      history.priorLocalMetadata &&
-      trace.find(
-        (entry) => entry.checkpoint === `source transaction identities`,
-      )?.value !== 2
-    )
-      return violation(
+    if (history.priorLocalMetadata) {
+      const identities = differs(
         `source transaction identities`,
-        `two accepted source commits reused one exact transaction ID`,
-        `distinct source commits have distinct reconciliation IDs`,
+        `distinct applied source commits have distinct reconciliation IDs`,
+        trace.find(
+          (entry) => entry.checkpoint === `source transaction identities`,
+        )?.value,
+        { applied: 2, identities: 2 },
       )
+      if (identities) return identities
+    }
     const gap = trace.find((entry) => entry.checkpoint === `gap reply`)
       ?.value as NamedGapObservation | undefined
     if (!reachedNamedGap(history, gap))
@@ -2012,6 +2232,9 @@ type NamedGapObservation = {
   streamVersion: number
   missedVersion: number
   triggerVersion: number
+  nextVersion?: number
+  contiguous: boolean
+  rereadContiguous: boolean
   laterVersion?: number
   missedKey: number
   pulls: number
@@ -2025,13 +2248,18 @@ type NamedGapObservation = {
 }
 
 function reachedNamedGap(
-  { route, laterWriteCut }: NamedGapHistory,
+  { route, trigger, laterWriteCut }: NamedGapHistory,
   gap?: NamedGapObservation,
 ) {
   if (
     !gap ||
     gap.streamVersion >= gap.missedVersion ||
     gap.missedVersion >= gap.triggerVersion ||
+    (trigger === `rowless metadata after equal row` &&
+      (!gap.contiguous || gap.nextVersion !== gap.triggerVersion + 1)) ||
+    (trigger === `rowless metadata before metadata-free insert` &&
+      laterWriteCut === `before pull reply` &&
+      !gap.rereadContiguous) ||
     gap.pulls !== 1 ||
     gap.replayed !== (route === `detailed`)
   )
@@ -2039,12 +2267,14 @@ function reachedNamedGap(
   if (route === `rejected`) return gap.rejected && gap.replies.length === 0
   const [reply] = gap.replies
   const watermark =
-    laterWriteCut === `before pull reply`
-      ? gap.laterVersion
-      : gap.triggerVersion
+    route === `certified prefix`
+      ? gap.missedVersion
+      : laterWriteCut === `before pull reply`
+        ? gap.laterVersion
+        : gap.triggerVersion
   return (
     gap.replies.length === 1 &&
-    reply?.route === route &&
+    reply?.route === (route === `certified prefix` ? `keys only` : route) &&
     reply.watermark === watermark &&
     !gap.rejected &&
     (laterWriteCut === null ||

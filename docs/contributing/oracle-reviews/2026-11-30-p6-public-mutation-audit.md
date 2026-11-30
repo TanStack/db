@@ -423,3 +423,62 @@ such as the fallback snapshot with a provider that omits stream position
 and the next notice after an earlier recovery advances the stream. The
 targeted public comparisons resolve the six reviewed findings. The complete
 changed-function mutation closure remains open.
+
+## Public guarantees in the 46 remaining results
+
+The original fixed-route report used the source before the lint cleanup in
+`9825f26eb`. The numbers below identify anchors in that report. Focused
+replays include earlier direct kills the fixed selection missed. Each of the
+41 operator changes in the table can alter a public observation.
+
+| Anchors | Public observation that fails |
+| --- | --- |
+| M2593, M2595, M2596, M3064–M3067 | A source commit loses its applied receipt or exact identity. A distinct peer is treated as the source itself, or an old echo gains peer authority. |
+| M3002, M3059, M3073, M3074, M3091, M3092 | A gap drops named metadata, loses a named row to hydration, or delays a contiguous notice. An extra hydration cycle breaks reservation ordering. The two return variants lose the live notice after a coordinator certifies an older replay prefix. |
+| M3055, M3057, M3061, M3062, M3185, M3206, M3324 | A legal pull failure, full reload, keys-only response, or legacy notice leaves a stale public row or rejects a fresh source receipt. |
+| M3082, M3083, M3085 | Detailed replay loses a row update, row deletion, or collection metadata write. |
+| M3077, M3087–M3089, M3427–M3430 | A retired replay publishes metadata, corrupts the next run's watermark, or delays its source. An active read failure is swallowed, or a retired read failure reaches the new run. |
+| M1846, M1847, M3176, M3180 | A source write gains or loses metadata authority incorrectly. A named deletion fails to displace a seed. |
+| M3411, M3413–M3416, M3418 | A supported provider crashes or returns stale source metadata when the durable cut requires a valid storage target, the optional resume fallback, or the later position of a filtered read. |
+
+Five changes preserve the public results in the audited routes. M3080
+omits an internal discriminator that downstream code reads by truthiness.
+M3412 removes the duplicate claim in the options. The managed target still
+supplies the required claim. M3417 uses the supported snapshot capability
+for the position. M3419 and M3420 can materialize extra rows that the
+position fallback discards. The latter three have a provider-work cost.
+These findings leave the general mutation ratchet's allowance rules in
+effect.
+
+**Law.** D11 and D16 preserve a named metadata write across an unrelated
+write. A later set, clear, or delete of the same key takes precedence.
+Metadata written while its row was absent remains live after a
+metadata-free creation or an unrelated reread. The source's receipt and
+the reconstructed public snapshot must agree.
+
+**Reach and RED.** The native campaign constructs 44 states, including a
+later write before the pull replies or after the reply and before the
+SQLite read. The original head loses both the earlier unrelated-key
+value and the later same-key set in the fixed and random campaigns. The
+first suffix-based repair still loses a live set when active demand
+covers a newly created row with no durable metadata. The first live-set
+repair loses it on the next unrelated reread. Each control also reads
+SQLite to establish which values were ever durable.
+
+**GREEN and mutants.** The repair recovers the latest named edit for
+each affected key through the read position when the adapter supplies
+complete replay. It retains that set in the live run where the durable
+row stores no metadata. The fallback for an incomplete suffix stays
+conservative. Removing the suffix read, applying an edit beyond the
+observed read, accepting a short replay, suppressing the live set, or
+removing its retained authority fails a public comparison. The
+controlled lifetime oracle holds the extra replay across cleanup and
+reload and rejects a stale callback that renews the replacement claim.
+
+**Limits.** The earlier-prefix case injects a genuine, certified SQLite
+reply into a controlled coordinator call. The default browser coordinator
+normally replies from the current durable stream. The native SQLite
+cases use one process. The controlled provider cases vary the two
+capabilities, active or retired demand, cache claims, and the replay
+cut. A keys-only or pruned suffix can leave the exact rowless value
+unknown.
