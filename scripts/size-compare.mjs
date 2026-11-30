@@ -37,11 +37,12 @@ import {
   existsSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
 import { availableParallelism, tmpdir } from 'node:os'
-import { basename, join, relative, resolve } from 'node:path'
+import { basename, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { brotliCompressSync, constants, gzipSync } from 'node:zlib'
 import { build as esbuild } from 'esbuild'
@@ -73,9 +74,9 @@ const SCENARIO_PACKAGES = [`react-db`, `query-db-collection`]
 // An app ships these itself, so a scenario leaves them out.
 const APP_DEPENDENCIES = [`react`, `react-dom`, `@tanstack/query-core`]
 
-const root = execSync(`git rev-parse --show-toplevel`, {
-  encoding: `utf8`,
-}).trim()
+const root = realpathSync(
+  execSync(`git rev-parse --show-toplevel`, { encoding: `utf8` }).trim(),
+)
 const runScenarios = !flag(`dev`) && !flag(`no-scenarios`)
 const scenarioPackages = runScenarios ? SCENARIO_PACKAGES : []
 const baseRef = option(`base`, `origin/main`)
@@ -86,7 +87,7 @@ const baseSha = flag(`exact-base`)
   ? git(`rev-parse ${baseRef}`)
   : git(`merge-base HEAD ${baseRef}`)
 const baseDir = join(
-  tmpdir(),
+  realpathSync(tmpdir()),
   `tanstack-db-size-baseline-${baseSha.slice(0, 9)}`,
 )
 
@@ -180,6 +181,7 @@ await build(baseDir, `baseline ${baseSha.slice(0, 9)}`, false)
 await build(root, `working tree`, flag(`rebuild`))
 
 const sizes = (buffer) => ({
+  raw: buffer.length,
   gzip: gzipSync(buffer, { level: 9 }).length,
   brotli: brotliCompressSync(buffer, {
     params: { [constants.BROTLI_PARAM_QUALITY]: 11 },
@@ -266,9 +268,10 @@ const scenarios = existsSync(scenarioDir)
     )
   : []
 async function measureScenario(dir, scenario) {
+  const workingDir = join(dir, `packages`, `db`)
   const result = await esbuild({
     entryPoints: [scenario],
-    absWorkingDir: join(dir, `packages`, `db`),
+    absWorkingDir: workingDir,
     bundle: true,
     minify: true,
     splitting: true,
@@ -289,9 +292,14 @@ async function measureScenario(dir, scenario) {
     define: { 'process.env.NODE_ENV': `"production"` },
   })
   const outputs = result.metafile.outputs
-  const entryKey = Object.keys(outputs).find((key) => outputs[key].entryPoint)
+  const entryKey = Object.keys(outputs).find((key) => {
+    const { entryPoint } = outputs[key]
+    return entryPoint && resolve(workingDir, entryPoint) === scenario
+  })
+  if (!entryKey)
+    throw new Error(`Missing scenario entry output for ${scenario}`)
   const eagerKeys = new Set()
-  const queue = entryKey ? [entryKey] : []
+  const queue = [entryKey]
   while (queue.length > 0) {
     const key = queue.shift()
     if (eagerKeys.has(key)) continue
@@ -304,47 +312,35 @@ async function measureScenario(dir, scenario) {
   }
   const outputByKey = new Map(
     result.outputFiles.map((file) => [
-      relative(join(dir, `packages`, `db`), file.path),
+      relative(workingDir, file.path).split(sep).join(`/`),
       Buffer.from(file.contents),
     ]),
   )
-  const sumSizes = (keys) => {
-    let gzip = 0
-    let brotli = 0
-    for (const key of keys) {
-      const buf = outputByKey.get(key)
-      if (!buf) continue
-      const s = sizes(buf)
-      gzip += s.gzip
-      brotli += s.brotli
-    }
-    return { gzip, brotli }
-  }
-  const lazyKeys = Object.keys(outputs).filter((key) => !eagerKeys.has(key))
-  const files = new Map([[`(bundle)`, sumSizes(eagerKeys)]])
-  if (lazyKeys.length > 0) files.set(`(lazy)`, sumSizes(lazyKeys))
+  const group = () => ({ raw: 0, gzip: 0, brotli: 0, files: new Map() })
+  const eager = group()
+  const lazy = group()
   // Name each input the same way in both trees: scenario files by their
   // scenario path, workspace modules by their package path, and dependencies
   // by their path inside node_modules.
-  for (const key of eagerKeys) {
-    for (const [input, { bytesInOutput }] of Object.entries(
-      outputs[key].inputs,
-    )) {
-      const path = resolve(join(dir, `packages`, `db`), input)
+  for (const [key, { inputs }] of Object.entries(outputs)) {
+    const buffer = outputByKey.get(key)
+    if (!buffer) throw new Error(`Missing emitted buffer for ${key}`)
+    const target = eagerKeys.has(key) ? eager : lazy
+    const size = sizes(buffer)
+    target.raw += size.raw
+    target.gzip += size.gzip
+    target.brotli += size.brotli
+    for (const [input, { bytesInOutput }] of Object.entries(inputs)) {
+      const path = resolve(workingDir, input)
       const name = path.startsWith(scenarioDir)
         ? `scenario/${relative(scenarioDir, path)}`
         : path.includes(`/node_modules/`)
           ? path.slice(path.lastIndexOf(`/node_modules/`) + 14)
           : relative(dir, path)
-      const prev = files.get(name)?.gzip ?? 0
-      files.set(name, {
-        gzip: prev + bytesInOutput,
-        brotli: prev + bytesInOutput,
-        raw: true,
-      })
+      target.files.set(name, (target.files.get(name) ?? 0) + bytesInOutput)
     }
   }
-  return files
+  return { eager, lazy }
 }
 
 const production = !flag(`dev`)
@@ -424,10 +420,10 @@ if (runScenarios) {
   console.log(
     [
       `scenario`,
-      `base gzip`,
-      `head gzip`,
-      `Δ gzip`,
-      `Δ brotli`,
+      `load`,
+      `raw (base → head, Δ)`,
+      `gzip (base → head, Δ)`,
+      `Brotli (base → head, Δ)`,
       `feature cost (head gzip over app)`,
     ].join(`\t`),
   )
@@ -440,35 +436,37 @@ if (runScenarios) {
       return undefined
     })
     const head = await measureScenario(root, scenario)
-    const baseGzip = base?.get(`(bundle)`).gzip
-    const headGzip = head.get(`(bundle)`).gzip
-    appGzip ??= headGzip
-    const headLazy = head.get(`(lazy)`)?.gzip
-    console.log(
-      [
-        relative(scenarioDir, scenario).replace(/\.js$/, ``),
-        baseGzip ?? `n/a`,
-        headLazy ? `${headGzip} (+${headLazy} lazy)` : headGzip,
-        baseGzip === undefined
-          ? `n/a`
-          : signed(headGzip - baseGzip) +
-            percent(headGzip - baseGzip, baseGzip),
-        base
-          ? signed(head.get(`(bundle)`).brotli - base.get(`(bundle)`).brotli)
-          : `n/a`,
-        signed(headGzip - appGzip),
-      ].join(`\t`),
-    )
-    if (!flag(`files`) || !base) continue
-    const changed = [...new Set([...base.keys(), ...head.keys()])]
-      .filter((file) => file !== `(bundle)` && file !== `(lazy)`)
-      .map((file) => [
-        file,
-        (head.get(file)?.gzip ?? 0) - (base.get(file)?.gzip ?? 0),
-      ])
-      .filter(([, delta]) => delta !== 0)
-      .sort((a, b) => b[1] - a[1])
-    for (const [file, delta] of changed)
-      console.log(`  ${file}\t\t\t${signed(delta)}`)
+    const name = relative(scenarioDir, scenario).replace(/\.js$/, ``)
+    appGzip ??= head.eager.gzip
+    for (const kind of [`eager`, `lazy`]) {
+      const before = base?.[kind]
+      const after = head[kind]
+      const report = (key) =>
+        before
+          ? `${before[key]} → ${after[key]} (${signed(after[key] - before[key])})`
+          : `n/a → ${after[key]}`
+      console.log(
+        [
+          name,
+          kind,
+          report(`raw`),
+          report(`gzip`),
+          report(`brotli`),
+          kind === `eager` ? signed(after.gzip - appGzip) : ``,
+        ].join(`\t`),
+      )
+      if (!flag(`files`) || !before) continue
+      const changed = [
+        ...new Set([...before.files.keys(), ...after.files.keys()]),
+      ]
+        .map((file) => [
+          file,
+          (after.files.get(file) ?? 0) - (before.files.get(file) ?? 0),
+        ])
+        .filter(([, delta]) => delta !== 0)
+        .sort((a, b) => b[1] - a[1])
+      for (const [file, delta] of changed)
+        console.log(`  ${file}\t${kind}\t${signed(delta)}`)
+    }
   }
 }
