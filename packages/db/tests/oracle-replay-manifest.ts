@@ -1214,12 +1214,12 @@ const ownerGroups: ReadonlyArray<
   [
     `query-db-collection/tests/ownership-lifecycle.oracle.test.ts`,
     `query-db.ownership`,
-    `reacquisition published-owners direct-lifetime direct-order overlap`,
+    `reacquisition startup-retirement published-owners direct-lifetime direct-order overlap`,
   ],
   [
     `query-db-collection/tests/ownership-settlement.oracle.test.ts`,
     `query-db.ownership`,
-    `application-failure handler-failure empty-result reentrant-receipt invalid-result deferred-result deferred-cleanup recovered-result eager-recovery retained-invalid overlapping-deferral independent-result`,
+    `application-failure cold-refetch handler-failure empty-result reentrant-receipt invalid-result deferred-result deferred-cleanup recovered-result eager-recovery retained-invalid overlapping-deferral independent-result`,
   ],
   [
     `query-db-collection/tests/ownership-bottom.oracle.test.ts`,
@@ -2455,6 +2455,7 @@ const reseededProperties = new Set<string>()
 // Keep their literal registry names here; the owner groups still supply their
 // receiving files and any shared source module.
 const enumeratedProperties = new Set([
+  `evaluators.cold-public-ir`,
   `adapter.convex.persisted-demand-peer.node-sqlite`,
   `adapter.convex.persisted-demand-peer.chromium-opfs`,
   ...[`query`, `electric`, `powersync`, `trailbase`, `convex`].flatMap(
@@ -2482,7 +2483,6 @@ const enumeratedProperties = new Set([
   `query-db.failing-queries`,
   `collection-lifecycle.gc-retention-boundaries.electric-postgres`,
   `query-db.ownership.reacquisition`,
-  `query-db.ownership.startup-retirement`,
   `query-db.ownership.published-owners`,
   `query-db.ownership.direct-lifetime`,
   `query-db.ownership.direct-order`,

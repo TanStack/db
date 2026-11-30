@@ -781,10 +781,9 @@ function createQueryRuntime(
   // Compute the base query key once for cache lookups.
   // All derived keys (from on-demand predicates or function-based queryKey) must
   // share this prefix so that queryCache.findAll({ queryKey: baseKey }) can find them.
-  const baseKey: QueryKey =
-    typeof queryKey === `function`
-      ? (queryKey({}) as unknown as QueryKey)
-      : (queryKey as unknown as QueryKey)
+  const getBaseQueryKey = (): QueryKey =>
+    typeof queryKey === `function` ? queryKey({}) : queryKey
+  const baseKey = getBaseQueryKey()
 
   /**
    * Validates that a derived query key extends the base key prefix.
@@ -1605,14 +1604,8 @@ function createQueryRuntime(
       }
       const params = { ...syncParams, commit }
       const { begin, write, collection } = params
-      let queryClientMounted = false
-
-      const mountQueryClient = () => {
-        if (!queryClientMounted) {
-          queryClient.mount()
-          queryClientMounted = true
-        }
-      }
+      queryClient.mount()
+      let queryClientMounted = true
 
       const unmountQueryClient = () => {
         if (queryClientMounted) {
@@ -1621,13 +1614,7 @@ function createQueryRuntime(
         }
       }
 
-      mountQueryClient()
-
-      // Get the base query key for the context (handle both static and function-based keys)
-      const contextQueryKey =
-        typeof queryKey === `function`
-          ? (queryKey({}) as unknown as Array<unknown>)
-          : (queryKey as unknown as Array<unknown>)
+      const contextQueryKey = getBaseQueryKey() as Array<unknown>
 
       // Store references for manual write operations
       const currentWriteContext = {
@@ -1730,89 +1717,88 @@ function createQueryRuntime(
 
   const watchQueryCache = (remove: (hash: string) => void) =>
     queryClient.getQueryCache().subscribe((event) => {
-      if (
-        event.type === `added` &&
-        partialMatchKey(event.query.queryKey, baseKey)
-      ) {
-        trackCacheQuery(event.query)
+      const query = event.query
+      if (event.type === `added` && partialMatchKey(query.queryKey, baseKey)) {
+        trackCacheQuery(query)
       }
 
-      if (!trackedCacheQueries[0].has(event.query)) return
+      if (!trackedCacheQueries[0].has(query)) return
 
+      let hashedKey: string | undefined
       if (event.type === `updated`) {
-        if (event.action.type === `fetch`) {
+        const { action } = event
+        const success = action.type === `success` && !action.manual
+        const failure = action.type === `error`
+        if (action.type === `fetch`) {
           // Every Collection observing a shared Query records this physical
           // fetch's position, regardless of whose queryFn starts it.
-          let fetchStart = queryCollectionFetchActionStarts.get(event.action)
+          let fetchStart = queryCollectionFetchActionStarts.get(action)
           if (fetchStart === undefined) {
             fetchStart = ++nextQueryCollectionAuthorityPosition[0]
-            queryCollectionFetchActionStarts.set(event.action, fetchStart)
+            queryCollectionFetchActionStarts.set(action, fetchStart)
           }
-          fetchStartGenerations.set(hashKey(event.query.queryKey), fetchStart)
+          hashedKey = hashKey(query.queryKey)
+          fetchStartGenerations.set(hashedKey, fetchStart)
           // Query Core can coalesce distinct logical subset keys into one
           // physical Query. Every observer must use that fetch's position.
           observers.forEach((observer, logicalHash) => {
-            if (getQuery(observer) === event.query)
+            if (getQuery(observer) === query)
               fetchStartGenerations.set(logicalHash, fetchStart)
           })
-          queryCollectionCurrentFetchStarts.set(event.query, fetchStart)
+          queryCollectionCurrentFetchStarts.set(query, fetchStart)
           const obsoleteFetchStarts = [
-            ...(fetchApplicationRecords.get(event.query)?.keys() ?? []),
+            ...(fetchApplicationRecords.get(query)?.keys() ?? []),
           ].filter((start) => start !== fetchStart)
           if (obsoleteFetchStarts.length > 0) {
             queueMicrotask(() =>
-              retireFetchApplicationRecords(event.query, obsoleteFetchStarts),
+              retireFetchApplicationRecords(query, obsoleteFetchStarts),
             )
           }
-          captureFetchResult(event.query, fetchStart)
-        } else if (event.action.type === `success` && !event.action.manual) {
+          captureFetchResult(query, fetchStart)
+        } else if (success) {
           // An observer can directly edit this Query while Query Core is
           // still notifying observers of the fetch. Its success action is
           // the fetched payload; the current Query state may already hold
           // the later local edit and must keep that provenance.
-          if (event.query.state.data === event.action.data)
-            queryCollectionDirectCachePatches.delete(event.query)
-          queryCollectionSuccessfulFetchData.set(event.query, event.action.data)
+          if (query.state.data === action.data)
+            queryCollectionDirectCachePatches.delete(query)
+          queryCollectionSuccessfulFetchData.set(query, action.data)
           queryCollectionSuccessfulFetchVersions.set(
-            event.query,
-            event.query.state.dataUpdateCount,
+            query,
+            query.state.dataUpdateCount,
           )
         }
-        const success = event.action.type === `success` && !event.action.manual
-        const failure = event.action.type === `error`
-        const fetchStart = queryCollectionCurrentFetchStarts.get(event.query)
+        const fetchStart = queryCollectionCurrentFetchStarts.get(query)
         if (
           fetchStart !== undefined &&
           (success ||
             failure ||
-            (event.action.type === `setState` &&
-              event.action.state.fetchStatus === `idle`))
+            (action.type === `setState` && action.state.fetchStatus === `idle`))
         ) {
           if (success)
-            queryCollectionSuccessfulFetchStarts.set(event.query, fetchStart)
-          if (success || failure) captureFetchResult(event.query, fetchStart)
+            queryCollectionSuccessfulFetchStarts.set(query, fetchStart)
+          if (success || failure) captureFetchResult(query, fetchStart)
           // The observer can attach its receipt after this cache notification.
           queueMicrotask(() => {
-            if (success) captureFetchApplications(event.query, fetchStart)
-            retireFetchApplicationRecords(event.query, [fetchStart])
+            if (success) captureFetchApplications(query, fetchStart)
+            retireFetchApplicationRecords(query, [fetchStart])
           })
         }
       }
 
       // Ownership uses our stable key, not the Query client's optional
       // custom cache hash function.
-      const hashedKey = hashKey(event.query.queryKey)
+      hashedKey ??= hashKey(query.queryKey)
       // A retained fetch no longer needs its start position once it settles
       // or leaves the cache while the subset has no observer lease.
       if (
         !observers.has(hashedKey) &&
-        (event.type === `removed` ||
-          event.query.state.fetchStatus !== `fetching`)
+        (event.type === `removed` || query.state.fetchStatus !== `fetching`)
       ) {
         fetchStartGenerations.delete(hashedKey)
       }
       if (event.type === `removed`) {
-        trackedCacheQueries[0].delete(event.query)
+        trackedCacheQueries[0].delete(query)
         if (hashToQueryKey.has(hashedKey)) remove(hashedKey)
       }
     })
@@ -1977,7 +1963,7 @@ function createQueryRuntime(
   }
 
   const startEagerProvider = (): PreparedEagerQuery => {
-    const key = typeof queryKey === `function` ? queryKey({}) : queryKey
+    const key = getBaseQueryKey()
     const query = openQueryObserver(key, hashKey(key))
     // Hold the Query lease while the persisted result handlers load. The
     // installed sync run subscribes before this bootstrap lease is released.

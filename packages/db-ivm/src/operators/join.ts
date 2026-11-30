@@ -48,7 +48,6 @@
  * - **Bag semantics**: Proper multiplicity handling including negatives
  */
 
-import { devBuild } from '../dev.js'
 import { BinaryOperator, DifferenceStreamWriter } from '../graph.js'
 import { StreamBuilder } from '../d2.js'
 import { MultiSet } from '../multiset.js'
@@ -266,11 +265,7 @@ export function join<
     stream: IStreamBuilder<T>,
   ): IStreamBuilder<KeyValue<K, [V1 | null, V2 | null]>> => {
     if (stream.graph !== other.graph) {
-      throw new Error(
-        devBuild() && process.env.NODE_ENV !== `production`
-          ? `Cannot join streams from different graphs`
-          : `GraphMismatch`,
-      )
+      throw new Error(`Cannot join streams from different graphs`)
     }
     const output = new StreamBuilder<KeyValue<K, [V1 | null, V2 | null]>>(
       stream.graph,

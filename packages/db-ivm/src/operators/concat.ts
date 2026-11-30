@@ -1,4 +1,3 @@
-import { devBuild } from '../dev.js'
 import { BinaryOperator, DifferenceStreamWriter } from '../graph.js'
 import { StreamBuilder } from '../d2.js'
 import type { IStreamBuilder, PipedOperator } from '../types.js'
@@ -27,11 +26,7 @@ export function concat<T, T2>(
 ): PipedOperator<T, T | T2> {
   return (stream: IStreamBuilder<T | T2>): IStreamBuilder<T | T2> => {
     if (stream.graph !== other.graph) {
-      throw new Error(
-        devBuild() && process.env.NODE_ENV !== `production`
-          ? `Cannot concat streams from different graphs`
-          : `GraphMismatch`,
-      )
+      throw new Error(`Cannot concat streams from different graphs`)
     }
     const output = new StreamBuilder<T | T2>(
       stream.graph,
