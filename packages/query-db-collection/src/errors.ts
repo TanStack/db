@@ -1,13 +1,6 @@
-import { TanStackDBError } from '@tanstack/db'
+import { TanStackDBError, devBuild } from '@tanstack/db'
 
-/* @__NO_SIDE_EFFECTS__ */
-export function devBuild(): boolean {
-  try {
-    return process.env.NODE_ENV !== `production`
-  } catch {
-    return false
-  }
-}
+export { devBuild } from '@tanstack/db'
 
 // Query Collection Errors
 export class QueryCollectionError extends TanStackDBError {

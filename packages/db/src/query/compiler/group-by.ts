@@ -26,7 +26,7 @@ import {
   getParentContextIdentity,
   getParentContextValue,
 } from '../equality-value-identity.js'
-import { copyFuncCompiler } from './func-registry.js'
+
 import {
   compileExpression,
   isCaseWhenConditionTrue,
@@ -731,10 +731,7 @@ export function replaceAggregatesByRefs(
         (arg: BasicExpression | Aggregate) =>
           replaceAggregatesByRefs(arg, selectClause),
       )
-      return copyFuncCompiler(
-        funcExpr,
-        new Func(funcExpr.name, transformedArgs),
-      )
+      return new Func(funcExpr.name, transformedArgs)
     }
 
     case `ref`:
@@ -823,7 +820,7 @@ function extractAndReplaceAggregates(
       return result.transformed as BasicExpression
     })
     return {
-      transformed: copyFuncCompiler(expr, new Func(expr.name, newArgs)),
+      transformed: new Func(expr.name, newArgs),
       extracted: allExtracted,
     }
   }
@@ -952,13 +949,10 @@ function replaceGroupByRefsInExpression(
     return new PropRef([`$selected`, groupKeyRefs[groupIndex]!], `$selected`)
 
   if (expr.type === `func`) {
-    return copyFuncCompiler(
-      expr,
-      new Func(
-        expr.name,
-        expr.args.map((arg) =>
-          replaceGroupByRefsInExpression(arg, groupByClause, groupKeyRefs),
-        ),
+    return new Func(
+      expr.name,
+      expr.args.map((arg) =>
+        replaceGroupByRefsInExpression(arg, groupByClause, groupKeyRefs),
       ),
     )
   }

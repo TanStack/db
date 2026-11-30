@@ -1,3 +1,4 @@
+import { parsePersistedQueryRetentionEntry } from './query-retention'
 import * as extensionModule from './query-extensions'
 import type { LoadSubsetOptions, SyncConfigRes } from '@tanstack/db'
 import type {
@@ -26,6 +27,7 @@ export function startQuerySync(
     capability,
     retention,
     onDemand,
+    rollbackAdmission,
     prepared,
     cacheWatch,
   ]: QuerySyncStart,
@@ -75,7 +77,6 @@ export function startQuerySync(
     removeRowOwner,
     scopedRecoveryEpoch,
     latestAcceptedRowPosition,
-    compileSingleRowExpression,
     getLoadSubsetDemandKey,
     makeComparator,
     toBooleanPredicate,
@@ -499,33 +500,6 @@ export function startQuerySync(
     })
   }
 
-  const parsePersistedQueryRetentionEntry = (
-    value: unknown,
-    expectedHash: string,
-  ):
-    | { queryHash: string; mode: `until-revalidated` }
-    | { queryHash: string; mode: `ttl`; expiresAt: number }
-    | undefined => {
-    if (!value || typeof value !== `object`) return undefined
-    const record = value as Record<string, unknown>
-    if (record.queryHash !== expectedHash) return undefined
-    if (record.mode === `until-revalidated`) {
-      return { queryHash: expectedHash, mode: `until-revalidated` }
-    }
-    if (
-      record.mode === `ttl` &&
-      typeof record.expiresAt === `number` &&
-      Number.isFinite(record.expiresAt)
-    ) {
-      return {
-        queryHash: expectedHash,
-        mode: `ttl`,
-        expiresAt: record.expiresAt,
-      }
-    }
-    return undefined
-  }
-
   const getHydratedOwnedRowsForQueryBaseline = (hashedQueryKey: string) => {
     const knownRows = queryToRows.get(hashedQueryKey)
     if (knownRows) return new Set(knownRows)
@@ -643,7 +617,6 @@ export function startQuerySync(
         scopedRecoveryPending[0] = false
       },
       db: {
-        compileSingleRowExpression,
         getLoadSubsetDemandKey: getLoadSubsetDemandKey,
         makeComparator: makeComparator,
         toBooleanPredicate: toBooleanPredicate,
@@ -2052,8 +2025,12 @@ export function startQuerySync(
       }
       void ready.then(clearStartup, (error: unknown) => {
         clearStartup()
-        if (activeSyncSession[0] === syncSession && !runFailed)
+        if (activeSyncSession[0] === syncSession && !runFailed) {
+          unsubscribeFromCollectionEvents()
+          unsubscribeQueryCache()
+          rollbackAdmission()
           failBeforeReady(error)
+        }
       })
     } else start()
   } else if (startupRetentionSettled) {

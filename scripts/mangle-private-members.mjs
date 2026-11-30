@@ -21,6 +21,7 @@ import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
+import { distTestFiles } from '../packages/db/scripts/dist-test-files.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const cachePath = path.join(root, 'packages/db/mangle-cache.json')
@@ -366,20 +367,35 @@ const otherFiles = readdirSync(path.join(root, 'packages'))
   .map((file) => [file, readFileSync(file, 'utf8')])
 
 // Protect every test/script that imports the built packages/db/dist output.
-const distFacingFiles = [
-  'packages/db/tests/query/ordered-source-loader-state-oracle.test.ts',
-  'packages/db/tests/query/ordered-source-loader-state.test.ts',
-  'packages/db/tests/live-query-observer.test.ts',
-  'packages/db/tests/query/includes-publication-oracle.test.ts',
-  'packages/db/tests/query/bucket-facade-adapter.test.ts',
-  'packages/db/tests/collection-subscription.test.ts',
+const distFacingRoots = [
+  ...distTestFiles.map((file) => `packages/db/tests/${file}`),
   'packages/db/tests/test-setup.ts',
   'scripts/test-minified-db.mjs',
   'scripts/test-production-errors.mjs',
   'scripts/ssr-bundle-oracle.mjs',
-]
-  .map((rel) => path.join(root, rel))
-  .map((file) => [file, readFileSync(file, 'utf8')])
+].map((rel) => path.join(root, rel))
+
+// A distribution receiver can construct its inputs in an imported fixture.
+// Follow test imports as well as the entry files before declaring a property
+// safe. Production imports already belong to the type-checked source scan.
+const distFacingSources = new Map()
+const dbTests = path.join(root, 'packages/db/tests') + path.sep
+function addDistFacingSource(file) {
+  if (distFacingSources.has(file)) return
+  const source = readFileSync(file, 'utf8')
+  distFacingSources.set(file, source)
+  for (const imported of ts.preProcessFile(source, true).importedFiles) {
+    const resolved = ts.resolveModuleName(
+      imported.fileName,
+      file,
+      config.options,
+      ts.sys,
+    ).resolvedModule?.resolvedFileName
+    if (resolved?.startsWith(dbTests)) addDistFacingSource(resolved)
+  }
+}
+for (const file of distFacingRoots) addDistFacingSource(file)
+const distFacingFiles = [...distFacingSources]
 
 for (const name of candidates) {
   if (unsafe.has(name)) continue

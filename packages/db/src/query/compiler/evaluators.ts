@@ -9,13 +9,7 @@ import {
   getParentContextProjectedValue,
 } from '../equality-value-identity.js'
 import { getNamespacedRouteMetadata } from './route-metadata.js'
-import { getFallbackFuncCompiler, getFuncCompiler } from './func-registry.js'
-import {
-  compileAnd,
-  compileArray,
-  compileEq,
-  isCaseWhenConditionTrue,
-} from './func-evaluators.js'
+import { getBuiltInFuncCompiler, isCaseWhenConditionTrue  } from './func-evaluators.js'
 import type { BasicExpression, Func, PropRef } from '../ir.js'
 import type { NamespacedRow } from '../../types.js'
 
@@ -166,13 +160,6 @@ function compileSingleRowRef(ref: PropRef): CompiledSingleRowExpression {
   }
 }
 
-function getCoreFuncCompiler(name: string) {
-  if (name === `eq`) return compileEq
-  if (name === `and`) return compileAnd
-  if (name === `array`) return compileArray
-  return getFallbackFuncCompiler(name)
-}
-
 /**
  * Compiles a function expression for both namespaced and single-row evaluation
  */
@@ -181,7 +168,7 @@ function compileFunction(func: Func, isSingleRow: boolean): (data: any) => any {
   const compiledArgs = func.args.map((arg) =>
     compileExpressionInternal(arg, isSingleRow),
   )
-  const compiler = getFuncCompiler(func) ?? getCoreFuncCompiler(func.name)
+  const compiler = getBuiltInFuncCompiler(func.name)
   if (!compiler) {
     throw new UnknownFunctionError(func.name)
   }

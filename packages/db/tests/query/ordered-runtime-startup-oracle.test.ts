@@ -185,3 +185,151 @@ oracleProperty({
     return pass
   },
 })
+
+/**
+ * The synchronous initial cut depends on whether the loader is available,
+ * not on test order or a production cache getter. The host below holds or
+ * finishes the real module delivery before the subscription starts. Two rows
+ * and literal/Promise adapter answers distinguish both sides of the cut.
+ */
+oracleProperty({
+  id: 'ordered-runtime.initial-cut',
+  law: {
+    statement:
+      'A held cold loader defers initial publication; an available loader drains a literal initial acquisition synchronously, while a Promise acquisition remains asynchronous.',
+    authority:
+      'Live-query architecture, Initial readiness, synchronous initial observation cut, and the 2026-11-28 cold-loader decision.',
+    limits:
+      'One unindexed on-demand numeric source and a two-row ordered live query. Explicit cold and warm module delivery, literal or Promise acquisition, no window movement or repair.',
+  },
+  owns: [
+    'src/query/live/collection-subscriber.ts',
+    'src/query/live/on-demand-runtime.ts',
+  ],
+  histories: {
+    enumerated: (['cold', 'warm'] as const).flatMap((temperature) =>
+      (['synchronous', 'promise'] as const).map((settlement) => ({
+        temperature,
+        settlement,
+      })),
+    ),
+    states: ['cold loader', 'warm loader'],
+  },
+  model: ({ temperature, settlement }) => ({
+    immediate:
+      temperature === 'warm' && settlement === 'synchronous'
+        ? { rows: [1, 2], status: 'ready' }
+        : { rows: [], status: 'loading' },
+    settled: { rows: [1, 2], status: 'ready' },
+  }),
+  async driver({ temperature, settlement }, observe) {
+    vi.resetModules()
+    const { createCollection, createLiveQueryCollection } =
+      await import('../../src/index.js')
+    const { loadOnDemandRuntime } =
+      await import('../../src/query/live/on-demand-runtime.js')
+    const requested = createDeferred<void>()
+    const deliver = createDeferred<void>()
+    const deliveries: Array<unknown> = []
+    vi.doMock(
+      '../../src/query/live/ordered-source-loader.js',
+      async (original) => {
+        requested.resolve()
+        await deliver.promise
+        const runtime = await original()
+        deliveries.push(runtime)
+        return runtime
+      },
+    )
+    let loaded = false
+    const source = createCollection<{ id: number; rank: number }>({
+      getKey: (row) => row.id,
+      syncMode: 'on-demand',
+      autoIndex: 'off',
+      sync: {
+        sync: ({ begin, write, commit, markReady }) => {
+          markReady()
+          return {
+            loadSubset() {
+              if (!loaded) {
+                loaded = true
+                begin()
+                write({ type: 'insert', value: { id: 1, rank: 1 } })
+                write({ type: 'insert', value: { id: 2, rank: 2 } })
+                commit()
+              }
+              return settlement === 'synchronous' ? true : Promise.resolve()
+            },
+          }
+        },
+      },
+    })
+    const live = createLiveQueryCollection({
+      query: (q) =>
+        q
+          .from({ row: source })
+          .orderBy(({ row }) => row.rank)
+          .limit(2),
+    })
+    try {
+      await requested.promise
+      if (temperature === 'warm') {
+        deliver.resolve()
+        await loadOnDemandRuntime()
+      }
+      observe('reach', deliveries.length > 0 ? 'warm loader' : 'cold loader')
+      const preload = live.preload()
+      observe('immediate', {
+        rows: live.toArray.map((row) => row.id),
+        status: live.status,
+      })
+      deliver.resolve()
+      await preload
+      observe('settled', {
+        rows: live.toArray.map((row) => row.id),
+        status: live.status,
+      })
+    } finally {
+      deliver.resolve()
+      vi.doUnmock('../../src/query/live/ordered-source-loader.js')
+      await live.cleanup()
+      await source.cleanup()
+    }
+  },
+  check(_history, trace, expected) {
+    for (const [checkpoint, value] of Object.entries(expected)) {
+      const mismatch = differs(
+        checkpoint,
+        'initial ordered cut',
+        trace.find((entry) => entry.checkpoint === checkpoint)?.value,
+        value,
+      )
+      if (mismatch) return mismatch
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: 'rejects asynchronous settlement with an available literal loader',
+      history: { enumerated: 2 },
+      law: 'initial ordered cut',
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'immediate'
+            ? { ...entry, value: { rows: [], status: 'loading' } }
+            : entry,
+        ),
+    },
+    {
+      name: 'rejects publication before the cold loader arrives',
+      history: { enumerated: 0 },
+      law: 'initial ordered cut',
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'immediate'
+            ? { ...entry, value: { rows: [1, 2], status: 'ready' } }
+            : entry,
+        ),
+    },
+  ],
+})

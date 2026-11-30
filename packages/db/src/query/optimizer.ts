@@ -123,7 +123,7 @@
 import { deepEquals } from '../utils.js'
 import { CannotCombineEmptyExpressionListError } from '../errors.js'
 import { findAggregate } from './compiler/find-aggregate.js'
-import { copyFuncCompiler } from './compiler/func-registry.js'
+
 import {
   Func,
   PropRef,
@@ -1072,10 +1072,7 @@ function remapWhereForSubquery(
     }
 
     if (expression instanceof Func) {
-      return copyFuncCompiler(
-        expression,
-        new Func(expression.name, expression.args.map(remapExpression)),
-      )
+      return new Func(expression.name, expression.args.map(remapExpression))
     }
 
     return expression

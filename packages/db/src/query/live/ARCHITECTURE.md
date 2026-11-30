@@ -123,6 +123,10 @@ holds the value that carries it, so compilation stays synchronous. Joins are
 core: the join compiler and public-key reduction (`public-key-reduction.ts`)
 ship with every live query, without the include materializer.
 
+Scalar function IR uses one complete built-in compiler table. Public receivers
+can compile constructed or transported expressions before any builder runs.
+Evaluator availability does not depend on expression provenance or registration.
+
 Queries without includes keep the original compiled pipeline and do not pay
 for facade state. The one exception is a joined query with a custom public-key
 function: its possible duplicate contributors still pass through the keyed

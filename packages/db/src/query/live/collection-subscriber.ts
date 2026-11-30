@@ -350,6 +350,8 @@ export class CollectionSubscriber<
   ): CollectionSubscription {
     // Use a holder to forward-reference subscription in the callback
     const subscriptionHolder: { current?: CollectionSubscription } = {}
+    const syncRunGeneration =
+      this.collectionConfigBuilder.getSyncRunGeneration()
 
     const sendChangesInRange = (
       changes: Iterable<ChangeMessage<any, string | number>>,
@@ -429,7 +431,7 @@ export class CollectionSubscriber<
         if (!loader) return
         loader.revalidateLoadedCoverage()
         this.collectionConfigBuilder.scheduleGraphRunIfSyncRunCurrent(
-          this.collectionConfigBuilder.getSyncRunGeneration(),
+          syncRunGeneration,
         )
       },
     )
@@ -487,7 +489,7 @@ export class CollectionSubscriber<
           startLoader(runtime.OrderedSourceLoader)
           if (subscriptionHolder.current) {
             this.collectionConfigBuilder.scheduleGraphRunIfSyncRunCurrent(
-              this.collectionConfigBuilder.getSyncRunGeneration(),
+              syncRunGeneration,
             )
           }
         })

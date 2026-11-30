@@ -273,6 +273,8 @@ function compileQueryInternal(
   scopeValidated: boolean,
   isCollectionRoot = false,
 ): CompilationResult {
+  if (parentKeyStream && !parentRuntime)
+    throw new Error('Missing parent routing runtime')
   // Publication changes metadata. A separately compiled authored root also
   // owns its movable top-K; reusing it as a source would couple the windows.
   const cacheSlot = isCollectionRoot ? 1 : scopeValidated ? 2 : 0

@@ -6,7 +6,6 @@ import {
 } from '@tanstack/query-core'
 import {
   LoadSubsetOperationAbortedError,
-  compileAuthoredExpression,
   deepEquals,
   getLoadSubsetDemandKey,
   makeComparator,
@@ -16,6 +15,7 @@ import {
   withCollectionConfigFactory,
   withCollectionSyncConfigFactory,
 } from '@tanstack/db'
+import { parsePersistedQueryRetentionEntry } from './query-retention'
 import {
   GetKeyRequiredError,
   InitialDataInOnDemandModeError,
@@ -1772,17 +1772,19 @@ function createQueryRuntime(
       notifyOnChangeProps: `all`,
     }
 
+    // Record the physical Query before user observer options can refuse
+    // admission. Rollback then sees even a constructor-created empty entry.
+    const defaulted = queryClient.defaultQueryOptions(observerOptions)
+    const localQuery = getQueryCache().build(queryClient, defaulted)
+    trackOwnedCacheQuery(localQuery, hashedQueryKey)
+    hashToQueryKey.set(hashedQueryKey, key)
     const localObserver = new QueryObserver<
       Array<any>,
       any,
       Array<any>,
       Array<any>,
       any
-    >(queryClient, observerOptions)
-    const localQuery = getQuery(localObserver)
-    trackOwnedCacheQuery(localQuery, hashedQueryKey)
-
-    hashToQueryKey.set(hashedQueryKey, key)
+    >(queryClient, defaulted)
     observers.set(hashedQueryKey, localObserver)
     const physicalFetchStart = queryCollectionCurrentFetchStarts.get(localQuery)
     if (
@@ -1845,7 +1847,6 @@ function createQueryRuntime(
     removeRowOwner,
     scopedRecoveryEpoch,
     latestAcceptedRowPosition,
-    compileAuthoredExpression,
     getLoadSubsetDemandKey,
     makeComparator,
     toBooleanPredicate,
@@ -1929,13 +1930,6 @@ function createQueryRuntime(
     const retention = metadata?.collection.list(QUERY_COLLECTION_GC_PREFIX)
     const onDemand = isOnDemand
     const session = openSyncRun(capability)
-    const input: QuerySyncStart = [
-      params,
-      session,
-      capability,
-      retention,
-      onDemand,
-    ]
     const existingQueries = [...trackedCacheQueries]
     let stopWatching: (() => void) | undefined
     const isCurrentRun = () => activeSyncSession[0] === session
@@ -1947,12 +1941,21 @@ function createQueryRuntime(
       // A subscription can throw after Query Core attaches the observer.
       observers.forEach((observer) => observer.destroy())
       const hashes = new Set(hashToQueryKey.keys())
+      unsubscribes.clear()
       observers.clear()
       hashToQueryKey.clear()
       queryRefCounts.clear()
       for (const query of existingQueries) ownedCacheQueries.delete(query)
       releaseQueryCache(hashes, false)
     }
+    const input: QuerySyncStart = [
+      params,
+      session,
+      capability,
+      retention,
+      onDemand,
+      stopBeforeInstall,
+    ]
     try {
       if (!onDemand && capability === null && !retention?.length)
         return startEagerSync(input, bindings)
@@ -1963,22 +1966,15 @@ function createQueryRuntime(
       if (!(runtime instanceof Promise)) return run(runtime)
 
       const expired = retention?.some(({ key, value }) => {
-        if (!value || typeof value !== `object`) return false
-        const entry = value as {
-          queryHash?: unknown
-          mode?: unknown
-          expiresAt: number
-        }
-        return (
-          entry.queryHash === key.slice(QUERY_COLLECTION_GC_PREFIX.length) &&
-          entry.mode === `ttl` &&
-          Number.isFinite(entry.expiresAt) &&
-          entry.expiresAt <= Date.now()
+        const entry = parsePersistedQueryRetentionEntry(
+          value,
+          key.slice(QUERY_COLLECTION_GC_PREFIX.length),
         )
+        return entry?.mode === `ttl` && entry.expiresAt <= Date.now()
       })
       let removeQuery: ((hash: string) => void) | undefined
       stopWatching = watchQueryCache((hash) => removeQuery?.(hash))
-      input[6] = (remove) => {
+      input[7] = (remove) => {
         removeQuery = remove
         return stopWatching!
       }
@@ -1986,7 +1982,7 @@ function createQueryRuntime(
         const key = getBaseQueryKey()
         const observer = openQueryObserver(key, hashKey(key))
         // Hold the Query lease until the installed runtime subscribes.
-        input[5] = [key, observer, observer.subscribe(() => {})]
+        input[6] = [key, observer, observer.subscribe(() => {})]
       }
 
       let installed: SyncConfigRes | undefined
@@ -1999,7 +1995,7 @@ function createQueryRuntime(
             if (isCurrentRun()) {
               eagerStartup[0] = undefined
               installed = run(module)
-              input[5]?.[2]()
+              input[6]?.[2]()
             }
             resolve(installed)
           })
@@ -2235,6 +2231,7 @@ export type QuerySyncStart = [
   capability: SyncPersistenceCapabilityV1 | null,
   retention: RetentionEntries | undefined,
   onDemand: boolean,
+  rollbackAdmission: () => void,
   prepared?: PreparedEagerQuery,
   adoptCacheWatch?: (remove: (hash: string) => void) => () => void,
 ]

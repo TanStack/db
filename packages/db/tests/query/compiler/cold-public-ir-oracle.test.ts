@@ -14,7 +14,11 @@ import type { BasicExpression, Func, PropRef } from '../../../src/query/ir.js'
  * The driver uses either the public IR classes or the structural nodes a
  * receiver gets after transport. Either public evaluator can be the first
  * entry for received IR. A subscription receives constructed IR directly or
- * a structural expression already admitted by a public compiler.
+ * a structural expression before any public compiler has admitted it. Snapshot
+ * and subscription receivers are separate first-entry histories. Query DB
+ * receivers also compile received WHERE and order expressions before a public
+ * core compiler runs. A direct row makes the scoped ownership path reconcile
+ * the WHERE; a bounded ordered request reaches ordered-page compilation.
  */
 function rawFunctionCases(n: number, text: string) {
   const suffix = 'B'
@@ -76,6 +80,8 @@ const functionCases = [
 ]
 const coldRawHistories = functionCases.flatMap((history) => [
   { ...history, form: 'constructed' as const, first: 'subscription' as const },
+  { ...history, form: 'received' as const, first: 'subscription' as const },
+  { ...history, form: 'received' as const, first: 'snapshot' as const },
   { ...history, form: 'received' as const, first: 'single' as const },
   { ...history, form: 'received' as const, first: 'namespaced' as const },
 ])
@@ -103,13 +109,28 @@ const queryHistories = functionCases
       receivedQuery: true as const,
     })),
   )
-const histories = [...coldRawHistories, ...dateHistories, ...queryHistories]
+const queryDbHistories = functionCases
+  .filter(({ expected }) => expected !== null)
+  .flatMap((history) =>
+    (['where', 'order'] as const).map((subset) => ({
+      ...history,
+      form: 'received' as const,
+      first: 'query db' as const,
+      subset,
+    })),
+  )
+const histories = [
+  ...coldRawHistories,
+  ...dateHistories,
+  ...queryHistories,
+  ...queryDbHistories,
+]
 type ColdRawHistory = (typeof histories)[number]
 
 const reachState = (history: ColdRawHistory) =>
   'dates' in history
     ? `date coercion ${history.name}`
-    : `${history.form} ${history.first} ${history.name}`
+    : `${history.form} ${history.first}${'subset' in history ? ` ${history.subset}` : ''} ${history.name}`
 
 oracleProperty({
   id: 'evaluators.cold-public-ir',
@@ -119,9 +140,15 @@ oracleProperty({
     authority:
       'The public IR.Func, evaluator and compileQuery exports, and the SubscribeChangesOptions.whereExpression contract.',
     limits:
-      'All built-in scalar opcodes and three primitive inputs each through constructed and structural IR, four relational operators in a graph WHERE, and native Date coercion order.',
+      'All built-in scalar opcodes and three primitive inputs each through constructed and structural IR, four relational operators in a graph WHERE, Query DB WHERE/order receivers, and native Date coercion order.',
   },
   owns: [
+    'src/collection/change-events.ts',
+    'src/query/compiler/public-evaluators.ts',
+    'src/query/compiler/func-evaluators.ts',
+    'src/query/public-ir.ts',
+    'src/query/compiler/public-compiler.ts',
+    'src/query/index.ts',
     'src/query/compiler/evaluators.ts#compileExpression',
     'src/query/compiler/evaluators.ts#compileSingleRowExpression',
   ],
@@ -133,7 +160,9 @@ oracleProperty({
     single: history.expected,
     namespaced: history.expected,
     subscription: history.expected === null ? [] : [1],
+    snapshot: history.expected === null ? [] : [1],
     prototype: true,
+    ...('subset' in history && { subsetRows: [1] }),
     ...('receivedQuery' in history && {
       queryRows: history.expected ? [1] : [],
     }),
@@ -207,7 +236,13 @@ oracleProperty({
         compileNamespaced(expr(['items']))({ items: row }),
       )
     if (first === 'namespaced') readNamespaced()
-    if (first !== 'subscription' && !('receivedQuery' in history)) readSingle()
+    if (
+      first !== 'subscription' &&
+      first !== 'snapshot' &&
+      !('subset' in history) &&
+      !('receivedQuery' in history)
+    )
+      readSingle()
     const collection = createCollection(
       localOnlyCollectionOptions({
         getKey: (item) => item.id,
@@ -215,6 +250,34 @@ oracleProperty({
       }),
     )
     try {
+      if ('subset' in history) {
+        const { receiveColdSubset } =
+          await import('../../../../query-db-collection/tests/cold-ir-receiver.js')
+        const request =
+          history.subset === 'where'
+            ? { where: func<boolean>('not', [func('isNull', [single])]) }
+            : {
+                orderBy: [
+                  {
+                    expression: single,
+                    compareOptions: {
+                      direction: 'asc' as const,
+                      nulls: 'first' as const,
+                      stringSort: 'lexical' as const,
+                    },
+                  },
+                ],
+                limit: 1,
+              }
+        try {
+          observe('subsetRows', await receiveColdSubset(row, request))
+        } catch (error) {
+          observe('subsetRows', {
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+        readSingle()
+      }
       if ('receivedQuery' in history) {
         const query = getQueryIR(new Query().from({ items: collection }))
         const plan = {
@@ -278,19 +341,37 @@ oracleProperty({
         }
         readSingle()
       }
-      log('subscription', () => {
-        const ids: Array<number> = []
-        const subscription = collection.subscribeChanges(
-          (changes) => ids.push(...changes.map(({ value }) => value.id)),
-          {
-            includeInitialState: true,
-            whereExpression: func<boolean>('not', [func('isNull', [single])]),
-          },
-        )
-        subscription.unsubscribe()
-        return ids
-      })
-      if (first === 'subscription') readSingle()
+      const readSubscription = () =>
+        log('subscription', () => {
+          const ids: Array<number> = []
+          const subscription = collection.subscribeChanges(
+            (changes) => ids.push(...changes.map(({ value }) => value.id)),
+            {
+              includeInitialState: true,
+              whereExpression: func<boolean>('not', [func('isNull', [single])]),
+            },
+          )
+          subscription.unsubscribe()
+          return ids
+        })
+
+      const readSnapshot = () =>
+        log('snapshot', () => {
+          const snapshot = collection.currentStateAsChanges({
+            where: func<boolean>('not', [func('isNull', [single])]),
+          })
+          if (!Array.isArray(snapshot))
+            throw new Error('Snapshot receiver returned no changes')
+          return snapshot.map(({ value }) => value.id)
+        })
+      if (first === 'snapshot') {
+        readSnapshot()
+        readSubscription()
+      } else {
+        readSubscription()
+        readSnapshot()
+      }
+      if (first === 'subscription' || first === 'snapshot') readSingle()
       if (first !== 'namespaced') readNamespaced()
       const built = eq(1, 1)
       const constructed =

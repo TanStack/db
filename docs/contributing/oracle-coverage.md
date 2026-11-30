@@ -9788,3 +9788,61 @@ On `c260e11de`, the old internal entry point fails 19 tests with unknown
 metamorphic, denotation, fixed-history, determinism and corrupted-trace checks.
 This repairs the test's production boundary after evaluator registration moved
 to public entries. It adds no production fallback and changes no product law.
+
+### Cold receivers, constructor refusal, and review integrity
+
+The [Fable and CodeRabbit evaluation](oracle-reviews/2026-11-30-cold-receivers-and-startup-ownership.md)
+records the 2026-11-30 extension, original RED results, mutations, and exact
+validated revision. It preserves the earlier startup-refusal evidence above.
+
+- **Law.** Public built-in IR compilation does not depend on prior builder
+  calls. Parent routing and indexed cursor capabilities cannot disappear
+  silently. A refused startup releases its own partial Query resources and
+  preserves existing cache data and other observers. Fractional bounds must
+  admit a strictly intermediate key. The public APIs, live-query architecture,
+  and replaced fractional-index contract supply these authorities.
+- **Primary owners and reach.** `evaluators.cold-public-ir` now starts with
+  received subscription and snapshot requests. Its Query DB receiving driver
+  reaches scoped direct-row reconciliation and ordered-page compilation with
+  the same independent scalar model. Each opcode/receiver has three operand
+  witnesses, except division's two non-null Query DB inputs. The grammar has
+  613 histories. `subquery.public-parent-routing` crosses public, complete
+  internal, and missing internal capability entries with absent, empty, single,
+  and multiple parent-key streams. The index metadata owner adds two missing
+  constructor-runtime histories. `collection-index.cursor-capability` crosses
+  native/bare readers with absent/present boundaries.
+- **Startup ownership.** The sync-start refusal owner has 73 histories across
+  ordinary eager, cold advanced, and warm advanced receivers. Constructor
+  refusals observe cache entries with infinite retention before teardown.
+  Five histories let an external Query Core observer adopt the new Query
+  inside the throwing callback. Warm reach uses actual runtime entry.
+  Startup maintenance refusal has 40 histories across memory and native
+  SQLite, scan/key/constructor/subscription failure, retirement, cancellation,
+  cache data, and peers. Eager histories claim no cancelled acquisition.
+- **Cold cut.** `ordered-runtime.initial-cut`, in the existing ordered runtime
+  startup owner, holds/releases actual module delivery. Two cold and two warm
+  histories compare immediate and settled rows/status independently of the
+  production module-cache getter. Two corrupt traces fail its comparison.
+  The 2026-11-28 maintainer decision remains unchanged.
+- **Fractional bounds.** `ivm.fractional-key-bounds` is owned by
+  [fractional-index-oracle.test.ts](../../packages/db-ivm/tests/operators/fractional-index-oracle.test.ts).
+  It checks all 169 pairs of thirteen valid/open bounds. The former library
+  supplies compatible valid keys. Strict inequality independently rejects
+  twelve equal and 66 reversed pairs.
+- **RED and GREEN.** Unchanged production fails 313 cold-receiver checks,
+  thirteen startup resource histories, four parent capability histories,
+  two metadata histories, and all 78 contradictory fractional pairs. The
+  corrected cursor comparison rejects a missing capability before delivery.
+  Repaired comparisons pass. The review record distinguishes setup failures
+  and a corrected inclusive-boundary fixture from valid product evidence.
+- **Sensitivity.** Removing opcode support, capability checks, constructor
+  tracking, or deferred admission rollback fails the corresponding comparison.
+  Removing adopted Queries fails five peer controls. Removing import priming
+  passed the old warm claim but fails all eight improved histories. A swapped
+  same-typed binding fails the source wiring check. An unsafe property used
+  only by an imported distribution fixture now fails the mangling scan.
+- **Limits.** Finite scalar/bound domains, one startup refusal/retention entry,
+  bounded peers, real Query Core and native SQLite, and controlled failures and
+  module delivery. These checks establish no browser network-delivery,
+  multi-process, arbitrary custom-alphabet, or arbitrary callback-program claim.
+  No accepted comparison or random run budget was relaxed.

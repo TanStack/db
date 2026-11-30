@@ -1,23 +1,8 @@
 // Main exports for the new query builder system
 
-import { BaseQueryBuilder as InternalQueryBuilder } from './builder/index.js'
-import { registerAllFuncEvaluators } from './compiler/func-evaluators.js'
-import type { Context } from './builder/index.js'
-
-// The public builder constructor accepts raw plans. Internal builders attach
-// evaluator implementations as they author expressions.
-export type BaseQueryBuilder<TContext extends Context = Context> =
-  InternalQueryBuilder<TContext>
-export const BaseQueryBuilder: typeof InternalQueryBuilder =
-  /* @__PURE__ */
-  new Proxy(InternalQueryBuilder, {
-    construct(target, args, newTarget) {
-      if (args[0]) registerAllFuncEvaluators()
-      return Reflect.construct(target, args, newTarget)
-    },
-  })
 // Query builder exports
 export {
+  BaseQueryBuilder,
   Query,
   type InitialQueryBuilder,
   type QueryBuilder,

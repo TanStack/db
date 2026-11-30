@@ -5,7 +5,7 @@ import {
   getPropRefPropertyPath,
   getPropRefSourceAlias,
 } from '../ir.js'
-import { copyFuncCompiler } from './func-registry.js'
+
 import type { BasicExpression, OrderBy } from '../ir.js'
 
 /** Extracts the source aliases referenced by an expression. */
@@ -83,7 +83,7 @@ export function normalizeExpressionPaths(
       )
       args.push(convertedArg)
     }
-    return copyFuncCompiler(whereClause, new Func(whereClause.name, args))
+    return new Func(whereClause.name, args)
   }
 }
 

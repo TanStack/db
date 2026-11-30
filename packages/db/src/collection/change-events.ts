@@ -1,7 +1,5 @@
-import {
-  compileSingleRowExpression,
-  toBooleanPredicate,
-} from '../query/compiler/evaluators.js'
+import { compileSingleRowExpression } from '../query/compiler/public-evaluators.js'
+import { toBooleanPredicate } from '../query/compiler/evaluators.js'
 import {
   ensureCollectionIndexForField,
   findCollectionIndex,

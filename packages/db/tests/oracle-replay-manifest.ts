@@ -1880,6 +1880,11 @@ const ownerGroups: ReadonlyArray<
     `topk-batch-relations topk-batch-file-independent topk-batch-shared-subtrees topk-batch-unrelated-payloads topk-batch-long-cancellation`,
   ],
   [
+    `db-ivm/tests/operators/fractional-index-oracle.test.ts`,
+    `ivm`,
+    `fractional-key-bounds`,
+  ],
+  [
     `db-ivm/tests/operators/topk-support-window-oracle.test.ts`,
     `ivm`,
     `topk-support-window topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy`,
@@ -1899,7 +1904,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/collection-index-value-oracle.test.ts`,
     `collection-index`,
-    `runtime-metadata`,
+    `runtime-metadata cursor-capability`,
   ],
   [
     `db/tests/query/subquery-user-value-oracle.test.ts`,
@@ -1914,7 +1919,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/ordered-runtime-startup-oracle.test.ts`,
     `ordered-runtime`,
-    `startup`,
+    `startup initial-cut`,
   ],
   [
     `db/tests/query/compiler/cold-public-ir-oracle.test.ts`,
@@ -2479,11 +2484,14 @@ const enumeratedProperties = new Set([
   `sqlite-persistence.cold-received-predicate`,
   `query-db.ownership.sync-start-refusal`,
   `ordered-runtime.startup`,
+  `ordered-runtime.initial-cut`,
   `query-db.retention.startup-expiry-race`,
   `query-db.retention.startup-scan-refusal`,
   `subquery.public-parent-routing`,
   `subquery.include-payload-projection`,
   `collection-index.runtime-metadata`,
+  `collection-index.cursor-capability`,
+  `ivm.fractional-key-bounds`,
   `adapter.convex.persisted-demand-peer.node-sqlite`,
   `adapter.convex.persisted-demand-peer.chromium-opfs`,
   ...[`query`, `electric`, `powersync`, `trailbase`, `convex`].flatMap(

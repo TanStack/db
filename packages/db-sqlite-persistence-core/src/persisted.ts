@@ -9,7 +9,6 @@ import {
   deepEquals,
   equalPersistedSnapshotValues,
   getLoadSubsetDemandKey,
-  registerAllFuncEvaluators,
   reportUncaught,
   safeRandomUUID,
   syncWriteNamesWholeRow,
@@ -5792,7 +5791,6 @@ class PersistedCollectionRuntime<
   private async applyTargetedInvalidationUnsafe(
     txCommitted: TxCommitted & { requiresFullReload: false },
   ): Promise<void> {
-    registerAllFuncEvaluators()
     const subsetEvaluators = Array.from(this.activeSubsets.values()).map(
       (opt) => (opt.where ? compileSingleRowExpression(opt.where) : null),
     )
@@ -5890,7 +5888,6 @@ class PersistedCollectionRuntime<
     if (restoreResetBaseline && activeSubsetOptions.length === 0) {
       activeSubsetOptions.push({})
     }
-    registerAllFuncEvaluators()
     const evaluators = activeSubsetOptions.map((options) =>
       options.where ? compileSingleRowExpression(options.where) : null,
     )

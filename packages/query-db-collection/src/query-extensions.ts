@@ -1,3 +1,4 @@
+import { compileSingleRowExpression } from '@tanstack/db'
 import { CancelledError, hashKey } from '@tanstack/query-core'
 import type {
   Query,
@@ -10,7 +11,6 @@ import type {
   LoadSubsetOptions,
   SyncConfig,
   SyncPersistenceCapabilityV1,
-  compileSingleRowExpression,
   getLoadSubsetDemandKey,
   makeComparator,
   toBooleanPredicate,
@@ -105,7 +105,6 @@ export interface QueryExtensionsContext {
   beginRecovery: () => number
   finishRecovery: () => void
   db: {
-    compileSingleRowExpression: typeof compileSingleRowExpression
     getLoadSubsetDemandKey: typeof getLoadSubsetDemandKey
     makeComparator: typeof makeComparator
     toBooleanPredicate: typeof toBooleanPredicate
@@ -413,7 +412,7 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
         previous?.readKey ?? c.db.getLoadSubsetDemandKey({ where, orderBy })!,
       leadingValue:
         previous?.leadingValue ??
-        c.db.compileSingleRowExpression(orderBy[0]!.expression),
+        compileSingleRowExpression(orderBy[0]!.expression),
       compare:
         previous?.compare ?? c.db.makeComparator(orderBy[0]!.compareOptions),
       keys: JSON.stringify(
@@ -471,7 +470,7 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
       return
     }
     const matches = scope.where
-      ? c.db.compileSingleRowExpression(scope.where)
+      ? compileSingleRowExpression(scope.where)
       : undefined
     const hasScan = c.persistence?.scanPersistedRows !== undefined
     currentSyncedItems.forEach((row, key) => {

@@ -6,9 +6,27 @@ import {
   normalizeValue,
 } from '../../utils/comparison.js'
 import { codedMessage, devBuild } from '../../error-message.js'
-import { registerFuncCompiler } from './func-registry.js'
 import type { FuncArgEvaluator, FuncCompiler } from './func-registry.js'
 import type { Func } from '../ir.js'
+
+// Unary functions share argument capture while preserving one evaluation per row.
+function unary(evaluate: (value: unknown) => unknown) {
+  return ([argument]: Array<FuncArgEvaluator>): FuncArgEvaluator =>
+    (data) =>
+      evaluate(argument!(data))
+}
+
+// Numeric functions share left-to-right argument evaluation.
+function binary(
+  evaluate: (
+    left: number | null | undefined,
+    right: number | null | undefined,
+  ) => unknown,
+) {
+  return ([left, right]: Array<FuncArgEvaluator>): FuncArgEvaluator =>
+    (data) =>
+      evaluate(left!(data), right!(data))
+}
 
 /**
  * Helper function to check if a value is null or undefined (represents UNKNOWN in 3-valued logic)
@@ -287,41 +305,17 @@ export function compileIlike(
   return compileLikePattern(compiledArgs, true)
 }
 
-export function compileUpper(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  const arg = compiledArgs[0]!
-  return (data) => {
-    const value = arg(data)
-    return typeof value === `string` ? value.toUpperCase() : value
-  }
-}
+export const compileUpper = /* @__PURE__ */ unary((value) =>
+  typeof value === `string` ? value.toUpperCase() : value,
+)
 
-export function compileLower(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  const arg = compiledArgs[0]!
-  return (data) => {
-    const value = arg(data)
-    return typeof value === `string` ? value.toLowerCase() : value
-  }
-}
+export const compileLower = /* @__PURE__ */ unary((value) =>
+  typeof value === `string` ? value.toLowerCase() : value,
+)
 
-export function compileLength(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  const arg = compiledArgs[0]!
-  return (data) => {
-    const value = arg(data)
-    if (typeof value === `string`) {
-      return value.length
-    }
-    if (Array.isArray(value)) {
-      return value.length
-    }
-    return 0
-  }
-}
+export const compileLength = /* @__PURE__ */ unary((value) =>
+  typeof value === `string` || Array.isArray(value) ? value.length : 0,
+)
 
 export function compileConcat(
   compiledArgs: Array<FuncArgEvaluator>,
@@ -389,54 +383,19 @@ export function compileCaseWhen(
   }
 }
 
-export function compileAdd(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  const argA = compiledArgs[0]!
-  const argB = compiledArgs[1]!
-  return (data) => {
-    const a = argA(data)
-    const b = argB(data)
-    return (a ?? 0) + (b ?? 0)
-  }
-}
+export const compileAdd = /* @__PURE__ */ binary((a, b) => (a ?? 0) + (b ?? 0))
 
-export function compileSubtract(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  const argA = compiledArgs[0]!
-  const argB = compiledArgs[1]!
-  return (data) => {
-    const a = argA(data)
-    const b = argB(data)
-    return (a ?? 0) - (b ?? 0)
-  }
-}
+export const compileSubtract = /* @__PURE__ */ binary(
+  (a, b) => (a ?? 0) - (b ?? 0),
+)
 
-export function compileMultiply(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  const argA = compiledArgs[0]!
-  const argB = compiledArgs[1]!
-  return (data) => {
-    const a = argA(data)
-    const b = argB(data)
-    return (a ?? 0) * (b ?? 0)
-  }
-}
+export const compileMultiply = /* @__PURE__ */ binary(
+  (a, b) => (a ?? 0) * (b ?? 0),
+)
 
-export function compileDivide(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  const argA = compiledArgs[0]!
-  const argB = compiledArgs[1]!
-  return (data) => {
-    const a = argA(data)
-    const b = argB(data)
-    const divisor = b ?? 0
-    return divisor !== 0 ? (a ?? 0) / divisor : null
-  }
-}
+export const compileDivide = /* @__PURE__ */ binary((a, b) =>
+  (b ?? 0) !== 0 ? (a ?? 0) / b! : null,
+)
 
 function toDateValue(value: any): Date | null {
   if (value instanceof Date) {
@@ -456,27 +415,13 @@ function evaluateStrftime(format: string, date: Date): string {
   return format === `%Y-%m-%d` ? iso.slice(0, 10) : iso
 }
 
-export function compileDate(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  const arg = compiledArgs[0]!
-  return (data) => {
-    const value = arg(data)
-    const dateValue = toDateValue(value)
-    return dateValue ? dateValue.toISOString().slice(0, 10) : null
-  }
-}
+export const compileDate = /* @__PURE__ */ unary(
+  (value) => toDateValue(value)?.toISOString().slice(0, 10) ?? null,
+)
 
-export function compileDatetime(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  const arg = compiledArgs[0]!
-  return (data) => {
-    const value = arg(data)
-    const dateValue = toDateValue(value)
-    return dateValue ? dateValue.toISOString() : null
-  }
-}
+export const compileDatetime = /* @__PURE__ */ unary(
+  (value) => toDateValue(value)?.toISOString() ?? null,
+)
 
 export function compileStrftime(
   compiledArgs: Array<FuncArgEvaluator>,
@@ -497,62 +442,47 @@ export function compileStrftime(
   }
 }
 
-export function compileIsUndefined(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  const arg = compiledArgs[0]!
-  return (data) => arg(data) === undefined
+export const compileIsUndefined = /* @__PURE__ */ unary(
+  (value) => value === undefined,
+)
+
+export const compileIsNull = /* @__PURE__ */ unary((value) => value === null)
+
+// Received IR addresses this complete, private table by name. Its null
+// prototype keeps Object member names outside the built-in opcode domain.
+const builtInFuncCompilers = {
+  __proto__: null,
+  array: compileArray,
+  eq: compileEq,
+  gt: compileGt,
+  gte: compileGte,
+  lt: compileLt,
+  lte: compileLte,
+  and: compileAnd,
+  or: compileOr,
+  not: compileNot,
+  in: compileIn,
+  like: compileLike,
+  ilike: compileIlike,
+  upper: compileUpper,
+  lower: compileLower,
+  length: compileLength,
+  concat: compileConcat,
+  coalesce: compileCoalesce,
+  caseWhen: compileCaseWhen,
+  add: compileAdd,
+  subtract: compileSubtract,
+  multiply: compileMultiply,
+  divide: compileDivide,
+  date: compileDate,
+  datetime: compileDatetime,
+  strftime: compileStrftime,
+  isUndefined: compileIsUndefined,
+  isNull: compileIsNull,
 }
 
-export function compileIsNull(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  const arg = compiledArgs[0]!
-  return (data) => arg(data) === null
-}
-
-let allRegistered = false
-
-/**
- * Registers fallback evaluators for every built-in IR function name so
- * wire-deserialized or hand-constructed `IR.Func` nodes evaluate without
- * going through the query builder helpers.
- *
- * @internal
- */
-export function registerAllFuncEvaluators(): void {
-  if (allRegistered) return
-  allRegistered = true
-  const entries: Array<[string, FuncCompiler]> = [
-    [`array`, compileArray],
-    [`eq`, compileEq],
-    [`gt`, compileGt],
-    [`gte`, compileGte],
-    [`lt`, compileLt],
-    [`lte`, compileLte],
-    [`and`, compileAnd],
-    [`or`, compileOr],
-    [`not`, compileNot],
-    [`in`, compileIn],
-    [`like`, compileLike],
-    [`ilike`, compileIlike],
-    [`upper`, compileUpper],
-    [`lower`, compileLower],
-    [`length`, compileLength],
-    [`concat`, compileConcat],
-    [`coalesce`, compileCoalesce],
-    [`caseWhen`, compileCaseWhen],
-    [`add`, compileAdd],
-    [`subtract`, compileSubtract],
-    [`multiply`, compileMultiply],
-    [`divide`, compileDivide],
-    [`date`, compileDate],
-    [`datetime`, compileDatetime],
-    [`strftime`, compileStrftime],
-    [`isUndefined`, compileIsUndefined],
-    [`isNull`, compileIsNull],
-  ]
-  for (const [name, compiler] of entries) {
-    registerFuncCompiler(name, compiler)
-  }
+export function getBuiltInFuncCompiler(name: string): FuncCompiler | undefined {
+  return (
+    builtInFuncCompilers[name as keyof typeof builtInFuncCompilers] ?? undefined
+  )
 }

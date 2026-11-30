@@ -18,6 +18,7 @@
 import { afterEach, expect } from 'vitest'
 import { Temporal } from 'temporal-polyfill'
 import { BTreeIndex, BasicIndex, IR, coalesce } from '../src'
+import { INDEX_RUNTIME } from '../src/indexes/index-runtime.js'
 import { collections, createSource } from './collection-index-value-fixture.js'
 import { differs, oracleProperty, pass } from './oracle-config.js'
 import {
@@ -118,9 +119,10 @@ oracleProperty({
 
 // An index constructor may return the actual reader. Metadata and events
 // describe the index that was installed, regardless of where it carries its
-// runtime. The observation keeps the add and remove cuts separate.
+// runtime. A constructor stripped of that capability must fail before
+// installation. The observation keeps admission, add and remove cuts separate.
 const indexRuntimeHistories = (['basic', 'btree'] as const).flatMap((index) =>
-  [false, true].map((factory) => ({ index, factory })),
+  ['direct', 'factory', 'missing runtime'].map((entry) => ({ index, entry })),
 )
 oracleProperty({
   id: 'collection-index.runtime-metadata',
@@ -130,23 +132,34 @@ oracleProperty({
     authority:
       'Collection createIndex, getIndexMetadata, index:added and index:removed; persistence bootstraps from those observations.',
     limits:
-      'A basic or B-tree index created and removed on one Collection, with or without a constructible factory.',
+      'A basic or B-tree index created and removed on one Collection, with a direct constructor, a constructible factory, or an invalid factory missing its runtime.',
   },
   owns: ['src/collection/indexes.ts#createIndex'],
   histories: {
     enumerated: indexRuntimeHistories,
-    states: ['direct', 'factory'],
+    states: ['direct', 'factory', 'missing runtime'],
   },
-  model: () => ({
-    added: ['rank'],
-    removed: ['rank'],
-    metadata: ['rank'],
+  model: ({ entry }) => ({
+    admitted: entry !== 'missing runtime',
+    added: entry === 'missing runtime' ? [] : ['rank'],
+    removed: entry === 'missing runtime' ? [] : ['rank'],
+    metadata: entry === 'missing runtime' ? [] : ['rank'],
     remaining: [],
+    indexes: 0,
   }),
-  driver({ index: kind, factory }, observe) {
+  driver({ index: kind, entry }, observe) {
     const Index = kind === 'basic' ? BasicIndex<string> : BTreeIndex<string>
     function makeIndex(...args: ConstructorParameters<typeof Index>) {
-      return new Index(...args)
+      const index = new Index(...args)
+      return entry === 'missing runtime'
+        ? new Proxy(index, {
+            get(target, key) {
+              return key === INDEX_RUNTIME
+                ? undefined
+                : Reflect.get(target, key, target)
+            },
+          })
+        : index
     }
     const source = createSource()
     const added: Array<string | undefined> = []
@@ -158,22 +171,28 @@ oracleProperty({
       removed.push(index.name),
     )
     try {
-      observe('reach', factory ? 'factory' : 'direct')
-      const handle = source.createIndex((row) => row.stamp, {
-        name: 'rank',
-        indexType: factory ? (makeIndex as unknown as typeof Index) : Index,
-      })
+      observe('reach', entry)
+      let handle: ReturnType<typeof source.createIndex> | undefined
+      try {
+        handle = source.createIndex((row) => row.stamp, {
+          name: 'rank',
+          indexType:
+            entry === 'direct' ? Index : (makeIndex as unknown as typeof Index),
+        })
+      } catch {}
+      observe('admitted', handle !== undefined)
       observe(
         'metadata',
         source.getIndexMetadata().map(({ name }) => name),
       )
       observe('added', added)
-      source.removeIndex(handle)
+      if (handle) source.removeIndex(handle)
       observe(
         'remaining',
         source.getIndexMetadata().map(({ name }) => name),
       )
       observe('removed', removed)
+      observe('indexes', source.indexes.size)
     } finally {
       stopRemoved()
       stopAdded()
@@ -190,5 +209,127 @@ oracleProperty({
       if (mismatch) return mismatch
     }
     return pass
+  },
+})
+
+/**
+ * A bounded ordered read cannot quietly become an unbounded provider read.
+ * A reader without the cursor capability may reject before local delivery or
+ * acquisition, or another available capability may construct the cursor.
+ * Ordinary reads with no boundary remain supported. The proxy hides only the
+ * capability: every actual index operation still reaches a real B-tree.
+ */
+oracleProperty({
+  id: 'collection-index.cursor-capability',
+  law: {
+    statement:
+      'An ordered boundary reaches the provider as a cursor or fails before delivery and acquisition; missing capability cannot silently drop it.',
+    authority:
+      'requestLimitedSnapshot cursor contract, architecture ordered continuation, and AGENTS.md fail-fast rule for contradictory collaborator signals.',
+    limits:
+      'A real B-tree reader, optionally stripped of its runtime capability, with no boundary or one numeric boundary. This does not define arbitrary custom index metadata support.',
+  },
+  owns: ['src/collection/subscription.ts#requestLimitedSnapshot'],
+  histories: {
+    enumerated: [false, true].flatMap((bare) =>
+      [false, true].map((boundary) => ({ bare, boundary })),
+    ),
+    states: ['native reader', 'bare reader'],
+  },
+  model: ({ bare, boundary }) => [
+    { error: false, rows: [boundary ? 2 : 1], requests: 1, cursor: boundary },
+    ...(bare && boundary
+      ? [{ error: true, rows: [], requests: 0, cursor: false }]
+      : []),
+  ],
+  async driver({ bare, boundary }, observe) {
+    const { createCollection } = await import('../src/collection/index.js')
+    const requests: Array<boolean> = []
+    const source = createCollection<{ id: number; rank: number }>({
+      getKey: (row) => row.id,
+      syncMode: 'on-demand',
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          begin()
+          write({ type: 'insert', value: { id: 1, rank: 1 } })
+          write({ type: 'insert', value: { id: 2, rank: 2 } })
+          commit()
+          markReady()
+          return {
+            loadSubset(options) {
+              requests.push(options.cursor !== undefined)
+              return true
+            },
+          }
+        },
+      },
+    })
+    source.startSyncImmediate()
+    const index = source.createIndex((row) => row.rank, {
+      indexType: BTreeIndex,
+    })
+    const reader = bare
+      ? new Proxy(index, {
+          get(target, key) {
+            if (key === INDEX_RUNTIME) return undefined
+            const value: unknown = Reflect.get(target, key, target)
+            return typeof value === 'function' ? value.bind(target) : value
+          },
+        })
+      : index
+    const rows: Array<number> = []
+    const subscription = source.subscribeChanges(
+      (changes) => {
+        for (const change of changes)
+          if (change.type !== 'delete') rows.push(change.value.id)
+      },
+      { includeInitialState: false },
+    )
+    try {
+      subscription.setOrderByIndex(reader)
+      observe('reach', bare ? 'bare reader' : 'native reader')
+      let error = false
+      try {
+        subscription.requestLimitedSnapshot({
+          orderBy: [
+            {
+              expression: new IR.PropRef(['rank']),
+              compareOptions: {
+                direction: 'asc',
+                nulls: 'first',
+                stringSort: 'lexical',
+              },
+            },
+          ],
+          limit: 1,
+          minValues: boundary ? [2] : undefined,
+        })
+      } catch {
+        error = true
+      }
+      observe('outcome', {
+        error,
+        rows,
+        requests: requests.length,
+        cursor: requests[0] ?? false,
+      })
+    } finally {
+      subscription.unsubscribe()
+      await source.cleanup()
+    }
+  },
+  check(_history, trace, allowed) {
+    const actual = trace.find((entry) => entry.checkpoint === 'outcome')?.value
+    if (
+      allowed.some(
+        (expected) =>
+          !differs('outcome', 'ordered cursor capability', actual, expected),
+      )
+    )
+      return pass
+    return (
+      differs('outcome', 'ordered cursor capability', actual, allowed[0]) ??
+      pass
+    )
   },
 })

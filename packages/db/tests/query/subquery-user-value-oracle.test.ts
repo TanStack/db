@@ -772,7 +772,11 @@ describe('subquery boundaries preserve operators and user rows', () => {
 // The public compiler's established routed signature filters by the
 // supplied parent keys. The independent row-list model also covers the
 // ordinary call, where there is no parent route restriction.
-const parentKeyHistories = [undefined, [], [1], [2], [1, 2]]
+const parentKeyHistories = [undefined, [], [1], [2], [1, 2]].flatMap((keys) =>
+  (['public', 'internal complete', 'internal missing'] as const).map(
+    (entry) => ({ keys, entry }),
+  ),
+)
 const routedRows = [
   { id: 1, groupId: 2 },
   { id: 2, groupId: 1 },
@@ -782,22 +786,34 @@ oracleProperty({
   id: 'subquery.public-parent-routing',
   law: {
     statement:
-      'A public compileQuery call with a parent-key stream returns children only for active parent keys.',
+      'Public and capability-complete compilation route children to active parent keys; internal compilation with a parent stream but no routing capability fails before graph execution.',
     authority:
-      'The public compileQuery signature and its documented parent-key stream behavior.',
+      'The public compileQuery signature, architecture route-context transport, and AGENTS.md fail-fast rule for contradictory collaborator signals.',
     limits:
-      'A direct child source with one correlation field and finite numeric parent keys.',
+      'A direct child source and finite numeric keys, public capability installation, and complete or contradictory internal calls before graph execution.',
   },
   histories: {
-    enumerated: parentKeyHistories.map((keys) => ({ keys })),
-    states: ['ordinary', 'routed'],
+    enumerated: parentKeyHistories,
+    states: [
+      'public ordinary',
+      'public routed',
+      'internal complete ordinary',
+      'internal complete routed',
+      'internal missing ordinary',
+      'internal missing routed',
+    ],
   },
   owns: ['src/query/compiler/index.ts#compileQuery'],
-  model: ({ keys }) =>
-    routedRows
-      .filter((row) => !keys || keys.includes(row.groupId))
-      .map(({ id }) => id),
-  async driver({ keys }, observe) {
+  model: ({ keys, entry }) => ({
+    error: keys !== undefined && entry === 'internal missing',
+    rows:
+      keys !== undefined && entry === 'internal missing'
+        ? []
+        : routedRows
+            .filter((row) => !keys || keys.includes(row.groupId))
+            .map(({ id }) => id),
+  }),
+  async driver({ keys, entry }, observe) {
     const source = createControlledCollection(
       'public-parent-routing',
       routedRows,
@@ -811,21 +827,32 @@ oracleProperty({
       const parent = graph.newInput<[number, Record<string, unknown>]>()
       const ref = collectCollectionSources(query)[0]!
       const ids: Array<number> = []
-      observe('reach', keys ? 'routed' : 'ordinary')
-      publicCompileQuery(
-        query,
-        { [ref.sourceId]: input, [ref.alias]: input },
-        { [source.id]: source },
-        {},
-        {},
-        new Set(),
-        {},
-        () => {},
-        undefined,
-        undefined,
-        keys ? parent : undefined,
-        keys ? new PropRef(['child', 'groupId']) : undefined,
-      ).pipeline.pipe(
+      observe('reach', `${entry} ${keys ? 'routed' : 'ordinary'}`)
+      const { includesRuntime } =
+        await import('../../src/query/live/includes-runtime.js')
+      let result: ReturnType<typeof compileQuery>
+      try {
+        result = (entry === 'public' ? publicCompileQuery : compileQuery)(
+          query,
+          { [ref.sourceId]: input, [ref.alias]: input },
+          { [source.id]: source },
+          {},
+          {},
+          new Set(),
+          {},
+          () => {},
+          undefined,
+          undefined,
+          keys ? parent : undefined,
+          keys ? new PropRef(['child', 'groupId']) : undefined,
+          false,
+          entry === 'internal complete' ? includesRuntime : undefined,
+        )
+      } catch {
+        observe('rows', { error: true, rows: [] })
+        return
+      }
+      result.pipeline.pipe(
         output((message) => {
           for (const [[, [row]], weight] of message.getInner())
             for (let i = 0; i < weight; i++) ids.push(row.id)
@@ -835,7 +862,7 @@ oracleProperty({
       input.sendData(new MultiSet(routedRows.map((row) => [[row.id, row], 1])))
       if (keys) parent.sendData(new MultiSet(keys.map((key) => [[key, {}], 1])))
       graph.run()
-      observe('rows', ids.sort())
+      observe('rows', { error: false, rows: ids.sort() })
     } finally {
       await source.cleanup()
     }

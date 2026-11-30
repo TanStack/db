@@ -1,5 +1,4 @@
-import { getPreparedLiveQuerySources } from '@tanstack/db'
-import { devBuild } from './development'
+import { devBuild, getPreparedLiveQuerySources } from '@tanstack/db'
 import type { DbClient } from '@tanstack/db'
 
 /**

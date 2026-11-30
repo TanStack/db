@@ -62,11 +62,8 @@ function decrementInteger(x: string): string | null {
  * `a` and `b` in code-point order (or before `b` / after `a` when null).
  */
 export function generateKeyBetween(a: string | null, b: string | null): string {
-  if (a != null && b != null && a > b) {
-    const tmp = a
-    a = b
-    b = tmp
-  }
+  if (a != null && b != null && a >= b)
+    throw new Error('invalid fractional bounds')
   if (a == null) {
     if (b == null) return `a0`
     const ib = getIntegerPart(b)

@@ -835,41 +835,64 @@ oracleProperty({
 // The source continuation and persisted wrapper have different settlement
 // boundaries. Both use the actual persistence host; only the source path
 // exposes the adapter's load error without the wrapper's fallback policy.
-const startupScanRefusals = (['fake', 'sqlite'] as const).flatMap((storage) =>
-  (['eager', 'on-demand'] as const).flatMap((mode) =>
-    [false, true].flatMap((retired) => [
-      ...[false, true].flatMap((cancelled) =>
-        (mode === 'on-demand'
-          ? (['source', 'persisted'] as const)
-          : (['persisted'] as const)
-        ).map((path) => ({
-          storage,
-          mode,
-          retired,
-          cancelled,
-          path,
-          failure: 'scan' as const,
-        })),
-      ),
-      ...(mode === 'eager'
-        ? (['key admission', 'subscribe admission'] as const).map(
-            (failure) => ({
+const startupScanRefusals = (['fake', 'sqlite'] as const)
+  .flatMap((storage) =>
+    (['eager', 'on-demand'] as const).flatMap((mode) =>
+      [false, true].flatMap((retired) => [
+        ...(mode === 'on-demand' ? [false, true] : [false]).flatMap(
+          (cancelled) =>
+            (mode === 'on-demand'
+              ? (['source', 'persisted'] as const)
+              : (['persisted'] as const)
+            ).map((path) => ({
+              storage,
+              mode,
+              retired,
+              cancelled,
+              path,
+              failure: 'scan' as const,
+            })),
+        ),
+        ...(mode === 'eager'
+          ? (
+              [
+                'key admission',
+                'constructor admission',
+                'subscribe admission',
+              ] as const
+            ).map((failure) => ({
               storage,
               mode,
               retired,
               cancelled: false,
               path: 'persisted' as const,
               failure,
-            }),
-          )
-        : []),
-    ]),
-  ),
-)
+            }))
+          : []),
+      ]),
+    ),
+  )
+  .flatMap(
+    (
+      history,
+    ): Array<typeof history & { cache: 'empty' | 'cached' | 'shared' }> =>
+      history.mode === 'eager' &&
+      !history.retired &&
+      (history.failure === 'constructor admission' ||
+        history.failure === 'subscribe admission')
+        ? (['empty', 'cached', 'shared'] as const).map((cache) => ({
+            ...history,
+            cache,
+          }))
+        : [{ ...history, cache: 'empty' as const }],
+  )
+
 const startupScanRefusalState = (
-  history: (typeof startupScanRefusals)[number],
+  history: Omit<(typeof startupScanRefusals)[number], 'mode'> & {
+    mode: 'eager' | 'on-demand'
+  },
 ) =>
-  `${history.storage} ${history.mode} ${history.retired ? 'retired' : 'active'} ${history.cancelled ? 'cancelled' : 'live request'} ${history.failure} ${history.path}`
+  `${history.storage} ${history.mode} ${history.retired ? 'retired' : 'active'} ${history.mode === 'eager' ? 'no acquisition' : history.cancelled ? 'cancelled acquisition' : 'live acquisition'} ${history.failure} ${history.path} ${history.cache}`
 
 oracleProperty({
   id: 'query-db.retention.startup-scan-refusal',
@@ -879,17 +902,22 @@ oracleProperty({
     authority:
       'Collection initial readiness and sync-run ownership in the live-query architecture.',
     limits:
-      'One expired entry and source. Memory and Node SQLite scans, with scan, key factory, and subscription refusals. Source continuation load outcomes are compared directly; persisted-wrapper controls check run reporting and provider work.',
+      'One expired entry and source. Memory and Node SQLite scans, with scan, key factory, constructor, and subscription refusals. Cache controls include existing data and a surviving peer. Source continuation load outcomes are compared directly; persisted-wrapper controls check run reporting and provider work.',
   },
   owns: ['src/query-sync.ts#startQuerySync'],
   histories: {
     enumerated: startupScanRefusals,
     states: startupScanRefusals.map(startupScanRefusalState),
   },
-  model: ({ retired, mode, cancelled, failure, path }) => ({
+  model: ({ retired, mode, cancelled, failure, path, cache }) => ({
     status: retired ? 'cleaned-up' : 'error',
     reports: retired ? [] : ['original'],
     calls: 0,
+    observers: cache === 'shared' ? 1 : 0,
+    cacheExists: cache !== 'empty',
+    cacheRows:
+      cache === 'shared' ? ['peer'] : cache === 'cached' ? ['cached'] : [],
+    refusal: failure === 'scan' || !retired ? failure : undefined,
     ...(mode === 'on-demand' &&
       path === 'source' && {
         load: retired || cancelled ? 'AbortError' : 'original',
@@ -899,7 +927,15 @@ oracleProperty({
       !retired && { refetch: 'original' }),
   }),
   async driver(history, observe) {
-    const { storage: kind, mode, retired, cancelled, failure, path } = history
+    const {
+      storage: kind,
+      mode,
+      retired,
+      cancelled,
+      failure,
+      path,
+      cache,
+    } = history
     const { persistedCollectionOptions } =
       await import('../../db-sqlite-persistence-core/src/index.js')
     const id = 'startup-scan-refusal'
@@ -911,7 +947,28 @@ oracleProperty({
     const queryFn = vi.fn(async () => [{ id: 'row', value: 1 }])
     const queryKey = [id]
     const queryHash = hashKey(queryKey)
+    const peer =
+      cache === 'shared'
+        ? createCollection(
+            queryCollectionOptions({
+              queryClient,
+              queryKey,
+              queryFn: async () => [{ id: 'peer', value: 0 }],
+              getKey: (row) => row.id,
+            }),
+          )
+        : undefined
+    let refusalObserved: string | undefined
     let scanReleased = false
+    let observerAttached = false
+    const stopRecording = queryClient.getQueryCache().subscribe((event) => {
+      if (
+        scanReleased &&
+        event.type === 'observerAdded' &&
+        event.query.queryKey[0] === id
+      )
+        observerAttached = true
+    })
     // The source receives the same retained metadata in eager and scoped
     // storage. The scan still reads through the actual persistence host.
     const retained = createInMemorySyncMetadataApi({
@@ -927,11 +984,21 @@ oracleProperty({
       queryClient,
       queryFn,
       queryKey: () => {
-        if (scanReleased && failure === 'key admission') throw refusal
+        if (scanReleased && failure === 'key admission') {
+          refusalObserved = failure
+          throw refusal
+        }
         return queryKey
       },
       enabled: () => {
-        if (scanReleased && failure === 'subscribe admission') throw refusal
+        if (
+          scanReleased &&
+          (failure === 'constructor admission' ||
+            (failure === 'subscribe admission' && observerAttached))
+        ) {
+          refusalObserved = failure
+          throw refusal
+        }
         return true
       },
       syncMode: mode,
@@ -963,7 +1030,10 @@ oracleProperty({
                     await persistence.scanPersistedRows()
                     scanStarted.resolve()
                     await releaseScan.promise
-                    if (failure === 'scan') throw refusal
+                    if (failure === 'scan') {
+                      refusalObserved = failure
+                      throw refusal
+                    }
                     return []
                   },
                 },
@@ -978,6 +1048,9 @@ oracleProperty({
       }),
     )
     try {
+      await peer?.preload()
+      if (cache === 'cached')
+        queryClient.setQueryData(queryKey, [{ id: 'cached', value: 0 }])
       collection.startSyncImmediate()
       await scanStarted.promise
       const controller = new AbortController()
@@ -1012,18 +1085,43 @@ oracleProperty({
       await cleanup
       await flushPromises()
       const loadResult = await load
-      observe('reach', startupScanRefusalState(history))
+      // Reach uses the actual source interface, retired status and the signal
+      // that was passed to this acquisition, rather than a controller label.
+      observe(
+        'reach',
+        startupScanRefusalState({
+          ...history,
+          mode: sourceSync?.loadSubset ? 'on-demand' : 'eager',
+          retired: collection.status === 'cleaned-up',
+          cancelled: load !== undefined && controller.signal.aborted,
+        }),
+      )
       observe('outcome', {
         status: collection.status,
         reports,
         calls: queryFn.mock.calls.length,
+        observers:
+          queryClient
+            .getQueryCache()
+            .find({ queryKey, exact: true })
+            ?.getObserversCount() ?? 0,
+        cacheExists:
+          queryClient.getQueryCache().find({ queryKey, exact: true }) !==
+          undefined,
+        cacheRows:
+          queryClient
+            .getQueryData<Array<{ id: string }>>(queryKey)
+            ?.map((row) => row.id) ?? [],
+        refusal: refusalObserved,
         ...(path === 'source' && load && { load: loadResult }),
         ...(mode === 'eager' && failure !== 'scan' && !retired && { refetch }),
       })
     } finally {
+      scanReleased = false
+      stopRecording()
       releaseScan.resolve()
       try {
-        await collection.cleanup()
+        await Promise.all([collection.cleanup(), peer?.cleanup()])
       } finally {
         queryClient.clear()
         await storage.close()

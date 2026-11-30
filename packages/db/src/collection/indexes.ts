@@ -93,26 +93,23 @@ export class CollectionIndexesManager<
       config.options,
     )
 
-    // Build with current data
-    index.build(this.state.entries())
-
-    this.indexes.set(indexId, index)
-
     const runtime =
       getIndexRuntimeFromConstructor(IndexType) ??
       getIndexRuntimeFromReader(index)
-    if (runtime) {
-      this.indexRuntime ??= runtime
-      const metadata = runtime.createCollectionIndexMetadata(
-        indexId,
-        expression,
-        config.name,
-        IndexType,
-        config.options,
-      )
-      this.indexMetadata.set(indexId, metadata)
-      this.events.emitIndexAdded(metadata)
-    }
+    if (!runtime) throw new Error('Missing index runtime')
+    const metadata = runtime.createCollectionIndexMetadata(
+      indexId,
+      expression,
+      config.name,
+      IndexType,
+      config.options,
+    )
+    // Validate the capability before installing the index or publishing it.
+    index.build(this.state.entries())
+    this.indexes.set(indexId, index)
+    this.indexRuntime ??= runtime
+    this.indexMetadata.set(indexId, metadata)
+    this.events.emitIndexAdded(metadata)
 
     return index
   }
