@@ -30,6 +30,7 @@ import {
 import { createDeferred } from '../../db/src/deferred.js'
 import { queryCollectionOptions } from '../src/query.js'
 import { InvalidQueryResultError } from '../src/errors.js'
+import { createInMemorySyncMetadataApi } from './query-persistence-harness.js'
 import {
   advanceResultSettlementModel,
   createRefetchCallSettlementModel,
@@ -2207,4 +2208,122 @@ oracleProperty({
         entry.checkpoint === checkpoint ? { ...entry, value } : entry,
       ),
   })),
+})
+
+/**
+ * A QueryClient mount and manual-write context belong to one active sync run.
+ * A synchronous start refusal leaves neither resource behind. A second
+ * Collection's ownership survives refusal and remains usable.
+ */
+const syncRefusals = ['key factory', 'persistence capability'] as const
+oracleProperty({
+  id: 'query-db.ownership.sync-start-refusal',
+  law: {
+    statement:
+      'A synchronous Query sync start refusal propagates the failure, relinquishes its QueryClient mount, and grants no manual-write context.',
+    authority:
+      'Collection sync-run lifecycle, QueryClient mount/unmount ownership, and the Query guide’s documented standalone focus and reconnect behavior.',
+    limits:
+      'One failed eager start, with or without an independent ready Collection on the same QueryClient. Synchronous key generation and persistence admission refusals.',
+  },
+  owns: ['src/query.ts#queryCollectionOptions'],
+  histories: {
+    enumerated: syncRefusals.flatMap((refusal) =>
+      [false, true].map((peer) => ({ refusal, peer })),
+    ),
+    states: [...syncRefusals],
+  },
+  model: ({ refusal, peer }) => [
+    fact('reach', refusal),
+    fact('startup refusal', refusal),
+    fact('resources after refusal', {
+      mounts: Number(peer),
+      write: 'SyncNotInitializedError',
+      providerCalls: 0,
+    }),
+    fact('mounts after cleanup', 0),
+  ],
+  async driver({ refusal, peer: hasPeer }, observe) {
+    const client = createQueryClient()
+    const mount = vi.spyOn(client, 'mount')
+    const unmount = vi.spyOn(client, 'unmount')
+    const mounts = () => mount.mock.calls.length - unmount.mock.calls.length
+    const peer = hasPeer
+      ? createCollection(
+          queryCollectionOptions({
+            queryClient: client,
+            queryKey: ['startup-peer'],
+            queryFn: async () => [{ id: 'peer' }],
+            getKey: ({ id }) => id,
+          }),
+        )
+      : undefined
+    const keyError = new Error('query key refused startup')
+    const queryFn = vi.fn(async () => [{ id: 'result' }])
+    let armed = false
+    const options = queryCollectionOptions({
+      queryClient: client,
+      queryKey: () => {
+        if (armed && refusal === 'key factory') throw keyError
+        return ['startup-refusal']
+      },
+      queryFn,
+      getKey: ({ id }) => id,
+    })
+    const metadata = createInMemorySyncMetadataApi<string, { id: string }>().api
+    const collection = createCollection({
+      ...options,
+      sync: {
+        sync: (params: Parameters<typeof options.sync.sync>[0]) =>
+          options.sync.sync(
+            refusal === 'persistence capability'
+              ? {
+                  ...params,
+                  metadata: { ...metadata, persistence: undefined! },
+                }
+              : params,
+          ),
+      },
+    })
+    try {
+      await peer?.preload()
+      armed = true
+      const started = await settle(
+        Promise.resolve().then(() => collection.preload()),
+      )
+      const error = started.outcome === 'rejected' ? started.error : undefined
+      const errorName = diagnosticField(error, 'name')
+      observe('reach', refusal)
+      observe(
+        'startup refusal',
+        error === keyError
+          ? 'key factory'
+          : errorName === 'InvalidSyncPersistenceCapabilityError'
+            ? 'persistence capability'
+            : errorName,
+      )
+      const write = await settle(
+        Promise.resolve().then(() =>
+          options.utils.writeInsert({ id: 'write' }),
+        ),
+      )
+      observe('resources after refusal', {
+        mounts: mounts(),
+        write:
+          write.outcome === 'rejected'
+            ? diagnosticField(write.error, 'name')
+            : 'accepted',
+        providerCalls: queryFn.mock.calls.length,
+      })
+      await collection.cleanup()
+      await peer?.cleanup()
+      observe('mounts after cleanup', mounts())
+    } finally {
+      await Promise.allSettled([collection.cleanup(), peer?.cleanup()])
+      while (mounts() > 0) client.unmount()
+      client.clear()
+    }
+  },
+  check: (_history, trace, expected) =>
+    checkCuts(trace, expected, 'Query sync start ownership'),
 })

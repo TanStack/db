@@ -1219,7 +1219,7 @@ const ownerGroups: ReadonlyArray<
   [
     `query-db-collection/tests/ownership-settlement.oracle.test.ts`,
     `query-db.ownership`,
-    `application-failure cold-refetch handler-failure empty-result reentrant-receipt invalid-result deferred-result deferred-cleanup recovered-result eager-recovery retained-invalid overlapping-deferral independent-result`,
+    `application-failure cold-refetch sync-start-refusal handler-failure empty-result reentrant-receipt invalid-result deferred-result deferred-cleanup recovered-result eager-recovery retained-invalid overlapping-deferral independent-result`,
   ],
   [
     `query-db-collection/tests/ownership-bottom.oracle.test.ts`,
@@ -2476,6 +2476,8 @@ const reseededProperties = new Set<string>()
 // receiving files and any shared source module.
 const enumeratedProperties = new Set([
   `evaluators.cold-public-ir`,
+  `sqlite-persistence.cold-received-predicate`,
+  `query-db.ownership.sync-start-refusal`,
   `ordered-runtime.startup`,
   `query-db.retention.startup-expiry-race`,
   `subquery.public-parent-routing`,

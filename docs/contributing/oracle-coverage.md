@@ -9658,3 +9658,37 @@ the lifecycle driver. See [issue #2484 evidence](oracle-reviews/issue-2484-event
 - **Limits.** These finite histories cover the named public and SQLite
   receivers, simple projection and routing shapes, and one index lifecycle.
   They do not establish arbitrary wire transport or cross-process indexes.
+
+### Received WHERE predicates and rejected Query startup
+
+- **Law.** Public query compilation and public construction of a raw query
+  plan accept supported built-in WHERE expressions in a cold runtime.
+  The public `compileQuery` and `BaseQueryBuilder` signatures authorize
+  those entry points. A refused Query Collection sync run keeps no
+  QueryClient mount or direct-write context. That ownership follows the
+  Collection sync lifecycle and the Query guide's focus and reconnect
+  contract.
+- **Reach.** `evaluators.cold-public-ir` reaches each of four received
+  relational opcodes, at three input orders, through D2 compilation, live
+  query Collections, and Effects. It compares published IDs with direct
+  relational comparisons. `query-db.ownership.sync-start-refusal` crosses
+  a key factory throw and malformed persistence capability with and
+  without a ready peer on the same QueryClient. It compares the failure
+  and surviving resources before cleanup and the mount balance afterward.
+- **RED and GREEN.** On `95fd97544` the received predicates fail with
+  unknown functions across all three paths. The four startup refusals
+  retain one mount each. The malformed capability also leaves direct
+  writes admitted. The repaired owners pass. Registering evaluators
+  only in the public compiler leaves 24 live query and Effect histories
+  failing, and omitting failure teardown leaves the malformed capability
+  histories failing.
+- **Limits.** The received graph histories use one source, numeric
+  comparisons, and a scalar projection. The startup refusal histories
+  use eager Collections and reach validation before Query observer
+  admission.
+
+The ordered runtime startup oracle also crosses each original history with
+healthy module delivery that takes longer than the former 50 ms deadline.
+The deadline reported a failed recovery in all five delayed histories.
+Awaiting preload preserves the original failure and retirement comparisons
+and lets all five delayed recoveries publish.

@@ -735,6 +735,7 @@ const staticOracleProperties = [
   `query-db.ownership.overlap`,
   `query-db.ownership.application-failure`,
   `query-db.ownership.cold-refetch`,
+  `query-db.ownership.sync-start-refusal`,
   `query-db.ownership.handler-failure`,
   `query-db.ownership.empty-result`,
   `query-db.ownership.reentrant-receipt`,

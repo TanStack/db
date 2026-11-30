@@ -16,8 +16,13 @@ import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
  */
 const receivers = ['effect', 'live query', 'speculation alone'] as const
 const histories = receivers.flatMap((receiver) =>
-  (receiver === 'speculation alone' ? [true] : [false, true]).map(
-    (retired) => ({ receiver, retired }),
+  (receiver === 'speculation alone' ? [true] : [false, true]).flatMap(
+    (retired) =>
+      [false, true].map((delayedRetry) => ({
+        receiver,
+        retired,
+        delayedRetry,
+      })),
   ),
 )
 
@@ -47,7 +52,7 @@ oracleProperty({
     },
     restart: { rows: [1], providerStarted: true },
   }),
-  async driver({ receiver, retired }, observe) {
+  async driver({ receiver, retired, delayedRetry }, observe) {
     vi.resetModules()
     const { createCollection, createEffect, createLiveQueryCollection } =
       await import('../../src/index.js')
@@ -138,16 +143,22 @@ oracleProperty({
       vi.doUnmock('../../src/query/live/ordered-source-loader.js')
       await live?.cleanup()
       await effect?.dispose()
+      if (delayedRetry) {
+        vi.doMock(
+          '../../src/query/live/ordered-source-loader.js',
+          async (original) => {
+            // A healthy delivery can take longer than an event-loop turn.
+            await new Promise<void>((resolve) => setTimeout(resolve, 75))
+            return original()
+          },
+        )
+      }
       const retry = createLiveQueryCollection(query)
       cleanupRetry = () => retry.cleanup()
-      const settled = retry.preload().then(
+      const completed = await retry.preload().then(
         () => true,
         () => false,
       )
-      const completed = await Promise.race([
-        settled,
-        new Promise<false>((resolve) => setTimeout(() => resolve(false), 50)),
-      ])
       observe('restart', {
         rows: completed ? retry.toArray.map(({ id }) => id) : [],
         providerStarted: providerCalls > 0,

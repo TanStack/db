@@ -1964,8 +1964,8 @@ function createQueryRuntime(
         entry.expiresAt <= Date.now()
       )
     })
-    let removeQuery = (_hash: string) => {}
-    const stopWatching = watchQueryCache((hash) => removeQuery(hash))
+    let removeQuery: ((hash: string) => void) | undefined
+    const stopWatching = watchQueryCache((hash) => removeQuery?.(hash))
     input[6] = (remove) => {
       removeQuery = remove
       return stopWatching
@@ -1978,8 +1978,9 @@ function createQueryRuntime(
       releaseProvider = undefined
       release?.()
     }
+    const isCurrentRun = () => activeSyncSession[0] === session
     const stopBeforeInstall = () => {
-      if (activeSyncSession[0] !== session) return
+      if (!isCurrentRun()) return
       stopWatching()
       releaseBootstrap()
       activeSyncSession[0] = undefined
@@ -1991,15 +1992,14 @@ function createQueryRuntime(
       releaseQueryCache(hashes)
     }
 
-    let active = true
     let installed: SyncConfigRes | undefined
-    let retireStartup: (() => void) | undefined
+    let retireStartup!: () => void
     const pending = new Map<LoadSubsetOptions, Set<() => void>>()
     const startup = new Promise<SyncConfigRes | void>((resolve, reject) => {
       retireStartup = resolve
       void runtime
         .then((module) => {
-          if (active) {
+          if (isCurrentRun()) {
             eagerStartup[0] = undefined
             installed = run(module)
             releaseBootstrap()
@@ -2010,7 +2010,7 @@ function createQueryRuntime(
     })
     if (!onDemand) eagerStartup[0] = startup
     void startup.catch((error: unknown) => {
-      if (!active) return
+      if (!isCurrentRun()) return
       stopBeforeInstall()
       params.fail(error)
     })
@@ -2064,11 +2064,10 @@ function createQueryRuntime(
                 )
         : undefined,
       cleanup: () => {
-        active = false
         for (const owners of pending.values())
           for (const abort of owners) abort()
         if (!installed) {
-          retireStartup?.()
+          retireStartup()
           stopBeforeInstall()
         }
         return installed?.cleanup?.()
@@ -2094,23 +2093,11 @@ function createQueryRuntime(
     }
     const params = { ...syncParams, commit }
     const { begin, write, collection } = params
-    queryClient.mount()
-    let queryClientMounted = true
-
-    const unmountQueryClient = () => {
-      if (queryClientMounted) {
-        queryClient.unmount()
-        queryClientMounted = false
-      }
-    }
-
-    const contextQueryKey = getBaseQueryKey() as Array<unknown>
-
     // Store references for manual write operations
     const currentWriteContext = {
       collection,
       queryClient,
-      queryKey: contextQueryKey,
+      queryKey: getBaseQueryKey() as Array<unknown>,
       getKey: getKey as (item: any) => string | number,
       begin,
       write,
@@ -2121,19 +2108,22 @@ function createQueryRuntime(
       noteWaitingDirectWrite,
       earlierCommits: () => earlierCommits,
     }
+    // Pair the QueryClient mount with this sync run so focus and reconnect
+    // events work for standalone clients.
+    queryClient.mount()
     writeContext = currentWriteContext
-
-    // Call the original internalSync logic, pairing QueryClient mount with the
-    // collection sync lifecycle so focus/reconnect managers dispatch events for
-    // standalone QueryClient usage.
-    const sync = startCollectionSync(params)
-
-    return {
-      ...sync,
-      cleanup: () => {
-        if (writeContext === currentWriteContext) writeContext = null
-        return runCleanupWithLocalTeardown(sync.cleanup, unmountQueryClient)
-      },
+    const cleanup = (syncCleanup?: SyncConfigRes[`cleanup`]) => {
+      if (writeContext === currentWriteContext) writeContext = null
+      return runCleanupWithLocalTeardown(syncCleanup, () =>
+        queryClient.unmount(),
+      )
+    }
+    try {
+      const sync = startCollectionSync(params)
+      return { ...sync, cleanup: () => cleanup(sync.cleanup) }
+    } catch (error) {
+      cleanup()
+      throw error
     }
   }
 

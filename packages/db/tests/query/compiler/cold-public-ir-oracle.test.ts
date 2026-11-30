@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { vi } from 'vitest'
+import { getQueryIR } from '../../../src/query/builder/query-ir.js'
 import { differs, oracleProperty, pass } from '../../oracle-config.js'
 import type { BasicExpression, Func, PropRef } from '../../../src/query/ir.js'
 
@@ -90,7 +91,19 @@ const dateHistories = (['gt', 'gte', 'lt', 'lte'] as const).flatMap((name) =>
     dates: true as const,
   })),
 )
-const histories = [...coldRawHistories, ...dateHistories]
+// Relations cross both outcomes and equality at the bound through the public
+// query compiler. A residual WHERE keeps the received predicate in the graph.
+const queryHistories = functionCases
+  .filter(({ name }) => ['gt', 'gte', 'lt', 'lte'].includes(name))
+  .flatMap((history) =>
+    (['query', 'live query', 'effect'] as const).map((first) => ({
+      ...history,
+      form: 'received' as const,
+      first,
+      receivedQuery: true as const,
+    })),
+  )
+const histories = [...coldRawHistories, ...dateHistories, ...queryHistories]
 type ColdRawHistory = (typeof histories)[number]
 
 const reachState = (history: ColdRawHistory) =>
@@ -104,9 +117,9 @@ oracleProperty({
     statement:
       'Public built-in function expressions compile before any builder function runs.',
     authority:
-      'The public IR.Func and compiler exports, and the SubscribeChangesOptions.whereExpression contract.',
+      'The public IR.Func, evaluator and compileQuery exports, and the SubscribeChangesOptions.whereExpression contract.',
     limits:
-      'All built-in scalar opcodes and three primitive inputs each, through constructed and structural IR. Also checks native Date coercion order for relational operators.',
+      'All built-in scalar opcodes and three primitive inputs each through constructed and structural IR, four relational operators in a graph WHERE, and native Date coercion order.',
   },
   owns: [
     'src/query/compiler/evaluators.ts#compileExpression',
@@ -121,6 +134,9 @@ oracleProperty({
     namespaced: history.expected,
     subscription: history.expected === null ? [] : [1],
     prototype: true,
+    ...('receivedQuery' in history && {
+      queryRows: history.expected ? [1] : [],
+    }),
     // Native relational comparison reads the left operand before the right.
     ...('dates' in history && { coercion: [0, 1] }),
   }),
@@ -128,9 +144,14 @@ oracleProperty({
     vi.resetModules()
     const {
       IR,
+      BaseQueryBuilder,
+      Query,
+      compileQuery,
       compileExpression: compileNamespaced,
       compileSingleRowExpression,
       createCollection,
+      createEffect,
+      createLiveQueryCollection,
       eq,
       localOnlyCollectionOptions,
     } = await import('../../../src/index.js')
@@ -186,7 +207,7 @@ oracleProperty({
         compileNamespaced(expr(['items']))({ items: row }),
       )
     if (first === 'namespaced') readNamespaced()
-    if (first !== 'subscription') readSingle()
+    if (first !== 'subscription' && !('receivedQuery' in history)) readSingle()
     const collection = createCollection(
       localOnlyCollectionOptions({
         getKey: (item) => item.id,
@@ -194,6 +215,69 @@ oracleProperty({
       }),
     )
     try {
+      if ('receivedQuery' in history) {
+        const query = getQueryIR(new Query().from({ items: collection }))
+        const plan = {
+          ...query,
+          where: [
+            { expression: expr(['items']) as Func<boolean>, residual: true },
+          ],
+          select: { id: new IR.PropRef(['items', 'id']) },
+        }
+        try {
+          let ids: Array<number> = []
+          if (first === 'query') {
+            const { D2, output } = await import('@tanstack/db-ivm')
+            const graph = new D2()
+            const input = graph.newInput<[number, typeof row]>()
+            const { pipeline } = compileQuery(
+              plan,
+              { items: input },
+              { [collection.id]: collection },
+              {},
+              {},
+              new Set(),
+              {},
+              () => {},
+            )
+            pipeline.pipe(
+              output((message) => {
+                for (const [[, [value]], weight] of message.getInner()) {
+                  for (let copy = 0; copy < weight; copy++) ids.push(value.id)
+                }
+              }),
+            )
+            graph.finalize()
+            input.sendData([[[row.id, row], 1]])
+            graph.run()
+          } else if (first === 'live query') {
+            const live = createLiveQueryCollection({
+              query: new BaseQueryBuilder(plan),
+            })
+            try {
+              await live.preload()
+              ids = live.toArray.map((value) => Number(value.id))
+            } finally {
+              await live.cleanup()
+            }
+          } else {
+            await collection.preload()
+            const effect = createEffect({
+              query: new BaseQueryBuilder(plan),
+              onEnter: (event) => {
+                ids.push(Number(event.value.id))
+              },
+            })
+            await effect.dispose()
+          }
+          observe('queryRows', ids)
+        } catch (error) {
+          observe('queryRows', {
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+        readSingle()
+      }
       log('subscription', () => {
         const ids: Array<number> = []
         const subscription = collection.subscribeChanges(
