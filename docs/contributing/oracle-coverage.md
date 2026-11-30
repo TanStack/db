@@ -9769,7 +9769,7 @@ Handler* in the Query Collection guide.
   repair. The new-entry observations also reject retained empty Query entries.
   Partial subscription refusal could additionally orphan a readiness rejection.
   Admitting the main subscription before creating the wait removes that path.
-- **GREEN and mutants.** The review record for this repair records the exact
+- **GREEN and mutants.** The [review record](oracle-reviews/2026-11-30-query-startup-refusal.md) records the exact
   commands, final source revision, successful campaigns, and four production
   mutants. The surrounding cold-refetch and retention-expiry histories also
   check disabled Queries, result application, cleanup and successful startup.

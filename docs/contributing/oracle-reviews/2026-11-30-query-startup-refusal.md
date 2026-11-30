@@ -3,8 +3,9 @@
 This is a self-review of CodeRabbit review `6120274894` on PR #2500.
 The reviewed commit is `830a7a1280070abf02d9b6aecf351d1c72765b54`.
 The repair starts from `c260e11dea602ccd52fec1306602e58d650f17af`, whose
-production tree equals that reviewed commit. The final validated revision
-is recorded below after the repair commit exists.
+production tree equals that reviewed commit. The final validated production revision
+is `4c09d36777d2f2bfdbf6ec9f61273212410b7163`. The following evidence-only commit records this revision
+without changing production or oracle code.
 
 ## Laws and repair location
 
@@ -200,3 +201,7 @@ Loss audit: four raw items = four fixed-now, zero deferred or confirmed-open.
 S1 and CI1 are also repaired. The latest external review covers `830a7a128`.
 It does not review this repair. This record establishes bounded local evidence,
 not a green-CI or whole-PR readiness verdict.
+
+Validated source blobs: `query.ts` is
+`f9d634395f19b63aa74e111eb66e5ee6cc354b13` and `query-sync.ts` is
+`148a2b677531f3851a7fd095793d6f43f02906f6`.
