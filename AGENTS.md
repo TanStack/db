@@ -45,6 +45,17 @@ for the shortcuts listed below and report each one. Pick the path with this in
 mind: a shortcut does not finish the task sooner. It moves the work into
 review, where it costs more.
 
+### Installed oracle skills
+
+For work with `@tanstack/oracles`, read the installed skill that matches the
+task. The repository-specific oracle guidance above also applies.
+
+- Explore an area and propose laws using [`oracles-explore`](node_modules/@tanstack/oracles/skills/oracles-explore/SKILL.md).
+- Design or change an oracle or its owned code using [`oracles-design`](node_modules/@tanstack/oracles/skills/oracles-design/SKILL.md).
+- Review oracle work using [`oracles-review`](node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md).
+- Evaluate review findings using [`oracles-evaluate-review`](node_modules/@tanstack/oracles/skills/oracles-evaluate-review/SKILL.md).
+- Set up or refresh the oracle tools using [`oracles-setup`](node_modules/@tanstack/oracles/skills/oracles-setup/SKILL.md).
+
 ### The oracle migration and gap ratchet
 
 Every bug fix or feature converts its owning oracles to `oracleProperty` and
