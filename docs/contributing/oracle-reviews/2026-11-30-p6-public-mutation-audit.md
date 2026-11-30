@@ -220,3 +220,50 @@ The final focused Node suites passed 591 and 615 cases. Chromium OPFS
 passed on both the parent and the retirement repair. This includes the
 existing real-host generation rotation history. The cache provider
 suspension and fault-injected accessors remain controlled premises.
+
+## Targeted peer metadata in SQLite CI
+
+On `126524fb2`, the SQLite core job failed five existing
+`persistence.targeted-seed-replacement` histories. The oracle expected
+absent source metadata whenever the row left the public snapshot. All five
+histories also contained a named metadata set in the same notice. The
+expectation predated the repair that preserves a named write through a
+reread. The settled row and notification comparisons agreed.
+
+- **Law.** D11 and D16 give an explicit peer metadata set source authority
+  even for a missing row. A plain row deletion clears older metadata. A
+  metadata set after that delete supplies run-only metadata. A filter exit
+  changes row visibility. The explicit metadata edit still reaches the
+  receiving source.
+- **Reach.** The recording adapter exercises 21 cells across active demand,
+  active filtering and retired demand. The original set and clear histories
+  stay in the matrix. Each route adds a plain row deletion. The check reads
+  the source getter from the subscriber callback and after settlement.
+- **RED and GREEN.** The unchanged production reproduced all five CI
+  failures with the old oracle. The oracle repair passed 29 targeted cases,
+  including the neighboring partial-transition property. The native
+  named-metadata receiving property passed 41 cases.
+- **Mutant.** Suppressing the named metadata writes for keys outside the
+  reread made all five set histories fail at the source getter after
+  settlement. The clear and plain-delete controls still passed.
+- **Limits.** The targeted deletion and filter-exit matrix uses a recording
+  adapter. The native witness checks the related same-notice publication
+  for an absent key or a retained hydration seed. The oracle repair
+  changes neither production code nor the earlier mutation results.
+
+Replay the targeted cases from the repository root:
+
+```sh
+pnpm --filter @tanstack/db-sqlite-persistence-core exec vitest run tests/persisted-oracle.test.ts -t 'persistence.targeted-seed-replacement|persistence.targeted-partial-transition' --coverage.enabled=false --maxWorkers=2
+```
+
+ORC-001–003 and ORC-005 use the decision record, the separately authored
+row and metadata results, and the production subscriber and settled
+getter. ORC-006 and ORC-013 use the five failures under mutation and
+the plain-delete controls. ORC-010 retains the fixture's cleanup and
+original comparison on failure. ORC-012 binds this record to the CI
+head. ORC-014 is bounded by the receiving paths above. This edit keeps the
+existing enumerated registration and adds no unit test (ORC-016).
+ORC-004, ORC-007 and ORC-015 do not apply to this finite enumeration.
+The edit adds no model state or model-only terms (ORC-008–009). No
+shared-fault hypothesis requires a second formulation (ORC-011).

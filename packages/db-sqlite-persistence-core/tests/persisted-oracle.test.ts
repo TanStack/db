@@ -3071,19 +3071,25 @@ describe(`persistedCollectionOptions`, () => {
   // retired demand, each publish the peer's durable result for the seed key
   // as for any public row. The filtered case makes the durable row leave the
   // predicate. The ordinary row beside it proves the notice was processed.
-  // The model is the authored durable snapshot; public rows, the seed key's
-  // metadata, and change keys are checked after the targeted commit
-  // publishes.
+  // The authored durable snapshot supplies the expected public rows. The
+  // peer's explicit metadata edit follows its row writes. A set after a
+  // delete supplies run-only metadata for that missing key (decision 16).
+  // Exiting a filter changes row visibility. The named metadata still
+  // reaches the sync source. A plain row deletion clears earlier metadata.
+  // Check the source getter at publication and after the notice settles.
   const targetedSeedReplacements = (
     [`active demand`, `active filter`, `retired demand`] as const
   ).flatMap((route) =>
     ([`replacement`, `partial update`, `deletion`] as const).flatMap(
-      (mutation) =>
-        ([`set`, `delete`] as const).map((metadataAction) => ({
+      (mutation) => {
+        const actions = [`set`, `delete`] as Array<`set` | `delete` | `omit`>
+        if (mutation === `deletion`) actions.push(`omit`)
+        return actions.map((metadataAction) => ({
           route,
           mutation,
           metadataAction,
-        })),
+        }))
+      },
     ),
   )
 
@@ -3145,6 +3151,15 @@ describe(`persistedCollectionOptions`, () => {
               title:
                 route === `active filter` ? `Other` : `Still older durable`,
             }
+    const peerMetadata = { owner: `peer` }
+    const expectedMetadata = metadataAction === `set` ? peerMetadata : undefined
+    const rowMetadataMutations: PersistedTx[`rowMetadataMutations`] =
+      metadataAction === `set`
+        ? [{ type: `set`, key: seed.id, value: peerMetadata }]
+        : metadataAction === `delete`
+          ? [{ type: `delete`, key: seed.id }]
+          : []
+
     const adapter = createRecordingAdapter([ordinary, storedSeed])
     adapter.rowMetadata.set(seed.id, { owner: `older durable` })
     if (route === `active filter`) {
@@ -3196,6 +3211,7 @@ describe(`persistedCollectionOptions`, () => {
     const publishedKeys: Array<string> = []
     const publishedOrdinaryValues: Array<Todo> = []
     const publishedSnapshots: Array<Map<string, Todo>> = []
+    const publishedMetadata: Array<unknown> = []
     const publicRows = () =>
       new Map(
         Array.from(collection.values(), (row) => [
@@ -3228,6 +3244,9 @@ describe(`persistedCollectionOptions`, () => {
               ]),
             ),
           )
+          publishedMetadata.push(
+            structuredClone(sourceParams.metadata?.row.get(seed.id)),
+          )
           publishedKeys.push(...batch.map((change) => String(change.key)))
           for (const change of batch) {
             if (change.key === ordinary.id && change.type !== `delete`)
@@ -3254,15 +3273,7 @@ describe(`persistedCollectionOptions`, () => {
             },
             seedMutation,
           ],
-          rowMetadataMutations: [
-            metadataAction === `set`
-              ? {
-                  type: `set`,
-                  key: seed.id,
-                  value: { owner: `peer durable` },
-                }
-              : { type: `delete`, key: seed.id },
-          ],
+          rowMetadataMutations,
         },
       )
       const authoredDurable = new Map<string, Todo>([
@@ -3287,15 +3298,7 @@ describe(`persistedCollectionOptions`, () => {
               : [{ key: seed.id, value: seedMutation.value }]),
           ],
           deletedKeys: seedMutation.type === `delete` ? [seed.id] : [],
-          rowMetadataMutations: [
-            metadataAction === `set`
-              ? {
-                  type: `set`,
-                  key: seed.id,
-                  value: { owner: `peer durable` },
-                }
-              : { type: `delete`, key: seed.id },
-          ],
+          rowMetadataMutations,
         },
         undefined,
         collectionId,
@@ -3315,14 +3318,13 @@ describe(`persistedCollectionOptions`, () => {
               route === `active demand`,
             )
       expectExactSnapshot(publicRows(), expected)
-      // Row metadata lives with a public row, so a seed key that the peer
-      // deleted or moved out of demand keeps none.
-      oracleAssertion('existing comparison at 3141', () =>
+      oracleAssertion('metadata after targeted notice settles', () =>
         expect(sourceParams.metadata?.row.get(seed.id)).toEqual(
-          metadataAction === `set` && expected.has(seed.id)
-            ? { owner: `peer durable` }
-            : undefined,
+          expectedMetadata,
         ),
+      )
+      oracleAssertion('metadata at targeted notice publication', () =>
+        expect(publishedMetadata).toEqual([expectedMetadata]),
       )
       oracleAssertion('existing comparison at 3146', () =>
         expect(publishedSnapshots).toHaveLength(1),
@@ -3351,8 +3353,8 @@ describe(`persistedCollectionOptions`, () => {
   oracleProperty({
     id: `persistence.targeted-seed-replacement`,
     law: {
-      statement: `A peer's targeted replacement, partial update, or deletion replaces a hydrated seed and its metadata within active demand, an active filter, or retired demand, as the targeted snapshot model predicts.`,
-      authority: `RFC #1659, the public persistence and sync contracts, and the law stated beside this test.`,
+      statement: `A targeted peer write replaces a hydrated seed within active or retired demand. An explicit metadata edit reaches the receiving source in the same publication, including when the row leaves demand or the peer deletes it before setting metadata. A plain row deletion clears earlier metadata.`,
+      authority: `Sync metadata session decisions D11 (named writes) and D16 (run-only metadata), and the Collection subscription contract.`,
       limits: `The enumerated route, mutation, and metadata-action cells over the recording adapter.`,
     },
     owns: [

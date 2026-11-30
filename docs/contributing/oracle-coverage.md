@@ -5638,7 +5638,11 @@ reset notices, crossed with seeds, the cached row, nesting, and holds. A reload
 that a notice causes is a storage read: its truncate replaces rows without
 truncating source authority or row metadata, an unchanged row keeps its status,
 and a seed's metadata survives a reload after a named notice (decisions 9, 11,
-and 15 to 18). A reset is a source truncate, and every later notice in its term
+and 15 to 18). The persisted oracle's targeted seed replacement matrix
+observes explicit metadata edits through the source getter at row publication
+and settlement. It distinguishes a plain row deletion from a delete followed
+by a metadata set, and covers a row leaving an active filter.
+A reset is a source truncate, and every later notice in its term
 reloads storage; on demand the reset keeps the seeds this tab holds (decisions
 19 and 20). After settlement the stored rows must equal the model's, which a
 restart would read. `persisted-peers-full` repeats the production path under
