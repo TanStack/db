@@ -212,6 +212,7 @@ const reloadDemandStates = [`active`, `retired`] as const
 const reloadRowStates = [`unchanged row`, `changed row`] as const
 const reloadNotices = [
   `unknown`,
+  `unknown metadata clear`,
   `named`,
   `replayed row`,
   `replayed metadata`,
@@ -268,6 +269,7 @@ const reloadAuthorityLaw = `a reload establishes authority separately for each o
  * insert that clears its metadata. A changed row takes neither of those
  * effects. In both paths, changed metadata survives the next hydration seed,
  * including a seed that arrives after acceptance and before publication.
+ * A changed clear has the same authority as a changed value.
  * A named row write establishes row authority even when its value is unchanged.
  * Losing the notice does not change that rule when replay names the write.
  * A metadata-only delta writes the named row and collection metadata.
@@ -350,7 +352,8 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
     const written = notice === `named` || notice === `replayed row` || changed
     const held = followup === `late seed while the reload is held`
     const rowAfterReload = changed ? { id: 1, v: { peer: value } } : cachedRow
-    const peerMetadata = { peer: value }
+    const peerMetadata =
+      notice === `unknown metadata clear` ? absentMarker : { peer: value }
     const collectionMetadata =
       notice === `replayed metadata` ? { peer: value } : absentMarker
     const clears = !written && followup === `source insert`
@@ -378,6 +381,8 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
   driver: async (history, observe) => {
     const { demand, notice, row, followup, value } = history
     const held = followup === `late seed while the reload is held`
+    const clear = notice === `unknown metadata clear`
+    const unnamed = notice === `unknown` || clear
     const replayed = notice.startsWith(`replayed`)
     const metadataOnly = notice === `replayed metadata`
     const unseenRow = notice === `named metadata after an unknown reload`
@@ -397,7 +402,7 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
       }
     }
     try {
-      if (notice !== `unknown`) {
+      if (!unnamed) {
         // Establish the peer's stream position before its named write to the
         // test row, so that write is not recovered as unknown authorship.
         await driver.writeThroughPeerCoordinator({
@@ -425,7 +430,7 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
         driver.seed!(2, { id: 2, v: `retained seed` }, undefined)
         driver.hold(false, false)
       }
-      if (notice !== `unknown`) {
+      if (!unnamed) {
         // Supply an actual row operation. An equal source re-insert can
         // persist metadata alone, which would not name a row write.
         await driver.writeThroughPeerCoordinator(
@@ -471,7 +476,7 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
           1,
           `reload`,
           published,
-          { peer: value },
+          clear ? undefined : { peer: value },
           false,
           false,
         )

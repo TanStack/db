@@ -682,7 +682,14 @@ the receiving source getter while SQLite and replay still hold the value.
 
 The same seed passed 225 core checks, 836 SQLite recovery, replacement and
 source-order checks, and 139 selected validation and reload checks.
-The real Chromium OPFS reload witness passed on a separate run.
+The real Chromium OPFS reload witness and all 30 Chromium Query receiving
+checks passed on separate runs.
+
+The native reload property also constructs a durable metadata clear with
+active and retired demand, unchanged and changed rows, and the same three
+follow-up actions. All 174 checks passed at the same seed. Skipping the
+stored clear broke the source getter or the later seed comparison in both
+demand paths.
 
 The recovery method uses a bare return when interrupted and returns `true`
 on success. Its caller already tests whether the result is truthy. The
