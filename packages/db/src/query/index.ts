@@ -2,7 +2,7 @@
 
 import { BaseQueryBuilder as InternalQueryBuilder } from './builder/index.js'
 import { registerAllFuncEvaluators } from './compiler/func-evaluators.js'
-import type { Context, Query as QueryConstructor } from './builder/index.js'
+import type { Context } from './builder/index.js'
 
 // The public builder constructor accepts raw plans. Internal builders attach
 // evaluator implementations as they author expressions.
@@ -16,10 +16,9 @@ export const BaseQueryBuilder: typeof InternalQueryBuilder =
       return Reflect.construct(target, args, newTarget)
     },
   })
-export const Query: typeof QueryConstructor = BaseQueryBuilder
-
 // Query builder exports
 export {
+  Query,
   type InitialQueryBuilder,
   type QueryBuilder,
   type Context,
