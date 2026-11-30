@@ -164,6 +164,12 @@ supabaseCollectionOptions({
 
 The `onInsert`, `onUpdate`, and `onDelete` handlers are provided by the adapter and write through PostgREST; they are not configurable.
 
+Use one active collection per table name on each `QueryClient`. The table
+name identifies cached queries on that client. After a collection completes
+cleanup, a replacement can use the same table name. Its own Supabase client
+and Realtime options govern the new subscription. Use separate QueryClients
+when connecting to projects with overlapping table names.
+
 ## How Sync Works
 
 Supabase collections are built on top of [Query Collection](./query-collection.md). Each live query is translated into PostgREST requests, the results are cached with TanStack Query, and Realtime events are merged into the same collection.
@@ -184,7 +190,7 @@ Most query operations are translated to PostgREST filters and run server-side. A
 | `AND` (multiple conditions or chained `.where`)                                       | Translated to PostgREST filter syntax. A conjunct that cannot be pushed is dropped on its own; the request returns a superset and the client re-filters it.                                                                                               |
 | `OR` and nested `AND`/`OR`                                                            | Translated to PostgREST's `or=(…)` syntax. All-or-nothing: if any branch cannot be pushed the whole `or` is dropped, because dropping one branch would narrow the result and lose matching rows.                                                          |
 | `ORDER BY` (on source columns)                                                        | Translated to PostgREST ordering.                                                                                                                                                                                                                         |
-| `LIMIT`                                                                               | Translated to PostgREST limiting.                                                                                                                                                                                                                         |
+| `LIMIT`                                                                               | Pushed when PostgREST can apply the filter and ordering for the window.                                                                                                                                                                                                                         |
 | `JOIN`                                                                                | Each table is fetched separately. The join key is pushed as an `in` filter on the second query.                                                                                                                                                          |
 
 `like` and `ilike` use TanStack's SQL wildcards: `%` matches any sequence and `_` matches one character (for example, `ilike(user.name, '%alice%')`). Patterns containing a literal `*` are evaluated client-side because PostgREST interprets `*` as a wildcard. Filter values containing commas, parentheses, quotes, or backslashes are escaped automatically.
@@ -198,6 +204,13 @@ These operations fetch the required rows and process them in memory:
 - `GROUP BY` and `HAVING`
 - `DISTINCT`
 - `ORDER BY` on computed fields
+- Filters and ordering that use columns configured with `parse`
+- Range predicates with string operands (`gt`, `gte`, `lt`, `lte`) in Collection reads. TanStack DB compares strings lexically, and PostgreSQL uses the column's collation.
+
+When a window needs local filtering or ordering, the adapter pages through
+the provider rows needed to compute it. The Collection applies the window
+after evaluating the local expressions. Bounded requests keep intersecting
+`inArray` conditions even when a long request is split into chunks.
 
 ### Row cap and pagination
 
@@ -229,7 +242,13 @@ const todosCollection = createCollection(
 
 Row Level Security applies to Realtime, so clients only receive changes they are allowed to read. If the Supabase client has no `channel` method, `realtime` is a no-op.
 
+With `realtimeUseFilter: true`, a query that compares a parsed column or uses a
+string range makes the adapter subscribe to all table changes the client can
+read. The live query evaluates its predicate on the Collection's values.
+
 Known limitation: the initial fetch does not wait for the Realtime channel to finish subscribing. A row written in the window between the fetch and the subscription going live can be missed by both.
+
+Known limitation: when the Realtime socket drops, realtime-js rejoins the channel on its own, and the collection keeps its rows and subscription across the outage. Changes committed while the socket was down are not replayed, and the rejoin does not refetch. Call `collection.reload()` or invalidate the collection's queries if an outage can hide changes you need.
 
 ## Mutations and Optimistic Updates
 
@@ -316,7 +335,7 @@ When the query only computes `count`, `sum`, or `avg`, the server computes it in
 - the source is a Supabase collection, or a subquery that only filters one
 - the `select` holds only `count`, `sum`, or `avg` of a single plain column
 - a `sum` or `avg` is not over a column read through `parse`
-- every `WHERE` expression can be pushed to PostgREST
+- every `WHERE` expression can be pushed to PostgREST, and none reads a column through `parse` (PostgREST would compare the stored value, not the parsed one)
 - the query has no `groupBy`, `having`, join, `orderBy`, `limit`, `offset`, `distinct`, or functional clause
 
 This path needs PostgREST aggregate functions, which are off by default. Enable them once per project:
