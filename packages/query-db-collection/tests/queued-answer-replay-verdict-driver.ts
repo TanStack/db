@@ -150,7 +150,11 @@ export async function driveReplayVerdict(
           ),
         })),
   })
-  const live = createCollection(liveOptions)
+  const live = createCollection<
+    Result,
+    string | number,
+    typeof liveOptions.utils
+  >(liveOptions)
   const builder = getBuilderFromConfig(liveOptions)!
   registerCollectionBuilder(live, builder)
   const priorError = new Error('earlier alias replay failed')
