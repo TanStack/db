@@ -1,0 +1,6 @@
+---
+'@tanstack/db': patch
+'@tanstack/db-ivm': patch
+---
+
+Let queued backend answers settle during live-query reloads. Keep the root and affected Collection facades on the previous snapshot until their rows and indexes can publish together, then settle the applied receipt.
