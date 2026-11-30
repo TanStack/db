@@ -170,6 +170,17 @@ const createSupabaseConfig = <TSchema extends StandardSchemaV1>(
         const run: RealtimeSyncRun = {
           collection: params.collection,
           conversions,
+          // A retried outage shows nothing before the first ready (RETRY-1).
+          health: {
+            reportError: (error) => {
+              if (params.collection.status === 'ready')
+                params.reportError(error)
+            },
+            reportHealthy: (error) => {
+              if (params.collection.status === 'ready')
+                params.reportHealthy(error)
+            },
+          },
           realtimeUseFilter,
           rejectedFilterKeys: new Set(),
           observers: new Map(),

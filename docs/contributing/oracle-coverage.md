@@ -8627,18 +8627,34 @@ left a channel open at the error checkpoint (LIFE-10). The
 reproduces this with a joined channel and a real PostgREST error. The
 controlled cases include a channel still joining when the read fails. The
 comparison rejects a late-close mutant that releases an already retired
-channel twice. The Supabase driver also declares `transport-reconnect`
-(RECON-1). realtime-js reports a lost socket to the channel's subscribe
-callback as `CHANNEL_ERROR`, keeps the channel's bindings, and reports
-`SUBSCRIBED` again after the rejoin; the controlled channel reports the same
-pair, including before the first join reports `SUBSCRIBED`. Status, rows,
-and health stay unchanged across the pair, and later deliveries still apply.
-Each campaign's constructed `reconnect` history reaches the state five
-times, and seed 2118 reaches it in 11 generated Node histories. Both hosts
-pass. Changes committed while the socket is down are not replayed by
-Realtime, and a rejoin owes no refetch (maintainer decision, 2026-11-30:
-known limitation, documented in the Supabase collection guide beside the
-fetch-to-subscribe window). These receivers exercise eager
+channel twice. The Supabase driver declares `retry-policy` with
+`retryReportAfter: 1` (HEALTH-1, HEALTH-2, RETRY-1; maintainer decision,
+2026-11-30: follow the pattern of the retrying adapters). realtime-js
+reports a lost socket or a failed rejoin to the joined channel's subscribe
+callback as `CHANNEL_ERROR` with its error, keeps the channel's bindings,
+and reports `SUBSCRIBED` again after the rejoin; the controlled channel
+reports the same, and a delivery first reports the rejoin, as realtime-js
+rejoins before it can deliver. On unchanged production, 84 units failed
+HEALTH-1: the outage never reached the health tree. The adapter now reports
+each error of a joined channel to the sync run's health while the Collection
+is ready and clears them all on the rejoin; before ready it reports nothing,
+as core requires. A failed filtered join and a pending replacement's error
+are not outages: they fall back as before. The controlled channel joins at
+subscribe time, as the join and the first read race in production, so a
+failure before ready reaches a joined channel. Each campaign's constructed
+transient-failure histories reach the reported state five times, and the
+fixed generated run reaches it 25 times. Both hosts pass. Three mutants
+fail: an adapter that never reports fails HEALTH-1 in 84 units; one that
+never clears on the rejoin fails HEALTH-2 in 64; one that reports before
+ready throws core's readiness assertion in 9. A first version that reported
+only the first error of an outage failed two units whose outage began
+before ready and continued after it. The earlier
+`transport-reconnect` declaration is withdrawn: for Supabase a socket loss
+and a retried attempt are the same `CHANNEL_ERROR`, and RECON-1 would have
+required the outage to stay out of health. Changes committed while the
+socket is down are not replayed by Realtime, and a rejoin owes no refetch
+(maintainer decision, 2026-11-30: known limitation, documented in the
+Supabase collection guide beside the fetch-to-subscribe window). These receivers exercise eager
 sync with one Collection and one QueryClient, without transaction evidence,
 concurrent collection ownership, persistence, or a listen-before-fetch
 guarantee.

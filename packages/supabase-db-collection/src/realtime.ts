@@ -81,6 +81,12 @@ const ignoreCancelledWrite = (error: unknown) => {
  * one `filter` entry per active query, each a comma-joined Realtime condition
  * list. No entries means a catch-all subscription to every change on the table.
  */
+/** The sync run's health reports for a joined channel's outages. */
+export interface ChannelHealth {
+  reportError: (error: unknown) => void
+  reportHealthy: (error: unknown) => void
+}
+
 export const attachSupabaseListeners = <
   T extends Record<string, any>,
   TKey extends string | number,
@@ -91,6 +97,7 @@ export const attachSupabaseListeners = <
   collection: Collection<T, TKey>,
   filters: URLSearchParams = new URLSearchParams(),
   conversions: ColumnConversions = {},
+  health?: ChannelHealth,
 ): RealtimeSubscription => {
   const channel = supabase.channel(topic)
 
@@ -166,7 +173,24 @@ export const attachSupabaseListeners = <
     resolveOutcome = resolve
   })
 
-  channel.subscribe((status) => {
+  // After the join, realtime-js keeps the channel and rejoins it on its own
+  // when the socket drops or a rejoin fails; each failure reaches this callback
+  // as CHANNEL_ERROR and the rejoin as SUBSCRIBED again. The outage is reported
+  // to the sync run's health while it lasts (HEALTH-1, HEALTH-2).
+  let joined = false
+  const outage = new Set<unknown>()
+  channel.subscribe((status, error) => {
+    if (joined) {
+      if (status === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR) {
+        const cause: unknown = error ?? new Error(`Realtime channel error`)
+        outage.add(cause)
+        health?.reportError(cause)
+      } else if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
+        for (const cause of outage) health?.reportHealthy(cause)
+        outage.clear()
+      }
+      return
+    }
     // SUBSCRIBED means the join succeeded. CHANNEL_ERROR is how the server
     // rejects a subscription — typically a filter it cannot evaluate — but it is
     // also emitted for a transient transport failure, so the caller tells the
@@ -178,6 +202,7 @@ export const attachSupabaseListeners = <
       status === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR ||
       status === REALTIME_SUBSCRIBE_STATES.CLOSED
     ) {
+      joined = status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED
       resolveOutcome(status)
     }
   })
@@ -194,6 +219,8 @@ export interface RealtimeSyncRun {
   observers: Map<object, LoadSubsetOptions['where']>
   /** Converts Realtime payload rows to the rows the collection holds. */
   conversions: ColumnConversions
+  /** Reports a joined channel's outages to the sync run's health. */
+  health: ChannelHealth
   /** The joined channel currently delivering changes, when there is one. */
   realtimeChannel?: ReturnType<SupabaseClient['channel']>
   /** Serialized set of Realtime filters the current channel was subscribed with */
@@ -289,6 +316,7 @@ function subscribeToChanges(
     entry.collection,
     filters,
     entry.conversions,
+    entry.health,
   )
 
   entry.realtimePendingChannel = subscription.channel

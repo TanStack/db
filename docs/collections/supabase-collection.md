@@ -248,7 +248,7 @@ read. The live query evaluates its predicate on the Collection's values.
 
 Known limitation: the initial fetch does not wait for the Realtime channel to finish subscribing. A row written in the window between the fetch and the subscription going live can be missed by both.
 
-Known limitation: when the Realtime socket drops, realtime-js rejoins the channel on its own, and the collection keeps its rows and subscription across the outage. Changes committed while the socket was down are not replayed, and the rejoin does not refetch. Call `collection.reload()` or invalidate the collection's queries if an outage can hide changes you need.
+When the Realtime socket drops, realtime-js rejoins the channel on its own, and the collection keeps its rows and subscription across the outage. While the outage lasts, the collection reports the channel error in its [health tree](../guides/error-handling.md#sync-errors-the-health-tree) and clears it when the channel rejoins. Changes committed while the socket was down are not replayed, and the rejoin does not refetch. Call `collection.reload()` or invalidate the collection's queries if an outage can hide changes you need.
 
 ## Mutations and Optimistic Updates
 

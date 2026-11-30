@@ -28,7 +28,7 @@ export function makeChannel() {
     registration: Registration
     callback: (payload: unknown) => void
   }> = []
-  let status: ((state: string) => void) | undefined
+  let status: ((state: string, error?: Error) => void) | undefined
   return {
     on(
       _type: string,
@@ -38,12 +38,12 @@ export function makeChannel() {
       listeners.push({ registration: { ...registration }, callback })
       return this
     },
-    subscribe(callback: (state: string) => void) {
+    subscribe(callback: (state: string, error?: Error) => void) {
       status = callback
       return this
     },
-    report(state: string) {
-      status?.(state)
+    report(state: string, error?: Error) {
+      status?.(state, error)
     },
     registrations: () => listeners.map(({ registration }) => registration),
     deliver(event: Event, payload: unknown) {
@@ -66,16 +66,21 @@ let nextClient = 0
 
 export const supabaseEagerDriver: EagerLiveSourceDriver = {
   adapter: `Supabase`,
-  // RECON-1: realtime-js reports a lost socket to the channel's subscribe
-  // callback as `CHANNEL_ERROR`, keeps the channel's bindings, and rejoins when
-  // the socket returns, reporting `SUBSCRIBED` again. The adapter must keep
-  // its channel and rows across that pair, so later deliveries still apply.
-  capabilities: new Set([`transport-reconnect`]),
+  // HEALTH-1, HEALTH-2, RETRY-1: realtime-js reports a lost socket or a failed
+  // rejoin to the joined channel's subscribe callback as `CHANNEL_ERROR` with
+  // its error, keeps the channel's bindings, and reports `SUBSCRIBED` again
+  // when it rejoins. Each error is one retried attempt; the adapter reports
+  // it after ready and keeps rows and channel. The rejoin precedes the next
+  // delivery, so a delivery clears the reported outage.
+  capabilities: new Set([`retry-policy`]),
+  retryReportAfter: 1,
+  transientVariants: [`channel error`],
   changeCommits: `per-change`,
   valueKinds: jsonValueKinds,
   matchesFailure: (reported, failure) =>
     reported instanceof Error &&
-    reported.message === `conformance provider failure ${failure}`,
+    /^conformance (?:provider|transient) failure \d+$/.test(reported.message) &&
+    reported.message.endsWith(` ${failure}`),
   // Query Collection's public failure path also emits this diagnostic.
   declaredDiagnostic: (level, [message, error]) =>
     level === `error` &&
@@ -96,6 +101,8 @@ export function createSupabaseEagerFixture(
     channel: ReturnType<typeof makeChannel>
     releases: number
   }> = []
+  // Whether the socket is down: the next delivery first reports the rejoin.
+  let errored = false
   let respond: ((response: Response) => void) | undefined
   const supabase = createClient(`http://localhost:54321`, `test-key`, {
     auth: {
@@ -121,6 +128,9 @@ export function createSupabaseEagerFixture(
   supabase.channel = (() => {
     const channel = makeChannel()
     channels.push({ channel, releases: 0 })
+    // The join and the first read race in production; here the join wins,
+    // so a failure before ready reaches a joined channel (RETRY-1).
+    queueMicrotask(() => channel.report(`SUBSCRIBED`))
     return channel
   }) as unknown as typeof supabase.channel
   supabase.removeChannel = ((channel: unknown) => {
@@ -159,31 +169,27 @@ export function createSupabaseEagerFixture(
     }),
     provider: {
       releases: () => channels.map(({ releases }) => releases),
-      deliverSnapshot: (rows) => {
-        for (const { channel, releases } of channels)
-          if (releases === 0) channel.report(`SUBSCRIBED`)
-        return deliver(
+      deliverSnapshot: (rows) =>
+        deliver(
           Response.json(rows.map(toSqlRow), {
             headers: { 'content-range': `*/${rows.length}` },
           }),
-        )
-      },
+        ),
       fail: (error) =>
         deliver(Response.json({ message: error.message }, { status: 400 })),
-      // The transport pair reports what realtime-js reports to the open
-      // channels: the socket loss as `CHANNEL_ERROR`, the rejoin as
-      // `SUBSCRIBED`. Bindings stay attached, as realtime-js keeps them.
-      disconnect: () => {
+      // A failed attempt is what realtime-js reports to the open channels on
+      // a socket loss or failed rejoin: `CHANNEL_ERROR` with the error.
+      // Bindings stay attached, as realtime-js keeps them.
+      transientFailure: (error) => {
+        errored = true
         for (const { channel, releases } of channels)
-          if (releases === 0) channel.report(`CHANNEL_ERROR`)
-      },
-      reconnect: () => {
-        for (const { channel, releases } of channels)
-          if (releases === 0) channel.report(`SUBSCRIBED`)
+          if (releases === 0) channel.report(`CHANNEL_ERROR`, error)
       },
       deliverChanges(changes) {
         for (const { channel, releases } of channels) {
           if (releases !== 0) continue
+          // realtime-js rejoins before it can deliver again.
+          if (errored) channel.report(`SUBSCRIBED`)
           for (const change of changes) {
             const event = change.type === `delete` ? `DELETE` : `INSERT`
             const payload =
@@ -193,6 +199,7 @@ export function createSupabaseEagerFixture(
             channel.deliver(event, payload)
           }
         }
+        errored = false
       },
     },
     dispose: () => queryClient.clear(),
