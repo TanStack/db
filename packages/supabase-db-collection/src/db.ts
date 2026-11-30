@@ -74,15 +74,17 @@ const supabaseCollection = Symbol(`supabaseCollection`)
 
 /**
  * The columns a collection created by this package reads through `parse`, or
- * `null` for any other collection, which has no Supabase table behind it.
+ * nothing for any other collection, which has no Supabase table behind it.
  */
-export function parsedColumns(collection: CollectionImpl): Set<string> | null {
+export function parsedColumns(
+  collection: CollectionImpl,
+): Set<string> | undefined {
   const parse = (
     collection.config as {
       [supabaseCollection]?: ColumnConversions[`parse`]
     }
   )[supabaseCollection]
-  return parse ? new Set(Object.keys(parse)) : null
+  return parse && new Set(Object.keys(parse))
 }
 
 const createSupabaseConfig = <TSchema extends StandardSchemaV1>(

@@ -1,4 +1,4 @@
-import config from './vite.config.ts'
+import config from './vite.config'
 
 export default {
   ...config,

@@ -237,7 +237,7 @@ registerRealtimeFilterHandoff({
         released: [...released],
         distinctTableTopics:
           topics.every((topic) =>
-            topic.startsWith(`supabase-tanstack-db:users:`),
+            String(topic).startsWith(`supabase-tanstack-db:users:`),
           ) && new Set(topics).size === topics.length,
       }
     }

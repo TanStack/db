@@ -8883,6 +8883,38 @@ Realtime INSERT and UPDATE listener that writes only rows the Collection
 already holds, which drops the committed insert after the rollback; and a
 delete handler that treats the failed request as a confirmed delete. Retries
 after a lost response are outside these histories.
+The shared `experimental_queryOnce` grammar had generated no filter: its
+outer and subquery filters used `fc.option(filter, { freq: 1 })`, and
+fast-check builds the nil case with probability 1 / freq, so every generated
+history had `where` and `sourceWhere` undefined and the filter states were
+reached only through constructed builders. With `freq: 3`, generated
+histories carry filters, and dropping the outer `where` from the server
+request (`query-once.ts:M17`), which the seed-2413 sweep had not
+distinguished, fails 12 units. A null test on a parsed column then took the
+client route where the model predicted the server; the model now follows the
+documented rule that any filter reading a parsed column stays in TanStack DB.
+The grammar also gained an empty select, a plain column beside the
+aggregates, an ordered window on the subquery source, and an aggregate
+aliased `rows`, each a declared state with generated reach (7, 19, 18, and
+19 histories on the fixed seed). The seed-2413 sweep of `query-once.ts` and
+`realtime.ts` went from 239 mutants with 212 killed and 27 gaps to 223
+mutants with 213 killed and 10 gaps; the mutant count fell because the dead
+empty-array clause branch, the `null` returns, the `stripAlias` option of the
+pushability check, and the guard on the aggregate response row were removed.
+A later `count(row)` state, the whole row as the aggregate argument, takes
+the client route and kills the mutant on the argument's path length; the
+guard for an aggregate with no argument is removed, since every aggregate
+function takes one. The remaining gaps: the wrapped `{ expression,
+residual }` where form never reaches `experimental_queryOnce`, because the
+builder emits it only while rewriting a correlated include's child query;
+the explicit `method: 'GET'`, which the request builder also defaults to;
+and the Realtime change filter written as an explicitly undefined field,
+which JSON omits. The refactored local-stack receivers ran here against a
+Supabase stack started with the CLI (2026-11-30): all 10 e2e files and 293
+tests passed, including the shared server-aggregate oracle and the ordered
+window with the parsed-filter fix. One `realtime.ts` mutant
+reported a setup error in the full sweep because its copied oracle file could
+not resolve a relative import; rerun alone, it is killed.
 Seed 2376 rejects an insert with a changed body and a delete
 addressed to the peer row. The PATCH concurrency oracle also judges both the
 stored and published row after a disjoint update between preload and PATCH. The fixed

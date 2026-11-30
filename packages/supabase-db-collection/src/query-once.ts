@@ -74,7 +74,8 @@ async function executeServerAggregate(
     where: ir.where,
     select,
   })) as Array<Record<string, number | null>>
-  const rows = row?.[rowsAlias] ?? 0
+  // An aggregate select always answers with one row.
+  const rows = row![rowsAlias] ?? 0
   if (rows === 0) return ir.singleResult ? undefined : []
 
   const result: Record<string, number | null> = {}
@@ -117,25 +118,22 @@ const SERVER_AGGREGATES = new Set(['count', 'sum', 'avg'])
 /** Whether every clause the query sets is in `allowed` */
 function setsOnly(query: IR.QueryIR, allowed: Set<string>): boolean {
   return Object.entries(query).every(
-    ([clause, value]) =>
-      allowed.has(clause) ||
-      value === undefined ||
-      (Array.isArray(value) && value.length === 0),
+    ([clause, value]) => allowed.has(clause) || value === undefined,
   )
 }
 
 /**
  * The columns read through `parse` when `from` is a Supabase table, or a
- * subquery that only filters one (its where is pushed down). `null` for any
+ * subquery that only filters one (its where is pushed down). Nothing for any
  * other source: a collection this package did not create has no table.
  */
-function filteredTableParsedColumns(from: IR.From): Set<string> | null {
+function filteredTableParsedColumns(from: IR.From): Set<string> | undefined {
   if (from.type === 'collectionRef') {
     return parsedColumns(from.collection)
   }
   return from.type === 'queryRef' && setsOnly(from.query, FILTER_ONLY_CLAUSES)
     ? filteredTableParsedColumns(from.query.from)
-    : null
+    : undefined
 }
 
 /** The where clauses of the query and of its subquery sources */
@@ -160,7 +158,7 @@ function isPushableFilter(
     return !where.residual && isPushableFilter(where.expression, parsed)
   }
   return (
-    isPushable(where, { stripAlias: true }) &&
+    isPushable(where) &&
     IR.collectPropRefs(where as IR.BasicExpression).every(
       ({ path }) => !parsed.has(path[1]!),
     )
@@ -175,22 +173,26 @@ function isPushableFilter(
 function serverAggregates(
   select: SerializedSelect | undefined,
   parsed: Set<string>,
-): Record<string, ServerAggregate> | null {
+): Record<string, ServerAggregate> | undefined {
   const entries = Object.entries(select ?? {})
-  if (entries.length === 0) return null
+  if (entries.length === 0) return
   const aggregates: Record<string, ServerAggregate> = {}
   for (const [alias, value] of entries) {
-    if (!('type' in value) || value.type !== 'agg') return null
-    const [arg, ...rest] = value.args
+    if (!('type' in value) || value.type !== 'agg') return
+    // Every aggregate function takes an argument.
+    const [arg, ...rest] = value.args as [
+      SerializedExpression,
+      ...Array<SerializedExpression>,
+    ]
     const column =
-      arg?.type === 'ref' && arg.path.length === 2 ? arg.path[1]! : null
+      arg.type === 'ref' && arg.path.length === 2 ? arg.path[1]! : null
     if (
       !SERVER_AGGREGATES.has(value.name) ||
       column === null ||
       rest.length > 0 ||
       (value.name !== 'count' && parsed.has(column))
     ) {
-      return null
+      return
     }
     aggregates[alias] = value
   }
@@ -208,16 +210,13 @@ function serverAggregates(
 function serverAggregateOf(
   ir: IR.QueryIR,
   serialized: SerializedQueryIR,
-): Record<string, ServerAggregate> | null {
+): Record<string, ServerAggregate> | undefined {
   const parsed = filteredTableParsedColumns(ir.from)
-  if (
-    parsed === null ||
-    !setsOnly(ir, SERVER_AGGREGATE_CLAUSES) ||
-    !filtersOf(serialized).every((where) => isPushableFilter(where, parsed))
-  ) {
-    return null
-  }
-  return serverAggregates(serialized.select, parsed)
+  return parsed &&
+    setsOnly(ir, SERVER_AGGREGATE_CLAUSES) &&
+    filtersOf(serialized).every((where) => isPushableFilter(where, parsed))
+    ? serverAggregates(serialized.select, parsed)
+    : undefined
 }
 
 // ── Public API ──────────────────────────────────────────────────────

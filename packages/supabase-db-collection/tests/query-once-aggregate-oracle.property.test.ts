@@ -32,7 +32,7 @@ import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { experimental_queryOnce } from '../src/index'
 import {
   aggregateQuery,
-  aliasOf,
+  aliasesOf,
   buildQuery,
   conversions,
   expectSameOutcome,
@@ -549,7 +549,7 @@ oracleProperty({
       const expected = await settle(() =>
         queryOnce(buildQuery(collection, query)),
       )
-      const aliases = query.aggregates.map(aliasOf)
+      const aliases = aliasesOf(query)
       const project = (outcome: typeof actual): Projected =>
         outcome.ok
           ? { ok: true, value: projectToAliases(outcome.value, aliases) }

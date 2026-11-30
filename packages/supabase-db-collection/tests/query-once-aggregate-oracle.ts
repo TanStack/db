@@ -120,6 +120,8 @@ export interface SeedRow {
 type Aggregate =
   | { fn: `count` | `min` | `max`; column: Column }
   | { fn: `sum` | `avg`; column: `id` | `score` | `amount` }
+  /** `count(row)`: the whole row, not a column, which only TanStack DB counts */
+  | { fn: `count`; column: `*` }
 
 type Filter =
   | { kind: `amount-eq`; value: number }
@@ -132,10 +134,17 @@ type Filter =
   | { kind: `and` | `or`; left: Filter; right: Filter }
 
 export interface AggregateQuery {
+  /** Empty for a select with no aggregate, which is not aggregate-only */
   aggregates: Array<Aggregate>
+  /** A plain column beside the aggregates, which is not aggregate-only */
+  plainField?: Column
+  /** Name the first aggregate `rows`, the alias the server path counts under */
+  rowsAlias?: boolean
   where?: Filter
   /** A filter applied inside a subquery source instead of the outer query */
   sourceWhere?: Filter
+  /** An ordered window on the subquery source: more than a filter */
+  sourceLimit?: number
   limit?: number
   offset?: number
   findOne: boolean
@@ -192,6 +201,10 @@ const aggregate: fc.Arbitrary<Aggregate> = fc.oneof(
       fn: fc.constantFrom(`min` as const, `max` as const),
       column: fc.constantFrom(...ORDERABLE_COLUMNS),
     }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc.constant({ fn: `count`, column: `*` } as const),
   },
 )
 
@@ -262,9 +275,23 @@ const rarely = <T>(arbitrary: fc.Arbitrary<T>) =>
 
 export const aggregateQuery: fc.Arbitrary<AggregateQuery> = fc
   .record({
-    aggregates: fc.array(aggregate, { minLength: 1, maxLength: 3 }),
-    where: fc.option(filter, { nil: undefined, freq: 1 }),
-    sourceWhere: fc.option(filter, { nil: undefined, freq: 1 }),
+    // Rarely empty: a select with no aggregate is not aggregate-only.
+    aggregates: fc.oneof(
+      {
+        weight: 9,
+        arbitrary: fc.array(aggregate, { minLength: 1, maxLength: 3 }),
+      },
+      { weight: 1, arbitrary: fc.constant([] as Array<Aggregate>) },
+    ),
+    plainField: rarely(fc.constantFrom(...COLUMNS)),
+    rowsAlias: fc.oneof(
+      { weight: 3, arbitrary: fc.constant(undefined) },
+      { weight: 1, arbitrary: fc.constant(true) },
+    ),
+    // fast-check builds the nil case with probability 1 / freq.
+    where: fc.option(filter, { nil: undefined, freq: 3 }),
+    sourceWhere: fc.option(filter, { nil: undefined, freq: 3 }),
+    sourceLimit: rarely(fc.constantFrom(1, 2)),
     paging: rarely(
       fc.record(
         { limit: fc.constantFrom(0, 1, 5), offset: fc.constantFrom(0, 1) },
@@ -280,12 +307,17 @@ export const aggregateQuery: fc.Arbitrary<AggregateQuery> = fc
         limit,
         offset,
         aggregates,
+        plainField,
+        rowsAlias,
         where: outer,
         sourceWhere,
+        sourceLimit,
         findOne,
       } = query as Omit<AggregateQuery, `limit` | `offset`> & {
         limit?: 0 | 1 | 5
         offset?: 0 | 1
+        rowsAlias?: true
+        sourceLimit?: 1 | 2
       }
       const paging = {
         ...(limit === undefined ? {} : { limit }),
@@ -293,8 +325,11 @@ export const aggregateQuery: fc.Arbitrary<AggregateQuery> = fc
       }
       return {
         aggregates,
+        plainField,
+        rowsAlias,
         where: outer,
         sourceWhere,
+        sourceLimit,
         findOne,
         paging: Object.keys(paging).length === 0 ? undefined : paging,
       }
@@ -312,6 +347,11 @@ const REACH_STATES = [
   `converted-predicate`,
   `limit-or-offset`,
   `unpushable-filter`,
+  `empty-select`,
+  `plain-select-field`,
+  `windowed-source`,
+  `rows-alias`,
+  `whole-row-count`,
 ] as const
 type ReachState = (typeof REACH_STATES)[number]
 
@@ -438,21 +478,37 @@ function filteredRows(
   collection: RowsCollection,
   spec: AggregateQuery,
 ) {
-  const { sourceWhere, where: outerWhere } = spec
-  const source =
-    sourceWhere === undefined
-      ? collection
-      : q
-          .from({ inner: collection })
-          .where(({ inner }) => where(inner as unknown as RowRef, sourceWhere))
+  const { sourceWhere, sourceLimit, where: outerWhere } = spec
+  let source: unknown = collection
+  if (sourceWhere !== undefined || sourceLimit !== undefined) {
+    let inner = q.from({ inner: collection })
+    if (sourceWhere !== undefined)
+      inner = inner.where(({ inner: row }) =>
+        where(row as unknown as RowRef, sourceWhere),
+      )
+    if (sourceLimit !== undefined)
+      inner = inner
+        .orderBy(({ inner: row }) => (row as unknown as RowRef).id)
+        .limit(sourceLimit) as unknown as typeof inner
+    source = inner
+  }
   const query = q.from({ row: source as RowsCollection })
   return outerWhere === undefined
     ? query
     : query.where(({ row }) => where(row as unknown as RowRef, outerWhere))
 }
 
-export const aliasOf = (agg: Aggregate, index: number) =>
-  `${agg.fn}_${agg.column}_${index}`
+export const aliasOf = (spec: AggregateQuery, index: number) => {
+  const agg = spec.aggregates[index]!
+  return spec.rowsAlias && index === 0
+    ? `rows`
+    : `${agg.fn}_${agg.column}_${index}`
+}
+/** Every select alias of a generated query, aggregates then the plain field */
+export const aliasesOf = (spec: AggregateQuery) => [
+  ...spec.aggregates.map((_, index) => aliasOf(spec, index)),
+  ...(spec.plainField === undefined ? [] : [`plain_${spec.plainField}`]),
+]
 
 /**
  * Builds the generated query. Its select holds only aggregates, so both sides
@@ -462,12 +518,24 @@ export function buildQuery(collection: RowsCollection, spec: AggregateQuery) {
   return (q: InitialQueryBuilder) => {
     let selected = filteredRows(q, collection, spec).select(
       ({ row }) =>
-        Object.fromEntries(
-          spec.aggregates.map((agg, index) => [
-            aliasOf(agg, index),
-            AGGREGATES[agg.fn]((row as unknown as RowRef)[agg.column]),
+        Object.fromEntries([
+          ...spec.aggregates.map((agg, index) => [
+            aliasOf(spec, index),
+            AGGREGATES[agg.fn](
+              agg.column === `*`
+                ? (row as never)
+                : (row as unknown as RowRef)[agg.column],
+            ),
           ]),
-        ) as Record<string, ReturnType<typeof count>>,
+          ...(spec.plainField === undefined
+            ? []
+            : [
+                [
+                  `plain_${spec.plainField}`,
+                  (row as unknown as RowRef)[spec.plainField],
+                ],
+              ]),
+        ]) as Record<string, ReturnType<typeof count>>,
     )
     if (spec.limit !== undefined) selected = selected.limit(spec.limit)
     if (spec.offset !== undefined) selected = selected.offset(spec.offset)
@@ -562,6 +630,11 @@ const isPushableFilter = (spec: Filter | undefined): boolean => {
     case `upper`:
     case `amount-eq`:
       return false
+    // Any read of a parsed column stays in TanStack DB, even a null test
+    // that PostgREST would answer the same way (docs: "none reads a column
+    // through parse").
+    case `isNull`:
+      return !CONVERTED_COLUMNS.includes(spec.column)
     case `not`:
       return isPushableFilter(spec.inner)
     case `and`:
@@ -578,9 +651,13 @@ export function expectedRoute(spec: AggregateQuery): Route {
   const serverAggregates = spec.aggregates.every(
     ({ fn, column }) =>
       SERVER_FUNCTIONS.includes(fn) &&
+      column !== `*` &&
       (fn === `count` || !CONVERTED_COLUMNS.includes(column)),
   )
   return serverAggregates &&
+    spec.aggregates.length > 0 &&
+    spec.plainField === undefined &&
+    spec.sourceLimit === undefined &&
     spec.limit === undefined &&
     spec.offset === undefined &&
     isPushableFilter(spec.where) &&
@@ -683,7 +760,7 @@ async function runHistory(
         const expected = await settle(() =>
           queryOnce(buildQuery(reference.collection, spec)),
         )
-        const aliases = spec.aggregates.map(aliasOf)
+        const aliases = aliasesOf(spec)
         // The route is read from the requests the installed client sent: the
         // server path sends exactly one aggregate select and nothing else.
         const aggregateRequests = production.requests.filter(isAggregateSelect)
@@ -707,7 +784,7 @@ async function runHistory(
           filteredRows(q, reference.collection, spec),
         )
         const aggregated = spec.aggregates.map(({ column }) =>
-          matched.map((row) => row[column]),
+          matched.map((row) => (column === `*` ? row : row[column])),
         )
         if (production.requests.some(isAggregateSelect)) {
           observe(`reach`, `server-route` satisfies ReachState)
@@ -725,6 +802,7 @@ async function runHistory(
         if (
           spec.aggregates.some(
             ({ column }, position) =>
+              column !== `*` &&
               CONVERTED_COLUMNS.includes(column) &&
               aggregated[position]!.some((value) => value !== null),
           )
@@ -736,6 +814,16 @@ async function runHistory(
           observe(`reach`, `limit-or-offset` satisfies ReachState)
         if ([spec.where, spec.sourceWhere].some(usesUpper))
           observe(`reach`, `unpushable-filter` satisfies ReachState)
+        if (spec.aggregates.length === 0)
+          observe(`reach`, `empty-select` satisfies ReachState)
+        if (spec.plainField !== undefined)
+          observe(`reach`, `plain-select-field` satisfies ReachState)
+        if (spec.sourceLimit !== undefined)
+          observe(`reach`, `windowed-source` satisfies ReachState)
+        if (spec.rowsAlias && spec.aggregates.length > 0)
+          observe(`reach`, `rows-alias` satisfies ReachState)
+        if (spec.aggregates.some(({ column }) => column === `*`))
+          observe(`reach`, `whole-row-count` satisfies ReachState)
       }
     },
     () => production.collection.cleanup(),
@@ -801,6 +889,21 @@ function buildQueries(generated: History): {
       break
     case `limit-or-offset`:
       query.limit = 1
+      break
+    case `empty-select`:
+      query.aggregates = []
+      break
+    case `plain-select-field`:
+      query.plainField = `label`
+      break
+    case `windowed-source`:
+      query.sourceLimit = 1
+      break
+    case `rows-alias`:
+      query.rowsAlias = true
+      break
+    case `whole-row-count`:
+      query.aggregates = [{ fn: `count`, column: `*` }]
       break
     case `server-route`:
       break
