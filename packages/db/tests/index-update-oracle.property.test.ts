@@ -2681,9 +2681,13 @@ oracleProperty({
   law: {
     statement: sourceComparatorPublicationLaw,
     authority: `Collection.base, the glossary's exposed authoritative base, public snapshot and applied receipt, the ordinary truncate law, and the 2026-11-30 maintainer decision on built-in index registration in the raw truncate callback.`,
-    limits: `Numeric indexes on an ordinary source Collection. Immediate, already-held and truncate writes, both built-in index types before the write or first registered in the raw truncate callback, disjoint update and delete or same-key update, and returning or throwing comparisons. Persistence runs through the direct Collection mutation handler. Raw listeners can also run cleanup or reload before the first index registers.`,
+    limits: `Numeric indexes on an ordinary source Collection. Immediate, already-held and truncate writes, both built-in index types before the write or first registered in the raw truncate callback, disjoint update and delete or same-key update, and returning or throwing comparisons. The raw callback can first register indexes with an optimistic edit, deletion and insertion still visible while their transaction persists. The comparator starts persistence through the direct Collection mutation handler. Raw listeners can also run cleanup or reload before the first index registers.`,
   },
-  owns: [`src/collection/state.ts`, `src/collection/indexes.ts`],
+  owns: [
+    `src/collection/state.ts`,
+    `src/collection/indexes.ts`,
+    `src/collection/sync.ts#CollectionSyncManager.invalidateSyncCallbacks`,
+  ],
   histories: {
     arbitrary: sourceComparatorArbitrary,
     fixedSeeds: [20261130],

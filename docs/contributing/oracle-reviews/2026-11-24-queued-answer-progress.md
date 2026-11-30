@@ -1011,6 +1011,29 @@ accepted replacement according to their existing laws. The final
 selection passed 920 Node checks and 130 Chromium histories. The gap
 CLI rejected all five selected deliberate regressions with zero gaps.
 
+An early optimistic transaction can still be visible when an ordinary
+truncate registers its first built-in index. The source comparator owner
+publishes an edit, deletion and insertion on disjoint keys and leaves the
+transaction persisting through the raw callback. Twelve constructed cases
+cross both built-in index roles, the later comparator mutation and the
+comparison verdict. Each reached five histories in each Node campaign.
+All twelve also passed in Chromium on unchanged production at `e129a9bfc`.
+Returning only the prior authoritative rows kept all 52 earlier scenarios
+green. The new histories rejected that mutation at index registration
+return in both hosts. The wrong order and the wrong exact membership each
+failed independently when supplied alone to the same comparison.
+
+The registration view now ends when the old sync callbacks lose authority.
+Cleanup invokes the retired adapter with that view already closed, and
+reload does the same for its first health callback. Both observations
+failed on `e129a9bfc` in Node and Chromium. The focused repair selection
+passed 782 Node checks and 16 Chromium histories. The raw callback histories
+also compare cleared prior row metadata, private proposed row metadata,
+and intact Collection metadata. Skipping the prior row metadata clear
+passed the earlier comparison and failed all 36 truncate histories in
+both hosts after this addition. The targeted gap CLI rejected both the
+late view retirement and the missing metadata clear.
+
 The facade queue histories now run a healthy child-only write after an
 earlier standalone receipt rejects. They cover immediate, held, optimistic
 and grouped output, plus the same-facade and dependent-root controls. The
@@ -1018,6 +1041,27 @@ failed write keeps its original rejection. The healthy facade can advance
 once its own conditions allow it. An optimistic row moves directly to
 the source row. Node passed 27 focused checks and Chromium passed nine.
 Five deliberate changes each failed their intended comparisons.
+
+An immediately applicable standalone facade can throw before returning an
+applied receipt. That exception left its deltas pending on `e129a9bfc`.
+The new histories compare a healthy suffix, a group that requires the
+failed facade, and a second rejected write followed by a healthy suffix.
+They failed in Node and Chromium before the corresponding repairs. The
+four constructions each reached five histories per Node campaign and
+passed four Chromium witnesses. All 93 adapter and rollback checks passed.
+Four deliberate changes failed the comparisons for retained terminal
+deltas, lost cause, retained repeated deltas, and discarded retryable
+deltas.
+
+The grouped preparation histories distinguish an immediate or held child-only
+failure from a malformed installation. All five generated constructions
+failed on `e129a9bfc` in Node and Chromium. An independent facade could not
+apply on its own queue, a new group could touch the crashed facade, or a later
+accepted root could reenter failed preparation. Each constructed history
+passed five generated runs in each Node campaign after repair. Chromium passed
+15 sampled receiving histories across the five constructions. Retaining the
+failed hold at either terminal boundary and forgetting the failed facade's
+cause each failed the shared comparison.
 
 Real staged facade transactions are row-only writes. Their
 readiness runs after installation. The new histories throw from the first

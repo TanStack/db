@@ -499,5 +499,8 @@
   "hasPendingFacadeWrites": "h4",
   "failSyncBatch": "h5",
   "rowsBeforeRawTruncate": "h6",
-  "truncateReplayStarts": "h7"
+  "truncateReplayStarts": "h7",
+  "invalidateSyncCallbacks": "h8",
+  "discardPendingFacade": "h9",
+  "failFacadeWrite": "ia"
 }

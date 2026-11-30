@@ -180,6 +180,23 @@ export class BucketFacadeAdapter {
     return false
   }
 
+  private failFacadeWrite(write: QueuedFacadeWrite, error: unknown): void {
+    if (this.cleanedUp) return
+    write.failure = { error }
+    this.queuedFacadeWrites.add(write)
+    this.queueResume()
+  }
+
+  /** A terminal failure must not carry the failed bucket into another flush. */
+  private discardPendingFacade({ edgeId, bucketKey }: QueuedFacadeWrite): void {
+    for (const changes of [this.pending.rows, this.pending.activity]) {
+      const buckets = changes.get(edgeId)
+      if (!buckets) continue
+      buckets.delete(bucketKey)
+      if (buckets.size === 0) changes.delete(edgeId)
+    }
+  }
+
   /** Release only older complete child-only output while a root offer waits. */
   publishHeldChildOnlyIfReady(): void {
     const hold = this.held
@@ -476,18 +493,25 @@ export class BucketFacadeAdapter {
     atomic?: true,
     kind: FacadeHold[`kind`] = `child-only`,
   ): PreparedFacadePublication | FacadePublication | undefined {
+    const childOnlyHold =
+      atomic && kind === `child-only` ? this.held : undefined
     for (const write of this.queuedFacadeWrites) {
       if (
         write.failure &&
         this.dependsOnFacadeFailure(write, this.pending, kind)
-      )
+      ) {
+        if (!atomic) this.discardPendingFacade(write)
+        if (childOnlyHold && this.held === childOnlyHold) this.clearHold()
         throw write.failure.error
+      }
     }
     if (!this.hasPendingChanges()) return NO_FACADE_CHANGES
     const snapshot = this.snapshot()
     const publications: Array<PublicationDeferral> = []
     const staged: Array<{
       entry: FacadeEntry
+      edgeId: string
+      bucketKey: string
       write: ReturnType<Collection[`_state`][`stageRelatedSyncApplication`]>
     }> = []
     const newBaselines: Array<FacadeEntry> = []
@@ -511,11 +535,22 @@ export class BucketFacadeAdapter {
       ])
       return this.cleanedUp
     }
-    const refreshWrite = ({ entry, write }: (typeof staged)[number]) => {
+    const refreshWrite = ({
+      entry,
+      edgeId,
+      bucketKey,
+      write,
+    }: (typeof staged)[number]) => {
       try {
         return write.refresh()
       } catch (error) {
         if (this.cleanedUp) return false
+        if (childOnlyHold) {
+          // End this failed publication while preserving the failed facade's
+          // cause for later dependent writes.
+          if (this.held === childOnlyHold) this.clearHold()
+          this.failFacadeWrite({ entry, edgeId, bucketKey }, error)
+        }
         entry.collection._lifecycle.crash(error)
         throw error
       }
@@ -608,13 +643,34 @@ export class BucketFacadeAdapter {
               sync.commit,
               changes.values().next().value!,
             )
-            const participant = { entry, write }
+            const participant = {
+              entry,
+              edgeId: compilation.edgeId,
+              bucketKey,
+              write,
+            }
             staged.push(participant)
             blocked = !refreshWrite(participant)
             if (blocked) break apply
             continue
           }
-          const applied = sync.commit()
+          let applied: ReturnType<FacadeSync[`commit`]>
+          try {
+            applied = sync.commit()
+          } catch (error) {
+            if (
+              !this.cleanedUp &&
+              entry.collection.status === `crashed` &&
+              Object.is(entry.collection._lifecycle.getSyncError(), error)
+            ) {
+              // This sync run cannot apply these deltas. Keep the cause for
+              // dependent output and leave retryable deltas pending.
+              const write = { entry, edgeId: compilation.edgeId, bucketKey }
+              this.discardPendingFacade(write)
+              this.failFacadeWrite(write, error)
+            }
+            throw error
+          }
           if (this.cleanedUp) return NO_FACADE_CHANGES
           if (applied !== true) {
             const write: QueuedFacadeWrite = {
@@ -627,11 +683,7 @@ export class BucketFacadeAdapter {
               () => {
                 if (this.queuedFacadeWrites.delete(write)) this.queueResume()
               },
-              (error: unknown) => {
-                if (this.cleanedUp) return
-                write.failure = { error }
-                this.queueResume()
-              },
+              (error: unknown) => this.failFacadeWrite(write, error),
             )
           }
         }

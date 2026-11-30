@@ -19,17 +19,19 @@ import type { SyncConfig } from '../src/types.js'
  * at each publication. An ordinary truncate still exposes its synchronous
  * clear before comparison and keeps its existing bypass of optimistic holds.
  * During that callback a newly registered built-in index starts with the last
- * published rows, by maintainer decision on 2026-11-30. The raw callback loses
- * this registration view when its sync run ends. Cleanup abandons its applied
+ * published rows, including optimistic state while an earlier transaction
+ * persists, by maintainer decision on 2026-11-30. The raw callback loses this
+ * registration view when its sync run ends. Cleanup abandons its applied
  * receipt, and a reload preserves the accepted replacement.
  */
-export const sourceComparatorPublicationLaw = `An optimistic mutation started by an index comparator takes its original from the public snapshot and publishes against that snapshot. Proposed source rows remain private until their indexes and rows can publish together. A built-in index registered from a raw truncate callback starts with the last published rows while that sync run remains active.`
+export const sourceComparatorPublicationLaw = `An optimistic mutation started by an index comparator takes its original from the public snapshot and publishes against that snapshot. Proposed source rows remain private until their indexes and rows can publish together. A raw truncate callback sees the exposed authoritative base and row metadata cleared, with Collection metadata intact. A built-in index registered there starts with the last published rows while that sync run remains active.`
 
 const schedules = [
   `immediate`,
   `held`,
   `truncate`,
   `truncate with first registration`,
+  `truncate with first registration over optimistic state`,
 ] as const
 const mutations = [
   `update a peer`,
@@ -101,11 +103,20 @@ export interface SourceComparatorHistory {
 type Row = { id: number; value: number; marker: number }
 
 const optimisticValue = -1
+const earlierOptimisticValue = -2
+const earlierOptimismPersists = `earlier optimistic transaction persists before raw truncate`
+const beforeRawClear = `applied metadata before raw truncate`
+const rowMetadata = `prior row metadata`
+const collectionMetadataKey = `source marker`
+const collectionMetadata = `prior collection metadata`
 const optimisticRow = (row: Row, mutation: ComparatorScenario[`mutation`]) => ({
   ...row,
   value: mutation === `update a peer` ? optimisticValue : row.value,
   marker: 1,
 })
+
+const registersFromRawTruncate = (schedule: SourceScenario[`schedule`]) =>
+  schedule.startsWith(`truncate with first registration`)
 
 function inputRows({
   key,
@@ -114,24 +125,46 @@ function inputRows({
 }: SourceComparatorHistory): Array<Row> {
   return Array.from({ length: width }, (_, offset) => ({
     id: key + offset,
-    value:
-      scenario.schedule === `truncate with first registration`
-        ? width - offset - 1
-        : offset,
+    value: registersFromRawTruncate(scenario.schedule)
+      ? width - offset - 1
+      : offset,
     marker: 0,
   }))
+}
+
+// Publish an edit, removal, and insertion on keys disjoint from the mutation
+// that the comparator starts later. The ordinary truncate bypasses their hold.
+function earlierOptimisticChanges(history: SourceComparatorHistory) {
+  if (
+    history.scenario.schedule !==
+    `truncate with first registration over optimistic state`
+  )
+    return
+  const { key, width, next } = history
+  return {
+    edit: { id: key + 2, value: earlierOptimisticValue, marker: 2 },
+    remove: key + 3,
+    insert: { id: key + width + 1, value: next + 1, marker: 2 },
+  }
 }
 
 const rowValues = (row: Row) => [row.id, row.value, row.marker]
 const sortedRows = (rows: Iterable<Row>) =>
   [...rows].sort((left, right) => left.id - right.id).map(rowValues)
-const queriedValues = ({ width, next }: SourceComparatorHistory) => [
-  optimisticValue,
-  ...Array.from({ length: width }, (_, index) => index),
-  next,
-]
+function queriedValues(history: SourceComparatorHistory) {
+  const { width, next } = history
+  const earlier = earlierOptimisticChanges(history)
+  return [
+    optimisticValue,
+    ...Array.from({ length: width }, (_, index) => index),
+    next,
+    ...(earlier ? [earlier.edit.value, earlier.insert.value] : []),
+  ]
+}
 
 const rawClear = `raw truncate callback`
+const reloadAnnouncement = `index registration returns during reload health callback`
+const adapterCleanup = `index registration returns during retired adapter cleanup`
 const afterRetirement = `index registration returns after raw sync run retirement`
 const replacementDecision = `the retired raw replacement settles`
 
@@ -141,9 +174,14 @@ function modelRetiredRawRegistration(
 ): ReadonlyArray<Observation> {
   const cleanedUp = retirement === `cleanup`
   const keys = cleanedUp ? [] : [key + width]
+  const closedRegistration = { base: [], index: [], oldRunMarker: null }
   return [
-    { checkpoint: rawClear, value: [] },
-    { checkpoint: afterRetirement, value: { base: [], index: [] } },
+    { checkpoint: rawClear, value: { base: [], oldRunMarker: key } },
+    ...(cleanedUp
+      ? []
+      : [{ checkpoint: reloadAnnouncement, value: closedRegistration }]),
+    { checkpoint: adapterCleanup, value: closedRegistration },
+    { checkpoint: afterRetirement, value: closedRegistration },
     {
       checkpoint: replacementDecision,
       value: {
@@ -172,8 +210,18 @@ export function modelSourceComparatorPublication(
   const prior = new Map(inputRows(history).map((row) => [row.id, row]))
   const original = prior.get(originalId)!
   const modified = deleting ? null : optimisticRow(original, scenario.mutation)
-  const overlay = (base: ReadonlyMap<number, Row>) => {
+  const earlierChanges = earlierOptimisticChanges(history)
+  const beforeComparator = (base: ReadonlyMap<number, Row>) => {
     const rows = new Map(base)
+    if (earlierChanges) {
+      rows.set(earlierChanges.edit.id, earlierChanges.edit)
+      rows.delete(earlierChanges.remove)
+      rows.set(earlierChanges.insert.id, earlierChanges.insert)
+    }
+    return rows
+  }
+  const overlay = (base: ReadonlyMap<number, Row>) => {
+    const rows = beforeComparator(base)
     if (modified) rows.set(originalId, modified)
     else rows.delete(originalId)
     return rows
@@ -207,6 +255,17 @@ export function modelSourceComparatorPublication(
   const pendingBase = publishedDuringPersistence ? proposal : prior
   const finalBase = failed ? prior : proposal
   return [
+    ...(earlierChanges
+      ? [
+          {
+            checkpoint: earlierOptimismPersists,
+            value: {
+              state: `persisting`,
+              rows: sortedRows(beforeComparator(prior).values()),
+            },
+          },
+        ]
+      : []),
     ...(scenario.schedule === `held`
       ? [
           {
@@ -222,16 +281,25 @@ export function modelSourceComparatorPublication(
     ...(truncating
       ? [
           {
+            checkpoint: beforeRawClear,
+            value: { row: rowMetadata, collection: collectionMetadata },
+          },
+          {
             checkpoint: `raw truncate callback`,
-            value: { base: [], metadata: null },
+            value: {
+              base: [],
+              priorRowMetadata: null,
+              proposedRowMetadata: null,
+              collectionMetadata,
+            },
           },
         ]
       : []),
-    ...(scenario.schedule === `truncate with first registration`
+    ...(registersFromRawTruncate(scenario.schedule)
       ? [
           {
             checkpoint: `indexes return from raw truncate registration`,
-            value: modelIndexes(prior),
+            value: modelIndexes(beforeComparator(prior)),
           },
         ]
       : []),
@@ -284,6 +352,7 @@ async function driveRetiredRawRegistration(
   const { key, width, next } = history
   const finishCleanup = createDeferred<void>()
   let initialRun = true
+  let readDuringAdapterCleanup: (() => void) | undefined
   let sync!: Parameters<SyncConfig<Row, number>[`sync`]>[0]
   const collection = createCollection<Row, number>({
     getKey: (row) => row.id,
@@ -295,10 +364,16 @@ async function driveRetiredRawRegistration(
           sync.begin()
           for (const value of inputRows(history))
             sync.write({ type: `insert`, value })
+          methods.metadata?.collection.set(`run-marker`, key)
           sync.commit()
+          sync.markReady()
+          return () => {
+            readDuringAdapterCleanup?.()
+            if (retirement === `cleanup`) return finishCleanup.promise
+            return undefined
+          }
         }
         sync.markReady()
-        if (retirement === `cleanup`) return () => finishCleanup.promise
         return undefined
       },
     },
@@ -309,15 +384,30 @@ async function driveRetiredRawRegistration(
     let retained: BaseIndex<number> | undefined
     const base = collection.base
     const indexType = index === `BasicIndex` ? BasicIndex : BTreeIndex
+    const priorRun = sync
+    const readBase = () => ({
+      base: [...base.keys()],
+      oldRunMarker: priorRun.metadata?.collection.get(`run-marker`) ?? null,
+    })
+    const register = (checkpoint: string) => {
+      const created = collection.createIndex((row) => row.value, { indexType })
+      const { base: keys, oldRunMarker } = readBase()
+      observe(checkpoint, {
+        base: keys,
+        index: created.takeFromStart(width + 1),
+        oldRunMarker,
+      })
+      return created
+    }
+    readDuringAdapterCleanup = () => register(adapterCleanup)
+    const stopHealth = collection.on(`health:change`, () => {
+      if (collection.health.reloading) register(reloadAnnouncement)
+    })
     const stop = collection.on(`truncate`, () => {
-      observe(rawClear, [...base.keys()])
+      observe(rawClear, readBase())
       ended =
         retirement === `cleanup` ? collection.cleanup() : collection.reload()
-      retained = collection.createIndex((row) => row.value, { indexType })
-      observe(afterRetirement, {
-        base: [...base.keys()],
-        index: retained.takeFromStart(width + 1),
-      })
+      retained = register(afterRetirement)
     })
     try {
       sync.begin()
@@ -343,6 +433,8 @@ async function driveRetiredRawRegistration(
       })
     } finally {
       finishCleanup.resolve()
+      readDuringAdapterCleanup = undefined
+      stopHealth()
       stop()
     }
   })
@@ -359,6 +451,10 @@ export async function driveSourceComparatorPublication(
   const earlierGate = createDeferred<void>()
   const localGate = createDeferred<void>()
   const prior = inputRows(history)
+  const earlierChanges = earlierOptimisticChanges(history)
+  const registerAtTruncate = registersFromRawTruncate(scenario.schedule)
+  const truncating = scenario.schedule.startsWith(`truncate`)
+  const sourceId = sameKey ? key : key + width
   const fault = new Error(`Source index comparison failed`)
   let sync!: Parameters<SyncConfig<Row, number>[`sync`]>[0]
   const collection = createCollection<Row, number>({
@@ -371,6 +467,13 @@ export async function driveSourceComparatorPublication(
         sync = methods
         sync.begin()
         for (const value of prior) sync.write({ type: `insert`, value })
+        if (truncating) {
+          sync.metadata?.row.set(key, rowMetadata)
+          sync.metadata?.collection.set(
+            collectionMetadataKey,
+            collectionMetadata,
+          )
+        }
         sync.commit()
         sync.markReady()
       },
@@ -420,8 +523,7 @@ export async function driveSourceComparatorPublication(
         indexType: CompanionType,
       })
     }
-    if (scenario.schedule !== `truncate with first registration`)
-      registerIndexes()
+    if (!registerAtTruncate) registerIndexes()
     const base = () => sortedRows(retainedBase.values())
     const readIndexes = () => ({
       byValue: byValue.takeFromStart(width + 2),
@@ -448,9 +550,12 @@ export async function driveSourceComparatorPublication(
     const stopTruncate = collection.on(`truncate`, () => {
       observe(`raw truncate callback`, {
         base: base(),
-        metadata: sync.metadata?.row.get(sameKey ? key : key + width) ?? null,
+        priorRowMetadata: sync.metadata?.row.get(key) ?? null,
+        proposedRowMetadata: sync.metadata?.row.get(sourceId) ?? null,
+        collectionMetadata:
+          sync.metadata?.collection.get(collectionMetadataKey) ?? null,
       })
-      if (scenario.schedule === `truncate with first registration`) {
+      if (registerAtTruncate) {
         registerIndexes()
         observe(`indexes return from raw truncate registration`, readIndexes())
       }
@@ -459,22 +564,40 @@ export async function driveSourceComparatorPublication(
     let accepted: boolean | null = false
     let applied = `pending`
     try {
-      if (scenario.schedule === `held`) {
+      if (earlierChanges || scenario.schedule === `held`) {
         const earlier = createTransaction({
           autoCommit: false,
           mutationFn: () => earlierGate.promise,
         })
-        earlier.mutate(() =>
-          collection.update(key, { optimistic: false }, (row) => {
-            row.marker = -1
-          }),
-        )
+        earlier.mutate(() => {
+          if (earlierChanges) {
+            collection.update(earlierChanges.edit.id, (row) => {
+              Object.assign(row, earlierChanges.edit)
+            })
+            collection.delete(earlierChanges.remove)
+            collection.insert(earlierChanges.insert)
+          } else {
+            collection.update(key, { optimistic: false }, (row) => {
+              row.marker = -1
+            })
+          }
+        })
         earlierResult = earlier.commit().catch((error: unknown) => error)
+        if (earlierChanges)
+          observe(earlierOptimismPersists, {
+            state: earlier.state,
+            rows: sortedRows(collection.values()),
+          })
       }
+      if (truncating)
+        observe(beforeRawClear, {
+          row: sync.metadata?.row.get(key) ?? null,
+          collection:
+            sync.metadata?.collection.get(collectionMetadataKey) ?? null,
+        })
       sync.begin()
-      const sourceId = sameKey ? key : key + width
       const value = { id: sourceId, value: next, marker: 0 }
-      if (scenario.schedule.startsWith(`truncate`)) {
+      if (truncating) {
         sync.truncate({ markReady: false })
         for (const row of prior)
           if (row.id !== sourceId) sync.write({ type: `insert`, value: row })
@@ -504,8 +627,10 @@ export async function driveSourceComparatorPublication(
           entered,
           accepted,
         })
-      earlierGate.resolve()
-      await earlierResult
+      if (!earlierChanges) {
+        earlierGate.resolve()
+        await earlierResult
+      }
       await Promise.resolve()
       observe(`comparator mutation is persisting`, {
         ...snapshot(),
@@ -520,6 +645,10 @@ export async function driveSourceComparatorPublication(
             (error: unknown) => String(error),
           )
         : `missing`
+      if (earlierChanges) {
+        earlierGate.resolve()
+        await earlierResult
+      }
       await Promise.resolve()
       observe(`comparator mutation settled`, {
         ...snapshot(),
@@ -538,15 +667,30 @@ export async function driveSourceComparatorPublication(
 }
 
 export function reachedSourceComparatorPublication(
-  { scenario }: SourceComparatorHistory,
+  history: SourceComparatorHistory,
   trace: ReadonlyArray<Observation>,
 ) {
+  const { scenario } = history
   const checkpoints = new Set(trace.map(({ checkpoint }) => checkpoint))
   if (`retirement` in scenario)
-    return checkpoints.has(afterRetirement) ? [scenario.name] : []
+    return checkpoints.has(adapterCleanup) &&
+      (scenario.retirement === `cleanup` ||
+        checkpoints.has(reloadAnnouncement)) &&
+      checkpoints.has(afterRetirement)
+      ? [scenario.name]
+      : []
   if (
-    scenario.schedule === `truncate with first registration` &&
+    registersFromRawTruncate(scenario.schedule) &&
     !checkpoints.has(`indexes return from raw truncate registration`)
+  )
+    return []
+  if (
+    earlierOptimisticChanges(history) &&
+    !trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === earlierOptimismPersists &&
+        (value as { state?: string } | undefined)?.state === `persisting`,
+    )
   )
     return []
   return checkpoints.has(`index compares the proposed source value`)
@@ -571,7 +715,7 @@ export function checkSourceComparatorPublication(
       kind: `violation`,
       law: sourceComparatorPublicationLaw,
       checkpoint: want?.checkpoint ?? actual!.checkpoint,
-      difference: `the exposed authoritative base, optimistic mutation, indexes, or applied receipt departed from the publication`,
+      difference: `the exposed authoritative base, metadata, optimistic mutation, indexes, or applied receipt departed from the publication`,
       values: { actual, expected: want },
     }
   }

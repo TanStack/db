@@ -1031,9 +1031,13 @@ export class CollectionStateManager<
     this.commitPendingTransactions()
   }
 
+  /** Close the raw registration view when the adapter's sync callbacks retire. */
+  retireRawTruncateRegistration(): void {
+    this.rowsBeforeRawTruncate = undefined
+  }
+
   /** A retired sync run's open transaction can never commit. */
   discardOpenSyncTransactions(): void {
-    this.rowsBeforeRawTruncate = undefined
     this.rejectTruncateAnswers()
     const committed = this.pendingSyncedTransactions.filter(
       (transaction) => transaction.committed,
@@ -2448,7 +2452,6 @@ export class CollectionStateManager<
    */
   public cleanup(): void {
     this.syncRunGeneration++
-    this.rowsBeforeRawTruncate = undefined
     this.rejectTruncateAnswers()
     this.syncApplicationWaiters = undefined
     this.stagedRelatedTransaction = undefined

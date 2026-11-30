@@ -9338,6 +9338,13 @@ source commit failure, failed facade status, and later delivery to the
 healthy facade. A valid custom installation adopts prepared storage without
 throwing.
 
+A separate child-only group fails while preparing an ordinary BTree draft,
+both immediately and after the affected facade releases persistence. The
+fault leaves the prior bases visible at the facade's crash callback. Later
+writes to an independent facade apply on their own queue. A repeated group
+that still needs the failed facade and a genuinely accepted dependent root
+preserve the same cause without repeating preparation.
+
 The Includes owner also constructs a separately persisting facade. The
 held-root histories check application receipts and public reads across both
 settlement orders and root rollback. The facade queue histories compare
@@ -9358,6 +9365,13 @@ publication also waits for its healthy participants and installs both rows
 before delivering callbacks. The failed write's applied receipt and an
 already accepted dependent root's applied receipt each reject with the
 original cause.
+After an immediately applicable standalone facade write, the same property
+checks a later child-only result for a healthy facade, for the failed facade,
+or for a group that needs the failed facade. The healthy update publishes
+after fulfillment or terminal rejection, including after a second update
+needs the failed facade and rejects. A dependent result reports the original
+cause and delivers no changes. Node and Chromium compare the source commit
+result, retained facade rows and index, and callback-time public reads.
 Two further generated histories recheck facade eligibility before the
 accepted root applies. One inserts a child privately behind a facade's
 persisting mutation and retracts the child before that mutation settles.
@@ -9435,15 +9449,22 @@ or truncate sync transaction prepares. The shared Node and Chromium comparison
 reads the retained base, public rows, exact membership, and ordered indexes in
 the optimistic subscriber callback. It checks the mutation's original and both
 receipts through settlement. An ordinary truncate keeps its synchronous raw
-clear, including the row metadata check, and bypasses the optimistic hold. A
-returning non-truncate comparison leaves application pending. A throwing
+clear and bypasses the optimistic hold. The raw callback sees the prior row
+metadata cleared, the proposed row metadata still private, and the prior
+Collection metadata intact. A returning non-truncate comparison leaves
+application pending. A throwing
 comparison preserves the original error. The driver uses direct Collection
 sync and mutation handlers. It registers both built-in index types before the
 write or for the first time in the raw clear. The new indexes expose the last
 published rows at registration return while the raw `Collection.base` is empty
-(maintainer decision, 2026-11-30). Cleanup and reload from that callback close
-its registration view synchronously. The comparison checks the retained handle
-and the original replacement's applied verdict through both lifetime changes.
+(maintainer decision, 2026-11-30). The first-registration histories compare
+ordered reads and exact lookups with an earlier optimistic edit, deletion and
+insertion still visible while their transaction persists.
+Cleanup and reload from that callback close
+its registration view when the old sync callbacks lose authority. The comparison
+reads a new index from the retired adapter's cleanup, from the reload's first
+health callback, and after cleanup or reload returns. It checks the original
+replacement's applied verdict through both lifetime changes.
 The legacy ordinary registration histories cover the existing live write
 methods.
 

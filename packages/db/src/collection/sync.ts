@@ -236,7 +236,7 @@ export class CollectionSyncManager<
       return
     }
 
-    const syncCallbackEpoch = ++this.syncCallbackEpoch
+    const syncCallbackEpoch = this.invalidateSyncCallbacks()
     this.lifecycle.setStatus(`loading`)
     if (syncCallbackEpoch !== this.syncCallbackEpoch) return
     const readyFailure = this.enterSync(syncCallbackEpoch)
@@ -270,7 +270,7 @@ export class CollectionSyncManager<
     // detaches subscription demand. A cleanup one of them runs ends the
     // reload with its run, so the epoch is set before any of them, and it is
     // checked once they have all run.
-    const syncCallbackEpoch = ++this.syncCallbackEpoch
+    const syncCallbackEpoch = this.invalidateSyncCallbacks()
     const reload = this.lifecycle.beginReload()
     // A retired run whose cleanup fails broke the adapter contract.
     void this.retireSyncRun().catch((error: unknown) =>
@@ -289,6 +289,11 @@ export class CollectionSyncManager<
       this.lifecycle.abandonReload(error)
     }
     return reload
+  }
+
+  private invalidateSyncCallbacks(): number {
+    this.state.retireRawTruncateRegistration()
+    return ++this.syncCallbackEpoch
   }
 
   /**
@@ -1283,7 +1288,7 @@ export class CollectionSyncManager<
   ): boolean | Promise<void> {
     // Invalidate callbacks retained by asynchronous work from this sync run
     // before invoking adapter cleanup or allowing a new sync run to start.
-    ++this.syncCallbackEpoch
+    this.invalidateSyncCallbacks()
     this.syncRunGeneration++
     this.applications = undefined
     this.rejectPreload?.(new CollectionPreloadAbortedError())

@@ -15,6 +15,12 @@ import {
   modelFacadeReadiness,
   reachedFacadeReadiness,
 } from './includes-facade-readiness-oracle.js'
+import {
+  driveFailedGroupedPreparation,
+  failedGroupedPreparationCases,
+  modelFailedGroupedPreparation,
+  reachedFailedGroupedPreparation,
+} from './includes-grouped-facade-preparation-failure-oracle.js'
 import type { SyncAppliedReceipt, SyncConfig } from '../../src/types.js'
 import type { Observation, Verdict } from '../oracle-property.js'
 
@@ -32,7 +38,8 @@ import type { Observation, Verdict } from '../oracle-property.js'
  * local mutation can crash it after its earlier write has already applied.
  * An unrelated result can still publish because the earlier write succeeded.
  * A subsequent child-only result for a different facade can apply even when
- * the earlier standalone write failed. The failed facade keeps its prior rows.
+ * an earlier standalone write or child-only group failed preparation. The
+ * failed facade keeps its prior rows.
  * A mutation that starts persisting during another facade's index update can
  * hold the same publication as a mutation that starts before the source
  * writes. Its optimistic change can publish while the source writes remain
@@ -61,6 +68,34 @@ const standaloneFacadeSucceeds =
   'a standalone facade index prepares before publication'
 const standaloneFacadeFails =
   'a standalone facade index failure preserves the prior snapshot'
+const immediateStandaloneSuffixes = [
+  {
+    scenario:
+      'an unrelated facade publishes after immediate standalone fulfillment',
+    fails: false,
+    suffixes: [['second facade']],
+  },
+  {
+    scenario:
+      'an unrelated facade publishes after immediate standalone rejection',
+    fails: true,
+    suffixes: [['second facade']],
+  },
+  {
+    scenario:
+      'a failed facade keeps its cause and a healthy facade stays independent after immediate standalone rejection',
+    fails: true,
+    suffixes: [['first facade'], ['second facade']],
+  },
+  {
+    scenario:
+      'a child-only group keeps its cause after immediate standalone rejection',
+    fails: true,
+    suffixes: [['second facade', 'first facade']],
+  },
+] as const
+const afterImmediateStandalone =
+  'the child-only source suffix follows immediate standalone application'
 const lateStandaloneFacadeSucceeds =
   'an index registered during a standalone facade hold prepares before publication'
 const lateStandaloneFacadeFails =
@@ -234,6 +269,7 @@ export const facadeQueuePublicationCases = [
   facadeCrashesAfterInterveningRoot,
   standaloneFacadeSucceeds,
   standaloneFacadeFails,
+  ...immediateStandaloneSuffixes.map(({ scenario }) => scenario),
   lateStandaloneFacadeSucceeds,
   lateStandaloneFacadeFails,
   unrelatedChildAfterFulfilledWrite,
@@ -246,8 +282,17 @@ export const facadeQueuePublicationCases = [
   sameGroupAfterRejectedWrite,
   ...lateFacadePreparations.map(({ scenario }) => scenario),
   ...groupedFacadeInstalls.map(({ scenario }) => scenario),
+  ...failedGroupedPreparationCases,
   ...facadeReadinessPlans.map(({ scenario }) => scenario),
 ] as const
+
+function failedGroupedPreparation(
+  scenario: (typeof facadeQueuePublicationCases)[number],
+) {
+  return failedGroupedPreparationCases.find(
+    (candidate) => candidate === scenario,
+  )
+}
 
 export function facadeQueuePublicationArbitrary() {
   return fc.record({
@@ -346,7 +391,25 @@ function isStandaloneFacadeWrite(
   return (
     scenario === standaloneFacadeSucceeds ||
     scenario === standaloneFacadeFails ||
+    immediateStandaloneSuffix(scenario) !== undefined ||
     isLateStandaloneFacadeWrite(scenario)
+  )
+}
+
+function immediateStandaloneSuffix(
+  scenario: FacadeQueuePublicationHistory['scenario'],
+) {
+  return immediateStandaloneSuffixes.find(
+    (entry) => entry.scenario === scenario,
+  )
+}
+
+function immediateStandaloneFails(
+  scenario: FacadeQueuePublicationHistory['scenario'],
+) {
+  return (
+    scenario === standaloneFacadeFails ||
+    immediateStandaloneSuffix(scenario)?.fails === true
   )
 }
 
@@ -418,6 +481,13 @@ export function modelFacadeQueuePublication({
 }: FacadeQueuePublicationHistory): Array<PublicationObservation> {
   const readiness = facadeReadiness(scenario)
   if (readiness) return modelFacadeReadiness({ keyOffset, value }, readiness)
+  const failedGroup = failedGroupedPreparation(scenario)
+  if (failedGroup)
+    return modelFailedGroupedPreparation({
+      keyOffset,
+      value,
+      scenario: failedGroup,
+    })
   const installation = groupedFacadeInstall(scenario)
   if (installation) {
     const { rootOffers, faultyFacade } = installation
@@ -655,9 +725,10 @@ export function modelFacadeQueuePublication({
     // A standalone subscriber must be able to apply this keyed change without
     // re-reading the facade. Its event identifies both the row and its values.
     const fails =
-      scenario === standaloneFacadeFails ||
+      immediateStandaloneFails(scenario) ||
       scenario === lateStandaloneFacadeFails
     const lateIndex = isLateStandaloneFacadeWrite(scenario)
+    const immediateSuffix = immediateStandaloneSuffix(scenario)
     return [
       ...(lateIndex
         ? [
@@ -681,6 +752,11 @@ export function modelFacadeQueuePublication({
         checkpoint: standaloneFacadeSettles,
         value: {
           sourceValue: value + 1,
+          sourceResult: immediateSuffix
+            ? fails
+              ? 'original cause'
+              : 'fulfilled'
+            : undefined,
           status: fails ? 'crashed' : 'ready',
           originalCause: fails,
           ...(lateIndex
@@ -709,6 +785,29 @@ export function modelFacadeQueuePublication({
           crashReads: fails ? [priorFacade] : [],
         },
       },
+      ...(immediateSuffix?.suffixes.map((targets, index) => {
+        // A dependent result preserves every Collection's prior public rows.
+        // A later independent result can still publish its own changes.
+        const dependent = targets.some((target) => target === 'first facade')
+        const next = value + 2 + index
+        return {
+          checkpoint: afterImmediateStandalone,
+          value: {
+            sourceValues: targets.map(() => next),
+            sourceResult: dependent ? 'original cause' : 'fulfilled',
+            earlierIndexAttempts: 1,
+            rootStatus: 'ready',
+            facadeStatus: fails ? 'crashed' : 'ready',
+            originalCause: fails,
+            publication: dependent
+              ? publication([0, 0, 0], [])
+              : publication(
+                  [0, fails ? 0 : value + 1, next],
+                  ['second facade'],
+                ),
+          },
+        }
+      }) ?? []),
     ]
   }
   const preparation = preparationHold(scenario)
@@ -1082,6 +1181,12 @@ export function reachedFacadeQueuePublication(
     return reachedFacadeReadiness(history, readiness, trace)
       ? [history.scenario]
       : []
+  const failedGroup = failedGroupedPreparation(history.scenario)
+  if (failedGroup)
+    return reachedFailedGroupedPreparation(
+      { ...history, scenario: failedGroup },
+      trace,
+    )
   const installation = groupedFacadeInstall(history.scenario)
   if (installation) {
     const held = trace.find(
@@ -1174,9 +1279,26 @@ export function reachedFacadeQueuePublication(
       registered.localPersists &&
       registered.facadeReceipt?.acceptance === 'fulfilled' &&
       registered.facadeReceipt.application === 'pending'
+    const suffixes = trace.filter(
+      ({ checkpoint }) => checkpoint === afterImmediateStandalone,
+    )
+    const expectedSuffixes = immediateStandaloneSuffix(
+      history.scenario,
+    )?.suffixes
+    const reachedSuffixes = expectedSuffixes?.every((targets, index) => {
+      const observation = suffixes[index]?.value as
+        { sourceValues?: Array<number> } | undefined
+      return (
+        observation?.sourceValues?.length === targets.length &&
+        observation.sourceValues.every(
+          (value) => value === history.value + 2 + index,
+        )
+      )
+    })
     return singleFacadeIndexRan &&
       outcome?.sourceValue === history.value + 1 &&
-      (!isLateStandaloneFacadeWrite(history.scenario) || enteredHold)
+      (!isLateStandaloneFacadeWrite(history.scenario) || enteredHold) &&
+      (!expectedSuffixes || reachedSuffixes)
       ? [history.scenario]
       : []
   }
@@ -1281,6 +1403,12 @@ export async function driveFacadeQueuePublication(
   const readiness = facadeReadiness(scenario)
   if (readiness)
     return driveFacadeReadiness({ keyOffset, value }, readiness, observe)
+  const failedGroup = failedGroupedPreparation(scenario)
+  if (failedGroup)
+    return driveFailedGroupedPreparation(
+      { keyOffset, value, scenario: failedGroup },
+      observe,
+    )
   const firstParent: SourceRow = {
     id: keyOffset + 1,
     group: 1,
@@ -1354,9 +1482,10 @@ export async function driveFacadeQueuePublication(
   const standaloneFacade = isStandaloneFacadeWrite(scenario)
   const lateStandaloneIndex = isLateStandaloneFacadeWrite(scenario)
   const childAfterStandalone = isChildAfterStandaloneWrite(scenario)
+  const immediateSuffix = immediateStandaloneSuffix(scenario)
   const fails =
     scenario === predecessorFails ||
-    scenario === standaloneFacadeFails ||
+    immediateStandaloneFails(scenario) ||
     scenario === lateStandaloneFacadeFails ||
     scenario === unrelatedChildAfterRejectedWrite ||
     scenario === heldUnrelatedChildAfterRejectedWrite ||
@@ -1413,6 +1542,7 @@ export async function driveFacadeQueuePublication(
   let trackInstallerReceipts = false
   let trackNextRoot = false
   let indexUpdateEntered = false
+  let earlierIndexAttempts = 0
   let delayNext = false
   let forwardRoot: (() => void) | undefined
   let offeredAccepted = false
@@ -1586,7 +1716,11 @@ export async function driveFacadeQueuePublication(
           if (crashesIndependently && next.value === -3) throw fault
           if (next.value === value + 1) {
             indexUpdateEntered = true
-            if (retainedIndex)
+            earlierIndexAttempts++
+            if (
+              retainedIndex &&
+              (earlierIndexAttempts === 1 || !immediateSuffix)
+            )
               observe(preparingSingleFacade, readRetainedFacade())
             if (fails) throw fault
           }
@@ -2112,10 +2246,12 @@ export async function driveFacadeQueuePublication(
         type: 'update',
         value: { ...firstChild, value: value + 1 },
       })
+      let sourceResult = 'fulfilled'
       try {
         await sourceSync.commit()
       } catch (error) {
         if (error !== fault) throw error
+        sourceResult = classifyRejection(error)
       }
       if (lateStandaloneIndex) {
         const held = first._state.pendingSyncedTransactions[0]?.applied.promise
@@ -2138,6 +2274,7 @@ export async function driveFacadeQueuePublication(
       }
       observe(standaloneFacadeSettles, {
         sourceValue: source.base.get(firstChild.id)?.value,
+        sourceResult: immediateSuffix ? sourceResult : undefined,
         status: first.status,
         originalCause: first.health.error?.cause === fault,
         ...(lateStandaloneIndex
@@ -2151,6 +2288,36 @@ export async function driveFacadeQueuePublication(
         changes: [...standaloneChanges],
         crashReads,
       })
+      for (const [index, targets] of (
+        immediateSuffix?.suffixes ?? []
+      ).entries()) {
+        events.length = 0
+        const rows = targets.map((target) =>
+          target === 'first facade' ? firstChild : secondChild,
+        )
+        sourceSync.begin()
+        for (const row of rows)
+          sourceSync.write({
+            type: 'update',
+            value: { ...row, value: value + 2 + index },
+          })
+        sourceResult = 'fulfilled'
+        try {
+          await sourceSync.commit()
+        } catch (error) {
+          sourceResult = classifyRejection(error)
+        }
+        await Promise.resolve()
+        observe(afterImmediateStandalone, {
+          sourceValues: rows.map(({ id }) => source.base.get(id)?.value),
+          sourceResult,
+          earlierIndexAttempts,
+          rootStatus: root.status,
+          facadeStatus: first.status,
+          originalCause: first.health.error?.cause === fault,
+          publication: snapshot(),
+        })
+      }
       return
     }
 

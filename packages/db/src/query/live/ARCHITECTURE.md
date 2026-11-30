@@ -1941,17 +1941,23 @@ may defer event delivery across its Collection transactions, but it must not
 defer state or index installation. Routing and identity remain inside D2.
 
 A flush that fails before publication under the installation contract is
-atomic. Every facade the flush wrote returns to its rows,
-order, and key mapping from before the flush, the facades it created are
-disposed, and no facade publishes an event or a layout revision. The child
-deltas that flush consumed stay pending
-with the builder's pending root rows, so the next successful flush publishes
-each of them exactly once. A callback that throws after application leaves
-the installed result and fulfilled receipt in place. No graph output reaches the adapter between a flush
-and its rollback, because the flush runs inside the graph run; a rollback that
-finds new pending deltas is an invariant violation. It restores the facades and
-discards the deferred events first, so the facades keep delivering events, and
-then throws. A rollback after the adapter is cleaned up does nothing.
+atomic. Every facade the flush wrote returns to its prior rows, order, and
+key mapping. The flush disposes new facades and delivers no events or layout
+revisions. If the flush can retry, its consumed child deltas stay pending
+with any pending root rows. The next successful flush publishes them once.
+
+When index preparation crashes a facade during child-only application, discard
+the failed facade's pending deltas for a standalone write and the complete
+private result for a grouped write. Later child-only results that write or
+retire the failed facade report its original cause and follow the same rule.
+Independent child-only output can still publish.
+
+A callback that throws after application leaves the installed result and
+fulfilled receipt in place. No graph output reaches the adapter between a
+flush and its rollback, because the flush runs inside the graph run. A rollback
+that finds new pending deltas restores the facades, discards the deferred
+events, and then throws an invariant error. A rollback after the adapter is
+cleaned up does nothing.
 
 ## External boundaries
 
