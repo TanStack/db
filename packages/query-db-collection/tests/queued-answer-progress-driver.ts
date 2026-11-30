@@ -1250,6 +1250,7 @@ export async function driveQueuedAnswer(
         (changes) =>
           emit('facade-callback', {
             live: payload(live.toArray),
+            rawHasPivot: markers.has(pivot),
             detailIds: markerIds(details),
             changes: changes.map(({ type, value }) => ({ type, id: value.id })),
           }),

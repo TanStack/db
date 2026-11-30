@@ -34,6 +34,7 @@ describe(`derived updates beneath optimistic deletes`, () => {
           committed: boolean,
         ): (typeof collection._state.pendingSyncedTransactions)[number] => ({
           committed,
+          applicationStarted: false,
           appliedSuccessfully: false,
           layoutChanged: false,
           operations: [],

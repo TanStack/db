@@ -948,3 +948,38 @@ The later review and CI checks exercised four more boundaries.
 | A source index registered during another index's comparison starts from published rows and joins the same successful application. | The ordinary receiver reproduced the mismatch across both built-in roles, immediate and held writes, and raw truncate. The repaired owner passed 119 Node and 36 Chromium checks. Building from proposed rows and skipping the late install each fail at their own comparison. Legacy source methods retain their ordinary callbacks. |
 | A malformed facade installer cannot publish group success. | The existing facade queue owner failed 12 Node and six Chromium cases before repair. The integrated Includes selection passed 1,025 Node tests and 37 Chromium histories. Swallowing the original failure fails the first cut. Leaving delivery deferred after a child-only failure fails the next independent write. The root's prior base remains visible during its crash callback. The contract requires custom installation to adopt prepared storage without throwing. |
 | A commit that applies synchronously reports successful application even when its subscriber restarts the Collection. | The existing retained-state oracle and restart controls rejected eight cases in CI and locally. Returning the recorded application result passed 147 focused tests, including queued membership controls. |
+
+### Ordered layout, index preparation, and receiving checkpoints
+
+The held-root owner now compares each held commit return. Separate delete
+and reinsert offers reproduce stale observer order on both hosts, with and
+without a facade and through direct and wrapped sync. The settled result
+reports a layout change when the row keeps its value but moves. Keeping its
+position stays silent, including beside a `NaN` key in the unchanged
+order. Node passed 435 focused checks and Chromium passed 15. The two
+deliberate regressions failed a scoped gap CLI run with zero gaps.
+
+The retained BasicIndex and its draft keep separate order arrays when either
+side changes order. Built-in drafts reuse the comparator resolved at
+registration. Both failures reproduced before repair in Node and Chromium.
+The index owners also observe BTree forks after a sibling shift and exact
+membership during the independent insert callback. After the repair, 207
+selected Node tests and 48 Chromium histories passed. Each restored fault
+failed its own comparison.
+
+The prepared point-write property compares BasicIndex and BTreeIndex with a
+native point write. At group width 16, a BasicIndex replacement visited 15
+unrelated keys during preparation before the repair. The native control
+visited zero. The sparse bucket edits passed all 41 checks. Restoring a
+full copy reproduced ten work failures with the row and index snapshots
+still correct.
+
+The receiving checks read graph data in each armed comparison and facade
+callback. They compare rows and window options during promise fulfillment.
+The Query DB checker accepts either callback order within a publication and
+rejects movement back to an earlier publication. The two receipt checkpoints
+also serve different callers. Query DB uses application start to retain the
+ownership that a reentrant callback sees, and core uses successful application
+to return `true` after a subscriber restarts the Collection. The Query DB
+package build and the receiving handler type comparison pass with both
+checkpoints in place.

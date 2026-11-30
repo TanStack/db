@@ -414,19 +414,44 @@ oracleProperty({
         ),
     },
     {
-      name: 'the first deferred partial receipt sees the preceding window',
+      name: 'the first deferred partial receipt sees the preceding options',
       law: partialWindowLaw,
       history: { constructed: 'deferred limit inherits the preceding offset' },
       corrupt: (trace) =>
         trace.map((entry) => {
           if (entry.checkpoint !== 'partial window settlement') return entry
-          const cut = entry.value as { atReceiptSettlement: Array<unknown> }
+          const cut = entry.value as {
+            atReceiptSettlement: Array<{ ids: Array<number>; window: unknown }>
+          }
           return {
             ...entry,
             value: {
               ...cut,
               atReceiptSettlement: [
-                { window: { offset: 1, limit: 1 }, ids: [] },
+                {
+                  ...cut.atReceiptSettlement[0],
+                  window: { offset: 1, limit: 1 },
+                },
+                cut.atReceiptSettlement[1],
+              ],
+            },
+          }
+        }),
+    },
+    {
+      name: 'the first deferred partial receipt sees the preceding row',
+      law: partialWindowLaw,
+      history: { constructed: 'deferred limit inherits the preceding offset' },
+      corrupt: (trace, history) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== 'partial window settlement') return entry
+          const cut = entry.value as { atReceiptSettlement: Array<object> }
+          return {
+            ...entry,
+            value: {
+              ...cut,
+              atReceiptSettlement: [
+                { ...cut.atReceiptSettlement[0], ids: [history.id + 1] },
                 cut.atReceiptSettlement[1],
               ],
             },

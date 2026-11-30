@@ -318,6 +318,7 @@ export class CollectionSyncManager<
             const snapshot = options?.snapshot === true
             this.state.pendingSyncedTransactions.push({
               committed: false,
+              applicationStarted: false,
               appliedSuccessfully: false,
               layoutChanged: false,
               publication: options?.publication,

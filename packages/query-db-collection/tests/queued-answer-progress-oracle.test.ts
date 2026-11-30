@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { isDeepStrictEqual } from 'node:util'
 import { oracleProperty } from '../../db/tests/oracle-property.js'
 import {
   nodeQueuedAnswerReceiver,
@@ -80,6 +81,63 @@ oracleProperty({
       },
       corrupt: (trace) =>
         trace.filter((entry) => entry.checkpoint !== 'root-events'),
+    },
+    {
+      name: 'the departing facade callback reads a mixed root snapshot',
+      law: 'complete graph publication',
+      history: {
+        constructed:
+          'a held root keeps its nonempty facade until replacement applies',
+      },
+      corrupt: (trace, { rankScale }) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== 'facade-callback') return entry
+          const value = entry.value as {
+            live: Array<{ rank: number }>
+          }
+          return {
+            ...entry,
+            value: {
+              ...value,
+              live: value.live.map((row) => ({
+                ...row,
+                rank: row.rank + rankScale,
+              })),
+            },
+          }
+        }),
+    },
+    {
+      name: 'the facade callback reads the replacement after the final window publishes',
+      law: 'complete graph publication',
+      difference: 'observed value differs',
+      history: {
+        constructed:
+          'a held root keeps its nonempty facade until replacement applies',
+      },
+      corrupt: (trace, history) => {
+        const { replayReplacement, final } = model(history)
+        const facade = trace.find(
+          ({ checkpoint }) => checkpoint === 'facade-callback',
+        )
+        const finalCallback = trace.find(
+          ({ checkpoint, value }) =>
+            checkpoint === 'live-callback' &&
+            isDeepStrictEqual((value as { live: unknown }).live, final),
+        )
+        if (!facade || !finalCallback) return undefined
+        return trace.flatMap((entry) => {
+          if (entry === facade) return []
+          if (entry !== finalCallback) return [entry]
+          return [
+            entry,
+            {
+              ...facade,
+              value: { ...(facade.value as object), live: replayReplacement },
+            },
+          ]
+        })
+      },
     },
     {
       name: 'leave a still-observed Query on its stale answer',

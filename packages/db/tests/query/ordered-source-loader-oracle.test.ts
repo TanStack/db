@@ -526,6 +526,19 @@ oracleProperty({
             : entry,
         ),
     },
+    {
+      name: `preload fulfills before the replacement rows publish`,
+      law: `Pre-truncate ordered requests start no continuation`,
+      history: {
+        constructed: `a synchronous ordered page replaces its source before returning`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `preloadPublication`
+            ? { ...entry, value: { ...(entry.value as object), rows: [] } }
+            : entry,
+        ),
+    },
   ],
 })
 
@@ -629,6 +642,25 @@ oracleProperty({
         trace.map((entry) =>
           entry.checkpoint === `wideningAfterSettlement`
             ? { ...entry, value: `pending` }
+            : entry,
+        ),
+    },
+    {
+      name: `the widening promise fulfills with the prior window still visible`,
+      law: `An ordered tie waits behind a pending page`,
+      history: {
+        constructed: `a local read starts a held widening while a tie is owed`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `wideningPublication`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  window: { offset: 0, limit: 1 },
+                },
+              }
             : entry,
         ),
     },

@@ -33,6 +33,28 @@ type LocaleCompareOptions = CompareOptions & {
   localeOptions?: object
 }
 
+function snapshotCompareOptions(options: CompareOptions): CompareOptions {
+  const { direction, nulls, stringSort } = options
+  if (stringSort === `custom`)
+    return { direction, nulls, stringSort, compare: options.compare }
+  if (stringSort === `locale`) {
+    const { locale, localeOptions } = options
+    return {
+      direction,
+      nulls,
+      stringSort,
+      locale,
+      localeOptions:
+        localeOptions &&
+        Object.create(
+          Object.getPrototypeOf(localeOptions),
+          Object.getOwnPropertyDescriptors(localeOptions),
+        ),
+    }
+  }
+  return { direction, nulls, stringSort }
+}
+
 function resolveStringSort(
   options: CompareOptions,
 ): NonNullable<CompareOptions[`stringSort`]> {
@@ -200,12 +222,21 @@ export abstract class BaseIndex<
     // Both bound methods and prototype methods using private fields need a
     // receiver whose constructor ran.
     const Constructor = this.constructor as IndexConstructor<TKey>
+    const builtIn = builtInIndexResolverNames.has(Constructor)
     const draft = new Constructor(
       this.id,
       this.expression,
       this.name,
-      this.indexOptions,
+      builtIn ? this : this.indexOptions,
     ) as this
+    // Subclass constructors receive the original options. Their draft
+    // inherits the comparison settings of the retained index afterward.
+    if (!builtIn)
+      Object.assign(draft, {
+        compareOptions: this.compareOptions,
+        compareFn: this.compareFn,
+        hasCustomComparator: this.hasCustomComparator,
+      })
     draft.mutationVersion = this.mutationVersion
     draft.compiledIndexEvaluator = this.compiledIndexEvaluator
     draft.rangeValueDomains = new Map(this.rangeValueDomains)
@@ -225,18 +256,36 @@ export abstract class BaseIndex<
     options?: any,
   ) {
     this.id = id
-    this.indexOptions = options
     this.expression = expression
-    this.compareOptions = options?.compareOptions ?? DEFAULT_COMPARE_OPTIONS
-    this.hasCustomComparator = options?.compareFn != null
-    this.compareFn = makeCheckedComparator(
-      options?.compareFn
-        ? (a, b) => options.compareFn(normalizeValue(a), normalizeValue(b))
-        : makeComparator(this.compareOptions, `index`),
-    )
+    if (
+      options instanceof BaseIndex &&
+      options.constructor === new.target &&
+      builtInIndexResolverNames.has(new.target)
+    ) {
+      // Built-in drafts inherit the comparator that ordered their storage.
+      this.indexOptions = options.indexOptions
+      this.compareOptions = options.compareOptions
+      this.hasCustomComparator = options.hasCustomComparator
+      this.compareFn = options.compareFn
+    } else {
+      this.indexOptions = options
+      const comparison: IndexComparisonOptions | undefined = options
+      const compareOptions = comparison?.compareOptions
+      this.compareOptions = compareOptions
+        ? snapshotCompareOptions(compareOptions)
+        : DEFAULT_COMPARE_OPTIONS
+      const compareFn = comparison?.compareFn
+      this.hasCustomComparator = compareFn != null
+      this.compareFn = makeCheckedComparator(
+        compareFn
+          ? (a, b) =>
+              compareFn.call(options, normalizeValue(a), normalizeValue(b))
+          : makeComparator(this.compareOptions, `index`),
+      )
+    }
     this.name = name
     this.supportedOperations = new Set<IndexOperation>(indexableOperations)
-    this.initialize(options)
+    this.initialize(this.indexOptions)
   }
 
   // Abstract methods that each index type must implement

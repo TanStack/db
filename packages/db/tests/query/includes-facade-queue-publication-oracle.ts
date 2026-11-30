@@ -25,6 +25,8 @@ import type { Observation, Verdict } from '../oracle-property.js'
  * root crashes with the same cause and publishes no result. A facade's later
  * local mutation can crash it after its earlier write has already applied.
  * An unrelated result can still publish because the earlier write succeeded.
+ * A subsequent child-only result for a different facade can apply even when
+ * the earlier standalone write failed. The failed facade keeps its prior rows.
  * A mutation that starts persisting during another facade's index update can
  * hold the same publication as a mutation that starts before the source
  * writes. Its optimistic change can publish while the source writes remain
@@ -37,6 +39,8 @@ import type { Observation, Verdict } from '../oracle-property.js'
  * change callbacks. A root with accepted output crashes and its applied
  * receipts reject. A child-only group has no root receipt; its source commit
  * reports the error. The contract cannot restore arbitrary custom storage.
+ * On grouped success every change callback reads the installed result and
+ * delivers its own keyed changes before any root applied receipt fulfills.
  */
 export const facadeQueuePublicationLaw =
   'Root and facade reads observe coherent graph publication, and a required facade failure stops that publication with the original cause'
@@ -49,6 +53,13 @@ const standaloneFacadeSucceeds =
   'a standalone facade index prepares before publication'
 const standaloneFacadeFails =
   'a standalone facade index failure preserves the prior snapshot'
+const unrelatedChildAfterFulfilledWrite =
+  'an unrelated child-only result follows a fulfilled standalone facade write'
+const unrelatedChildAfterRejectedWrite =
+  'an unrelated child-only result follows a rejected standalone facade write'
+const standaloneWriteHeld = 'the standalone facade write is held alone'
+const standaloneWriteFinished = 'the standalone facade receipt settles alone'
+const unrelatedChildFinished = 'the unrelated child-only result applies'
 const preparingSingleFacade = 'the later facade index prepares the new row'
 const standaloneFacadeSettles = 'the standalone facade write finishes'
 const facadeDeltaCancels =
@@ -191,6 +202,8 @@ export const facadeQueuePublicationCases = [
   facadeCrashesAfterInterveningRoot,
   standaloneFacadeSucceeds,
   standaloneFacadeFails,
+  unrelatedChildAfterFulfilledWrite,
+  unrelatedChildAfterRejectedWrite,
   ...lateFacadePreparations.map(({ scenario }) => scenario),
   ...groupedFacadeInstalls.map(({ scenario }) => scenario),
 ] as const
@@ -222,6 +235,13 @@ type FacadeChange = {
   key: string | number
   value: Pick<SourceRow, 'id' | 'value'>
   previousValue: Pick<SourceRow, 'id' | 'value'> | undefined
+}
+type GroupedRows = Record<Subscriber, Array<FacadeChange['value']>>
+type GroupedCallback = {
+  subscriber: Subscriber
+  changes: Array<FacadeChange>
+  base: GroupedRows
+  rows: GroupedRows
 }
 type Publication = {
   base: VisibleValues
@@ -287,6 +307,15 @@ function isStandaloneFacadeWrite(
   )
 }
 
+function isUnrelatedChildAfterStandaloneWrite(
+  scenario: FacadeQueuePublicationHistory['scenario'],
+) {
+  return (
+    scenario === unrelatedChildAfterFulfilledWrite ||
+    scenario === unrelatedChildAfterRejectedWrite
+  )
+}
+
 // The single changed facade holds one authored child. Its exact buckets
 // follow the same row as the retained base and the Collection read.
 function expectedFacadeIndexReads(
@@ -319,10 +348,43 @@ export function modelFacadeQueuePublication({
     const rootCrashes = rootOffers > 0 && faultyFacade !== null
     const healthyFacade =
       faultyFacade === 'first facade' ? 'second facade' : 'first facade'
+    const rootValue = rootOffers ? value + rootOffers - 1 : 0
+    const subscribers: Array<Subscriber> = ['first facade', 'second facade']
+    if (rootOffers) subscribers.push('root')
+    subscribers.sort()
+    const lastChildValue = value + Math.max(rootOffers - 1, 0)
+    const rows: GroupedRows = {
+      root: [
+        { id: keyOffset + 1, value: 0 },
+        { id: keyOffset + 2, value: rootValue },
+      ],
+      'first facade': [{ id: keyOffset + 3, value: lastChildValue + 1 }],
+      'second facade': [{ id: keyOffset + 4, value: lastChildValue + 2 }],
+    }
+    const successCallbacks: Array<GroupedCallback> = faultyFacade
+      ? []
+      : subscribers.map((subscriber) => {
+          const row = rows[subscriber].at(-1)!
+          return {
+            subscriber,
+            changes: [
+              {
+                type: 'update',
+                key: row.id,
+                value: row,
+                previousValue: { id: row.id, value: 0 },
+              },
+            ],
+            base: rows,
+            rows,
+          }
+        })
     const receipts = (application: string) =>
       Array.from({ length: rootOffers }, () => ({
         acceptance: 'fulfilled',
         application,
+        callbacksBeforeFulfillment:
+          application === 'fulfilled' ? subscribers : null,
       }))
     return [
       {
@@ -338,17 +400,13 @@ export function modelFacadeQueuePublication({
           receipts: receipts(faultyFacade ? 'original cause' : 'fulfilled'),
           rootStatus: rootCrashes ? 'crashed' : 'ready',
           rootHasOriginalCause: rootCrashes,
-          rootBase: rootOffers && !faultyFacade ? value + rootOffers - 1 : 0,
+          rootBase: faultyFacade ? 0 : rootValue,
           rootBaseAtCrash: rootCrashes ? [0] : [],
           failedFacadeStatus: faultyFacade ? 'crashed' : null,
           failedFacadeHasOriginalCause: faultyFacade !== null,
           sourceFailure:
             faultyFacade && rootOffers === 0 ? 'original cause' : null,
-          successCallbacks: faultyFacade
-            ? []
-            : rootOffers
-              ? ['first facade', 'root', 'second facade']
-              : ['first facade', 'second facade'],
+          successCallbacks,
         },
       },
       ...(faultyFacade && !rootOffers
@@ -379,6 +437,7 @@ export function modelFacadeQueuePublication({
           mutationBefore: 'pending',
           mutationAfter: persists ? 'persisting' : 'pending',
           publication: prior,
+          index: { priorKeys: [keyOffset + 4], proposedKeys: [] },
         },
       },
       {
@@ -391,6 +450,9 @@ export function modelFacadeQueuePublication({
               : 'fulfilled'
             : 'missing',
           publication: persists ? prior : applied,
+          indexAtPublication: persists
+            ? []
+            : [{ priorKeys: [], proposedKeys: [keyOffset + 4] }],
         },
       },
       {
@@ -399,12 +461,62 @@ export function modelFacadeQueuePublication({
           acceptance: rootOutput ? 'fulfilled' : 'missing',
           application: rootOutput ? 'fulfilled' : 'missing',
           publication: applied,
+          indexAtPublication: [
+            { priorKeys: [], proposedKeys: [keyOffset + 4] },
+          ],
         },
       },
     ]
   }
   const priorFacade = expectedFacadeIndexReads(keyOffset + 3, value + 1, false)
   const appliedFacade = expectedFacadeIndexReads(keyOffset + 3, value + 1, true)
+  if (isUnrelatedChildAfterStandaloneWrite(scenario)) {
+    const rejected = scenario === unrelatedChildAfterRejectedWrite
+    const firstValue = rejected ? 0 : value + 1
+    const rootReceipt = { acceptance: 'missing', application: 'missing' }
+    const facadeReceipt = {
+      acceptance: 'fulfilled',
+      application: rejected ? 'original cause' : 'fulfilled',
+    }
+    return [
+      {
+        checkpoint: standaloneWriteHeld,
+        value: {
+          localPersists: true,
+          sourceValue: value + 1,
+          facadeReceipt: { acceptance: 'fulfilled', application: 'pending' },
+          rootReceipt,
+          publication: publication([0, 0, 0], []),
+        },
+      },
+      { checkpoint: preparingSingleFacade, value: priorFacade },
+      {
+        checkpoint: standaloneWriteFinished,
+        value: {
+          facadeReceipt,
+          facadeStatus: rejected ? 'crashed' : 'ready',
+          facadeHasOriginalCause: rejected,
+          rootStatus: 'ready',
+          rootReceipt,
+          publication: publication(
+            [0, firstValue, 0],
+            rejected ? [] : ['first facade'],
+          ),
+        },
+      },
+      {
+        checkpoint: unrelatedChildFinished,
+        value: {
+          sourceValue: value + 2,
+          sourceResult: 'fulfilled',
+          facadeReceipt,
+          rootStatus: 'ready',
+          rootReceipt,
+          publication: publication([0, firstValue, value + 2], ['second facade']),
+        },
+      },
+    ]
+  }
   if (isStandaloneFacadeWrite(scenario)) {
     // A standalone subscriber must be able to apply this keyed change without
     // re-reading the facade. Its event identifies both the row and its values.
@@ -845,6 +957,18 @@ export function reachedFacadeQueuePublication(
   const singleFacadeIndexRan = trace.some(
     ({ checkpoint }) => checkpoint === preparingSingleFacade,
   )
+  if (isUnrelatedChildAfterStandaloneWrite(history.scenario)) {
+    const held = trace.find(({ checkpoint }) => checkpoint === standaloneWriteHeld)
+      ?.value as { localPersists?: boolean; sourceValue?: number } | undefined
+    const later = trace.find(({ checkpoint }) => checkpoint === unrelatedChildFinished)
+      ?.value as { sourceValue?: number } | undefined
+    return singleFacadeIndexRan &&
+      held?.localPersists &&
+      held.sourceValue === history.value + 1 &&
+      later?.sourceValue === history.value + 2
+      ? [history.scenario]
+      : []
+  }
   if (isStandaloneFacadeWrite(history.scenario)) {
     const outcome = trace.find(
       ({ checkpoint }) => checkpoint === standaloneFacadeSettles,
@@ -1013,8 +1137,11 @@ export async function driveFacadeQueuePublication(
   const singleFacadePredecessor =
     scenario === predecessorSucceeds || scenario === predecessorFails
   const standaloneFacade = isStandaloneFacadeWrite(scenario)
+  const unrelatedChild = isUnrelatedChildAfterStandaloneWrite(scenario)
   const fails =
-    scenario === predecessorFails || scenario === standaloneFacadeFails
+    scenario === predecessorFails ||
+    scenario === standaloneFacadeFails ||
+    scenario === unrelatedChildAfterRejectedWrite
   const returns = scenario === facadeDeltaReturns
   const cancels = scenario === facadeDeltaCancels || returns
   const reblocks = scenario === facadeBlocksAgain
@@ -1033,10 +1160,14 @@ export async function driveFacadeQueuePublication(
     error === fault ? 'original cause' : 'other rejection'
   const receipt = { acceptance: 'missing', application: 'missing' }
   const facadeReceipt = { acceptance: 'missing', application: 'missing' }
-  const installerReceipts: Array<typeof receipt> = []
+  const installerReceipts: Array<
+    typeof receipt & { callbacksBeforeFulfillment: Array<Subscriber> | null }
+  > = []
+  const installerCallbackMarkers: Array<Subscriber> = []
   const trackReceipt = (
     verdict: typeof receipt,
     application: SyncAppliedReceipt,
+    onFulfillment?: () => void,
   ) => {
     verdict.acceptance = 'pending'
     verdict.application = 'pending'
@@ -1051,6 +1182,7 @@ export async function driveFacadeQueuePublication(
     void Promise.resolve(application).then(
       () => {
         verdict.application = 'fulfilled'
+        onFulfillment?.()
       },
       (error: unknown) => {
         verdict.application = classifyRejection(error)
@@ -1066,6 +1198,7 @@ export async function driveFacadeQueuePublication(
   const root = createCollection(
     delayedRoot ||
       childOnlyPredecessor ||
+      unrelatedChild ||
       cancels ||
       preparation ||
       latePreparation ||
@@ -1097,9 +1230,16 @@ export async function driveFacadeQueuePublication(
                   if (!delayNext) {
                     const application = commit()
                     if (trackInstallerReceipts) {
-                      const verdict = { ...receipt }
+                      const verdict: (typeof installerReceipts)[number] = {
+                        ...receipt,
+                        callbacksBeforeFulfillment: null,
+                      }
                       installerReceipts.push(verdict)
-                      trackReceipt(verdict, application)
+                      trackReceipt(verdict, application, () => {
+                        verdict.callbacksBeforeFulfillment = [
+                          ...installerCallbackMarkers,
+                        ].sort()
+                      })
                     }
                     if (trackNextRoot) {
                       trackNextRoot = false
@@ -1178,7 +1318,7 @@ export async function driveFacadeQueuePublication(
       first.base.get(firstChild.id)?.value as number | undefined
     const retainedBase = first.base
     const retainedIndex =
-      singleFacadePredecessor || standaloneFacade
+      singleFacadePredecessor || standaloneFacade || unrelatedChild
         ? first.createIndex((row: { value: number }) => row.value, {
             indexType: BTreeIndex,
           })
@@ -1259,7 +1399,9 @@ export async function driveFacadeQueuePublication(
       ] as const
     const events: Array<Event> = []
     const standaloneChanges: Array<FacadeChange> = []
-    const installerSuccessCallbacks: Array<Subscriber> = []
+    const installerSuccessCallbacks: Array<GroupedCallback> = []
+    const copyRows = (rows: Iterable<FacadeChange['value']>) =>
+      [...rows].map(({ id, value: rowValue }) => ({ id, value: rowValue }))
     const record =
       (subscriber: Subscriber) =>
       (
@@ -1271,7 +1413,33 @@ export async function driveFacadeQueuePublication(
         }>,
       ) => {
         if (installation) {
-          installerSuccessCallbacks.push(subscriber)
+          installerSuccessCallbacks.push({
+            subscriber,
+            changes: changes.map(
+              ({ type, key, value: row, previousValue }) => ({
+                type,
+                key,
+                value: { id: row.id, value: row.value },
+                previousValue: previousValue && {
+                  id: previousValue.id,
+                  value: previousValue.value,
+                },
+              }),
+            ),
+            base: {
+              root: copyRows(root.base.values()),
+              'first facade': copyRows(first.base.values()),
+              'second facade': copyRows(second.base.values()),
+            },
+            rows: {
+              root: copyRows(root.values()),
+              'first facade': copyRows(first.values()),
+              'second facade': copyRows(second.values()),
+            },
+          })
+          // A receipt resolved before this callback queues its already-attached
+          // reaction before this marker, even on the same synchronous stack.
+          queueMicrotask(() => installerCallbackMarkers.push(subscriber))
           return
         }
         if (standaloneFacade && subscriber === 'first facade') {
@@ -1325,6 +1493,65 @@ export async function driveFacadeQueuePublication(
         .slice()
         .sort((left, right) => left.subscriber.localeCompare(right.subscriber)),
     })
+
+    if (unrelatedChild) {
+      local.mutate(() =>
+        first.update(firstChild.id, { optimistic: false }, (row: SourceRow) => {
+          row.value = -1
+        }),
+      )
+      committed = local.commit()
+      trackNextRoot = true
+      const writeChild = async (row: SourceRow, next: number) => {
+        sourceSync.begin()
+        sourceSync.write({ type: 'update', value: { ...row, value: next } })
+        await sourceSync.commit()
+      }
+      await writeChild(firstChild, value + 1)
+      // The facade's own adapter is internal. Observe the exact applied
+      // Promise for this single queued write without changing its schedule.
+      const held: Promise<void> | undefined =
+        first._state.pendingSyncedTransactions[0]?.applied.promise
+      if (held) trackReceipt(facadeReceipt, held)
+      await Promise.resolve()
+      observe(standaloneWriteHeld, {
+        localPersists: local.state === 'persisting',
+        sourceValue: source.base.get(firstChild.id)?.value,
+        facadeReceipt: { ...facadeReceipt },
+        rootReceipt: { ...receipt },
+        publication: snapshot(),
+      })
+      settleMutation()
+      await committed.catch((error: unknown) => {
+        if (!fails || error !== fault) throw error
+      })
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe(standaloneWriteFinished, {
+        facadeReceipt: { ...facadeReceipt },
+        facadeStatus: first.status,
+        facadeHasOriginalCause: first.health.error?.cause === fault,
+        rootStatus: root.status,
+        rootReceipt: { ...receipt },
+        publication: snapshot(),
+      })
+      events.length = 0
+      let sourceResult = 'fulfilled'
+      try {
+        await writeChild(secondChild, value + 2)
+      } catch (error) {
+        sourceResult = classifyRejection(error)
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe(unrelatedChildFinished, {
+        sourceValue: source.base.get(secondChild.id)?.value,
+        sourceResult,
+        facadeReceipt: { ...facadeReceipt },
+        rootStatus: root.status,
+        rootReceipt: { ...receipt },
+        publication: snapshot(),
+      })
+      return
+    }
 
     if (installation) {
       const { rootOffers, faultyFacade } = installation
@@ -1408,7 +1635,11 @@ export async function driveFacadeQueuePublication(
         failedFacadeHasOriginalCause:
           failedFacade?.health.error?.cause === fault,
         sourceFailure,
-        successCallbacks: [...installerSuccessCallbacks].sort(),
+        successCallbacks: installerSuccessCallbacks
+          .slice()
+          .sort((left, right) =>
+            left.subscriber.localeCompare(right.subscriber),
+          ),
       })
       const groupAttempts = [...attempts]
       if (faultyFacade && !rootOffers) {
@@ -1427,7 +1658,9 @@ export async function driveFacadeQueuePublication(
         await sourceSync.commit()
         observe(healthyFacadePublishes, {
           value: facade.base.get(child.id)?.value,
-          successCallbacks: [...installerSuccessCallbacks],
+          successCallbacks: installerSuccessCallbacks.map(
+            ({ subscriber }) => subscriber,
+          ),
         })
       }
       observe(facadeInstallAttempts, groupAttempts)
@@ -1445,8 +1678,22 @@ export async function driveFacadeQueuePublication(
         }),
       )
       let earlierIndexPrepared = false
-      let laterIndexRegistered = false
+      let laterIndex: ReturnType<typeof second.createIndex> | undefined
       let laterIndexPrepared = false
+      const readLaterIndex = () =>
+        laterIndex
+          ? {
+              priorKeys: [...laterIndex.equalityLookup(0)],
+              proposedKeys: [...laterIndex.equalityLookup(value + 2)],
+            }
+          : null
+      const indexAtPublication: Array<ReturnType<typeof readLaterIndex>> = []
+      subscriptions.push(
+        second.subscribeChanges(
+          () => indexAtPublication.push(readLaterIndex()),
+          { includeInitialState: false },
+        ),
+      )
       class FirstIndex extends BTreeIndex {
         override update(
           key: string | number,
@@ -1472,6 +1719,7 @@ export async function driveFacadeQueuePublication(
               mutationBefore,
               mutationAfter: local.state,
               publication: snapshot(),
+              index: readLaterIndex(),
             })
           }
           super.update(key, previous, next)
@@ -1484,9 +1732,8 @@ export async function driveFacadeQueuePublication(
           previous: FacadeRow,
           next: FacadeRow,
         ) {
-          if (!laterIndexRegistered && next.value === registrationValue) {
-            laterIndexRegistered = true
-            second.createIndex((row: FacadeRow) => row.value, {
+          if (!laterIndex && next.value === registrationValue) {
+            laterIndex = second.createIndex((row: FacadeRow) => row.value, {
               indexType: LaterIndex,
             })
           }
@@ -1514,11 +1761,19 @@ export async function driveFacadeQueuePublication(
         sourceSync.write({ type: 'update', value: row })
       }
       await sourceSync.commit()
-      observe(afterLaterIndex, { ...receipt, publication: snapshot() })
+      observe(afterLaterIndex, {
+        ...receipt,
+        publication: snapshot(),
+        indexAtPublication: [...indexAtPublication],
+      })
       settleMutation()
       await committed
       await new Promise<void>((resolve) => setTimeout(resolve, 0))
-      observe(afterFacadePersistence, { ...receipt, publication: snapshot() })
+      observe(afterFacadePersistence, {
+        ...receipt,
+        publication: snapshot(),
+        indexAtPublication: [...indexAtPublication],
+      })
       return
     }
 

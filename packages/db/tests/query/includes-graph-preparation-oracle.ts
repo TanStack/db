@@ -101,13 +101,19 @@ export const graphPreparationCases: ReadonlyArray<GraphPreparationCase> = [
  * index methods. An affected optimistic transaction holds graph application,
  * including a complete graph result forwarded as a snapshot transaction.
  * The four numbers stand for two authored root values and their child values.
+ * Collection comparison also reads a third, unchanged root row so it can
+ * compare a proposed row against the prior value of another row.
  */
 export function modelGraphPreparation(
   scenario: GraphPreparationCase,
   value: number,
 ) {
-  const prior = [0, 0, 0, 0]
-  const applied = [value, value, value, value]
+  const fails = scenario === `Collection comparison throws`
+  const compares = scenario === `Collection comparison returns` || fails
+  const prior = compares ? [0, 0, 0, 0, 0] : [0, 0, 0, 0]
+  const applied = compares
+    ? [value + 1, value, value, value, 0]
+    : [value, value, value, value]
   const registration = indexRegistration(scenario)
   if (registration) {
     // The maintainer chose registration as the eligibility boundary for
@@ -142,8 +148,6 @@ export function modelGraphPreparation(
       },
     }
   }
-  const fails = scenario === `Collection comparison throws`
-  const compares = scenario === `Collection comparison returns` || fails
   const index = scenario === `an arrow index method prepares privately`
   const peerRollback =
     scenario ===
@@ -176,21 +180,15 @@ export function modelGraphPreparation(
       },
     }),
     [`graph preparation settles`]: {
-      base: fails
-        ? prior
-        : compares
-          ? [value + 1, value, value, value]
-          : applied,
+      base: fails ? prior : applied,
       status: fails ? `crashed` : `ready`,
       receipt: [`fulfilled`, fails ? `comparison fault` : `fulfilled`],
-      callbacks: fails
-        ? []
-        : [compares ? [value + 1, value, value, value] : applied],
+      callbacks: fails ? [] : [applied],
     },
     ...(compares && {
       [`graph comparison order`]: {
-        final: fails ? [1, 3] : [3, 1],
-        callbacks: fails ? [] : [[3, 1]],
+        final: fails ? [0, 1, 3] : [0, 3, 1],
+        callbacks: fails ? [] : [[0, 3, 1]],
       },
     }),
   }
@@ -206,6 +204,8 @@ export async function driveGraphPreparation(
   value: number,
   observe: (checkpoint: string, value: unknown) => void,
 ) {
+  const fails = scenario === `Collection comparison throws`
+  const customCompare = scenario === `Collection comparison returns` || fails
   const rows: Array<SourceRow> = [
     { id: 1, group: 1, kind: `parent`, value: 0 },
     { id: 2, group: 1, kind: `child`, value: 0 },
@@ -215,6 +215,7 @@ export async function driveGraphPreparation(
   const registration = indexRegistration(scenario)
   const coldFacade =
     registration?.[0] === `facade` && registration[1].startsWith(`cold`)
+  const stableRoot = { id: 0, group: 0, kind: `parent`, value: 0 }
   let sourceSync!: SyncMethods
   const source = createCollection<SourceRow>({
     getKey: (row: SourceRow) => row.id,
@@ -223,6 +224,7 @@ export async function driveGraphPreparation(
       sync: (methods) => {
         sourceSync = methods
         methods.begin()
+        if (customCompare) methods.write({ type: `insert`, value: stableRoot })
         for (const row of rows)
           if (!coldFacade || row.id !== 2)
             methods.write({ type: `insert`, value: row })
@@ -249,14 +251,12 @@ export async function driveGraphPreparation(
           ),
         })),
   })
-  const fails = scenario === `Collection comparison throws`
   const peerRollback =
     scenario ===
     `complete graph snapshot waits while a peer optimistic edit rolls back`
   const snapshot =
     peerRollback ||
     scenario === `complete graph snapshot waits for root persistence`
-  const customCompare = scenario === `Collection comparison returns` || fails
   const fault = new Error(`graph comparison faults`)
   const gate = createDeferred<void>()
   const peerGate = createDeferred<void>()
@@ -322,12 +322,16 @@ export async function driveGraphPreparation(
     const rootBase = root.base
     const firstBase = first.base
     const secondBase = second.base
-    const base = () => [
-      rootBase.get(1)?.value ?? null,
-      rootBase.get(3)?.value ?? null,
-      firstBase.get(2)?.value ?? null,
-      secondBase.get(4)?.value ?? null,
-    ]
+    const base = () => {
+      const values = [
+        rootBase.get(1)?.value ?? null,
+        rootBase.get(3)?.value ?? null,
+        firstBase.get(2)?.value ?? null,
+        secondBase.get(4)?.value ?? null,
+      ]
+      if (customCompare) values.push(rootBase.get(stableRoot.id)?.value ?? null)
+      return values
+    }
     const publishSourceUpdate = () => {
       sourceSync.begin()
       for (const row of rows)
@@ -367,6 +371,7 @@ export async function driveGraphPreparation(
     const callbacks: Array<ReturnType<typeof base>> = []
     const callbackOrders: Array<Array<string | number>> = []
     const compareReads = new Map<string, ReturnType<typeof base>>()
+    let firstProposalCompared = false
     const subscription = root.subscribeChanges((batch) => {
       if (armed && batch.length) {
         callbacks.push(base())
@@ -377,10 +382,15 @@ export async function driveGraphPreparation(
 
     if (customCompare) {
       checkCompare = (left, right) => {
-        if (!armed || (left !== value && right !== value)) return
+        if (!armed) return
+        if (
+          (left === value + 1 && right === 0) ||
+          (right === value + 1 && left === 0)
+        )
+          firstProposalCompared = true
         const visible = base()
         compareReads.set(JSON.stringify(visible), visible)
-        if (fails) throw fault
+        if (fails && (left === value || right === value)) throw fault
       }
     }
     if (scenario === `an arrow index method prepares privately`) {
@@ -464,8 +474,14 @@ export async function driveGraphPreparation(
     // A missing or still-pending receipt must be observable without waiting
     // forever for a broken application.
     await Promise.resolve()
-    if (customCompare)
+    if (customCompare) {
       observe(`comparison-time graph reads`, [...compareReads.values()])
+      if (!fails)
+        observe(
+          `the first proposed root value is compared separately`,
+          firstProposalCompared,
+        )
+    }
     observe(`graph preparation settles`, {
       base: base(),
       status: root.status,

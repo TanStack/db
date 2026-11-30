@@ -127,6 +127,8 @@ export const generatedProperties = [
   `index-update.reentrant-registration`,
   `index-update.reentrant-comparator`,
   `index-update.prepared-point-write`,
+  `index-update.prepared-order-branch`,
+  `index-update.prepared-comparator`,
 ]
 
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
@@ -159,7 +161,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/index-update-oracle.property.test.ts`,
     `index-update`,
-    `reference-model-fixed nullish-fixed nullish-string-owners invalid-comparator rejected-comparator-writes collection-boundary queued-application reentrant-registration reentrant-comparator prepared-point-write comparator-equal-update mixed-key-deletion mixed-key-history temporal-key-owners mixed-public-snapshot binary-ownership month-day-equality`,
+    `reference-model-fixed nullish-fixed nullish-string-owners invalid-comparator rejected-comparator-writes collection-boundary queued-application reentrant-registration reentrant-comparator prepared-point-write prepared-order-branch prepared-comparator comparator-equal-update mixed-key-deletion mixed-key-history temporal-key-owners mixed-public-snapshot binary-ownership month-day-equality`,
   ],
   // transactions and mutations
   [

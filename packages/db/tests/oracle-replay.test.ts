@@ -1046,12 +1046,14 @@ describe(`named oracle replay manifest`, () => {
     // Generated matrix and index histories replay a seed and path. Fixed
     // index-update histories replay their enumerated cases.
     const seeded = direct.filter(({ status }) => status === `assertion`)
-    expect(seeded).toHaveLength(24)
+    expect(seeded).toHaveLength(26)
     for (const property of [
       `index-update.queued-application`,
       `index-update.reentrant-registration`,
       `index-update.reentrant-comparator`,
       `index-update.prepared-point-write`,
+      `index-update.prepared-order-branch`,
+      `index-update.prepared-comparator`,
     ])
       expect(seeded).toContainEqual(expect.objectContaining({ property }))
     for (const entry of direct) {

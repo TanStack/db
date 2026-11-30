@@ -558,6 +558,39 @@ export const heldRootFacadeCases: ReadonlyArray<FacadeCase> = [
     hold: true,
     rootLayout: { delivery: 'immediate wrapper' as const, held },
   })),
+  ...(['direct', 'immediate wrapper'] as const).flatMap((delivery) =>
+    (['rows only', 'facades'] as const).flatMap((projection) =>
+      (['moved', 'restored'] as const).map((held) => ({
+        name: `held root deletion and reinsertion ${held === 'moved' ? 'moves' : 'restores'} the row through ${delivery} with ${projection}`,
+        hold: true,
+        rootLayout: {
+          delivery,
+          held,
+          offers: 'membership' as const,
+          projection: projection === 'rows only' ? projection : undefined,
+        },
+      })),
+    ),
+  ),
+  {
+    name: 'two held root offers restore the layout beside a NaN key',
+    hold: true,
+    rootLayout: {
+      delivery: 'immediate wrapper',
+      held: 'restored',
+      peerKey: 'NaN',
+    },
+  },
+  {
+    name: 'held root deletion and reinsertion restore the layout beside a NaN key',
+    hold: true,
+    rootLayout: {
+      delivery: 'direct',
+      held: 'restored',
+      offers: 'membership',
+      peerKey: 'NaN',
+    },
+  },
 ]
 
 export const heldRootFacadeArbitrary = () =>
@@ -2510,6 +2543,15 @@ export function reachedHeldRootFacade(
         : []
     }
     const reads = at(trace, `comparison-time graph reads`)
+    if (scenario.graphPreparation === `Collection comparison returns`) {
+      const firstProposal = at(
+        trace,
+        `the first proposed root value is compared separately`,
+      )
+      return Array.isArray(reads) && reads.length > 0 && firstProposal === true
+        ? [scenario.name]
+        : []
+    }
     return (Array.isArray(reads) && reads.length > 0) ||
       at(trace, `first graph preparation read`) ||
       at(trace, `custom index registration`)

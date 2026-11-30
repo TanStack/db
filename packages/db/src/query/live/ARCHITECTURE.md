@@ -1882,7 +1882,7 @@ facade subscribers receive no successful publication for the failed group.
 Discard the private preparation before delivering crash status and health
 callbacks. The prior root and sibling rows remain available at that
 checkpoint, and independently authored optimistic writes retain their
-own lifetime. A root index failure follows this same rule.
+own lifetime. A failure during root index preparation follows this rule too.
 Source changes stay out of the crashed graph. A later buffered graph offer
 rejects with the crash cause before acceptance. Pending and later window
 requests reject with the same cause without offering new root output or
@@ -1892,11 +1892,14 @@ leaves the application's receipt fulfilled.
 
 A custom index installer that throws violates the installation contract.
 Discard the grouped change notifications and propagate the original error.
-If the group has accepted root output, leave the root's prior rows installed,
-crash the root, and reject its unapplied receipts with that error. In a
-child-only group the failed facade crashes, the error propagates from the
-flush, and the root keeps its prior status. A staged facade may already
-contain installed rows or custom index storage.
+If a required facade installer throws in a group with accepted root output,
+leave the root's prior rows installed, crash the root, and reject its
+unapplied receipts with that error. In a child-only group the failed facade
+crashes, the error propagates from the flush, and the root keeps its prior
+status. If the root's own installer throws after installing rows, the root
+crashes and rejects its unapplied receipts with the original error. A
+throwing installer can leave rows or custom index storage installed on the
+Collection it was installing.
 
 Classify root deltas against authoritative membership, including earlier queued
 sync writes, not the optimistic public view. An optimistic delete must not turn
@@ -1930,13 +1933,14 @@ queries must all observe the same fully materialized commit. The facade adapter
 may defer event delivery across its Collection transactions, but it must not
 defer state or index installation. Routing and identity remain inside D2.
 
-A failed flush under the installation contract is atomic. If a facade write
-or the root commit fails, every facade the flush wrote returns to its rows,
+A flush that fails before publication under the installation contract is
+atomic. Every facade the flush wrote returns to its rows,
 order, and key mapping from before the flush, the facades it created are
 disposed, and no facade publishes an event or a layout revision. The child
 deltas that flush consumed stay pending
 with the builder's pending root rows, so the next successful flush publishes
-each of them exactly once. No graph output reaches the adapter between a flush
+each of them exactly once. A callback that throws after application leaves
+the installed result and fulfilled receipt in place. No graph output reaches the adapter between a flush
 and its rollback, because the flush runs inside the graph run; a rollback that
 finds new pending deltas is an invariant violation. It restores the facades and
 discards the deferred events first, so the facades keep delivering events, and

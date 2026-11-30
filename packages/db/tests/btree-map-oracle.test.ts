@@ -98,8 +98,10 @@ const forkComparisonCases = forkDuringComparison.flatMap((operation) => [
     dense: true,
   },
 ])
+const forkAfterShift = `insert comparison after a sibling shift`
 const forkCases = [
   ...forkShapes,
+  forkAfterShift,
   ...forkComparisonCases.map(({ name }) => name),
 ]
 type ForkHistory = {
@@ -111,26 +113,45 @@ type ForkHistory = {
 
 function runComparisonFork(
   history: ForkHistory,
-  { operation, dense }: (typeof forkComparisonCases)[number],
+  {
+    operation,
+    dense,
+    afterShift,
+  }: {
+    operation: (typeof forkDuringComparison)[number]
+    dense: boolean
+    afterShift?: boolean
+  },
   observe: (checkpoint: string, value: unknown) => void,
 ): void {
   const model: ReferenceModel = new Map()
   const cut: { branch?: BTree<number, Payload> } = {}
   let armed = false
-  const original = new BTree<number, Payload>((left, right) => {
-    if (armed && !cut.branch) {
-      cut.branch = original.fork()
-      observe(`forked inside comparison`, history.shape)
-    }
-    return left - right
-  }, history.nodeSize)
-  const width = dense ? 64 : 2
+  const original = new BTree<number, Payload>(
+    (left, right) => {
+      // The late cut is useful only after an actual transfer to the left
+      // sibling. The boundary probes reach and the Map judges public reads.
+      const reachedShift =
+        afterShift &&
+        left === history.offset + 8 &&
+        right === history.offset + 7 &&
+        (Reflect.get(original, `_root`) as ForkNode).keys[0] ===
+          history.offset + 4
+      if (armed && !cut.branch && (!afterShift || reachedShift)) {
+        cut.branch = original.fork()
+        observe(`forked inside comparison`, history.shape)
+      }
+      return left - right
+    },
+    afterShift ? 4 : history.nodeSize,
+  )
+  const width = afterShift ? 6 : dense ? 64 : 2
   for (let key = 0; key < width; key++) {
     const id = history.offset + key * 2
     applyAction(original, model, { type: `put`, key: id, v: id })
   }
   const forkModel = new Map(model)
-  const key = history.offset + (operation === `insert` ? 1 : 2)
+  const key = history.offset + (afterShift ? 7 : operation === `insert` ? 1 : 2)
   const action: Action =
     operation === `delete`
       ? { type: `delete`, key }
@@ -175,7 +196,7 @@ oracleProperty<ForkHistory, Verdict, ForkHistory>({
   law: {
     statement: forkLaw,
     authority: `ARCHITECTURE.md, Coherent publication, and the numeric Map contract above. A fork stages tree edits before they can be installed.`,
-    limits: `Two branches over numeric keys and node sizes 4 through 8. The fork happens before a split or merge workload, or once during a comparison for an insert, overwrite or delete in an ordinary leaf or internal tree. Payload references are shared.`,
+    limits: `Two branches over numeric keys and node sizes 4 through 8. The fork happens before a split or merge workload, or once during a comparison for an insert, overwrite or delete in an ordinary leaf or internal tree. A size-four tree also forks in a leaf comparison after a sibling shift. Payload references are shared.`,
   },
   owns: [`src/utils/btree.ts`],
   histories: {
@@ -204,6 +225,14 @@ oracleProperty<ForkHistory, Verdict, ForkHistory>({
       const comparison = forkComparisonCases.find(
         ({ name }) => name === history.shape,
       )
+      if (history.shape === forkAfterShift) {
+        runComparisonFork(
+          history,
+          { operation: `insert`, dense: true, afterShift: true },
+          observe,
+        )
+        return
+      }
       if (comparison) {
         runComparisonFork(history, comparison, observe)
         return

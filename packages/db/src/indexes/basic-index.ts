@@ -26,6 +26,53 @@ function orderValue(value: unknown): unknown {
   return value instanceof Date ? value.getTime() : value
 }
 
+type IndexBucket<TKey> = Set<TKey> | IndexBucketDraft<TKey>
+
+/** Membership edits over a retained bucket, in insertion order. */
+class IndexBucketDraft<TKey> {
+  private edits = new Map<TKey, boolean>()
+  size: number
+
+  constructor(private readonly source: IndexBucket<TKey>) {
+    this.size = source.size
+  }
+
+  has(key: TKey): boolean {
+    return this.edits.get(key) ?? this.source.has(key)
+  }
+
+  add(key: TKey): void {
+    if (this.has(key)) return
+    this.size++
+    this.edits.delete(key)
+    this.edits.set(key, true)
+  }
+
+  delete(key: TKey): boolean {
+    if (!this.has(key)) return false
+    this.size--
+    this.edits.set(key, false)
+    return true
+  }
+
+  *[Symbol.iterator](): IterableIterator<TKey> {
+    for (const key of this.source) {
+      if (!this.edits.has(key)) yield key
+    }
+    for (const [key, included] of this.edits) {
+      if (included) yield key
+    }
+  }
+
+  install(): IndexBucket<TKey> {
+    for (const [key, included] of this.edits) {
+      this.source.delete(key)
+      if (included) this.source.add(key)
+    }
+    return this.source
+  }
+}
+
 /**
  * Basic index using Map + sorted Array.
  *
@@ -40,7 +87,7 @@ export class BasicIndex<
   TKey extends string | number = string | number,
 > extends BaseIndex<TKey> {
   // Map for O(1) equality lookups: indexedValue -> Set of PKs
-  private valueMap: MutableMap<unknown, Set<TKey>> = new Map()
+  private valueMap: MutableMap<unknown, IndexBucket<TKey>> = new Map()
   // Sorted array of unique indexed values for range queries
   private sortedValues: Array<any> = []
   private sortedExactValues: Array<unknown> = []
@@ -54,21 +101,25 @@ export class BasicIndex<
     draft.sortedValues = this.sortedValues
     draft.sortedExactValues = this.sortedExactValues
     draft.sharesOrder = true
+    this.sharesOrder = true
     draft.indexedKeys = new MapDraft(this.indexedKeys)
     return draft
   }
 
   protected override installPublicationDraft(draft: this): void {
-    ;(draft.valueMap as MapDraft<unknown, Set<TKey>>).install()
+    ;(draft.valueMap as MapDraft<unknown, IndexBucket<TKey>>).install((keys) =>
+      keys instanceof IndexBucketDraft ? keys.install() : keys,
+    )
     ;(draft.indexedKeys as MapDraft<TKey, true>).install()
     this.sortedValues = draft.sortedValues
     this.sortedExactValues = draft.sortedExactValues
+    this.sharesOrder = draft.sharesOrder
     super.installPublicationDraft(draft)
   }
 
-  private editBucket(value: unknown): Set<TKey> | undefined {
+  private editBucket(value: unknown): IndexBucket<TKey> | undefined {
     return this.valueMap instanceof MapDraft
-      ? this.valueMap.editable(value, (keys) => new Set(keys))
+      ? this.valueMap.editable(value, (keys) => new IndexBucketDraft(keys))
       : this.valueMap.get(value)
   }
 
@@ -321,7 +372,8 @@ export class BasicIndex<
    */
   equalityLookup(value: any): Set<TKey> {
     const normalizedValue = normalizeValue(value)
-    return this.valueMap.get(normalizedValue) ?? new Set()
+    const keys = this.valueMap.get(normalizedValue)
+    return keys instanceof Set ? keys : new Set(keys)
   }
 
   /**
@@ -381,7 +433,7 @@ export class BasicIndex<
     for (let i = startIdx; i < endIdx; i++) {
       const keys = this.valueMap.get(this.sortedExactValues[i])
       if (keys) {
-        keys.forEach((key) => result.add(key))
+        for (const key of keys) result.add(key)
       }
     }
 

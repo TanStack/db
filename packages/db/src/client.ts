@@ -1237,6 +1237,7 @@ export class DbClient {
       void applied.promise.catch(() => undefined)
       collection._state.acceptSyncTransaction({
         committed: true,
+        applicationStarted: false,
         appliedSuccessfully: false,
         layoutChanged: false,
         // A seed replaces any earlier seed of its row whole.

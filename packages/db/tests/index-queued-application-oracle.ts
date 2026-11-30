@@ -64,6 +64,10 @@ export function modelQueuedApplication({
     byValue: [[], hasEarlierEvent ? [] : [1], hasEarlierEvent ? [1] : [], [0]],
     order: [1, 0],
   }
+  const priorIndependent = hasIndependentWrite
+    ? { base: null, indexKeys: [] }
+    : null
+  const appliedIndependent = { base: next + 1, indexKeys: [2] }
   const priorIndexes = hasCompanion ? [priorIndex, priorIndex] : [priorIndex]
   const nextIndexes = hasCompanion ? [nextIndex, nextIndex] : [nextIndex]
   return {
@@ -94,17 +98,26 @@ export function modelQueuedApplication({
         : null,
       callbackReads: fails
         ? [
-            [`health`, priorBase, priorIndexes],
+            [`health`, priorBase, priorIndexes, priorIndependent],
             ...(hasIndependentWrite
-              ? [[`rows`, priorBase, priorIndexes, next + 1]]
+              ? [
+                  [
+                    `rows`,
+                    priorBase,
+                    priorIndexes,
+                    appliedIndependent,
+                    next + 1,
+                  ],
+                ]
               : []),
-            [`status`, priorBase, priorIndexes],
+            [`status`, priorBase, priorIndexes, priorIndependent],
           ]
         : [
             [
               `rows`,
               nextBase,
               nextIndexes,
+              null,
               ...(hasEarlierEvent ? [1, next] : [next]),
             ],
           ],
@@ -192,12 +205,22 @@ export async function driveQueuedApplication(
         ),
         order: retainedIndex.takeFromStart(2).map((id) => id - key),
       }))
+    const independentRowsAndIndex = () =>
+      hasIndependentWrite
+        ? {
+            base: collection.base.get(key + 2)?.value ?? null,
+            indexKeys: [...index.equalityLookup(next + 1)].map(
+              (id) => id - key,
+            ),
+          }
+        : null
     const delivery: Array<string> = []
     const callbackReads: Array<
       [
         string,
         ReturnType<typeof base>,
         ReturnType<typeof publicIndexes>,
+        ReturnType<typeof independentRowsAndIndex>,
         ...Array<number>,
       ]
     > = []
@@ -207,6 +230,7 @@ export async function driveQueuedApplication(
           `rows`,
           base(),
           publicIndexes(),
+          independentRowsAndIndex(),
           ...changes
             .map(({ value }) => value.value)
             .sort((left, right) => left - right),
@@ -216,11 +240,21 @@ export async function driveQueuedApplication(
       { includeInitialState: false },
     )
     const status = collection.on(`status:crashed`, () => {
-      callbackReads.push([`status`, base(), publicIndexes()])
+      callbackReads.push([
+        `status`,
+        base(),
+        publicIndexes(),
+        independentRowsAndIndex(),
+      ])
     })
     const health = collection.on(`health:change`, () => {
       if (collection.health.error?.cause === fault)
-        callbackReads.push([`health`, base(), publicIndexes()])
+        callbackReads.push([
+          `health`,
+          base(),
+          publicIndexes(),
+          independentRowsAndIndex(),
+        ])
     })
     const gate = createDeferred<void>()
     const local = createTransaction({

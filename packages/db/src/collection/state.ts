@@ -3,6 +3,7 @@ import { SortedMap } from '../SortedMap'
 import { enrichRowWithVirtualProps } from '../virtual-props.js'
 import { withPublicationContext } from '../scheduler.js'
 import { reportUncaught } from '../utils/callbacks.js'
+import { areSameValueZeroEqual } from '../utils/comparison.js'
 import {
   DuplicateTransactionIdError,
   SyncQueueInvariantError,
@@ -82,6 +83,7 @@ type PreparedSyncApplication<
 type SyncBatchKeys<TKey, TOutput extends object> = {
   keys: Set<TKey>
   firstSyncOperations: Map<TKey, OptimisticChangeMessage<TOutput>>
+  reinsertsKey: boolean
 }
 
 function sameIndexRow(
@@ -163,6 +165,7 @@ interface PendingSyncedTransaction<
   TKey extends string | number = string | number,
 > {
   committed: boolean
+  applicationStarted: boolean
   appliedSuccessfully: boolean
   layoutChanged: boolean
   /** The offered publication can be taken only when this transaction commits. */
@@ -1393,18 +1396,20 @@ export class CollectionStateManager<
       TKey,
       OptimisticChangeMessage<TOutput>
     >()
+    let reinsertsKey = false
     for (const transaction of transactions) {
       for (const operation of transaction.operations) {
         const key = operation.key as TKey
         keys.add(key)
         if (!firstSyncOperations.has(key))
           firstSyncOperations.set(key, operation)
+        else if (operation.type === `insert`) reinsertsKey = true
       }
       for (const [key] of transaction.rowMetadataWrites) {
         keys.add(key)
       }
     }
-    return { keys, firstSyncOperations }
+    return { keys, firstSyncOperations, reinsertsKey }
   }
 
   private writeSyncedRow(
@@ -2005,7 +2010,15 @@ export class CollectionStateManager<
         this.lifecycle.crash(error)
         throw error
       }
-      const previousLayout = layoutChanged ? [...this.keys()] : undefined
+      const batchKeys = this.syncBatchKeys(committedSyncedTransactions)
+      // Separate offers can remove and reinsert a key without changing its
+      // final row value. Compare order even when neither offer flags a move.
+      const checkLayout =
+        layoutChanged ||
+        (committedSyncedTransactions.length > 1 &&
+          batchKeys.reinsertsKey &&
+          this.config.compare !== undefined)
+      const previousLayout = checkLayout ? [...this.keys()] : undefined
       // Related preparation can accept a later root transaction. Remove
       // only this batch so that the next drain still sees it.
       this.pendingSyncedTransactions.splice(
@@ -2013,7 +2026,12 @@ export class CollectionStateManager<
         committedSyncedTransactions.length,
       )
 
-      const batchKeys = this.syncBatchKeys(committedSyncedTransactions)
+      // A receiving adapter can reenter during publication. Once application
+      // starts, it must retain the ownership changes attached to this write.
+      for (const transaction of committedSyncedTransactions) {
+        transaction.applicationStarted = true
+      }
+
       // A truncate listener can register an index before the new rows arrive.
       const restoreIndexedBatch =
         !prepared && (hasTruncateSync || this.indexes.indexes.size)
@@ -2088,7 +2106,9 @@ export class CollectionStateManager<
       const visibleLayoutChanged =
         previousLayout !== undefined &&
         (previousLayout.length !== this.size ||
-          [...this.keys()].some((key, index) => key !== previousLayout[index]))
+          [...this.keys()].some(
+            (key, index) => !areSameValueZeroEqual(key, previousLayout[index]),
+          ))
       // markReady may skip its transition, and then the batch still emits.
       let emitted = false as boolean
       const emit = () => {

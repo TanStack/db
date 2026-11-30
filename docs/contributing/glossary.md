@@ -148,7 +148,7 @@ earlier node alone.
 | abort | A cancellation signal sent to work that may still be in flight. When core aborts a subset load, that load is over for core: its later outcome decides nothing, holds no readiness, and no replay waits for it. | Release, rollback, or guaranteed transport cancellation. |
 | transport | Provider work such as an HTTP request or stream. A transport may be shared, may outlive abort, and need not map one-to-one to a physical acquisition. | Acquisition attempt or demand. |
 | settlement | A promise becoming fulfilled or rejected. Qualify what settled. | Success, application, or publication. |
-| applied receipt | The `SyncAppliedReceipt` returned by `commit()`. It settles when that sync transaction's writes and events become visible, or rejects if they are abandoned. | Provider completion or source exhaustion. |
+| applied receipt | The `SyncAppliedReceipt` returned by `commit()`. Fulfillment confirms publication of the sync transaction. Rejection means publication failed or was abandoned. An adapter needs separate evidence of rollback before retrying. For example, a custom index installer that violates its contract can fail after core installs rows. | Provider completion or source exhaustion. |
 | applied settlement | The law that a successful subset load waits for every applied receipt that establishes its result. | Publication of a larger graph result. |
 | window | The requested ordered view described by offset and limit. | Loaded prefix or established source extent. |
 | prefix | Source rows from the start of one declared order through a finite boundary. | Page, window, or proof of exhaustion. |

@@ -2589,40 +2589,34 @@ function checkProgress(
 
   if (history.holdFacade) {
     const [prior] = expected.prior
-    const deletionIndex = trace.findIndex(
-      ({ checkpoint }) => checkpoint === 'facade-callback',
-    )
-    const deliveredRoot = facts<Snapshot>(
-      trace.slice(0, Math.max(0, deletionIndex)),
-      'live-callback',
-    ).at(-1)?.live
     // The departing facade belongs to the replacement publication. It can
-    // run before the waiting window's later move, or during a combined result.
-    const publishedRows = [expected.replayReplacement, expected.final].find(
-      (rows) => isDeepStrictEqual(rows, deliveredRoot),
-    )
+    // publish before the waiting window's later move, or with that move.
+    // All rows are installed before either subscriber runs.
+    const allowed = [expected.replayReplacement, expected.final].map((live) => [
+      {
+        live,
+        detailIds: [],
+        changes: [{ type: 'delete', id: prior?.id }],
+      },
+    ])
     const events = facts<{
       live: Array<WindowRow>
       detailIds: Array<number>
       changes: Array<{ type: string; id: number }>
-    }>(trace, 'facade-callback')
-    const fault = differs(
-      'retained facade deletion',
-      publication,
-      events.map(({ live, detailIds, changes }) => ({
-        live,
-        detailIds,
-        changes,
-      })),
-      [
-        {
-          live: publishedRows,
-          detailIds: [],
-          changes: [{ type: 'delete', id: prior?.id }],
-        },
-      ],
-    )
-    if (fault) return fault
+    }>(trace, 'facade-callback').map(({ live, detailIds, changes }) => ({
+      live,
+      detailIds,
+      changes,
+    }))
+    if (!allowed.some((snapshot) => isDeepStrictEqual(events, snapshot)))
+      return {
+        ...violation(
+          'retained facade deletion',
+          'deletion did not expose a complete replacement',
+          publication,
+        ),
+        values: { actual: events, expected: allowed },
+      }
   }
   if (history.moveWindow) {
     const [admission] = facts<WindowCut>(trace, 'window-request')
@@ -2718,7 +2712,9 @@ function checkProgress(
         }
       }
     }
-    if (checkpoint === 'live-callback') {
+    // Both callbacks read the installed root. Either can observe its new
+    // publication first. Neither can read an earlier one afterward.
+    if (checkpoint === 'live-callback' || checkpoint === 'facade-callback') {
       const { live, rawHasPivot } = value as Snapshot
       const next = cuts.findIndex(
         (cut, index) => index >= rootPublished && isDeepStrictEqual(cut, live),
@@ -2726,7 +2722,9 @@ function checkProgress(
       if (callbackReturned && !rawHasPivot && next >= 0) rootPublished = next
       const fault =
         differs(checkpoint, publication, live, cuts[rootPublished]) ??
-        differs('root event fold', publication, [...rows.values()], live)
+        (checkpoint === 'live-callback'
+          ? differs('root event fold', publication, [...rows.values()], live)
+          : undefined)
       if (fault) return fault
     }
     if (checkpoint === 'downstream-callback') {

@@ -40,15 +40,29 @@ type Request = 'page' | 'tie' | 'full source'
 const requestRole = (options: LoadSubsetOptions): Request =>
   options.limit !== undefined ? 'page' : options.where ? 'tie' : 'full source'
 const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
-function watchOutcome(receipt: true | Promise<void>) {
+type OrderedPublication = {
+  window: { offset: number; limit: number } | undefined
+  rows: Array<number>
+}
+function watchOutcome(
+  receipt: true | Promise<void>,
+  readPublication: () => OrderedPublication,
+) {
   let status: 'pending' | 'fulfilled' | 'rejected' =
     receipt === true ? 'fulfilled' : 'pending'
+  let publication = receipt === true ? readPublication() : undefined
   if (receipt !== true)
     void receipt.then(
-      () => (status = 'fulfilled'),
+      () => {
+        status = 'fulfilled'
+        publication = readPublication()
+      },
       () => (status = 'rejected'),
     )
-  return () => status
+  return {
+    status: () => status,
+    publication: () => publication,
+  }
 }
 export const replacedWhileIssuing = 'page replaced its source before returning'
 export const uninterrupted = 'uninterrupted page and tie settled synchronously'
@@ -71,6 +85,10 @@ export function modelOrderedSourceTruncate(history: TruncateHistory) {
       : ['page', 'tie'],
     readinessAfterSettlement: 'ready',
     preloadAfterSettlement: 'fulfilled',
+    preloadPublication: {
+      window: { offset: 0, limit: 1 },
+      rows: [history.firstId],
+    },
     rowsAfterSettlement: [history.firstId],
     cleanup: 'cleaned-up',
   }
@@ -140,8 +158,8 @@ export function reachedOrderedSourceTruncate(
 // The real on-demand Collection returns literal true from its first ordered
 // page. On replacement, that same adapter call commits a truncate and holds
 // each new acquisition until the host has reached the replacement checkpoint.
-// It records acquisition options before answering and public rows after
-// preload settles. Node and Chromium drive these same cuts.
+// It records acquisition options before answering and the public snapshot in
+// the preload reaction. Node and Chromium drive these same cuts.
 export async function driveOrderedSourceTruncate(
   history: TruncateHistory,
   observe: (checkpoint: string, value: unknown) => void,
@@ -196,9 +214,13 @@ export async function driveOrderedSourceTruncate(
       .orderBy(({ row }) => row.rank)
       .limit(1),
   )
+  const readPublication = () => ({
+    window: live.utils.getWindow(),
+    rows: live.toArray.map(({ id }) => id),
+  })
   try {
     const preload = live.preload()
-    const preloadOutcome = watchOutcome(preload)
+    const preloadOutcome = watchOutcome(preload, readPublication)
     observe('acquisitionsAtReturn', [...requests])
     observe('readinessAtReturn', live.status)
     observe(
@@ -213,7 +235,7 @@ export async function driveOrderedSourceTruncate(
         requests.includes('full source') &&
         live.toArray.length === 0,
     )
-    observe('preloadBeforeRelease', preloadOutcome())
+    observe('preloadBeforeRelease', preloadOutcome.status())
     replacement.replayReleased = true
     releaseReplay()
     // The controlled source has answered every request at this point. Its
@@ -222,7 +244,8 @@ export async function driveOrderedSourceTruncate(
     await nextTask()
     observe('acquire', [...requests].sort())
     observe('readinessAfterSettlement', live.status)
-    observe('preloadAfterSettlement', preloadOutcome())
+    observe('preloadAfterSettlement', preloadOutcome.status())
+    observe('preloadPublication', preloadOutcome.publication())
     observe(
       'rowsAfterSettlement',
       live.toArray.map(({ id }) => id),
@@ -267,6 +290,10 @@ export const stagedTieWithHeldPage = 'local read starts a held ordered widening'
 // Only the widening can start a page from inside that refill's local read.
 // While its answer is held, no tie for the refill's new boundary may issue.
 export function modelOrderedSourceWidening(history: WideningHistory) {
+  const publication = {
+    window: { offset: 0, limit: history.widenWhileReading ? history.width : 1 },
+    rows: [history.firstId + 1],
+  }
   return {
     heldWidening: history.widenWhileReading,
     requestsBeforeRelease: history.widenWhileReading
@@ -290,9 +317,14 @@ export function modelOrderedSourceWidening(history: WideningHistory) {
     rankTwoTieBeforeRelease: !history.widenWhileReading,
     rankTwoTieAfterRelease: true,
     preloadAfterSettlement: 'fulfilled',
+    preloadPublication: {
+      window: { offset: 0, limit: 1 },
+      rows: publication.rows,
+    },
     wideningAfterSettlement: history.widenWhileReading
       ? 'fulfilled'
       : 'not requested',
+    wideningPublication: history.widenWhileReading ? publication : undefined,
     windowAfterSettlement: history.widenWhileReading ? history.width : 1,
     rowsAfterSettlement: [history.firstId + 1],
   }
@@ -338,7 +370,7 @@ export async function driveOrderedSourceWidening(
   let heldWidening = false
   let move: true | Promise<void> | undefined
   let moveOutcome: ReturnType<typeof watchOutcome> | undefined
-  const readMoveOutcome = () => moveOutcome?.() ?? 'not requested'
+  const readMoveOutcome = () => moveOutcome?.status() ?? 'not requested'
   const isWideningHeld = () => heldWidening && move instanceof Promise
   class ObservedIndex extends BTreeIndex<number> {
     takeFromStart(...args: Parameters<BTreeIndex<number>['takeFromStart']>) {
@@ -415,32 +447,38 @@ export async function driveOrderedSourceWidening(
       .orderBy(({ row }) => row.rank)
       .limit(1),
   )
+  const readPublication = () => ({
+    window: live.utils.getWindow(),
+    rows: live.toArray.map(({ row }) => row.id),
+  })
   function readCallback() {
     insideWidening = true
     try {
       move = live.utils.setWindow({ limit: history.width })
-      moveOutcome = watchOutcome(move)
+      moveOutcome = watchOutcome(move, readPublication)
     } finally {
       insideWidening = false
     }
   }
   try {
     const preload = live.preload()
-    const preloadOutcome = watchOutcome(preload)
+    const preloadOutcome = watchOutcome(preload, readPublication)
     firstPage.resolve()
     await nextTask()
     observe('heldWidening', isWideningHeld())
     observe('requestsBeforeRelease', [...requests])
     observe('windowBeforeRelease', live.utils.getWindow()?.limit)
-    observe('preloadBeforeRelease', preloadOutcome())
+    observe('preloadBeforeRelease', preloadOutcome.status())
     observe('wideningBeforeRelease', readMoveOutcome())
     observe('rankTwoTieBeforeRelease', ties.includes(2))
     widening.resolve()
     await Promise.race([Promise.all([preload, move]), nextTask()])
     await nextTask()
     observe('rankTwoTieAfterRelease', ties.includes(2))
-    observe('preloadAfterSettlement', preloadOutcome())
+    observe('preloadAfterSettlement', preloadOutcome.status())
+    observe('preloadPublication', preloadOutcome.publication())
     observe('wideningAfterSettlement', readMoveOutcome())
+    observe('wideningPublication', moveOutcome?.publication())
     observe('windowAfterSettlement', live.utils.getWindow()?.limit)
     observe(
       'rowsAfterSettlement',

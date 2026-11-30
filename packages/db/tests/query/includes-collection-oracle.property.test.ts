@@ -50,6 +50,7 @@ import {
   heldRootFacadeLaw,
   reachedHeldRootFacade,
 } from './includes-held-root-publication-oracle.js'
+import { firstAcceptedRootWait } from './includes-root-layout-publication-oracle.js'
 import {
   assertDeleteIdentityEvents,
   assertFacadeRootSnapshots,
@@ -1606,7 +1607,7 @@ describe(`Collection-valued includes oracle`, () => {
     law: {
       statement: heldRootFacadeLaw,
       authority: `ARCHITECTURE.md, Nested materialization, Coherent publication, Cleanup, restart, and detached waiters, applied settlement, and law 13 (Space)`,
-      limits: `Up to three existing facade buckets over an optional persisting root edit. An application can span two root writes or up to 15 insert/retract or route round trips, including accepted root batches with each child change. A configured sync wrapper can delay or abort an offer. Balanced changes cross a queued insert, an independent open snapshot, and a complete accepted snapshot held by a required facade. A rank-only move reorders two root rows through direct or wrapped delivery. Real facade indexes can throw during preparation or rollback. A root index can throw while installing an update or a new root key after facade preparation. A later facade's index can start an optimistic mutation on an earlier facade. Root or facade subscribers can throw after publication. Owner cleanup can end a held root application or run in a root subscriber during a route move. One restart follows each cleanup.`,
+      limits: `Up to three existing facade buckets over an optional persisting root edit. An application can span two root writes or up to 15 insert/retract or route round trips, including accepted root batches with each child change. A configured sync wrapper can delay or abort an offer. Balanced changes cross a queued insert, an independent open snapshot, and a complete accepted snapshot held by a required facade. A rank-only move reorders two root rows through direct or wrapped delivery. A held ordered root can delete and reinsert one row through separate accepted offers with or without Collection facades. The receiver reads both held returns and the settled publication. Real facade indexes can throw during preparation or rollback. A root index can throw while installing an update or a new root key after facade preparation. A later facade's index can start an optimistic mutation on an earlier facade. Root or facade subscribers can throw after publication. Owner cleanup can end a held root application or run in a root subscriber during a route move. One restart follows each cleanup.`,
     },
     owns: [
       `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.extendPipelineWithChangeProcessing`,
@@ -1655,6 +1656,23 @@ describe(`Collection-valued includes oracle`, () => {
     check: checkHeldRootFacade,
     calibrations: [
       {
+        name: `rejects mixed graph reads during one of the armed comparisons`,
+        law: heldRootFacadeLaw,
+        history: { constructed: `Collection comparison returns` },
+        corrupt: (trace, { value }) =>
+          trace.map((observation) =>
+            observation.checkpoint === `comparison-time graph reads`
+              ? {
+                  ...observation,
+                  value: [
+                    [0, 0, 0, 0, 0],
+                    [value + 1, 0, 0, 0, 0],
+                  ],
+                }
+              : observation,
+          ),
+      },
+      {
         name: `rejects new root values in their old order`,
         law: heldRootFacadeLaw,
         difference: `held root or facade observations differ`,
@@ -1664,7 +1682,7 @@ describe(`Collection-valued includes oracle`, () => {
             observation.checkpoint === `graph comparison order`
               ? {
                   ...observation,
-                  value: { final: [1, 3], callbacks: [[1, 3]] },
+                  value: { final: [0, 1, 3], callbacks: [[0, 1, 3]] },
                 }
               : observation,
           ),
@@ -1677,6 +1695,32 @@ describe(`Collection-valued includes oracle`, () => {
           constructed: `root waits beyond an earlier accepted child-only write`,
         },
         corrupt: (trace, { value }) => omitEarlierChildDelivery(trace, value),
+      },
+      {
+        name: `rejects a root layout exposed at only the first held return`,
+        law: heldRootFacadeLaw,
+        difference: `held root or facade observations differ`,
+        history: {
+          constructed: `held root deletion and reinsertion moves the row through direct with facades`,
+        },
+        corrupt: (trace) =>
+          trace.map((observation) => {
+            if (observation.checkpoint !== firstAcceptedRootWait)
+              return observation
+            const value = observation.value as {
+              snapshot: { layoutRevision: number }
+            }
+            return {
+              ...observation,
+              value: {
+                ...value,
+                snapshot: {
+                  ...value.snapshot,
+                  layoutRevision: value.snapshot.layoutRevision + 1,
+                },
+              },
+            }
+          }),
       },
     ],
   })
@@ -2193,4 +2237,118 @@ oracleProperty({
   driver: driveFacadeQueuePublication,
   reached: reachedFacadeQueuePublication,
   check: checkFacadeQueuePublication,
+  calibrations: [
+    {
+      name: `grouped facade installation delivers a mixed snapshot to a subscriber`,
+      law: facadeQueuePublicationLaw,
+      history: {
+        constructed: `grouped facade installation with one accepted root offer succeeds`,
+      },
+      corrupt: (trace, { keyOffset }) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `after grouped facade installation`)
+            return entry
+          const result = entry.value as {
+            successCallbacks: Array<{ rows: object }>
+          }
+          const [first, ...remaining] = result.successCallbacks
+          return {
+            ...entry,
+            value: {
+              ...result,
+              successCallbacks: [
+                {
+                  ...first,
+                  rows: {
+                    ...first!.rows,
+                    'second facade': [{ id: keyOffset + 4, value: 0 }],
+                  },
+                },
+                ...remaining,
+              ],
+            },
+          }
+        }),
+    },
+    {
+      name: `grouped facade installation delivers the right value under the wrong key`,
+      law: facadeQueuePublicationLaw,
+      history: {
+        constructed: `grouped facade installation with child-only output succeeds`,
+      },
+      corrupt: (trace, { keyOffset }) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `after grouped facade installation`)
+            return entry
+          const result = entry.value as {
+            successCallbacks: Array<{ changes: Array<object> }>
+          }
+          const [first, ...remaining] = result.successCallbacks
+          return {
+            ...entry,
+            value: {
+              ...result,
+              successCallbacks: [
+                {
+                  ...first,
+                  changes: [{ ...first!.changes[0], key: keyOffset + 4 }],
+                },
+                ...remaining,
+              ],
+            },
+          }
+        }),
+    },
+    {
+      name: `grouped facade installation fulfills an applied receipt before a callback`,
+      law: facadeQueuePublicationLaw,
+      history: {
+        constructed: `grouped facade installation with two accepted root offers succeeds`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `after grouped facade installation`)
+            return entry
+          const result = entry.value as {
+            receipts: Array<{ callbacksBeforeFulfillment: Array<string> }>
+          }
+          const [first, ...remaining] = result.receipts
+          return {
+            ...entry,
+            value: {
+              ...result,
+              receipts: [
+                {
+                  ...first,
+                  callbacksBeforeFulfillment:
+                    first!.callbacksBeforeFulfillment.slice(0, -1),
+                },
+                ...remaining,
+              ],
+            },
+          }
+        }),
+    },
+    {
+      name: `the facade publishes with its newly registered index still on the prior row`,
+      law: facadeQueuePublicationLaw,
+      history: {
+        constructed: `a prepared facade starts persisting during later root-bearing preparation`,
+      },
+      corrupt: (trace, { keyOffset }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `the graph result after facade persistence`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  indexAtPublication: [
+                    { priorKeys: [keyOffset + 4], proposedKeys: [] },
+                  ],
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

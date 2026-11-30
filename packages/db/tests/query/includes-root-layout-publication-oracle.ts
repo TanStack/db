@@ -23,8 +23,11 @@ export type RootLayoutPlan =
       held?: never
     }
   | {
-      delivery: 'immediate wrapper'
+      delivery: 'direct' | 'immediate wrapper'
       held: 'moved' | 'restored'
+      offers?: 'membership'
+      projection?: 'rows only'
+      peerKey?: 'NaN'
     }
 
 type ReceiptState = {
@@ -33,6 +36,8 @@ type ReceiptState = {
 }
 
 const acceptedRootsWait = 'two accepted root layout offers await application'
+export const firstAcceptedRootWait =
+  'first accepted root layout offer awaits application'
 
 type SourceRow = {
   id: number
@@ -42,7 +47,7 @@ type SourceRow = {
   value: number
 }
 
-function layoutInput(value: number, pairs: number) {
+function layoutInput(value: number, pairs: number, plan: RootLayoutPlan) {
   const first: SourceRow = {
     id: 1,
     group: 1,
@@ -63,7 +68,15 @@ function layoutInput(value: number, pairs: number) {
     kind: 'child',
     value: parent.value + 2,
   }))
-  return { first, second, children, moved: { ...first, rank: -first.rank } }
+  const resultKey = (id: number) =>
+    plan.held && plan.peerKey === 'NaN' && id === second.id ? NaN : id
+  return {
+    first,
+    second,
+    children,
+    moved: { ...first, rank: -first.rank },
+    resultKey,
+  }
 }
 
 // ARCHITECTURE.md, Coherent publication, requires a layout notification when
@@ -74,21 +87,29 @@ function layoutInput(value: number, pairs: number) {
 export function modelRootLayoutPublication(
   value: number,
   pairs: number,
-  { delivery, held }: RootLayoutPlan,
+  plan: RootLayoutPlan,
 ) {
-  const { first, second, children, moved } = layoutInput(value, pairs)
+  const { delivery, held } = plan
+  const includes = !held || plan.projection !== 'rows only'
+  const { first, second, children, moved, resultKey } = layoutInput(
+    value,
+    pairs,
+    plan,
+  )
   const snapshot = (parents: Array<SourceRow>, layoutRevision: number) => {
     parents.sort((left, right) => left.rank - right.rank)
     const keys = parents.map(({ id }) => id)
     return {
-      keys,
+      keys: keys.map(resultKey),
       observerKeys: keys,
       rows: parents.map((parent) => [
         parent.id,
         parent.value,
-        children
-          .filter((child) => child.group === parent.group)
-          .map((child) => [child.id, child.value]),
+        includes
+          ? children
+              .filter((child) => child.group === parent.group)
+              .map((child) => [child.id, child.value])
+          : [],
       ]),
       stableFacades: true,
       layoutRevision,
@@ -102,16 +123,20 @@ export function modelRootLayoutPublication(
     callbacks: [{ changes: [], snapshot: after }],
   }
   if (held) {
-    // The two accepted offers change a value privately, then restore it.
-    // Compare the final order with the last published snapshot.
+    // The first accepted offer changes a value or removes a row privately.
+    // The second restores the projected values. Compare the final order with
+    // the last published snapshot.
     const receiptStates = (
       application: 'pending' | 'fulfilled',
-    ): Array<ReceiptState> => [
-      { accepted: true, application },
-      { accepted: true, application },
-    ]
+      count = 2,
+    ): Array<ReceiptState> =>
+      Array.from({ length: count }, () => ({ accepted: true, application }))
     return {
       'before root layout move': prior,
+      [firstAcceptedRootWait]: {
+        ...prior,
+        receipts: receiptStates('pending', 1),
+      },
       [acceptedRootsWait]: { ...prior, receipts: receiptStates('pending') },
       'after root layout application': {
         ...(held === 'moved' ? published : prior),
@@ -136,10 +161,16 @@ export function modelRootLayoutPublication(
 export async function driveRootLayoutPublication(
   value: number,
   pairs: number,
-  { delivery, held }: RootLayoutPlan,
+  plan: RootLayoutPlan,
   observe: (cut: string, observation: unknown) => void,
 ): Promise<void> {
-  const { first, second, children, moved } = layoutInput(value, pairs)
+  const { delivery, held } = plan
+  const includes = !held || plan.projection !== 'rows only'
+  const { first, second, children, moved, resultKey } = layoutInput(
+    value,
+    pairs,
+    plan,
+  )
   let writer!: Parameters<SyncConfig<SourceRow>['sync']>[0]
   const source = createCollection<SourceRow>({
     getKey: ({ id }) => id,
@@ -156,7 +187,7 @@ export async function driveRootLayoutPublication(
     },
   })
   const options = liveQueryCollectionOptions({
-    getKey: ({ id }) => id,
+    getKey: ({ id }) => resultKey(id),
     query: (q) =>
       q
         .from({ parent: source })
@@ -165,13 +196,18 @@ export async function driveRootLayoutPublication(
         .select(({ parent }) => ({
           id: parent.id,
           value: parent.value,
-          children: include(
-            q
-              .from({ child: source })
-              .where(({ child }) => eq(child.kind, 'child'))
-              .where(({ child }) => eq(child.group, parent.group))
-              .select(({ child }) => ({ id: child.id, value: child.value })),
-          ),
+          children: includes
+            ? include(
+                q
+                  .from({ child: source })
+                  .where(({ child }) => eq(child.kind, 'child'))
+                  .where(({ child }) => eq(child.group, parent.group))
+                  .select(({ child }) => ({
+                    id: child.id,
+                    value: child.value,
+                  })),
+              )
+            : null,
         })),
   })
   let recordCoreReturn: (() => void) | undefined
@@ -210,6 +246,7 @@ export async function driveRootLayoutPublication(
                 ...params,
                 commit(signal) {
                   const receipt = params.commit(signal)
+                  if (recordingHeldReceipts) recordHeldReceipt(receipt)
                   recordCoreReturn?.()
                   return receipt
                 },
@@ -270,7 +307,9 @@ export async function driveRootLayoutPublication(
   let settlement: Promise<unknown> | undefined
   return withOracleCleanup(async () => {
     await live.preload()
-    const facades = [live.get(1)?.children, live.get(2)?.children]
+    const facades = [first.id, second.id].map(
+      (id) => live.get(resultKey(id))?.children,
+    )
     const initialRevision = observer.getSnapshot().layoutRevision
     const snapshot = () => {
       const observed = observer.getSnapshot()
@@ -283,14 +322,14 @@ export async function driveRootLayoutPublication(
         rows: rows.map(({ id, value, children }) => [
           id,
           value,
-          children.toArray.map((child: Pick<SourceRow, 'id' | 'value'>) => [
-            child.id,
-            child.value,
-          ]),
+          (children?.toArray ?? []).map(
+            (child: Pick<SourceRow, 'id' | 'value'>) => [child.id, child.value],
+          ),
         ]),
         stableFacades:
           facades.every(
-            (facade, index) => live.get(index + 1)?.children === facade,
+            (facade, index) =>
+              live.get(resultKey(index + 1))?.children === facade,
           ) && rows.every(({ id, children }) => children === facades[id - 1]),
         layoutRevision: observed.layoutRevision - initialRevision,
       }
@@ -303,49 +342,66 @@ export async function driveRootLayoutPublication(
       })
     })
     callbacks.length = 0
+    const expectedProjectionReached = includes
+      ? facades[0] !== facades[1] &&
+        facades.every((facade) => facade?.size === 1)
+      : facades.every((facade) => facade === null)
     const publication = () => ({
       snapshot: snapshot(),
       callbacks: [...callbacks],
     })
     observe('before root layout move', publication())
     if (held) {
-      // Leave a different local row's nonoptimistic mutation in persistence,
-      // so both source updates reach root acceptance without changing reads.
+      // Leave a nonoptimistic root mutation in persistence, so both source
+      // updates reach root acceptance without changing reads.
       const transaction = createTransaction({
         autoCommit: false,
         mutationFn: () => persistence.promise,
       })
+      const holdingKey = plan.peerKey === 'NaN' ? first.id : second.id
       transaction.mutate(() =>
-        live.update(second.id, { optimistic: false }, (row) => {
+        live.update(holdingKey, { optimistic: false }, (row) => {
           row.value = -1
         }),
       )
       settlement = transaction.commit()
       recordingHeldReceipts = true
+      const receipts = () => heldReceipts.map((state) => ({ ...state }))
+      recordCoreReturn = () =>
+        observe(
+          heldReceipts.length === 1 ? firstAcceptedRootWait : acceptedRootsWait,
+          {
+            ...publication(),
+            receipts: receipts(),
+          },
+        )
+      const membership = plan.offers === 'membership'
       const firstOffer = {
         ...(held === 'restored' ? moved : first),
         value: value + 2,
       }
       const finalOffer = held === 'restored' ? first : moved
-      const update = (row: SourceRow) => {
+      const update = (type: 'delete' | 'insert' | 'update', row: SourceRow) => {
         writer.begin()
-        writer.write({ type: 'update', value: row })
+        writer.write({ type, value: row })
         writer.commit()
         const applied = source.base.get(row.id)
-        return applied?.value === row.value && applied.rank === row.rank
+        return type === 'delete'
+          ? applied === undefined
+          : applied?.value === row.value && applied.rank === row.rank
       }
-      const authoredPrefix = update(firstOffer)
-      const authoredFinal = update(finalOffer)
-      const receipts = () => heldReceipts.map((state) => ({ ...state }))
+      const authoredPrefix = update(
+        membership ? 'delete' : 'update',
+        firstOffer,
+      )
+      const authoredFinal = update(membership ? 'insert' : 'update', finalOffer)
       observe(
         'root layout history entered',
         transaction.state === 'persisting' &&
           authoredPrefix &&
           authoredFinal &&
-          facades[0] !== facades[1] &&
-          facades.every((facade) => facade?.size === 1),
+          expectedProjectionReached,
       )
-      observe(acceptedRootsWait, { ...publication(), receipts: receipts() })
       persistence.resolve()
       await settlement
       await Promise.resolve()
@@ -367,8 +423,7 @@ export async function driveRootLayoutPublication(
     observe(
       'root layout history entered',
       source.get(first.id)?.rank === moved.rank &&
-        facades[0] !== facades[1] &&
-        facades.every((facade) => facade?.size === 1) &&
+        expectedProjectionReached &&
         (delivery === 'direct' || readOffered() !== undefined),
     )
     gate?.resolve()
@@ -397,15 +452,20 @@ export function reachedRootLayoutPublication(
   const observed = (cut: string) =>
     trace.some(({ checkpoint, value }) => checkpoint === cut && value === true)
   if (held) {
-    const pending = trace.find(
-      ({ checkpoint }) => checkpoint === acceptedRootsWait,
-    )?.value as { receipts?: Array<ReceiptState> } | undefined
+    const pendingAt = (cut: string, count: number) => {
+      const pending = trace.find(({ checkpoint }) => checkpoint === cut)
+        ?.value as { receipts?: Array<ReceiptState> } | undefined
+      return (
+        pending?.receipts?.length === count &&
+        pending.receipts.every(
+          ({ accepted, application }) => accepted && application === 'pending',
+        )
+      )
+    }
     return (
       observed('root layout history entered') &&
-      pending?.receipts?.length === 2 &&
-      pending.receipts.every(
-        ({ accepted, application }) => accepted && application === 'pending',
-      )
+      pendingAt(firstAcceptedRootWait, 1) &&
+      pendingAt(acceptedRootsWait, 2)
     )
   }
   return (

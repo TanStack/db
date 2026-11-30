@@ -34,6 +34,24 @@ import {
   reachedQueuedApplication,
   reachedQueuedRegistration,
 } from './index-queued-application-oracle'
+import {
+  checkPreparedIndex,
+  drivePreparedComparator,
+  drivePreparedOrder,
+  modelPreparedComparator,
+  modelPreparedOrder,
+  preparedComparatorArbitrary,
+  preparedComparatorCases,
+  preparedComparatorLaw,
+  preparedOrderArbitrary,
+  preparedOrderCases,
+  preparedOrderLaw,
+  reachedPreparedIndex,
+} from './prepared-index-oracle'
+import type {
+  PreparedComparatorHistory,
+  PreparedOrderHistory,
+} from './prepared-index-oracle'
 import type { BaseIndex } from '../src/indexes/base-index.js'
 import type {
   QueuedApplicationHistory,
@@ -2070,6 +2088,78 @@ describe.each([
  * acceptance receipt had already fulfilled while the write was held.
  */
 
+oracleProperty({
+  id: 'index-update.prepared-order-branch',
+  law: {
+    statement: preparedOrderLaw,
+    authority:
+      'IndexInterface ordered reads and ARCHITECTURE.md, Coherent publication and private index preparation.',
+    limits:
+      'BasicIndex direct preparation of one numeric insert or replacement. A comparator can remove a suffix from the retained index once. A stale plan is discarded and retried.',
+  },
+  owns: ['src/indexes/basic-index.ts'],
+  histories: {
+    arbitrary: preparedOrderArbitrary,
+    fixedSeeds: [20261130],
+    runs: 12,
+    states: preparedOrderCases,
+    constructed: preparedOrderCases.map((scenario) => ({
+      name: scenario,
+      enters: [scenario],
+      build: (history: PreparedOrderHistory) => ({ ...history, scenario }),
+    })),
+  },
+  model: modelPreparedOrder,
+  driver: drivePreparedOrder,
+  reached: ({ scenario }, trace) =>
+    reachedPreparedIndex(scenario, 'prepared order comparison', trace),
+  check: (_history, trace, expected) =>
+    checkPreparedIndex(
+      preparedOrderLaw,
+      'prepared index plan and installed index',
+      trace,
+      expected,
+    ),
+})
+
+oracleProperty({
+  id: 'index-update.prepared-comparator',
+  law: {
+    statement: preparedComparatorLaw,
+    authority:
+      'Collection.createIndex, IndexInterface ordered reads and comparison compatibility, and CompareOptions as final resolved options.',
+    limits:
+      'Both built-ins register on an ordinary source Collection. Histories replace authored options, retire their accessor, or mutate direction or a locale option. Both registered indexes are compared through a two-row sync write.',
+  },
+  owns: ['src/indexes/base-index.ts'],
+  histories: {
+    arbitrary: preparedComparatorArbitrary,
+    fixedSeeds: [20261130],
+    runs: 12,
+    states: preparedComparatorCases.map(({ name }) => name),
+    constructed: preparedComparatorCases.map((scenario) => ({
+      name: scenario.name,
+      enters: [scenario.name],
+      build: (history: PreparedComparatorHistory) => ({ ...history, scenario }),
+    })),
+  },
+  model: modelPreparedComparator,
+  driver: drivePreparedComparator,
+  reached: ({ scenario }, trace) =>
+    reachedPreparedIndex(
+      scenario.name,
+      'registered index options changed',
+      trace,
+    ),
+  check: (_history, trace, expected) =>
+    checkPreparedIndex(
+      preparedComparatorLaw,
+      'ordered index reads after prepared application',
+      trace,
+      expected,
+    ),
+})
+
 // A comparator can write another key while determining the replacement's
 // position. A changed peer survives and an unchanged peer does not prevent
 // the replacement from completing.
@@ -2204,20 +2294,24 @@ oracleProperty({
 })
 
 // Prepare one point write in a retained comparator group with at least two
-// exact buckets. Replace the first inserted member or a later member, keeping
-// its exact value, changing only its exact bucket, or moving to another group.
+// exact buckets. Both built-in indexes owe the same retained reads and bounded
+// membership work when the write leaves the ordered groups in place.
+const pointWriteIndexes = [`BasicIndex`, `BTreeIndex`] as const
 const pointWritePositions = [`representative`, `other member`] as const
 const pointWriteChanges = [
   `same exact value`,
   `same group`,
   `other group`,
 ] as const
-const pointWriteCases = pointWritePositions.flatMap((position) =>
-  pointWriteChanges.map((change) => ({
-    name: `${position} replacement with ${change}`,
-    position,
-    change,
-  })),
+const pointWriteCases = pointWriteIndexes.flatMap((index) =>
+  pointWritePositions.flatMap((position) =>
+    pointWriteChanges.map((change) => ({
+      name: `${index}: ${position} replacement with ${change}`,
+      index,
+      position,
+      change,
+    })),
+  ),
 )
 const pointWriteArbitrary = fc.record({
   scenario: fc.constantFrom(...pointWriteCases),
@@ -2323,16 +2417,16 @@ function observePointWrite<T>(
 }
 
 const pointWriteProbeValues = [0, 10, 11, 30]
-const pointWriteLaw = `A prepared BTree point write preserves the prior index until installation and does not scan the retained comparator group.`
+const pointWriteLaw = `A prepared point write preserves the prior index until installation and does not scan the retained memberships.`
 
 oracleProperty({
   id: `index-update.prepared-point-write`,
   law: {
     statement: pointWriteLaw,
-    authority: `ARCHITECTURE.md, Coherent publication, governs retained reads. BTree point-operation expectations motivate the separate structural work comparison with a native point write.`,
-    limits: `One BTree point write with 16 to 96 members in one comparator-equal group and two other groups. Counts yielded unrelated keys from observed native iterators during preparation and installation. This structural check does not bound elapsed time or arbitrary custom-index work.`,
+    authority: `ARCHITECTURE.md, Coherent publication, governs retained reads. The BasicIndex and BTreeIndex point-write paths for existing groups establish the control for membership work.`,
+    limits: `One BasicIndex or BTreeIndex point write with 16 to 96 members in one comparator-equal group and two other groups. Counts yielded unrelated keys from observed native iterators during preparation and installation. This structural check does not bound elapsed time or arbitrary custom-index work.`,
   },
-  owns: [`src/indexes/btree-index.ts`],
+  owns: [`src/indexes/basic-index.ts`, `src/indexes/btree-index.ts`],
   histories: {
     arbitrary: pointWriteArbitrary,
     fixedSeeds: [20261125],
@@ -2347,7 +2441,7 @@ oracleProperty({
   model: (history) => {
     const { rows, target, nextValue } = pointWriteRows(history)
     // A flat row table computes the exact buckets and sorts by the declared
-    // comparator position then key, without using BTree storage.
+    // comparator position then key, independent of either index's storage.
     const snapshot = (entries: typeof rows) => ({
       byExact: pointWriteProbeValues.map((value) =>
         entries
@@ -2376,15 +2470,12 @@ oracleProperty({
   driver: (history, observe) => {
     const { rows, target, nextValue } = pointWriteRows(history)
     const createIndex = () => {
-      const index = new BTreeIndex<number>(
-        1,
-        new PropRef([`value`]),
-        undefined,
-        {
-          compareFn: (left: number, right: number) =>
-            Math.floor(left / 10) - Math.floor(right / 10),
-        },
-      )
+      const Index =
+        history.scenario.index === `BasicIndex` ? BasicIndex : BTreeIndex
+      const index = new Index<number>(1, new PropRef([`value`]), undefined, {
+        compareFn: (left: number, right: number) =>
+          Math.floor(left / 10) - Math.floor(right / 10),
+      })
       index.build(rows.map((row) => [row.key, row]))
       return index
     }
@@ -2494,6 +2585,39 @@ oracleProperty({
   reached: reachedQueuedApplication,
   check: checkQueuedApplication,
   calibrations: [
+    {
+      name: `rejects a missing index key inside the independent row callback`,
+      law: `Only applied rows enter the exposed authoritative base`,
+      difference: `The base, receipt, or callback observed a different application`,
+      history: {
+        constructed: `BasicIndex fails after accepting an independent write`,
+      },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== `queued source application finishes`)
+            return observation
+          const outcome = observation.value as ReturnType<
+            typeof modelQueuedApplication
+          >[`finished`]
+          return {
+            ...observation,
+            value: {
+              ...outcome,
+              callbackReads: outcome.callbackReads.map((read) =>
+                read[0] === `rows`
+                  ? [
+                      read[0],
+                      read[1],
+                      read[2],
+                      { ...(read[3] as { base: number }), indexKeys: [] },
+                      ...read.slice(4),
+                    ]
+                  : read,
+              ),
+            },
+          }
+        }),
+    },
     {
       name: `rejects a receipt that settles before row delivery`,
       law: `Only applied rows enter the exposed authoritative base`,

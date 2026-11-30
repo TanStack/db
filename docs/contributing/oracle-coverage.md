@@ -9391,14 +9391,18 @@ comparisons in a leaf or an internal tree. They read both versions through
 point, range, and ordered operations after the write and subsequent edits.
 The fork workload uses node counts to establish split and merge reach. Its
 model derives every comparison from sorted Maps. Skipping the merge workload
-fails the constructed reach check.
+fails the constructed reach check. A later comparator cut verifies that a
+full leaf already transferred a key to its left sibling. The two Maps
+distinguish the inserted key from the forked tree's prior contents.
 
 The index-update owner reads retained exact membership and order inside
 change and crash callbacks. The ordinary queued-application property crosses
 both built-in index registration orders and multiple changes to one index.
 It compares both prior rows, both receipt stages, the installed indexes, and
 the original error in Node and Chromium. A disjoint ordinary source insert
-accepted from the failing comparison keeps its own applied receipt. A
+accepted from the failing comparison keeps its own applied receipt. Its
+base value and exact index membership are compared inside that row's
+callback and inside the failed application's health and crash callbacks. A
 subscriber-created microtask must run before the already-attached applied
 receipt reaction. The calibration reverses only that order. These histories
 use indexes registered before the failed batch.
@@ -9422,11 +9426,26 @@ ordinary-source registration, and cold and warm built-in subclasses with
 private methods exercise the neighboring supported paths in Node and
 Chromium.
 
-The prepared point-write property compares a sorted Map with the retained
-index before and after installation. It varies comparator-equal groups of
-16 to 96 members, representative and peer writes, unchanged exact values,
-and moves to the same or a different comparator position. It counts unrelated
-group membership visits against the same native point write.
+The same owner crosses prepared BasicIndex insertion and replacement with
+comparator-time removals from the retained index and controls with no
+retained write. The direct index comparison observes whether preparation
+finishes, whether the plan remains current, and the retained and installed
+index reads. A stale verdict directs the caller to prepare again. Both
+built-ins also register on an ordinary Collection with resolved direction
+and locale settings. The shared Node and Chromium receiver compares index
+order and range membership after caller-side options change, including a
+retired accessor, and observes both indexes inside row publication. The
+first index keeps its resolved settings. The newly registered index uses
+the new settings. Custom constructor option changes are outside these
+histories.
+
+The prepared point-write property compares a sorted row table with the
+retained BasicIndex and BTreeIndex before and after installation. It varies
+comparator-equal groups of 16 to 96 members, representative and peer writes,
+unchanged exact values, and moves to the same or a different comparator
+position. It counts unrelated membership visits against the same native
+point write. Copying an existing BasicIndex bucket fails the work comparison
+even when both published snapshots match.
 The facade rollback owner checks a single-key update and rollback on a
 larger facade and measures visits to unrelated prior rows. These laws
 cover individual index writes and rollback work. The held-root comparison
@@ -9460,12 +9479,18 @@ and `index:added` on a root and a facade. They also register a custom index
 with a private draft on both, and register the original index on an ordinary
 source Collection. Each continues through a graph publication and checks the
 retained index where registration succeeded.
-The preparation driver also compares retained bases during a public
-Collection comparator, compares a retained index during an instance-bound
+The preparation driver compares retained bases at every armed invocation
+of a public Collection comparator, compares a retained index during an instance-bound
 arrow method, and checks original-cause comparison failure. Two graph
 snapshot histories hold application behind root persistence. One rejects a
 peer optimistic transaction while a different transaction keeps the graph
 held and requires the rollback event at that intermediate checkpoint.
+
+The facade queue histories compare the later registered index's exact lookup
+before the group applies and inside its own change callback. Both root-bearing
+and child-only publications must install its new membership. The Query DB
+departing-facade comparison accepts either callback order and checks complete
+root and facade rows from the callback's publication.
 
 The Includes and ordinary index owners check index failure after acceptance.
 They compare the original rejection and prior exposed authoritative base in
@@ -9512,6 +9537,15 @@ their nonempty Collection facades. The already attached observer receives the
 layout notification, same facade identities, and new order at callback and
 core commit return. It covers direct delivery and both wrapper timings in
 Node and Chromium. Delayed forwarding retains the prior observer snapshot.
+The same owner deletes and reinserts an ordered root row in separate accepted
+offers, with and without Collection facades. Each held commit return keeps
+the prior rows, order, layout revision and pending receipts. When the
+reinserted row has the same projected value at a new position, application
+delivers one layout-only callback. An unchanged position produces no
+callback. Node and Chromium compare both outcomes through direct delivery
+and an immediate wrapper. The unchanged-order control also uses a numeric
+`NaN` peer key to check Map-key equality for both value restoration and
+reinsertion.
 
 The held-root owner also ends the live query during a held application and
 from the callback of a published route change. It checks owned facade
