@@ -9,7 +9,10 @@ import {
   getParentContextProjectedValue,
 } from '../equality-value-identity.js'
 import { getNamespacedRouteMetadata } from './route-metadata.js'
-import { getBuiltInFuncCompiler, isCaseWhenConditionTrue  } from './func-evaluators.js'
+import {
+  getBuiltInFuncCompiler,
+  isCaseWhenConditionTrue,
+} from './func-evaluators.js'
 import type { BasicExpression, Func, PropRef } from '../ir.js'
 import type { NamespacedRow } from '../../types.js'
 
