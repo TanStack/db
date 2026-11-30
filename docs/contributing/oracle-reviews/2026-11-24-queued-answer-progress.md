@@ -1063,6 +1063,15 @@ passed five generated runs in each Node campaign after repair. Chromium passed
 failed hold at either terminal boundary and forgetting the failed facade's
 cause each failed the shared comparison.
 
+The combined follow-up passed 2,728 Node checks, 310 Chromium histories,
+557 built-package checks, and all 125 replay registry checks. The two targeted
+gap CLI runs rejected all
+eight selected deliberate regressions. Compared with `d3aec600e`, the DB
+bundle adds 8,503 gzip bytes and the typical app adds 5,154. This follow-up
+adds 200 DB bytes and 32 typical app bytes over `e129a9bfc`. It reuses the
+existing facade failure ledger and hold cleanup for both terminal routes,
+while retaining retryable deltas.
+
 Real staged facade transactions are row-only writes. Their
 readiness runs after installation. The new histories throw from the first
 of two callbacks and require both facades to become ready. When only the

@@ -312,10 +312,10 @@ export async function driveFailedGroupedPreparation(
       : undefined
     firstSettlement = first?.settlement
     recordScheduledFailures()
-    let error = await write(children.slice(0, 2), value)
+    let groupError = await write(children.slice(0, 2), value)
     if (heldFirst) {
       observe(firstHold, {
-        error,
+        error: groupError,
         persisting: first?.local.state === 'persisting',
         currentValues: facadeValues(),
         preparationCalls: attempts.length,
@@ -323,10 +323,10 @@ export async function driveFailedGroupedPreparation(
       firstGate.resolve()
       await firstSettlement
       await new Promise<void>((resolve) => setTimeout(resolve, 0))
-      error = scheduledFailures.shift() ?? null
+      groupError = scheduledFailures.shift() ?? null
     }
     observe(failedGroup, {
-      error,
+      error: groupError,
       rootStatus: root.status,
       failedFacadeHasOriginalCause: facades[1]!.health.error?.cause === fault,
       facadeValues: facadeValues(),
