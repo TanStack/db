@@ -691,7 +691,35 @@ follow-up actions. All 174 checks passed at the same seed. Skipping the
 stored clear broke the source getter or the later seed comparison in both
 demand paths.
 
+The reload property also covers a named write that delivers row data and
+collection metadata together. All 210 checks passed. Dropping the
+collection metadata failed the source getter comparison with active and
+retired demand.
+
 The recovery method uses a bare return when interrupted and returns `true`
 on success. Its caller already tests whether the result is truthy. The
 earlier `false` return anchors are gone, and the replay and restart checks
 pass with the same seed.
+
+### A skipped row snapshot leaves accepted rows in place
+
+- **Law.** D13 and D15 limit a read's authority to the rows it covers.
+  A complete snapshot can establish row absence. A metadata-only read
+  preserves the rows the Collection has already accepted.
+- **Reach.** The validation oracle holds the collection metadata read while
+  DbClient supplies a row. A prior named row notice distinguishes one
+  history from the same schedule without that notice. A third history reads
+  a complete empty snapshot after a durable deletion. The fixed and random
+  constructions each reach these states five times.
+- **RED.** At seed `2220047`, `vitest run tests/persisted-oracle.test.ts
+  -t 'persistence.accepted-row-validation'` reported that the Collection
+  lost the row after the metadata-only read. The comparison during the
+  read had already observed the row.
+- **GREEN.** All 36 validation checks pass. A skipped snapshot supplies
+  no validation input. A complete empty snapshot still removes the absent
+  row. Both reads apply collection metadata.
+- **Mutant.** Replacing a skipped snapshot with an empty array again
+  removes the late seed. The generated and fixed histories reject it.
+- **Limits.** The phased history uses the real persisted wrapper and
+  DbClient with a controlled adapter and coordinator. It covers no-demand
+  validation after demand retires.

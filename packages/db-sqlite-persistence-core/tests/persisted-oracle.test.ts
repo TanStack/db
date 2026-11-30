@@ -2119,6 +2119,9 @@ describe(`persistedCollectionOptions`, () => {
     `bounded read replaces only row metadata`,
     `empty retired demand`,
     `retired demand with an accepted row`,
+    `seed during metadata-only read`,
+    `seed during metadata-only read after a named row`,
+    `retired demand confirms a durable deletion`,
   ] as const
   type ValidationHistory = {
     state: (typeof validationStates)[number]
@@ -2139,12 +2142,19 @@ describe(`persistedCollectionOptions`, () => {
     title: `Changed row ${rank}`,
   })
   function validationModel({ state, rank }: ValidationHistory) {
+    const lateSeed =
+      state === `seed during metadata-only read` ||
+      state === `seed during metadata-only read after a named row`
+    const deleted = state === `retired demand confirms a durable deletion`
     const retired =
       state === `empty retired demand` ||
-      state === `retired demand with an accepted row`
-    const empty = state === `empty retired demand`
+      state === `retired demand with an accepted row` ||
+      lateSeed ||
+      deleted
+    const empty = state === `empty retired demand` || lateSeed
     const changed = state === `bounded read replaces a changed row`
     const rows = empty ? [] : [{ ...localValidationRow(rank), origin: `local` }]
+    const seeded = [{ ...localValidationRow(rank), origin: `remote` }]
     const cuts: Array<{ checkpoint: string; law: string; value: unknown }> = [
       {
         checkpoint: `before validation`,
@@ -2165,14 +2175,31 @@ describe(`persistedCollectionOptions`, () => {
             },
           ]
         : []),
+      ...(lateSeed
+        ? [
+            {
+              checkpoint: `seed during the read`,
+              law: `the Collection accepts the seed while only metadata is being read`,
+              value: seeded,
+            },
+          ]
+        : []),
       {
         checkpoint: `after validation`,
         law: changed
           ? `changed accepted rows receive durable values`
-          : `unchanged accepted rows retain their origin`,
+          : lateSeed
+            ? `a read without rows cannot establish row absence`
+            : deleted
+              ? `a complete durable read can establish row absence`
+              : `unchanged accepted rows retain their origin`,
         value: changed
           ? [{ ...changedValidationRow(rank), origin: `remote` }]
-          : rows,
+          : lateSeed
+            ? seeded
+            : deleted
+              ? []
+              : rows,
       },
       {
         checkpoint: `reach`,
@@ -2188,11 +2215,13 @@ describe(`persistedCollectionOptions`, () => {
         law: `retired demand receives collection metadata`,
         value: rank,
       })
-    if (empty)
+    if (empty || deleted)
       cuts.push({
         checkpoint: `retired row reads`,
-        law: `no row reads without demand or accepted rows`,
-        value: 0,
+        law: empty
+          ? `no row reads without demand or accepted rows`
+          : `a row read establishes the deletion`,
+        value: empty ? 0 : 1,
       })
     return cuts
   }
@@ -2200,9 +2229,9 @@ describe(`persistedCollectionOptions`, () => {
   oracleProperty({
     id: `persistence.accepted-row-validation`,
     law: {
-      statement: `Validation preserves an unchanged accepted row's origin and does no row reads after demand retires from an empty Collection.`,
+      statement: `Validation preserves an unchanged accepted row's origin and does no row reads after demand retires from an empty Collection. A metadata-only read supplies no evidence of row absence, even if the Collection accepts a row during the read.`,
       authority: `Sync metadata session decision 15 (unchanged rows keep their status), VirtualOrigin (local confirmation), and scoped retired-demand validation (P6).`,
-      limits: `Settled rows and one complete or bounded demand, or one peer rescan, with a controlled adapter and coordinator. Core-held rows and native delivery are separate witnesses.`,
+      limits: `One complete or bounded demand, or one peer rescan, with a controlled adapter and coordinator. A seed can enter while a retired-demand metadata read is held. Core-held rows and native delivery are separate witnesses.`,
     },
     owns: [`src/persisted.ts`],
     histories: {
@@ -2215,6 +2244,16 @@ describe(`persistedCollectionOptions`, () => {
         enters: [state],
         build: (history: ValidationHistory) => ({ ...history, state }),
       })),
+      fixed: [
+        {
+          name: `a metadata-only read keeps a row accepted during the read`,
+          history: {
+            state: `seed during metadata-only read after a named row`,
+            rank: 1,
+            limit: 1,
+          },
+        },
+      ],
     },
     model: validationModel,
     driver: async ({ state, rank, limit }, observe) => {
@@ -2235,38 +2274,48 @@ describe(`persistedCollectionOptions`, () => {
         state === `bounded read retains local confirmation` ||
         changed ||
         metadataOnly
-      const empty = state === `empty retired demand`
+      const priorNotice =
+        state === `seed during metadata-only read after a named row`
+      const lateSeed = priorNotice || state === `seed during metadata-only read`
+      const deleted = state === `retired demand confirms a durable deletion`
+      const empty = state === `empty retired demand` || lateSeed
       const demand = { limit: bounded ? limit + 1 : limit }
       const started = createEventGate()
+      const metadataRead = createEventGate()
+      const finishMetadataRead = createEventGate()
+      const client = new DbClient()
       let source!: TodoSyncParams
-      const collection = createCollection(
-        persistedCollectionOptions<Todo, string>({
-          id: `accepted-row-validation-${rank}`,
-          syncMode: `on-demand`,
-          getKey: (row) => row.id,
-          sync: {
-            sync: (params) => {
-              source = params
-              source.markReady()
-              started.resolve()
-              return { loadSubset: () => true }
-            },
+      const config = persistedCollectionOptions<Todo, string>({
+        id: `accepted-row-validation-${rank}`,
+        syncMode: `on-demand`,
+        getKey: (row) => row.id,
+        sync: {
+          sync: (params) => {
+            source = params
+            source.markReady()
+            started.resolve()
+            return { loadSubset: () => true }
           },
-          onInsert: async ({ transaction }) => {
-            source.begin()
-            // A source truncate leaves storage authorship unknown (D15).
-            // Confirm the local row with an update that writes no metadata.
-            if (metadataOnly) source.truncate({ markReady: false })
-            for (const mutation of transaction.mutations)
-              source.write({
-                type: metadataOnly ? `update` : `insert`,
-                value: mutation.modified,
-              })
-            await whenSyncAccepted(source.commit())
-          },
-          persistence: { adapter, coordinator },
-        }),
-      )
+        },
+        onInsert: async ({ transaction }) => {
+          source.begin()
+          // A source truncate leaves storage authorship unknown (D15).
+          // Confirm the local row with an update that writes no metadata.
+          if (metadataOnly) source.truncate({ markReady: false })
+          for (const mutation of transaction.mutations)
+            source.write({
+              type: metadataOnly ? `update` : `insert`,
+              value: mutation.modified,
+            })
+          await whenSyncAccepted(source.commit())
+        },
+        persistence: { adapter, coordinator },
+      })
+      const collection = client.collection(collectionOptions(config))
+      const drainNotice = async () => {
+        source.begin()
+        await whenSyncAccepted(source.commit())
+      }
       const rows = () =>
         Array.from(collection.values(), (row) => ({
           id: row.id,
@@ -2304,10 +2353,43 @@ describe(`persistedCollectionOptions`, () => {
             observe(`reach`, state)
         } else {
           collection._sync.unloadSubset(demand)
-          adapter.rows.set(`peer-${rank}`, {
-            id: `peer-${rank}`,
-            title: `Outside retired demand`,
-          })
+          const row = localValidationRow(rank)
+          if (deleted) adapter.rows.delete(row.id)
+          if (priorNotice) {
+            const peerRow = changedValidationRow(rank)
+            adapter.rows.set(peerRow.id, peerRow)
+            coordinator.emit(
+              {
+                type: `tx:committed`,
+                term: 1,
+                seq: 1,
+                txId: `named-row-while-undemanded`,
+                latestRowVersion: 1,
+                requiresFullReload: false,
+                changedRows: [{ key: peerRow.id, value: peerRow }],
+                deletedKeys: [],
+                rowMetadataMutations: [],
+              },
+              undefined,
+              collection.id,
+            )
+            await drainNotice()
+          }
+          if (lateSeed) {
+            const read = adapter.loadCollectionMetadata?.bind(adapter)
+            if (!read)
+              throw new Error(`the adapter cannot read collection metadata`)
+            adapter.loadCollectionMetadata = async (...args) => {
+              metadataRead.resolve()
+              await finishMetadataRead.promise
+              return read(...args)
+            }
+          }
+          if (!deleted)
+            adapter.rows.set(`peer-${rank}`, {
+              id: `peer-${rank}`,
+              title: `Outside retired demand`,
+            })
           adapter.collectionMetadata.set(`peer`, rank)
           const scans = adapter.loadResumeSnapshotCalls.length
           const subsetReads = adapter.loadSubsetCalls.length
@@ -2316,18 +2398,33 @@ describe(`persistedCollectionOptions`, () => {
             {
               type: `tx:committed`,
               term: last?.term ?? 1,
-              seq: (last?.seq ?? 0) + 1,
+              seq: (last?.seq ?? (priorNotice ? 1 : 0)) + 1,
               txId: `retired-peer-write`,
-              latestRowVersion: (last?.rowVersion ?? 0) + 1,
+              latestRowVersion: (last?.rowVersion ?? (priorNotice ? 1 : 0)) + 1,
               requiresFullReload: true,
             },
             undefined,
             collection.id,
           )
+          if (lateSeed) {
+            await atPersistedOracleCheckpoint(
+              metadataRead.promise,
+              `metadata read`,
+            )
+            client.hydrate({
+              collections: [
+                {
+                  collectionId: collection.id,
+                  rows: [{ key: row.id, value: row }],
+                },
+              ],
+            })
+            observe(`seed during the read`, rows())
+            finishMetadataRead.resolve()
+          }
           // This empty source commit sits behind the notice's application on
           // the wrapper's apply lock, so the observation includes its I/O.
-          source.begin()
-          await whenSyncAccepted(source.commit())
+          await drainNotice()
           observe(
             `peer collection metadata`,
             source.metadata?.collection.get(`peer`),
@@ -2344,7 +2441,8 @@ describe(`persistedCollectionOptions`, () => {
         }
         observe(`after validation`, rows())
       } finally {
-        await collection.cleanup()
+        finishMetadataRead.resolve()
+        await client.cleanup()
       }
     },
     check: (_plan, trace, expected) => {

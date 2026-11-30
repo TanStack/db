@@ -214,6 +214,7 @@ const reloadNotices = [
   `unknown`,
   `unknown metadata clear`,
   `named`,
+  `named row and collection metadata`,
   `replayed row`,
   `replayed metadata`,
 ] as const
@@ -273,6 +274,7 @@ const reloadAuthorityLaw = `a reload establishes authority separately for each o
  * A named row write establishes row authority even when its value is unchanged.
  * Losing the notice does not change that rule when replay names the write.
  * A metadata-only delta writes the named row and collection metadata.
+ * A named row write and collection metadata appear together after reload.
  * A named metadata write leaves an earlier unknown row change for the next
  * read that covers the row. That row can still supersede a later seed.
  */
@@ -349,13 +351,20 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
   },
   model: ({ notice, row, followup, value }) => {
     const changed = row === `changed row`
-    const written = notice === `named` || notice === `replayed row` || changed
+    const written =
+      notice === `named` ||
+      notice === `named row and collection metadata` ||
+      notice === `replayed row` ||
+      changed
     const held = followup === `late seed while the reload is held`
     const rowAfterReload = changed ? { id: 1, v: { peer: value } } : cachedRow
     const peerMetadata =
       notice === `unknown metadata clear` ? absentMarker : { peer: value }
     const collectionMetadata =
-      notice === `replayed metadata` ? { peer: value } : absentMarker
+      notice === `replayed metadata` ||
+      notice === `named row and collection metadata`
+        ? { peer: value }
+        : absentMarker
     const clears = !written && followup === `source insert`
     return {
       replayed: notice.startsWith(`replayed`),
@@ -385,6 +394,8 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
     const unnamed = notice === `unknown` || clear
     const replayed = notice.startsWith(`replayed`)
     const metadataOnly = notice === `replayed metadata`
+    const hasCollectionMetadata =
+      metadataOnly || notice === `named row and collection metadata`
     const unseenRow = notice === `named metadata after an unknown reload`
     const published =
       row === `changed row` ? { id: 1, v: { peer: value } } : cachedRow
@@ -442,7 +453,7 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
             rowMetadataMutations: [
               { type: `set`, key: 1, value: { peer: value } },
             ],
-            ...(metadataOnly
+            ...(hasCollectionMetadata
               ? {
                   collectionMetadataMutations: [
                     {

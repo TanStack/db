@@ -6029,14 +6029,11 @@ class PersistedCollectionRuntime<
       if (activeSubsetOptions.length === 0) {
         // Retired demand does not hide already public rows. Validate only
         // those keys; do not publish unrelated durable rows without demand.
+        // Only a complete row snapshot can establish row absence.
         await whenSyncAccepted(
           this.applyRowsToCollection(
             [],
-            (validationSnapshot?.rows ?? []) as Array<{
-              key: TKey
-              value: T
-              metadata?: unknown
-            }>,
+            validationSnapshot?.rows as Array<StoredRow<T, TKey>> | undefined,
             collectionMetadata,
           ),
         )
