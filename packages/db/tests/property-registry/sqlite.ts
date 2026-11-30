@@ -52,6 +52,11 @@ export const properties: ReadonlyArray<string> = [
   `persistence.queued-hydration-publication`,
   `persistence.durable-row-shape`,
   `persistence.accepted-row-validation`,
+  `persistence.same-term-notice-after-reset`,
+  `persistence.bounded-read-source-authority-during-hold`,
+  `persistence.gap-snapshot-validates-held-row`,
+  `persistence.known-reload-after-held-delete`,
+  `persistence.restarted-receiver-accepts-current-notice`,
   `persistence.targeted-partial-transition`,
   `persistence.targeted-seed-replacement`,
   `persistence.targeted-same-key-order`,
@@ -129,8 +134,13 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
     `subset-wire subset-ack collection-scoped-lease remote-lease-takeover adapter-isolation fresh-init write-ownership real-tab-follower adapter-bound-rpc-routing`,
   ],
   [
+    `db-sqlite-persistence-core/tests/persisted-peer-read-authority-oracle.test.ts`,
+    `persistence`,
+    `bounded-read-source-authority-during-hold gap-snapshot-validates-held-row known-reload-after-held-delete restarted-receiver-accepts-current-notice`,
+  ],
+  [
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
     `persistence`,
-    `hydration-boundary-commit hydration-straddle-fifo hydration-straddle-abort buffered-abort-readiness queued-hydration-publication durable-row-shape accepted-row-validation targeted-partial-transition targeted-seed-replacement targeted-same-key-order rotated-reacquisition rotated-reacquisition-fixed on-demand-evidence-baseline on-demand-evidence-force-reload persisted-read-row-algebra persisted-read-re-reserve persisted-read-reservation hydration-source-routing buffered-receipt-causal-replay`,
+    `hydration-boundary-commit hydration-straddle-fifo hydration-straddle-abort buffered-abort-readiness queued-hydration-publication durable-row-shape accepted-row-validation same-term-notice-after-reset targeted-partial-transition targeted-seed-replacement targeted-same-key-order rotated-reacquisition rotated-reacquisition-fixed on-demand-evidence-baseline on-demand-evidence-force-reload persisted-read-row-algebra persisted-read-re-reserve persisted-read-reservation hydration-source-routing buffered-receipt-causal-replay`,
   ],
 ]

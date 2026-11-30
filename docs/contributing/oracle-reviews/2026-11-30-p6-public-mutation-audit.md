@@ -1,0 +1,139 @@
+# SQLite public guarantees mutation audit
+
+The anchor IDs below refer to the SQLite mutation inventory at local commit
+`794d17ce2`, relative to the reviewed head `6483d37b1`. They identify
+operators within the three scanned source files at that revision. The stable
+operator key, which includes the function and original expression, carries
+the identity across edits.
+
+The original list had 51 open changed-line anchors. A public counterexample
+changes the exposed Collection rows, source metadata, a source receipt, or
+the safe receipt of peer writes after reset. A witness can compare a read
+while work is held when an actual consumer can make that read. The audit
+does not require a particular private map entry or a particular order of
+private edits.
+
+## Reproduced public failures
+
+These 28 original operators each fail an oracle that passes on the resolver.
+The middle column describes the public difference under mutation.
+
+| Original operators | Public difference | Receiving oracle |
+| --- | --- | --- |
+| `M1713`, `M1796`, `M1800`, `M1834` | A local metadata-free update settles an older gap. A later named reload would replace the retained seed metadata with older SQLite metadata. | `sqlite-reload-object-authority`, named reload after a local row write |
+| `M1715` | A failed read would recover older metadata over a local clear. The source getter sees the wrong value at acceptance. | `sqlite-baseline-acceptance`, unobserved peer baseline after a local metadata clear |
+| `M1770` | While an accepted delete is held, a reread for a different row would resurrect cached metadata over the local clear. | `persistence.known-reload-after-held-delete` |
+| `M1771` | A later seed would replace the metadata of a row restored by reset. | `persistence.bounded-read-source-authority-during-hold`, reset read |
+| `M1797` | A normal bounded cached read would replace still-held metadata while reading a changed row. | `persistence.accepted-row-validation`, bounded read keeps held metadata without a named write |
+| `M1799` | An unseen row that enters an active filter would publish without the row's durable metadata. | `persistence.targeted-partial-transition`, active filter and enter |
+| `M1844`, `M1863` | A bounded read on a host that omits optional metadata controls would fail to publish the durable row. | `persistence.accepted-row-validation`, bounded read without a metadata API |
+| `M2165` | A late seed would replace an unseen durable row already accepted by a bounded read but held from consumers. | `persistence.bounded-read-source-authority-during-hold`, bounded read after unknown writes |
+| `M2178`, `M2183` | Complete validation with retired demand would fail to remove a deleted row. The field-drop variant looks empty through iteration, while the exposed `Collection.base` still contains the key. | `persistence.accepted-row-validation`, retired demand confirms a durable deletion |
+| `M2961` | A delayed same-term notice from before a reset would replace current public rows with old payload, or a current notice would be lost. | `persistence.same-term-notice-after-reset`, both notice orders |
+| `M3046`, `M3072`, `M3083` | An old response or fallback would hide the next live row or its notice's metadata after storage resets across cleanup. | `persistence.restarted-receiver-accepts-current-notice`, three retirement cuts |
+| `M3057` | A gap snapshot equal to the old exposed row would leave a different held source edit to publish. | `persistence.gap-snapshot-validates-held-row` |
+| `M3077`, `M3079`, `M3082`, `M3084` | Rejecting a gap pull would lose either the missed durable rows or the triggering notice's metadata for an undemanded key. | `sqlite-reload-object-authority`, rejected gap pull |
+| `M3269` | A targeted metadata notice would reject the next source commit on a host that omits optional metadata controls. | `persistence.accepted-row-validation`, targeted notice without a metadata API |
+| `M3270`, `M3272`, `M3274` | A named metadata edit would undo an earlier completed row comparison. A later bounded read would take authority that belongs to a new seed. | `sqlite-reload-object-authority`, named metadata after a completed row comparison |
+| `M3815` | A failed-read source transaction would reject when its caller omits the optional abort signal. | `sqlite-baseline-acceptance`, cached baseline without an abort signal |
+
+The scoped 51-anchor run scored 15 reproducible assertion kills across six
+owner files. The additional 13 listed above were checked by individual
+stable operator replays. The `M2183` replay omits the property and its
+separator so the mutated object remains valid TypeScript.
+
+### Full peer reload without optional metadata controls
+
+Two original anchors, `M2232` and `M2236`, belonged to a guard that made
+optional metadata a prerequisite for row replacement. The original code
+silently skipped durable rows on that route. Removing the metadata
+prerequisite replaces both original operators. The row controls and the
+metadata controls each have their own availability check.
+
+- **Law** — A full peer reload publishes the rows covered by active demand.
+  Row acceptance does not require the optional `SyncConfig.metadata` API.
+  The upstream contract is the `SyncConfig` callback type. The applied row
+  and the following source receipt are available to consumers.
+- **Reach** — The declared `peer reload without a metadata API` state uses
+  a real Collection and persisted wrapper with controlled storage and notices.
+  The fixed and random constructed campaigns each ran five histories.
+- **RED** — With `794d17ce2` production, both constructed campaigns failed at
+  `after validation`. The expected durable row was missing.
+- **GREEN** — Both campaigns pass after row replacement uses the row
+  controls alone. The source receipt also reaches acceptance.
+- **Mutant** — Restoring the metadata prerequisite is the old production
+  behavior that both campaigns reject.
+- **Limits** — This checks an active on-demand receiving path. The controlled
+  host omits metadata controls on purpose. Native SQLite and Chromium
+  receivers cover the usual host that supplies the API.
+
+Run the RED and GREEN comparison with the same oracle test changes:
+
+```sh
+TANSTACK_DB_ORACLE_SEED=2220047 pnpm --filter @tanstack/db-sqlite-persistence-core exec vitest run tests/persisted-oracle.test.ts -t 'peer reload without a metadata API' --coverage.enabled=false
+```
+
+### Named metadata survives a row reread
+
+- **Law** — A peer's named metadata write for an absent key reaches the
+  receiving source under D11 and D16. A subscriber reading the changed
+  public row can read the metadata in the same publication.
+- **Reach** — Both campaigns construct a set and a clear, with and without
+  a same-notice row change, under active and retired demand.
+- **RED** — Native SQLite showed that a metadata-only notice worked, while
+  bundling the edit with a public row change left the old metadata visible
+  in the subscriber and at settlement.
+- **GREEN** — The reread uses durable metadata for the objects it sees and
+  stages any remaining named edits within the same publication. All 29
+  native cases and reach checks pass.
+- **Mutant** — Dropping the remaining named edits from either replacement
+  or retired-demand validation restores the missing metadata on that route.
+- **Limits** — The native case uses one absent key and a different public
+  row on two Node SQLite peers. It does not claim that an intermediate
+  private map update is observable.
+
+Run the native oracle at seed 2220047:
+
+```sh
+TANSTACK_DB_ORACLE_SEED=2220047 pnpm --filter @tanstack/db-sqlite-persistence-core exec vitest run tests/sync-metadata-recovery-oracle.test.ts -t sqlite-named-metadata-alongside-row-reload --coverage.enabled=false
+```
+
+## Other original anchors
+
+Five operators affect private representation on the paths checked. These
+findings do not grant an allowance for a surviving anchor.
+
+| Original operators | Reason |
+| --- | --- |
+| `M1740`, `M1858` | The recovery or reload stages an absent metadata value with a private map set where production stages a delete. The source getter and dehydrate agree at the observed cuts. The focused 57 recovery and 210 reload checks passed under these variants. |
+| `M1836` | This records knowledge before an unknown peer write has occurred. No read uses those extra entries while peer authorship is known. The transition to unknown clears them first. |
+| `M1861` | Removing the optional receiver from the metadata delete would matter if the receiver were absent. In that case its earlier read and the desired absence both equal `undefined`, so the function already returns. |
+| `M3064` | Omitting a false flag on the private detailed-replay object leaves the consumer's truthiness checks unchanged. The object is constructed after receipt and is never sent. |
+
+`M3070` is distinguishable by the existing bounded replay-work assertion.
+The direct replay changed the number of pulls. The checked public maps had
+the same keys and values, and the durability comparisons agreed. That run
+does not demonstrate a public row or receipt violation.
+
+The remaining 15 anchors have no verified public counterexample. The
+open questions follow the code selected by each operator.
+
+| Original operators | Open question |
+| --- | --- |
+| `M1721`, `M1849`, `M1850`, `M1853`, `M1854` | Can cleanup or re-entry between transaction setup and a metadata edit affect the next live run? The tested recovery cuts exposed no such difference. |
+| `M2271`, `M2292` | Can a held or previously applied row, or a row restored by reset, lose row or metadata authority? The targeted reset and subset probes did not distinguish these rules. |
+| `M2139`, `M2141`, `M2144`, `M2230`, `M3300`, `M3301` | Can obsolete row admission miss its retirement check and affect a live row, a source receipt, or an exposed error? Several paths check the generation again before applying rows. |
+| `M3036`, `M3078` | Can a pull, full replay, or later fallback complete after claim expiry or cleanup and interfere with the next live notice? The existing new-seed and sequence-gap histories did not establish a public difference. |
+
+## Broader sweep
+
+The seed-2220047 fixed-route sweep completed all 1,087 candidates before
+the named-metadata repair. Across six owner files it found 400 reproducible
+assertion kills. The other results were 331 survivors, 248 unreached
+mutants, 76 crashes, and 32 timeouts. These counts reflect this particular
+test selection. A crash or timeout does not establish a public failure.
+
+The frozen unfiltered run passed all 17 owner baselines. Its mutation phase
+was stopped to free resources for the fixed-route sweep and Chromium
+verification. An earlier run loaded new tests after baselining older
+files and reported at least 250 false kills. Its results were excluded.

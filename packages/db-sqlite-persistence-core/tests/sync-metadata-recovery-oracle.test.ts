@@ -188,8 +188,10 @@ oracleProperty<number, Array<string>, Array<RecoverySchedule>>({
  */
 const baselineRecoveryStates = [
   `cached baseline`,
+  `cached baseline without an abort signal`,
   `cached baseline followed by a late seed`,
   `cached baseline after a named metadata clear`,
+  `cached baseline after a local metadata clear`,
   `unobserved peer baseline`,
   `unobserved peer baseline followed by a late seed`,
   `unobserved peer baseline after truncate`,
@@ -217,6 +219,7 @@ const reloadNotices = [
   `named row and collection metadata`,
   `replayed row`,
   `replayed metadata`,
+  `rejected gap pull`,
 ] as const
 const reloadFollowups = [
   `source insert`,
@@ -226,7 +229,10 @@ const reloadFollowups = [
 type ReloadAuthorityHistory = {
   demand: (typeof reloadDemandStates)[number] | `new demand`
   notice:
-    (typeof reloadNotices)[number] | `named metadata after an unknown reload`
+    | (typeof reloadNotices)[number]
+    | `named metadata after an unknown reload`
+    | `named metadata after a completed row comparison`
+    | `named reload after a local row write`
   row: (typeof reloadRowStates)[number]
   followup: (typeof reloadFollowups)[number]
   value: number
@@ -238,14 +244,19 @@ const reloadAuthorityState = ({
   followup,
 }: Omit<ReloadAuthorityHistory, `value`>) =>
   `${demand} / ${notice} / ${row} / ${followup}`
+const legalReloadNotice = ({
+  notice,
+  row,
+  followup,
+}: Pick<ReloadAuthorityHistory, `notice` | `row` | `followup`>) =>
+  (notice !== `replayed metadata` || row === `unchanged row`) &&
+  (notice !== `rejected gap pull` ||
+    followup !== `late seed while the reload is held`)
 const reloadAuthorityCases: Array<Omit<ReloadAuthorityHistory, `value`>> = [
-  ...reloadDemandStates.flatMap((demand) =>
-    reloadNotices.flatMap((notice) =>
-      reloadRowStates
-        .filter(
-          (row) => notice !== `replayed metadata` || row === `unchanged row`,
-        )
-        .flatMap((row) =>
+  ...reloadDemandStates
+    .flatMap((demand) =>
+      reloadNotices.flatMap((notice) =>
+        reloadRowStates.flatMap((row) =>
           reloadFollowups.map((followup) => ({
             demand,
             notice,
@@ -253,11 +264,24 @@ const reloadAuthorityCases: Array<Omit<ReloadAuthorityHistory, `value`>> = [
             followup,
           })),
         ),
-    ),
-  ),
+      ),
+    )
+    .filter(legalReloadNotice),
   {
     demand: `new demand`,
     notice: `named metadata after an unknown reload`,
+    row: `changed row`,
+    followup: `late seed`,
+  },
+  {
+    demand: `active`,
+    notice: `named metadata after a completed row comparison`,
+    row: `changed row`,
+    followup: `late seed`,
+  },
+  {
+    demand: `active`,
+    notice: `named reload after a local row write`,
     row: `changed row`,
     followup: `late seed`,
   },
@@ -277,11 +301,17 @@ const reloadAuthorityLaw = `a reload establishes authority separately for each o
  * A named row write and collection metadata appear together after reload.
  * A named metadata write leaves an earlier unknown row change for the next
  * read that covers the row. That row can still supersede a later seed.
+ * A rejected gap pull falls back to a storage read. The triggering notice
+ * still supplies the metadata it names for a different, undemanded key.
+ * A metadata-only notice preserves an earlier completed row comparison.
+ * An ordinary bounded cache read can still leave the row open to a seed.
+ * A local row update settles the older gap while keeping the seed metadata
+ * that the update leaves alone.
  */
 oracleProperty<ReloadAuthorityHistory, unknown>({
   id: `sync-metadata-session.sqlite-reload-object-authority`,
   law: {
-    statement: `An unknown reload promotes changed row data and changed metadata independently. A named row write supersedes the earlier row seed even when the value agrees. Detailed replay applies the collection metadata it names. These rules apply while demand is active and after it retires.`,
+    statement: `An unknown reload promotes changed row data and changed metadata independently. A named row write supersedes the earlier row seed even when the value agrees. Detailed replay applies the collection metadata it names. When the gap pull fails, a durable reload recovers missed rows and the triggering notice can still supply metadata for an undemanded key. These rules apply while demand is active and after it retires.`,
     authority: `Sync metadata session decisions D4, D5, D9, D11, D15 and D18.`,
     limits: `One on-demand cached row, a named notice or full reload over real Node SQLite, and a later source insert or DbClient seed. The detailed replay case supplies recorded SQLite deltas through the optional coordinator response. An unrelated hydration seed allows a reload to remain held by an optimistic transaction. A new demand can first read a row after a metadata-only notice.`,
   },
@@ -293,7 +323,7 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
   histories: {
     arbitrary: fc.oneof(
       {
-        weight: reloadAuthorityCases.length - 1,
+        weight: reloadAuthorityCases.length - 3,
         arbitrary: fc
           .record({
             demand: fc.constantFrom(...reloadDemandStates),
@@ -302,14 +332,21 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
             followup: fc.constantFrom(...reloadFollowups),
             value: recoveryValueArbitrary,
           })
-          .filter(
-            ({ notice, row }) =>
-              notice !== `replayed metadata` || row === `unchanged row`,
-          ),
+          .filter(legalReloadNotice),
       },
       fc.record({
         demand: fc.constant(`new demand` as const),
         notice: fc.constant(`named metadata after an unknown reload` as const),
+        row: fc.constant(`changed row` as const),
+        followup: fc.constant(`late seed` as const),
+        value: recoveryValueArbitrary,
+      }),
+      fc.record({
+        demand: fc.constant(`active` as const),
+        notice: fc.constantFrom(
+          `named metadata after a completed row comparison` as const,
+          `named reload after a local row write` as const,
+        ),
         row: fc.constant(`changed row` as const),
         followup: fc.constant(`late seed` as const),
         value: recoveryValueArbitrary,
@@ -351,15 +388,25 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
   },
   model: ({ notice, row, followup, value }) => {
     const changed = row === `changed row`
+    const compared =
+      notice === `named metadata after a completed row comparison`
+    const localRow = notice.endsWith(`after a local row write`)
     const written =
       notice === `named` ||
       notice === `named row and collection metadata` ||
       notice === `replayed row` ||
-      changed
+      (changed && !compared)
     const held = followup === `late seed while the reload is held`
-    const rowAfterReload = changed ? { id: 1, v: { peer: value } } : cachedRow
+    const rowAfterReload = localRow
+      ? { ...cachedRow, v: { local: value } }
+      : compared
+        ? { ...cachedRow, v: { peer: value } }
+        : changed
+          ? { id: 1, v: { peer: value } }
+          : cachedRow
     const peerMetadata =
       notice === `unknown metadata clear` ? absentMarker : { peer: value }
+    const visibleMetadata = localRow ? { seed: value } : peerMetadata
     const collectionMetadata =
       notice === `replayed metadata` ||
       notice === `named row and collection metadata`
@@ -368,9 +415,11 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
     const clears = !written && followup === `source insert`
     return {
       replayed: notice.startsWith(`replayed`),
+      triggeringMetadata:
+        notice === `rejected gap pull` ? { trigger: value } : undefined,
       afterReload: {
         row: held ? cachedRow : rowAfterReload,
-        metadata: peerMetadata,
+        metadata: visibleMetadata,
         collectionMetadata,
       },
       appliedBeforeRelease: held
@@ -381,7 +430,7 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
           !written && followup !== `source insert`
             ? { id: 1, v: { seed: value } }
             : rowAfterReload,
-        metadata: clears ? absentMarker : peerMetadata,
+        metadata: clears ? absentMarker : visibleMetadata,
         durableMetadata: clears ? absentMarker : peerMetadata,
         collectionMetadata,
       },
@@ -393,16 +442,30 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
     const clear = notice === `unknown metadata clear`
     const unnamed = notice === `unknown` || clear
     const replayed = notice.startsWith(`replayed`)
+    const fallback = notice === `rejected gap pull`
+    const pullFailure = { planned: false, thrown: false }
     const metadataOnly = notice === `replayed metadata`
     const hasCollectionMetadata =
       metadataOnly || notice === `named row and collection metadata`
     const unseenRow = notice === `named metadata after an unknown reload`
-    const published =
-      row === `changed row` ? { id: 1, v: { peer: value } } : cachedRow
+    const compared =
+      notice === `named metadata after a completed row comparison`
+    const localRow = notice.endsWith(`after a local row write`)
+    const published = compared
+      ? { ...cachedRow, v: { peer: value } }
+      : row === `changed row`
+        ? { id: 1, v: { peer: value } }
+        : cachedRow
     const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
       preloadDemand: !metadataOnly && !unseenRow,
       recordRecoveryInputs: false,
       includeReplayDetails: replayed,
+      beforePullSince: () => {
+        if (!pullFailure.planned) return
+        pullFailure.planned = false
+        pullFailure.thrown = true
+        throw new Error(`the peer could not answer the gap pull`)
+      },
     })
     const live = () => {
       const { base, rowMetadata, collection } = driver.observe()
@@ -441,13 +504,29 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
         driver.seed!(2, { id: 2, v: `retained seed` }, undefined)
         driver.hold(false, false)
       }
-      if (!unnamed) {
+      if (localRow) {
+        driver.seed!(1, { ...cachedRow, v: { seed: value } }, { seed: value })
+        await driver.peer!(
+          1,
+          `reload`,
+          cachedRow,
+          { peer: value },
+          false,
+          false,
+        )
+        driver.begin()
+        driver.update(1, { id: 1, v: { local: value } }, undefined)
+        await driver.commit()
+        await driver.writeThroughPeerCoordinator({
+          mutations: [{ type: `update`, key: 3, value: { id: 3, v: value } }],
+        })
+      } else if (!unnamed) {
         // Supply an actual row operation. An equal source re-insert can
         // persist metadata alone, which would not name a row write.
         await driver.writeThroughPeerCoordinator(
           {
             mutations:
-              metadataOnly || unseenRow
+              metadataOnly || unseenRow || compared
                 ? []
                 : [{ type: `insert`, key: 1, value: published }],
             rowMetadataMutations: [
@@ -465,12 +544,22 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
                 }
               : {}),
           },
-          replayed,
+          replayed || fallback,
         )
         if (unseenRow) {
           if (live().row !== absentMarker)
             throw new Error(`the metadata notice admitted an undemanded row`)
           await driver.restoreDemand()
+        }
+        if (compared) {
+          // The earlier gap compared the cached row. Hold back the later row
+          // notice so only the ordinary bounded read supplies its value.
+          driver.retireDemand()
+          await driver.writeThroughPeerCoordinator(
+            { mutations: [{ type: `update`, key: 1, value: published }] },
+            true,
+          )
+          await driver.restoreDemand({ limit: 1 })
         }
         if (replayed)
           await driver.writeThroughPeerCoordinator({
@@ -482,6 +571,17 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
               },
             ],
           })
+        if (fallback) {
+          pullFailure.planned = true
+          await driver.writeThroughPeerCoordinator({
+            mutations: [],
+            rowMetadataMutations: [
+              { type: `set`, key: 2, value: { trigger: value } },
+            ],
+          })
+          if (!pullFailure.thrown)
+            throw new Error(`the notice did not trigger gap recovery`)
+        }
       } else {
         await driver.peer!(
           1,
@@ -505,6 +605,9 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
       observe(`reload history`, reloadAuthorityState(history))
       observe(`reload and followup`, {
         replayed: driver.replayedDroppedNotice(),
+        triggeringMetadata: fallback
+          ? driver.observe().rowMetadata[2]
+          : undefined,
         afterReload,
         appliedBeforeRelease,
         afterFollowup: {
@@ -593,7 +696,7 @@ oracleProperty<BaselineHistory, unknown>({
     const cleanup = mode === `cleanup during recovery handoff`
     const abort = cleanup || mode === `abort before core acceptance`
     const fromPeer = mode.startsWith(`unobserved peer`)
-    const keepsClear = mode === `cached baseline after a named metadata clear`
+    const keepsClear = mode.endsWith(`metadata clear`) && !fromPeer
     const unchangedAbsence =
       mode === `unobserved peer baseline with unchanged metadata absence`
     const seedSuppliesMetadata =
@@ -624,7 +727,9 @@ oracleProperty<BaselineHistory, unknown>({
   driver: async ({ mode, value }, observe) => {
     const controller = new AbortController()
     const cleanup = mode === `cleanup during recovery handoff`
-    const keepsClear = mode === `cached baseline after a named metadata clear`
+    const localClear = mode === `cached baseline after a local metadata clear`
+    const keepsClear =
+      localClear || mode === `cached baseline after a named metadata clear`
     const unchangedAbsence =
       mode === `unobserved peer baseline with unchanged metadata absence`
     let armed = false
@@ -637,7 +742,8 @@ oracleProperty<BaselineHistory, unknown>({
       // The earlier no-demand reload reads collection metadata only. This
       // property checks the later row recovery directly.
       recordRecoveryInputs: false,
-      sourceCommitController: () => controller,
+      sourceCommitController: () =>
+        mode === `cached baseline without an abort signal` ? null : controller,
       onReceiptApplied: () => {
         // The next unknown notice can supply a new value after this receipt.
         if (keepsClear) metadataAtReceipt = driver.observe().rowMetadata[1]
@@ -671,23 +777,32 @@ oracleProperty<BaselineHistory, unknown>({
         await driver.writeThroughPeerCoordinator({
           mutations: [{ type: `insert`, key: 2, value: { id: 2, v: value } }],
         })
-        const previous = { previousPeer: value }
-        await driver.writeThroughPeerCoordinator({
-          mutations: [],
-          rowMetadataMutations: [{ type: `set`, key: 1, value: previous }],
-        })
-        if (!isDeepStrictEqual(driver.observe().rowMetadata[1], previous))
-          throw new Error(`the receiving source missed the named metadata set`)
-        if (keepsClear || mode.endsWith(`clear`)) {
+        if (localClear) {
+          driver.begin()
+          driver.rowDelete(1)
+          await driver.commit()
+        } else {
+          const previous = { previousPeer: value }
           await driver.writeThroughPeerCoordinator({
             mutations: [],
-            rowMetadataMutations: [{ type: `delete`, key: 1 }],
+            rowMetadataMutations: [{ type: `set`, key: 1, value: previous }],
           })
-          if (driver.observe().rowMetadata[1] !== absentMarker)
+          if (!isDeepStrictEqual(driver.observe().rowMetadata[1], previous))
             throw new Error(
-              `the receiving source missed the named metadata clear`,
+              `the receiving source missed the named metadata set`,
             )
+          if (keepsClear || mode.endsWith(`clear`)) {
+            await driver.writeThroughPeerCoordinator({
+              mutations: [],
+              rowMetadataMutations: [{ type: `delete`, key: 1 }],
+            })
+          }
         }
+        if (
+          (keepsClear || mode.endsWith(`clear`)) &&
+          driver.observe().rowMetadata[1] !== absentMarker
+        )
+          throw new Error(`the receiving source missed the metadata clear`)
       }
       if (keepsClear) {
         // A later durable value reaches the recovery read with its notice
@@ -989,4 +1104,139 @@ oracleProperty<NoticeRestartHistory, unknown>({
     },
   ],
   timeout: 120_000,
+})
+
+/**
+ * A peer can write metadata for a key without a row (D11 and D16). A
+ * notice that also changes a public row makes the receiver read storage.
+ * That row read cannot supply the absent key's metadata. Read the source
+ * at the subscriber callback and again after the receiver settles.
+ */
+const namedMetadataOnReloadLaw = `a named metadata write survives the receiving row reread`
+const peerMetadataEdits = [`set`, `clear`] as const
+const peerMetadataDemands = [`active`, `retired`] as const
+type NamedMetadataReload = {
+  demand: (typeof peerMetadataDemands)[number]
+  changesRow: boolean
+  edit: (typeof peerMetadataEdits)[number]
+  value: number
+}
+const namedMetadataReloadState = ({
+  demand,
+  changesRow,
+  edit,
+}: Omit<NamedMetadataReload, `value`>) =>
+  `${demand} / ${edit} / ${changesRow ? `with row reread` : `metadata alone`}`
+const namedMetadataReloadCases = peerMetadataDemands.flatMap((demand) =>
+  [false, true].flatMap((changesRow) =>
+    peerMetadataEdits.map((edit) => ({ demand, changesRow, edit })),
+  ),
+)
+oracleProperty<NamedMetadataReload, unknown>({
+  id: `sync-metadata-session.sqlite-named-metadata-alongside-row-reload`,
+  law: {
+    statement: `A named metadata write for an absent key reaches the receiving source, even when the same peer notice requires a reread of a different public row. Subscribers to that row see the metadata from the same peer write.`,
+    authority: `Sync metadata session decisions D11 (named writes) and D16 (run-only metadata), and the Collection subscription contract for one commit.`,
+    limits: `Node SQLite, one on-demand receiver with active or retired demand and one named set or clear of metadata for a key with no row.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.invalidateFromCommittedTxUnsafe`,
+    `src/persisted.ts#PersistedCollectionRuntime.applyUnreadPeerMetadata`,
+    `src/persisted.ts#PersistedCollectionRuntime.applyNamedPeerMetadata`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      demand: fc.constantFrom(...peerMetadataDemands),
+      changesRow: fc.boolean(),
+      edit: fc.constantFrom(...peerMetadataEdits),
+      value: recoveryValueArbitrary,
+    }),
+    fixedSeeds: [2_220_056],
+    runs: 8,
+    states: namedMetadataReloadCases.map(namedMetadataReloadState),
+    constructed: namedMetadataReloadCases.map((input) => {
+      const state = namedMetadataReloadState(input)
+      return {
+        name: state,
+        enters: [state],
+        build: (history: NamedMetadataReload) => ({ ...history, ...input }),
+      }
+    }),
+  },
+  model: ({ changesRow, edit, value }) => {
+    const metadata = edit === `set` ? { peer: value } : absentMarker
+    return {
+      row: changesRow ? { ...cachedRow, v: { peer: value } } : cachedRow,
+      metadata,
+      subscriber: changesRow ? [metadata] : [],
+    }
+  },
+  driver: async (history, observe) => {
+    const { demand, changesRow, edit, value } = history
+    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
+      recordRecoveryInputs: false,
+    })
+    let unsubscribe: (() => void) | undefined
+    try {
+      await driver.writeThroughPeerCoordinator({
+        mutations: [
+          {
+            type: `insert`,
+            key: 3,
+            value: { id: 3, v: `stream position` },
+          },
+        ],
+      })
+      await driver.writeThroughPeerCoordinator({
+        mutations: [],
+        rowMetadataMutations: [
+          { type: `set`, key: 2, value: { older: value } },
+        ],
+      })
+      if (demand === `retired`) driver.retireDemand()
+      const row = { ...cachedRow, v: { peer: value } }
+      const subscriber: Array<unknown> = []
+      unsubscribe = driver.subscribeRows(() => {
+        const { base, rowMetadata } = driver.observe()
+        if (isDeepStrictEqual(base[1], row)) subscriber.push(rowMetadata[2])
+      })
+      await driver.writeThroughPeerCoordinator({
+        mutations: changesRow
+          ? [{ type: `update`, key: 1, value: { id: 1, v: row.v } }]
+          : [],
+        rowMetadataMutations: [
+          edit === `set`
+            ? { type: `set`, key: 2, value: { peer: value } }
+            : { type: `delete`, key: 2 },
+        ],
+      })
+      const { base, rowMetadata } = driver.observe()
+      observe(`received`, {
+        row: base[1],
+        metadata: rowMetadata[2],
+        subscriber,
+      })
+      observe(`route`, namedMetadataReloadState(history))
+    } finally {
+      unsubscribe?.()
+      await driver.cleanup()
+    }
+  },
+  check: (_history, trace, expected) => {
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `received`,
+    )?.value
+    return isDeepStrictEqual(actual, expected)
+      ? pass
+      : violation(
+          `received`,
+          `the receiving source lost the named metadata at publication or after settling`,
+          namedMetadataOnReloadLaw,
+          { actual, expected },
+        )
+  },
+  reached: (_history, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `route` ? [value as string] : [],
+    ),
 })

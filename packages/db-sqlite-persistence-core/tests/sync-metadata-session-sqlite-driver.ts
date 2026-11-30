@@ -48,7 +48,7 @@ import type {
   RecoveryDriver,
   RecoveryPhase,
 } from '../../db/tests/sync-metadata-recovery-oracle'
-import type { SyncConfig } from '@tanstack/db'
+import type { LoadSubsetOptions, SyncConfig } from '@tanstack/db'
 import type { HydrationPersistenceAdapter, PersistedTx } from '../src'
 import type {
   ReceiptState,
@@ -65,8 +65,9 @@ export class PersistedOperationFailed extends Error {}
 
 type RestartableRecoveryDriver = RecoveryDriver & {
   restartSource: () => Promise<void>
-  restoreDemand: () => Promise<void>
+  restoreDemand: (options?: LoadSubsetOptions) => Promise<void>
   retireDemand: () => void
+  subscribeRows: (notify: () => void) => () => void
   restoredRow: () => unknown
   replayedDroppedNotice: () => boolean
   writeThroughPeerCoordinator: (
@@ -90,8 +91,9 @@ export async function createSQLiteDriver(
     preloadDemand?: boolean
     beforeMetadataTraceRead?: (scoped: boolean) => void
     beforeHydrationScope?: () => Promise<void>
+    beforePullSince?: () => void | Promise<void>
     beforeRowKeyLookup?: (row: Row) => void
-    sourceCommitController?: () => AbortController
+    sourceCommitController?: () => AbortController | null
     onReceiptRejection?: (error: unknown) => void
     onReceiptApplied?: () => void
     recordRecoveryInputs?: boolean
@@ -163,6 +165,7 @@ export async function createSQLiteDriver(
   const replayedPeerTransactions: Array<string> = []
   let receivedWithoutNotice: string | undefined
   coordinators[0]!.pullSince = async (...args) => {
+    await options.beforePullSince?.()
     let response = await pullSince(...args)
     if (
       options.includeReplayDetails &&
@@ -558,13 +561,19 @@ export async function createSQLiteDriver(
       recorder.discard()
       collection.startSyncImmediate()
     },
-    restoreDemand: async () => {
-      await collection._sync.loadSubset(demands[0]!)
+    restoreDemand: async (demand = demands[0]!) => {
+      await collection._sync.loadSubset(demand)
     },
     retireDemand: () => collection._sync.unloadSubset(demands[0]!),
     replayedDroppedNotice: () =>
       receivedWithoutNotice !== undefined &&
       replayedPeerTransactions.includes(receivedWithoutNotice),
+    subscribeRows: (notify) => {
+      const subscription = collection.subscribeChanges(notify, {
+        includeInitialState: false,
+      })
+      return () => subscription.unsubscribe()
+    },
     restoredRow: () =>
       clients[0]!
         .dehydrate()
@@ -625,10 +634,12 @@ export async function createSQLiteDriver(
       const noticeStart = notices.length
       const transactionStart = sourceTransactions.length
       const index = receiptStates.length
-      const controller =
-        options.sourceCommitController?.() ?? new AbortController()
-      if (activeReadRelease && depth === 1) readCommits.push(controller)
-      const receipt = sync.commit(controller.signal)
+      const controller = options.sourceCommitController
+        ? options.sourceCommitController()
+        : new AbortController()
+      if (activeReadRelease && depth === 1 && controller)
+        readCommits.push(controller)
+      const receipt = sync.commit(controller?.signal)
       depth--
       receiptStates.push(receipt === true ? `applied` : `pending`)
       if (receipt === true) options.onReceiptApplied?.()

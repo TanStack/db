@@ -2118,6 +2118,10 @@ describe(`persistedCollectionOptions`, () => {
     `bounded read replaces a changed row`,
     `bounded read replaces only row metadata`,
     `empty retired demand`,
+    `targeted notice without a metadata API`,
+    `bounded read without a metadata API`,
+    `peer reload without a metadata API`,
+    `bounded read keeps held metadata without a named write`,
     `retired demand with an accepted row`,
     `seed during metadata-only read`,
     `seed during metadata-only read after a named row`,
@@ -2146,14 +2150,34 @@ describe(`persistedCollectionOptions`, () => {
       state === `seed during metadata-only read` ||
       state === `seed during metadata-only read after a named row`
     const deleted = state === `retired demand confirms a durable deletion`
+    const boundedWithoutMetadata =
+      state === `bounded read without a metadata API`
+    const reloadWithoutMetadata = state === `peer reload without a metadata API`
+    const noMetadataApi = state === `targeted notice without a metadata API`
     const retired =
       state === `empty retired demand` ||
+      noMetadataApi ||
       state === `retired demand with an accepted row` ||
       lateSeed ||
       deleted
-    const empty = state === `empty retired demand` || lateSeed
-    const changed = state === `bounded read replaces a changed row`
-    const rows = empty ? [] : [{ ...localValidationRow(rank), origin: `local` }]
+    const empty =
+      state === `empty retired demand` ||
+      noMetadataApi ||
+      lateSeed ||
+      boundedWithoutMetadata ||
+      reloadWithoutMetadata
+    const heldMetadata =
+      state === `bounded read keeps held metadata without a named write`
+    const changed =
+      state === `bounded read replaces a changed row` || heldMetadata
+    const rows = empty
+      ? []
+      : [
+          {
+            ...localValidationRow(rank),
+            origin: heldMetadata ? `remote` : `local`,
+          },
+        ]
     const seeded = [{ ...localValidationRow(rank), origin: `remote` }]
     const cuts: Array<{ checkpoint: string; law: string; value: unknown }> = [
       {
@@ -2175,6 +2199,24 @@ describe(`persistedCollectionOptions`, () => {
             },
           ]
         : []),
+      ...(heldMetadata
+        ? [
+            {
+              checkpoint: `new row metadata`,
+              law: `an ordinary bounded cache read keeps held row metadata`,
+              value: { revision: 0 },
+            },
+          ]
+        : []),
+      ...(deleted
+        ? [
+            {
+              checkpoint: `authoritative base after the deletion`,
+              law: `a durable deletion removes the key from the exposed authoritative base`,
+              value: false,
+            },
+          ]
+        : []),
       ...(lateSeed
         ? [
             {
@@ -2186,20 +2228,27 @@ describe(`persistedCollectionOptions`, () => {
         : []),
       {
         checkpoint: `after validation`,
-        law: changed
-          ? `changed accepted rows receive durable values`
-          : lateSeed
-            ? `a read without rows cannot establish row absence`
-            : deleted
-              ? `a complete durable read can establish row absence`
-              : `unchanged accepted rows retain their origin`,
-        value: changed
-          ? [{ ...changedValidationRow(rank), origin: `remote` }]
-          : lateSeed
+        law: reloadWithoutMetadata
+          ? `a peer reload publishes durable rows without optional metadata controls`
+          : boundedWithoutMetadata
+            ? `the bounded read admits the durable row without optional metadata controls`
+            : changed
+              ? `changed accepted rows receive durable values`
+              : lateSeed
+                ? `a read without rows cannot establish row absence`
+                : deleted
+                  ? `a complete durable read can establish row absence`
+                  : `unchanged accepted rows retain their origin`,
+        value:
+          boundedWithoutMetadata || reloadWithoutMetadata
             ? seeded
-            : deleted
-              ? []
-              : rows,
+            : changed
+              ? [{ ...changedValidationRow(rank), origin: `remote` }]
+              : lateSeed
+                ? seeded
+                : deleted
+                  ? []
+                  : rows,
       },
       {
         checkpoint: `reach`,
@@ -2219,10 +2268,16 @@ describe(`persistedCollectionOptions`, () => {
         {
           checkpoint: `peer collection metadata`,
           law: `retired demand receives collection metadata`,
-          value: rank,
+          value: noMetadataApi ? undefined : rank,
         },
       )
-    if (empty || deleted)
+    if (boundedWithoutMetadata || reloadWithoutMetadata)
+      cuts.push({
+        checkpoint: `following source receipt`,
+        law: `the read lets the next source transaction reach acceptance`,
+        value: `accepted`,
+      })
+    if ((empty && !boundedWithoutMetadata && !reloadWithoutMetadata) || deleted)
       cuts.push({
         checkpoint: `retired row reads`,
         law: empty
@@ -2236,7 +2291,7 @@ describe(`persistedCollectionOptions`, () => {
   oracleProperty({
     id: `persistence.accepted-row-validation`,
     law: {
-      statement: `Validation preserves an unchanged accepted row's origin and does no row reads after demand retires from an empty Collection. A metadata-only read supplies no evidence of row absence, even if the Collection accepts a row during the read.`,
+      statement: `Validation preserves an unchanged accepted row's origin and does no row reads after demand retires from an empty Collection. A metadata-only read supplies no evidence of row absence, even if the Collection accepts a row during the read. A bounded read, peer reload and targeted metadata notice leave a source usable when its sync controls omit the optional metadata API.`,
       authority: `Sync metadata session decision 15 (unchanged rows keep their status), VirtualOrigin (local confirmation), and scoped retired-demand validation (P6).`,
       limits: `One complete or bounded demand, or one peer rescan, with a controlled adapter and coordinator. A seed can enter while a retired-demand metadata read is held. Core-held rows and native delivery are separate witnesses.`,
     },
@@ -2275,9 +2330,15 @@ describe(`persistedCollectionOptions`, () => {
         return acknowledge(id, tx, scoped)
       }
       const complete = state === `complete read retains local confirmation`
-      const changed = state === `bounded read replaces a changed row`
+      const heldMetadata =
+        state === `bounded read keeps held metadata without a named write`
+      const changed =
+        state === `bounded read replaces a changed row` || heldMetadata
       const metadataOnly = state === `bounded read replaces only row metadata`
+      const boundedWithoutMetadata =
+        state === `bounded read without a metadata API`
       const bounded =
+        boundedWithoutMetadata ||
         state === `bounded read retains local confirmation` ||
         changed ||
         metadataOnly
@@ -2285,7 +2346,14 @@ describe(`persistedCollectionOptions`, () => {
         state === `seed during metadata-only read after a named row`
       const lateSeed = priorNotice || state === `seed during metadata-only read`
       const deleted = state === `retired demand confirms a durable deletion`
-      const empty = state === `empty retired demand` || lateSeed
+      const reloadWithoutMetadata =
+        state === `peer reload without a metadata API`
+      const noMetadataApi =
+        boundedWithoutMetadata ||
+        reloadWithoutMetadata ||
+        state === `targeted notice without a metadata API`
+      const empty =
+        state === `empty retired demand` || noMetadataApi || lateSeed
       const demand = { limit: bounded ? limit + 1 : limit }
       const started = createEventGate()
       const metadataRead = createEventGate()
@@ -2318,7 +2386,20 @@ describe(`persistedCollectionOptions`, () => {
         },
         persistence: { adapter, coordinator },
       })
-      const collection = client.collection(collectionOptions(config))
+      const collection = client.collection(
+        collectionOptions(
+          noMetadataApi
+            ? {
+                ...config,
+                sync: {
+                  ...config.sync,
+                  sync: (controls) =>
+                    config.sync.sync({ ...controls, metadata: undefined }),
+                },
+              }
+            : config,
+        ),
+      )
       const drainNotice = async () => {
         source.begin()
         await whenSyncAccepted(source.commit())
@@ -2332,30 +2413,81 @@ describe(`persistedCollectionOptions`, () => {
       try {
         collection.startSyncImmediate()
         await atPersistedOracleCheckpoint(started.promise, `source started`)
+        if (heldMetadata) {
+          const row = localValidationRow(rank)
+          adapter.rows.set(row.id, row)
+          adapter.rowMetadata.set(row.id, { revision: 0 })
+        }
         await collection._sync.loadSubset(demand)
-        if (!empty)
+        if (!empty && !heldMetadata)
           await collection.insert(localValidationRow(rank)).when(`settled`)
         const before = rows()
         observe(`before validation`, before)
-        if (complete || bounded) {
+        if (reloadWithoutMetadata) {
+          const row = localValidationRow(rank)
+          adapter.rows.set(row.id, row)
+          adapter.rowMetadata.set(row.id, { revision: rank })
+          coordinator.emit(
+            {
+              type: `tx:committed`,
+              term: 1,
+              seq: 1,
+              txId: `reload-without-metadata-controls`,
+              latestRowVersion: 1,
+              requiresFullReload: true,
+            },
+            undefined,
+            collection.id,
+          )
+          observe(
+            `following source receipt`,
+            await drainNotice().then(
+              () => `accepted`,
+              (error: unknown) =>
+                error instanceof Error ? error.name : `rejected`,
+            ),
+          )
+          observe(`reach`, state)
+        } else if (complete || bounded) {
           if (changed) {
             const row = changedValidationRow(rank)
             adapter.rows.set(row.id, row)
           }
           const rowKey = localValidationRow(rank).id
+          if (heldMetadata) adapter.rowMetadata.set(rowKey, { revision: rank })
+          if (boundedWithoutMetadata) {
+            adapter.rows.set(rowKey, localValidationRow(rank))
+            adapter.rowMetadata.set(rowKey, { revision: rank })
+          }
           if (metadataOnly) {
             observe(`old row metadata`, source.metadata?.row.get(rowKey))
             adapter.rowMetadata.set(rowKey, { revision: rank })
           }
           const reads = adapter.loadSubsetCalls.length
-          await collection._sync.loadSubset(bounded ? { limit } : {})
-          if (metadataOnly)
+          const read = collection._sync.loadSubset(bounded ? { limit } : {})
+          if (boundedWithoutMetadata) {
+            // A receiving host can omit SyncConfig.metadata. Read and settle
+            // through the wrapper so a failure is seen on the public row or
+            // the next source transaction's acceptance.
+            await Promise.resolve(read).catch(() => undefined)
+            observe(
+              `following source receipt`,
+              await drainNotice().then(
+                () => `accepted`,
+                (error: unknown) =>
+                  error instanceof Error ? error.name : `rejected`,
+              ),
+            )
+          } else await read
+          if (metadataOnly || heldMetadata)
             observe(`new row metadata`, source.metadata?.row.get(rowKey))
           if (
             adapter.loadSubsetCalls.length > reads &&
             adapter.loadSubsetCalls.at(-1)?.options.limit ===
               (bounded ? limit : undefined) &&
-            before.some((row) => row.origin === `local`)
+            (boundedWithoutMetadata ||
+              heldMetadata ||
+              before.some((row) => row.origin === `local`))
           )
             observe(`reach`, state)
         } else {
@@ -2408,7 +2540,19 @@ describe(`persistedCollectionOptions`, () => {
               seq: (last?.seq ?? (priorNotice ? 1 : 0)) + 1,
               txId: `retired-peer-write`,
               latestRowVersion: (last?.rowVersion ?? (priorNotice ? 1 : 0)) + 1,
-              requiresFullReload: true,
+              ...(noMetadataApi
+                ? {
+                    requiresFullReload: false,
+                    changedRows: [],
+                    deletedKeys: [],
+                    rowMetadataMutations: [
+                      { type: `set`, key: row.id, value: { revision: rank } },
+                    ],
+                    collectionMetadataMutations: [
+                      { type: `set`, key: `peer`, value: rank },
+                    ],
+                  }
+                : { requiresFullReload: true }),
             },
             undefined,
             collection.id,
@@ -2454,6 +2598,11 @@ describe(`persistedCollectionOptions`, () => {
           if (empty === (before.length === 0)) observe(`reach`, state)
         }
         observe(`after validation`, rows())
+        if (deleted)
+          observe(
+            `authoritative base after the deletion`,
+            collection.base.has(localValidationRow(rank).id),
+          )
       } finally {
         finishMetadataRead.resolve()
         await client.cleanup()
@@ -2502,6 +2651,171 @@ describe(`persistedCollectionOptions`, () => {
     ],
   })
 
+  // A commit notice carries a term and row version without a reset epoch.
+  // The durable rows after a reset determine what the Collection can publish
+  // when a notice in that same term arrives, including an old notice.
+  const sameTermOrders = [
+    `current notice first`,
+    `retired notice first`,
+  ] as const
+  const sameTermNoticeLaw = `a reset fences same-term notices to durable rows`
+  type SameTermHistory = {
+    order: (typeof sameTermOrders)[number]
+    rank: number
+  }
+  oracleProperty<SameTermHistory, Array<Array<string>>>({
+    id: `persistence.same-term-notice-after-reset`,
+    law: {
+      statement: `A same-term notice after a reset publishes the current durable rows. An old-epoch notice cannot insert its stale row or prevent the current row from appearing.`,
+      authority: `Sync metadata session decisions D15, D19 and D20. The collection reset contract fences notices from before the durable reset epoch.`,
+      limits: `An eager Collection with a recording adapter and controlled notices. This property varies the order of one current and one retired notice in the reset term.`,
+    },
+    owns: [
+      `src/persisted.ts#PersistedCollectionRuntime.processCommittedTxUnsafe`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        order: fc.constantFrom(...sameTermOrders),
+        rank: fc.integer({ min: 1, max: 100 }),
+      }),
+      fixedSeeds: [2_220_052],
+      runs: 8,
+      states: sameTermOrders,
+      constructed: sameTermOrders.map((order) => ({
+        name: order,
+        enters: [order],
+        build: (input) => ({ ...input, order }),
+      })),
+    },
+    model: ({ order, rank }) => {
+      const current = [`current-${rank}`]
+      return order === `current notice first`
+        ? [current, current]
+        : [[], current]
+    },
+    driver: async ({ order, rank }, observe) => {
+      const old = { id: `old-${rank}`, title: `before reset` }
+      const current = { id: `current-${rank}`, title: `after reset` }
+      const retired = { id: `retired-${rank}`, title: `before reset` }
+      const adapter = createRecordingAdapter([old])
+      const coordinator = createCoordinatorHarness()
+      let position = {
+        latestTerm: 1,
+        latestSeq: 1,
+        latestRowVersion: 1,
+        resetEpoch: 0,
+      }
+      const read = adapter.loadResumeSnapshot.bind(adapter)
+      adapter.loadResumeSnapshot = async (...args) => ({
+        ...(await read(...args)),
+        ...position,
+      })
+      let source!: TodoSyncParams
+      const collection = createCollection(
+        persistedCollectionOptions<Todo, string>({
+          id: `same-term-reset-${rank}`,
+          getKey: (row) => row.id,
+          sync: {
+            sync: (controls) => {
+              source = controls
+              controls.markReady()
+            },
+          },
+          persistence: { adapter, coordinator },
+        }),
+      )
+      const drain = async () => {
+        source.begin()
+        await whenSyncAccepted(source.commit())
+      }
+      try {
+        await collection.preload()
+        if (!collection.has(old.id))
+          throw new Error(`the old cache row was not loaded`)
+        adapter.rows.clear()
+        position = {
+          ...position,
+          latestSeq: 0,
+          latestRowVersion: 0,
+          resetEpoch: 1,
+        }
+        coordinator.emit(
+          { type: `collection:reset`, schemaVersion: 2, resetEpoch: 1 },
+          undefined,
+          collection.id,
+        )
+        await drain()
+        const rows = () => [...collection.keys()].sort()
+        const publishes: Array<Array<string>> = []
+        const subscription = collection.subscribeChanges(
+          () => publishes.push(rows()),
+          { includeInitialState: false },
+        )
+        try {
+          const notices =
+            order === `current notice first`
+              ? [current, retired]
+              : [retired, current]
+          for (const row of notices) {
+            if (row === current) {
+              adapter.rows.set(row.id, row)
+              position = { ...position, latestSeq: 1, latestRowVersion: 1 }
+            }
+            coordinator.emit(
+              {
+                type: `tx:committed`,
+                term: 1,
+                seq: row === current ? 1 : 2,
+                latestRowVersion: row === current ? 1 : 2,
+                txId: row.id,
+                requiresFullReload: false,
+                changedRows: [{ key: row.id, value: row }],
+                deletedKeys: [],
+              },
+              undefined,
+              collection.id,
+            )
+            await drain()
+            observe(`same-term notice rows`, rows())
+          }
+          observe(`publications`, publishes)
+          observe(`same-term order`, order)
+        } finally {
+          subscription.unsubscribe()
+        }
+      } finally {
+        await collection.cleanup()
+      }
+    },
+    check: ({ rank }, trace, expected) => {
+      const snapshots = trace
+        .filter(({ checkpoint }) => checkpoint === `same-term notice rows`)
+        .map(({ value }) => value)
+      const publications = trace.find(
+        ({ checkpoint }) => checkpoint === `publications`,
+      )?.value as Array<Array<string>> | undefined
+      return (
+        differs(
+          `same-term notice rows`,
+          sameTermNoticeLaw,
+          snapshots,
+          expected,
+        ) ??
+        differs(
+          `publications`,
+          sameTermNoticeLaw,
+          publications?.some((rows) => rows.includes(`retired-${rank}`)),
+          false,
+        ) ??
+        pass
+      )
+    },
+    reached: (_history, trace) =>
+      trace.flatMap(({ checkpoint, value }) =>
+        checkpoint === `same-term order` ? [String(value)] : [],
+      ),
+  })
+
   // Law: a small peer delta must lead to the same demand-scoped public rows as
   // the committed durable relation. The wire value is a partial source patch,
   // so its omitted predicate and payload fields are not evidence of absence.
@@ -2542,6 +2856,8 @@ describe(`persistedCollectionOptions`, () => {
     }
     const unseen: Todo = { id: `unseen`, title: `Keep` }
     const adapter = createRecordingAdapter([old])
+    const priorMetadata = { owner: `cached row` }
+    adapter.rowMetadata.set(old.id, priorMetadata)
     const originalLoad = adapter.loadSubset.bind(adapter)
     adapter.loadSubset = async (id, options, context) =>
       (await originalLoad(id, options, context)).filter(
@@ -2549,14 +2865,16 @@ describe(`persistedCollectionOptions`, () => {
       )
     const coordinator = createCoordinatorHarness()
     const collectionId = `targeted-partial-${route}-${transition}`
+    let metadata: TodoSyncParams[`metadata`]
     const collection = createCollection(
       persistedCollectionOptions<Todo, string>({
         id: collectionId,
         syncMode: `on-demand`,
         getKey: (row) => row.id,
         sync: {
-          sync: ({ markReady }) => {
-            markReady()
+          sync: (controls) => {
+            metadata = controls.metadata
+            controls.markReady()
             return { loadSubset: () => true }
           },
         },
@@ -2661,6 +2979,7 @@ describe(`persistedCollectionOptions`, () => {
               : []),
           ],
           deletedKeys: [],
+          rowMetadataMutations: [],
         },
         undefined,
         collectionId,
@@ -2676,6 +2995,11 @@ describe(`persistedCollectionOptions`, () => {
         route === `active filter` ? `Keep` : undefined,
       )
       expectExactSnapshot(publicRows(), expected)
+      if (route === `active filter` && transition === `enter`)
+        oracleAssertion(
+          `a row entering demand retains its durable metadata`,
+          () => expect(metadata?.row.get(old.id)).toEqual(priorMetadata),
+        )
       oracleAssertion('existing comparison at 2863', () =>
         expect(publishedSnapshots).toHaveLength(1),
       )

@@ -5831,6 +5831,16 @@ by a gap on the next peer notice. Its optional detailed response carries real
 SQLite replay deltas. The witness checks the receiving source's row and metadata
 authority under active and retired demand.
 
+The [public mutation audit](oracle-reviews/2026-11-30-p6-public-mutation-audit.md)
+checks the source receipt and metadata after a failed gap pull or omitted
+optional sync control. It also checks the exposed authoritative base after
+retired-demand deletion and the public rows after a delayed same-term
+notice around reset. The controlled validation campaign constructs and
+measures the optional metadata API cases for bounded reads, targeted
+notices, and full peer reloads. The native SQLite campaign checks the
+triggering notice's metadata after real storage fallback. These histories
+do not assert an intermediate private edit.
+
 P6 bug-class closeout (2026-11-28,
 [review record](oracle-reviews/2026-11-28-p6-metadata-bug-class.md)): auditing
 PR #2303's unreviewed commits (`60ace06b`, `12558a9d38`) closed three additional

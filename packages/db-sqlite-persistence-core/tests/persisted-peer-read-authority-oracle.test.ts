@@ -1,0 +1,664 @@
+/**
+ * The cases vary what a peer read can claim during a hold, after a reset,
+ * and across a sync run's cleanup. They use controlled storage and peer
+ * notices, then compare the real Collection's exposed base and source
+ * metadata. The models describe which write the consumer receives.
+ */
+import { fc } from '@fast-check/vitest'
+import {
+  DbClient,
+  collectionOptions,
+  createCollection,
+  whenSyncAccepted,
+} from '@tanstack/db'
+import { persistedCollectionOptions } from '../src'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
+import {
+  atPersistedOracleCheckpoint,
+  createCoordinatorHarness,
+  createEventGate,
+  createRecordingAdapter,
+  flushAsyncWork,
+} from './persisted-support'
+import type { Todo, TodoSyncParams } from './persisted-support'
+
+const heldBoundedLaw = `a seed leaves an accepted durable row and its metadata authoritative`
+const heldReadPaths = [
+  `bounded read after unknown writes`,
+  `reset read`,
+] as const
+type HeldRead = { path: (typeof heldReadPaths)[number]; value: number }
+oracleProperty<HeldRead, unknown>({
+  id: `persistence.bounded-read-source-authority-during-hold`,
+  law: {
+    statement: `A bounded cache read or reset can accept an unseen source row and its metadata. A later seed cannot replace either object. A held bounded read establishes authority before publication, and a reset supplies authority for its new rows.`,
+    authority: `Sync metadata session decisions D4, D15, and D18.`,
+    limits: `On-demand controlled storage with a previously unseen source row and an unrelated pending local insert.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.applyRowsToCollection`,
+    `src/persisted.ts#PersistedCollectionRuntime.resolveStoredRow`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      path: fc.constantFrom(...heldReadPaths),
+      value: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_057],
+    runs: 8,
+    states: heldReadPaths,
+    constructed: heldReadPaths.map((path) => ({
+      name: path,
+      enters: [path],
+      build: (history: HeldRead) => ({ ...history, path }),
+    })),
+  },
+  model: ({ value }) => ({
+    row: { id: `peer`, title: `Durable ${value}` },
+    metadata: { revision: value },
+  }),
+  driver: async ({ path, value }, observe) => {
+    const reset = path === `reset read`
+    const adapter = createRecordingAdapter()
+    const coordinator = createCoordinatorHarness()
+    const unblock = createEventGate()
+    const loadedTarget = createEventGate()
+    const load = adapter.loadSubset.bind(adapter)
+    adapter.loadSubset = async (...args) => {
+      const rows = await load(...args)
+      if (rows.some(({ key }) => key === `peer`)) loadedTarget.resolve()
+      return rows
+    }
+    const client = new DbClient()
+    const row = { id: `peer`, title: `Durable ${value}` }
+    let source!: TodoSyncParams
+    const collection = client.collection(
+      collectionOptions(
+        persistedCollectionOptions<Todo, string>({
+          id: `bounded-read-authority-during-hold`,
+          syncMode: `on-demand`,
+          getKey: (item) => item.id,
+          sync: {
+            sync: (controls) => {
+              source = controls
+              controls.markReady()
+              return { loadSubset: () => true }
+            },
+          },
+          onInsert: () => unblock.promise,
+          persistence: { adapter, coordinator },
+        }),
+      ),
+    )
+    try {
+      collection.startSyncImmediate()
+      const empty = { limit: 1 }
+      await collection._sync.loadSubset(empty)
+      if (!reset) {
+        collection._sync.unloadSubset(empty)
+        coordinator.emit(
+          {
+            type: `tx:committed`,
+            term: 1,
+            seq: 1,
+            latestRowVersion: 1,
+            txId: `unknown`,
+            requiresFullReload: true,
+          },
+          undefined,
+          collection.id,
+        )
+        source.begin()
+        await whenSyncAccepted(source.commit())
+      }
+      const held = reset
+        ? undefined
+        : collection.insert({ id: `held`, title: `Unrelated pending write` })
+      adapter.rows.set(row.id, row)
+      adapter.rowMetadata.set(row.id, { revision: value })
+      let reading: Promise<void> | undefined
+      if (reset)
+        coordinator.emit(
+          { type: `collection:reset`, schemaVersion: 2, resetEpoch: 1 },
+          undefined,
+          collection.id,
+        )
+      else {
+        reading = Promise.resolve(
+          collection._sync.loadSubset({ limit: 2 }),
+        ).then(() => {})
+        void reading.catch(() => {})
+      }
+      await atPersistedOracleCheckpoint(
+        loadedTarget.promise,
+        `durable row read`,
+      )
+      await flushAsyncWork()
+      if (
+        collection.base.has(row.id) !== reset ||
+        source.metadata?.row.get(row.id) === undefined
+      )
+        throw new Error(`the read did not reach its acceptance checkpoint`)
+      observe(`held acceptance`, path)
+      client.hydrate({
+        collections: [
+          {
+            collectionId: collection.id,
+            rows: [
+              {
+                key: row.id,
+                value: { ...row, title: `Later seed` },
+                metadata: { seed: value },
+              },
+            ],
+          },
+        ],
+      })
+      unblock.resolve()
+      await held?.when(`settled`)
+      await reading
+      observe(`base after release`, {
+        row: collection.base.get(row.id),
+        metadata: source.metadata.row.get(row.id),
+      })
+    } finally {
+      unblock.resolve()
+      await client.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `held acceptance` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `base after release`,
+      heldBoundedLaw,
+      trace.find(({ checkpoint }) => checkpoint === `base after release`)
+        ?.value,
+      expected,
+    ) ?? pass,
+})
+
+const gapOverHeldRowLaw = `a gap snapshot judges accepted rows still held from consumers`
+oracleProperty<number, unknown>({
+  id: `persistence.gap-snapshot-validates-held-row`,
+  law: {
+    statement: `A gap snapshot supplies its latest durable row even if that row equals the exposed base and a different accepted source row is waiting to publish.`,
+    authority: `Sync metadata session decision D15 and the accepted and applied sync receipt contract.`,
+    limits: `An on-demand controlled receiver with one held source update and one complete pull response that requires a durable reload.`,
+  },
+  owns: [`src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`],
+  histories: {
+    arbitrary: fc.integer({ min: 1, max: 100 }),
+    fixedSeeds: [2_220_058],
+    runs: 8,
+    states: [`durable snapshot matches the older public row`],
+    constructed: [
+      {
+        name: `durable snapshot matches the older public row`,
+        enters: [`durable snapshot matches the older public row`],
+        build: (rank: number) => rank,
+      },
+    ],
+  },
+  model: (rank) => ({ id: `peer`, title: `Durable ${rank}` }),
+  driver: async (rank, observe) => {
+    const row = { id: `peer`, title: `Durable ${rank}` }
+    const adapter = createRecordingAdapter([row])
+    const coordinator = createCoordinatorHarness()
+    const persist = coordinator.requestApplyCommittedTx
+    coordinator.requestApplyCommittedTx = async (id, tx, scoped) => {
+      await (scoped ?? adapter).applyCommittedTx(
+        { kind: `eager`, collectionId: id },
+        tx,
+      )
+      return persist(id, tx, scoped)
+    }
+    const unblock = createEventGate()
+    const reloaded = createEventGate()
+    let readPeer = false
+    const load = adapter.loadSubset.bind(adapter)
+    adapter.loadSubset = async (...args) => {
+      const rows = await load(...args)
+      if (readPeer) reloaded.resolve()
+      return rows
+    }
+    let source!: TodoSyncParams
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: `gap-over-held-row-${rank}`,
+        syncMode: `on-demand`,
+        getKey: (item) => item.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            controls.markReady()
+            return { loadSubset: () => true }
+          },
+        },
+        onInsert: () => unblock.promise,
+        persistence: { adapter, coordinator },
+      }),
+    )
+    try {
+      collection.startSyncImmediate()
+      await collection._sync.loadSubset({ limit: 3 })
+      const held = collection.insert({
+        id: `held`,
+        title: `Unrelated pending write`,
+      })
+      source.begin()
+      source.write({
+        type: `update`,
+        value: { ...row, title: `Held source edit` },
+      })
+      await whenSyncAccepted(source.commit())
+      if (
+        collection.base.get(row.id)?.title !== row.title ||
+        adapter.rows.get(row.id)?.title !== `Held source edit`
+      )
+        throw new Error(
+          `the local update was not held after durable acceptance`,
+        )
+      adapter.rows.set(row.id, row)
+      coordinator.setPullSinceResponse({
+        type: `rpc:pullSince:res`,
+        rpcId: `known-gap`,
+        ok: true,
+        latestTerm: 2,
+        latestSeq: 2,
+        latestRowVersion: 3,
+        requiresFullReload: true,
+      })
+      readPeer = true
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          term: 2,
+          seq: 2,
+          latestRowVersion: 3,
+          txId: `end-gap`,
+          requiresFullReload: true,
+        },
+        undefined,
+        collection.id,
+      )
+      await atPersistedOracleCheckpoint(reloaded.promise, `full replay read`)
+      await flushAsyncWork()
+      observe(`held replay route`, true)
+      unblock.resolve()
+      await held.when(`settled`)
+      source.begin()
+      await whenSyncAccepted(source.commit())
+      observe(`final exposed row`, collection.base.get(row.id))
+    } finally {
+      unblock.resolve()
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.some(({ checkpoint }) => checkpoint === `held replay route`)
+      ? [`durable snapshot matches the older public row`]
+      : [],
+  check: (_, trace, expected) =>
+    differs(
+      `final exposed row`,
+      gapOverHeldRowLaw,
+      trace.find(({ checkpoint }) => checkpoint === `final exposed row`)?.value,
+      expected,
+    ) ?? pass,
+})
+
+const heldDeleteMetadataLaw = `a known reload keeps a metadata clear behind a held delete`
+oracleProperty<number, unknown>({
+  id: `persistence.known-reload-after-held-delete`,
+  law: {
+    statement: `An ordinary peer reread keeps local metadata authority when a held source delete has removed the accepted row but consumers still see its old value. An unrelated notice does not name metadata for that row.`,
+    authority: `Sync metadata session decisions D9, D15, and D18 and accepted source receipts.`,
+    limits: `One on-demand controlled receiver with a held delete and a targeted notice for an unrelated public key.`,
+  },
+  owns: [`src/persisted.ts#PersistedCollectionRuntime.resolveStoredRow`],
+  histories: {
+    arbitrary: fc.integer({ min: 1, max: 100 }),
+    fixedSeeds: [2_220_059],
+    runs: 8,
+    states: [`accepted delete still held`],
+    constructed: [
+      {
+        name: `accepted delete still held`,
+        enters: [`accepted delete still held`],
+        build: (rank: number) => rank,
+      },
+    ],
+  },
+  model: (rank) => ({
+    row: { id: `peer`, title: `Later durable row ${rank}` },
+    metadata: undefined,
+  }),
+  driver: async (rank, observe) => {
+    const row = { id: `peer`, title: `Older row ${rank}` }
+    const signal = { id: `signal`, title: `Other public row` }
+    const adapter = createRecordingAdapter([row, signal])
+    adapter.rowMetadata.set(row.id, { previous: rank })
+    const coordinator = createCoordinatorHarness()
+    const persist = coordinator.requestApplyCommittedTx
+    coordinator.requestApplyCommittedTx = async (id, tx, scoped) => {
+      await (scoped ?? adapter).applyCommittedTx(
+        { kind: `eager`, collectionId: id },
+        tx,
+      )
+      return persist(id, tx, scoped)
+    }
+    const unblock = createEventGate()
+    const reloaded = createEventGate()
+    let shouldReload = false
+    const load = adapter.loadSubset.bind(adapter)
+    adapter.loadSubset = async (...args) => {
+      const rows = await load(...args)
+      if (shouldReload) reloaded.resolve()
+      return rows
+    }
+    let source!: TodoSyncParams
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: `held-delete-metadata-${rank}`,
+        syncMode: `on-demand`,
+        getKey: (item) => item.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            controls.markReady()
+            return { loadSubset: () => true }
+          },
+        },
+        onInsert: () => unblock.promise,
+        persistence: { adapter, coordinator },
+      }),
+    )
+    try {
+      collection.startSyncImmediate()
+      await collection._sync.loadSubset({ limit: 5 })
+      const hold = collection.insert({
+        id: `hold`,
+        title: `Unrelated local write`,
+      })
+      source.begin()
+      source.write({ type: `delete`, key: row.id })
+      await whenSyncAccepted(source.commit())
+      if (!collection.base.has(row.id) || adapter.rows.has(row.id))
+        throw new Error(`the durable delete did not remain held from readers`)
+      adapter.rows.set(row.id, {
+        id: row.id,
+        title: `Later durable row ${rank}`,
+      })
+      adapter.rowMetadata.set(row.id, { cached: rank })
+      const changed = { ...signal, title: `New value for the other row` }
+      adapter.rows.set(signal.id, changed)
+      const txn = adapter.applyCommittedTxCalls.at(-1)!.tx
+      shouldReload = true
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          term: txn.term,
+          seq: txn.seq + 1,
+          latestRowVersion: txn.rowVersion + 1,
+          txId: `unrelated`,
+          requiresFullReload: false,
+          changedRows: [{ key: changed.id, value: changed }],
+          deletedKeys: [],
+          rowMetadataMutations: [],
+        },
+        undefined,
+        collection.id,
+      )
+      await atPersistedOracleCheckpoint(
+        reloaded.promise,
+        `targeted notice reread`,
+      )
+      await flushAsyncWork()
+      observe(`held delete route`, true)
+      unblock.resolve()
+      await hold.when(`settled`)
+      source.begin()
+      await whenSyncAccepted(source.commit())
+      observe(`source result`, {
+        row: collection.base.get(row.id),
+        metadata: source.metadata?.row.get(row.id),
+      })
+    } finally {
+      unblock.resolve()
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.some(({ checkpoint }) => checkpoint === `held delete route`)
+      ? [`accepted delete still held`]
+      : [],
+  check: (_, trace, expected) =>
+    differs(
+      `source result`,
+      heldDeleteMetadataLaw,
+      trace.find(({ checkpoint }) => checkpoint === `source result`)?.value,
+      expected,
+    ) ?? pass,
+})
+
+// An unmounted receiver does not see the database reset. The next run
+// starts on the replacement epoch, where row versions start over. Delayed
+// replay of the earlier epoch cannot hide a current commit from this run.
+const oldReplayStates = [
+  `detailed replay admitted after cleanup`,
+  `fallback reload admitted after cleanup`,
+  `detailed response arrives after cleanup`,
+] as const
+type OldReplay = {
+  timing: (typeof oldReplayStates)[number]
+  version: number
+}
+const oldReplayLaw = `an old replay cannot hide a current commit after storage resets`
+oracleProperty<OldReplay, Array<string>>({
+  id: `persistence.restarted-receiver-accepts-current-notice`,
+  law: {
+    statement: `An old replay still waiting to enter storage cannot prevent the restarted Collection from accepting a commit from the replacement storage epoch.`,
+    authority: `The collection reset contract and sync-run invalidation (project glossary).`,
+    limits: `Controlled coordinator and storage with an eager receiving Collection. The old reply is available before scope admission, or the pull rejects and uses the durable fallback.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`,
+    `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      timing: fc.constantFrom(...oldReplayStates),
+      version: fc.integer({ min: 4, max: 30 }),
+    }),
+    fixedSeeds: [2_220_054],
+    runs: 8,
+    states: oldReplayStates,
+    constructed: oldReplayStates.map((timing) => ({
+      name: timing,
+      enters: [timing],
+      build: (history: OldReplay) => ({ ...history, timing }),
+    })),
+  },
+  model: ({ timing }) =>
+    timing === `detailed response arrives after cleanup`
+      ? [`current`, `peer metadata`]
+      : [`current`],
+  driver: async ({ timing, version }, observe) => {
+    const adapter = createRecordingAdapter([{ id: `old`, title: `old epoch` }])
+    const coordinator = createCoordinatorHarness()
+    const admitted = createEventGate()
+    const release = createEventGate()
+    let waitForOldScope = false
+    const lateResponse = timing === `detailed response arrives after cleanup`
+    const oldVersion = lateResponse ? 1 : version - 2
+    let position = {
+      latestTerm: 1,
+      latestSeq: oldVersion,
+      latestRowVersion: oldVersion,
+      resetEpoch: 0,
+    }
+    const originalRead = adapter.loadResumeSnapshot.bind(adapter)
+    adapter.loadResumeSnapshot = async (...args) => ({
+      ...(await originalRead(...args)),
+      ...position,
+    })
+    adapter.runInHydrationScope = async (task) => {
+      if (waitForOldScope) {
+        waitForOldScope = false
+        admitted.resolve()
+        await release.promise
+      }
+      return task(adapter)
+    }
+    let source!: TodoSyncParams
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: `restarted-receiving-${version}`,
+        getKey: (row) => row.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            source.markReady()
+          },
+        },
+        persistence: { adapter, coordinator },
+      }),
+    )
+    const drain = async () => {
+      source.begin()
+      await whenSyncAccepted(source.commit())
+    }
+    const emit = (
+      term: number,
+      seq: number,
+      rowVersion: number,
+      row: Todo,
+      metadata = false,
+    ) =>
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          term,
+          seq,
+          txId: row.id,
+          latestRowVersion: rowVersion,
+          requiresFullReload: false,
+          changedRows: metadata ? [] : [{ key: row.id, value: row }],
+          deletedKeys: [],
+          rowMetadataMutations: metadata
+            ? [{ type: `set`, key: `undemanded`, value: `peer metadata` }]
+            : [],
+        },
+        undefined,
+        collection.id,
+      )
+    try {
+      await collection.preload()
+      if (!collection.has(`old`)) throw new Error(`old epoch did not load`)
+      const originalPull = coordinator.pullSince!
+      const retired = { id: `retired`, title: `retired epoch` }
+      if (timing === `fallback reload admitted after cleanup`)
+        coordinator.pullSince = () =>
+          Promise.reject(new Error(`old leader closed`))
+      else
+        coordinator.setPullSinceResponse({
+          type: `rpc:pullSince:res`,
+          rpcId: `old-pull`,
+          ok: true,
+          latestTerm: 1,
+          latestSeq: version,
+          latestRowVersion: version,
+          requiresFullReload: false,
+          changedKeys: [retired.id],
+          deletedKeys: [],
+          deltas: [
+            {
+              txId: retired.id,
+              latestRowVersion: version,
+              changedRows: [{ key: retired.id, value: retired }],
+              deletedKeys: [],
+              rowMetadataMutations: [],
+              collectionMetadataMutations: [],
+            },
+          ],
+        })
+      if (lateResponse) {
+        coordinator.pullSince = async (...args) => {
+          const received = await originalPull(...args)
+          admitted.resolve()
+          await release.promise
+          return received
+        }
+      } else waitForOldScope = true
+      emit(1, version, version, retired)
+      await atPersistedOracleCheckpoint(admitted.promise, `old hydration scope`)
+      await collection.cleanup()
+      adapter.rows.clear()
+      position = {
+        latestTerm: 2,
+        latestSeq: 0,
+        latestRowVersion: 0,
+        resetEpoch: 1,
+      }
+      coordinator.pullSince = originalPull
+      collection.startSyncImmediate()
+      release.resolve()
+      await collection.preload()
+      await drain()
+      const current = { id: `current`, title: `replacement epoch` }
+      adapter.rows.set(current.id, current)
+      const currentVersion = lateResponse ? 2 : 1
+      position = {
+        ...position,
+        latestSeq: currentVersion,
+        latestRowVersion: currentVersion,
+      }
+      if (lateResponse) {
+        adapter.rowMetadata.set(`undemanded`, `peer metadata`)
+        coordinator.setPullSinceResponse({
+          type: `rpc:pullSince:res`,
+          rpcId: `current-pull`,
+          ok: false,
+          error: `new leader cannot replay the notice`,
+        })
+      } else
+        coordinator.setPullSinceResponse({
+          type: `rpc:pullSince:res`,
+          rpcId: `current-pull`,
+          ok: true,
+          latestTerm: 2,
+          latestSeq: 1,
+          latestRowVersion: 1,
+          requiresFullReload: true,
+        })
+      emit(2, currentVersion, currentVersion, current, lateResponse)
+      await drain()
+      observe(`live rows after current notice`, [
+        ...[...collection.keys()].sort(),
+        ...(lateResponse ? [source.metadata?.row.get(`undemanded`)] : []),
+      ])
+      observe(`retired replay timing`, timing)
+    } finally {
+      release.resolve()
+      await collection.cleanup()
+    }
+  },
+  check: (_plan, trace, expected) =>
+    differs(
+      `live rows after current notice`,
+      oldReplayLaw,
+      trace.find(
+        (entry) => entry.checkpoint === `live rows after current notice`,
+      )?.value,
+      expected,
+    ) ?? pass,
+  reached: (_history, trace) =>
+    trace.flatMap((entry) =>
+      entry.checkpoint === `retired replay timing`
+        ? [entry.value as string]
+        : [],
+    ),
+})

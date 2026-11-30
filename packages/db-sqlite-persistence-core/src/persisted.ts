@@ -3845,11 +3845,15 @@ class PersistedCollectionRuntime<
     } as { type: `update`; value: T })
   }
 
-  private applyStoredRow(edit: StoredRowEdit<T, TKey>): void {
+  private applyStoredRow(
+    edit: StoredRowEdit<T, TKey>,
+    unreadPeerMetadata?: Map<TKey, PersistedRowMetadataMutation<TKey>>,
+  ): void {
     const { row, writeRow, metadata } = edit
     if (writeRow) this.writeStorageRow(row.value)
     if (metadata === undefined) return
     const { key } = row
+    unreadPeerMetadata?.delete(key)
     // A completed comparison settles the earlier unknown observation even
     // when the metadata agrees. Compare after any truncate in this read.
     if (this.peerWritesUnknown) this.keysKnownSincePeerWrites.set(key, `both`)
@@ -4242,6 +4246,7 @@ class PersistedCollectionRuntime<
     rows: Array<StoredRow<T, TKey>>,
     validationRows?: Array<StoredRow<T, TKey>>,
     collectionMetadata?: Array<{ key: string; value: unknown }>,
+    unreadPeerMetadata?: Map<TKey, PersistedRowMetadataMutation<TKey>>,
   ): SyncAppliedReceipt {
     const state = this.collection?._state
     if (
@@ -4283,11 +4288,13 @@ class PersistedCollectionRuntime<
           if (durable)
             this.applyStoredRow(
               this.resolveStoredRow(state, durable, currentValue, `subset`),
+              unreadPeerMetadata,
             )
           else this.syncControls.write?.({ type: `delete`, key })
         }
       }
-      for (const edit of edits) this.applyStoredRow(edit)
+      for (const edit of edits) this.applyStoredRow(edit, unreadPeerMetadata)
+      this.applyUnreadPeerMetadata(unreadPeerMetadata)
       if (collectionMetadata)
         this.applyCollectionMetadataSnapshot(collectionMetadata)
       return this.syncControls.commit?.() ?? true
@@ -4362,14 +4369,14 @@ class PersistedCollectionRuntime<
     rows: Array<StoredRow<T, TKey>>,
     collectionMetadata: Array<{ key: string; value: unknown }>,
     replayDemand: boolean,
+    unreadPeerMetadata?: Map<TKey, PersistedRowMetadataMutation<TKey>>,
   ): SyncAppliedReceipt {
     const state = this.collection?._state
     if (
       !state ||
       !this.syncControls.begin ||
       !this.syncControls.write ||
-      !this.syncControls.commit ||
-      !this.syncControls.metadata
+      !this.syncControls.commit
     ) {
       return true
     }
@@ -4435,7 +4442,8 @@ class PersistedCollectionRuntime<
         this.syncControls.write?.({ type: `delete`, key })
       for (const value of seedRows)
         if (value !== undefined) this.writeStorageRow(value)
-      for (const edit of edits) this.applyStoredRow(edit)
+      for (const edit of edits) this.applyStoredRow(edit, unreadPeerMetadata)
+      this.applyUnreadPeerMetadata(unreadPeerMetadata)
 
       this.applyCollectionMetadataSnapshot(collectionMetadata)
       return this.syncControls.commit?.() ?? true
@@ -5729,20 +5737,6 @@ class PersistedCollectionRuntime<
       this.refreshScopedSubsets()
       return
     }
-    const reloadActiveSubsets = (skipUnchangedReplace = false) =>
-      this.runInHydrationScope(
-        (scopedAdapter) =>
-          this.reloadActiveSubsetsUnsafe(
-            scopedAdapter,
-            lifecycleGeneration,
-            skipUnchangedReplace,
-            /* restoreResetBaseline */ false,
-            /* replayDemand */ false,
-            continuesHydrationCycle,
-          ),
-        adapter,
-      )
-
     if (txCommitted.requiresFullReload) {
       await this.runInHydrationScope(
         (scopedAdapter) =>
@@ -5755,6 +5749,21 @@ class PersistedCollectionRuntime<
       )
       return
     }
+
+    const reloadActiveSubsets = (skipUnchangedReplace = false) =>
+      this.runInHydrationScope(
+        (scopedAdapter) =>
+          this.reloadActiveSubsetsUnsafe(
+            scopedAdapter,
+            lifecycleGeneration,
+            skipUnchangedReplace,
+            /* restoreResetBaseline */ false,
+            /* replayDemand */ false,
+            continuesHydrationCycle,
+            txCommitted.rowMetadataMutations,
+          ),
+        adapter,
+      )
 
     const changedKeyCount =
       txCommitted.changedRows.length + txCommitted.deletedKeys.length
@@ -5857,14 +5866,8 @@ class PersistedCollectionRuntime<
       for (const deletedKey of txCommitted.deletedKeys)
         this.syncControls.write?.({ type: `delete`, key: deletedKey as TKey })
 
-      txCommitted.rowMetadataMutations?.forEach((mutation) => {
-        const key = mutation.key as TKey
-        applyMetadataWrite(this.syncControls.metadata?.row, key, mutation)
-        // A named value or clear ends uncertainty about the metadata.
-        // A read of the row may still have to account for an older gap.
-        if (this.peerWritesUnknown && !this.keysKnownSincePeerWrites.has(key))
-          this.keysKnownSincePeerWrites.set(key, `metadata`)
-      })
+      for (const mutation of txCommitted.rowMetadataMutations ?? [])
+        this.applyNamedPeerMetadata(mutation)
 
       txCommitted.collectionMetadataMutations?.forEach((mutation) => {
         applyMetadataWrite(
@@ -5877,6 +5880,29 @@ class PersistedCollectionRuntime<
       return this.syncControls.commit?.() ?? true
     })
     await whenSyncAccepted(applied)
+  }
+
+  private applyNamedPeerMetadata(mutation: PersistedRowMetadataMutation): void {
+    const key = mutation.key as TKey
+    applyMetadataWrite(this.syncControls.metadata?.row, key, mutation)
+    // A named value or clear ends uncertainty about the metadata. A read of
+    // the row may still have to account for an older gap.
+    if (this.peerWritesUnknown && !this.keysKnownSincePeerWrites.has(key))
+      this.keysKnownSincePeerWrites.set(key, `metadata`)
+  }
+
+  private applyUnreadPeerMetadata(
+    mutations?: ReadonlyMap<TKey, PersistedRowMetadataMutation<TKey>>,
+  ): void {
+    // Metadata can exist without a durable row. Preserve names for which
+    // the row read supplied no evidence, in that read's own transaction.
+    if (!mutations) return
+    const pending = this.collection?._state.pendingSyncedTransactions.at(-1)
+    for (const [key, mutation] of mutations) {
+      this.applyNamedPeerMetadata(mutation)
+      if (pending?.preserveHydrationSeedKeys?.has(key))
+        (pending.preserveHydrationMetadata ??= new Map()).set(key, false)
+    }
   }
 
   /**
@@ -5911,6 +5937,7 @@ class PersistedCollectionRuntime<
     replayDemand = false,
     // A reset's reload continues the cycle its truncate began.
     continuesHydrationCycle = false,
+    peerMetadata?: ReadonlyArray<PersistedRowMetadataMutation>,
   ): Promise<void> {
     // The SQLite scope can admit this call after cleanup or a restart.
     const collection = this.collection
@@ -6026,6 +6053,14 @@ class PersistedCollectionRuntime<
       )
         return
 
+      const unreadPeerMetadata = peerMetadata?.length
+        ? new Map(
+            peerMetadata.map((mutation) => {
+              const typed = mutation as PersistedRowMetadataMutation<TKey>
+              return [typed.key, typed]
+            }),
+          )
+        : undefined
       if (activeSubsetOptions.length === 0) {
         // Retired demand does not hide already public rows. Validate only
         // those keys; do not publish unrelated durable rows without demand.
@@ -6035,6 +6070,7 @@ class PersistedCollectionRuntime<
             [],
             validationSnapshot?.rows as Array<StoredRow<T, TKey>> | undefined,
             collectionMetadata,
+            unreadPeerMetadata,
           ),
         )
       } else if (
@@ -6051,6 +6087,7 @@ class PersistedCollectionRuntime<
           rows,
           collectionMetadata,
           replayDemand,
+          unreadPeerMetadata,
         )
         await whenSyncAccepted(applied)
       }
