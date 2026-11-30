@@ -2,4 +2,8 @@
 '@tanstack/db-ivm': patch
 ---
 
-Avoid structural hashing on small `Index` buckets by comparing values with `equalHashValues` before promoting to a hashed map, eliminating redundant hashing of large rows during incremental join updates.
+Avoid structural hashing on small `Index` buckets. A bucket of up to two values compares them with `equalHashValues` and promotes to a hashed map at the third value, which removes redundant hashing of large rows during incremental join updates. `equalHashValues` lists an object's keys natively and skips type tests for plain arrays and plain objects, and `join` reads each key's rows as an array instead of through nested generators.
+
+`Index`, and so `join` and `reduce`, no longer merges two distinct values whose 32-bit hashes collide. An `Index.addValue` that throws leaves the entries and presence of its key unchanged. A cyclic or very deep value is rejected when a bucket first hashes it, at its third distinct value, where it was rejected at the second before. `equalHashValues` compares deeply nested values without overflowing the call stack.
+
+Two separate `RegExp` values with a `NaN` `lastIndex` now stay distinct in an `Index`, as `equalHashValues` already defined them. They merged before because their hashes are equal.

@@ -85,13 +85,9 @@ function hashObject(input: object, context: HashContext): number {
         (keys.length === 0 || keys[keys.length - 1] === String(body.length - 1))
       if (!denseArray) keys.sort()
       keys.push(
-        ...Object.getOwnPropertySymbols(body)
-          .filter((key) =>
-            Object.prototype.propertyIsEnumerable.call(body, key),
-          )
-          .sort(
-            (left, right) => getSymbolIdentity(left) - getSymbolIdentity(right),
-          ),
+        ...enumerableSymbols(body).sort(
+          (left, right) => getSymbolIdentity(left) - getSymbolIdentity(right),
+        ),
       )
       for (const key of keys) {
         hasher.update(KEY)
@@ -122,22 +118,31 @@ type ObjectParts = [
 ]
 
 function objectParts(input: object): ObjectParts {
-  if (input instanceof Date) {
-    const time = input.getTime()
-    // Invalid dates are equal to each other; headers compare with `===`.
-    return [DATE_MARKER, [Number.isNaN(time) ? `invalid` : time]]
+  // Rows are mostly plain arrays and plain objects. Neither prototype passes
+  // any test in this block, so they skip it.
+  const prototype = Object.getPrototypeOf(input)
+  if (prototype !== Array.prototype && prototype !== Object.prototype) {
+    if (input instanceof Date) {
+      const time = input.getTime()
+      // Invalid dates are equal to each other; headers compare with `===`.
+      return [DATE_MARKER, [Number.isNaN(time) ? `invalid` : time]]
+    }
+    if (isBinaryValue(input))
+      return [
+        UINT8ARRAY_MARKER,
+        [String.fromCharCode.apply(null, input as unknown as Array<number>)],
+      ]
+    if (isTemporal(input))
+      return [TEMPORAL_MARKER, [input[Symbol.toStringTag], input.toString()]]
+    if (input instanceof RegExp)
+      return [
+        REGEXP_MARKER,
+        [input.source, input.flags, input.lastIndex],
+        input,
+      ]
+    if (input instanceof Map) return [MAP_MARKER, [], [...input.entries()]]
+    if (input instanceof Set) return [SET_MARKER, [], [...input.values()]]
   }
-  if (isBinaryValue(input))
-    return [
-      UINT8ARRAY_MARKER,
-      [String.fromCharCode.apply(null, input as unknown as Array<number>)],
-    ]
-  if (isTemporal(input))
-    return [TEMPORAL_MARKER, [input[Symbol.toStringTag], input.toString()]]
-  if (input instanceof RegExp)
-    return [REGEXP_MARKER, [input.source, input.flags, input.lastIndex], input]
-  if (input instanceof Map) return [MAP_MARKER, [], [...input.entries()]]
-  if (input instanceof Set) return [SET_MARKER, [], [...input.values()]]
   return input instanceof Array
     ? [ARRAY_MARKER, [input.length], input]
     : [OBJECT_MARKER, [], input]
@@ -237,10 +242,18 @@ export function equalHashValues(left: unknown, right: unknown): boolean {
   return compareHashValues(left, right)
 }
 
-function enumerableKeys(value: object): Array<PropertyKey> {
-  return Reflect.ownKeys(value).filter((key) =>
+function enumerableSymbols(value: object): Array<symbol> {
+  return Object.getOwnPropertySymbols(value).filter((key) =>
     Object.prototype.propertyIsEnumerable.call(value, key),
   )
+}
+
+// Enumerable own string keys, then enumerable own symbol keys, in the order
+// of `Reflect.ownKeys`. `Object.keys` lists the string keys natively.
+function enumerableKeys(value: object): Array<PropertyKey> {
+  const keys: Array<PropertyKey> = Object.keys(value)
+  keys.push(...enumerableSymbols(value))
+  return keys
 }
 
 // Allocate pair memoization and explicit work stack only when structural bodies
@@ -257,7 +270,11 @@ export function compareHashValues(
   signedZero?: boolean,
 ): boolean {
   let compared: Map<object, Set<object>> | undefined
-  let stack: Array<[object, object, Array<PropertyKey>, number]> | undefined
+  // Each frame holds two bodies, the keys of each, and the position of the
+  // next key to compare.
+  let stack:
+    | Array<[object, object, Array<PropertyKey>, Array<PropertyKey>, number]>
+    | undefined
   let left = a
   let right = b
 
@@ -294,19 +311,27 @@ export function compareHashValues(
           if (peers) peers.add(right)
           else (compared ??= new Map()).set(left, new Set([right]))
           const aKeys = enumerableKeys(aBody)
-          if (aKeys.length !== enumerableKeys(bBody!).length) return false
-          if (aKeys.length > 0) (stack ??= []).push([aBody, bBody!, aKeys, 0])
+          const bKeys = enumerableKeys(bBody!)
+          if (aKeys.length !== bKeys.length) return false
+          if (aKeys.length > 0)
+            (stack ??= []).push([aBody, bBody!, aKeys, bKeys, 0])
         }
       }
     }
 
-    if (!stack || stack.length === 0) return true
-    const frame = stack[stack.length - 1]!
-    const [aBody, bBody, keys, index] = frame
-    const key = keys[index]!
-    if (!Object.prototype.propertyIsEnumerable.call(bBody, key)) return false
-    if (index + 1 < keys.length) frame[3] = index + 1
-    else stack.pop()
+    const frame = stack?.at(-1)
+    if (!frame) return true
+    const [aBody, bBody, keys, bKeys] = frame
+    const key = keys[frame[4]]!
+    // The two bodies have as many keys, so they have the same keys when the
+    // second has every key of the first. Equal rows list a key at the same
+    // position, which settles it without a property lookup.
+    if (
+      bKeys[frame[4]++] !== key &&
+      !Object.prototype.propertyIsEnumerable.call(bBody, key)
+    )
+      return false
+    if (frame[4] === keys.length) stack!.pop()
     left = aBody[key as keyof object]
     right = bBody[key as keyof object]
   }
@@ -380,12 +405,7 @@ export function structuralIdentity(
         head += structuralIdentity(part, depth + 1)
       }
       if (!body) return head
-      if (
-        Object.getOwnPropertySymbols(body).some((key) =>
-          Object.prototype.propertyIsEnumerable.call(body, key),
-        )
-      )
-        return undefined
+      if (enumerableSymbols(body).length > 0) return undefined
       let parts = ``
       for (const key of Object.keys(body).sort()) {
         const part = structuralIdentity(

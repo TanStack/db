@@ -453,6 +453,18 @@ describe(`hash identity oracle`, () => {
       { k: `array`, items: [null, num(1)] },
       { k: `array`, items: [{ k: `undef` }, num(1)] },
     ],
+    // The two objects have one key each, and a read of the missing key gives
+    // `undefined` on both sides, so only the key test tells them apart.
+    [
+      `a key with an undefined value differs from another key with one`,
+      { k: `obj`, entries: [[`a`, { k: `undef` }]], syms: [] },
+      { k: `obj`, entries: [[`b`, { k: `undef` }]], syms: [] },
+    ],
+    [
+      `a symbol key with an undefined value differs from another symbol key`,
+      { k: `obj`, entries: [], syms: [[0, { k: `undef` }]] },
+      { k: `obj`, entries: [], syms: [[1, { k: `undef` }]] },
+    ],
     [
       `a trailing hole changes the length`,
       { k: `array`, items: [num(1)] },
@@ -546,6 +558,13 @@ describe(`hash identity oracle`, () => {
       `registered handles with equal contents differ`,
       { k: `ref`, kind: `handle`, id: 0 },
       { k: `ref`, kind: `handle`, id: 1 },
+    ],
+    // The handle is `{ state: 1 }`. Only the reference-leaf test on the
+    // handle's side keeps it apart from a plain object with that property.
+    [
+      `a registered handle differs from an object with the same contents`,
+      { k: `ref`, kind: `handle`, id: 0 },
+      { k: `obj`, entries: [[`state`, num(1)]], syms: [] },
     ],
     [
       `large binary values compare by reference`,

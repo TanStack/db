@@ -8,27 +8,21 @@
  *
  * **Single value**: `IndexMap['key'] → [value, multiplicity]` (no hashing needed)
  *
- * **Multiple unprefixed values**: Direct ValueMap (avoids NO_PREFIX lookup)
+ * **Several unprefixed values**: Direct ValueMap (avoids NO_PREFIX lookup)
  * ```
- * IndexMap['key'] → ValueMap (linear equalHashValues list ≤ 2 entries, promotes to collision-safe Map<Hash, ...>, demotes at 1)
+ * IndexMap['key'] → ValueMap
  * ```
  *
- * **Values with prefixes**: PrefixMap uses prefix keys directly (no hashing)
+ * **Values with prefixes**: a PrefixMap keyed by each value's prefix (no
+ * hashing). Unprefixed values beside them share the NO_PREFIX key.
  * ```
  * IndexMap['key'] → PrefixMap { 'prefix1' → [value1, mult1], NO_PREFIX → ValueMap{...} }
  * ```
  *
- * **Multiple values per prefix**: ValueMap within PrefixMap
+ * **Several values per prefix**: ValueMap within PrefixMap
  * ```
- * PrefixMap['prefix'] → ValueMap (linear equalHashValues list ≤ 2 entries, promotes to collision-safe Map<Hash, ...>, demotes at 1)
+ * PrefixMap['prefix'] → ValueMap (equalHashValues list of ≤ 2 entries; a third promotes it to a collision-safe Map<Hash, ...>; one entry demotes it)
  * ```
- *
- * ## Dynamic Evolution
- *
- * Structure automatically evolves as data is added:
- * - Single → ValueMap (when both values unprefixed)
- * - Single → PrefixMap (when at least one prefixed)
- * - ValueMap → PrefixMap (adding prefixed value to unprefixed)
  *
  * Prefixes extracted from array values: `['prefix', 'suffix']` → prefix='prefix'
  */
@@ -45,7 +39,8 @@ const VALUE_MAP_HASH_THRESHOLD = 2
 const NO_PREFIX = Symbol(`NO_PREFIX`)
 type NO_PREFIX = typeof NO_PREFIX
 
-// A single value is a tuple of the value and the multiplicity.
+// A single value is a tuple of the value and the multiplicity. A stored tuple
+// is never changed in place: a new multiplicity gets a new tuple.
 type SingleValue<TValue> = [TValue, number]
 
 // Base map type for the index. Stores single values, prefix maps, or value maps against a key.
@@ -54,36 +49,36 @@ type IndexMap<TKey, TValue, TPrefix> = Map<
   SingleValue<TValue> | PrefixMap<TValue, TPrefix> | ValueMap<TValue>
 >
 
+// Add `entry` to the equal value that `map` holds alone under `key`.
 function mergeSingleValue<K, V>(
   map: {
     delete: (key: K) => boolean
     set: (key: K, value: SingleValue<V>) => unknown
   },
   key: K,
-  currentCount: number,
-  value: V,
-  multiplicity: number,
+  current: SingleValue<V>,
+  entry: SingleValue<V>,
 ): void {
-  const next = currentCount + multiplicity
+  const next = current[1] + entry[1]
   if (next === 0) map.delete(key)
-  else map.set(key, [value, next])
+  else map.set(key, [entry[0], next])
 }
 
+// Add `entry` to the equal value in `bucket`. Returns false if the bucket
+// holds no equal value.
 function updateBucket<TValue>(
   bucket: Array<SingleValue<TValue>>,
-  value: TValue,
-  multiplicity: number,
-): Array<SingleValue<TValue>> | undefined {
-  for (let i = 0; i < bucket.length; i++) {
-    const [current, count] = bucket[i]!
-    if (equalHashValues(current, value)) {
-      const next = count + multiplicity
-      if (next === 0) return bucket.filter((_, j) => j !== i)
-      bucket[i] = [value, next]
-      return bucket
-    }
+  entry: SingleValue<TValue>,
+): boolean {
+  let i = 0
+  while (i < bucket.length && !equalHashValues(bucket[i]![0], entry[0])) i++
+  const found = i < bucket.length
+  if (found) {
+    const next = bucket[i]![1] + entry[1]
+    if (next === 0) bucket.splice(i, 1)
+    else bucket[i] = [entry[0], next]
   }
-  return undefined
+  return found
 }
 
 // Second level map type for the index, stores single values or value maps against a prefix.
@@ -95,90 +90,102 @@ class PrefixMap<TValue, TPrefix> extends Map<
    * Add a value to the PrefixMap.
    * With `prefixIdentity`, values that share a prefix are the same value.
    */
-  addValue(value: TValue, multiplicity: number, prefixIdentity: boolean): void {
-    const prefix = getPrefix<TValue, TPrefix>(value)
+  addValue(entry: SingleValue<TValue>, prefixIdentity: boolean): void {
+    const prefix = getPrefix<TValue, TPrefix>(entry[0])
     const existing = this.get(prefix)
     if (existing === undefined) {
-      this.set(prefix, [value, multiplicity])
-    } else if (isSingleValue(existing)) {
-      const same =
-        (prefixIdentity && prefix !== NO_PREFIX) ||
-        equalHashValues(existing[0], value)
-      if (same) {
-        mergeSingleValue(this, prefix, existing[1], value, multiplicity)
-      } else {
-        this.set(prefix, new ValueMap(existing, [value, multiplicity]))
-      }
+      this.set(prefix, entry)
+    } else if (!isSingleValue(existing)) {
+      if (existing.addValue(entry)) this.delete(prefix)
+    } else if (
+      (prefixIdentity && prefix !== NO_PREFIX) ||
+      equalHashValues(existing[0], entry[0])
+    ) {
+      mergeSingleValue(this, prefix, existing, entry)
     } else {
-      existing.addValue(value, multiplicity)
-      if (existing.empty) this.delete(prefix)
+      this.set(prefix, new ValueMap(existing, entry))
     }
+  }
+
+  /** Returns a new array of every entry. */
+  list(): Array<SingleValue<TValue>> {
+    const result: Array<SingleValue<TValue>> = []
+    for (const singleValueOrValueMap of this.values()) {
+      if (isSingleValue(singleValueOrValueMap))
+        result.push(singleValueOrValueMap)
+      else
+        for (const stored of singleValueOrValueMap.list()) result.push(stored)
+    }
+    return result
   }
 }
 
-// Third level container for multiple values sharing a (key, prefix). Starts as
-// a 2-entry linear list compared via equalHashValues so 2-entry update deltas
-// avoid structural hashing; promotes to a collision-safe hash Map at 3 entries
-// and demotes back to linear at 1 entry. Removals replace the active array so
-// in-flight iterators never skip entries.
+// Third level container for multiple values sharing a (key, prefix). Up to two
+// values sit in a list compared via equalHashValues, so a 2-entry update delta
+// avoids structural hashing. A third distinct value promotes the container:
+// its values move to a Map keyed by hash, and the list then holds only a value
+// whose hash another value already took. One remaining entry demotes it again.
 class ValueMap<TValue> {
-  #store: Array<SingleValue<TValue>> | Map<Hash, Array<SingleValue<TValue>>>
-  empty = false
+  #list: Array<SingleValue<TValue>>
+  #hashed: Map<Hash, SingleValue<TValue>> | undefined
 
   constructor(first: SingleValue<TValue>, second: SingleValue<TValue>) {
-    this.#store = [first, second]
+    this.#list = [first, second]
   }
 
-  addValue(value: TValue, multiplicity: number): void {
-    const store = this.#store
-    if (Array.isArray(store)) {
-      const next = updateBucket(store, value, multiplicity)
-      if (next) {
-        if (next.length === 0) this.empty = true
-        else this.#store = next
-        return
+  /**
+   * Add a value to the ValueMap. Returns true if the map becomes empty after
+   * the operation.
+   */
+  addValue(entry: SingleValue<TValue>): boolean {
+    const hashed = this.#hashed
+    if (hashed) {
+      addToHashed(hashed, this.#list, entry)
+      if (hashed.size + this.#list.length === 1) {
+        this.#list.push(...hashed.values())
+        this.#hashed = undefined
       }
-      if (store.length < VALUE_MAP_HASH_THRESHOLD) {
-        store.push([value, multiplicity])
-        return
+    } else if (!updateBucket(this.#list, entry)) {
+      if (this.#list.length < VALUE_MAP_HASH_THRESHOLD) {
+        this.#list.push(entry)
+      } else {
+        // Build the promoted state apart from the list, so that a value that
+        // `hash` rejects leaves the list as it was.
+        const promoted = new Map<Hash, SingleValue<TValue>>()
+        const collided: Array<SingleValue<TValue>> = []
+        for (const stored of this.#list) addToHashed(promoted, collided, stored)
+        addToHashed(promoted, collided, entry)
+        this.#hashed = promoted
+        this.#list = collided
       }
-      const hashed = new Map<Hash, Array<SingleValue<TValue>>>()
-      for (const [v, m] of store) this.#addToHashed(hashed, v, m)
-      this.#addToHashed(hashed, value, multiplicity)
-      this.#store = hashed
-      return
     }
-    this.#addToHashed(store, value, multiplicity)
+    return !this.#hashed && this.#list.length === 0
   }
 
-  #addToHashed(
-    hashed: Map<Hash, Array<SingleValue<TValue>>>,
-    value: TValue,
-    multiplicity: number,
-  ): void {
-    const key = hash(value)
-    const bucket = hashed.get(key)
-    if (!bucket) {
-      hashed.set(key, [[value, multiplicity]])
-      return
-    }
-    const next = updateBucket(bucket, value, multiplicity)
-    if (!next) {
-      bucket.push([value, multiplicity])
-      return
-    }
-    if (next.length === 0) hashed.delete(key)
-    else hashed.set(key, next)
-    if (hashed.size === 1) {
-      const only = hashed.values().next().value!
-      if (only.length === 1) this.#store = only
-    }
+  /** Returns a new array of every entry. */
+  list(): Array<SingleValue<TValue>> {
+    return [...(this.#hashed?.values() ?? []), ...this.#list]
   }
+}
 
-  *values(): Iterable<SingleValue<TValue>> {
-    const store = this.#store
-    if (Array.isArray(store)) yield* store
-    else for (const bucket of store.values()) yield* bucket
+// Add `entry` to a promoted ValueMap. A hash finds at most one value in
+// `hashed`; `collided` holds every other value with a taken hash, so an equal
+// hash never merges two distinct values.
+function addToHashed<TValue>(
+  hashed: Map<Hash, SingleValue<TValue>>,
+  collided: Array<SingleValue<TValue>>,
+  entry: SingleValue<TValue>,
+): void {
+  const key = hash(entry[0])
+  const stored = hashed.get(key)
+  if (
+    stored &&
+    (stored[0] === entry[0] || equalHashValues(stored[0], entry[0]))
+  ) {
+    mergeSingleValue(hashed, key, stored, entry)
+  } else if (!updateBucket(collided, entry)) {
+    if (stored) collided.push(entry)
+    else hashed.set(key, entry)
   }
 }
 
@@ -236,19 +243,6 @@ export class Index<TKey, TValue, TPrefix = any> {
   }
 
   /**
-   * This method returns a string representation of the index.
-   * @param indent - Whether to indent the string representation.
-   * @returns A string representation of the index.
-   */
-  toString(indent = false): string {
-    return `Index(${JSON.stringify(
-      [...this.entries()],
-      undefined,
-      indent ? 2 : undefined,
-    )})`
-  }
-
-  /**
    * The size of the index.
    */
   get size(): number {
@@ -302,76 +296,18 @@ export class Index<TKey, TValue, TPrefix = any> {
    * @returns An array of value tuples [value, multiplicity].
    */
   get(key: TKey): Array<[TValue, number]> {
-    // Built directly, in getIterator's order: join and reduce call this for
-    // every changed key.
     const mapOrSingleValue = this.#inner.get(key)
     if (mapOrSingleValue === undefined) return []
     if (isSingleValue(mapOrSingleValue)) return [mapOrSingleValue]
-    if (mapOrSingleValue instanceof ValueMap)
-      return [...mapOrSingleValue.values()]
-    const result: Array<[TValue, number]> = []
-    for (const singleValueOrValueMap of mapOrSingleValue.values()) {
-      if (isSingleValue(singleValueOrValueMap))
-        result.push(singleValueOrValueMap)
-      else
-        for (const valueTuple of singleValueOrValueMap.values())
-          result.push(valueTuple)
-    }
-    return result
+    return mapOrSingleValue.list()
   }
 
   /**
-   * This method returns an iterator over all values for a given key.
-   * @param key - The key to get the values for.
-   * @returns An iterator of value tuples [value, multiplicity].
+   * This method returns the keys of the index.
+   * @returns An iterator of all keys in the index.
    */
-  *getIterator(key: TKey): Iterable<[TValue, number]> {
-    const mapOrSingleValue = this.#inner.get(key)
-    if (isSingleValue(mapOrSingleValue)) {
-      yield mapOrSingleValue
-    } else if (mapOrSingleValue === undefined) {
-      return
-    } else if (mapOrSingleValue instanceof ValueMap) {
-      // Direct ValueMap - all values have NO_PREFIX
-      for (const valueTuple of mapOrSingleValue.values()) {
-        yield valueTuple
-      }
-    } else {
-      // PrefixMap - iterate through all prefixes
-      for (const singleValueOrValueMap of mapOrSingleValue.values()) {
-        if (isSingleValue(singleValueOrValueMap)) {
-          yield singleValueOrValueMap
-        } else {
-          for (const valueTuple of singleValueOrValueMap.values()) {
-            yield valueTuple
-          }
-        }
-      }
-    }
-  }
-
-  /**
-   * This returns an iterator that iterates over all key-value pairs.
-   * @returns An iterable of all key-value pairs (and their multiplicities) in the index.
-   */
-  *entries(): Iterable<[TKey, [TValue, number]]> {
-    for (const key of this.#inner.keys()) {
-      for (const valueTuple of this.getIterator(key)) {
-        yield [key, valueTuple]
-      }
-    }
-  }
-
-  /**
-   * This method only iterates over the keys and not over the values.
-   * Hence, it is more efficient than the `#entries` method.
-   * It returns an iterator that you can use if you need to iterate over the values for a given key.
-   * @returns An iterator of all *keys* in the index and their corresponding value iterator.
-   */
-  *entriesIterators(): Iterable<[TKey, Iterable<[TValue, number]>]> {
-    for (const key of this.#inner.keys()) {
-      yield [key, this.getIterator(key)]
-    }
+  keys(): Iterable<TKey> {
+    return this.#inner.keys()
   }
 
   /**
@@ -386,22 +322,46 @@ export class Index<TKey, TValue, TPrefix = any> {
     const mapOrSingleValue = this.#inner.get(key)
     if (mapOrSingleValue === undefined) {
       this.#inner.set(key, valueTuple)
-    } else if (isSingleValue(mapOrSingleValue)) {
-      this.#handleSingleValueTransition(key, mapOrSingleValue, valueTuple)
     } else if (mapOrSingleValue instanceof ValueMap) {
+      // The key holds unprefixed values only.
       const prefix = getPrefix<TValue, TPrefix>(value)
       if (prefix !== NO_PREFIX) {
         const prefixMap = new PrefixMap<TValue, TPrefix>()
         prefixMap.set(NO_PREFIX, mapOrSingleValue)
         prefixMap.set(prefix, valueTuple)
         this.#inner.set(key, prefixMap)
-      } else {
-        mapOrSingleValue.addValue(value, multiplicity)
-        if (mapOrSingleValue.empty) this.#inner.delete(key)
+      } else if (mapOrSingleValue.addValue(valueTuple)) {
+        this.#inner.delete(key)
       }
-    } else {
-      mapOrSingleValue.addValue(value, multiplicity, this.#prefixIdentity)
+    } else if (!isSingleValue(mapOrSingleValue)) {
+      mapOrSingleValue.addValue(valueTuple, this.#prefixIdentity)
       if (mapOrSingleValue.size === 0) this.#inner.delete(key)
+    } else {
+      // The key holds one value. The two values merge when they are the same
+      // value; otherwise the key moves to a ValueMap or a PrefixMap.
+      const prefix = getPrefix<TValue, TPrefix>(value)
+      const currentPrefix = getPrefix<TValue, TPrefix>(mapOrSingleValue[0])
+      // Prefixes are Map keys, so they compare as a Map does: NaN equals NaN.
+      const samePrefix =
+        currentPrefix === prefix || Object.is(currentPrefix, prefix)
+      if (
+        samePrefix &&
+        ((this.#prefixIdentity && prefix !== NO_PREFIX) ||
+          equalHashValues(mapOrSingleValue[0], value))
+      ) {
+        mergeSingleValue(this.#inner, key, mapOrSingleValue, valueTuple)
+      } else if (samePrefix && prefix === NO_PREFIX) {
+        this.#inner.set(key, new ValueMap(mapOrSingleValue, valueTuple))
+      } else {
+        const prefixMap = new PrefixMap<TValue, TPrefix>()
+        if (samePrefix) {
+          prefixMap.set(prefix, new ValueMap(mapOrSingleValue, valueTuple))
+        } else {
+          prefixMap.set(currentPrefix, mapOrSingleValue)
+          prefixMap.set(prefix, valueTuple)
+        }
+        this.#inner.set(key, prefixMap)
+      }
     }
 
     const presence = this.#consolidatedMultiplicity
@@ -413,55 +373,14 @@ export class Index<TKey, TValue, TPrefix = any> {
   }
 
   /**
-   * Handle the transition from a single value to either a ValueMap or PrefixMap
-   */
-  #handleSingleValueTransition(
-    key: TKey,
-    currentSingleValue: SingleValue<TValue>,
-    newEntry: SingleValue<TValue>,
-  ) {
-    const currentValue = currentSingleValue[0]
-    const [newValue, multiplicity] = newEntry
-    const newPrefix = getPrefix<TValue, TPrefix>(newValue)
-    const currentPrefix = getPrefix<TValue, TPrefix>(currentValue)
-    const samePrefix = isSamePrefix(currentPrefix, newPrefix)
-    if (
-      samePrefix &&
-      ((this.#prefixIdentity && newPrefix !== NO_PREFIX) ||
-        equalHashValues(currentValue, newValue))
-    ) {
-      mergeSingleValue(
-        this.#inner,
-        key,
-        currentSingleValue[1],
-        newValue,
-        multiplicity,
-      )
-      return
-    }
-
-    if (currentPrefix === NO_PREFIX && newPrefix === NO_PREFIX) {
-      this.#inner.set(key, new ValueMap(currentSingleValue, newEntry))
-      return
-    }
-
-    const prefixMap = new PrefixMap<TValue, TPrefix>()
-    if (samePrefix) {
-      prefixMap.set(currentPrefix, new ValueMap(currentSingleValue, newEntry))
-    } else {
-      prefixMap.set(currentPrefix, currentSingleValue)
-      prefixMap.set(newPrefix, newEntry)
-    }
-    this.#inner.set(key, prefixMap)
-  }
-
-  /**
    * This method appends another index to the current index.
    * @param other - The index to append to the current index.
    */
   append(other: Index<TKey, TValue>): void {
-    for (const [key, value] of other.entries()) {
-      this.addValue(key, value)
+    for (const key of other.keys()) {
+      for (const valueTuple of other.get(key)) {
+        this.addValue(key, valueTuple)
+      }
     }
   }
 
@@ -476,28 +395,21 @@ export class Index<TKey, TValue, TPrefix = any> {
     const result: Array<[[TKey, [TValue, TValue2]], number]> = []
     // We want to iterate over the smaller of the two indexes to reduce the
     // number of operations we need to do.
-    if (this.size <= other.size) {
-      for (const [key, valueIt] of this.entriesIterators()) {
-        if (!other.has(key)) continue
-        const otherValues = other.get(key)
-        for (const [val1, mul1] of valueIt) {
-          for (const [val2, mul2] of otherValues) {
-            if (mul1 !== 0 && mul2 !== 0) {
-              result.push([[key, [val1, val2]], mul1 * mul2])
-            }
-          }
-        }
-      }
-    } else {
-      for (const [key, otherValueIt] of other.entriesIterators()) {
-        if (!this.has(key)) continue
-        const values = this.get(key)
-        for (const [val2, mul2] of otherValueIt) {
-          for (const [val1, mul1] of values) {
-            if (mul1 !== 0 && mul2 !== 0) {
-              result.push([[key, [val1, val2]], mul1 * mul2])
-            }
-          }
+    const swap = this.size > other.size
+    const outer: Index<TKey, unknown> = swap ? other : this
+    const inner: Index<TKey, unknown> = swap ? this : other
+    for (const key of outer.keys()) {
+      if (!inner.has(key)) continue
+      const innerValues = inner.get(key)
+      for (const [outerValue, outerMultiplicity] of outer.get(key)) {
+        for (const [innerValue, innerMultiplicity] of innerValues) {
+          const pair = swap
+            ? [innerValue, outerValue]
+            : [outerValue, innerValue]
+          result.push([
+            [key, pair as [TValue, TValue2]],
+            outerMultiplicity * innerMultiplicity,
+          ])
         }
       }
     }
@@ -511,11 +423,6 @@ export class Index<TKey, TValue, TPrefix = any> {
  * @param value - The value to extract the prefix from.
  * @returns The prefix and the suffix.
  */
-// Prefixes are Map keys, so they compare as a Map does: NaN equals NaN.
-function isSamePrefix(a: unknown, b: unknown): boolean {
-  return a === b || (Number.isNaN(a) && Number.isNaN(b))
-}
-
 function getPrefix<TValue, TPrefix>(value: TValue): TPrefix | NO_PREFIX {
   // If the value is an array and the first element is a string or number, then the
   // first element is the prefix. This is used to distinguish between values without

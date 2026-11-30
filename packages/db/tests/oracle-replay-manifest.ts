@@ -1749,7 +1749,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/index-refinement-oracle.property.test.ts`,
     `ivm`,
-    `index-refinement index-bucket-promotion index-update-work index-atomic-promotion index-hash-collision index-deep-cached-values`,
+    `index-refinement index-bucket-promotion index-update-work index-atomic-promotion index-hash-collision index-deep-cached-values index-get-snapshot`,
   ],
   [
     `offline-transactions/tests/KeyScheduler-oracle.property.test.ts`,
@@ -2445,6 +2445,7 @@ const replayTestNames = new Map([
     `ivm.index-deep-cached-values`,
     `ivm\\.index-deep-cached-values > random seed`,
   ],
+  [`ivm.index-get-snapshot`, `ivm\\.index-get-snapshot > random seed`],
   [`ivm.murmur-stream`, `ivm\\.murmur-stream > random seed`],
   [`ivm.reduce-fast-path`, `ivm\\.reduce-fast-path > random seed`],
   [`group-result-key.groups`, `group-result-key\\.groups > random seed`],

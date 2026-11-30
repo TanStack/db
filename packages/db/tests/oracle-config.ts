@@ -422,6 +422,7 @@ const staticOracleProperties = [
   `ivm.index-atomic-promotion`,
   `ivm.index-hash-collision`,
   `ivm.index-deep-cached-values`,
+  `ivm.index-get-snapshot`,
   `ivm.murmur-stream`,
   `ivm.reduce-fast-path`,
   `offline.key-scheduler-fifo-ledger`,
