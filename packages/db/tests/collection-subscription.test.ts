@@ -22,20 +22,22 @@ describe(`CollectionSubscription status tracking`, () => {
     `honors public snapshot options at the call boundary: %j`,
     async ({ boundedPrefix, trackLoadSubsetPromise }) => {
       const pending = createDeferred<void>()
-      const collection = createCollection<{ id: number; rank: number }, number>({
-        getKey: (row) => row.id,
-        syncMode: `on-demand`,
-        sync: {
-          sync: ({ begin, write, commit, markReady }) => {
-            begin()
-            write({ type: `insert`, value: { id: 1, rank: 2 } })
-            write({ type: `insert`, value: { id: 2, rank: 1 } })
-            commit()
-            markReady()
-            return { loadSubset: () => pending.promise }
+      const collection = createCollection<{ id: number; rank: number }, number>(
+        {
+          getKey: (row) => row.id,
+          syncMode: `on-demand`,
+          sync: {
+            sync: ({ begin, write, commit, markReady }) => {
+              begin()
+              write({ type: `insert`, value: { id: 1, rank: 2 } })
+              write({ type: `insert`, value: { id: 2, rank: 1 } })
+              commit()
+              markReady()
+              return { loadSubset: () => pending.promise }
+            },
           },
         },
-      })
+      )
       collection.createIndex((row) => row.rank, { indexType: BTreeIndex })
       const keys: Array<number> = []
       const subscription = collection.subscribeChanges((changes) => {
