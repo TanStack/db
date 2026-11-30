@@ -43,6 +43,7 @@ async function receiveInWorker(
       worker.once('error', fail)
       worker.postMessage(history)
       return () => {
+        worker.off('message', send)
         void worker.terminate()
       }
     },

@@ -7,6 +7,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { describe, expect, vi } from 'vitest'
 import { OrderedSourceLoader } from '../../src/query/live/ordered-source-loader.js'
+import { buildCursor, buildCursorCurrent } from '../../src/utils/cursor.js'
 import { oracleProperty, pass, violation } from '../oracle-config.js'
 import { flushPromises } from '../utils.js'
 import {
@@ -23,14 +24,21 @@ import {
   stagedWindowCases,
 } from './ordered-source-loader-model-oracle.js'
 import {
+  checkOrderedSourceRead,
   checkOrderedSourceTruncate,
   checkOrderedSourceWidening,
+  driveOrderedSourceRead,
   driveOrderedSourceTruncate,
   driveOrderedSourceWidening,
+  modelOrderedSourceRead,
   modelOrderedSourceTruncate,
   modelOrderedSourceWidening,
+  orderedSourceReadArbitrary,
+  orderedSourceReadEndings,
+  orderedSourceReadLaw,
   orderedSourceTruncateArbitrary,
   orderedSourceWideningArbitrary,
+  reachedOrderedSourceRead,
   reachedOrderedSourceTruncate,
   reachedOrderedSourceWidening,
   replacedWhileIssuing,
@@ -38,6 +46,7 @@ import {
   uninterrupted,
 } from './ordered-source-loader-receiving-oracle.js'
 import type { RequestOptions } from './ordered-source-loader-support.js'
+import type { OrderedSourceReadHistory } from './ordered-source-loader-receiving-oracle.js'
 import type { CollectionSubscription } from '../../src/collection/subscription.js'
 import type { Observation } from '../oracle-config.js'
 
@@ -315,6 +324,7 @@ function runSynchronousChain(
   observe: (checkpoint: string, value: unknown) => void,
 ): void {
   let pageRequests = 0
+  let cursorlessPages = 0
   let rank = 0
   const refillStackDepths: Array<number> = []
   const subscription = {
@@ -327,7 +337,19 @@ function runSynchronousChain(
       }
       rank++
       const result = pageRequests > pages ? new Promise<void>(() => {}) : true
-      options.onLoadSubsetResult?.(result, options, () => {})
+      // The real subscription sends one cursorless prefix followed by cursor
+      // pages. Missing that distinction would give each refill prefix authority
+      // and repeatedly scan the leases that this stack-depth test retains.
+      const { minValues, orderBy } = options
+      const cursor =
+        minValues?.length && orderBy
+          ? {
+              whereFrom: buildCursor(orderBy, minValues)!,
+              whereCurrent: buildCursorCurrent(orderBy, minValues)!,
+            }
+          : undefined
+      if (!cursor) cursorlessPages++
+      options.onLoadSubsetResult?.(result, { ...options, cursor }, () => {})
     },
     requestSnapshot: (options: RequestOptions) => {
       options.onLoadSubsetResult?.(true, options, () => {})
@@ -353,6 +375,7 @@ function runSynchronousChain(
     }
     observe(`chain returns`, true)
     observe(`pages issued`, pageRequests)
+    observe(`cursorless pages`, cursorlessPages)
     if (sampleStack) observe(`refill stack depths`, refillStackDepths)
   } finally {
     loader.dispose()
@@ -429,6 +452,7 @@ describe(`OrderedSourceLoader joined drain`, () => {
     model: ({ pages }) => [
       { checkpoint: `chain returns`, value: true },
       { checkpoint: `pages issued`, value: pages + 1 },
+      { checkpoint: `cursorless pages`, value: 1 },
     ],
     driver: runSynchronousChain,
     check: compareSynchronousChain,
@@ -488,6 +512,72 @@ oracleProperty({
   driver: driveOrderedSourceTruncate,
   check: checkOrderedSourceTruncate,
   reached: reachedOrderedSourceTruncate,
+  calibrations: [
+    {
+      name: `preload stays pending after the completed replacement publishes`,
+      law: `Pre-truncate ordered requests start no continuation`,
+      history: {
+        constructed: `a synchronous ordered page replaces its source before returning`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `preloadAfterSettlement`
+            ? { ...entry, value: `pending` }
+            : entry,
+        ),
+    },
+  ],
+})
+
+oracleProperty<
+  OrderedSourceReadHistory,
+  ReturnType<typeof modelOrderedSourceRead>
+>({
+  id: `ordered-source-loader.snapshot-read-authority`,
+  label: ({ ending }) => ending,
+  law: {
+    statement: orderedSourceReadLaw,
+    authority: `query/live/ARCHITECTURE.md, Ordered requests, continuation, and recovery, and Replay participants and failure.`,
+    limits: `One literal-true ordered page, a real indexed local snapshot read, one same-run source truncate and the next finite provider call. Node and Chromium compare that call before replay starts.`,
+  },
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/collection/subscription.ts#CollectionSubscription.readOrderedSnapshot',
+  ],
+  histories: {
+    arbitrary: orderedSourceReadArbitrary(),
+    runs: 12,
+    fixedSeeds: [2241],
+    states: orderedSourceReadEndings,
+    constructed: orderedSourceReadEndings.map((ending) => ({
+      name: ending,
+      enters: [ending],
+      build: (base) => ({ ...base, ending }),
+    })),
+  },
+  model: modelOrderedSourceRead,
+  driver: driveOrderedSourceRead,
+  check: checkOrderedSourceRead,
+  reached: reachedOrderedSourceRead,
+  calibrations: [
+    {
+      name: `a replacement read supplies the next cursor`,
+      law: orderedSourceReadLaw,
+      history: { constructed: `replaced read returns` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `next provider request`
+            ? {
+                ...entry,
+                value: [
+                  { role: `page`, limit: 1, cursor: false, offset: 0 },
+                  { role: `page`, limit: 1, cursor: true, offset: 1 },
+                ],
+              }
+            : entry,
+        ),
+    },
+  ],
 })
 
 oracleProperty({
@@ -515,4 +605,32 @@ oracleProperty({
   driver: driveOrderedSourceWidening,
   check: checkOrderedSourceWidening,
   reached: reachedOrderedSourceWidening,
+  calibrations: [
+    {
+      name: `the replacement page settles without issuing the required rank-two tie`,
+      law: `An ordered tie waits behind a pending page`,
+      history: {
+        constructed: `a local read starts a held widening while a tie is owed`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `rankTwoTieAfterRelease`
+            ? { ...entry, value: false }
+            : entry,
+        ),
+    },
+    {
+      name: `the widened window publishes while its caller remains pending`,
+      law: `An ordered tie waits behind a pending page`,
+      history: {
+        constructed: `a local read starts a held widening while a tie is owed`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `wideningAfterSettlement`
+            ? { ...entry, value: `pending` }
+            : entry,
+        ),
+    },
+  ],
 })

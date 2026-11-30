@@ -484,5 +484,7 @@
   "editOrder": "hR",
   "pauseGraph": "hS",
   "writeSyncedRow": "hT",
-  "hasFatalQueryError": "hU"
+  "hasFatalQueryError": "hU",
+  "prepareIndexWrite": "hV",
+  "writeDepth": "hW"
 }

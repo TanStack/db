@@ -83,6 +83,8 @@ export function reachedReplayVerdict(
     | {
         priorFailed: boolean
         siblingHeld: boolean
+        siblingAcquired: boolean
+        siblingReplayVerdict: ReceiptVerdict | 'missing'
         distinctAliases: boolean
         liveDemand: boolean
         paused: boolean
@@ -92,6 +94,9 @@ export function reachedReplayVerdict(
     | undefined
   return cut?.priorFailed &&
     cut.siblingHeld === (history.priorSibling === 'held') &&
+    cut.siblingAcquired &&
+    cut.siblingReplayVerdict ===
+      (history.priorSibling === 'held' ? 'pending' : 'fulfilled') &&
     cut.distinctAliases &&
     cut.liveDemand &&
     cut.paused &&
@@ -116,6 +121,37 @@ export function checkReplayVerdict(
     return broken(
       'demand enters paused graph',
       'The history did not establish its pause, replay and ownership premises.',
+    )
+
+  // The failed demand never joins the public rows. The earlier accepted root
+  // write can publish only after release, even while the newer move rejects.
+  // Every subscriber callback reads one of those permitted complete states.
+  let sawApplied = false
+  const freshId = history.shift + 2
+  for (const { checkpoint, value } of trace) {
+    if (checkpoint !== 'root publication') continue
+    const cut = value as {
+      beforeRootRelease: boolean
+      rows: ObservationCut['rows']
+      changeKeys: Array<string | number>
+    }
+    const prior = JSON.stringify(cut.rows) === JSON.stringify(expected.initial)
+    const applied =
+      JSON.stringify(cut.rows) === JSON.stringify(expected.applied)
+    if (
+      cut.changeKeys.includes(freshId) ||
+      (cut.beforeRootRelease ? !prior : !applied && (!prior || sawApplied))
+    )
+      return broken(
+        checkpoint,
+        `A subscriber read an unauthorized snapshot ${JSON.stringify(cut)}.`,
+      )
+    sawApplied ||= applied
+  }
+  if (!sawApplied)
+    return broken(
+      'root publication',
+      'The accepted root write never notified a subscriber.',
     )
 
   for (const [checkpoint, graph, window, rows] of [

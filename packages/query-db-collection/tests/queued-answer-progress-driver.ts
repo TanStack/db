@@ -576,7 +576,7 @@ export async function driveQueuedAnswer(
     autoIndex: 'eager',
     defaultIndexType: BTreeIndex,
     queryFn: (context) => {
-      const options = context.meta?.loadSubsetOptions ?? {}
+      const options: LoadSubsetOptions = context.meta?.loadSubsetOptions ?? {}
       if (
         options.orderBy !== undefined ||
         options.limit !== undefined ||
@@ -949,6 +949,7 @@ export async function driveQueuedAnswer(
       markers: markerIds(child),
       ...(history.holdFacade ? { details: markerIds(details) } : {}),
     }))
+  let markRootPublication = false
   const snapshot = (phase: string) =>
     emit(phase, {
       live: payload(live.toArray),
@@ -962,13 +963,23 @@ export async function driveQueuedAnswer(
       inFlight: pending.filter((request) => request.pending).length,
     })
   const sub = live.subscribeChanges((changes) => {
-    emit('root-events', {
-      changes: changes.map(({ type, value }) => ({
-        type,
-        value: payload([value])[0],
-      })),
-    })
+    const delivered = changes.map(({ type, value }) => ({
+      type,
+      value: payload([value])[0],
+    }))
+    emit('root-events', { changes: delivered })
     snapshot('live-callback')
+    if (markRootPublication) {
+      const liveRows = payload(live.toArray)
+      // A premature receipt reaction precedes this marker even when the
+      // subscriber runs on the same synchronous application stack.
+      queueMicrotask(() =>
+        observe('root publication microtask', {
+          live: liveRows,
+          changes: delivered,
+        }),
+      )
+    }
   })
   const childSub = downstream.subscribeChanges(() =>
     snapshot('downstream-callback'),
@@ -1466,7 +1477,9 @@ export async function driveQueuedAnswer(
           await receiveOldRejectionInReplacement()
           return
         }
-        if (rootReceipt === 'apply two accepted root receipts') {
+        const pairedReceipts =
+          rootReceipt === 'apply two accepted root receipts'
+        if (pairedReceipts) {
           updateRoot({ id: pivot, rank: 3 * history.rankScale + 1 })
           await hostTurn()
         }
@@ -1482,9 +1495,14 @@ export async function driveQueuedAnswer(
           stopRootRetirement = () => subscription.unsubscribe()
         }
         let receiptVerdict = 'pending'
+        markRootPublication = pairedReceipts
         void rootCommit?.then(
           () => {
             receiptVerdict = 'fulfilled'
+            if (pairedReceipts)
+              observe('first accepted root receipt fulfills', {
+                live: payload(live.toArray),
+              })
           },
           () => {
             receiptVerdict = 'rejected'
@@ -1494,6 +1512,7 @@ export async function driveQueuedAnswer(
         await outputMutation
         await cleanupFromRoot
         for (let turn = 0; turn < 3; turn++) await hostTurn()
+        markRootPublication = false
         stopRootRetirement?.()
         observe('paused root receipt outcome', {
           accepted,

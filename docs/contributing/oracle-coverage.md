@@ -9295,7 +9295,7 @@ and backend marker facts.
 Shared-key and no-include histories calibrate the feedback premise. Inline and
 Collection-valued includes receive the condition. A Chromium page witness
 reuses the driver and judgment through the browser's Query Core branch. Run it with
-`playwright test --config packages/db/playwright.query-db-progress.config.ts`.
+`pnpm --filter @tanstack/db test:query-db-progress:browser`.
 
 Constructed histories cover a truncate superseding reload, a second source
 reload while graph work is paused, and cleanup both with paused graph work and
@@ -9369,10 +9369,34 @@ from public rows and reflects the graph in the root subscriber.
 
 The BTree Map oracle forks an ordered tree and checks both tree versions
 after writes that grow or shrink the draft and overwrite the published
-branch. The index-update owner reads retained exact membership and order
-from inside change and crash callbacks. It rejects a comparator failure
-that loses the prior key. Its separate reentry histories require an
-independent insert from a comparison to survive the outer replacement.
+branch. Generated histories also fork inside insert, overwrite, and delete
+comparisons in a leaf or an internal tree. They read both versions through
+point, range, and ordered operations after the write and subsequent edits.
+The fork workload uses node counts to establish split and merge reach. Its
+model derives every comparison from sorted Maps. Skipping the merge workload
+fails the constructed reach check.
+
+The index-update owner reads retained exact membership and order inside
+change and crash callbacks. The ordinary queued-application property crosses
+both built-in index registration orders and multiple changes to one index.
+It compares both prior rows, both receipt stages, the installed indexes, and
+the original error in Node and Chromium. A disjoint ordinary source insert
+accepted from the failing comparison keeps its own applied receipt. A
+subscriber-created microtask must run before the already-attached applied
+receipt reaction. The calibration reverses only that order. These histories
+use indexes registered before the failed batch.
+
+The index-update reentry histories require an independent insert from a
+comparison to survive the outer replacement. Repeating a truly unchanged
+peer update from the comparator must still let the outer write finish. A
+Date-to-number update with the same normalized key checks that a real change
+to the peer's range domain still applies. The held-root registration
+comparison also rejects partial draft contracts before build, metadata, or
+`index:added` on roots and facades. Complete hooks, direct preparation,
+ordinary-source registration, and cold and warm built-in subclasses with
+private methods exercise the neighboring supported paths in Node and
+Chromium.
+
 The prepared point-write property compares a sorted Map with the retained
 index before and after installation. It varies comparator-equal groups of
 16 to 96 members, representative and peer writes, unchanged exact values,

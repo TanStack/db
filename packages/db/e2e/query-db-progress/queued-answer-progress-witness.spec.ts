@@ -23,6 +23,14 @@ for (const [index, construction] of histories.constructed.entries()) {
     const history = construction.build(base!)
     const script = await bundle
     const trace: Array<Receipt> = []
+    const attachTrace = async () => {
+      const states = reached(history, trace)
+      await test.info().attach('shared-oracle-receipts', {
+        body: JSON.stringify({ history, states, trace }),
+        contentType: 'application/json',
+      })
+      return states
+    }
     // The page runs Query Core's browser branch. CDP receives the receipts
     // independently of JavaScript progress on the page's main thread.
     await page.route('http://localhost/', (route) =>
@@ -64,12 +72,11 @@ for (const [index, construction] of histories.constructed.entries()) {
       },
       (checkpoint, value) => trace.push({ checkpoint, value }),
       history,
-    )
-    const states = reached(history, trace)
-    await test.info().attach('shared-oracle-receipts', {
-      body: JSON.stringify({ history, states, trace }),
-      contentType: 'application/json',
+    ).catch(async (error: unknown) => {
+      await attachTrace().catch(() => undefined)
+      throw error
     })
+    const states = await attachTrace()
     for (const state of construction.enters) expect(states).toContain(state)
     const verdict = check(history, trace, model(history))
     expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })

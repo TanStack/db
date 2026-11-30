@@ -98,6 +98,9 @@ export function modelFacadePersistence(
 // A local optimistic drop or an older independent accepted child write can
 // publish before the joint result. Each observed payload must describe one
 // actual transition while both public callbacks see the corresponding view.
+// The child subscription attaches after the optimistic edit. Fold its updates
+// from that view, so an earlier accepted write changes the next previousValue
+// only if the subscriber saw that write before the joint publication.
 export function facadePersistenceEventFailure(
   trace: ReadonlyArray<Observation>,
   model: ReturnType<typeof modelFacadePersistence>['events'],
@@ -109,20 +112,17 @@ export function facadePersistenceEventFailure(
     left.length === right.length &&
     left.every((value, index) => value === right[index])
   const used = new Set<string>()
+  let lastChildValue = model.optimisticChild ? -model.final[1]! : 0
   for (const event of actual) {
     if (event.type !== 'update') return event
     const owner = event.owner === 'root' ? 0 : 1
+    if (owner === 1 && event.before !== lastChildValue) return event
     let transition: string
     if (equal(event.base, model.final)) {
-      const earlier =
-        model.optimisticChild && !used.has('child rollback')
-          ? -model.final[1]!
-          : model.prior[1]
-      const previous = owner === 0 ? model.rootBefore : earlier
       if (
         !equal(event.rows, model.final) ||
         event.value !== model.final[owner] ||
-        event.before !== previous
+        (owner === 0 && event.before !== model.rootBefore)
       )
         return event
       transition = `applied ${event.owner}`
@@ -156,8 +156,31 @@ export function facadePersistenceEventFailure(
     } else return event
     if (used.has(transition)) return event
     used.add(transition)
+    if (owner === 1) lastChildValue = event.value
   }
   return undefined
+}
+
+// Supply the same inconsistent receiver whether the clean execution delivers
+// the earlier write itself or combines it with the later graph publication.
+export function omitEarlierChildDelivery(
+  trace: ReadonlyArray<Observation>,
+  value: number,
+): ReadonlyArray<Observation> {
+  return trace.map((entry) => {
+    if (entry.checkpoint !== 'callback events') return entry
+    const callbacks = entry.value as ReadonlyArray<FacadeEvent>
+    return {
+      ...entry,
+      value: callbacks
+        .filter((event) => event.owner !== 'child' || event.value !== value + 2)
+        .map((event) =>
+          event.owner === 'child' && event.value === value + 1
+            ? { ...event, before: value + 2 }
+            : event,
+        ),
+    }
+  })
 }
 
 type InputRow = {

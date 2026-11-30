@@ -2,6 +2,7 @@ import { createCollection } from '../../src/collection/index.js'
 import { createDeferred } from '../../src/deferred.js'
 import { CollectionConfigurationError } from '../../src/errors.js'
 import { BaseIndex } from '../../src/indexes/base-index.js'
+import { BasicIndex } from '../../src/indexes/basic-index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import {
   eq,
@@ -11,8 +12,9 @@ import {
 import { whenSyncAccepted } from '../../src/sync-receipt.js'
 import { createTransaction } from '../../src/transactions.js'
 import { withOracleCleanup } from '../oracle-cleanup.js'
-import type { SyncAppliedReceipt, SyncConfig } from '../../src/types.js'
 import type { Collection } from '../../src/collection/index.js'
+import type { IndexConstructor } from '../../src/indexes/base-index.js'
+import type { SyncAppliedReceipt, SyncConfig } from '../../src/types.js'
 
 export type GraphPreparationCase =
   | `Collection comparison returns`
@@ -23,17 +25,66 @@ export type GraphPreparationCase =
   | keyof typeof registrationCases
 
 const registrationCases = {
-  'root rejects index registration without preparation': [`root`, false],
-  'facade rejects index registration without preparation': [`facade`, false],
-  'source permits index registration without preparation': [`source`, false],
-  'root permits index registration with custom preparation': [`root`, true],
-  'facade permits index registration with custom preparation': [`facade`, true],
+  'root rejects index registration without preparation': [`root`, `none`],
+  'facade rejects index registration without preparation': [`facade`, `none`],
+  'source permits index registration without preparation': [`source`, `none`],
+  'root permits index registration with custom preparation': [`root`, `direct`],
+  'facade permits index registration with custom preparation': [
+    `facade`,
+    `direct`,
+  ],
+  'root rejects an index with a draft builder alone': [`root`, `fork`],
+  'facade rejects an index with a draft builder alone': [`facade`, `fork`],
+  'root rejects an index with a draft installer alone': [`root`, `install`],
+  'facade rejects an index with a draft installer alone': [`facade`, `install`],
+  'source permits an index with a draft builder alone': [`source`, `fork`],
+  'source permits an index with a draft installer alone': [`source`, `install`],
+  'root accepts an index with both draft hooks': [`root`, `paired`],
+  'facade accepts an index with both draft hooks': [`facade`, `paired`],
+  'cold root admits a BasicIndex subclass with private methods': [
+    `root`,
+    `cold basic`,
+  ],
+  'cold root admits a BTreeIndex subclass with private methods': [
+    `root`,
+    `cold btree`,
+  ],
+  'cold facade admits a BasicIndex subclass with private methods': [
+    `facade`,
+    `cold basic`,
+  ],
+  'cold facade admits a BTreeIndex subclass with private methods': [
+    `facade`,
+    `cold btree`,
+  ],
+  'warm root uses a BasicIndex subclass with private methods': [
+    `root`,
+    `warm basic`,
+  ],
+  'warm root uses a BTreeIndex subclass with private methods': [
+    `root`,
+    `warm btree`,
+  ],
+  'warm facade uses a BasicIndex subclass with private methods': [
+    `facade`,
+    `warm basic`,
+  ],
+  'warm facade uses a BTreeIndex subclass with private methods': [
+    `facade`,
+    `warm btree`,
+  ],
 } as const
 
 function indexRegistration(scenario: GraphPreparationCase) {
   if (Object.hasOwn(registrationCases, scenario))
     return registrationCases[scenario as keyof typeof registrationCases]
   return undefined
+}
+
+type IndexRegistration = NonNullable<ReturnType<typeof indexRegistration>>
+
+function isBrandedIndex(preparation: IndexRegistration[1]): boolean {
+  return preparation.startsWith(`cold`) || preparation.startsWith(`warm`)
 }
 
 export const graphPreparationCases: ReadonlyArray<GraphPreparationCase> = [
@@ -61,12 +112,18 @@ export function modelGraphPreparation(
   if (registration) {
     // The maintainer chose registration as the eligibility boundary for
     // graph-owned indexes. A rejected attempt publishes no index metadata.
-    const [owner, prepares] = registration
-    const allowed = owner === `source` || prepares
+    const [owner, preparation] = registration
+    // Inheriting the base plan requires both halves of the protocol. Built-in
+    // subclasses here add only a private write method and use built-in storage.
+    const allowed =
+      owner === `source` ||
+      preparation === `direct` ||
+      preparation === `paired` ||
+      isBrandedIndex(preparation)
     return {
       [`custom index registration`]: {
         owner,
-        prepares,
+        preparation,
         outcome: allowed ? `registered` : `configuration error`,
         builds: Number(allowed),
         metadata: Number(allowed),
@@ -74,7 +131,8 @@ export function modelGraphPreparation(
       },
       [`publication after index registration`]: {
         base: applied,
-        keys: !allowed
+        priorKeys: allowed ? [] : null,
+        nextKeys: !allowed
           ? null
           : owner === `source`
             ? [1, 2, 3, 4]
@@ -85,6 +143,7 @@ export function modelGraphPreparation(
     }
   }
   const fails = scenario === `Collection comparison throws`
+  const compares = scenario === `Collection comparison returns` || fails
   const index = scenario === `an arrow index method prepares privately`
   const peerRollback =
     scenario ===
@@ -117,11 +176,23 @@ export function modelGraphPreparation(
       },
     }),
     [`graph preparation settles`]: {
-      base: fails ? prior : applied,
+      base: fails
+        ? prior
+        : compares
+          ? [value + 1, value, value, value]
+          : applied,
       status: fails ? `crashed` : `ready`,
       receipt: [`fulfilled`, fails ? `comparison fault` : `fulfilled`],
-      callbacks: fails ? [] : [applied],
+      callbacks: fails
+        ? []
+        : [compares ? [value + 1, value, value, value] : applied],
     },
+    ...(compares && {
+      [`graph comparison order`]: {
+        final: fails ? [1, 3] : [3, 1],
+        callbacks: fails ? [] : [[3, 1]],
+      },
+    }),
   }
 }
 
@@ -141,6 +212,9 @@ export async function driveGraphPreparation(
     { id: 3, group: 2, kind: `parent`, value: 0 },
     { id: 4, group: 2, kind: `child`, value: 0 },
   ]
+  const registration = indexRegistration(scenario)
+  const coldFacade =
+    registration?.[0] === `facade` && registration[1].startsWith(`cold`)
   let sourceSync!: SyncMethods
   const source = createCollection<SourceRow>({
     getKey: (row: SourceRow) => row.id,
@@ -149,7 +223,9 @@ export async function driveGraphPreparation(
       sync: (methods) => {
         sourceSync = methods
         methods.begin()
-        for (const row of rows) methods.write({ type: `insert`, value: row })
+        for (const row of rows)
+          if (!coldFacade || row.id !== 2)
+            methods.write({ type: `insert`, value: row })
         methods.commit()
         methods.markReady()
       },
@@ -207,7 +283,7 @@ export async function driveGraphPreparation(
     ...(customCompare && {
       compare: (left: RootRow, right: RootRow) => {
         checkCompare?.(left.value, right.value)
-        return left.id - right.id
+        return left.value - right.value || left.id - right.id
       },
     }),
     sync: {
@@ -231,9 +307,8 @@ export async function driveGraphPreparation(
   let mutationSettles: Promise<unknown> | undefined
   let peerSettles: Promise<unknown> | undefined
   await withOracleCleanup(async () => {
-    const registration = indexRegistration(scenario)
     let registered: BaseIndex | undefined
-    if (registration?.[0] === `root`)
+    if (registration?.[0] === `root` && !registration[1].startsWith(`warm`))
       registered = registerGraphIndex(root, registration, observe)
     try {
       await root.preload()
@@ -256,10 +331,18 @@ export async function driveGraphPreparation(
     const publishSourceUpdate = () => {
       sourceSync.begin()
       for (const row of rows)
-        sourceSync.write({ type: `update`, value: { ...row, value } })
+        sourceSync.write({
+          type: coldFacade && row.id === 2 ? `insert` : `update`,
+          value: {
+            ...row,
+            value: customCompare && row.id === 1 ? value + 1 : value,
+          },
+        })
       sourceSync.commit()
     }
     if (registration) {
+      if (registration[0] === `root` && registration[1].startsWith(`warm`))
+        registered = registerGraphIndex(root, registration, observe)
       if (registration[0] === `facade`)
         registered = registerGraphIndex(first, registration, observe)
       if (registration[0] === `source`)
@@ -274,14 +357,21 @@ export async function driveGraphPreparation(
       }
       observe(`publication after index registration`, {
         base: base(),
-        keys: registered ? [...registered.equalityLookup(value)].sort() : null,
+        priorKeys: registered ? [...registered.equalityLookup(0)].sort() : null,
+        nextKeys: registered
+          ? [...registered.equalityLookup(value)].sort()
+          : null,
       })
       return
     }
     const callbacks: Array<ReturnType<typeof base>> = []
+    const callbackOrders: Array<Array<string | number>> = []
     const compareReads = new Map<string, ReturnType<typeof base>>()
     const subscription = root.subscribeChanges((batch) => {
-      if (armed && batch.length) callbacks.push(base())
+      if (armed && batch.length) {
+        callbacks.push(base())
+        if (customCompare) callbackOrders.push([...root.keys()])
+      }
     })
     stop = () => subscription.unsubscribe()
 
@@ -353,8 +443,10 @@ export async function driveGraphPreparation(
       )
         throw error
     }
-    if (snapshot)
+    if (snapshot) {
+      await Promise.resolve()
       observe(`graph snapshot waits`, { base: base(), receipt: [...receipt] })
+    }
     if (peerRollback)
       gate.reject(new Error(`independent optimistic edit failed`))
     else gate.resolve()
@@ -380,6 +472,11 @@ export async function driveGraphPreparation(
       receipt: [...receipt],
       callbacks,
     })
+    if (customCompare)
+      observe(`graph comparison order`, {
+        final: [...root.keys()],
+        callbacks: callbackOrders,
+      })
   }, [
     () => stop?.(),
     async () => {
@@ -395,24 +492,42 @@ export async function driveGraphPreparation(
 
 function registerGraphIndex<TRow extends { value: number }>(
   collection: Collection<TRow>,
-  [owner, prepares]: NonNullable<ReturnType<typeof indexRegistration>>,
+  [owner, preparation]: IndexRegistration,
   observe: (checkpoint: string, value: unknown) => void,
 ): BaseIndex | undefined {
   let builds = 0
   let added = 0
+  class Storage extends BTreeIndex {
+    fork() {
+      return this.forkForPublication()
+    }
+
+    install(draft: this) {
+      this.installPublicationDraft(draft)
+    }
+  }
   class CustomIndex extends BaseIndex {
-    protected storage = new BTreeIndex(this.id, this.expression)
-    add = this.storage.add.bind(this.storage)
-    update = this.storage.update.bind(this.storage)
-    remove = this.storage.remove.bind(this.storage)
-    clear = this.storage.clear.bind(this.storage)
-    lookup = this.storage.lookup.bind(this.storage)
-    take = this.storage.take.bind(this.storage)
-    takeFromStart = this.storage.takeFromStart.bind(this.storage)
-    takeReversed = this.storage.takeReversed.bind(this.storage)
-    takeReversedFromEnd = this.storage.takeReversedFromEnd.bind(this.storage)
-    equalityLookup = this.storage.equalityLookup.bind(this.storage)
-    rangeQuery = this.storage.rangeQuery.bind(this.storage)
+    protected storage = new Storage(this.id, this.expression)
+    add = (...args: Parameters<Storage[`add`]>) => this.storage.add(...args)
+    update = (...args: Parameters<Storage[`update`]>) =>
+      this.storage.update(...args)
+    remove = (...args: Parameters<Storage[`remove`]>) =>
+      this.storage.remove(...args)
+    clear = () => this.storage.clear()
+    lookup = (...args: Parameters<Storage[`lookup`]>) =>
+      this.storage.lookup(...args)
+    take = (...args: Parameters<Storage[`take`]>) => this.storage.take(...args)
+    takeFromStart = (...args: Parameters<Storage[`takeFromStart`]>) =>
+      this.storage.takeFromStart(...args)
+    takeReversed = (...args: Parameters<Storage[`takeReversed`]>) =>
+      this.storage.takeReversed(...args)
+    takeReversedFromEnd = (
+      ...args: Parameters<Storage[`takeReversedFromEnd`]>
+    ) => this.storage.takeReversedFromEnd(...args)
+    equalityLookup = (...args: Parameters<Storage[`equalityLookup`]>) =>
+      this.storage.equalityLookup(...args)
+    rangeQuery = (...args: Parameters<Storage[`rangeQuery`]>) =>
+      this.storage.rangeQuery(...args)
     get keyCount() {
       return this.storage.keyCount
     }
@@ -428,6 +543,61 @@ function registerGraphIndex<TRow extends { value: number }>(
       return this.storage.preparePublication(write)
     }
   }
+  class ForkOnlyIndex extends CustomIndex {
+    protected override forkForPublication(): this {
+      const Constructor = this.constructor as IndexConstructor
+      const draft = new Constructor(this.id, this.expression) as this
+      draft.storage = this.storage.fork()
+      return draft
+    }
+  }
+  class InstallOnlyIndex extends CustomIndex {
+    protected override installPublicationDraft(draft: this) {
+      this.storage.install(draft.storage)
+      super.installPublicationDraft(draft)
+    }
+  }
+  class PairedIndex extends ForkOnlyIndex {
+    protected override installPublicationDraft(draft: this) {
+      this.storage.install(draft.storage)
+      super.installPublicationDraft(draft)
+    }
+  }
+  // The subclass uses only the concrete write methods shared by both types.
+  const OrderedIndex = (
+    preparation.endsWith(`basic`) ? BasicIndex : BTreeIndex
+  ) as typeof BasicIndex
+  class BrandedIndex extends OrderedIndex {
+    // Methods on the prototype still require an instance initialized by the
+    // constructor, even though the extra state never changes.
+    #insert(key: string | number, row: TRow) {
+      super.add(key, row)
+    }
+
+    #replace(key: string | number, prior: TRow, next: TRow) {
+      super.update(key, prior, next)
+    }
+
+    override add(key: string | number, row: TRow) {
+      this.#insert(key, row)
+    }
+
+    override update(key: string | number, prior: TRow, next: TRow) {
+      this.#replace(key, prior, next)
+    }
+
+    override build(entries: Parameters<BaseIndex[`build`]>[0]) {
+      builds++
+      super.build(entries)
+    }
+  }
+  const constructors = {
+    none: CustomIndex,
+    direct: PreparingIndex,
+    fork: ForkOnlyIndex,
+    install: InstallOnlyIndex,
+    paired: PairedIndex,
+  }
   const stop = collection.on(`index:added`, () => {
     added++
   })
@@ -435,7 +605,10 @@ function registerGraphIndex<TRow extends { value: number }>(
   let outcome = `registered`
   try {
     index = collection.createIndex((row) => row.value, {
-      indexType: prepares ? PreparingIndex : CustomIndex,
+      indexType:
+        preparation in constructors
+          ? constructors[preparation as keyof typeof constructors]
+          : BrandedIndex,
     })
   } catch (error) {
     if (!(error instanceof CollectionConfigurationError)) throw error
@@ -445,7 +618,7 @@ function registerGraphIndex<TRow extends { value: number }>(
   }
   observe(`custom index registration`, {
     owner,
-    prepares,
+    preparation,
     outcome,
     builds,
     metadata: collection.getIndexMetadata().length,

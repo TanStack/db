@@ -911,3 +911,31 @@ Node and Chromium rejected the previous application-time behavior at
 registration. The revised Node selection passed 1,250 checks, and Chromium
 passed 140 histories. The gap CLI rejected restoring application-time
 failure with zero gaps in that targeted run.
+
+## November 30 review follow-up
+
+The follow-up keeps the existing coherent publication, replay authority,
+index preparation and receipt laws. The generated histories reproduced the
+following failures on the published branch before the repairs.
+
+| Law and checkpoint | RED and GREEN evidence |
+| --- | --- |
+| A root or child-only result waits for every affected facade. A later index can start an already-authored mutation on an earlier facade. | Node rejected four histories and Chromium rejected both receiving histories at the held application cut. The controls kept the mutation pending. A final eligibility read over every facade and a resumed hold keep the receipts and rows pending until release. Removing the final read restores all four Node failures. |
+| The settled layout reflects the full accepted batch. An intermediate value change can cancel while the final row position moves. | Two Node histories and one Chromium history saw stale observer order with the correct base order. The final key comparison now observes order input changes across offers. Restoring the old per-offer comparison fails both Node campaigns while the same-order control passes. |
+| Cleanup retires facade ownership even when an index calls it during rollback. | Six Node comparisons retained a cleaned-up facade or pending output. Clearing both paths passes while the preparation-time controls remain green. Removing either cleanup check reproduces the rollback failure. |
+| A replaced ordered read cannot set the next cursor or report a late error. | The generated custom BTree range read either returns or throws after a same-run truncate. Node and Chromium saw an obsolete cursor or error. The repaired loader passed both receiving modes, and restoring the old loader rejected the same two modes while the current-read control passed. |
+| Installed built-in source indexes agree with the restored source after a batch fails. | Node rejected ten comparisons and Chromium rejected four, covering both registration orders and a later failed row in one index. Staging the built-in updates passed 70 Node checks and 14 Chromium histories. The separately accepted ordinary source write still applies with its own receipt. |
+| A prepared custom index has working draft storage and a receiver initialized by its constructor. | Node rejected twelve comparisons and Chromium rejected six for an incomplete hook pair or a cold inherited private method. Paired hooks and direct preparation plans remain valid. The repair passed 66 Node and 22 Chromium checks. |
+| An index callback can repeat an exact no-op without invalidating an outer write. A BTree fork retains its contents while the original comparison continues. | The index campaigns rejected six bounded repeated-write comparisons, then passed 46 tests. The BTree campaign rejected fourteen comparator-time forks across insert, overwrite and delete, then passed 32 tests including measured split and merge reach. |
+
+The same owners now compare exact facade event keys and previous values,
+attached observer order at core commit return, pending rows during a hold,
+receipt reaction order, and complete receiving snapshots. Replay and Query DB
+histories compare obsolete errors during held replacement, completed sibling
+ownership, and intermediate publication. The preload receiver compares the
+original caller's rejection by identity and reports every host rejection
+observed at that checkpoint.
+
+The built-in source repair keeps the legacy custom source write entry points.
+The BTree fork and adapter work observations measure their stated local
+structures. Node and Chromium runs establish the named receiving histories.

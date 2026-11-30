@@ -1043,6 +1043,47 @@ function expectedRootReceipt(
   }
 }
 
+function checkFirstRootReceiptPublication(
+  trace: ReadonlyArray<Observation>,
+  rows: ReturnType<typeof model>,
+): Verdict | undefined {
+  const checkpoint = 'first accepted root receipt fulfills'
+  const fulfilled = trace.findIndex((item) => item.checkpoint === checkpoint)
+  const [application] = facts<{ live: Array<WindowRow> }>(trace, checkpoint)
+  const first = rows.replayReplacement
+  const coalesced = first.map((row) => ({ ...row, rank: row.rank + 1 }))
+  const publications = facts<{
+    live: Array<WindowRow>
+    changes: Array<{ type: string; value: WindowRow }>
+  }>(trace.slice(0, Math.max(0, fulfilled)), 'root publication microtask')
+  const visible = [first, coalesced].some((allowed) =>
+    isDeepStrictEqual(allowed, application?.live),
+  )
+  const delivered = publications.some(({ live, changes }) =>
+    [first, coalesced].some(
+      (allowed) =>
+        isDeepStrictEqual(live, allowed) &&
+        changes.some(
+          ({ type, value }) =>
+            type === 'insert' && isDeepStrictEqual(value, allowed[0]),
+        ),
+    ),
+  )
+  if (!visible || !delivered)
+    return {
+      kind: 'violation',
+      checkpoint,
+      law: publication,
+      difference:
+        'the first accepted write must be visible and delivered before its receipt fulfills',
+      values: {
+        actual: { application, publications },
+        expected: [first, coalesced],
+      },
+    }
+  return undefined
+}
+
 function reachedReplacementReceipt(
   history: ProgressHistory,
   trace: ReadonlyArray<Observation>,
@@ -1715,12 +1756,16 @@ function checkProgress(
         'receiver premise',
       )
     return (
+      (history.rootReceipt === 'apply two accepted root receipts'
+        ? checkFirstRootReceiptPublication(trace, expected)
+        : undefined) ??
       differs(
         'paused root receipt outcome',
         'root application belongs to the graph that awaited it',
         rootReceiptCut(trace),
         expectedRootReceipt(history.rootReceipt, expected),
-      ) ?? pass
+      ) ??
+      pass
     )
   }
   const watchPausedHost = history.interruptPause === 'cleanup-unawaited'
@@ -2544,6 +2589,18 @@ function checkProgress(
 
   if (history.holdFacade) {
     const [prior] = expected.prior
+    const deletionIndex = trace.findIndex(
+      ({ checkpoint }) => checkpoint === 'facade-callback',
+    )
+    const deliveredRoot = facts<Snapshot>(
+      trace.slice(0, Math.max(0, deletionIndex)),
+      'live-callback',
+    ).at(-1)?.live
+    // The departing facade belongs to the replacement publication. It can
+    // run before the waiting window's later move, or during a combined result.
+    const publishedRows = [expected.replayReplacement, expected.final].find(
+      (rows) => isDeepStrictEqual(rows, deliveredRoot),
+    )
     const events = facts<{
       live: Array<WindowRow>
       detailIds: Array<number>
@@ -2553,13 +2610,13 @@ function checkProgress(
       'retained facade deletion',
       publication,
       events.map(({ live, detailIds, changes }) => ({
-        retainsRoot: live.some(({ id }) => id === prior?.id),
+        live,
         detailIds,
         changes,
       })),
       [
         {
-          retainsRoot: false,
+          live: publishedRows,
           detailIds: [],
           changes: [{ type: 'delete', id: prior?.id }],
         },

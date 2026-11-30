@@ -212,6 +212,7 @@ export class BTreeIndex<
       ? group.buckets.get(newExact)?.has(key)
       : group?.keys.has(key)
     if (areSameValueZeroEqual(oldExact, newExact) && containsKey) {
+      if (Object.is(oldValue, newValue)) return
       const editable = this.editGroup(reference!)
       editable.keys.set(key, newValue)
       if (editable.representativeKey === key) editable.value = newValue

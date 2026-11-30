@@ -3,12 +3,17 @@ import { expect, test } from '@playwright/test'
 import { build } from 'esbuild'
 import fc from 'fast-check'
 import {
+  checkOrderedSourceRead,
   checkOrderedSourceTruncate,
   checkOrderedSourceWidening,
+  modelOrderedSourceRead,
   modelOrderedSourceTruncate,
   modelOrderedSourceWidening,
+  orderedSourceReadArbitrary,
+  orderedSourceReadEndings,
   orderedSourceTruncateArbitrary,
   orderedSourceWideningArbitrary,
+  reachedOrderedSourceRead,
   reachedOrderedSourceTruncate,
   reachedOrderedSourceWidening,
   replacedWhileIssuing,
@@ -16,6 +21,7 @@ import {
   uninterrupted,
 } from '../../tests/query/ordered-source-loader-receiving-oracle.js'
 import type {
+  OrderedSourceReadHistory,
   TruncateHistory,
   WideningHistory,
 } from '../../tests/query/ordered-source-loader-receiving-oracle.js'
@@ -25,8 +31,8 @@ import type { Page } from '@playwright/test'
 const script = build({
   stdin: {
     contents: `
-      import { driveOrderedSourceTruncate, driveOrderedSourceWidening } from './ordered-source-loader-receiving-oracle.ts'
-      const drivers = { truncate: driveOrderedSourceTruncate, widening: driveOrderedSourceWidening }
+      import { driveOrderedSourceRead, driveOrderedSourceTruncate, driveOrderedSourceWidening } from './ordered-source-loader-receiving-oracle.ts'
+      const drivers = { read: driveOrderedSourceRead, truncate: driveOrderedSourceTruncate, widening: driveOrderedSourceWidening }
       globalThis.receiveOrderedSourceHistory = async ({ kind, history }) => {
         const trace = []
         await drivers[kind](history, (checkpoint, value) => trace.push({ checkpoint, value }))
@@ -48,6 +54,7 @@ const script = build({
 }).then(({ outputFiles }) => outputFiles[0]!.text)
 
 type ReceivingHistory =
+  | { kind: 'read'; history: OrderedSourceReadHistory }
   | { kind: 'truncate'; history: TruncateHistory }
   | { kind: 'widening'; history: WideningHistory }
 
@@ -119,4 +126,23 @@ for (const widenWhileReading of [false, true]) {
       expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
     },
   )
+}
+
+const [read] = fc.sample(orderedSourceReadArbitrary(), {
+  seed: 2241,
+  numRuns: 1,
+})
+
+for (const ending of orderedSourceReadEndings) {
+  const history = { ...read!, ending }
+  test(`ordered snapshot authority: ${ending}`, async ({ page }) => {
+    const trace = await receive(page, { kind: 'read', history })
+    expect(reachedOrderedSourceRead(history, trace)).toContain(ending)
+    const verdict = checkOrderedSourceRead(
+      history,
+      trace,
+      modelOrderedSourceRead(history),
+    )
+    expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
+  })
 }

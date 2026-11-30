@@ -57,6 +57,8 @@ export function modelQueuedRootMembership(
       ],
     }
     const rejected = { acceptance: 'duplicate', application: 'duplicate' }
+    const installed = ['insert', 4, null, value + 40]
+    const removed = ['delete', 4, null, value + 40]
     return {
       [competingSnapshotCut]: {
         before,
@@ -68,11 +70,13 @@ export function modelQueuedRootMembership(
         view: independent,
         independent: fulfilled,
         graph: rejected,
+        rootEvents: [installed],
         facadeEvents: [],
       },
       'independent adapter removes its conflicting row': {
         view: before,
         receipt: fulfilled,
+        rootEvents: [installed, removed],
       },
       'next graph publication follows the rejected insert': {
         view: {
@@ -83,6 +87,7 @@ export function modelQueuedRootMembership(
           facadeBase: [[2, value + 4]],
         },
         graphReceipts: [rejected, fulfilled],
+        rootEvents: [installed, removed, ['insert', 4, null, value + 1]],
         facadeEvents: [[['update', 2, 0, value + 4]]],
       },
     }
@@ -139,6 +144,8 @@ export function modelQueuedRootMembership(
     receipts: replacement ? [pending, pending, pending] : [pending, pending],
     rootEvents: [],
     facadeEvents: [],
+    callbacksAtApplication: [],
+    applicationAtCallbacks: { root: [], facade: [] },
   }
   return {
     'queued root insert': {
@@ -149,6 +156,8 @@ export function modelQueuedRootMembership(
       receipts: [pending],
       rootEvents: [],
       facadeEvents: [],
+      callbacksAtApplication: [],
+      applicationAtCallbacks: { root: [], facade: [] },
     },
     ...(replacement && {
       'complete root snapshot accepted': {
@@ -195,11 +204,19 @@ export function modelQueuedRootMembership(
           view: final,
         },
       ],
+      callbacksAtApplication: Array.from(
+        { length: replacement ? 3 : 2 },
+        () => [1, 1],
+      ),
+      applicationAtCallbacks: {
+        root: [beforeRelease.receipts.map(({ application }) => application)],
+        facade: [beforeRelease.receipts.map(({ application }) => application)],
+      },
     },
   }
 }
 
-function watchReceipt(receipt: SyncAppliedReceipt) {
+function watchReceipt(receipt: SyncAppliedReceipt, onApplied?: () => void) {
   const result = { acceptance: 'pending', application: 'pending' }
   for (const [stage, completion] of [
     ['acceptance', whenSyncAccepted(receipt)],
@@ -208,6 +225,7 @@ function watchReceipt(receipt: SyncAppliedReceipt) {
     void Promise.resolve(completion).then(
       () => {
         result[stage] = 'fulfilled'
+        if (stage === 'application') onApplied?.()
       },
       (error: unknown) => {
         result[stage] =
@@ -276,6 +294,7 @@ export async function driveQueuedRootMembership(
   const writes: Array<Array<readonly [string | number, string]>> = []
   let configured = false
   let forwardSnapshot = false
+  let onRootApplied: (() => void) | undefined
   let beginSnapshot!: () => void
   let abortSnapshot!: () => SyncAppliedReceipt
   let publishCompetingSnapshot!: () => {
@@ -336,7 +355,7 @@ export async function driveQueuedRootMembership(
                 batch.sort(([left], [right]) => Number(left) - Number(right)),
               )
               batch = []
-              receipts.push(watchReceipt(receipt))
+              receipts.push(watchReceipt(receipt, onRootApplied))
             }
             return receipt
           },
@@ -375,6 +394,19 @@ export async function driveQueuedRootMembership(
       originalFacade: idsAndValues(facade.values()),
       originalFacadeRetained: live.base.get(1)?.children === facade,
     })
+    type ObservedChange = {
+      type: string
+      key: string | number
+      previousValue?: { value: number }
+      value: { value: number }
+    }
+    const scalarChanges = (changes: ReadonlyArray<ObservedChange>) =>
+      changes.map(({ type, key, previousValue, value: row }) => [
+        type,
+        key,
+        previousValue?.value ?? null,
+        row.value,
+      ])
     if (mode === 'conflicting snapshot during preparation') {
       const retainedRoot = live.base
       const retainedFacade = facade.base
@@ -383,19 +415,25 @@ export async function driveQueuedRootMembership(
         facadeBase: idsAndValues(retainedFacade.values()),
       })
       const facadeEvents: Array<unknown> = []
-      const subscriber = facade.subscribeChanges(
-        (changes) =>
-          facadeEvents.push(
-            changes.map(({ type, key, previousValue, value: row }) => [
-              type,
-              key,
-              previousValue?.value ?? null,
-              row.value,
-            ]),
-          ),
+      const rootEvents: Array<unknown> = []
+      const rootSubscriber = live.subscribeChanges(
+        (changes) => {
+          rootEvents.push(
+            ...scalarChanges(
+              changes.filter(({ key }) => key === nextParent.id),
+            ),
+          )
+        },
         { includeInitialState: false },
       )
-      stop = () => subscriber.unsubscribe()
+      const subscriber = facade.subscribeChanges(
+        (changes) => facadeEvents.push(scalarChanges(changes)),
+        { includeInitialState: false },
+      )
+      stop = () => {
+        rootSubscriber.unsubscribe()
+        subscriber.unsubscribe()
+      }
       let independent: ReturnType<typeof watchReceipt> | undefined
       class CompetingSnapshotIndex extends BTreeIndex {
         override update(
@@ -437,6 +475,7 @@ export async function driveQueuedRootMembership(
         view: read(),
         independent,
         graph: receipts[0],
+        rootEvents: [...rootEvents],
         facadeEvents: [...facadeEvents],
       })
       const removal = watchReceipt(removeCompetingRow())
@@ -444,6 +483,7 @@ export async function driveQueuedRootMembership(
       observe('independent adapter removes its conflicting row', {
         view: read(),
         receipt: removal,
+        rootEvents: [...rootEvents],
       })
       writer.begin()
       writer.write({
@@ -456,6 +496,7 @@ export async function driveQueuedRootMembership(
       observe('next graph publication follows the rejected insert', {
         view: read(),
         graphReceipts: receipts.map((receipt) => ({ ...receipt })),
+        rootEvents: [...rootEvents],
         facadeEvents: [...facadeEvents],
       })
       return
@@ -482,34 +523,40 @@ export async function driveQueuedRootMembership(
     }
     const rootEvents: Array<unknown> = []
     const facadeEvents: Array<unknown> = []
+    const callbacksAtApplication: Array<[number, number]> = []
+    const applicationAtCallbacks = {
+      root: [] as Array<Array<string>>,
+      facade: [] as Array<Array<string>>,
+    }
+    onRootApplied = () => {
+      callbacksAtApplication.push([rootEvents.length, facadeEvents.length])
+    }
     const record = (
+      collection: 'root' | 'facade',
       events: Array<unknown>,
-      changes: ReadonlyArray<{
-        type: string
-        key: string | number
-        previousValue?: { value: number }
-        value: { value: number }
-      }>,
+      changes: ReadonlyArray<ObservedChange>,
     ) => {
       const ordered = [...changes].sort(
         (left, right) => Number(left.key) - Number(right.key),
       )
       events.push({
-        changes: ordered.map(({ type, key, previousValue, value }) => [
-          type,
-          key,
-          previousValue?.value ?? null,
-          value.value,
-        ]),
+        changes: scalarChanges(ordered),
         view: view(),
       })
+      // Promise reactions queued before this subscriber must precede its
+      // marker, even when both callbacks and resolution share one stack.
+      queueMicrotask(() =>
+        applicationAtCallbacks[collection].push(
+          receipts.map(({ application }) => application),
+        ),
+      )
     }
     const subscriber = live.subscribeChanges(
-      (changes) => record(rootEvents, changes),
+      (changes) => record('root', rootEvents, changes),
       { includeInitialState: false },
     )
     const facadeSubscriber = facade.subscribeChanges(
-      (changes) => record(facadeEvents, changes),
+      (changes) => record('facade', facadeEvents, changes),
       { includeInitialState: false },
     )
     stop = () => {
@@ -526,6 +573,11 @@ export async function driveQueuedRootMembership(
       receipts: receipts.map((receipt) => ({ ...receipt })),
       rootEvents: [...rootEvents],
       facadeEvents: [...facadeEvents],
+      callbacksAtApplication: [...callbacksAtApplication],
+      applicationAtCallbacks: {
+        root: [...applicationAtCallbacks.root],
+        facade: [...applicationAtCallbacks.facade],
+      },
     })
     configured = true
     writer.begin()

@@ -22,6 +22,7 @@ import { withHistoryCleanup } from '../optimistic-history-oracle.js'
 import { oracleProperty } from '../oracle-config.js'
 import { flushPromises, withExpectedRejection } from '../utils.js'
 import { registerIncludesProperty } from './includes-registration-oracle.js'
+import { omitEarlierChildDelivery } from './includes-facade-persistence-oracle.js'
 import {
   checkFacadeQueuePublication,
   driveFacadeQueuePublication,
@@ -1631,17 +1632,53 @@ describe(`Collection-valued includes oracle`, () => {
         enters: [scenario.name],
         build: (base: HeldRootHistory) => ({ ...base, scenario }),
       })),
-      fixed: [1, 7].flatMap((value) =>
-        heldRootFacadeCases.slice(0, 7).map((scenario) => ({
-          name: `${scenario.name} (${value})`,
-          history: { value, pairs: 1, scenario },
-        })),
-      ),
+      fixed: [
+        ...[1, 7].flatMap((value) =>
+          heldRootFacadeCases.slice(0, 7).map((scenario) => ({
+            name: `${scenario.name} (${value})`,
+            history: { value, pairs: 1, scenario },
+          })),
+        ),
+        ...heldRootFacadeCases
+          .filter(({ churn }) => churn)
+          .flatMap((scenario) =>
+            [1, 15].map((pairs) => ({
+              name: `${scenario.name} (${pairs} ${pairs === 1 ? 'pair' : 'pairs'})`,
+              history: { value: 7, pairs, scenario },
+            })),
+          ),
+      ],
     },
     model: expectedHeldRootFacade,
     driver: driveHeldRootFacade,
     reached: reachedHeldRootFacade,
     check: checkHeldRootFacade,
+    calibrations: [
+      {
+        name: `rejects new root values in their old order`,
+        law: heldRootFacadeLaw,
+        difference: `held root or facade observations differ`,
+        history: { constructed: `Collection comparison returns` },
+        corrupt: (trace) =>
+          trace.map((observation) =>
+            observation.checkpoint === `graph comparison order`
+              ? {
+                  ...observation,
+                  value: { final: [1, 3], callbacks: [[1, 3]] },
+                }
+              : observation,
+          ),
+      },
+      {
+        name: `rejects a child update whose previous value was never delivered`,
+        law: heldRootFacadeLaw,
+        difference: `the event payload or synchronous read did not match a legal publication`,
+        history: {
+          constructed: `root waits beyond an earlier accepted child-only write`,
+        },
+        corrupt: (trace, { value }) => omitEarlierChildDelivery(trace, value),
+      },
+    ],
   })
 
   oracleProperty({

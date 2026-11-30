@@ -28,8 +28,10 @@ import type { Observation, Verdict } from '../oracle-property.js'
  * A mutation that starts persisting during another facade's index update can
  * hold the same publication as a mutation that starts before the source
  * writes. Its optimistic change can publish while the source writes remain
- * private. See live/ARCHITECTURE.md, Coherent publication and applied sync
- * receipts.
+ * private. A mutation authored earlier may enter persistence from a later
+ * index preparation, after the first facade's preparation completed.
+ * Eligibility still covers every facade. See live/ARCHITECTURE.md, Coherent
+ * publication and applied sync receipts.
  */
 export const facadeQueuePublicationLaw =
   'Root and facade reads observe coherent graph publication, and failure of an earlier required facade rejects later accepted root application'
@@ -56,6 +58,23 @@ const facadeCrashesAfterSuccessfulPredecessor =
   'a facade crashes independently after its earlier write applied'
 const facadeCrashesAfterInterveningRoot =
   'a facade crashes independently after an intervening root publication'
+const lateFacadePreparations = [true, false].flatMap((rootOutput) =>
+  [true, false].map((persists) => ({
+    rootOutput,
+    persists,
+    scenario:
+      `a prepared facade ${persists ? 'starts persisting' : 'stays pending'} during later ${rootOutput ? 'root-bearing' : 'child-only'} preparation` as const,
+  })),
+)
+const laterIndexPrepares = 'a newly registered facade index prepares'
+const afterLaterIndex = 'the graph result after later facade preparation'
+const afterFacadePersistence = 'the graph result after facade persistence'
+
+function lateFacadePreparation(
+  scenario: FacadeQueuePublicationHistory['scenario'],
+) {
+  return lateFacadePreparations.find((entry) => entry.scenario === scenario)
+}
 
 const preparationHolds = [
   {
@@ -144,6 +163,7 @@ export const facadeQueuePublicationCases = [
   facadeCrashesAfterInterveningRoot,
   standaloneFacadeSucceeds,
   standaloneFacadeFails,
+  ...lateFacadePreparations.map(({ scenario }) => scenario),
 ] as const
 
 export function facadeQueuePublicationArbitrary() {
@@ -167,6 +187,12 @@ type Event = {
   values: Array<number>
   base: VisibleValues
   rows: VisibleValues
+}
+type FacadeChange = {
+  type: string
+  key: string | number
+  value: Pick<SourceRow, 'id' | 'value'>
+  previousValue: Pick<SourceRow, 'id' | 'value'> | undefined
 }
 type Publication = {
   base: VisibleValues
@@ -258,9 +284,53 @@ export function modelFacadeQueuePublication({
   value,
   scenario,
 }: FacadeQueuePublicationHistory): Array<PublicationObservation> {
+  const latePreparation = lateFacadePreparation(scenario)
+  if (latePreparation) {
+    const { persists, rootOutput } = latePreparation
+    const prior = publication([0, 0, 0], [])
+    const subscribers: Array<Subscriber> = ['first facade', 'second facade']
+    if (rootOutput) subscribers.push('root')
+    const applied = publication(
+      [rootOutput ? value : 0, value + 1, value + 2],
+      subscribers,
+    )
+    return [
+      {
+        checkpoint: laterIndexPrepares,
+        value: {
+          earlierIndexPrepared: true,
+          mutationBefore: 'pending',
+          mutationAfter: persists ? 'persisting' : 'pending',
+          publication: prior,
+        },
+      },
+      {
+        checkpoint: afterLaterIndex,
+        value: {
+          acceptance: rootOutput ? 'fulfilled' : 'missing',
+          application: rootOutput
+            ? persists
+              ? 'pending'
+              : 'fulfilled'
+            : 'missing',
+          publication: persists ? prior : applied,
+        },
+      },
+      {
+        checkpoint: afterFacadePersistence,
+        value: {
+          acceptance: rootOutput ? 'fulfilled' : 'missing',
+          application: rootOutput ? 'fulfilled' : 'missing',
+          publication: applied,
+        },
+      },
+    ]
+  }
   const priorFacade = expectedFacadeIndexReads(keyOffset + 3, value + 1, false)
   const appliedFacade = expectedFacadeIndexReads(keyOffset + 3, value + 1, true)
   if (isStandaloneFacadeWrite(scenario)) {
+    // A standalone subscriber must be able to apply this keyed change without
+    // re-reading the facade. Its event identifies both the row and its values.
     const fails = scenario === standaloneFacadeFails
     return [
       { checkpoint: preparingSingleFacade, value: priorFacade },
@@ -274,6 +344,16 @@ export function modelFacadeQueuePublication({
           publication: fails
             ? publication([0, 0, 0], [])
             : publication([0, value + 1, 0], ['first facade']),
+          changes: fails
+            ? []
+            : [
+                {
+                  type: 'update',
+                  key: keyOffset + 3,
+                  value: { id: keyOffset + 3, value: value + 1 },
+                  previousValue: { id: keyOffset + 3, value: 0 },
+                },
+              ],
           crashReads: fails ? [priorFacade] : [],
         },
       },
@@ -645,6 +725,24 @@ export function reachedFacadeQueuePublication(
   history: FacadeQueuePublicationHistory,
   trace: ReadonlyArray<Observation>,
 ) {
+  const latePreparation = lateFacadePreparation(history.scenario)
+  if (latePreparation) {
+    const preparation = trace.find(
+      ({ checkpoint }) => checkpoint === laterIndexPrepares,
+    )?.value as
+      | {
+          earlierIndexPrepared: boolean
+          mutationBefore: string
+          mutationAfter: string
+        }
+      | undefined
+    return preparation?.earlierIndexPrepared &&
+      preparation.mutationBefore === 'pending' &&
+      preparation.mutationAfter ===
+        (latePreparation.persists ? 'persisting' : 'pending')
+      ? [history.scenario]
+      : []
+  }
   const singleFacadeIndexRan = trace.some(
     ({ checkpoint }) => checkpoint === preparingSingleFacade,
   )
@@ -825,6 +923,7 @@ export async function driveFacadeQueuePublication(
   const childOnlyPredecessor =
     singleFacadePredecessor || reblocks || crashesIndependently
   const preparation = preparationHold(scenario)
+  const latePreparation = lateFacadePreparation(scenario)
   const fault = new Error(
     crashesIndependently
       ? 'A later local facade mutation failed'
@@ -840,7 +939,11 @@ export async function driveFacadeQueuePublication(
   let forwardRoot: (() => void) | undefined
   let offeredAccepted = false
   const root = createCollection(
-    delayedRoot || childOnlyPredecessor || cancels || preparation
+    delayedRoot ||
+      childOnlyPredecessor ||
+      cancels ||
+      preparation ||
+      latePreparation
       ? {
           ...options,
           utils: options.utils,
@@ -1041,15 +1144,36 @@ export async function driveFacadeQueuePublication(
         second.get(secondChild.id)!.value,
       ] as const
     const events: Array<Event> = []
+    const standaloneChanges: Array<FacadeChange> = []
     const record =
       (subscriber: Subscriber) =>
-      (changes: ReadonlyArray<{ value: { value: number } }>) =>
+      (
+        changes: ReadonlyArray<{
+          type: string
+          key: string | number
+          value: Pick<SourceRow, 'id' | 'value'>
+          previousValue?: Pick<SourceRow, 'id' | 'value'>
+        }>,
+      ) => {
+        if (standaloneFacade && subscriber === 'first facade') {
+          for (const { type, key, value: row, previousValue } of changes)
+            standaloneChanges.push({
+              type,
+              key,
+              value: { id: row.id, value: row.value },
+              previousValue: previousValue && {
+                id: previousValue.id,
+                value: previousValue.value,
+              },
+            })
+        }
         events.push({
           subscriber,
           values: changes.map(({ value: row }) => row.value),
           base: getBase(),
           rows: getRows(),
         })
+      }
     subscriptions.push(
       root.subscribeChanges(record('root'), { includeInitialState: false }),
     )
@@ -1083,6 +1207,94 @@ export async function driveFacadeQueuePublication(
         .sort((left, right) => left.subscriber.localeCompare(right.subscriber)),
     })
 
+    if (latePreparation) {
+      const { rootOutput, persists } = latePreparation
+      type FacadeRow = Pick<SourceRow, 'id' | 'value'>
+      // Author the mutation before preparation. Starting persistence later
+      // changes eligibility without changing the earlier facade's row plan.
+      local.mutate(() =>
+        first.update(firstChild.id, { optimistic: false }, (row: FacadeRow) => {
+          row.value = -1
+        }),
+      )
+      let earlierIndexPrepared = false
+      let laterIndexRegistered = false
+      let laterIndexPrepared = false
+      class FirstIndex extends BTreeIndex {
+        override update(
+          key: string | number,
+          previous: FacadeRow,
+          next: FacadeRow,
+        ) {
+          if (next.value === value + 1) earlierIndexPrepared = true
+          super.update(key, previous, next)
+        }
+      }
+      class LaterIndex extends BTreeIndex {
+        override update(
+          key: string | number,
+          previous: FacadeRow,
+          next: FacadeRow,
+        ) {
+          if (!laterIndexPrepared && next.value === value + 2) {
+            laterIndexPrepared = true
+            const mutationBefore = local.state
+            if (persists) committed = local.commit()
+            observe(laterIndexPrepares, {
+              earlierIndexPrepared,
+              mutationBefore,
+              mutationAfter: local.state,
+              publication: snapshot(),
+            })
+          }
+          super.update(key, previous, next)
+        }
+      }
+      const registrationValue = rootOutput ? value : value + 2
+      class IndexThatRegistersLater extends BTreeIndex {
+        override update(
+          key: string | number,
+          previous: FacadeRow,
+          next: FacadeRow,
+        ) {
+          if (!laterIndexRegistered && next.value === registrationValue) {
+            laterIndexRegistered = true
+            second.createIndex((row: FacadeRow) => row.value, {
+              indexType: LaterIndex,
+            })
+          }
+          super.update(key, previous, next)
+        }
+      }
+      first.createIndex((row: FacadeRow) => row.value, {
+        indexType: FirstIndex,
+      })
+      // A new index can first enter preparation after the first facade
+      // refreshed. Register it from the root's index for root-bearing output,
+      // or from the later facade's own initial preparation for child-only output.
+      const registersLater = rootOutput ? root : second
+      registersLater.createIndex((row: FacadeRow) => row.value, {
+        indexType: IndexThatRegistersLater,
+      })
+      trackNextRoot = rootOutput
+      sourceSync.begin()
+      if (rootOutput)
+        sourceSync.write({ type: 'update', value: { ...secondParent, value } })
+      for (const row of [
+        { ...firstChild, value: value + 1 },
+        { ...secondChild, value: value + 2 },
+      ]) {
+        sourceSync.write({ type: 'update', value: row })
+      }
+      await sourceSync.commit()
+      observe(afterLaterIndex, { ...receipt, publication: snapshot() })
+      settleMutation()
+      await committed
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe(afterFacadePersistence, { ...receipt, publication: snapshot() })
+      return
+    }
+
     if (standaloneFacade) {
       const crashReads: Array<ReturnType<typeof readRetainedFacade>> = []
       subscriptions.push({
@@ -1106,6 +1318,7 @@ export async function driveFacadeQueuePublication(
         originalCause: first.health.error?.cause === fault,
         retained: readRetainedFacade(),
         publication: snapshot(),
+        changes: [...standaloneChanges],
         crashReads,
       })
       return
@@ -1423,6 +1636,7 @@ export async function driveFacadeQueuePublication(
     settleSecond()
     await committed?.catch(() => {})
     await secondCommit?.catch(() => {})
+    if (latePreparation && local.state === 'pending') local.rollback()
     stopRootCrash?.()
     for (const subscription of subscriptions) subscription.unsubscribe()
     await root.cleanup()

@@ -1,5 +1,6 @@
 import fc from 'fast-check'
 import { createCollection } from '../../src/collection/index.js'
+import { LoadSubsetOperationAbortedError } from '../../src/errors.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import {
   createLiveQueryCollection,
@@ -402,6 +403,7 @@ type JoinedDemandCase = {
   held: boolean
   marker: boolean
   ending?: 'retire' | 'replace'
+  obsoleteFailure?: 'error' | 'abort-error'
 }
 
 export const joinedDemandCases: ReadonlyArray<JoinedDemandCase> = [
@@ -413,6 +415,20 @@ export const joinedDemandCases: ReadonlyArray<JoinedDemandCase> = [
   { held: true, marker: false, ending: 'retire' },
   { held: true, marker: true, ending: 'replace' },
   { held: true, marker: false, ending: 'replace' },
+  { held: true, marker: true, ending: 'replace', obsoleteFailure: 'error' },
+  { held: true, marker: false, ending: 'replace', obsoleteFailure: 'error' },
+  {
+    held: true,
+    marker: true,
+    ending: 'replace',
+    obsoleteFailure: 'abort-error',
+  },
+  {
+    held: true,
+    marker: false,
+    ending: 'replace',
+    obsoleteFailure: 'abort-error',
+  },
 ]
 
 export type JoinedDemandHistory = {
@@ -422,9 +438,14 @@ export type JoinedDemandHistory = {
   scenario: JoinedDemandCase
 }
 
-export function joinedDemandState({ held, marker, ending }: JoinedDemandCase) {
+export function joinedDemandState({
+  held,
+  marker,
+  ending,
+  obsoleteFailure,
+}: JoinedDemandCase) {
   if (ending === 'replace')
-    return `replaced joined demand with ${marker ? 'a marker' : 'an empty answer'}`
+    return `replaced joined demand with ${marker ? 'a marker' : 'an empty answer'}${obsoleteFailure ? ` and obsolete ${obsoleteFailure}` : ''}`
   if (ending === 'retire')
     return `retired joined demand with ${marker ? 'a marker' : 'an empty answer'}`
   return `${held ? 'held' : 'settled'} joined demand with ${marker ? 'a marker' : 'an empty answer'}`
@@ -446,7 +467,7 @@ export function modelJoinedDemand({
   id,
   limit,
   payload,
-  scenario: { held, marker, ending },
+  scenario: { held, marker, ending, obsoleteFailure },
 }: JoinedDemandHistory) {
   const prior = [{ id, label: 0 }]
   const final =
@@ -491,6 +512,19 @@ export function modelJoinedDemand({
             checkpoint: 'replacement demand waits',
             value: { verdict: 'pending', limit: 1, rows: prior },
           },
+          ...(obsoleteFailure
+            ? [
+                {
+                  checkpoint: 'obsolete demand rejects while replacement waits',
+                  value: {
+                    obsoleteAborted: true,
+                    rejectionDelivered: true,
+                    replacementLive: true,
+                    window: { verdict: 'pending', limit: 1, rows: prior },
+                  },
+                },
+              ]
+            : []),
           {
             checkpoint: 'joined demand replaced',
             value: {
@@ -551,10 +585,24 @@ export function reachedJoinedDemand(
         replacementRequested?: boolean
       }
     | undefined
+  const failed = trace.find(
+    ({ checkpoint }) =>
+      checkpoint === 'obsolete demand rejects while replacement waits',
+  )?.value as
+    | {
+        obsoleteAborted?: boolean
+        rejectionDelivered?: boolean
+        replacementLive?: boolean
+      }
+    | undefined
   return (!scenario.ending ||
     (retired?.signalAborted &&
       !retired.answerApplied &&
       (scenario.ending === 'retire' || retired.replacementRequested))) &&
+    (!scenario.obsoleteFailure ||
+      (failed?.obsoleteAborted &&
+        failed.rejectionDelivered &&
+        failed.replacementLive)) &&
     reach?.sameLease &&
     reach.payloadApplied &&
     reach.answerApplied === !scenario.held
@@ -572,7 +620,7 @@ export async function driveJoinedDemand(
     id,
     limit,
     payload,
-    scenario: { held, marker, ending },
+    scenario: { held, marker, ending, obsoleteFailure },
   }: JoinedDemandHistory,
   observe: (checkpoint: string, value: unknown) => void,
 ) {
@@ -600,11 +648,20 @@ export async function driveJoinedDemand(
   })
   const gate = createDeferred()
   const replacementGate = createDeferred()
+  const obsoleteError =
+    obsoleteFailure === 'abort-error'
+      ? new LoadSubsetOperationAbortedError()
+      : new Error('The obsolete joined acquisition rejected')
   let replacementRequested = false
   let stageAnswer = false
   let acquisitions = 0
   let signal: AbortSignal | undefined
-  const demand = { candidateRequested: false }
+  const replacementIsLive = (original: AbortSignal | undefined) =>
+    replacementRequested && signal !== original && signal?.aborted === false
+  const demand = {
+    candidateRequested: false,
+    obsoleteRejectionDelivered: false,
+  }
   let answerApplied = false
   const right = createCollection<{ id: number }>({
     getKey: (row) => row.id,
@@ -634,15 +691,21 @@ export async function driveJoinedDemand(
             demand.candidateRequested =
               matchesCandidate &&
               evaluateReferenceExpression(where, { id }) === false
-            return gate.promise.then(async () => {
-              if (options.signal?.aborted) return
-              if (marker && matchesCandidate) {
-                begin()
-                write({ type: 'insert', value: { id: candidate.id } })
-                await commit()
-              }
-              answerApplied = true
-            })
+            return gate.promise.then(
+              async () => {
+                if (options.signal?.aborted) return
+                if (marker && matchesCandidate) {
+                  begin()
+                  write({ type: 'insert', value: { id: candidate.id } })
+                  await commit()
+                }
+                answerApplied = true
+              },
+              (error: unknown) => {
+                demand.obsoleteRejectionDelivered = error === obsoleteError
+                throw error
+              },
+            )
           },
         }
       },
@@ -718,6 +781,16 @@ export async function driveJoinedDemand(
       )
       await nextTask()
       observe('replacement demand waits', read())
+      if (obsoleteFailure) {
+        gate.reject(obsoleteError)
+        await nextTask()
+        observe('obsolete demand rejects while replacement waits', {
+          obsoleteAborted: originalSignal?.aborted === true,
+          rejectionDelivered: demand.obsoleteRejectionDelivered,
+          replacementLive: replacementIsLive(originalSignal),
+          window: read(),
+        })
+      }
       replacementGate.resolve()
       await nextTask()
       observe('joined demand replaced', {

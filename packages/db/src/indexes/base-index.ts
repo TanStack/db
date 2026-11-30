@@ -183,7 +183,9 @@ export abstract class BaseIndex<
   public assertCanPreparePublication(): void {
     if (
       this.preparePublication === BaseIndex.prototype.preparePublication &&
-      this.forkForPublication === BaseIndex.prototype.forkForPublication
+      (this.forkForPublication === BaseIndex.prototype.forkForPublication ||
+        this.installPublicationDraft ===
+          BaseIndex.prototype.installPublicationDraft)
     )
       throw indexPreparationRequired()
   }
@@ -193,22 +195,14 @@ export abstract class BaseIndex<
   }
 
   protected copyForPublication(): this {
-    const ownsBoundMethod = Reflect.ownKeys(this).some(
-      (key) =>
-        key !== `compareFn` &&
-        typeof Object.getOwnPropertyDescriptor(this, key)?.value === `function`,
-    )
-    // Instance methods keep the receiver supplied by their constructor.
+    // Both bound methods and prototype methods using private fields need a
+    // receiver whose constructor ran.
     const Constructor = this.constructor as IndexConstructor<TKey>
-    const draft = (
-      ownsBoundMethod
-        ? new Constructor(
-            this.id,
-            this.expression,
-            this.name,
-            this.indexOptions,
-          )
-        : Object.assign(Object.create(Object.getPrototypeOf(this)), this)
+    const draft = new Constructor(
+      this.id,
+      this.expression,
+      this.name,
+      this.indexOptions,
     ) as this
     draft.mutationVersion = this.mutationVersion
     draft.compiledIndexEvaluator = this.compiledIndexEvaluator

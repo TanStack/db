@@ -10,12 +10,29 @@ import {
   whenSyncAccepted,
   withAcceptedReceipt,
 } from '../../src/sync-receipt.js'
+import { createTransaction } from '../../src/transactions.js'
 import { withOracleCleanup } from '../oracle-cleanup.js'
 import type { SyncAppliedReceipt, SyncConfig } from '../../src/types.js'
 import type { Observation } from '../oracle-property.js'
 
-export type RootLayoutDelivery =
-  'direct' | 'immediate wrapper' | 'delayed wrapper'
+type RootLayoutDelivery = 'direct' | 'immediate wrapper' | 'delayed wrapper'
+
+export type RootLayoutPlan =
+  | {
+      delivery: RootLayoutDelivery
+      held?: never
+    }
+  | {
+      delivery: 'immediate wrapper'
+      held: 'moved' | 'restored'
+    }
+
+type ReceiptState = {
+  accepted: boolean
+  application: 'pending' | 'fulfilled' | 'rejected'
+}
+
+const acceptedRootsWait = 'two accepted root layout offers await application'
 
 type SourceRow = {
   id: number
@@ -57,7 +74,7 @@ function layoutInput(value: number, pairs: number) {
 export function modelRootLayoutPublication(
   value: number,
   pairs: number,
-  delivery: RootLayoutDelivery,
+  { delivery, held }: RootLayoutPlan,
 ) {
   const { first, second, children, moved } = layoutInput(value, pairs)
   const snapshot = (parents: Array<SourceRow>, layoutRevision: number) => {
@@ -79,16 +96,34 @@ export function modelRootLayoutPublication(
   }
   const before = snapshot([first, second], 0)
   const after = snapshot([moved, second], 1)
-  const held = { snapshot: before, callbacks: [] }
+  const prior = { snapshot: before, callbacks: [] }
   const published = {
     snapshot: after,
     callbacks: [{ changes: [], snapshot: after }],
   }
+  if (held) {
+    // The two accepted offers change a value privately, then restore it.
+    // Compare the final order with the last published snapshot.
+    const receiptStates = (
+      application: 'pending' | 'fulfilled',
+    ): Array<ReceiptState> => [
+      { accepted: true, application },
+      { accepted: true, application },
+    ]
+    return {
+      'before root layout move': prior,
+      [acceptedRootsWait]: { ...prior, receipts: receiptStates('pending') },
+      'after root layout application': {
+        ...(held === 'moved' ? published : prior),
+        receipts: receiptStates('fulfilled'),
+      },
+    }
+  }
   return {
-    'before root layout move': held,
+    'before root layout move': prior,
     'at root layout core commit return': published,
     'after root layout source write':
-      delivery === 'delayed wrapper' ? held : published,
+      delivery === 'delayed wrapper' ? prior : published,
     'after root layout application': published,
   }
 }
@@ -101,7 +136,7 @@ export function modelRootLayoutPublication(
 export async function driveRootLayoutPublication(
   value: number,
   pairs: number,
-  delivery: RootLayoutDelivery,
+  { delivery, held }: RootLayoutPlan,
   observe: (cut: string, observation: unknown) => void,
 ): Promise<void> {
   const { first, second, children, moved } = layoutInput(value, pairs)
@@ -144,9 +179,44 @@ export async function driveRootLayoutPublication(
   let offered: SyncAppliedReceipt | undefined
   const readOffered = () => offered
   let forwardedLayoutIdentity = false
+  let recordingHeldReceipts = false
+  const heldReceipts: Array<ReceiptState> = []
+  const recordHeldReceipt = (receipt: SyncAppliedReceipt) => {
+    const current: ReceiptState = {
+      accepted: whenSyncAccepted(receipt) === true,
+      application: receipt === true ? 'fulfilled' : 'pending',
+    }
+    heldReceipts.push(current)
+    if (receipt !== true)
+      void receipt.then(
+        () => {
+          current.application = 'fulfilled'
+        },
+        () => {
+          current.application = 'rejected'
+        },
+      )
+  }
   const live = createCollection(
     delivery === 'direct'
-      ? options
+      ? {
+          ...options,
+          sync: {
+            ...options.sync,
+            sync(params) {
+              // Observe core's return without changing options, the signal,
+              // or the synchronous begin/write path.
+              return options.sync.sync({
+                ...params,
+                commit(signal) {
+                  const receipt = params.commit(signal)
+                  recordCoreReturn?.()
+                  return receipt
+                },
+              })
+            },
+          },
+        }
       : {
           ...options,
           sync: {
@@ -173,6 +243,7 @@ export async function driveRootLayoutPublication(
                   const forward = () => {
                     for (const operation of batch) operation()
                     const receipt = params.commit(signal)
+                    if (recordingHeldReceipts) recordHeldReceipt(receipt)
                     recordCoreReturn?.()
                     return receipt
                   }
@@ -195,6 +266,8 @@ export async function driveRootLayoutPublication(
         },
   )
   const observer = createLiveQueryObserver(live, { mode: 'wholesale' })
+  const persistence = createDeferred<void>()
+  let settlement: Promise<unknown> | undefined
   return withOracleCleanup(async () => {
     await live.preload()
     const facades = [live.get(1)?.children, live.get(2)?.children]
@@ -235,6 +308,53 @@ export async function driveRootLayoutPublication(
       callbacks: [...callbacks],
     })
     observe('before root layout move', publication())
+    if (held) {
+      // Leave a different local row's nonoptimistic mutation in persistence,
+      // so both source updates reach root acceptance without changing reads.
+      const transaction = createTransaction({
+        autoCommit: false,
+        mutationFn: () => persistence.promise,
+      })
+      transaction.mutate(() =>
+        live.update(second.id, { optimistic: false }, (row) => {
+          row.value = -1
+        }),
+      )
+      settlement = transaction.commit()
+      recordingHeldReceipts = true
+      const firstOffer = {
+        ...(held === 'restored' ? moved : first),
+        value: value + 2,
+      }
+      const finalOffer = held === 'restored' ? first : moved
+      const update = (row: SourceRow) => {
+        writer.begin()
+        writer.write({ type: 'update', value: row })
+        writer.commit()
+        const applied = source.base.get(row.id)
+        return applied?.value === row.value && applied.rank === row.rank
+      }
+      const authoredPrefix = update(firstOffer)
+      const authoredFinal = update(finalOffer)
+      const receipts = () => heldReceipts.map((state) => ({ ...state }))
+      observe(
+        'root layout history entered',
+        transaction.state === 'persisting' &&
+          authoredPrefix &&
+          authoredFinal &&
+          facades[0] !== facades[1] &&
+          facades.every((facade) => facade?.size === 1),
+      )
+      observe(acceptedRootsWait, { ...publication(), receipts: receipts() })
+      persistence.resolve()
+      await settlement
+      await Promise.resolve()
+      observe('after root layout application', {
+        ...publication(),
+        receipts: receipts(),
+      })
+      return
+    }
     recordCoreReturn = () =>
       observe('at root layout core commit return', publication())
     if (delivery === 'delayed wrapper') gate = createDeferred<void>()
@@ -243,7 +363,6 @@ export async function driveRootLayoutPublication(
     writer.begin()
     writer.write({ type: 'update', value: moved })
     writer.commit()
-    if (delivery === 'direct') recordCoreReturn()
     observe('after root layout source write', publication())
     observe(
       'root layout history entered',
@@ -260,15 +379,35 @@ export async function driveRootLayoutPublication(
         forwardedLayoutIdentity,
       )
     observe('after root layout application', publication())
-  }, [() => observer.dispose(), () => live.cleanup(), () => source.cleanup()])
+  }, [
+    () => {
+      persistence.resolve()
+      return settlement
+    },
+    () => observer.dispose(),
+    () => live.cleanup(),
+    () => source.cleanup(),
+  ])
 }
 
 export function reachedRootLayoutPublication(
-  delivery: RootLayoutDelivery,
+  { delivery, held }: RootLayoutPlan,
   trace: ReadonlyArray<Observation>,
 ) {
   const observed = (cut: string) =>
     trace.some(({ checkpoint, value }) => checkpoint === cut && value === true)
+  if (held) {
+    const pending = trace.find(
+      ({ checkpoint }) => checkpoint === acceptedRootsWait,
+    )?.value as { receipts?: Array<ReceiptState> } | undefined
+    return (
+      observed('root layout history entered') &&
+      pending?.receipts?.length === 2 &&
+      pending.receipts.every(
+        ({ accepted, application }) => accepted && application === 'pending',
+      )
+    )
+  }
   return (
     observed('root layout history entered') &&
     (delivery === 'direct' ||

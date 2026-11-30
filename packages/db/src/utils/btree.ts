@@ -27,11 +27,12 @@
  * Mutable B+ tree used by BTreeIndex for sorted value buckets. Keys use the
  * supplied comparator, which must return a number that is not NaN; BTreeIndex
  * checks every comparator result. Point operations cost O(log size).
- * Tree versions share nodes until either version writes to them.
+ * Forks between point writes share nodes until either version writes to them.
  * @author David Piepgrass
  */
 export class BTree<K = any, V = any> {
   private _root: BNode<K, V> = new BNode<K, V>()
+  private writeDepth = 0
   _size = 0
   _maxNodeSize: number
 
@@ -60,8 +61,14 @@ export class BTree<K = any, V = any> {
   /** Fork the tree structure. Both versions retain their existing payload references. */
   fork(): BTree<K, V> {
     const draft = new BTree(this._compare, this._maxNodeSize)
-    this._root.shared = true
-    draft._root = this._root
+    if (this.writeDepth) {
+      // A comparison can fork after the point write has selected editable
+      // nodes. Those nodes must stay private to that in-progress write.
+      draft._root = this._root.snapshot()
+    } else {
+      this._root.shared = true
+      draft._root = this._root
+    }
     draft._size = this._size
     return draft
   }
@@ -95,12 +102,17 @@ export class BTree<K = any, V = any> {
    * @description Computational complexity: O(log size)
    */
   set(key: K, value: V): boolean {
-    this._root = this._root.editable()
-    const result = this._root.set(key, value, this)
-    if (result === true || result === false) return result
-    // Root node has split, so create a new root node.
-    this._root = new BNodeInternal<K, V>([this._root, result])
-    return true
+    this.writeDepth++
+    try {
+      this._root = this._root.editable()
+      const result = this._root.set(key, value, this)
+      if (result === true || result === false) return result
+      // Root node has split, so create a new root node.
+      this._root = new BNodeInternal<K, V>([this._root, result])
+      return true
+    } finally {
+      this.writeDepth--
+    }
   }
 
   /**
@@ -109,17 +121,22 @@ export class BTree<K = any, V = any> {
    * @description Computational complexity: O(log size)
    */
   delete(key: K): boolean {
-    const size = this._size
-    let root = (this._root = this._root.editable())
-    root.forRange(key, key, true, true, this)
-    // Collapse roots left with at most one child by the deletion.
-    while (root.keys.length <= 1 && !root.isLeaf) {
-      this._root = root =
-        root.keys.length === 0
-          ? new BNode<K, V>()
-          : (root as any as BNodeInternal<K, V>).children[0]!
+    this.writeDepth++
+    try {
+      const size = this._size
+      let root = (this._root = this._root.editable())
+      root.forRange(key, key, true, true, this)
+      // Collapse roots left with at most one child by the deletion.
+      while (root.keys.length <= 1 && !root.isLeaf) {
+        this._root = root =
+          root.keys.length === 0
+            ? new BNode<K, V>()
+            : (root as any as BNodeInternal<K, V>).children[0]!
+      }
+      return this._size !== size
+    } finally {
+      this.writeDepth--
     }
-    return this._size !== size
   }
 
   /** Gets the lowest key in the tree. Complexity: O(log size) */
@@ -190,6 +207,10 @@ class BNode<K, V> {
     return this.shared
       ? new BNode(this.keys.slice(), this.values.slice())
       : this
+  }
+
+  snapshot(): BNode<K, V> {
+    return new BNode(this.keys.slice(), this.values.slice())
   }
 
   // /////////////////////////////////////////////////////////////////////////
@@ -363,6 +384,13 @@ class BNodeInternal<K, V> extends BNode<K, V> {
     if (!this.shared) return this
     for (const child of this.children) child.shared = true
     return new BNodeInternal(this.children.slice(), this.keys.slice())
+  }
+
+  override snapshot(): BNodeInternal<K, V> {
+    return new BNodeInternal(
+      this.children.map((child) => child.snapshot()),
+      this.keys.slice(),
+    )
   }
 
   minKey() {

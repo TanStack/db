@@ -403,6 +403,37 @@ export class CollectionIndexesManager<
     for (const index of this.indexes.values()) this.writeIndex(index, changes)
   }
 
+  /** Keep successful built-in writes private until the whole sync batch can install. */
+  public applySyncIndexes(changes: Array<ChangeMessage<TOutput, TKey>>): void {
+    if (this.indexes.size === 0) return
+    if (this.indexes.size === 1 && changes.length === 1) {
+      this.updateIndexes(changes)
+      return
+    }
+
+    const plans: PreparedIndexUpdates<TKey>[`plans`] = new Map()
+    const legacy: Array<BaseIndex<TKey>> = []
+    for (const index of [...this.indexes.values()]) {
+      if (builtInIndexResolverNames.has(index.constructor))
+        plans.set(index, this.prepareIndexWrite(index, changes))
+      else legacy.push(index)
+    }
+    for (const index of legacy)
+      if (this.indexes.get(index.id) === index) this.writeIndex(index, changes)
+
+    // A comparator or a legacy index can write to another retained index.
+    // Refresh only the plans whose installed inputs changed.
+    while ([...plans.values()].some((plan) => !plan.isCurrent())) {
+      for (const [index, plan] of plans) {
+        if (this.indexes.get(index.id) !== index) plans.delete(index)
+        else if (!plan.isCurrent())
+          plans.set(index, this.prepareIndexWrite(index, changes))
+      }
+    }
+    for (const [index, plan] of plans)
+      if (this.indexes.get(index.id) === index) plan.install()
+  }
+
   /** Prepare index changes while reads still use the installed index. */
   public prepareUpdates(
     changes: Array<ChangeMessage<TOutput, TKey>>,
@@ -413,11 +444,7 @@ export class CollectionIndexesManager<
       const prior = previous?.plans.get(index)
       plans.set(
         index,
-        prior?.isCurrent()
-          ? prior
-          : index.preparePublication((draft) =>
-              this.writeIndex(draft, changes),
-            ),
+        prior?.isCurrent() ? prior : this.prepareIndexWrite(index, changes),
       )
     }
     return {
@@ -432,6 +459,13 @@ export class CollectionIndexesManager<
         for (const plan of plans.values()) plan.install()
       },
     }
+  }
+
+  private prepareIndexWrite(
+    index: BaseIndex<TKey>,
+    changes: Array<ChangeMessage<TOutput, TKey>>,
+  ) {
+    return index.preparePublication((draft) => this.writeIndex(draft, changes))
   }
 
   private writeIndex(

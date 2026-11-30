@@ -374,7 +374,11 @@ export class BucketFacadeAdapter {
       },
       rollback: () => {
         this.stagedHold = undefined
-        publication.rollback()
+        try {
+          publication.rollback()
+        } finally {
+          if (this.held === hold) this.updateEligibility(hold.changes)
+        }
       },
     }
   }
@@ -448,7 +452,7 @@ export class BucketFacadeAdapter {
       for (const close of closeCrashDeferrals) close()
       runAllCallbacks(crashNotifications)
     }
-    const abort = () =>
+    const abort = () => {
       runAllCallbacks([
         ...staged.map(
           ({ write }) =>
@@ -460,6 +464,8 @@ export class BucketFacadeAdapter {
         },
         notifyCrashes,
       ])
+      return this.cleanedUp
+    }
     const refreshWrite = ({ entry, write }: (typeof staged)[number]) => {
       try {
         return write.refresh()
@@ -473,7 +479,11 @@ export class BucketFacadeAdapter {
       do {
         if (!staged.every(refreshWrite)) return false
       } while (!staged.every(({ write }) => write.isCurrent()))
-      return true
+      // A later index can commit an already-authored mutation on an earlier
+      // facade without changing that facade's prepared rows or indexes.
+      return staged.every(
+        ({ entry }) => !entry.collection._state.willDeferSyncApplication(),
+      )
     }
 
     // Compilations are child-first, so nested facade references resolve before
@@ -626,7 +636,7 @@ export class BucketFacadeAdapter {
           notifyCrashes()
           return
         }
-        abort()
+        if (abort()) return
         // The flush runs inside the graph run, so no graph output can reach
         // the adapter before its rollback. Restoring the consumed deltas over
         // new ones would lose them, so keep the new ones and fail instead.
@@ -745,17 +755,20 @@ export class BucketFacadeAdapter {
         }),
       )
     } finally {
-      // Adopt the snapshot's isolated maps after attempting every facade.
-      this.entries.clear()
-      for (const [edgeId, byBucket] of snapshot.entries)
-        this.entries.set(edgeId, byBucket)
-      this.activeBuckets.clear()
-      for (const [edgeId, buckets] of snapshot.activeBuckets)
-        this.activeBuckets.set(edgeId, buckets)
-      this.resolvedValues = new WeakMap()
+      // An index can end the sync run during a restoring write. Cleanup
+      // already released its facades, so only a live adapter adopts the maps.
+      if (!this.cleanedUp) {
+        this.entries.clear()
+        for (const [edgeId, byBucket] of snapshot.entries)
+          this.entries.set(edgeId, byBucket)
+        this.activeBuckets.clear()
+        for (const [edgeId, buckets] of snapshot.activeBuckets)
+          this.activeBuckets.set(edgeId, buckets)
+        this.resolvedValues = new WeakMap()
 
-      for (const entry of currentEntries) {
-        if (!previousEntries.has(entry)) void entry.dispose()
+        for (const entry of currentEntries) {
+          if (!previousEntries.has(entry)) void entry.dispose()
+        }
       }
     }
   }

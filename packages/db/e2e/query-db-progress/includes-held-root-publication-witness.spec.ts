@@ -79,8 +79,17 @@ for (const [index, scenario] of heldRootFacadeCases.entries()) {
     seed: 20261124 + index,
     numRuns: privatePreparationCases.includes(scenario) ? 5 : 1,
   })
-  for (const [sample, base] of samples.entries()) {
-    const suffix = samples.length > 1 ? ` (history ${sample + 1})` : ''
+  const plans = samples.map((base, sample) => ({
+    base,
+    suffix: samples.length > 1 ? ` (history ${sample + 1})` : '',
+  }))
+  if (scenario.churn)
+    for (const pairs of [1, 15])
+      plans.push({
+        base: { ...samples[0]!, pairs },
+        suffix: ` (${pairs} ${pairs === 1 ? 'pair' : 'pairs'})`,
+      })
+  for (const { base, suffix } of plans) {
     test(`${scenario.name}${suffix}`, async ({ page }) => {
       const history = { ...base, scenario }
       const trace = await receive(page, 'facade', history)

@@ -160,7 +160,7 @@ oracleProperty({
   law: {
     statement: joinedDemandLaw,
     authority: `query/live/ARCHITECTURE.md, Atomic window publication.`,
-    limits: `A ready ordered anti-join over one eager root and one indexed on-demand source. A root payload-only update preserves the key and rank. One joined answer applies before the move or remains held through the update. Every root that requires the answer can leave while the move is waiting. A replacement key can start a new acquisition before the obsolete answer arrives.`,
+    limits: `A ready ordered anti-join over one eager root and one indexed on-demand source. A root payload-only update preserves the key and rank. One joined answer applies before the move or remains held through the update. Every root that requires the answer can leave while the move is waiting. A replacement key can start a new acquisition before the obsolete answer arrives. A retired transport can reject before the replacement answers.`,
   },
   owns: [
     'src/query/live/collection-subscriber.ts#CollectionSubscriber.setDemand',
@@ -189,6 +189,28 @@ oracleProperty({
       history: { constructed: 'held joined demand with a marker' },
       corrupt: (trace) =>
         trace.filter(({ checkpoint }) => checkpoint !== 'joined demand'),
+    },
+    {
+      name: 'the obsolete failure rejects the move while the replacement waits',
+      law: joinedDemandLaw,
+      history: {
+        constructed: 'replaced joined demand with a marker and obsolete error',
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'obsolete demand rejects while replacement waits'
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  window: {
+                    ...(entry.value as { window: object }).window,
+                    verdict: 'rejected',
+                  },
+                },
+              }
+            : entry,
+        ),
     },
   ],
 })
@@ -339,6 +361,40 @@ oracleProperty({
   check: checkReplayRace,
   reached: reachedReplayRace,
   calibrations: [
+    {
+      name: 'a returned move promise fulfills while both replays are held',
+      law: replayRaceLaw,
+      history: { constructed: 'retire peer with successful replay' },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'captured replays still hold the move'
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), verdict: 'fulfilled' },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: 'the first deferred partial receipt sees the preceding window',
+      law: partialWindowLaw,
+      history: { constructed: 'deferred limit inherits the preceding offset' },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== 'partial window settlement') return entry
+          const cut = entry.value as { atReceiptSettlement: Array<unknown> }
+          return {
+            ...entry,
+            value: {
+              ...cut,
+              atReceiptSettlement: [
+                { window: { offset: 1, limit: 1 }, ids: [] },
+                cut.atReceiptSettlement[1],
+              ],
+            },
+          }
+        }),
+    },
     {
       name: 'a generated partial request reaches no admission checkpoint',
       law: partialWindowLaw,

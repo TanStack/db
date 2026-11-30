@@ -1976,7 +1976,7 @@ export class CollectionStateManager<
       let indexFailure: { error: unknown } | undefined
       try {
         if (prepared) prepared.installIndexes()
-        else if (events.length > 0) this.indexes.updateIndexes(events)
+        else if (events.length > 0) this.indexes.applySyncIndexes(events)
       } catch (error) {
         indexFailure = { error }
       }

@@ -184,6 +184,22 @@ export class Driver {
     return [...(held?.changes.activity.get(`children`)?.keys() ?? [])]
   }
 
+  heldRowKeys(): Array<[BucketKey, BucketRow[0]]> {
+    const { held } = this.adapter as unknown as {
+      held?: {
+        changes: {
+          rows: Map<string, Map<BucketKey, Map<string, { value: BucketRow }>>>
+        }
+      }
+    }
+    return [...(held?.changes.rows.get(`children`) ?? [])].flatMap(
+      ([bucket, rows]) =>
+        [...rows.values()].map<[BucketKey, BucketRow[0]]>(
+          ({ value: [key] }) => [bucket, key],
+        ),
+    )
+  }
+
   /** Send operations to the graph as the materialization graph would. */
   send(ops: ReadonlyArray<Op>): void {
     for (const op of ops) {

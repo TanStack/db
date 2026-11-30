@@ -260,8 +260,10 @@ Use nouns for state and verbs for transitions:
   provider does so.
 - A promise **settles**; it **fulfills** or **rejects**.
 - Core **accepts** a sync transaction at `commit()`. A wrapping sync accepts
-  it after its durable step. Accepted transactions apply in order unless a
-  required facade fails in preparation and crashes the root before application.
+  it after its durable step. Accepted transactions apply in order. If a
+  required facade fails during preparation or a root index update fails,
+  the root crashes and the affected applied receipts reject with the original
+  cause. A fulfilled applied receipt confirms public visibility.
 - A sync transaction **applies** when its writes and events become visible.
 - A replay or repair **publishes** one coherent public snapshot.
 - Cleanup start **invalidates** a sync run and **closes** restart admission.

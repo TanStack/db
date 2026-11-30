@@ -116,4 +116,56 @@ oracleProperty({
   reached: reachedReplayVerdict,
   driver: nodeQueuedAnswerReplayVerdictReceiver(),
   check: checkReplayVerdict,
+  calibrations: [
+    {
+      name: 'the supposed completed sibling never acquired',
+      law: 'active window demand failure',
+      history: {
+        constructed:
+          'a new demand fails after a retained replay failure with a completed sibling replay',
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'demand enters paused graph'
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  siblingAcquired: false,
+                  siblingReplayVerdict: 'missing',
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: 'a callback sees the failed row between unchanged checkpoints',
+      law: 'active window demand failure',
+      history: {
+        constructed:
+          'a new demand fails after a retained replay failure with a held sibling replay',
+      },
+      corrupt: (trace) =>
+        trace.flatMap((entry) => {
+          if (entry.checkpoint !== 'before applying the accepted root')
+            return [entry]
+          const { rows } = entry.value as {
+            rows: Array<{ id: number; rank: number }>
+          }
+          const first = rows[0]!
+          const failed = { id: first.id + 1, rank: first.rank + 2 }
+          return [
+            {
+              checkpoint: 'root publication',
+              value: {
+                beforeRootRelease: true,
+                rows: [...rows, failed],
+                changeKeys: [failed.id],
+              },
+            },
+            entry,
+          ]
+        }),
+    },
+  ],
 })

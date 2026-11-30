@@ -6038,6 +6038,7 @@ async function runLazyHistory(
     picked: Array<(typeof loads)[number]>,
     succeeded: boolean,
   ) => {
+    let firstRequiredFailure: Error | undefined
     for (const { serial, deferred } of picked) {
       loads.splice(
         loads.findIndex((load) => load.serial === serial),
@@ -6052,14 +6053,18 @@ async function runLazyHistory(
         commitLoad(model, model.source, written)
       }
       const load = model.demand.pending.find((entry) => entry.serial === serial)
+      const gateBefore = model.gate
       if (load) settleDemandLoad(model, load, succeeded)
       if (succeeded) deferred.resolve()
       else {
         const cause = new Error(`child load ${++failures} failed`)
         causes.set(serial, cause)
+        if (gateBefore === `loading` && model.gate === `error`)
+          firstRequiredFailure = cause
         deferred.reject(cause)
       }
     }
+    return firstRequiredFailure
   }
   let watcher: ReturnType<typeof watchDirectly> | undefined
   let watch: ReturnType<typeof watchRequestErrorAnnouncements> | undefined
@@ -6162,7 +6167,10 @@ async function runLazyHistory(
       )
       reloadInLoad = deferredStart === `reload-in-first-load`
     }
-    void query.preload().catch(() => undefined)
+    const preload: { rejection?: { cause: unknown } } = {}
+    void query.preload().catch((cause: unknown) => {
+      preload.rejection = { cause }
+    })
     await flushPromises()
     if (deferredStart) {
       // The query's preload is independent demand, which releases a deferred
@@ -6263,26 +6271,22 @@ async function runLazyHistory(
         // The initial query owns its failed demand. A rejection for that
         // provider error must reach the query, without escaping to the host.
         if (firstLazyFailure) {
-          const serials = loads.map(({ serial }) => serial)
-          const runner = process
-            .listeners(`unhandledRejection`)
-            .find(
-              (listener) => listener.name === `vitestUnhandledRejectionHandler`,
-            )
           const unhandled: Array<unknown> = []
-          const onUnhandled = (error: unknown, promise: Promise<unknown>) => {
-            if (serials.some((serial) => causes.get(serial) === error))
-              unhandled.push(error)
-            else runner?.(error, promise)
+          const onUnhandled = (error: unknown) => {
+            unhandled.push(error)
           }
-          if (runner) process.off(`unhandledRejection`, runner)
           process.on(`unhandledRejection`, onUnhandled)
           try {
-            settle([...loads], false)
+            const cause = settle([...loads], false)
             await flushPromises()
+            if (cause) {
+              oracleAssertion(
+                `first lazy failure rejects the preload caller`,
+                () => expect(preload.rejection?.cause).toBe(cause),
+              )
+            }
           } finally {
             process.off(`unhandledRejection`, onUnhandled)
-            if (runner) process.on(`unhandledRejection`, runner)
           }
           oracleAssertion(`first lazy failure has no unhandled rejection`, () =>
             expect(unhandled).toEqual([]),

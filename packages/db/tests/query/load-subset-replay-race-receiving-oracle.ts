@@ -211,6 +211,13 @@ export const replayRaceHasFailure = (history: ReplayRaceHistory) =>
 function modelPartialWindow(history: ReplayRaceHistory) {
   const offset = explicitOverride(history) ? 2 : 0
   const limit = history.limit
+  const final = {
+    window: { offset, limit },
+    ids: Array.from(
+      { length: limit },
+      (_, index) => history.id + offset + index,
+    ),
+  }
   return [
     {
       checkpoint: 'partial window admission',
@@ -227,11 +234,13 @@ function modelPartialWindow(history: ReplayRaceHistory) {
       checkpoint: 'partial window settlement',
       value: {
         verdicts: ['fulfilled', 'fulfilled'],
-        window: { offset, limit },
-        ids: Array.from(
-          { length: limit },
-          (_, index) => history.id + offset + index,
-        ),
+        atReceiptSettlement: [
+          deferredPartial(history)
+            ? final
+            : { window: { offset: 0, limit: 1 }, ids: [history.id] },
+          final,
+        ],
+        ...final,
       },
     },
   ]
@@ -289,6 +298,10 @@ export function modelReplayRace(history: ReplayRaceHistory) {
         liveSignals: true,
         limit: 1,
       },
+    },
+    {
+      checkpoint: 'captured replays still hold the move',
+      value: { verdict: 'pending', limit: 1, rows: [history.id] },
     },
     ...(late
       ? [
@@ -684,23 +697,33 @@ type WindowRead = {
 }
 type Observe = (checkpoint: string, value: unknown) => void
 
-function watchWindow(move: true | Promise<void>) {
+function watchWindow(
+  move: true | Promise<void>,
+  readPublication?: () => unknown,
+) {
   let verdict: 'pending' | 'fulfilled' | 'rejected' =
     move === true ? 'fulfilled' : 'pending'
   let failure: unknown
+  let publication = move === true ? readPublication?.() : undefined
   const done =
     move === true
       ? undefined
       : move.then(
           () => {
             verdict = 'fulfilled'
+            publication = readPublication?.()
           },
           (error: unknown) => {
             verdict = 'rejected'
             failure = error
           },
         )
-  return { verdict: () => verdict, failure: () => failure, done }
+  return {
+    verdict: () => verdict,
+    failure: () => failure,
+    publication: () => publication,
+    done,
+  }
 }
 
 // Keep the provider's replay and its acquisition live while both partial
@@ -717,10 +740,15 @@ async function drivePartialWindow(
   await nextTask()
   const replay = provider.subscription?.pendingTruncateReplacement
   const load = provider.acquisitions.at(-1)
+  const readPublication = () => ({
+    window: live.utils.getWindow(),
+    ids: live.toArray.map(({ id }) => id),
+  })
   const first = watchWindow(
     live.utils.setWindow(
       limitFirst(history) ? { limit: history.limit } : { offset: 0 },
     ),
+    readPublication,
   )
   if (!deferred) await first.done
   const priorWindow = live.utils.getWindow()
@@ -733,6 +761,7 @@ async function drivePartialWindow(
           ? { offset: 0 }
           : { limit: history.limit },
     ),
+    readPublication,
   )
   observe('partial window admission', {
     replayHeld:
@@ -748,8 +777,8 @@ async function drivePartialWindow(
   await nextTask()
   observe('partial window settlement', {
     verdicts: [first.verdict(), second.verdict()],
-    window: live.utils.getWindow(),
-    ids: live.toArray.map(({ id }) => id),
+    atReceiptSettlement: [first.publication(), second.publication()],
+    ...readPublication(),
   })
 }
 
@@ -972,6 +1001,12 @@ export async function driveReplayRace(
         (late || providerLoad?.signal?.aborted === false),
       limit: live.utils.getWindow()?.limit,
     } satisfies Capture)
+    await nextTask()
+    observe('captured replays still hold the move', {
+      verdict: receipt.verdict,
+      limit: live.utils.getWindow()?.limit,
+      rows: live.toArray.map((row) => row.id),
+    })
     if (late) {
       provider.truncate(true)
       await nextTask()

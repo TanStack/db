@@ -8,6 +8,7 @@ import {
   include,
   liveQueryCollectionOptions,
 } from '../../src/query/index.js'
+import { BucketFacadeAdapter } from '../../src/query/live/bucket-facade-adapter.js'
 import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
 import {
   whenSyncAccepted,
@@ -47,7 +48,7 @@ import {
 } from './includes-graph-preparation-oracle.js'
 import type { FacadePersistencePlan } from './includes-facade-persistence-oracle.js'
 import type { QueuedRootMembership } from './includes-queued-root-membership-oracle.js'
-import type { RootLayoutDelivery } from './includes-root-layout-publication-oracle.js'
+import type { RootLayoutPlan } from './includes-root-layout-publication-oracle.js'
 import type { FacadeWrapperCopyPlan } from './includes-wrapper-copy-oracle.js'
 import type { Collection } from '../../src/collection/index.js'
 import type { SyncAppliedReceipt, SyncConfig } from '../../src/types.js'
@@ -192,7 +193,7 @@ type FacadeCase = {
     | { index: `facade` | `root`; throws: boolean }
   persistence?: FacadePersistencePlan
   wrapperCopy?: FacadeWrapperCopyPlan
-  rootLayout?: RootLayoutDelivery
+  rootLayout?: RootLayoutPlan
   queuedMembership?: QueuedRootMembership
   graphPreparation?: GraphPreparationCase
 }
@@ -543,12 +544,20 @@ export const heldRootFacadeCases: ReadonlyArray<FacadeCase> = [
   wrapperAbortedPublicationCase,
   ...wrapperPreparationAbortCases,
   ...(['direct', 'immediate wrapper', 'delayed wrapper'] as const).map(
-    (rootLayout) => ({
-      name: `root layout notification through ${rootLayout} delivery`,
+    (delivery) => ({
+      name: `root layout notification through ${delivery} delivery`,
       hold: false,
-      rootLayout,
+      rootLayout: { delivery },
     }),
   ),
+  ...(['moved', 'restored'] as const).map((held) => ({
+    name:
+      held === 'moved'
+        ? 'two held root offers restore values at a new position'
+        : 'two held root offers restore values and positions',
+    hold: true,
+    rootLayout: { delivery: 'immediate wrapper' as const, held },
+  })),
 ]
 
 export const heldRootFacadeArbitrary = () =>
@@ -1122,6 +1131,7 @@ export function expectedHeldRootFacade({
       ...(routeChurn ? { [`private route writes`]: pairs * 2 } : {}),
       suffixError: null,
       ...(delayAcceptance ? { [`before forwarding`]: [optimistic, 0] } : {}),
+      ...(churn ? { [`held facade output`]: { keys: [2], facades: 1 } } : {}),
       last: hold ? optimistic : final,
       accepted: final[0],
       heldBatches: hold
@@ -1173,6 +1183,43 @@ type Row = {
   value: number
 }
 type Output = { id: number; value: number; local?: number }
+
+// Inspect retained facade rows and entries before application. The adapter
+// could otherwise keep canceled deltas throughout the hold and drop them at
+// release without reading their keys.
+function readHeldFacadeOutput(adapter: BucketFacadeAdapter) {
+  type FacadeRows = ReadonlyMap<
+    string,
+    ReadonlyMap<
+      string,
+      ReadonlyMap<
+        string,
+        { value: readonly [string | number, ...Array<unknown>] }
+      >
+    >
+  >
+  type FacadeEntries = ReadonlyMap<string, ReadonlyMap<string, unknown>>
+  const { held, pending, entries, retiredEntries } = adapter as unknown as {
+    held?: { changes: { rows: FacadeRows } }
+    pending: { rows: FacadeRows }
+    entries: FacadeEntries
+    retiredEntries: FacadeEntries
+  }
+  if (!held) return null
+  const keys = [
+    ...held.changes.rows.values(),
+    ...pending.rows.values(),
+  ].flatMap((edge) =>
+    [...edge.values()].flatMap((bucket) =>
+      [...bucket.values()].map(({ value }) => value[0]),
+    ),
+  )
+  const facades = [...entries.values(), ...retiredEntries.values()].reduce(
+    (count, edge) => count + edge.size,
+    0,
+  )
+  return { keys, facades }
+}
 
 // The browser and Node receivers drive the same public configured Collection.
 // The buffering wrapper stages begin/write just as a durable wrapper can do.
@@ -2095,6 +2142,14 @@ export async function driveHeldRootFacade(
     let transientWrites = 0
     let stopMeasuring = () => {}
     if (churn) {
+      let heldAdapter: BucketFacadeAdapter | undefined
+      const originalHasPendingChanges =
+        BucketFacadeAdapter.prototype.hasPendingChanges
+      BucketFacadeAdapter.prototype.hasPendingChanges = function () {
+        if ((this as unknown as { parentId: string }).parentId === live.id)
+          heldAdapter = this
+        return originalHasPendingChanges.call(this)
+      }
       const originalGetKey = facade.getKeyFromItem
       facade.getKeyFromItem = function (item) {
         const key = originalGetKey.call(this, item)
@@ -2104,29 +2159,38 @@ export async function driveHeldRootFacade(
       stopMeasuring = () => {
         facade.getKeyFromItem = originalGetKey
       }
-      for (let i = 0; i < pairs; i++) {
-        const transient = { ...child, id: 1000 + i }
-        for (const type of [`insert`, `delete`] as const) {
-          const rootValue = value + Number(type === `insert`)
-          write([
-            { type, value: transient },
-            ...(churn === `root offers`
-              ? [
-                  {
-                    type: `update` as const,
-                    value: { ...parent, value: rootValue },
-                  },
-                ]
-              : []),
-          ])
-          if (
-            source.has(transient.id) === (type === `insert`) &&
-            (churn !== `root offers` ||
-              live._state.getAcceptedSyncedRow(1)?.value === rootValue)
-          )
-            transientWrites++
+      try {
+        for (let i = 0; i < pairs; i++) {
+          const transient = { ...child, id: 1000 + i }
+          for (const type of [`insert`, `delete`] as const) {
+            const rootValue = value + Number(type === `insert`)
+            write([
+              { type, value: transient },
+              ...(churn === `root offers`
+                ? [
+                    {
+                      type: `update` as const,
+                      value: { ...parent, value: rootValue },
+                    },
+                  ]
+                : []),
+            ])
+            if (
+              source.has(transient.id) === (type === `insert`) &&
+              (churn !== `root offers` ||
+                live._state.getAcceptedSyncedRow(1)?.value === rootValue)
+            )
+              transientWrites++
+          }
         }
+      } finally {
+        BucketFacadeAdapter.prototype.hasPendingChanges =
+          originalHasPendingChanges
       }
+      observe(
+        `held facade output`,
+        heldAdapter ? readHeldFacadeOutput(heldAdapter) : null,
+      )
     }
     const releaseStart = transientKeys.length
     observe(`transient writes`, transientWrites)
@@ -2433,11 +2497,22 @@ export function reachedHeldRootFacade(
   trace: ReadonlyArray<Observation>,
 ) {
   if (scenario.graphPreparation) {
+    if (
+      scenario.graphPreparation ===
+        `complete graph snapshot waits for root persistence` ||
+      scenario.graphPreparation ===
+        `complete graph snapshot waits while a peer optimistic edit rolls back`
+    ) {
+      const held = at(trace, `graph snapshot waits`) as
+        { receipt?: ReadonlyArray<string> } | undefined
+      return held?.receipt?.[0] === `fulfilled` && held.receipt[1] === `pending`
+        ? [scenario.name]
+        : []
+    }
     const reads = at(trace, `comparison-time graph reads`)
     return (Array.isArray(reads) && reads.length > 0) ||
       at(trace, `first graph preparation read`) ||
-      at(trace, `custom index registration`) ||
-      at(trace, `graph snapshot waits`)
+      at(trace, `custom index registration`)
       ? [scenario.name]
       : []
   }
@@ -2480,7 +2555,12 @@ export function reachedHeldRootFacade(
       return []
   }
   if (scenario.wrapper === `buffered` && !at(trace, `buffered begin`)) return []
-  if (scenario.churn && at(trace, `transient writes`) !== pairs * 2) return []
+  if (
+    scenario.churn &&
+    (at(trace, `transient writes`) !== pairs * 2 ||
+      !at(trace, `held facade output`))
+  )
+    return []
   if (scenario.routeChurn && at(trace, `private route writes`) !== pairs * 2)
     return []
   if (

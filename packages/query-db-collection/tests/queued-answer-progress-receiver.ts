@@ -73,6 +73,7 @@ export function observeQueuedAnswer(
       8000,
     )
     receiver.stop = receive(({ checkpoint, value }) => {
+      if (finished) return
       observe(checkpoint, value)
       switch (checkpoint) {
         case 'answer-enqueued':
@@ -89,6 +90,9 @@ export function observeQueuedAnswer(
               finish()
             }, 900)
           }
+          break
+        case 'final':
+          clearTimeout(afterAnswer)
           break
         case 'driver-error':
           finish(new Error(String(value)))

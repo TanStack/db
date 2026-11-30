@@ -1068,7 +1068,7 @@ describe(`bucket facade rollback`, () => {
     law: {
       statement: pointWorkLaw,
       authority: `ARCHITECTURE.md, Nested materialization and Coherent publication. Restoration changes only the keys the flush wrote.`,
-      limits: `One existing ordered facade, one changed value at a stable rank, with or without rollback. Work measures visits through ordered row iteration and projected row enumeration during the real flush.`,
+      limits: `One existing ordered facade, one changed value at a stable rank, with or without rollback. Work measures public-key iteration, row iteration, point reads and projected row enumeration during the real flush.`,
     },
     owns: [`src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.flush`],
     histories: {
@@ -1111,17 +1111,34 @@ describe(`bucket facade rollback`, () => {
           driver.adapter.flush().publish()
           const { collection } = driver.entry(bucket)!
           const state = collection._state
-          const entries = state.syncedData.entries
+          const { entries, keys, get, has } = state.syncedData
           const accepted = state.acceptedSyncedEntries
           const otherRowsRead = new Set<number>()
+          const record = (id: number) => {
+            if (id !== 1) otherRowsRead.add(id)
+          }
           function* counted(rows: Iterable<[number, Row]>) {
             for (const [id, row] of rows) {
-              if (id !== 1) otherRowsRead.add(id)
+              record(id)
               yield [id, row] as [number, Row]
             }
           }
           state.syncedData.entries = () =>
             counted(entries.call(state.syncedData))
+          state.syncedData.keys = function* () {
+            for (const id of keys.call(state.syncedData)) {
+              record(id)
+              yield id
+            }
+          }
+          state.syncedData.get = (id) => {
+            record(id)
+            return get.call(state.syncedData, id)
+          }
+          state.syncedData.has = (id) => {
+            record(id)
+            return has.call(state.syncedData, id)
+          }
           state.acceptedSyncedEntries = () => counted(accepted.call(state))
           try {
             driver.send([{ type: `update`, bucket, id: 1, v: value, rank: 0 }])
@@ -1130,6 +1147,9 @@ describe(`bucket facade rollback`, () => {
             else publication.publish()
           } finally {
             state.syncedData.entries = entries
+            state.syncedData.keys = keys
+            state.syncedData.get = get
+            state.syncedData.has = has
             state.acceptedSyncedEntries = accepted
           }
           observe(`point update ended`, outcome)
@@ -1164,22 +1184,53 @@ describe(`bucket facade rollback`, () => {
             { actual, expected },
           )
     },
+    calibrations: [
+      {
+        name: `the flush also visits an untouched key`,
+        law: pointWorkLaw,
+        history: { constructed: `rollback` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `point update work and base`
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as object), otherRowsRead: [0] },
+                }
+              : entry,
+          ),
+      },
+    ],
   })
 
-  // Cleanup ended the adapter's ownership before the active flush returned
-  // from a receiving Collection's index. A rollback cannot reacquire it.
+  // Cleanup ends the adapter's ownership from a receiving index, during
+  // either preparation or rollback. A rollback cannot reacquire it.
   const cleanupLaw = `A flush that meets owner cleanup cannot restore the retired facade entries.`
   const indexResults = [`returns`, `throws`] as const
+  const cleanupCuts = [`preparation`, `rollback`] as const
   type IndexCleanupHistory = {
+    cut: (typeof cleanupCuts)[number]
     result: (typeof indexResults)[number]
     value: number
   }
+  const cleanupState = ({ cut, result }: IndexCleanupHistory) =>
+    `${cut}: index ${result}` as const
+  const cleanupCases = cleanupCuts.flatMap((cut) =>
+    indexResults.map((result) => {
+      const build = (history: IndexCleanupHistory) => ({
+        ...history,
+        cut,
+        result,
+      })
+      const name = cleanupState({ cut, result, value: 1 })
+      return { name, enters: [name], build }
+    }),
+  )
   oracleProperty({
     id: `bucket-facade.cleanup-during-preparation`,
     law: {
       statement: cleanupLaw,
       authority: `ARCHITECTURE.md, Coherent publication, Nested materialization, and Cleanup, restart, and detached waiters.`,
-      limits: `Two active facades. The receiving index on one facade runs adapter cleanup while applying the accepted offer, then returns or throws. A later unpublished delta remains pending at cleanup. Ownership and pending work are measured at the adapter boundary.`,
+      limits: `Two active facades. A receiving index ends the adapter during preparation of an accepted offer or restoration of a standalone write. The callback then returns or throws. Ownership and pending work are measured at the adapter boundary.`,
     },
     owns: [
       `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.flush`,
@@ -1187,25 +1238,24 @@ describe(`bucket facade rollback`, () => {
     ],
     histories: {
       arbitrary: fc.record({
+        cut: fc.constantFrom(...cleanupCuts),
         result: fc.constantFrom(...indexResults),
         value: fc.integer({ min: 1, max: 12 }),
       }),
       fixedSeeds: [20261124],
       runs: 12,
-      states: indexResults,
-      constructed: indexResults.map((result) => ({
-        name: result,
-        enters: [result],
-        build: (history: IndexCleanupHistory) => ({ ...history, result }),
-      })),
+      states: cleanupCases.map(({ name }) => name),
+      constructed: cleanupCases,
     },
     model: () => ({
       owned: [],
       pending: false,
       statuses: [`cleaned-up`, `cleaned-up`],
     }),
-    driver: ({ result, value }, observe) => {
+    driver: (history, observe) => {
+      const { cut, result, value } = history
       const driver = new Driver()
+      const callbackFailure = new Error(`retired index callback`)
       return withCleanup(
         () => {
           const buckets = BUCKETS.slice(0, 2)
@@ -1222,26 +1272,41 @@ describe(`bucket facade rollback`, () => {
           class CleanupIndex extends BTreeIndex<number> {
             override update(key: number, previous: Row, next: Row) {
               super.update(key, previous, next)
-              if (next.v !== value) return
+              if (
+                cut === `preparation`
+                  ? next.v !== value
+                  : previous.v !== value || next.v !== 0
+              )
+                return
               driver.adapter.cleanup()
-              observe(`index ends the adapter run`, result)
-              if (result === `throws`) throw new Error(`retired index callback`)
+              observe(`index ends the adapter run`, cleanupState(history))
+              if (result === `throws`) throw callbackFailure
             }
           }
           facades[0]!.createIndex((row) => row.v, { indexType: CleanupIndex })
           driver.send([
             { type: `update`, bucket: BUCKETS[0], id: 1, v: value, rank: 0 },
           ])
-          const apply = driver.adapter
-            .offerPendingChanges()
-            .stage(true, () => {})
-          apply.accept()
-          driver.send([
-            { type: `update`, bucket: BUCKETS[1], id: 1, v: value, rank: 0 },
-          ])
-          const publication = apply()
-          publication?.install()
-          publication?.publish()
+          if (cut === `preparation`) {
+            const apply = driver.adapter
+              .offerPendingChanges()
+              .stage(true, () => {})
+            apply.accept()
+            driver.send([
+              { type: `update`, bucket: BUCKETS[1], id: 1, v: value, rank: 0 },
+            ])
+            const publication = apply()
+            publication?.install()
+            publication?.publish()
+          } else {
+            const publication = driver.adapter.flush()
+            publication.prepare()
+            try {
+              publication.rollback()
+            } catch (error) {
+              if (error !== callbackFailure) throw error
+            }
+          }
           observe(`retired facade ownership`, {
             owned: buckets.filter((bucket) => driver.entry(bucket)),
             pending: driver.adapter.hasPendingChanges(),
@@ -1251,12 +1316,13 @@ describe(`bucket facade rollback`, () => {
         () => driver.cleanup(),
       )
     },
-    reached: ({ result }, trace) =>
+    reached: (history, trace) =>
       trace.some(
         ({ checkpoint, value }) =>
-          checkpoint === `index ends the adapter run` && value === result,
+          checkpoint === `index ends the adapter run` &&
+          value === cleanupState(history),
       )
-        ? [result]
+        ? [cleanupState(history)]
         : [],
     check: (_history, trace, expected) => {
       const checkpoint = `retired facade ownership`
@@ -1441,6 +1507,7 @@ describe(`bucket facade rollback`, () => {
     model: ({ mode, transient }) => ({
       admitted: mode === `retirement` ? 0 : transient,
       retainedActivity: [BUCKETS[0]],
+      retainedRowKeys: [[BUCKETS[0], 1]],
       retainedPrivateFacades: [],
       retained: [1],
       retired: [],
@@ -1502,6 +1569,7 @@ describe(`bucket facade rollback`, () => {
           }
           observe(`admitted`, admitted)
           observe(`retainedActivity`, driver.heldActivityBuckets())
+          observe(`retainedRowKeys`, driver.heldRowKeys())
           observe(
             `retainedPrivateFacades`,
             privateBuckets.filter((key) => driver.entry(key)),
@@ -1539,6 +1607,25 @@ describe(`bucket facade rollback`, () => {
       }
       return pass
     },
+    calibrations: [
+      {
+        name: `a retired private bucket still has a pending row delta`,
+        law: heldRetirementLaw,
+        history: { constructed: `referenced` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retainedRowKeys`
+              ? {
+                  ...entry,
+                  value: [
+                    [BUCKETS[0], 1],
+                    [`private-0`, 1],
+                  ],
+                }
+              : entry,
+          ),
+      },
+    ],
   })
 
   // Keep the complete independent model and its comparisons at each flush.

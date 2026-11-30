@@ -379,6 +379,7 @@ export const generatedProperties = [
   `derived-publication.reentrant-membership`,
   `ordered-source-loader.synchronous-truncate`,
   `ordered-source-loader.held-widening`,
+  `ordered-source-loader.snapshot-read-authority`,
   `replay.active-window-verdict`,
   `replay.window-applied-root`,
   `replay.window-held-joined-demand`,

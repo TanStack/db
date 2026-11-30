@@ -215,6 +215,7 @@ export class BasicIndex<
       this.valueMap.get(newValue)?.has(key) &&
       this.indexedKeys.has(key)
     ) {
+      if (Object.is(oldIndexedValue, newIndexedValue)) return
       this.removeRangeValue(oldIndexedValue)
       this.addRangeValue(newIndexedValue)
       this.mutationVersion++

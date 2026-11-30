@@ -93,6 +93,7 @@ function modelWindowDuringFacadePersistence({
     receipt: `fulfilled`,
     window: expandedWindow,
     rows: finalRows,
+    rowsAtFulfillment: finalRows,
     events: changesFirst ? [facadeEvent, rootEvent] : [rootEvent],
   }
   const firstCut = {
@@ -100,6 +101,7 @@ function modelWindowDuringFacadePersistence({
     receipt: `pending`,
     window: initialWindow,
     rows: initialRows,
+    rowsAtFulfillment: null,
     events: [],
   }
   return [
@@ -143,6 +145,8 @@ export function modelAcceptedApplicationWindow({
   if (usesFacadePersistence(scenario))
     return modelWindowDuringFacadePersistence({ key, replacement, scenario })
   const failed = scenario === acceptedApplicationWindowCases[0]
+  const appliedRow = [key, replacement, replacement]
+  const widenedRows = [appliedRow, [key + 2, 0, 0]]
   return [
     { checkpoint: `held applied receipt`, value: true },
     {
@@ -179,6 +183,11 @@ export function modelAcceptedApplicationWindow({
           }
         : { verdict: `fulfilled`, window: expandedWindow, published: true },
     },
+    {
+      checkpoint: `root callbacks during accepted application`,
+      value: failed ? [] : [[appliedRow], widenedRows],
+      alternatives: failed ? undefined : [[widenedRows]],
+    },
     ...(failed
       ? [
           {
@@ -213,10 +222,7 @@ export function modelAcceptedApplicationWindow({
       : [
           {
             checkpoint: `coherent widened graph result`,
-            value: [
-              [key, replacement, replacement],
-              [key + 2, 0, 0],
-            ],
+            value: widenedRows,
           },
           { checkpoint: `next window rows`, value: [[key + 2, 0, 0]] },
         ]),
@@ -309,7 +315,10 @@ export async function driveAcceptedApplicationWindow(
   let stopFacade: (() => void) | undefined
   let mutation: Promise<unknown> | undefined
   let activeWindow: Promise<unknown> | undefined
-  const track = (start: () => SyncAppliedReceipt | Promise<unknown>) => {
+  const track = (
+    start: () => SyncAppliedReceipt | Promise<unknown>,
+    onFulfilled?: () => void,
+  ) => {
     let verdict = `pending`
     const record = (error: unknown) => {
       verdict = error === fault ? `original failure` : `unexpected failure`
@@ -317,10 +326,14 @@ export async function driveAcceptedApplicationWindow(
     let done: Promise<void>
     try {
       const result = start()
-      if (result === true) verdict = `fulfilled`
-      done = Promise.resolve(result).then(() => {
+      const fulfill = () => {
         verdict = `fulfilled`
-      }, record)
+        onFulfilled?.()
+      }
+      if (result === true) {
+        fulfill()
+        done = Promise.resolve()
+      } else done = result.then(fulfill, record)
     } catch (error) {
       record(error)
       done = Promise.resolve()
@@ -400,7 +413,13 @@ export async function driveAcceptedApplicationWindow(
       })
       await writer.commit()
       const beforeOffers = rootOffers
-      const widening = track(() => live.utils.setWindow({ limit: 2 }))
+      let rowsAtFulfillment: ReturnType<typeof rows> | null = null
+      const widening = track(
+        () => live.utils.setWindow({ limit: 2 }),
+        () => {
+          rowsAtFulfillment = rows()
+        },
+      )
       activeWindow = widening.done
       observe(`asked for a wider window during facade persistence`, {
         requested: 2,
@@ -420,6 +439,7 @@ export async function driveAcceptedApplicationWindow(
           receipt: offered?.verdict() ?? `missing`,
           window: live.utils.getWindow(),
           rows: rows(),
+          rowsAtFulfillment,
           events: [...events].sort((left, right) =>
             left.collection.localeCompare(right.collection),
           ),
@@ -457,10 +477,19 @@ export async function driveAcceptedApplicationWindow(
     )
     const persisted = track(() => persistence.commit())
     mutation = persisted.done
-    let eventCount = 0
-    const subscription = live.subscribeChanges(() => eventCount++, {
-      includeInitialState: false,
-    })
+    const rows = () =>
+      live.toArray.map(({ id, value, children }) => [
+        id,
+        value,
+        children.get(id + 1)?.value,
+      ])
+    const callbackRows: Array<ReturnType<typeof rows>> = []
+    const subscription = live.subscribeChanges(
+      () => callbackRows.push(rows()),
+      {
+        includeInitialState: false,
+      },
+    )
     stopRoot = () => subscription.unsubscribe()
     writer.begin()
     writer.write({ type: `update`, value: { ...parent, value: replacement } })
@@ -483,7 +512,7 @@ export async function driveAcceptedApplicationWindow(
     observe(`window held by accepted application`, {
       verdict: waiting.verdict(),
       window: live.utils.getWindow(),
-      eventCount,
+      eventCount: callbackRows.length,
     })
     gate.resolve()
     await persisted.done
@@ -496,39 +525,34 @@ export async function driveAcceptedApplicationWindow(
       exactRootCause: live.health.error?.cause === fault,
       sawIndexUpdate,
     })
-    const rows = () =>
-      live.toArray.map(({ id, value, children }) => [
-        id,
-        value,
-        children.get(id + 1)?.value,
-      ])
     observe(`held window verdict`, {
       verdict: waiting.verdict(),
       window: live.utils.getWindow(),
-      published: eventCount > 0,
+      published: callbackRows.length > 0,
     })
+    observe(`root callbacks during accepted application`, [...callbackRows])
     if (live.status === `ready`)
       observe(`coherent widened graph result`, rows())
     if (scenario === acceptedApplicationWindowCases[0]) {
-      const beforeUnchanged = eventCount
+      const beforeUnchanged = callbackRows.length
       const previousOffers = rootOffers
       const unchanged = track(() => live.utils.setWindow(initialWindow))
       await turn()
       observe(`unchanged window verdict`, {
         verdict: unchanged.verdict(),
         window: live.utils.getWindow(),
-        published: eventCount > beforeUnchanged,
+        published: callbackRows.length > beforeUnchanged,
         rootOffers: rootOffers - previousOffers,
       })
     }
-    const beforeNext = eventCount
+    const beforeNext = callbackRows.length
     const previousOffers = rootOffers
     const next = track(() => live.utils.setWindow({ offset: 1, limit: 1 }))
     await turn()
     observe(`next window verdict`, {
       verdict: next.verdict(),
       window: live.utils.getWindow(),
-      published: eventCount > beforeNext,
+      published: callbackRows.length > beforeNext,
       rootOffers: rootOffers - previousOffers,
     })
     if (live.status === `ready`) observe(`next window rows`, rows())

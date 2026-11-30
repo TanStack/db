@@ -83,13 +83,91 @@ const btreeAuthority = `BTree public API numeric Map contract stated above`
 // published tree, including when the published tree also advances. Once
 // forked, each tree refines its own sorted Map and keeps the same payloads
 // at keys neither branch has overwritten.
-const forkLaw = `A BTree fork and its original expose independent sorted Maps after each branch's writes.`
+const forkLaw = `A BTree fork starts with the rows visible at the fork call, including during a comparison, then each branch exposes its own sorted Map.`
 const forkShapes = [`split`, `merge`] as const
+const forkDuringComparison = [`insert`, `overwrite`, `delete`] as const
+const forkComparisonCases = forkDuringComparison.flatMap((operation) => [
+  {
+    name: `${operation} comparison in a leaf` as const,
+    operation,
+    dense: false,
+  },
+  {
+    name: `${operation} comparison in an internal tree` as const,
+    operation,
+    dense: true,
+  },
+])
+const forkCases = [
+  ...forkShapes,
+  ...forkComparisonCases.map(({ name }) => name),
+]
 type ForkHistory = {
-  shape: (typeof forkShapes)[number]
+  shape: (typeof forkCases)[number]
   nodeSize: number
   offset: number
   actions: Array<[boolean, Action]>
+}
+
+function runComparisonFork(
+  history: ForkHistory,
+  { operation, dense }: (typeof forkComparisonCases)[number],
+  observe: (checkpoint: string, value: unknown) => void,
+): void {
+  const model: ReferenceModel = new Map()
+  const cut: { branch?: BTree<number, Payload> } = {}
+  let armed = false
+  const original = new BTree<number, Payload>((left, right) => {
+    if (armed && !cut.branch) {
+      cut.branch = original.fork()
+      observe(`forked inside comparison`, history.shape)
+    }
+    return left - right
+  }, history.nodeSize)
+  const width = dense ? 64 : 2
+  for (let key = 0; key < width; key++) {
+    const id = history.offset + key * 2
+    applyAction(original, model, { type: `put`, key: id, v: id })
+  }
+  const forkModel = new Map(model)
+  const key = history.offset + (operation === `insert` ? 1 : 2)
+  const action: Action =
+    operation === `delete`
+      ? { type: `delete`, key }
+      : { type: `put`, key, v: -1 }
+  armed = true
+  applyAction(original, model, action)
+  armed = false
+  expect(cut.branch).toBeDefined()
+  const draft = cut.branch!
+  expectRefinement(original, model, key)
+  expectRefinement(draft, forkModel, key)
+  for (const [onDraft, next] of history.actions) {
+    applyAction(onDraft ? draft : original, onDraft ? forkModel : model, next)
+    expectRefinement(original, model, next.key)
+    expectRefinement(draft, forkModel, next.key)
+  }
+}
+
+type ForkNode = {
+  keys: ReadonlyArray<number>
+  children?: ReadonlyArray<ForkNode>
+}
+
+// Private shape establishes reach only. A disappearing node after a point
+// delete from a leaf that still has rows witnesses merging, not an empty leaf
+// being removed. The Map comparison remains independent of either shape.
+function forkShape(tree: BTree<number, Payload>, key: number) {
+  let nodes = 0
+  let leafSize = 0
+  const visit = (node: ForkNode) => {
+    nodes++
+    if (node.children) for (const child of node.children) visit(child)
+    else if (node.keys.includes(key)) leafSize = node.keys.length
+  }
+  const root: ForkNode = Reflect.get(tree, `_root`)
+  visit(root)
+  return { nodes, leafSize }
 }
 
 oracleProperty<ForkHistory, Verdict, ForkHistory>({
@@ -97,12 +175,12 @@ oracleProperty<ForkHistory, Verdict, ForkHistory>({
   law: {
     statement: forkLaw,
     authority: `ARCHITECTURE.md, Coherent publication, and the numeric Map contract above. A fork stages tree edits before they can be installed.`,
-    limits: `Two branches over numeric keys and node sizes 4 through 8. Payloads are retained references. The tree does not isolate mutations to the payload objects themselves.`,
+    limits: `Two branches over numeric keys and node sizes 4 through 8. The fork happens before a split or merge workload, or once during a comparison for an insert, overwrite or delete in an ordinary leaf or internal tree. Payload references are shared.`,
   },
   owns: [`src/utils/btree.ts`],
   histories: {
     arbitrary: fc.record({
-      shape: fc.constantFrom(...forkShapes),
+      shape: fc.constantFrom(...forkCases),
       nodeSize: fc.integer({ min: 4, max: 8 }),
       offset: fc.integer({ min: 0, max: 8 }),
       actions: fc.array(fc.tuple(fc.boolean(), arbitraryAction), {
@@ -112,8 +190,8 @@ oracleProperty<ForkHistory, Verdict, ForkHistory>({
     }),
     fixedSeeds: [20261125],
     runs: 20,
-    states: forkShapes,
-    constructed: forkShapes.map((shape) => ({
+    states: forkCases,
+    constructed: forkCases.map((shape) => ({
       name: shape,
       enters: [shape],
       build: (history: ForkHistory) => ({ ...history, shape }),
@@ -123,6 +201,13 @@ oracleProperty<ForkHistory, Verdict, ForkHistory>({
   model: recordedAssertionJudgment,
   driver: (history, observe) =>
     recordAssertionJudgment(forkLaw, history, observe, () => {
+      const comparison = forkComparisonCases.find(
+        ({ name }) => name === history.shape,
+      )
+      if (comparison) {
+        runComparisonFork(history, comparison, observe)
+        return
+      }
       const original = new BTree<number, Payload>(
         (left, right) => left - right,
         history.nodeSize,
@@ -138,12 +223,10 @@ oracleProperty<ForkHistory, Verdict, ForkHistory>({
       const draftModel = new Map(originalModel)
       const originalValue = { v: -1 }
       const draftValue = { v: -2 }
-      const originalInserted = original.set(-1, originalValue)
-      const draftInserted = draft.set(-2, draftValue)
+      expect(original.set(-1, originalValue)).toBe(true)
+      expect(draft.set(-2, draftValue)).toBe(true)
       originalModel.set(-1, { reference: originalValue, v: -1 })
       draftModel.set(-2, { reference: draftValue, v: -2 })
-      if (originalInserted && draftInserted)
-        observe(`both branches accepted a write`, history.shape)
       expectRefinement(original, originalModel, -1)
       expectRefinement(draft, draftModel, -2)
       const step = (onDraft: boolean, action: Action) => {
@@ -155,13 +238,26 @@ oracleProperty<ForkHistory, Verdict, ForkHistory>({
         expectRefinement(original, originalModel, action.key)
         expectRefinement(draft, draftModel, action.key)
       }
+      let reachedShape = false
       for (const key of keys) {
+        const before: ReturnType<typeof forkShape> | undefined = reachedShape
+          ? undefined
+          : forkShape(draft, key)
         step(
           true,
           history.shape === `split`
             ? { type: `put`, key: key + 1, v: key }
             : { type: `delete`, key },
         )
+        if (before) {
+          const after = forkShape(draft, key)
+          reachedShape =
+            history.shape === `split`
+              ? after.nodes > before.nodes
+              : before.leafSize > 1 && after.nodes < before.nodes
+          if (reachedShape)
+            observe(`fork workload changed tree shape`, history.shape)
+        }
         step(false, { type: `put`, key, v: -key })
       }
       for (const [onDraft, action] of history.actions) step(onDraft, action)
@@ -169,7 +265,9 @@ oracleProperty<ForkHistory, Verdict, ForkHistory>({
   reached: ({ shape }, trace) =>
     trace.some(
       ({ checkpoint, value }) =>
-        checkpoint === `both branches accepted a write` && value === shape,
+        (checkpoint === `forked inside comparison` ||
+          checkpoint === `fork workload changed tree shape`) &&
+        value === shape,
     )
       ? [shape]
       : [],

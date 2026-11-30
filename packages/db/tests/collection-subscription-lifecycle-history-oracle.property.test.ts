@@ -249,7 +249,8 @@ describe(`demand created while its Collection is cleaned up`, () => {
 /**
  * A real on-demand Collection's first sync run fails before readiness. A
  * direct subscription then requests a snapshot and captures its receipt.
- * Observe the receipt before any load, with the replay's acquisition held,
+ * Observe the receipt before requestSnapshot's stack yields and before any
+ * load, with the replay's acquisition held,
  * after an optional second reload cancels that acquisition, and just after
  * the live replacement's answer. A later snapshot replays the same demand
  * again, so observe the original receipt again after it applies. Every load
@@ -337,12 +338,12 @@ async function runParkedReloadDemandCase(
         )
       },
     })
-    await flushPromises()
     observe(`parked`, {
       loads: loads.length,
       pending: isPending(),
       receiptReported,
     })
+    await flushPromises()
     await collection.reload()
     await flushPromises()
     const first = loads[0]
@@ -392,7 +393,7 @@ async function runParkedReloadDemandCase(
 }
 
 describe(`demand parked behind a failed first load across a reload`, () => {
-  const law = `The parked receipt settles with the live replacement replay's outcome and exact failure.`
+  const law = `The subscription reports the parked receipt synchronously, and it settles with the live replacement replay's outcome and exact failure.`
   oracleProperty({
     id: `subscription-lifecycle.parked-reload-demand`,
     law: {
@@ -454,6 +455,22 @@ describe(`demand parked behind a failed first load across a reload`, () => {
       }),
     check: (_history, trace, expected) =>
       differs(`parked replay settlement`, law, trace, expected) ?? pass,
+    calibrations: [
+      {
+        name: `the parked receipt arrives after requestSnapshot returns`,
+        law,
+        history: { constructed: `successful replacement` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `parked`
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as object), receiptReported: false },
+                }
+              : entry,
+          ),
+      },
+    ],
   })
 })
 

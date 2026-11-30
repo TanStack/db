@@ -2,14 +2,11 @@ import { describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { Temporal } from 'temporal-polyfill'
 import { createCollection } from '../src/collection/index.js'
-import { createDeferred } from '../src/deferred.js'
 import { CollectionInErrorStateError } from '../src/errors.js'
 import { BasicIndex } from '../src/indexes/basic-index.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
 import { eq } from '../src/query/builder/functions.js'
 import { PropRef } from '../src/query/ir.js'
-import { whenSyncAccepted } from '../src/sync-receipt.js'
-import { createTransaction } from '../src/transactions.js'
 import { mockSyncCollectionOptions } from './utils'
 import { oracleProperty } from './oracle-config'
 import { expectExactIdentities } from './index-identity-oracle'
@@ -22,8 +19,16 @@ import {
 } from './oracle-assertion-adapter'
 import { clean, rejection } from './calibration-rejection'
 import { indexTypes, withCollectionCleanup } from './index-update-support'
+import {
+  checkQueuedApplication,
+  driveQueuedApplication,
+  modelQueuedApplication,
+  queuedApplicationArbitrary,
+  queuedApplicationStates,
+  reachedQueuedApplication,
+} from './index-queued-application-oracle'
 import type { BaseIndex } from '../src/indexes/base-index.js'
-import type { SyncConfig } from '../src/types.js'
+import type { QueuedApplicationHistory } from './index-queued-application-oracle'
 
 /**
  * An index is a derived multimap from indexed value to source keys.
@@ -2054,81 +2059,122 @@ describe.each([
  * failure callbacks, and rejects the applied receipt with the same cause. The
  * acceptance receipt had already fulfilled while the write was held.
  */
-const queuedApplicationStates = [
-  'BasicIndex applies the queued write',
-  'BasicIndex fails the queued write',
-  'BTreeIndex applies the queued write',
-  'BTreeIndex fails the queued write',
-] as const
 
-// A comparator can call a different indexed write while determining the
-// replacement's position. Both updates still belong to the ordered result.
+// A comparator can write another key while determining the replacement's
+// position. A changed peer survives and an unchanged peer does not prevent
+// the replacement from completing.
 const reentrantIndexTypes = [`BasicIndex`, `BTreeIndex`] as const
-const reentrantIndexLaw = `An index replacement preserves a disjoint key inserted while the replacement is being compared.`
+const reentrantIndexActions = [
+  `inserts a peer`,
+  `keeps a peer`,
+  `changes a peer's value domain`,
+] as const
+type ReentrantIndexHistory = {
+  type: (typeof reentrantIndexTypes)[number]
+  action: (typeof reentrantIndexActions)[number]
+  stride: number
+}
+const reentrantIndexState = (
+  type: ReentrantIndexHistory[`type`],
+  action: ReentrantIndexHistory[`action`],
+) => `${type}: ${action}`
+const reentrantIndexControls = reentrantIndexTypes.flatMap((type) =>
+  reentrantIndexActions.map((action) => ({
+    name: reentrantIndexState(type, action),
+    enters: [reentrantIndexState(type, action)],
+    build: (history: ReentrantIndexHistory) => ({ ...history, type, action }),
+  })),
+)
+const reentrantIndexLaw = `An index replacement completes under repeatable comparison when a nested update leaves its peer unchanged. A nested independent write keeps its own effect.`
 oracleProperty({
   id: `index-update.reentrant-comparator`,
   law: {
     statement: reentrantIndexLaw,
     authority: `IndexInterface ordered lookup and coherent publication's independent-write rule.`,
-    limits: `Two ordinary index types, numeric order, one disjoint nested insert triggered by a comparator that still returns a stable numeric order.`,
+    limits: `Two ordinary index types, one comparator with stable numeric order. It either inserts a disjoint peer once, changes the same exact peer from Date to number once, or updates an unchanged numeric peer on every comparison that reaches the proposed value.`,
   },
   owns: [`src/indexes/basic-index.ts`, `src/indexes/btree-index.ts`],
   histories: {
     arbitrary: fc.record({
       type: fc.constantFrom(...reentrantIndexTypes),
+      action: fc.constantFrom(...reentrantIndexActions),
       stride: fc.integer({ min: 1, max: 32 }),
     }),
     fixedSeeds: [20261125],
     runs: 16,
-    states: reentrantIndexTypes,
-    constructed: reentrantIndexTypes.map((type) => ({
-      name: type,
-      enters: [type],
-      build: (history: {
-        type: (typeof reentrantIndexTypes)[number]
-        stride: number
-      }) => ({ ...history, type }),
-    })),
+    states: reentrantIndexControls.map(({ name }) => name),
+    constructed: reentrantIndexControls,
   },
-  model: () => ({
-    order: [`independent`, `peer`, `replaced`],
-    exact: [[`independent`], [`peer`], [`replaced`]],
+  model: ({ action }) => ({
+    outcome: `returned`,
+    order:
+      action === `inserts a peer`
+        ? [`independent`, `peer`, `replaced`]
+        : [`peer`, `replaced`],
+    exact: [
+      action === `inserts a peer` ? [`independent`] : [],
+      [`peer`],
+      [`replaced`],
+    ],
+    numericRangeDomain: true,
   }),
-  driver: ({ type, stride }, observe) => {
+  driver: ({ type, action, stride }, observe) => {
     const IndexType = type === `BasicIndex` ? BasicIndex : BTreeIndex
     const next = stride * 3
-    let inserted = false
+    const peer = stride * 2
+    const prior = {
+      value: action === `changes a peer's value domain` ? new Date(peer) : peer,
+    }
+    const guard = new Error(`comparison did not progress`)
+    let calls = 0
     const index: BaseIndex<string> = new IndexType(
       1,
       new PropRef([`value`]),
       undefined,
       {
         compareFn: (left: number, right: number) => {
-          if (!inserted && (left === next || right === next)) {
-            inserted = true
-            index.add(`independent`, { value: stride })
-            observe(`nested index write`, type)
+          if (left === next || right === next) {
+            calls++
+            if (calls === 1)
+              observe(`nested index write`, reentrantIndexState(type, action))
+            // A bounded comparator keeps a nonterminating replacement
+            // observable without waiting for the JavaScript turn to end.
+            if (calls > 24) throw guard
+            if (action === `keeps a peer`) index.update(`peer`, prior, prior)
+            else if (calls === 1)
+              if (action === `inserts a peer`)
+                index.add(`independent`, { value: stride })
+              else index.update(`peer`, prior, { value: peer })
           }
           return left - right
         },
       },
     )
     index.add(`replaced`, { value: 0 })
-    index.add(`peer`, { value: stride * 2 })
-    index.update(`replaced`, { value: 0 }, { value: next })
+    index.add(`peer`, prior)
+    let outcome = `returned`
+    try {
+      index.update(`replaced`, { value: 0 }, { value: next })
+    } catch (error) {
+      if (error !== guard) throw error
+      outcome = `comparison did not progress`
+    }
     observe(`both writes applied`, {
+      outcome,
       order: index.takeFromStart(3),
-      exact: [stride, stride * 2, next].map((value) => [
+      exact: [stride, peer, next].map((value) => [
         ...index.equalityLookup(value),
       ]),
+      numericRangeDomain: index.canOptimizeRangeFor(next),
     })
   },
-  reached: ({ type }, trace) =>
+  reached: ({ type, action }, trace) =>
     trace.some(
       ({ checkpoint, value }) =>
-        checkpoint === `nested index write` && value === type,
+        checkpoint === `nested index write` &&
+        value === reentrantIndexState(type, action),
     )
-      ? [type]
+      ? [reentrantIndexState(type, action)]
       : [],
   check: (_history, trace, expected) => {
     const checkpoint = `both writes applied`
@@ -2141,7 +2187,7 @@ oracleProperty({
           kind: `violation`,
           law: reentrantIndexLaw,
           checkpoint,
-          difference: `an ordered lookup lost the independent write`,
+          difference: `a nested write blocked the replacement or produced a different index result`,
           values: { actual, expected },
         }
   },
@@ -2411,23 +2457,12 @@ oracleProperty({
   },
 })
 
-const queuedApplicationArbitrary = fc.record({
-  scenario: fc.constantFrom(...queuedApplicationStates),
-  key: fc.nat({ max: 20 }),
-  next: fc.integer({ min: 3, max: 50 }),
-})
-type QueuedApplicationHistory = {
-  scenario: (typeof queuedApplicationStates)[number]
-  key: number
-  next: number
-}
-
 oracleProperty({
   id: `index-update.queued-application`,
   law: {
-    statement: `An accepted sync write exposes its authoritative row and fulfills its applied receipt only after its index installs. An index failure keeps the prior base and exact lookup visible to crash callbacks and rejects the applied receipt with the original cause.`,
-    authority: `Collection.base, the glossary's exposed authoritative base and applied receipt, and the index-update Collection boundary law.`,
-    limits: `One ordinary sync update to a two-row Collection, held behind one nonoptimistic local mutation. Both index types run a valid numeric comparator or throw at the first comparison with the queued value.`,
+    statement: `An accepted sync write fulfills its applied receipt after its indexes install and its rows publish. An index failure keeps the prior base and every retained index visible to crash callbacks and rejects that applied receipt with the original cause. An independent ordinary source write follows its own acceptance.`,
+    authority: `Collection.base, the glossary's exposed authoritative base, applied receipt and crash, and the index-update Collection boundary law.`,
+    limits: `One ordinary sync update to a two-row Collection, held behind one nonoptimistic local mutation. BasicIndex and BTreeIndex run alone and in both registration orders, with stable numeric order or a throw at the first comparison with the queued value. A throwing comparison can also commit one disjoint ordinary source insert. Custom source indexes are outside these histories.`,
   },
   owns: [`src/collection/state.ts`, `src/collection/indexes.ts`],
   histories: {
@@ -2444,192 +2479,32 @@ oracleProperty({
       }),
     })),
   },
-  model: ({ scenario, next }) => {
-    const fails = scenario.includes(`fails`)
-    const priorIndex = { byValue: [[0], [1], []], order: [0, 1] }
-    const nextIndex = { byValue: [[], [1], [0]], order: [1, 0] }
-    return {
-      held: {
-        base: 0,
-        index: priorIndex,
-        indexUpdateEntered: false,
-        acceptance: `fulfilled`,
-        application: `pending`,
-        callbackReads: [],
+  model: modelQueuedApplication,
+  driver: driveQueuedApplication,
+  reached: reachedQueuedApplication,
+  check: checkQueuedApplication,
+  calibrations: [
+    {
+      name: `rejects a receipt that settles before row delivery`,
+      law: `Only applied rows enter the exposed authoritative base`,
+      difference: `The base, receipt, or callback observed a different application`,
+      history: {
+        constructed: `BasicIndex applies with an earlier registered index`,
       },
-      finished: {
-        base: fails ? 0 : next,
-        index: fails ? priorIndex : nextIndex,
-        indexUpdateEntered: true,
-        status: fails ? `crashed` : `ready`,
-        hasOriginalCause: fails,
-        acceptance: `fulfilled`,
-        application: fails ? `original cause` : `fulfilled`,
-        callbackReads: fails
-          ? [
-              [`health`, 0, priorIndex],
-              [`status`, 0, priorIndex],
-            ]
-          : [[`rows`, next, nextIndex, next]],
-      },
-    }
-  },
-  async driver({ scenario, key, next }, observe) {
-    type Row = { id: number; value: number }
-    const fault = new Error(`Index rejected the accepted sync update`)
-    const fails = scenario.includes(`fails`)
-    const IndexType = scenario.startsWith(`BasicIndex`)
-      ? BasicIndex
-      : BTreeIndex
-    let sync!: Parameters<SyncConfig<Row, number>[`sync`]>[0]
-    const collection = createCollection<Row, number>({
-      getKey: (row) => row.id,
-      sync: {
-        rowUpdateMode: `full`,
-        sync(actions) {
-          sync = actions
-          sync.begin()
-          sync.write({ type: `insert`, value: { id: key, value: 0 } })
-          sync.write({ type: `insert`, value: { id: key + 1, value: 2 } })
-          sync.commit()
-          sync.markReady()
-        },
-      },
-    })
-    await withCollectionCleanup(collection, async () => {
-      await collection.preload()
-      let indexUpdateEntered = false
-      const index = collection.createIndex((row) => row.value, {
-        indexType: IndexType,
-        options: {
-          compareFn: (left: unknown, right: unknown) => {
-            if (left === next || right === next) {
-              indexUpdateEntered = true
-              if (fails) throw fault
-            }
-            return Number(left) - Number(right)
-          },
-        },
-      })
-      const base = () => collection.base.get(key)?.value
-      const publicIndex = () => ({
-        byValue: [0, 2, next].map((value) =>
-          [...index.equalityLookup(value)].map((id) => id - key),
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === `queued source application finishes`
+            ? {
+                ...observation,
+                value: {
+                  ...(observation.value as object),
+                  delivery: [`applied receipt`, `row callback`],
+                },
+              }
+            : observation,
         ),
-        order: index.takeFromStart(2).map((id) => id - key),
-      })
-      const callbackReads: Array<
-        [
-          string,
-          number | undefined,
-          ReturnType<typeof publicIndex>,
-          ...Array<number>,
-        ]
-      > = []
-      const rows = collection.subscribeChanges(
-        (changes) => {
-          callbackReads.push([
-            `rows`,
-            base(),
-            publicIndex(),
-            ...changes.map(({ value }) => value.value),
-          ])
-        },
-        { includeInitialState: false },
-      )
-      const status = collection.on(`status:crashed`, () => {
-        callbackReads.push([`status`, base(), publicIndex()])
-      })
-      const health = collection.on(`health:change`, () => {
-        if (collection.health.error?.cause === fault)
-          callbackReads.push([`health`, base(), publicIndex()])
-      })
-      const gate = createDeferred<void>()
-      const local = createTransaction({
-        autoCommit: false,
-        mutationFn: () => gate.promise,
-      })
-      local.mutate(() =>
-        collection.update(key, { optimistic: false }, (row) => {
-          row.value = -1
-        }),
-      )
-      const settled = local.commit().catch((error: unknown) => {
-        if (error !== fault) throw error
-      })
-      try {
-        sync.begin()
-        sync.write({ type: `update`, value: { id: key, value: next } })
-        const receipt = sync.commit()
-        const outcomes = { acceptance: `pending`, application: `pending` }
-        for (const [phase, result] of [
-          [`acceptance`, whenSyncAccepted(receipt)],
-          [`application`, receipt],
-        ] as const) {
-          void Promise.resolve(result).then(
-            () => {
-              outcomes[phase] = `fulfilled`
-            },
-            (error: unknown) => {
-              outcomes[phase] =
-                error === fault ? `original cause` : `other rejection`
-            },
-          )
-        }
-        await Promise.resolve()
-        observe(`queued source write is held`, {
-          base: base(),
-          index: publicIndex(),
-          indexUpdateEntered,
-          ...outcomes,
-          callbackReads: [...callbackReads],
-        })
-        gate.resolve()
-        await settled
-        await Promise.resolve()
-        observe(`queued source application finishes`, {
-          base: base(),
-          index: publicIndex(),
-          indexUpdateEntered,
-          status: collection.status,
-          hasOriginalCause: collection.health.error?.cause === fault,
-          ...outcomes,
-          callbackReads: [...callbackReads].sort(([left], [right]) =>
-            left.localeCompare(right),
-          ),
-        })
-      } finally {
-        gate.resolve()
-        await settled
-        rows.unsubscribe()
-        status()
-        health()
-      }
-    })
-  },
-  reached: ({ scenario }, trace) => {
-    const held = trace[0]?.value as { indexUpdateEntered?: boolean } | undefined
-    const finished = trace[1]?.value as
-      { indexUpdateEntered?: boolean } | undefined
-    return held?.indexUpdateEntered === false &&
-      finished?.indexUpdateEntered === true
-      ? [scenario]
-      : []
-  },
-  check: (_history, trace, expected) => {
-    for (const [index, value] of [expected.held, expected.finished].entries()) {
-      const actual = trace[index]
-      if (JSON.stringify(actual?.value) === JSON.stringify(value)) continue
-      return {
-        kind: `violation`,
-        checkpoint: actual?.checkpoint ?? `queued source application trace`,
-        law: `Only applied rows enter the exposed authoritative base`,
-        difference: `The base, receipt, or callback observed a different application`,
-        values: { expected: value, actual: actual?.value },
-      }
-    }
-    return { kind: `pass` }
-  },
+    },
+  ],
 })
 
 /**

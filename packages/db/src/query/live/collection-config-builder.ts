@@ -10,7 +10,6 @@ import {
 } from '../../errors.js'
 import { withPublicationContext } from '../../scheduler.js'
 import { createDeferred } from '../../deferred.js'
-import { deepEquals } from '../../utils.js'
 import { runAllCallbacks } from '../../utils/callbacks.js'
 import { normalizeError } from '../../utils/error.js'
 import { createSourceRecord } from '../../utils/source-record.js'
@@ -1485,7 +1484,7 @@ export class CollectionConfigBuilder<
           : pendingChanges
         facadePublication?.prepare()
         if (writesRoot) {
-          const layoutChanged = hasOrderOnlyMove(changesToApply)
+          const layoutChanged = mayChangeRootOrder(changesToApply)
           let publication: SyncPublicationIdentity | undefined
           if (relatedFacades) {
             const offeredRoot = pendingChanges
@@ -1994,22 +1993,16 @@ function accumulateChanges<T>(
 }
 
 /**
- * Decide whether a flush contains an order-only move.
- *
- * An "order-only move" — a row updated in place whose `orderByIndex` moved but
- * whose projected value is deep-equal to before — is swallowed by the value-diff
- * and needs an explicit layout notification. The collection coalesces that
- * signal with any ordinary row publication per subscriber.
+ * Flag a move so core compares the final and last published order. Accepted
+ * writes can apply together, and their intermediate row values can cancel.
  */
-function hasOrderOnlyMove<T>(
+function mayChangeRootOrder<T>(
   changesToApply: Map<unknown, Changes<T>>,
 ): boolean {
   for (const changes of changesToApply.values()) {
-    const isUpdate = changes.inserts > 0 && changes.deletes > 0
     if (
-      isUpdate &&
-      changes.previousValue !== undefined &&
-      deepEquals(changes.previousValue, changes.value) &&
+      changes.inserts > 0 &&
+      changes.deletes > 0 &&
       changes.orderByIndex !== changes.previousOrderByIndex
     ) {
       return true

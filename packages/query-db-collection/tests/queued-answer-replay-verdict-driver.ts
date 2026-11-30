@@ -174,9 +174,24 @@ export async function driveReplayVerdict(
   }
   const nextRequest = (key: number) =>
     requests.find((request) => request.key === key && !request.signal?.aborted)
+  const publicRows = () =>
+    live.toArray.map(({ id, rank: currentRank }) => ({ id, rank: currentRank }))
+  const publication = { beforeRootRelease: true }
+  let stopPublications: (() => void) | undefined
 
   try {
     await live.preload()
+    const subscription = live.subscribeChanges(
+      (changes) => {
+        observe('root publication', {
+          beforeRootRelease: publication.beforeRootRelease,
+          rows: publicRows(),
+          changeKeys: changes.map(({ key }) => key),
+        })
+      },
+      { includeInitialState: false },
+    )
+    stopPublications = () => subscription.unsubscribe()
     const mutation = live.update(first.id, { optimistic: false }, (draft) => {
       draft.rank++
     })
@@ -189,6 +204,10 @@ export async function driveReplayVerdict(
     await drainHost()
     nextRequest(first[firstFailure])?.finish(priorError)
     const sibling = nextRequest(first[otherAlias])
+    const siblingReplay = owners.get(
+      first[otherAlias],
+    )?.pendingTruncateReplacement
+    const readSiblingReplay = siblingReplay && observeReceipt(siblingReplay)
     if (priorSibling === 'completed') sibling?.finish()
     await drainHost()
 
@@ -222,6 +241,8 @@ export async function driveReplayVerdict(
       siblingHeld:
         Boolean(newOwner?.pendingTruncateReplacement) &&
         Boolean(sibling && !sibling.signal?.aborted),
+      siblingAcquired: sibling !== undefined,
+      siblingReplayVerdict: readSiblingReplay?.() ?? 'missing',
       distinctAliases: Boolean(oldOwner && newOwner && oldOwner !== newOwner),
       liveDemand: Boolean(newDemand),
       paused: isGraphPaused(),
@@ -236,16 +257,14 @@ export async function driveReplayVerdict(
         graph: readGraph?.() ?? 'missing',
         window: readWindow(),
         windowLimit: live.utils.getWindow()?.limit,
-        rows: live.toArray.map(({ id, rank: currentRank }) => ({
-          id,
-          rank: currentRank,
-        })),
+        rows: publicRows(),
       }
       observe(checkpoint, cut)
     }
     newDemand?.finish(freshError)
     await drainHost()
     snapshot('before applying the accepted root')
+    publication.beforeRootRelease = false
     persist()
     await mutation.when('settled')
     await drainHost()
@@ -254,6 +273,7 @@ export async function driveReplayVerdict(
     await drainHost()
     snapshot('after all provider verdicts')
   } finally {
+    stopPublications?.()
     persist()
     for (const request of requests) request.finish()
     await live.cleanup({ dependents: true })

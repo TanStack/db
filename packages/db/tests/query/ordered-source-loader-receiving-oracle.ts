@@ -3,8 +3,13 @@ import { createCollection } from '../../src/collection/index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { eq, isUndefined } from '../../src/query/builder/functions.js'
 import { createLiveQueryCollection } from '../../src/query/live-query-collection.js'
-import { createDeferred } from './ordered-source-loader-support.js'
-import type { LoadSubsetOptions } from '../../src/types.js'
+import { OrderedSourceLoader } from '../../src/query/live/ordered-source-loader.js'
+import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
+import {
+  createDeferred,
+  createOrderByInfo,
+} from './ordered-source-loader-support.js'
+import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
 import type { Observation, Verdict } from '../oracle-property.js'
 
 /**
@@ -35,6 +40,16 @@ type Request = 'page' | 'tie' | 'full source'
 const requestRole = (options: LoadSubsetOptions): Request =>
   options.limit !== undefined ? 'page' : options.where ? 'tie' : 'full source'
 const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+function watchOutcome(receipt: true | Promise<void>) {
+  let status: 'pending' | 'fulfilled' | 'rejected' =
+    receipt === true ? 'fulfilled' : 'pending'
+  if (receipt !== true)
+    void receipt.then(
+      () => (status = 'fulfilled'),
+      () => (status = 'rejected'),
+    )
+  return () => status
+}
 export const replacedWhileIssuing = 'page replaced its source before returning'
 export const uninterrupted = 'uninterrupted page and tie settled synchronously'
 
@@ -50,10 +65,12 @@ export function modelOrderedSourceTruncate(history: TruncateHistory) {
     readinessAtReturn: history.replaceDuringPage ? 'loading' : 'ready',
     rowsAtReturn: history.replaceDuringPage ? [] : [history.firstId],
     heldReplacement: history.replaceDuringPage,
+    preloadBeforeRelease: history.replaceDuringPage ? 'pending' : 'fulfilled',
     acquire: history.replaceDuringPage
       ? ['full source', 'page', 'page']
       : ['page', 'tie'],
     readinessAfterSettlement: 'ready',
+    preloadAfterSettlement: 'fulfilled',
     rowsAfterSettlement: [history.firstId],
     cleanup: 'cleaned-up',
   }
@@ -181,6 +198,7 @@ export async function driveOrderedSourceTruncate(
   )
   try {
     const preload = live.preload()
+    const preloadOutcome = watchOutcome(preload)
     observe('acquisitionsAtReturn', [...requests])
     observe('readinessAtReturn', live.status)
     observe(
@@ -195,6 +213,7 @@ export async function driveOrderedSourceTruncate(
         requests.includes('full source') &&
         live.toArray.length === 0,
     )
+    observe('preloadBeforeRelease', preloadOutcome())
     replacement.replayReleased = true
     releaseReplay()
     // The controlled source has answered every request at this point. Its
@@ -203,6 +222,7 @@ export async function driveOrderedSourceTruncate(
     await nextTask()
     observe('acquire', [...requests].sort())
     observe('readinessAfterSettlement', live.status)
+    observe('preloadAfterSettlement', preloadOutcome())
     observe(
       'rowsAfterSettlement',
       live.toArray.map(({ id }) => id),
@@ -263,6 +283,16 @@ export function modelOrderedSourceWidening(history: WideningHistory) {
           ['tie', null],
         ],
     windowBeforeRelease: 1,
+    preloadBeforeRelease: history.widenWhileReading ? 'pending' : 'fulfilled',
+    wideningBeforeRelease: history.widenWhileReading
+      ? 'pending'
+      : 'not requested',
+    rankTwoTieBeforeRelease: !history.widenWhileReading,
+    rankTwoTieAfterRelease: true,
+    preloadAfterSettlement: 'fulfilled',
+    wideningAfterSettlement: history.widenWhileReading
+      ? 'fulfilled'
+      : 'not requested',
     windowAfterSettlement: history.widenWhileReading ? history.width : 1,
     rowsAfterSettlement: [history.firstId + 1],
   }
@@ -302,10 +332,13 @@ export async function driveOrderedSourceWidening(
   const firstPage = createDeferred()
   const widening = createDeferred()
   const requests: Array<[Request, number | null]> = []
+  const ties: Array<number> = []
   let armed = false
   let insideWidening = false
   let heldWidening = false
   let move: true | Promise<void> | undefined
+  let moveOutcome: ReturnType<typeof watchOutcome> | undefined
+  const readMoveOutcome = () => moveOutcome?.() ?? 'not requested'
   const isWideningHeld = () => heldWidening && move instanceof Promise
   class ObservedIndex extends BTreeIndex<number> {
     takeFromStart(...args: Parameters<BTreeIndex<number>['takeFromStart']>) {
@@ -329,6 +362,13 @@ export async function driveOrderedSourceWidening(
           loadSubset(options) {
             const role = requestRole(options)
             requests.push([role, options.limit ?? null])
+            if (role === 'tie' && options.where) {
+              for (const rank of [1, 2])
+                if (
+                  evaluateReferenceExpression(options.where, { rank }) === true
+                )
+                  ties.push(rank)
+            }
             if (requests.length === 1) {
               begin()
               // The first row satisfies the page, and the second arrives as
@@ -379,20 +419,28 @@ export async function driveOrderedSourceWidening(
     insideWidening = true
     try {
       move = live.utils.setWindow({ limit: history.width })
+      moveOutcome = watchOutcome(move)
     } finally {
       insideWidening = false
     }
   }
   try {
     const preload = live.preload()
+    const preloadOutcome = watchOutcome(preload)
     firstPage.resolve()
     await nextTask()
     observe('heldWidening', isWideningHeld())
     observe('requestsBeforeRelease', [...requests])
     observe('windowBeforeRelease', live.utils.getWindow()?.limit)
+    observe('preloadBeforeRelease', preloadOutcome())
+    observe('wideningBeforeRelease', readMoveOutcome())
+    observe('rankTwoTieBeforeRelease', ties.includes(2))
     widening.resolve()
     await Promise.race([Promise.all([preload, move]), nextTask()])
     await nextTask()
+    observe('rankTwoTieAfterRelease', ties.includes(2))
+    observe('preloadAfterSettlement', preloadOutcome())
+    observe('wideningAfterSettlement', readMoveOutcome())
     observe('windowAfterSettlement', live.utils.getWindow()?.limit)
     observe(
       'rowsAfterSettlement',
@@ -404,5 +452,199 @@ export async function driveOrderedSourceWidening(
     await live.cleanup()
     await source.cleanup()
     await markers.cleanup()
+  }
+}
+
+export const orderedSourceReadEndings = [
+  'current read',
+  'replaced read returns',
+  'replaced read throws',
+] as const
+export const orderedSourceReadLaw =
+  'A read retired by a truncate cannot establish a cursor or fail the replacement'
+
+export type OrderedSourceReadHistory = {
+  id: number
+  rank: number
+  replacementDelta: number
+  ending: (typeof orderedSourceReadEndings)[number]
+}
+
+export const orderedSourceReadArbitrary = () =>
+  fc.record({
+    id: fc.integer({ min: 1, max: 12 }),
+    rank: fc.integer({ min: 5, max: 20 }),
+    replacementDelta: fc.integer({ min: 1, max: 4 }),
+    ending: fc.constantFrom(...orderedSourceReadEndings),
+  })
+
+// A truncate discards the prior cursor. The next finite acquisition asks for
+// the prefix even if the old read found a row or threw. An uninterrupted read
+// instead establishes the tie at its first row. These provider observations
+// derive from the authored replacement and acquisition order, not loader state.
+export function modelOrderedSourceRead({
+  rank,
+  replacementDelta,
+  ending,
+}: OrderedSourceReadHistory) {
+  const replaced = ending !== 'current read'
+  const firstPage = { role: 'page', limit: 1, cursor: false, offset: 0 }
+  return {
+    'ordered read completed': {
+      replaced,
+      sourceRank: replaced ? rank - replacementDelta : rank,
+      threw: false,
+    },
+    'next provider request': [
+      firstPage,
+      replaced
+        ? firstPage
+        : { role: 'tie', limit: null, cursor: false, offset: null },
+    ],
+  }
+}
+
+export function checkOrderedSourceRead(
+  _history: OrderedSourceReadHistory,
+  trace: ReadonlyArray<Observation>,
+  expected: ReturnType<typeof modelOrderedSourceRead>,
+): Verdict {
+  return checkReceivingObservations(orderedSourceReadLaw, trace, expected)
+}
+
+export function reachedOrderedSourceRead(
+  { ending }: OrderedSourceReadHistory,
+  trace: ReadonlyArray<Observation>,
+): Array<string> {
+  const cut = trace.find(
+    ({ checkpoint }) => checkpoint === 'ordered read entered',
+  )?.value as
+    { read?: boolean; replaced?: boolean; faultRaised?: boolean } | undefined
+  return cut?.read === true &&
+    cut.replaced === (ending !== 'current read') &&
+    cut.faultRaised === (ending === 'replaced read throws')
+    ? [ending]
+    : []
+}
+
+// The real Collection subscription constructs the acquisition options. Its
+// actual index takes the ordered keys, then can commit a truncate before those
+// keys return to the settling request. Observe whether the next finite request
+// receives a cursor even though the source replaced the row under the old read.
+export async function driveOrderedSourceRead(
+  { id, rank, replacementDelta, ending }: OrderedSourceReadHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  type Row = { id: number; rank: number }
+  let sync!: Parameters<SyncConfig<Row, number>['sync']>[0]
+  const held = createDeferred()
+  const read = {
+    armed: false,
+    read: false,
+    replaced: false,
+    faultRaised: false,
+  }
+  const fault = new Error('The retired ordered read failed')
+  class ReadIndex extends BTreeIndex<number> {
+    override takeFromStart(
+      ...args: Parameters<BTreeIndex<number>['takeFromStart']>
+    ) {
+      const keys = super.takeFromStart(...args)
+      if (read.armed) {
+        read.armed = false
+        read.read = true
+        if (ending !== 'current read') {
+          read.replaced = true
+          sync.begin()
+          sync.truncate({ markReady: false })
+          sync.write({
+            type: 'insert',
+            value: { id, rank: rank - replacementDelta },
+          })
+          sync.commit()
+          if (ending === 'replaced read throws') {
+            read.faultRaised = true
+            throw fault
+          }
+        }
+      }
+      return keys
+    }
+  }
+  const requests: Array<{
+    role: Request
+    limit: number | null
+    cursor: boolean
+    offset: number | null
+  }> = []
+  const source = createCollection({
+    getKey: (row: Row) => row.id,
+    syncMode: 'on-demand',
+    autoIndex: 'eager',
+    defaultIndexType: ReadIndex,
+    sync: {
+      sync(params) {
+        sync = params
+        params.begin()
+        params.write({ type: 'insert', value: { id, rank } })
+        params.commit()
+        params.markReady()
+        return {
+          loadSubset(options) {
+            requests.push({
+              role: requestRole(options),
+              limit: options.limit ?? null,
+              cursor: options.cursor !== undefined,
+              offset: options.offset ?? null,
+            })
+            if (requests.length === 1) {
+              read.armed = true
+              return true
+            }
+            return held.promise
+          },
+        }
+      },
+    },
+  })
+  const subscription = source.subscribeChanges(() => {}, {
+    includeInitialState: false,
+  })
+  const index = source.createIndex((row) => row.rank, { indexType: ReadIndex })
+  const loader = new OrderedSourceLoader(
+    createOrderByInfo({ index }),
+    subscription,
+    'row',
+    () => {},
+    () => false,
+    () => 0,
+  )
+  const stop = source.on('truncate', () => loader.resetCursor())
+  try {
+    let threw = false
+    try {
+      loader.start()
+    } catch (error) {
+      if (error !== fault) throw error
+      threw = true
+    }
+    observe('ordered read entered', {
+      read: read.read,
+      replaced: read.replaced,
+      faultRaised: read.faultRaised,
+    })
+    observe('ordered read completed', {
+      replaced: read.replaced,
+      sourceRank: source.get(id)?.rank,
+      threw,
+    })
+    loader.loadMore(1)
+    observe('next provider request', [...requests])
+  } finally {
+    loader.dispose()
+    subscription.unsubscribe()
+    stop()
+    held.resolve()
+    await source.cleanup()
   }
 }

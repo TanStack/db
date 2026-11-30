@@ -1291,12 +1291,16 @@ export class OrderedSourceLoader {
                     // extra local ranks do not prove a source boundary.
                     limit: requestedCount ?? options.limit,
                   })
+                  // The ordered read can invoke an index callback that
+                  // replaces the source before the read returns.
+                  if (this.standing(stamp) !== `current`) return
                   const boundary = prefix.at(-1)?.value
                   if (boundary) {
                     this.settledSourceBoundary = boundary
                     this.settledSourcePrefix = prefix
                   }
                 } catch (error) {
+                  if (this.standing(stamp) !== `current`) return
                   if (canSettleSynchronously) {
                     synchronousCompletionFailure = { error }
                     throw error

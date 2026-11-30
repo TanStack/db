@@ -1461,9 +1461,12 @@ run's requested window.
 A window move started during an active source replay waits for that replay and
 applies only after its replacement is complete. A replay that begins while
 the move waits adds its own barrier. A failed replay rejects the move without
-advancing the reported window. When a newer truncate or retirement of the last
-demand discards a replay, that replay rejects with `AbortError`. The move waits
-for any remaining replay that still holds publication and then applies. If a
+advancing the reported window. A newer truncate can replace the current
+attempt while its completion is pending. A move waiting on that completion
+gets the replacement attempt's verdict. When core discards the replay barrier,
+as when the last demand retires, its pending completion rejects with
+`AbortError`. The move waits for any remaining replay that still holds
+publication and then applies. If a
 replay it waits on fails, the move rejects with that replay's own error, its
 earliest failure that still decides it (maintainer decision). A failed replay
 can reject a move while an independent replay remains held. Once recovery

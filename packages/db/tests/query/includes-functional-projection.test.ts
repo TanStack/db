@@ -299,7 +299,7 @@ describe(`functional projection output compatibility`, () => {
                     }
                   },
                 }
-              })
+              } as typeof originalFlush)
           : undefined
       const query = createLiveQueryCollection((q) => {
         const projected = q
