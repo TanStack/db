@@ -9,7 +9,6 @@ import {
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
-  rejectAt,
 } from './oracle-assertion-adapter.js'
 import { withHistoryCleanup } from './optimistic-history-oracle.js'
 import { orderBy } from './cursor-order-terms.js'
@@ -30,7 +29,12 @@ import type { Term } from './cursor-order-terms.js'
  * multi-term nullable ordering without claiming composite cursor support.
  * The grammar covers finite integers, null, undefined, one to four order
  * terms, and four public Collection rows read after collection.preload() fulfills.
- * The comparison cut is the return from collection.currentStateAsChanges().
+ * The comparison cut is the return from collection.currentStateAsChanges(),
+ * for zero, partial, full-size and unbounded prefixes. The leading expression
+ * reads a stable nested getter; no unused root alias supplies the same value.
+ * Constructed histories retain full ties and distinct leading values. The
+ * latter distinguish reading the authored path from reading a missing alias.
+ * Calibrations use named histories and let unrelated driver errors propagate.
  * It does not establish provider ordering, other value types, or a whole
  * paginated query's acquisition and publication behavior.
  */
@@ -116,7 +120,9 @@ async function expectLocalTupleOrder(
   fault?:
     | `reverse-observed-order`
     | `repeat-one-leading-read`
-    | `swap-final-tied-pair`,
+    | `swap-final-tied-pair`
+    | `zero-limit-is-unbounded`
+    | `wrong-leading-path`,
 ): Promise<void> {
   const input = [
     { id: `candidate`, values: candidate },
@@ -139,7 +145,11 @@ async function expectLocalTupleOrder(
             type: `insert`,
             value: {
               id,
-              ...row(values),
+              ...Object.fromEntries(
+                values
+                  .slice(1)
+                  .map((value, index) => [`column${index + 1}`, value]),
+              ),
               observed: {
                 get first() {
                   firstTermReads.set(id, (firstTermReads.get(id) ?? 0) + 1)
@@ -166,16 +176,21 @@ async function expectLocalTupleOrder(
       const order = orderBy(terms)
       order[0] = {
         ...order[0]!,
-        expression: new PropRef([`observed`, `first`]),
+        expression: new PropRef(
+          fault === `wrong-leading-path` ? [`column0`] : [`observed`, `first`],
+        ),
       }
-      // Prefixes exercise truncation; full-size and unbounded snapshots also
+      // Zero/partial prefixes exercise truncation; full-size and unbounded snapshots also
       // expose the final tie group, whose order those prefixes cannot judge.
-      for (const limit of [1, 2, input.length, undefined]) {
+      for (const limit of [0, 1, 2, input.length, undefined]) {
         firstTermReads.clear()
         const actual = collection
           .currentStateAsChanges({
             orderBy: order,
-            limit,
+            limit:
+              fault === `zero-limit-is-unbounded` && limit === 0
+                ? undefined
+                : limit,
           })
           ?.map(({ key }) => key)
         oracleAssertion(`expectLocalTupleOrder at limit ${limit}`, () =>
@@ -205,19 +220,9 @@ async function expectLocalTupleOrder(
   )
 }
 
-const exactCursorArbitrary = fc
-  .integer({ min: 1, max: 4 })
-  .chain((length) =>
-    fc.tuple(
-      fc.array(termArbitrary, { minLength: length, maxLength: length }),
-      fc.array(valueArbitrary, { minLength: length, maxLength: length }),
-      fc.array(valueArbitrary, { minLength: length, maxLength: length }),
-    ),
-  )
-
-// The local-order constructor rewrites candidate values, so its arbitrary
-// must be able to shrink a rewritten tuple outside the original context.
-const exactLocalOrderArbitrary = fc.oneof(
+// Width alternatives remain shrinkable without generator context, including
+// the fixed histories used to bind calibrations.
+const exactCursorArbitrary = fc.oneof(
   ...[1, 2, 3, 4].map((width) =>
     fc.tuple(
       fc.array(termArbitrary, { minLength: width, maxLength: width }),
@@ -226,6 +231,7 @@ const exactLocalOrderArbitrary = fc.oneof(
     ),
   ),
 )
+const exactLocalOrderArbitrary = exactCursorArbitrary
 
 const partialCursorArbitrary = fc
   .tuple(
@@ -248,8 +254,9 @@ type CursorCase = [
 ]
 
 const allTermsTie = `all-authored-terms-tie`
-const tiedLocalOrderHistories = {
-  states: [allTermsTie],
+const distinctLeadingValues = `distinct-leading-values`
+const localOrderHistories = {
+  states: [allTermsTie, distinctLeadingValues],
   constructed: [
     {
       name: `copy the generated boundary into the candidate's authored terms`,
@@ -259,6 +266,17 @@ const tiedLocalOrderHistories = {
         boundary,
         candidate.map((value, index) =>
           index < terms.length ? boundary[index] : value,
+        ),
+      ],
+    },
+    {
+      name: `distinct generated leading values use the authored nested path`,
+      enters: [distinctLeadingValues],
+      build: ([terms, boundary, candidate]: CursorCase): CursorCase => [
+        terms,
+        boundary,
+        candidate.map((value, index) =>
+          index === 0 ? (boundary[0] === 0 ? 1 : 0) : value,
         ),
       ],
     },
@@ -299,16 +317,6 @@ const assertRepeatedCursor = (
   )
 }
 
-// A calibration's wrong builder or observation must make the shared check
-// throw. Each old calibration accepted any thrown Error, so exactly those
-// rejections count as the check rejecting the wrong answer.
-function acceptRejection(name: string, error: unknown): never {
-  if (error instanceof Error) rejectAt(`calibration ${name}`, error)
-  throw new Error(
-    `${name}: the check threw a non-Error value, which the old calibration did not accept: ${String(error)}`,
-  )
-}
-
 const cursorAuthority = `CursorExpressions.whereFrom API contract and ordered continuation in query/live/ARCHITECTURE.md`
 const localOrderAuthority = `Collection.currentStateAsChanges orderBy and limit, stable Array.prototype.sort tie ordering, and the #2491 ordered-scan work target`
 
@@ -333,7 +341,7 @@ const localOrderFixed: CursorCase = [
 // trailing terms determine local order. Null and undefined share a comparator
 // position but remain distinct driver inputs. Fixed matrices reconstruct every
 // option cell and small scalar pair; random campaigns extend the integer range.
-// Width zero is fixed below as the no-cursor result, outside this generator.
+// Empty cursor boundaries are outside these cursor-width grammars.
 // A boundary with no order is the nearby invalid state.
 
 describe(`buildCursor properties`, () => {
@@ -363,13 +371,14 @@ describe(`buildCursor properties`, () => {
     check: forwardAssertionJudgment,
     // A constant predicate is a wrong builder: true admits the equal boundary
     // value, false drops the following one. The check must reject each.
-    calibrations: scalarTerms.flatMap((term) => {
+    calibrations: scalarTerms.flatMap((term, index) => {
       const following = term.direction === `asc` ? 1 : -1
       const name = `rejects constant cursor predicates for ${term.direction} / nulls ${term.nulls}`
       return [
         {
           name: `${name}: constant true`,
           law: `cursor.scalar-matrix`,
+          history: { enumerated: index },
           driver: (
             plan: { term: Term },
             observe: (checkpoint: string, value: unknown) => void,
@@ -379,22 +388,14 @@ describe(`buildCursor properties`, () => {
               plan,
               observe,
               () => {
-                try {
-                  expectCursorDenotation(
-                    [term],
-                    [0],
-                    [0],
-                    () => new Value(true),
-                  )
-                } catch (error) {
-                  acceptRejection(name, error)
-                }
+                expectCursorDenotation([term], [0], [0], () => new Value(true))
               },
             ),
         },
         {
           name: `${name}: constant false`,
           law: `cursor.scalar-matrix`,
+          history: { enumerated: index },
           driver: (
             plan: { term: Term },
             observe: (checkpoint: string, value: unknown) => void,
@@ -404,16 +405,12 @@ describe(`buildCursor properties`, () => {
               plan,
               observe,
               () => {
-                try {
-                  expectCursorDenotation(
-                    [term],
-                    [0],
-                    [following],
-                    () => new Value(false),
-                  )
-                } catch (error) {
-                  acceptRejection(name, error)
-                }
+                expectCursorDenotation(
+                  [term],
+                  [0],
+                  [following],
+                  () => new Value(false),
+                )
               },
             ),
         },
@@ -477,25 +474,19 @@ describe(`buildCursor properties`, () => {
       {
         name: `rejects a builder that accepts two boundary values`,
         law: `cursor.composite-width-matrix`,
+        history: { enumerated: 0 },
         driver: (plan, observe) =>
           recordAssertionJudgment(
             `cursor.composite-width-matrix`,
             plan,
             observe,
             () => {
-              try {
-                expectCursorDenotation(
-                  [compositeTerm, compositeTerm],
-                  [0, 0],
-                  [1, 1],
-                  () => new Value(true),
-                )
-              } catch (error) {
-                acceptRejection(
-                  `rejects a builder that accepts two boundary values`,
-                  error,
-                )
-              }
+              expectCursorDenotation(
+                [compositeTerm, compositeTerm],
+                [0, 0],
+                [1, 1],
+                () => new Value(true),
+              )
             },
           ),
       },
@@ -570,6 +561,7 @@ describe(`buildCursor properties`, () => {
       {
         name: `rejects a reversed observed order`,
         law: `cursor.local-order-fixed`,
+        history: { enumerated: 0 },
         driver: (plan, observe) =>
           recordAssertionJudgment(
             `cursor.local-order-fixed`,
@@ -577,16 +569,12 @@ describe(`buildCursor properties`, () => {
             observe,
             async () => {
               const [terms, boundary, candidate] = localOrderFixed
-              try {
-                await expectLocalTupleOrder(
-                  terms,
-                  boundary,
-                  candidate,
-                  `reverse-observed-order`,
-                )
-              } catch (error) {
-                acceptRejection(`rejects a reversed observed order`, error)
-              }
+              await expectLocalTupleOrder(
+                terms,
+                boundary,
+                candidate,
+                `reverse-observed-order`,
+              )
             },
           ),
       },
@@ -624,10 +612,23 @@ describe(`buildCursor properties`, () => {
     },
     owns: [`src/collection/change-events.ts#currentStateAsChanges`],
     histories: {
-      ...tiedLocalOrderHistories,
+      ...localOrderHistories,
       arbitrary: exactLocalOrderArbitrary,
       runs: 300,
       fixedSeeds: [fixedSeed],
+      fixed: [
+        {
+          name: `nested leading values differ from an absent root alias`,
+          history: [
+            [
+              { direction: `asc`, nulls: `first` },
+              { direction: `asc`, nulls: `first` },
+            ],
+            [0, null],
+            [undefined, undefined],
+          ],
+        },
+      ],
     },
     resolve: (history) => ({ history }),
     model: recordedAssertionJudgment,
@@ -642,9 +643,31 @@ describe(`buildCursor properties`, () => {
       if (compareTuple(candidate, boundary, terms) === 0) {
         observe(`reach`, allTermsTie)
       }
+      if (compareValue(candidate[0], boundary[0], terms[0]!) !== 0) {
+        observe(`reach`, distinctLeadingValues)
+      }
     },
     check: forwardAssertionJudgment,
     calibrations: [
+      ...([`zero-limit-is-unbounded`, `wrong-leading-path`] as const).map(
+        (fault) => ({
+          name: `rejects ${fault}`,
+          law: `cursor.exact-local-order`,
+          history: {
+            constructed: `distinct generated leading values use the authored nested path`,
+          },
+          driver: (
+            plan: { history: CursorCase },
+            observe: (checkpoint: string, value: unknown) => void,
+          ) =>
+            recordAssertionJudgment(
+              `cursor.exact-local-order`,
+              plan,
+              observe,
+              () => expectLocalTupleOrder(...plan.history, fault),
+            ),
+        }),
+      ),
       {
         name: `rejects swapping the final tied pair after a correct prefix`,
         law: `cursor.exact-local-order`,
@@ -694,7 +717,7 @@ describe(`buildCursor properties`, () => {
     },
     owns: [`src/collection/change-events.ts#currentStateAsChanges`],
     histories: {
-      ...tiedLocalOrderHistories,
+      ...localOrderHistories,
       arbitrary: partialCursorArbitrary,
       runs: 200,
       fixedSeeds: [fixedSeed],
@@ -712,6 +735,9 @@ describe(`buildCursor properties`, () => {
       if (compareTuple(candidate, boundary, terms) === 0) {
         observe(`reach`, allTermsTie)
       }
+      if (compareValue(candidate[0], boundary[0], terms[0]!) !== 0) {
+        observe(`reach`, distinctLeadingValues)
+      }
     },
     check: forwardAssertionJudgment,
   })
@@ -728,6 +754,12 @@ describe(`buildCursor properties`, () => {
       arbitrary: exactCursorArbitrary,
       runs: 100,
       fixedSeeds: [fixedSeed],
+      fixed: [
+        {
+          name: `a scalar cursor built twice`,
+          history: [[{ direction: `asc`, nulls: `first` }], [0], [0]],
+        },
+      ],
     },
     resolve: (history) => ({ history }),
     model: recordedAssertionJudgment,
@@ -740,6 +772,7 @@ describe(`buildCursor properties`, () => {
       {
         name: `rejects an unstable cursor expression on repeated construction`,
         law: `cursor.repeat-construction`,
+        history: { fixed: `a scalar cursor built twice` },
         driver: (plan, observe) =>
           recordAssertionJudgment(
             `cursor.repeat-construction`,
@@ -747,17 +780,10 @@ describe(`buildCursor properties`, () => {
             observe,
             () => {
               let calls = 0
-              try {
-                assertRepeatedCursor(
-                  [[{ direction: `asc`, nulls: `first` }], [0], [0]],
-                  () => new Value(++calls === 1),
-                )
-              } catch (error) {
-                acceptRejection(
-                  `rejects an unstable cursor expression on repeated construction`,
-                  error,
-                )
-              }
+              assertRepeatedCursor(
+                [[{ direction: `asc`, nulls: `first` }], [0], [0]],
+                () => new Value(++calls === 1),
+              )
             },
           ),
       },

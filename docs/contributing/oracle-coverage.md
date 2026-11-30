@@ -9548,7 +9548,7 @@ The cursor oracle also owns the local ordering observed through
 `Collection.currentStateAsChanges` after preload. It uses an independent
 nullable tuple comparison and the collection's public iteration order to
 judge prefixes and full snapshots, including the order of rows tied on every
-authored term.
+authored term. The leading nested getter has no redundant root-field alias.
 Its four-row driver inserts two copies of each generated tuple under distinct
 keys. The constructed histories copy the generated boundary into the
 candidate's authored terms, with five full ties per campaign for each of
@@ -9556,8 +9556,8 @@ the exact-width and partial-width grammars.
 
 The #2491 scan work target is at most one read of the stable leading order
 field per input row during one snapshot. Both seeded and random campaigns
-enforce it by counting each row separately for limits one, two, four, and no
-limit. Calibrations reject swapping only the final tied pair after a correct
+enforce it by counting each row separately for limits zero, one, two, four,
+and no limit. Calibrations reject swapping only the final tied pair after a correct
 prefix, and two reads of one row even when the total remains below four. The
 parent and a mutant that reads values on every comparison both exceed four
 reads. This evidence covers
@@ -9574,10 +9574,33 @@ in each fixed-seed and random campaign, with the same generated run budgets.
 
 ## B-tree equality conjuncts (#2491)
 
-The WHERE predicate publication oracle runs each existing history unindexed,
-with a BasicIndex, and with a BTreeIndex. When an indexed field has a direct
-equality conjunct, an additional `optimizedOnly` snapshot after subscription
-must equal the same independent Kleene result. This checkpoint can distinguish
-an incorrect exact bucket from full-scan fallback. A mutant that supplies an
+The WHERE predicate publication oracle runs each history unindexed, with a
+BasicIndex, and with ordinary and custom-comparator BTreeIndex paths. When an
+indexed field has a direct equality conjunct, an additional `optimizedOnly`
+snapshot after subscription and every source transaction must equal the same
+independent Kleene result. These checkpoints distinguish an incorrect exact
+bucket from full-scan fallback and from stale membership after writes. A mutant that supplies an
 empty bucket for a matching B-tree equality conjunct fails both generated
 campaigns and the fixed matching-row history.
+
+
+## Core indexed snapshot oracle review (2026-11-30)
+
+The cursor owner now keeps generated full ties and distinct leading values,
+checks zero-width snapshots with the same tuple model, and binds its legacy
+calibrations to explicit histories. An unrelated builder failure propagates as
+a driver error instead of counting as a law rejection.
+
+The WHERE publication owner observes callback types and keys, retaining
+multiplicity while ignoring independent-key order. Its expected messages come
+from before/after independent predicate membership and accepted changed keys.
+Direct and eligible index-only snapshots run after subscription and every
+source transaction. A built-in BTree path with a custom comparator groups
+non-null values together while exact WHERE equality still distinguishes them.
+
+Constructed conjunction histories move one row out and one row in, then run
+the generated suffix. Each campaign enforces all four receiving paths: scan,
+BasicIndex, BTreeIndex and comparator-group BTreeIndex. Missing-state
+calibrations reject omitted paths. These extend the existing owners; no new
+oracle is introduced. See the [review evidence](oracle-reviews/2026-11-30-core-index-oracle-review.md)
+for source-mutant results, finite limits and the gap runner's baseline issue.

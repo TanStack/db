@@ -1,87 +1,50 @@
 /**
- * # Which rows does a WHERE clause publish, and to which subscribers?
+ * Filtered subscriptions publish exactly the TRUE rows and the corresponding
+ * insert/update/delete messages at subscription and committed-transaction
+ * checkpoints. Current snapshots must judge those same rows. This owner covers
+ * Collection filtering and index optimization through those public APIs.
  *
- * Law and source: a WHERE clause keeps a row only when its predicate is TRUE
- * under SQL three-valued logic. The evaluator contract in
- * `src/query/compiler/evaluators.ts` states the operand rules: `eq` with a
- * null or undefined operand is UNKNOWN, `NaN` equals `NaN` (PostgreSQL float
- * semantics), a valid Date compares as its millisecond timestamp, and other
- * values of different types are unequal. `not`, `and`, and `or` follow Kleene
- * logic, so `not(UNKNOWN)` is UNKNOWN. Virtual row fields
- * (`$hasPendingWrites`, `$origin`, `$key`) are row fields for filtering; a
- * pending optimistic insert has `$hasPendingWrites: true` and local origin.
- * A settled source row has `$hasPendingWrites: false` and remote origin.
+ * ```ts
+ * collection.subscribeChanges(callback, { whereExpression }) // → only matching rows and their entry/update/exit messages
+ * collection.currentStateAsChanges({ where }) // → current matching rows after each transaction
+ * collection.currentStateAsChanges({ where, optimizedOnly: true }) // → the same rows when an equality conjunct is indexed
+ * ```
  *
- * Filtered publication must agree with that predicate after every source
- * transaction. `Collection.subscribeChanges` with a `whereExpression` turns an
- * update into an insert when the row starts matching and into a delete when it
- * stops. A subscriber that requested the initial state sees every TRUE row.
- * A subscriber that did not sees a TRUE row once a later insert or update
- * touches it. A live-query Collection publishes every TRUE row.
+ * An update from v='b' to v='a' enters eq(v,'a') by INSERT. Recording only the
+ * resulting key set cannot distinguish a wrongly labeled UPDATE. Similarly,
+ * an initial indexed snapshot cannot judge a bucket after its members change.
  *
- * Why an example can miss the failure: a direct `eq` filter treats FALSE and
- * UNKNOWN alike, because both drop the row; the difference appears only under
- * `not`. A subscription may skip a source batch that cannot satisfy its
- * predicate. That shortcut is wrong for `or`, for literals that other types
- * normalize onto (a Date equals its timestamp), and for a row that moves out of
- * the predicate, yet non-negated single-row examples pass all of those.
+ * SQL WHERE keeps only TRUE under Kleene logic. The evaluator contract in
+ * src/query/compiler/evaluators.ts specifies nullish UNKNOWN, NaN equality and
+ * Date/timestamp equality. The subscription contract turns entry into insert,
+ * a touched retained member into update, and exit into delete. A subscriber
+ * without initial state sees a matching row only after a later source write
+ * touches it. No-op publication remains the change-event history owner's law.
  *
- * Model: `expectedTruth` is an independent Kleene evaluator over plain row
- * objects, and `expectedVisible` adds the touched-row rule for a subscriber
- * without initial state. Neither imports production comparison,
- * normalization, prefilter, or virtual-field helpers.
+ * expectedTruth and expectedVisible independently compute membership. Callback
+ * messages follow from the previous and next expected membership plus keys
+ * changed by the source transaction. The comparison ignores independent-key
+ * event order, while retaining duplicate messages. It also compares the full
+ * key set reconstructed from callbacks and each live-query Collection.
  *
- * History grammar: rows carry field `v` from a value domain of equal and
- * unequal strings, a string that begins with the internal normalization
- * prefix, booleans, numbers, `NaN`, a valid Date, `null`, and a missing field.
- * Predicates are `eq` leaves over `v`, a literal, or a virtual field, composed
- * with `not`, `and`, and `or` up to depth three. A snapshot history may hold
- * pending optimistic inserts and applies no sync transactions: the
- * Collection holds synced commits while a user transaction persists, and the
- * optimistic-history oracle owns that law. A change history starts from synced
- * rows and applies up to six synced transactions of one to three operations.
- * Operations insert a new or previously deleted key, or update or delete an
- * existing key, so one transaction can move several rows across the predicate
- * boundary. An update
- * to an equivalent value, or a second update to one key in the same
- * transaction, is dropped from the history: whether a net no-op publishes is
- * change detection, which the change-event history oracle owns. Each history
- * runs unindexed and with a `BasicIndex` or `BTreeIndex` on `v`.
+ * Histories compose eq/not/and/or over one scalar or virtual field. They use
+ * nullable strings, booleans, numbers, NaN and a valid Date; source transactions
+ * insert, update, delete and reuse keys. Snapshot histories can retain pending
+ * optimistic inserts. The generated grammar keeps its existing size limits.
+ * Constructed conjunction histories move members in and out before snapshots.
  *
- * Production driver: a `mockSyncCollectionOptions` Collection; a live-query
- * Collection built with the public `eq`/`not`/`and`/`or` builder functions;
- * direct `subscribeChanges` subscribers with and without `includeInitialState`
- * using the equivalent IR (a subscriber is the callback of one subscription); peer subscribers whose `eq` predicates share one field
- * with different literals, plus one on a virtual field, so published changes
- * must be routed to exactly the subscribers they can satisfy; and the public
- * `Collection.currentStateAsChanges` snapshot. An index-only read also
- * checks equality conjuncts without permitting a scan fallback.
+ * Every history uses an unindexed Collection, BasicIndex, BTreeIndex, and a
+ * built-in BTreeIndex whose custom comparator groups non-null values together.
+ * Comparator-group order never changes exact WHERE equality. Each path checks
+ * live queries, initial/noninitial subscribers and peer filters; direct and
+ * eligible optimized-only snapshots run after subscription and every write.
+ * Calibrations reject wrong event types, stale snapshots, comparator-peer leaks
+ * and omitted constructed receiving paths.
  *
- * Refinement check: each consumer's exact key set equals the model after the
- * subscribers attach and after each sync transaction commits. Direct
- * subscribers are reconstructed from their callback batches. Fixed witnesses
- * for boundaries outside the generated grammar (Collection readiness, a
- * same-key update that stays TRUE, a pending optimistic delete, a layout-only
- * publication, and a restarted source) compare with written values, so they
- * are unit tests in where-predicate-publication.test.ts.
- *
- * Calibration: fixed histories separate Kleene from two-valued logic, and a
- * checker test requires the two-valued answer to fail. Production
- * mutants that returned FALSE for `eq(string, null)`, prefiltered on `or`
- * operands as if they were conjuncts, prefiltered number literals past Date or
- * NaN rows, skipped an empty
- * Collection-readiness batch, or skipped a batch while stale published rows awaited
- * reconciliation each passed the pre-existing `@tanstack/db` suite and fail
- * here.
- *
- * Known omissions: comparison operators other than `eq`, `in`, `like`,
- * Temporal and binary operands, joins, ordering, optimistic updates and
- * deletes, truncate, and failed replay are outside this owner. The structural
- * comparison, cold-join, and subscription replay oracles own those boundaries.
- * Generated cleanup and restart histories for filtered subscribers remain
- * open; the lifecycle publication owner needs a predicate dimension to reach
- * them. The mock sync source is a controlled provider; this oracle claims only
- * how the Collection filters and routes the sync transactions it supplies.
+ * This controlled-source oracle does not establish real-provider scheduling,
+ * IN/range/LIKE semantics, structural/Temporal/binary values, joins, ordering,
+ * optimistic updates/deletes, truncate or replay. Existing structural, join,
+ * optimistic and lifecycle oracle owners judge those separate contracts.
  */
 import { describe, expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
@@ -106,11 +69,13 @@ import {
 import {
   PREFIXED,
   equivalentFieldValues,
+  expectedTruth,
   expectedVisible,
   fixedChangeHistories,
   fixedHistories,
   fixedPrefilteredSnapshot,
   historyArbitrary,
+  literalValues,
   settledModelRow,
 } from './where-predicate-publication-model-oracle.js'
 import type {
@@ -206,18 +171,69 @@ const peerPredicates: ReadonlyArray<Predicate> = [
   },
 ]
 
+type Message = { key: string; type: `insert` | `update` | `delete` }
+type Fault =
+  | `entering-update`
+  | `stale-snapshot`
+  | `comparator-peer`
+  | `missing-state:${string}`
+type IndexPath = {
+  name: string
+  indexType?: typeof BasicIndex | typeof BTreeIndex
+  grouped?: boolean
+}
+const indexPaths: Array<IndexPath> = [
+  { name: `scan` },
+  { name: `BasicIndex`, indexType: BasicIndex },
+  { name: `BTreeIndex`, indexType: BTreeIndex },
+  { name: `BTreeIndex comparator group`, indexType: BTreeIndex, grouped: true },
+]
+const transitionState = (path: IndexPath) =>
+  `${path.name} conjunction snapshots after membership changes`
+const transitionStates = indexPaths.map(transitionState)
+const requiredStates = new WeakMap<History, ReadonlyArray<string>>()
+
+// Expected callback messages are the difference between independently matched
+// consumer memberships. A touched retained member is an update; independent
+// key order and batching are deliberately not part of this judgment.
+function expectedMessages(
+  previous: ReadonlySet<string>,
+  next: ReadonlySet<string>,
+  changed: ReadonlySet<string>,
+): Array<Message> {
+  return [...new Set([...previous, ...next])]
+    .flatMap((key): Array<Message> =>
+      !next.has(key)
+        ? [{ key, type: `delete` }]
+        : !previous.has(key)
+          ? [{ key, type: `insert` }]
+          : changed.has(key)
+            ? [{ key, type: `update` }]
+            : [],
+    )
+    .sort((a, b) => a.key.localeCompare(b.key) || a.type.localeCompare(b.type))
+}
+
 type Observation = {
   checkpoint: string
   consumer: Consumer
   keys: Array<string>
+  messages?: Array<Message>
 }
 
 let collectionSerial = 0
 
 async function observeHistory(
   history: History,
-  indexType?: typeof BasicIndex | typeof BTreeIndex,
-): Promise<{ observations: Array<Observation>; model: Array<Observation> }> {
+  path: IndexPath,
+  fault?: Fault,
+): Promise<{
+  observations: Array<Observation>
+  model: Array<Observation>
+  reached: Array<string>
+}> {
+  const { indexType } = path
+  const reached = new Set<string>()
   const seeds: Array<SeedRow & { id: string }> =
     history.kind === `snapshot`
       ? history.rows.map((seed, index) => ({ ...seed, id: `r${index}` }))
@@ -255,6 +271,8 @@ async function observeHistory(
   const touched = new Set<string>()
   const withInitial = new Set<string | number>()
   const withoutInitial = new Set<string | number>()
+  const messages = new Map<Consumer, Array<Message>>()
+  const previousMembership = new Map<Consumer, Set<string>>()
   const observations: Array<Observation> = []
   const model: Array<Observation> = []
   const record = (
@@ -282,17 +300,121 @@ async function observeHistory(
     predicate,
     visible: new Set<string | number>(),
   }))
-  const recordSubscribers = (checkpoint: string) => {
+  const callback = (consumer: Consumer, visible: Set<string | number>) => {
+    const pending: Array<Message> = []
+    messages.set(consumer, pending)
+    const updateKeys = recordVisibleKeys(visible)
+    return (changes: Parameters<typeof updateKeys>[0]) => {
+      pending.push(
+        ...changes.map(({ key, type }) => ({
+          key: String(key),
+          type:
+            fault === `entering-update` && type === `insert`
+              ? (`update` as const)
+              : type,
+        })),
+      )
+      updateKeys(changes)
+    }
+  }
+  let crossedMembership = false
+  const recordCallback = (
+    checkpoint: string,
+    consumer: Consumer,
+    visible: Set<string | number>,
+    changed: ReadonlySet<string>,
+    predicate = history.predicate,
+  ) => {
+    record(checkpoint, consumer, visible, predicate)
+    const expected = new Set(model.at(-1)!.keys)
+    const wanted = expectedMessages(
+      previousMembership.get(consumer) ?? new Set(),
+      expected,
+      changed,
+    )
+    observations.at(-1)!.messages = messages
+      .get(consumer)!
+      .splice(0)
+      .sort(
+        (a, b) => a.key.localeCompare(b.key) || a.type.localeCompare(b.type),
+      )
+    model.at(-1)!.messages = wanted
+    previousMembership.set(consumer, expected)
+    if (consumer === `subscriber with initial state`) {
+      crossedMembership =
+        wanted.some(({ type }) => type === `insert`) &&
+        wanted.some(({ type }) => type === `delete`)
+    }
+  }
+  const recordSubscribers = (
+    checkpoint: string,
+    changed: ReadonlySet<string> = new Set(),
+  ) => {
     record(checkpoint, `live query`, live.keys())
-    record(checkpoint, `subscriber with initial state`, withInitial)
-    record(checkpoint, `subscriber without initial state`, withoutInitial)
+    recordCallback(
+      checkpoint,
+      `subscriber with initial state`,
+      withInitial,
+      changed,
+    )
+    recordCallback(
+      checkpoint,
+      `subscriber without initial state`,
+      withoutInitial,
+      changed,
+    )
     for (const peer of peers) {
-      record(
+      recordCallback(
         checkpoint,
         `peer ${describePredicate(peer.predicate)}`,
         peer.visible,
+        changed,
         peer.predicate,
       )
+    }
+  }
+  const initialSnapshots = new Map<Consumer, Array<string>>()
+  const recordSnapshots = (checkpoint: string) => {
+    const where = irPredicate(history.predicate)
+    for (const optimizedOnly of [false, true]) {
+      if (
+        optimizedOnly &&
+        !(indexType && hasIndexedConjunct(history.predicate))
+      )
+        continue
+      const consumer = optimizedOnly ? `index-only snapshot` : `direct snapshot`
+      const snapshot = collection.currentStateAsChanges({
+        where,
+        optimizedOnly,
+      })
+      oracleAssertion(`${path.name} ${checkpoint} ${consumer}`, () =>
+        expect(snapshot).toBeDefined(),
+      )
+      let keys = snapshot!.map(({ key }) => String(key))
+      if (fault === `stale-snapshot` && initialSnapshots.has(consumer))
+        keys = initialSnapshots.get(consumer)!
+      if (fault === `comparator-peer` && path.grouped) {
+        const peer = [...modelRows.values()].find(
+          (row) =>
+            row.v !== null &&
+            row.v !== MISSING &&
+            expectedTruth(history.predicate, row) === false,
+        )
+        if (peer) keys = [...new Set([...keys, peer.id])]
+      }
+      if (!initialSnapshots.has(consumer)) initialSnapshots.set(consumer, keys)
+      record(checkpoint, consumer, keys)
+      if (
+        checkpoint !== `after subscribe` &&
+        crossedMembership &&
+        history.predicate.kind === `and` &&
+        hasIndexedConjunct(history.predicate) &&
+        (!indexType || optimizedOnly)
+      ) {
+        const matching = expectedVisible(history.predicate, modelRows)
+        if (matching.length > 0 && matching.length < modelRows.size)
+          reached.add(transitionState(path))
+      }
     }
   }
 
@@ -300,7 +422,10 @@ async function observeHistory(
   await withOracleCleanup(async () => {
     await collection.stateWhenReady()
     if (indexType) {
-      collection.createIndex((row) => row.v, { indexType })
+      collection.createIndex((row) => row.v, {
+        indexType,
+        ...(path.grouped ? { options: { compareFn: () => 0 } } : {}),
+      })
     }
     // Pending optimistic inserts stay local: the adapter's onInsert awaits a
     // sync acknowledgement that this history never sends.
@@ -309,48 +434,31 @@ async function observeHistory(
     }
     await live.preload()
     subscriptions.push(
-      collection.subscribeChanges(recordVisibleKeys(withInitial), {
-        includeInitialState: true,
-        whereExpression: irPredicate(history.predicate),
-      }),
-      collection.subscribeChanges(recordVisibleKeys(withoutInitial), {
-        whereExpression: irPredicate(history.predicate),
-      }),
-      ...peers.map((peer) =>
-        collection.subscribeChanges(recordVisibleKeys(peer.visible), {
+      collection.subscribeChanges(
+        callback(`subscriber with initial state`, withInitial),
+        {
           includeInitialState: true,
-          whereExpression: irPredicate(peer.predicate),
-        }),
+          whereExpression: irPredicate(history.predicate),
+        },
+      ),
+      collection.subscribeChanges(
+        callback(`subscriber without initial state`, withoutInitial),
+        {
+          whereExpression: irPredicate(history.predicate),
+        },
+      ),
+      ...peers.map((peer) =>
+        collection.subscribeChanges(
+          callback(`peer ${describePredicate(peer.predicate)}`, peer.visible),
+          {
+            includeInitialState: true,
+            whereExpression: irPredicate(peer.predicate),
+          },
+        ),
       ),
     )
     recordSubscribers(`after subscribe`)
-    const where = irPredicate(history.predicate)
-    const snapshot = collection.currentStateAsChanges({ where })
-    oracleAssertion(
-      `${indexType?.name ?? `scan`} after subscribe direct snapshot`,
-      () => expect(snapshot).toBeDefined(),
-    )
-    record(
-      `after subscribe`,
-      `direct snapshot`,
-      snapshot!.map((change) => change.key),
-    )
-
-    if (indexType && hasIndexedConjunct(history.predicate)) {
-      const indexed = collection.currentStateAsChanges({
-        where,
-        optimizedOnly: true,
-      })
-      oracleAssertion(
-        `${indexType.name} after subscribe index-only snapshot`,
-        () => expect(indexed).toBeDefined(),
-      )
-      record(
-        `after subscribe`,
-        `index-only snapshot`,
-        indexed!.map((change) => change.key),
-      )
-    }
+    recordSnapshots(`after subscribe`)
 
     if (history.kind === `changes`) {
       let nextKey = 0
@@ -360,6 +468,7 @@ async function observeHistory(
       for (const [step, operations] of history.transactions.entries()) {
         collection.utils.begin()
         const updatedKeys = new Set<string>()
+        const changed = new Set<string>()
         const reusableKeys = [...deletedKeys]
         for (const operation of operations) {
           const keys = [...modelRows.keys()]
@@ -381,6 +490,7 @@ async function observeHistory(
             })
             modelRows.set(id, settledModelRow(id, operation.v))
             touched.add(id)
+            changed.add(id)
             continue
           }
           // Targets name a current key; an empty Collection has none.
@@ -391,6 +501,7 @@ async function observeHistory(
             modelRows.delete(id)
             touched.delete(id)
             deletedKeys.push(id)
+            changed.add(id)
             continue
           }
           if (
@@ -408,9 +519,11 @@ async function observeHistory(
           })
           modelRows.set(id, settledModelRow(id, operation.v))
           touched.add(id)
+          changed.add(id)
         }
         collection.utils.commit()
-        recordSubscribers(`after transaction ${step}`)
+        recordSubscribers(`after transaction ${step}`, changed)
+        recordSnapshots(`after transaction ${step}`)
       }
     }
   }, [
@@ -420,26 +533,39 @@ async function observeHistory(
     () => live.cleanup(),
     () => collection.cleanup(),
   ])
-  return { observations, model }
+  return { observations, model, reached: [...reached] }
 }
 
-async function runHistory(history: History): Promise<void> {
-  for (const indexType of [undefined, BasicIndex, BTreeIndex]) {
-    const { observations, model } = await observeHistory(history, indexType)
-    const path = `${indexType?.name ?? `scan`} path for ${describePredicate(history.predicate)}`
-    const listObservations = (list: Array<Observation>) =>
-      list.map((o) => `${o.checkpoint} ${o.consumer}: [${o.keys.join(`,`)}]`)
-    oracleAssertion(path, () =>
-      expect(listObservations(observations), path).toEqual(
-        listObservations(model),
-      ),
+async function runHistory(
+  history: History,
+  observe: (checkpoint: string, value: unknown) => void = () => {},
+  fault?: Fault,
+): Promise<void> {
+  const reached = new Set<string>()
+  for (const path of indexPaths) {
+    const result = await observeHistory(history, path, fault)
+    oracleAssertion(
+      `${path.name} path for ${describePredicate(history.predicate)}`,
+      () => expect(result.observations).toEqual(result.model),
     )
+    for (const state of result.reached) {
+      if (fault !== `missing-state:${state}`) {
+        reached.add(state)
+        observe(`reach`, state)
+      }
+    }
   }
+  const required = requiredStates.get(history)
+  if (required)
+    oracleAssertion(`constructed snapshot paths`, () =>
+      expect([...reached]).toEqual(expect.arrayContaining([...required])),
+    )
 }
 
 // The check is `runHistory`: it runs each generated history unindexed, with a
-// BasicIndex, and with a BTreeIndex. It compares every consumer's observed key set with the model's
-// keys after each checkpoint. The model is `expectedTruth`, the Kleene
+// BasicIndex, and with ordinary/custom-comparator BTreeIndex paths. It compares
+// callback types and every consumer's key set with independent expectations
+// after each checkpoint. The model is `expectedTruth`, the Kleene
 // evaluator, and `expectedVisible`, which adds the touched-row rule for a
 // subscriber without initial state. The named and generated properties reach
 // them; the witness tests in where-predicate-publication.test.ts do not. The
@@ -485,20 +611,52 @@ const namedFixedHistories = new Map(
   ),
 )
 
+// Every construction changes one matching and one nonmatching row in the
+// same transaction. Generated values, extra rows, and later transactions vary;
+// all four receiving paths must observe this crossing, including exact buckets
+// inside a custom comparator's single non-null ordering group.
+function constructTransition(history: History): History {
+  const values =
+    history.kind === `changes` ? history.rows : history.rows.map(({ v }) => v)
+  const target =
+    values.find(
+      (value) =>
+        value !== null &&
+        literalValues.some((literal) => Object.is(literal, value)),
+    ) ?? `a`
+  const other =
+    typeof target === `boolean` ? !target : target === `a` ? `b` : `a`
+  const built: History = {
+    kind: `changes`,
+    rows: [target, other, ...values.slice(0, 3)],
+    predicate: { kind: `and`, args: [fieldEq(target), fieldEq(target)] },
+    transactions: [
+      [
+        { type: `update`, target: 0, v: other },
+        { type: `update`, target: 1, v: target },
+      ],
+      ...(history.kind === `changes` ? history.transactions.slice(0, 5) : []),
+    ],
+  }
+  requiredStates.set(built, transitionStates)
+  return built
+}
+const transitionConstruction = `a generated equality conjunction changes membership before snapshots`
+
 describe(`WHERE predicate publication oracle`, () => {
-  // The complete existing helper keeps its independent Kleene model and all
-  // consumer comparisons. The adapter records data and retains assertion
+  // Keep the independent Kleene model and compare every receiving path. The adapter records data and retains assertion
   // diagnostics separately; setup and cleanup errors remain driver errors.
   oracleProperty({
     id: property,
     law: {
-      statement: `Every filtered consumer publishes exactly the TRUE rows at each original comparison checkpoint.`,
+      statement: `Filtered consumers publish exactly the TRUE rows and their entry/update/exit messages; snapshots reflect that predicate after subscription and each source transaction.`,
       authority: `The SQL three-valued filtering and subscription contract stated at the start of this owner.`,
-      limits: `The unchanged bounded predicate and source-transaction grammar, on scan, BasicIndex and BTreeIndex paths; cleanup and restart remain outside generated histories.`,
+      limits: `The bounded predicate and source-transaction grammar on scan, BasicIndex, BTreeIndex and custom comparator-group BTree paths; callback type/key and snapshot membership, without cleanup or restart histories.`,
     },
     owns: [
       'src/collection/index.ts#createCollection',
       'src/indexes/basic-index.ts',
+      'src/indexes/btree-index.ts#BTreeIndex.[readExactBucket]',
       'src/utils/index-optimization.ts#optimizeExpressionWithIndexes',
       'src/query/live-query-collection.ts#createLiveQueryCollection',
     ],
@@ -506,16 +664,68 @@ describe(`WHERE predicate publication oracle`, () => {
       arbitrary: historyArbitrary,
       runs: 80,
       fixedSeeds: [44_500_301],
-      states: [],
-      constructed: [],
+      fixed: [
+        {
+          name: `a source update enters an equality subscription`,
+          history: {
+            kind: `changes`,
+            rows: [`b`],
+            predicate: fieldEq(`a`),
+            transactions: [[{ type: `update`, target: 0, v: `a` }]],
+          },
+        },
+        {
+          name: `exactly distinct strings share a comparator group`,
+          history: {
+            kind: `changes`,
+            rows: [`A`, `a`],
+            predicate: { kind: `and`, args: [fieldEq(`A`), fieldEq(`A`)] },
+            transactions: [
+              [
+                { type: `update`, target: 0, v: `a` },
+                { type: `update`, target: 1, v: `A` },
+              ],
+            ],
+          },
+        },
+      ],
+      states: transitionStates,
+      constructed: [
+        {
+          name: transitionConstruction,
+          enters: transitionStates,
+          build: constructTransition,
+        },
+      ],
     },
     resolve: (history) => ({ history }),
     model: recordedAssertionJudgment,
     driver: (plan: { history: History }, observe) =>
       recordAssertionJudgment(property, plan, observe, () =>
-        runHistory(plan.history),
+        runHistory(plan.history, observe),
       ),
     check: forwardAssertionJudgment,
+    calibrations: [
+      ...(
+        [
+          `entering-update`,
+          `stale-snapshot`,
+          `comparator-peer`,
+          ...transitionStates.map((state) => `missing-state:${state}` as const),
+        ] as const
+      ).map((fault) => ({
+        name: `rejects ${fault}`,
+        law: property,
+        history: { constructed: transitionConstruction },
+        driver: (
+          plan: { history: History },
+          observe: (checkpoint: string, value: unknown) => void,
+        ) =>
+          recordAssertionJudgment(property, plan, observe, () =>
+            runHistory(plan.history, observe, fault),
+          ),
+      })),
+    ],
   })
 
   // The named histories hold `MISSING` and Date values, which the generated
@@ -524,13 +734,14 @@ describe(`WHERE predicate publication oracle`, () => {
   oracleProperty({
     id: `where-predicate.publication-fixed`,
     law: {
-      statement: `Every filtered consumer publishes exactly the TRUE rows at each original comparison checkpoint.`,
+      statement: `Filtered consumers publish exactly the TRUE rows and their entry/update/exit messages; snapshots reflect that predicate after subscription and each source transaction.`,
       authority: `The SQL three-valued filtering and subscription contract stated at the start of this owner.`,
       limits: `Named regressions that the generated predicate grammar cannot take back; each is replayed through the same driver and comparison.`,
     },
     owns: [
       'src/collection/index.ts#createCollection',
       'src/indexes/basic-index.ts',
+      'src/indexes/btree-index.ts#BTreeIndex.[readExactBucket]',
       'src/utils/index-optimization.ts#optimizeExpressionWithIndexes',
       'src/query/live-query-collection.ts#createLiveQueryCollection',
     ],
@@ -540,7 +751,7 @@ describe(`WHERE predicate publication oracle`, () => {
     model: recordedAssertionJudgment,
     driver: (plan: { history: History }, observe) =>
       recordAssertionJudgment(property, plan, observe, () =>
-        runHistory(plan.history),
+        runHistory(plan.history, observe),
       ),
     check: forwardAssertionJudgment,
   })
