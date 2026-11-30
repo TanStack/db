@@ -736,6 +736,7 @@ const staticOracleProperties = [
   `supabase.mutation-confirmation`,
   `supabase.query-once-aggregate.controlled`,
   `supabase.query-once-aggregate.foreign-source`,
+  `supabase.filtered-ordered-window.controlled`,
   `query.persisted-write-precedence`,
   `query.retained-scoped-hydration`,
   `query.cached-peer-claim`,

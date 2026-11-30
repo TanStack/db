@@ -30,6 +30,7 @@ import {
 import fc from 'fast-check'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { experimental_queryOnce } from '../src/index'
+import { registerOrderedWindowOracle } from './ordered-window-oracle'
 import {
   aggregateQuery,
   aliasesOf,
@@ -52,6 +53,8 @@ type Wire = Record<Column, number | string | null>
 type Truth = boolean | null
 
 const TABLE_PATH = `/rest/v1/query_once_rows`
+/** PostgREST's `db-max-rows`: the local stack's `max_rows = 2`. */
+const MAX_ROWS = 2
 const NUMERIC: ReadonlyArray<Column> = [`id`, `score`]
 const INSTANT: ReadonlyArray<Column> = [`recorded_at`]
 const COLUMNS: ReadonlyArray<Column> = [
@@ -359,9 +362,10 @@ function respond(rows: ReadonlyArray<Wire>, url: URL): Response {
   const body = select(selection, order(params.get(`order`), matched))
   const offset = Number(params.get(`offset`) ?? 0)
   const limit = params.get(`limit`)
+  // The cap bounds every response, whatever limit the request asked for.
   const page = body.slice(
     offset,
-    limit === null ? undefined : offset + Number(limit),
+    offset + Math.min(limit === null ? MAX_ROWS : Number(limit), MAX_ROWS),
   )
   const end = offset + page.length - 1
   return Response.json(page, {
@@ -403,6 +407,32 @@ function controlledPostgrest(rows: ReadonlyArray<Wire>): typeof fetch {
 let table: ReadonlyArray<Wire> = []
 let serial = 0
 
+const controlledReceiver = {
+  seed: (rows: ReadonlyArray<SeedRow>) => {
+    table = rows.map((row) => ({ ...row }))
+    return Promise.resolve()
+  },
+  client: () => {
+    const requests: Array<URL> = []
+    const postgrest = controlledPostgrest(table)
+    const supabase = createClient(`http://localhost:54321`, `test-key`, {
+      auth: {
+        persistSession: false,
+        storageKey: `supabase-query-once-${serial++}`,
+      },
+      global: {
+        fetch: (input, init) => {
+          requests.push(
+            new URL(input instanceof Request ? input.url : String(input)),
+          )
+          return postgrest(input, init)
+        },
+      },
+    })
+    return { supabase, requests }
+  },
+}
+
 registerQueryOnceAggregateOracle({
   id: `supabase.query-once-aggregate.controlled`,
   // The route law also judges the marker that identifies a Supabase table.
@@ -410,32 +440,19 @@ registerQueryOnceAggregateOracle({
     `src/query-once.ts#experimental_queryOnce`,
     `src/db.ts#createSupabaseConfig`,
   ],
-  limits: `Select aliases only, one controlled PostgREST table with SQL semantics for its filters and aggregates, no text min/max or grouped aggregates, no real collation.`,
-  receiver: {
-    seed: (rows: ReadonlyArray<SeedRow>) => {
-      table = rows.map((row) => ({ ...row }))
-      return Promise.resolve()
-    },
-    client: () => {
-      const requests: Array<URL> = []
-      const postgrest = controlledPostgrest(table)
-      const supabase = createClient(`http://localhost:54321`, `test-key`, {
-        auth: {
-          persistSession: false,
-          storageKey: `supabase-query-once-${serial++}`,
-        },
-        global: {
-          fetch: (input, init) => {
-            requests.push(
-              new URL(input instanceof Request ? input.url : String(input)),
-            )
-            return postgrest(input, init)
-          },
-        },
-      })
-      return { supabase, requests }
-    },
-  },
+  limits: `Select aliases only, one controlled PostgREST table with SQL semantics for its filters and aggregates and a two-row response cap, no text min/max or grouped aggregates, no real collation.`,
+  receiver: controlledReceiver,
+})
+
+// The same controlled PostgREST receives the on-demand ordered-window oracle.
+// Its two-row cap makes every window page past the provider cap, and the
+// eager auto-index that the Supabase config sets is what lets an ordered
+// on-demand window continue past its boundary.
+registerOrderedWindowOracle({
+  id: `supabase.filtered-ordered-window.controlled`,
+  owns: [`src/functions.ts#supabaseQueryFn`, `src/db.ts#createSupabaseConfig`],
+  limits: `One controlled PostgREST table with SQL semantics for its filters, ordering, and two-row response cap, and a bounded window. Text order follows JavaScript comparison, not a database collation. Live windows use native or parsed order and can grow with both terms. Standalone ascending and descending cursors have no preceding boundary probe and use a leading-value cursor when the order has multiple terms.`,
+  receiver: controlledReceiver,
 })
 
 // ── A collection this package did not create ────────────────────────

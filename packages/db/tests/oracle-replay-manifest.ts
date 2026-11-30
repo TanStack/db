@@ -2072,6 +2072,10 @@ owners.set(
   `packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts`,
 )
 owners.set(
+  `supabase.filtered-ordered-window.controlled`,
+  `packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts`,
+)
+owners.set(
   `supabase.filtered-ordered-window`,
   `packages/supabase-db-collection/e2e/query-once-aggregate-oracle.e2e.test.ts`,
 )

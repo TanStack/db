@@ -750,6 +750,14 @@ async function runHistory(
     async () => {
       for (const [index, spec] of queries.entries()) {
         const label = `query ${index}: ${JSON.stringify(spec)}`
+        // A previous query's on-demand load can still be paging past the
+        // provider cap. Wait until the client has been quiet for a few turns,
+        // so this query's route is read from its own requests only.
+        for (let quiet = 0, seen = -1; quiet < 3;) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0))
+          if (production.requests.length === seen) quiet++
+          else ((quiet = 0), (seen = production.requests.length))
+        }
         production.requests.length = 0
         const actual = await settle(() =>
           experimental_queryOnce(
