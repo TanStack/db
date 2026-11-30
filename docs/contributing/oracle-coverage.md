@@ -9547,7 +9547,8 @@ the lifecycle driver. See [issue #2484 evidence](oracle-reviews/issue-2484-event
 The cursor oracle also owns the local ordering observed through
 `Collection.currentStateAsChanges` after preload. It uses an independent
 nullable tuple comparison and the collection's public iteration order to
-judge prefixes, including the order of rows tied on every authored term.
+judge prefixes and full snapshots, including the order of rows tied on every
+authored term.
 Its four-row driver inserts two copies of each generated tuple under distinct
 keys. The constructed histories copy the generated boundary into the
 candidate's authored terms, with five full ties per campaign for each of
@@ -9555,12 +9556,21 @@ the exact-width and partial-width grammars.
 
 The #2491 scan work target is at most one read of the stable leading order
 field per input row during one snapshot. Both seeded and random campaigns
-enforce it by counting each row separately for limits one and two. A calibration
-rejects two reads of one row even when the total remains below four. The parent
-and a mutant that reads the
-values on every comparison both exceed four reads. This evidence covers
+enforce it by counting each row separately for limits one, two, four, and no
+limit. Calibrations reject swapping only the final tied pair after a correct
+prefix, and two reads of one row even when the total remains below four. The
+parent and a mutant that reads values on every comparison both exceed four
+reads. This evidence covers
 unindexed, nullable numeric terms and stable nested getters. It does not
 cover indexed traversal, stateful getters, or adapter continuation.
+
+The [tail-order review](https://github.com/TanStack/db/pull/2502#discussion_r4745793065)
+found that the limit-one and limit-two observations on `ef89740b6` could not
+judge the final tied pair. The added calibration fails with those original
+limits because the check accepts the wrong observation. Including limit four
+and no limit rejects that swap; the cursor oracle's 64 tests pass on unchanged
+production. Each width grammar retains five constructed full-tie histories
+in each fixed-seed and random campaign, with the same generated run budgets.
 
 ## B-tree equality conjuncts (#2491)
 

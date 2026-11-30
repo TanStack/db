@@ -113,7 +113,10 @@ async function expectLocalTupleOrder(
   terms: ReadonlyArray<Term>,
   boundary: ReadonlyArray<unknown>,
   candidate: ReadonlyArray<unknown>,
-  fault?: `reverse-observed-order` | `repeat-one-leading-read`,
+  fault?:
+    | `reverse-observed-order`
+    | `repeat-one-leading-read`
+    | `swap-final-tied-pair`,
 ): Promise<void> {
   const input = [
     { id: `candidate`, values: candidate },
@@ -165,7 +168,9 @@ async function expectLocalTupleOrder(
         ...order[0]!,
         expression: new PropRef([`observed`, `first`]),
       }
-      for (const limit of [1, 2]) {
+      // Prefixes exercise truncation; full-size and unbounded snapshots also
+      // expose the final tie group, whose order those prefixes cannot judge.
+      for (const limit of [1, 2, input.length, undefined]) {
         firstTermReads.clear()
         const actual = collection
           .currentStateAsChanges({
@@ -173,11 +178,13 @@ async function expectLocalTupleOrder(
             limit,
           })
           ?.map(({ key }) => key)
-        oracleAssertion('expectLocalTupleOrder', () =>
+        oracleAssertion(`expectLocalTupleOrder at limit ${limit}`, () =>
           expect(
             fault === `reverse-observed-order` && limit === 2
               ? actual?.slice().reverse()
-              : actual,
+              : fault === `swap-final-tied-pair` && actual?.length === 4
+                ? [actual[0], actual[1], actual[3], actual[2]]
+                : actual,
           ).toEqual(expected.slice(0, limit)),
         )
         // The #2491 scan work target permits at most one read of the stable
@@ -637,6 +644,23 @@ describe(`buildCursor properties`, () => {
       }
     },
     check: forwardAssertionJudgment,
+    calibrations: [
+      {
+        name: `rejects swapping the final tied pair after a correct prefix`,
+        law: `cursor.exact-local-order`,
+        history: {
+          constructed: `copy the generated boundary into the candidate's authored terms`,
+        },
+        driver: (plan, observe) =>
+          recordAssertionJudgment(
+            `cursor.exact-local-order`,
+            plan,
+            observe,
+            () =>
+              expectLocalTupleOrder(...plan.history, `swap-final-tied-pair`),
+          ),
+      },
+    ],
   })
 
   oracleProperty({
