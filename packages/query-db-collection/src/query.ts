@@ -1663,7 +1663,10 @@ function createQueryRuntime(
       }
     })
 
-  const releaseQueryCache = (allHashedKeys: ReadonlySet<string>) => {
+  const releaseQueryCache = (
+    allHashedKeys: ReadonlySet<string>,
+    removeObserved = isEager,
+  ) => {
     fetchStartGenerations.clear()
     unownedDirectWritePositions.clear()
     acceptedRowPositions.clear()
@@ -1676,7 +1679,7 @@ function createQueryRuntime(
       )
       if (
         belongsToCleanup &&
-        (isEager ||
+        (removeObserved ||
           (ownedCacheQueries[0].has(query) && query.getObserversCount() === 0))
       ) {
         getQueryCache().remove(query)
@@ -1798,15 +1801,6 @@ function createQueryRuntime(
     )
 
     return localObserver
-  }
-
-  const startEagerProvider = (): PreparedEagerQuery => {
-    const key = getBaseQueryKey()
-    const query = openQueryObserver(key, hashKey(key))
-    // Hold the Query lease while the persisted result handlers load. The
-    // installed sync run subscribes before this bootstrap lease is released.
-    const release = query.subscribe(() => {})
-    return [key, query, release]
   }
 
   const bindings = [
@@ -1970,26 +1964,30 @@ function createQueryRuntime(
       removeQuery = remove
       return stopWatching
     }
-    const prepared = !onDemand && !expired ? startEagerProvider() : undefined
-    input[5] = prepared
-    let releaseProvider = prepared?.[2]
-    const releaseBootstrap = () => {
-      const release = releaseProvider
-      releaseProvider = undefined
-      release?.()
-    }
     const isCurrentRun = () => activeSyncSession[0] === session
     const stopBeforeInstall = () => {
       if (!isCurrentRun()) return
-      stopWatching()
-      releaseBootstrap()
       activeSyncSession[0] = undefined
       eagerStartup[0] = undefined
+      stopWatching()
+      // A subscription can throw after Query Core attaches the observer.
+      observers.forEach((observer) => observer.destroy())
       const hashes = new Set(hashToQueryKey.keys())
       observers.clear()
       hashToQueryKey.clear()
       queryRefCounts.clear()
-      releaseQueryCache(hashes)
+      releaseQueryCache(hashes, false)
+    }
+    try {
+      if (!onDemand && !expired) {
+        const key = getBaseQueryKey()
+        const observer = openQueryObserver(key, hashKey(key))
+        // Hold the Query lease until the installed runtime subscribes.
+        input[5] = [key, observer, observer.subscribe(() => {})]
+      }
+    } catch (error) {
+      stopBeforeInstall()
+      throw error
     }
 
     let installed: SyncConfigRes | undefined
@@ -2002,7 +2000,7 @@ function createQueryRuntime(
           if (isCurrentRun()) {
             eagerStartup[0] = undefined
             installed = run(module)
-            releaseBootstrap()
+            input[5]?.[2]()
           }
           resolve(installed)
         })

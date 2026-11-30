@@ -2222,43 +2222,104 @@ oracleProperty({
  * Collection's ownership survives refusal and remains usable.
  */
 const syncRefusals = ['key factory', 'persistence capability'] as const
+const bootstrapRefusals = [
+  'bootstrap key factory',
+  'bootstrap subscribe',
+] as const
+const startRefusalHistories = [false, true].flatMap((peer) => [
+  ...syncRefusals.map((refusal) => ({ refusal, peer })),
+  ...bootstrapRefusals.flatMap((refusal) =>
+    (['fake', 'sqlite'] as const).map((storage) => ({
+      refusal,
+      peer,
+      storage,
+    })),
+  ),
+])
+type StartRefusalHistory = (typeof startRefusalHistories)[number]
+
+function refusalReach(history: StartRefusalHistory): string {
+  return 'storage' in history
+    ? `${history.storage} ${history.refusal}`
+    : history.refusal
+}
 oracleProperty({
   id: 'query-db.ownership.sync-start-refusal',
   law: {
     statement:
-      'A synchronous Query sync start refusal propagates the failure, relinquishes its QueryClient mount, and grants no manual-write context.',
+      'A synchronous Query sync start refusal propagates the failure, releases its mount, cache watcher and observer, and grants no manual-write context.',
     authority:
       'Collection sync-run lifecycle, QueryClient mount/unmount ownership, and the Query guide’s documented standalone focus and reconnect behavior.',
     limits:
-      'One failed eager start, with or without an independent ready Collection on the same QueryClient. Synchronous key generation and persistence admission refusals.',
+      'One failed eager start, with or without a ready peer. Cold bootstrap refusal before and after observer admission, including a peer sharing the same Query in memory and Node SQLite.',
   },
   owns: ['src/query.ts#queryCollectionOptions'],
   histories: {
-    enumerated: syncRefusals.flatMap((refusal) =>
-      [false, true].map((peer) => ({ refusal, peer })),
-    ),
-    states: [...syncRefusals],
+    enumerated: startRefusalHistories,
+    states: [...new Set(startRefusalHistories.map(refusalReach))],
   },
-  model: ({ refusal, peer }) => [
-    fact('reach', refusal),
-    fact('startup refusal', refusal),
+  model: (history: StartRefusalHistory) => [
+    fact('reach', refusalReach(history)),
+    fact('startup refusal', history.refusal),
     fact('resources after refusal', {
-      mounts: Number(peer),
+      mounts: Number(history.peer),
+      watchers: Number(history.peer),
+      observers: Number(history.peer && 'storage' in history),
       write: 'SyncNotInitializedError',
       providerCalls: 0,
     }),
-    fact('mounts after cleanup', 0),
+    fact('resources after cleanup', { mounts: 0, watchers: 0 }),
   ],
-  async driver({ refusal, peer: hasPeer }, observe) {
+  async driver(history: StartRefusalHistory, observe) {
+    const { refusal, peer: hasPeer } = history
+    const delivery = createDeferred<void>()
+    vi.resetModules()
+    const { queryCollectionOptions: optionsFor } =
+      await import('../src/query.js')
+    const { createCollection: makeCollection } = await import('@tanstack/db')
+    const { persistedCollectionOptions } =
+      await import('../../db-sqlite-persistence-core/src/index.js')
+    const { createStorage } =
+      await import('./persisted-direct-write-support.js')
+    const id = 'startup-refusal'
+    const storage =
+      'storage' in history ? createStorage(history.storage, [], id) : undefined
+    if (storage) {
+      vi.doMock('../src/query-sync', async (original) => {
+        await delivery.promise
+        return original()
+      })
+    }
     const client = createQueryClient()
     const mount = vi.spyOn(client, 'mount')
     const unmount = vi.spyOn(client, 'unmount')
     const mounts = () => mount.mock.calls.length - unmount.mock.calls.length
+    const cache = client.getQueryCache()
+    const subscribe = cache.subscribe
+    const watchers = new Set<() => void>()
+    let observerAdded = false
+    let armed = false
+    const stopRecording = subscribe((event) => {
+      if (
+        armed &&
+        event.type === 'observerAdded' &&
+        event.query.queryKey[0] === id
+      )
+        observerAdded = true
+    })
+    vi.spyOn(cache, 'subscribe').mockImplementation((listener) => {
+      const detach = subscribe(listener)
+      watchers.add(detach)
+      return () => {
+        watchers.delete(detach)
+        detach()
+      }
+    })
     const peer = hasPeer
-      ? createCollection(
-          queryCollectionOptions({
+      ? makeCollection(
+          optionsFor({
             queryClient: client,
-            queryKey: ['startup-peer'],
+            queryKey: [storage ? id : 'startup-peer'],
             queryFn: async () => [{ id: 'peer' }],
             getKey: ({ id }) => id,
           }),
@@ -2266,31 +2327,50 @@ oracleProperty({
       : undefined
     const keyError = new Error('query key refused startup')
     const queryFn = vi.fn(async () => [{ id: 'result' }])
-    let armed = false
-    const options = queryCollectionOptions({
+    let keyReads = 0
+    const options = optionsFor({
+      id,
       queryClient: client,
       queryKey: () => {
-        if (armed && refusal === 'key factory') throw keyError
-        return ['startup-refusal']
+        if (armed) {
+          keyReads++
+          if (
+            refusal === 'key factory' ||
+            (refusal === 'bootstrap key factory' && keyReads === 2)
+          )
+            throw keyError
+        }
+        return [id]
+      },
+      enabled: () => {
+        if (refusal === 'bootstrap subscribe' && observerAdded) throw keyError
+        return true
       },
       queryFn,
-      getKey: ({ id }) => id,
+      getKey: ({ id: key }) => key,
     })
     const metadata = createInMemorySyncMetadataApi<string, { id: string }>().api
-    const collection = createCollection({
-      ...options,
-      sync: {
-        sync: (params: Parameters<typeof options.sync.sync>[0]) =>
-          options.sync.sync(
-            refusal === 'persistence capability'
-              ? {
-                  ...params,
-                  metadata: { ...metadata, persistence: undefined! },
-                }
-              : params,
-          ),
-      },
-    })
+    const collection = makeCollection(
+      storage
+        ? persistedCollectionOptions({
+            ...options,
+            persistence: storage.persistence,
+          })
+        : {
+            ...options,
+            sync: {
+              sync: (params: Parameters<typeof options.sync.sync>[0]) =>
+                options.sync.sync(
+                  refusal === 'persistence capability'
+                    ? {
+                        ...params,
+                        metadata: { ...metadata, persistence: undefined! },
+                      }
+                    : params,
+                ),
+            },
+          },
+    )
     try {
       await peer?.preload()
       armed = true
@@ -2299,11 +2379,12 @@ oracleProperty({
       )
       const error = started.outcome === 'rejected' ? started.error : undefined
       const errorName = diagnosticField(error, 'name')
-      observe('reach', refusal)
+      observe('reach', refusalReach(history))
       observe(
         'startup refusal',
-        error === keyError
-          ? 'key factory'
+        error === keyError ||
+          (error instanceof Error && error.cause === keyError)
+          ? refusal
           : errorName === 'InvalidSyncPersistenceCapabilityError'
             ? 'persistence capability'
             : errorName,
@@ -2315,6 +2396,9 @@ oracleProperty({
       )
       observe('resources after refusal', {
         mounts: mounts(),
+        watchers: watchers.size,
+        observers:
+          cache.find({ queryKey: [id], exact: true })?.getObserversCount() ?? 0,
         write:
           write.outcome === 'rejected'
             ? diagnosticField(write.error, 'name')
@@ -2323,11 +2407,19 @@ oracleProperty({
       })
       await collection.cleanup()
       await peer?.cleanup()
-      observe('mounts after cleanup', mounts())
+      observe('resources after cleanup', {
+        mounts: mounts(),
+        watchers: watchers.size,
+      })
     } finally {
+      delivery.resolve()
+      vi.doUnmock('../src/query-sync')
       await Promise.allSettled([collection.cleanup(), peer?.cleanup()])
+      stopRecording()
+      for (const detach of watchers) detach()
       while (mounts() > 0) client.unmount()
       client.clear()
+      await storage?.close()
     }
   },
   check: (_history, trace, expected) =>

@@ -9687,6 +9687,17 @@ the lifecycle driver. See [issue #2484 evidence](oracle-reviews/issue-2484-event
   use eager Collections and reach validation before Query observer
   admission.
 
+The sync-start refusal owner also checks rollback before runtime installation
+on an eager persisted Collection. Eight histories cross memory and Node
+SQLite, key generation and observer subscription throws, and an optional
+peer sharing the same physical Query. On `7c6b47e12`, all eight histories
+retain a cache watcher. The subscription cases also retain a Query observer.
+The repair invalidates the run, releases its watcher and observer, and
+propagates the original exception. A mutant omitting watcher teardown fails
+all eight. A mutant removing the shared Query fails the two histories that
+attach an observer alongside a peer. These histories cover the cold bootstrap
+before runtime adoption.
+
 The ordered runtime startup oracle also crosses each original history with
 healthy module delivery that takes longer than the former 50 ms deadline.
 The deadline reported a failed recovery in all five delayed histories.
