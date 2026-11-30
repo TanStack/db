@@ -1,116 +1,151 @@
 import { UnaryOperator } from '../graph.js'
 import { unaryOperator } from '../unary-operator.js'
+import { compareKeys } from '../utils.js'
 import { TopKState, topKBatch } from './topKState.js'
-import { createKeyedComparator } from './topKArray.js'
-import type { IndexedValue } from './topKArray.js'
+import type { IndexedValue, TopKOutput, TopKShared } from './topKState.js'
 import type {
   DifferenceStreamReader,
   DifferenceStreamWriter,
 } from '../graph.js'
 import type { PipedOperator } from '../types.js'
 
-export interface TopKWithFractionalIndexOptions {
+export interface TopKWithFractionalIndexOptions<K = any, T = any> {
   limit?: number
   offset?: number
   setSizeCallback?: SetSizeCallback
   setWindowFn?: (
     windowFn: (options: { offset?: number; limit?: number }) => void,
   ) => void
+  /** Rows with the same group key share one window. Absent: one group. */
+  groupKeyFn?: (key: K, value: T) => unknown
+  /** @internal The comparator then orders these sort keys, extracted once per row. */
+  valueExtractor?: (value: T) => unknown
 }
 
-/**
- * Receives the window size. Given a predicate that holds for a prefix of the
- * window order, the getter counts only the leading values that satisfy it.
- */
 export type SetSizeCallback = (
   getSize: (counts?: (value: unknown) => boolean) => number,
 ) => void
 
-/**
- * Operator for fractional indexed topK operations
- * This operator maintains fractional indices for sorted elements
- * and only updates indices when elements move position
- */
-export class TopKWithFractionalIndexOperator<
-  K extends string | number,
-  T,
-> extends UnaryOperator<[K, T], [K, IndexedValue<T>]> {
-  #state: TopKState<K, T>
+class TopKOperator<K extends string | number, T> extends UnaryOperator<
+  [K, T],
+  [K, IndexedValue<T>]
+> {
+  #groups: Map<unknown, TopKState<K, T>> = new Map()
+  #groupKeyFn: ((key: K, value: T) => unknown) | undefined
+  #shared: TopKShared<K, T>
 
   constructor(
     id: number,
     inputA: DifferenceStreamReader<[K, T]>,
     output: DifferenceStreamWriter<[K, IndexedValue<T>]>,
-    comparator: (a: T, b: T) => number,
-    options: TopKWithFractionalIndexOptions,
+    comparator: (a: any, b: any) => number,
+    options: TopKWithFractionalIndexOptions<K, T>,
   ) {
     super(id, inputA, output)
-    this.#state = new TopKState(
-      options.offset ?? 0,
-      options.limit ?? Infinity,
-      createKeyedComparator(comparator),
-    )
-    options.setSizeCallback?.((counts) =>
-      counts
-        ? this.#state.countLeadingInWindow(([, value]) => counts(value))
-        : this.#state.size,
-    )
+    this.#groupKeyFn = options.groupKeyFn
+    this.#shared = {
+      offset: options.offset ?? 0,
+      limit: options.limit ?? Infinity,
+      extract: options.valueExtractor ?? ((value) => value),
+      // Equal sort keys fall back to the row key, a stable total order.
+      compare: (a, b) => {
+        const order = comparator(a[3], b[3])
+        return order === 0 ? compareKeys(a[0], b[0]) : order
+      },
+    }
+    options.setSizeCallback?.((counts) => {
+      let size = 0
+      for (const state of this.#groups.values())
+        size += state.size(this.#groupKeyFn ? undefined : counts)
+      return size
+    })
     options.setWindowFn?.(this.moveTopK.bind(this))
   }
 
-  /**
-   * Moves the topK window based on the provided offset and limit.
-   * Any changes to the topK are sent to the output.
-   */
-  moveTopK({ offset, limit }: { offset?: number; limit?: number }) {
-    const result: Array<[[K, IndexedValue<T>], number]> = []
-    if (this.#state.moveWindow({ offset, limit }, result)) {
-      // There are changes to the topK
-      // it could be that moveIns and moveOuts are empty
-      // because the collection is lazy, so we will run the graph again to load the data
+  /** Move every group's window and publish their combined signed changes. */
+  moveTopK(window: { offset?: number; limit?: number }) {
+    const shared = this.#shared
+    const { offset, limit } = shared
+    shared.offset = window.offset ?? offset
+    shared.limit = window.limit ?? limit
+    // A changed window can have no rows to publish yet when the source is
+    // lazy. The empty message tells the caller to run the graph and load them.
+    if (
+      (limit > 0 || shared.limit > 0) &&
+      (offset !== shared.offset || limit !== shared.limit) &&
+      (!this.#groupKeyFn || this.#groups.size > 0)
+    ) {
+      const result: TopKOutput<K, T> = []
+      for (const state of this.#groups.values())
+        state.move(offset, limit, result)
       this.output.sendData(result)
     }
   }
 
   run(): void {
-    const result: Array<[[K, IndexedValue<T>], number]> = []
-    for (const [[key, value], multiplicity] of topKBatch(
-      this.inputMessages(),
-    )) {
-      this.processElement(key, value, multiplicity, result)
+    const result: TopKOutput<K, T> = []
+    const processElement = this.#groupKeyFn
+      ? undefined
+      : (this as Partial<TopKWithFractionalIndexOperator<K, T>>).processElement
+    const customProcessElement =
+      processElement !==
+      TopKWithFractionalIndexOperator.prototype.processElement
+        ? processElement
+        : undefined
+    const touched = new Set<TopKState<K, T>>()
+    for (const [[key, value], weight] of topKBatch(this.inputMessages())) {
+      if (customProcessElement)
+        customProcessElement.call(this, key, value, weight, result)
+      else this.applyElement(key, value, weight, result, touched)
     }
-
-    if (result.length > 0) {
-      this.output.sendData(result)
-    }
+    for (const state of touched) state.flush(result)
+    if (result.length > 0) this.output.sendData(result)
   }
 
-  processElement(
+  protected applyElement(
     key: K,
     value: T,
-    multiplicity: number,
-    result: Array<[[K, IndexedValue<T>], number]>,
+    weight: number,
+    result: TopKOutput<K, T>,
+    touched?: Set<TopKState<K, T>>,
   ): void {
-    this.#state.processElement(key, value, multiplicity, result)
+    const group = this.#groupKeyFn?.(key, value)
+    let state = this.#groups.get(group)
+    if (!state) this.#groups.set(group, (state = new TopKState(this.#shared)))
+    state.apply(key, value, weight, result)
+    if (state.isEmpty) this.#groups.delete(group)
+    else if (touched) touched.add(state)
+    else state.flush(result)
   }
 }
 
-/**
- * Limits the number of results based on a comparator, with optional offset.
- * Uses fractional indexing to minimize the number of changes when elements move positions.
- * Each element is assigned a fractional index that is lexicographically sortable.
- * When elements move, only the indices of the moved elements are updated, not all elements.
- *
- * @param comparator - A function that compares two elements
- * @param options - An optional object containing limit and offset properties
- * @returns A piped operator that orders the elements and limits the number of results
- */
+export class TopKWithFractionalIndexOperator<
+  K extends string | number,
+  T,
+> extends TopKOperator<K, T> {
+  processElement(
+    key: K,
+    value: T,
+    weight: number,
+    result: TopKOutput<K, T>,
+  ): void {
+    this.applyElement(key, value, weight, result)
+  }
+}
+
+export class GroupedTopKWithFractionalIndexOperator<
+  K extends string | number,
+  T,
+> extends TopKOperator<K, T> {}
+
 export function topKWithFractionalIndex<KType extends string | number, T>(
   comparator: (a: T, b: T) => number,
-  options?: TopKWithFractionalIndexOptions,
+  options?: TopKWithFractionalIndexOptions<KType, T>,
 ): PipedOperator<[KType, T], [KType, IndexedValue<T>]> {
   return unaryOperator(
-    TopKWithFractionalIndexOperator<KType, T>,
+    options?.groupKeyFn
+      ? GroupedTopKWithFractionalIndexOperator<KType, T>
+      : TopKWithFractionalIndexOperator<KType, T>,
     comparator,
     options || {},
   )

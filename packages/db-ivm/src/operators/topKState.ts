@@ -1,9 +1,21 @@
+import { generateKeyBetween } from 'fractional-indexing'
 import { compareHashValues } from '../hashing/hash.js'
-import { TopKArray } from './topKArray.js'
+import { binarySearch } from '../utils.js'
 import type { MultiSet } from '../multiset.js'
-import type { IndexedValue } from './topKArray.js'
 
-type TopKOutput<K, T> = Array<[[K, IndexedValue<T>], number]>
+export type FractionalIndex = string
+export type IndexedValue<V> = [V, FractionalIndex]
+export type TopKOutput<K, T> = Array<[[K, IndexedValue<T>], number]>
+/** One installed row: key, value, fractional index, and its sort key, extracted once. */
+type Entry<K, T> = [K, T, FractionalIndex, unknown]
+
+/** What every group of one operator shares. A window move replaces the bounds. */
+export type TopKShared<K, T> = {
+  offset: number
+  limit: number
+  extract: (value: T) => unknown
+  compare: (a: Entry<K, T>, b: Entry<K, T>) => number
+}
 
 /** Apply a keyed batch's retractions before additions. An outer join can emit
  * a replacement in the opposite order; key multiplicity alone would hide it.
@@ -32,20 +44,28 @@ export function* topKBatch<K, T>(messages: Array<MultiSet<[K, T]>>) {
       else entries.push([value, weight])
     }
   }
-  for (const entries of keyed.values())
-    for (const entry of entries) if (entry[1] < 0) yield entry
-  for (const entries of keyed.values())
-    for (const entry of entries) if (entry[1] > 0) yield entry
+  for (const sign of [-1, 1])
+    for (const entries of keyed.values())
+      for (const entry of entries) if (entry[1] * sign > 0) yield entry
 }
 
+/** Below this many newly positive rows, binary-search inserts beat a merge. */
+const BULK_THRESHOLD = 16
+
 /**
- * An array window with keyed support tracking and signed output projection.
- *
- * This class is used by both TopKWithFractionalIndexOperator (single instance)
- * and GroupedTopKWithFractionalIndexOperator (one instance per group).
+ * One group's sorted rows with keyed support tracking. Both the ungrouped
+ * operator (one group) and the grouped operator use it.
  */
-export class TopKState<K extends string | number, T> extends TopKArray<[K, T]> {
+export class TopKState<K extends string | number, T> {
+  #sorted: Array<Entry<K, T>> = []
   #multiplicities: Map<K, number> = new Map()
+  #insertions: Array<Entry<K, T>> = []
+
+  #shared: TopKShared<K, T>
+
+  constructor(shared: TopKShared<K, T>) {
+    this.#shared = shared
+  }
 
   get isEmpty(): boolean {
     // Installed rows are exactly the keys with positive support. Negative
@@ -53,60 +73,166 @@ export class TopKState<K extends string | number, T> extends TopKArray<[K, T]> {
     return this.#multiplicities.size === 0
   }
 
-  /**
-   * Process an element update (insert or delete based on multiplicity change).
-   * Append the signed changes to the topK window to the caller's output.
-   */
-  processElement(
-    key: K,
-    value: T,
-    multiplicity: number,
-    result: TopKOutput<K, T>,
-  ): void {
-    const oldMultiplicity = this.#multiplicities.get(key) ?? 0
-    const newMultiplicity = oldMultiplicity + multiplicity
-    if (multiplicity !== 0) {
-      if (newMultiplicity === 0) this.#multiplicities.delete(key)
-      else this.#multiplicities.set(key, newMultiplicity)
-    }
-
-    // Crossing positive support inserts or removes a row. Other changes leave
-    // visibility unchanged and produce no window delta.
-    if (oldMultiplicity > 0 !== newMultiplicity > 0) {
-      const changes =
-        newMultiplicity > 0
-          ? super.insert([key, value])
-          : super.delete([key, value])
-      appendMove(changes.moveIn, result, 1)
-      appendMove(changes.moveOut, result, -1)
-    }
+  /** The window size, or the length of its leading run that satisfies `counts`. */
+  size(counts?: (value: T) => boolean): number {
+    const start = Math.max(0, this.#shared.offset)
+    const end = Math.min(
+      this.#shared.offset + this.#shared.limit,
+      this.#sorted.length,
+    )
+    if (!counts) return Math.max(0, end - start)
+    let index = start
+    while (index < end && counts(this.#sorted[index]![1])) index++
+    return index - start
   }
 
   /**
-   * Move the array window and append its signed changes.
+   * Apply a support change. A retraction publishes now; a newly positive row
+   * waits for `flush`, because a consolidated batch retracts before it adds.
    */
-  moveWindow(
-    options: { offset?: number; limit?: number },
+  apply(key: K, value: T, weight: number, result: TopKOutput<K, T>): void {
+    const previous = this.#multiplicities.get(key) ?? 0
+    const next = previous + weight
+    if (next === 0) this.#multiplicities.delete(key)
+    else this.#multiplicities.set(key, next)
+    if (previous > 0 === next > 0) return
+    const entry: Entry<K, T> = [key, value, ``, this.#shared.extract(value)]
+    if (next > 0) this.#insertions.push(entry)
+    else this.#change(entry, false, result)
+  }
+
+  /** Install the waiting rows: one at a time, or as one O(m log m + n) merge. */
+  flush(result: TopKOutput<K, T>): void {
+    const insertions = this.#insertions
+    if (insertions.length === 0) return
+    this.#insertions = []
+    if (insertions.length < BULK_THRESHOLD) {
+      for (const entry of insertions) this.#change(entry, true, result)
+      return
+    }
+    const { offset, limit, compare } = this.#shared
+    // The installed rows are one sorted run, so the sort merges into it. The
+    // fresh array has no spare capacity, which keeps later splices fast.
+    const sorted = (this.#sorted = this.#sorted
+      .concat(insertions)
+      .sort(compare))
+    // One pass indexes each run of new rows and publishes every row whose
+    // rank crossed a window bound. A retained row's old rank is its new rank
+    // less the new rows before it.
+    const within = (rank: number) => rank >= offset && rank < offset + limit
+    for (let rank = 0, added = 0, runEnd = 0; rank < sorted.length; rank++) {
+      if (!sorted[rank]![2]) {
+        runEnd = rank
+        while (sorted[runEnd]?.[2] === ``) runEnd++
+        this.#index(rank, runEnd)
+      }
+      const was = rank >= runEnd && within(rank - added)
+      if (rank < runEnd) added++
+      if (was !== within(rank)) emit(sorted[rank], result, was ? -1 : 1)
+    }
+  }
+
+  // Index the rows in [from, to) between their neighbours' indices. An open
+  // end takes successive keys. A closed gap bisects, so that key length grows
+  // with log m, not m.
+  #index(
+    from: number,
+    to: number,
+    lower = this.#sorted[from - 1]?.[2] ?? null,
+    upper = this.#sorted[to]?.[2] ?? null,
+  ): void {
+    while (from < to) {
+      const at =
+        upper === null
+          ? from
+          : lower === null
+            ? to - 1
+            : from + ((to - from) >>> 1)
+      const index = (this.#sorted[at]![2] = generateKeyBetween(lower, upper))
+      if (upper !== null && lower === null) {
+        to = at
+        upper = index
+      } else {
+        // An open upper end leaves nothing to the left of `at`.
+        this.#index(from, at, lower, index)
+        from = at + 1
+        lower = index
+      }
+    }
+  }
+
+  /** Publish the rows that a move from the old bounds to the shared bounds crosses. */
+  move(oldOffset: number, oldLimit: number, result: TopKOutput<K, T>): void {
+    const { offset, limit } = this.#shared
+    this.#difference(
+      offset,
+      offset + limit,
+      oldOffset,
+      oldOffset + oldLimit,
+      1,
+      result,
+    )
+    this.#difference(
+      oldOffset,
+      oldOffset + oldLimit,
+      offset,
+      offset + limit,
+      -1,
+      result,
+    )
+  }
+
+  /** Publish the installed ranks in [start, stop) outside [skipStart, skipEnd). */
+  #difference(
+    start: number,
+    stop: number,
+    skipStart: number,
+    skipEnd: number,
+    weight: number,
     result: TopKOutput<K, T>,
-  ): boolean {
-    const changes = super.move(options)
-    for (const value of changes.moveIns) appendMove(value, result, 1)
-    for (const value of changes.moveOuts) appendMove(value, result, -1)
-    return changes.changes
+  ): void {
+    stop = Math.min(stop, this.#sorted.length)
+    for (let rank = Math.max(0, start); rank < stop; rank++) {
+      if (rank >= skipStart && rank < skipEnd) rank = skipEnd - 1
+      else emit(this.#sorted[rank], result, weight)
+    }
+  }
+
+  // Insert or remove one row and publish the rows that cross a window bound.
+  // Insertion shifts retained rows right; deletion shifts them left. Only a
+  // change before the exclusive end can cross either bound.
+  #change(
+    entry: Entry<K, T>,
+    inserting: boolean,
+    result: TopKOutput<K, T>,
+  ): void {
+    const sorted = this.#sorted
+    const { offset: start, limit, compare } = this.#shared
+    const end = start + limit
+    const index = binarySearch(sorted, entry, compare)
+    let removed: Entry<K, T> | undefined
+    if (inserting) {
+      sorted.splice(index, 0, entry)
+      this.#index(index, index + 1)
+    } else {
+      removed = sorted.splice(index, 1)[0]
+    }
+    if (start === end || index >= end) return
+    emit(sorted[inserting ? Math.max(index, start) : end - 1], result, 1)
+    // Insertion ejects the last row. A deletion ejects either the removed
+    // row or the first row displaced by the shift at the starting rank.
+    emit(
+      inserting ? sorted[end] : index < start ? sorted[start - 1] : removed,
+      result,
+      -1,
+    )
   }
 }
 
-/**
- * Both operators expose the same signed, fractionally indexed row shape.
- * Keep its projection beside the shared state transition that produces it.
- */
-function appendMove<K extends string | number, T>(
-  change: IndexedValue<[K, T]> | null,
+function emit<K, T>(
+  entry: Entry<K, T> | undefined,
   result: TopKOutput<K, T>,
   weight: number,
 ): void {
-  if (change) {
-    const [[key, value], index] = change
-    result.push([[key, [value, index]], weight])
-  }
+  if (entry) result.push([[entry[0], [entry[1], entry[2]]], weight])
 }

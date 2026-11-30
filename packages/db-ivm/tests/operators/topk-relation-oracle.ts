@@ -56,6 +56,15 @@ export class TopKRelation<K extends string | number | null> {
     }
   }
 
+  indicesByKey(): Map<K, string> {
+    return new Map(
+      Array.from(this.entries.values(), ({ entry: [key, [, index]] }) => [
+        key,
+        index,
+      ]),
+    )
+  }
+
   expectRows(expected: Expected<K>) {
     const rows = [...this.entries.values()]
     for (const row of rows) {

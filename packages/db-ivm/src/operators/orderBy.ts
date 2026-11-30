@@ -1,8 +1,10 @@
+import { consolidate } from './consolidate.js'
 import { topKWithFractionalIndex } from './topKWithFractionalIndex.js'
-import { orderedWindow } from './ordered-window.js'
 import type { IStreamBuilder, KeyValue } from '../types.js'
-import type { OrderedTopK } from './ordered-window.js'
-import type { SetSizeCallback } from './topKWithFractionalIndex.js'
+import type {
+  SetSizeCallback,
+  TopKWithFractionalIndexOptions,
+} from './topKWithFractionalIndex.js'
 
 export interface OrderByOptions<Ve> {
   comparator?: (a: Ve, b: Ve) => number
@@ -12,20 +14,10 @@ export interface OrderByOptions<Ve> {
 
 type OrderByWithFractionalIndexOptions<Ve> = OrderByOptions<Ve> & {
   setSizeCallback?: SetSizeCallback
-  setWindowFn?: (
-    windowFn: (options: { offset?: number; limit?: number }) => void,
-  ) => void
+  setWindowFn?: TopKWithFractionalIndexOptions[`setWindowFn`]
+  groupKeyFn?: (key: any, value: any) => unknown
 }
 
-/**
- * Orders the elements and limits the number of results, with optional offset and
- * annotates the value with a fractional index.
- * This requires a keyed stream, and uses the `topKWithFractionalIndex` operator to order all the elements.
- *
- * @param valueExtractor - A function that extracts the value to order by from the element
- * @param options - An optional object containing comparator, limit and offset properties
- * @returns A piped operator that orders the elements and limits the number of results
- */
 export function orderByWithFractionalIndex<
   T extends KeyValue<unknown, unknown>,
   Ve = unknown,
@@ -37,12 +29,24 @@ export function orderByWithFractionalIndex<
 ) {
   type KeyType = T extends KeyValue<infer K, unknown> ? K : never
   type ValueType = T extends KeyValue<unknown, infer V> ? V : never
-
-  return orderedWindow<T, Ve>(
+  const comparator =
+    options?.comparator ??
+    ((a: Ve, b: Ve) => {
+      // Default to JS-like ordering.
+      if (a === b) return 0
+      if (a < b) return -1
+      return 1
+    })
+  const operator = topKWithFractionalIndex<any, any>(comparator, {
+    limit: options?.limit,
+    offset: options?.offset,
+    groupKeyFn: options?.groupKeyFn,
+    setSizeCallback: options?.setSizeCallback,
+    setWindowFn: options?.setWindowFn,
     valueExtractor,
-    options,
-    topKWithFractionalIndex as OrderedTopK<T>,
-  ) as (
+  })
+  return (
     stream: IStreamBuilder<T>,
-  ) => IStreamBuilder<[KeyType, [ValueType, string]]>
+  ): IStreamBuilder<[KeyType, [ValueType, string]]> =>
+    stream.pipe(operator as any, consolidate()) as any
 }

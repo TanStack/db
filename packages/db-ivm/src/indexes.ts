@@ -195,19 +195,6 @@ export class Index<TKey, TValue, TPrefix = any> {
   }
 
   /**
-   * This method returns a string representation of the index.
-   * @param indent - Whether to indent the string representation.
-   * @returns A string representation of the index.
-   */
-  toString(indent = false): string {
-    return `Index(${JSON.stringify(
-      [...this.entries()],
-      undefined,
-      indent ? 2 : undefined,
-    )})`
-  }
-
-  /**
    * The size of the index.
    */
   get size(): number {
@@ -227,15 +214,6 @@ export class Index<TKey, TValue, TPrefix = any> {
    */
   has(key: TKey): boolean {
     return this.#inner.has(key)
-  }
-
-  /**
-   * Check if a key has presence (non-zero consolidated multiplicity).
-   * @param key - The key to check.
-   * @returns True if the key has non-zero consolidated multiplicity, false otherwise.
-   */
-  hasPresence(key: TKey): boolean {
-    return (this.#presence().get(key) || 0) !== 0
   }
 
   /**
@@ -310,20 +288,7 @@ export class Index<TKey, TValue, TPrefix = any> {
   }
 
   /**
-   * This returns an iterator that iterates over all key-value pairs.
-   * @returns An iterable of all key-value pairs (and their multiplicities) in the index.
-   */
-  *entries(): Iterable<[TKey, [TValue, number]]> {
-    for (const key of this.#inner.keys()) {
-      for (const valueTuple of this.getIterator(key)) {
-        yield [key, valueTuple]
-      }
-    }
-  }
-
-  /**
    * This method only iterates over the keys and not over the values.
-   * Hence, it is more efficient than the `#entries` method.
    * It returns an iterator that you can use if you need to iterate over the values for a given key.
    * @returns An iterator of all *keys* in the index and their corresponding value iterator.
    */
@@ -476,8 +441,8 @@ export class Index<TKey, TValue, TPrefix = any> {
    * @param other - The index to append to the current index.
    */
   append(other: Index<TKey, TValue>): void {
-    for (const [key, value] of other.entries()) {
-      this.addValue(key, value)
+    for (const key of other.#inner.keys()) {
+      for (const value of other.getIterator(key)) this.addValue(key, value)
     }
   }
 
@@ -490,6 +455,7 @@ export class Index<TKey, TValue, TPrefix = any> {
     other: Index<TKey, TValue2>,
   ): MultiSet<[TKey, [TValue, TValue2]]> {
     const result: Array<[[TKey, [TValue, TValue2]], number]> = []
+    // Index buckets contain only nonzero weights.
     // We want to iterate over the smaller of the two indexes to reduce the
     // number of operations we need to do.
     if (this.size <= other.size) {
@@ -498,9 +464,7 @@ export class Index<TKey, TValue, TPrefix = any> {
         const otherValues = other.get(key)
         for (const [val1, mul1] of valueIt) {
           for (const [val2, mul2] of otherValues) {
-            if (mul1 !== 0 && mul2 !== 0) {
-              result.push([[key, [val1, val2]], mul1 * mul2])
-            }
+            result.push([[key, [val1, val2]], mul1 * mul2])
           }
         }
       }
@@ -510,9 +474,7 @@ export class Index<TKey, TValue, TPrefix = any> {
         const values = this.get(key)
         for (const [val2, mul2] of otherValueIt) {
           for (const [val1, mul1] of values) {
-            if (mul1 !== 0 && mul2 !== 0) {
-              result.push([[key, [val1, val2]], mul1 * mul2])
-            }
+            result.push([[key, [val1, val2]], mul1 * mul2])
           }
         }
       }
@@ -552,8 +514,6 @@ function getPrefix<TValue, TPrefix>(value: TValue): TPrefix | NO_PREFIX {
  * @param value - The value to check.
  * @returns True if the value is a single value, false otherwise.
  */
-function isSingleValue<TValue>(
-  value: SingleValue<TValue> | unknown,
-): value is SingleValue<TValue> {
-  return Array.isArray(value)
-}
+const isSingleValue = Array.isArray as <TValue>(
+  value: unknown,
+) => value is SingleValue<TValue>

@@ -6,6 +6,7 @@ import { MultiSet } from '../../src/multiset.js'
 import { output } from '../../src/operators/index.js'
 import { topKWithFractionalIndex } from '../../src/operators/topKWithFractionalIndex.js'
 import { groupedTopKWithFractionalIndex } from '../../src/operators/groupedTopKWithFractionalIndex.js'
+import { groupedOrderByWithFractionalIndex } from '../../src/operators/groupedOrderBy.js'
 import { orderByWithFractionalIndex } from '../../src/operators/orderBy.js'
 import { oracleProperty } from '../../../db/tests/oracle-property.js'
 import { atOracleCheckpoint } from '../../../db/tests/oracle-failure-fidelity.js'
@@ -41,7 +42,7 @@ import type { TopKWithFractionalIndexOptions } from '../../src/operators/topKWit
  * a graph-run checkpoint for output rows and reported window size.
  * The fixed 0/1/2 support crossing and boundary history distinguish presence
  * from raw multiplicity and inclusive from displaced window cuts. Row replacements,
- * multiple groups, negative net support, and downstream lazy acquisition are
+ * negative net support and downstream lazy acquisition are
  * outside this owner. The numeric-window grammar does observe the empty output message
  * that lets a downstream graph respond to changed requested demand.
  */
@@ -94,7 +95,7 @@ const grouped: typeof topKWithFractionalIndex = (compare, options) =>
 describe.each([
   { name: `array`, operator: topKWithFractionalIndex },
   { name: `grouped`, operator: grouped },
-])(`Signed support and window oracle: $name`, ({ operator }) => {
+])(`Signed support and window oracle: $name`, ({ name, operator }) => {
   let firstFailure:
     | {
         observation: `rows` | `size`
@@ -107,12 +108,15 @@ describe.each([
   beforeEach(() => {
     firstFailure = undefined
   })
-  oracleProperty<Array<Step>, Array<unknown>>({
+  oracleProperty<
+    { steps: Array<Step>; batch: { count: number; offset: number } | null },
+    Array<unknown>
+  >({
     id: `ivm.topk-support-window`,
     law: {
       statement: `Select positive typed-key support at every input and window-move cut, with unit indexed output and the reported selected size.`,
       authority: `The existing top-K support/window contract documented above.`,
-      limits: `The original five-key, support 0..3 and offset/limit 0..6 grammar, with one payload per key.`,
+      limits: `Five typed keys for window moves and larger numeric-key batches. One payload per key, with two groups on the grouped batch path.`,
     },
     // What this oracle owns: the gap report judges these entries, and their
     // reference trees within the package, by this file's tests.
@@ -122,23 +126,178 @@ describe.each([
       `src/operators/orderBy.ts#orderByWithFractionalIndex`,
     ],
     histories: {
-      arbitrary: fc.array(
-        fc.record({
-          slot: fc.integer({ min: 0, max: keys.length - 1 }),
-          support: fc.integer({ min: 0, max: 3 }),
-          offset: fc.integer({ min: 0, max: 6 }),
-          limit: fc.integer({ min: 0, max: 6 }),
-        }),
-        { minLength: 1, maxLength: 35 },
-      ),
+      arbitrary: fc.record({
+        steps: fc.array(
+          fc.record({
+            slot: fc.integer({ min: 0, max: keys.length - 1 }),
+            support: fc.integer({ min: 0, max: 3 }),
+            offset: fc.integer({ min: 0, max: 6 }),
+            limit: fc.integer({ min: 0, max: 6 }),
+          }),
+          { minLength: 1, maxLength: 35 },
+        ),
+        batch: fc.option(
+          fc.record({
+            count: fc.integer({ min: 16, max: 24 }),
+            offset: fc.integer({ min: 0, max: 6 }),
+          }),
+        ),
+      }),
       runs: 100,
       fixedSeeds: [409033],
+      states: [
+        `load empty window`,
+        `mixed batch below cutoff`,
+        `mixed batch at or above cutoff`,
+      ],
+      constructed: [
+        {
+          name: `load and interleave signed batches`,
+          enters: [
+            `load empty window`,
+            `mixed batch below cutoff`,
+            `mixed batch at or above cutoff`,
+          ],
+          build: ({ steps }) => ({
+            steps,
+            batch: {
+              count: 16 + (steps.length % 9),
+              offset: steps[0]!.offset,
+            },
+          }),
+        },
+      ],
       fixed: [
-        { name: `support and boundary history`, history: boundaryHistory },
+        {
+          name: `support and boundary history`,
+          history: { steps: boundaryHistory, batch: null },
+        },
       ],
     },
     model: topKReferences,
-    driver: (steps, observe) => {
+    driver: ({ steps, batch: batchInput }, observe) => {
+      if (batchInput) {
+        const { count, offset } = batchInput
+        const graph = new D2()
+        const input = graph.newInput<[number, Row]>()
+        const recorder = topKRecorder(observe)
+        const groups = name === `grouped` ? [0, 1] : [0]
+        const groupOf = (key: number) => key % groups.length
+        const relations = groups.map(
+          () => new TopKRelation<number>(recorder.record),
+        )
+        const present = new Set<number>()
+        let size!: () => number
+        let extractions = 0
+        let comparisons = 0
+        const extract = (row: Row) => {
+          extractions++
+          return row.id
+        }
+        const options = {
+          offset,
+          limit: 24,
+          comparator: (left: number, right: number) => {
+            comparisons++
+            return left - right
+          },
+          setSizeCallback: (getSize: () => number) => {
+            size = getSize
+          },
+        }
+        const ordered =
+          name === `grouped`
+            ? groupedOrderByWithFractionalIndex<[number, Row], number>(
+                extract,
+                { ...options, groupKeyFn: groupOf },
+              )
+            : orderByWithFractionalIndex<[number, Row], number>(
+                extract,
+                options,
+              )
+        input.pipe(
+          ordered,
+          output((message) => {
+            for (const entry of message.getInner()) {
+              relations[groupOf(entry[0][0])]!.add([entry])
+            }
+          }),
+        )
+        graph.finalize()
+
+        const batch = (add: Array<number>, remove: Array<number>) => {
+          const priorExtractions = extractions
+          const oldIndices = relations.map((relation) =>
+            relation.indicesByKey(),
+          )
+          const changes: Array<[[number, Row], number]> = []
+          for (const key of add) {
+            present.add(key)
+            changes.push([[key, { id: -key, value: `row` }], 1])
+          }
+          for (const key of remove) {
+            present.delete(key)
+            changes.push([[key, { id: -key, value: `row` }], -1])
+          }
+          input.sendData(new MultiSet(changes))
+          graph.run()
+          let expectedSize = 0
+          for (const group of groups) {
+            const relation = relations[group]!
+            const selected = [...present]
+              .filter((key) => groupOf(key) === group)
+              .sort((a, b) => b - a)
+              .slice(offset, offset + 24)
+            expectedSize += selected.length
+            relation.expectRows(selected.map((key) => [key, -key, `row`]))
+            const indices = relation.indicesByKey()
+            for (const key of selected) {
+              const previous = oldIndices[group]!.get(key)
+              if (previous !== undefined) {
+                recorder.record(
+                  `surviving fractional index`,
+                  indices.get(key),
+                  previous,
+                )
+              }
+            }
+          }
+          recorder.record(`reported window size`, size(), expectedSize)
+          recorder.record(
+            `extract only admitted and retracted rows`,
+            extractions - priorExtractions,
+            add.length + remove.length,
+          )
+        }
+
+        const keysFor = (ranks: Array<number>) =>
+          ranks.flatMap((rank) =>
+            groups.map((group) => rank * groups.length + group),
+          )
+        const initial = Array.from({ length: count }, (_, i) => 100 + 2 * i)
+        observe(`reach`, `load empty window`)
+        recorder.at(`initial batch`)
+        const initialKeys = keysFor(initial)
+        batch(initialKeys, [])
+        recorder.record(
+          `monotone initial load comparison budget`,
+          comparisons <= initialKeys.length * 2,
+          true,
+        )
+        observe(`reach`, `mixed batch below cutoff`)
+        recorder.at(`small mixed batch`)
+        batch(keysFor([101, 103]), keysFor([100]))
+        observe(`reach`, `mixed batch at or above cutoff`)
+        recorder.at(`large mixed batch`)
+        batch(
+          keysFor([
+            ...Array.from({ length: 5 }, (_, i) => 170 + i),
+            ...Array.from({ length: 6 }, (_, i) => 105 + 2 * i),
+            ...Array.from({ length: 5 }, (_, i) => 80 + i),
+          ]),
+          keysFor([102]),
+        )
+      }
       const graph = new D2()
       const input = graph.newInput<[Key, Row]>()
       const recorder = topKRecorder(observe)

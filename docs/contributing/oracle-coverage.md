@@ -8019,6 +8019,19 @@ growth belongs to the shared receiving owner above.
 [Numeric evidence](oracle-reviews/2026-10-30-topk-numeric-windows.md) records
 RED, GREEN, reach, replay and mutants.
 
+The support-window owner constructs initial loads and occupied mixed
+batches around the 16-insert cutoff. Its ordered drivers compare each group's
+selected ranks against an independent ordering, using row IDs as authored sort
+keys. The large batch inserts before, between, and after installed rows.
+Each graph drain checks the signed output relation, the reported window size,
+and the opaque fractional indices of rows visible before and after the drain.
+The grouped path uses two independent groups. On the monotone initial batch,
+both ordered drivers count comparator calls and require at most two
+comparisons per admitted row. At every batch checkpoint, they require one
+authored sort-key extraction per admitted or retracted row and zero for
+retained rows. Occupied-merge comparison and window-move work bounds remain
+outside this comparison.
+
 ### Projection and negative-window gaps from removal review (2026-11-02)
 
 The shared framework owner now includes
