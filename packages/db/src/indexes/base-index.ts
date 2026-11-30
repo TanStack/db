@@ -11,6 +11,7 @@ import {
   normalizeValue,
 } from '../utils/comparison.js'
 import { codedMessage, codedWarning, devBuild } from '../error-message.js'
+import { CollectionConfigurationError } from '../errors.js'
 import type { CompiledSingleRowExpression } from '../query/compiler/evaluators.js'
 import type { RangeQueryOptions } from './btree-index.js'
 import type { CompareOptions } from '../query/builder/types.js'
@@ -153,7 +154,73 @@ export abstract class BaseIndex<
    * relational operators.
    */
   protected readonly hasCustomComparator: boolean
+  /** Ordered write plans are relative to the installed index version. */
+  protected mutationVersion = 0
   private rangeValueDomains = new Map<string, number>()
+  private readonly indexOptions: unknown
+
+  /**
+   * Prepare a batch on an isolated receiver, then install its storage without
+   * invoking index code. A subclass with additional mutable storage must
+   * isolate it in `forkForPublication` and install it in
+   * `installPublicationDraft`. Ordinary index writes advance mutationVersion.
+   * @internal
+   */
+  public preparePublication(write: (index: BaseIndex<TKey>) => void): {
+    isCurrent: () => boolean
+    install: () => void
+  } {
+    const version = this.mutationVersion
+    const draft = this.forkForPublication()
+    write(draft)
+    return {
+      isCurrent: () => version === this.mutationVersion,
+      install: () => this.installPublicationDraft(draft),
+    }
+  }
+
+  /** @internal */
+  public assertCanPreparePublication(): void {
+    if (
+      this.preparePublication === BaseIndex.prototype.preparePublication &&
+      this.forkForPublication === BaseIndex.prototype.forkForPublication
+    )
+      throw indexPreparationRequired()
+  }
+
+  protected forkForPublication(): this {
+    throw indexPreparationRequired()
+  }
+
+  protected copyForPublication(): this {
+    const ownsBoundMethod = Reflect.ownKeys(this).some(
+      (key) =>
+        key !== `compareFn` &&
+        typeof Object.getOwnPropertyDescriptor(this, key)?.value === `function`,
+    )
+    // Instance methods keep the receiver supplied by their constructor.
+    const Constructor = this.constructor as IndexConstructor<TKey>
+    const draft = (
+      ownsBoundMethod
+        ? new Constructor(
+            this.id,
+            this.expression,
+            this.name,
+            this.indexOptions,
+          )
+        : Object.assign(Object.create(Object.getPrototypeOf(this)), this)
+    ) as this
+    draft.mutationVersion = this.mutationVersion
+    draft.compiledIndexEvaluator = this.compiledIndexEvaluator
+    draft.rangeValueDomains = new Map(this.rangeValueDomains)
+    return draft
+  }
+
+  protected installPublicationDraft(draft: this): void {
+    this.rangeValueDomains = draft.rangeValueDomains
+    this.compiledIndexEvaluator = draft.compiledIndexEvaluator
+    this.mutationVersion = draft.mutationVersion
+  }
 
   constructor(
     id: number,
@@ -162,6 +229,7 @@ export abstract class BaseIndex<
     options?: any,
   ) {
     this.id = id
+    this.indexOptions = options
     this.expression = expression
     this.compareOptions = options?.compareOptions ?? DEFAULT_COMPARE_OPTIONS
     this.hasCustomComparator = options?.compareFn != null
@@ -412,6 +480,14 @@ export type IndexConstructor<TKey extends string | number = string | number> =
     name?: string,
     options?: any,
   ) => BaseIndex<TKey>
+
+function indexPreparationRequired(): CollectionConfigurationError {
+  return new CollectionConfigurationError(
+    devBuild() && process.env.NODE_ENV !== `production`
+      ? `An index used in a live-query publication must support private preparation`
+      : codedMessage(263),
+  )
+}
 
 /** A row being removed whose expression throws: warn, and skip the row. */
 export function warnRemovalFailure(key: unknown, error: unknown): void {

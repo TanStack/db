@@ -12,7 +12,7 @@ import {
   oracleRoute,
   readOracleRunConfig,
 } from './oracle-config.js'
-import { oracleProperty } from './oracle-property.js'
+import { differs, oracleProperty, pass } from './oracle-property.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -44,8 +44,319 @@ import type { Collection } from '../src/collection/index.js'
 import type {
   ChangeMessageOrDeleteKeyMessage,
   LoadSubsetOptions,
+  SyncConfig,
 } from '../src/types.js'
 import type { Scheduler } from 'fast-check'
+
+const reloadHoldLaw = 'reload origin belongs to the shared publication hold'
+const unawaitedHoldLaw = 'retiring an unawaited replay emits no host rejection'
+const existingHoldLaw =
+  'a sibling failure preserves the subscription’s own replay'
+
+// An internal completion can reject for a retired subscriber without an
+// application waiter. Observe the Node event for this exact promise. Leave
+// unrelated events with the runner and restore its listener after this cut.
+async function observeUnawaitedReplayRetirement(
+  completion: Promise<void> | undefined,
+  retire: () => void,
+): Promise<number> {
+  const runner = process
+    .listeners('unhandledRejection')
+    .find((listener) => listener.name === 'vitestUnhandledRejectionHandler')
+  let unhandled = 0
+  const record = (error: unknown, promise: Promise<unknown>) => {
+    if (promise === completion) unhandled++
+    else runner?.(error, promise)
+  }
+  if (runner) process.off('unhandledRejection', runner)
+  process.on('unhandledRejection', record)
+  try {
+    retire()
+    await flushPromises()
+    return unhandled
+  } finally {
+    process.off('unhandledRejection', record)
+    if (runner) process.on('unhandledRejection', runner)
+  }
+}
+
+// The receiving live query uses the subscription's hold origin to decide
+// whether to yield. Retiring a source run starts that hold. A replacement
+// attempt keeps the hold's origin, and publication ends it. Unsubscribing
+// then retires a later unawaited hold without a host error. A failure from a
+// sibling may start a failed replacement only when this subscription has no
+// replay of its own. Its own live acquisition still decides its completion.
+oracleProperty({
+  id: 'subscription-replay.reload-hold-origin',
+  law: {
+    statement:
+      'Reload origin belongs to the shared publication hold. A sibling failure preserves an existing own replay. Retirement of an unawaited hold emits no host rejection.',
+    authority:
+      'Live-query ARCHITECTURE.md, replay participants and retained publication through source reload. An abort ends the load (law 16).',
+    limits:
+      'One delegated on-demand subscription, successful own replies and up to two replacement attempts. The driver can supply a sibling failure while the own replay is held. The final unsubscribe observes Node’s unhandled rejection event.',
+  },
+  owns: [
+    'src/collection/subscription.ts#CollectionSubscription.handleTruncate',
+    'src/collection/subscription.ts#CollectionSubscription.hasPendingReloadReplay',
+    'src/collection/subscription.ts#CollectionSubscription.createReplayCompletion',
+    'src/collection/subscription.ts#CollectionSubscription.failReplacement',
+  ],
+  histories: {
+    arbitrary: fc.record({
+      reload: fc.boolean(),
+      supersedingTruncates: fc.integer({ min: 0, max: 2 }),
+      reportSiblingFailure: fc.boolean(),
+    }),
+    runs: 8,
+    fixedSeeds: [20261124],
+    states: [
+      'reload attempt replaced',
+      'ordinary truncate',
+      'retired unawaited hold',
+      'a sibling failure arrives during an own replay',
+    ],
+    constructed: [
+      {
+        name: 'replace a held reload attempt',
+        enters: ['reload attempt replaced', 'retired unawaited hold'],
+        build: (base) => ({
+          reload: true,
+          supersedingTruncates: Math.max(1, base.supersedingTruncates),
+          reportSiblingFailure: base.reportSiblingFailure,
+        }),
+      },
+      {
+        name: 'ordinary truncate with a pending answer',
+        enters: ['ordinary truncate', 'retired unawaited hold'],
+        build: (base) => ({ ...base, reload: false }),
+      },
+      {
+        name: 'report a sibling failure during an own replay',
+        enters: ['a sibling failure arrives during an own replay'],
+        build: (base) => ({ ...base, reportSiblingFailure: true }),
+      },
+    ],
+  },
+  model: ({ reload, supersedingTruncates, reportSiblingFailure }) => [
+    { pending: false, reload: false },
+    { pending: true, reload },
+    ...Array.from({ length: supersedingTruncates }, () => ({
+      pending: true,
+      reload,
+      retired: true,
+    })),
+    { pending: false, reload: false },
+    { pending: true, reload: false },
+    ...(reportSiblingFailure
+      ? [
+          {
+            ownCompletionHeld: true,
+            ownAcquisitionWasLive: true,
+            sameCompletion: true,
+            ownAcquisitionLive: true,
+            notifications: 0,
+          },
+        ]
+      : []),
+    { unawaitedHold: true, acquisitionRetired: true, unhandled: 0 },
+  ],
+  driver: async (
+    { reload, supersedingTruncates, reportSiblingFailure },
+    observe,
+  ) => {
+    const loads: Array<{
+      options: LoadSubsetOptions
+      finish: () => void
+    }> = []
+    let holding = false
+    let sync!: Parameters<SyncConfig<ReplayRow>['sync']>[0]
+    const source = createCollection<ReplayRow>({
+      getKey: ({ id }) => id,
+      syncMode: 'on-demand',
+      sync: {
+        sync: (operations) => {
+          sync = operations
+          sync.markReady()
+          return {
+            loadSubset: (options) => {
+              if (!holding) return true
+              const result = createDeferred<void>()
+              loads.push({ options, finish: () => result.resolve() })
+              return result.promise
+            },
+          }
+        },
+      },
+    })
+    const subscription = source.subscribeChanges(() => {}, {
+      truncateReplayPublication: {
+        start: () => {},
+        succeed: () => {},
+        siblingReplays: () => undefined,
+      },
+    })
+    const read = (checkpoint: string, retired?: boolean) => {
+      let reloadOrigin: boolean | 'threw'
+      try {
+        reloadOrigin = subscription.hasPendingReloadReplay
+      } catch {
+        reloadOrigin = 'threw'
+      }
+      observe(checkpoint, {
+        pending: Boolean(subscription.pendingTruncateReplacement),
+        reload: reloadOrigin,
+        ...(retired === undefined ? {} : { retired }),
+      })
+    }
+    const truncate = () => {
+      sync.begin()
+      sync.truncate({ markReady: false })
+      sync.commit()
+    }
+    try {
+      subscription.requestSnapshot({ optimizedOnly: false })
+      read('initial')
+      holding = true
+      if (reload) await source.reload()
+      else truncate()
+      await flushPromises()
+      read(reload ? 'held reload' : 'ordinary truncate')
+      for (let attempt = 0; attempt < supersedingTruncates; attempt++) {
+        const prior = loads.at(-1)
+        truncate()
+        await flushPromises()
+        read('replaced attempt', Boolean(prior?.options.signal?.aborted))
+      }
+      for (const load of loads) load.finish()
+      await subscription.pendingTruncateReplacement
+      read('published')
+      truncate()
+      await flushPromises()
+      read('next ordinary truncate')
+      const completion = subscription.pendingTruncateReplacement
+      const acquisition = loads.at(-1)
+      if (reportSiblingFailure) {
+        const ownAcquisitionWasLive =
+          acquisition?.options.signal?.aborted === false
+        let notifications = 0
+        subscription.failReplacement(new Error('sibling demand failed'), () => {
+          notifications++
+        })
+        observe('sibling failure over own replay', {
+          ownCompletionHeld: completion !== undefined,
+          ownAcquisitionWasLive,
+          sameCompletion:
+            subscription.pendingTruncateReplacement === completion,
+          ownAcquisitionLive: acquisition?.options.signal?.aborted === false,
+          notifications,
+        })
+      }
+      const unhandled = await observeUnawaitedReplayRetirement(completion, () =>
+        subscription.unsubscribe(),
+      )
+      observe('unawaited hold retirement', {
+        unawaitedHold: completion !== undefined,
+        acquisitionRetired: acquisition?.options.signal?.aborted === true,
+        unhandled,
+      })
+    } finally {
+      subscription.unsubscribe()
+      for (const load of loads) load.finish()
+      await source.cleanup()
+    }
+  },
+  reached: ({ reload }, trace) =>
+    trace.flatMap(({ checkpoint, value }) => {
+      const cut = value as {
+        pending?: boolean
+        retired?: boolean
+        unawaitedHold?: boolean
+        acquisitionRetired?: boolean
+        ownCompletionHeld?: boolean
+        ownAcquisitionWasLive?: boolean
+      }
+      if (
+        checkpoint === 'unawaited hold retirement' &&
+        cut.unawaitedHold &&
+        cut.acquisitionRetired
+      )
+        return ['retired unawaited hold']
+      if (checkpoint === 'ordinary truncate' && cut.pending)
+        return ['ordinary truncate']
+      if (
+        checkpoint === 'sibling failure over own replay' &&
+        cut.ownCompletionHeld &&
+        cut.ownAcquisitionWasLive
+      )
+        return ['a sibling failure arrives during an own replay']
+      if (
+        reload &&
+        checkpoint === 'replaced attempt' &&
+        cut.pending &&
+        cut.retired
+      )
+        return ['reload attempt replaced']
+      return []
+    }),
+  check: ({ reportSiblingFailure }, trace, expected) => {
+    const retirement = trace.find(
+      ({ checkpoint }) => checkpoint === 'unawaited hold retirement',
+    )
+    const siblingFailure = trace.find(
+      ({ checkpoint }) => checkpoint === 'sibling failure over own replay',
+    )
+    return (
+      (reportSiblingFailure
+        ? differs(
+            'sibling failure over own replay',
+            existingHoldLaw,
+            siblingFailure?.value,
+            expected.at(-2),
+          )
+        : undefined) ??
+      differs(
+        'unawaited hold retirement',
+        unawaitedHoldLaw,
+        retirement?.value,
+        expected.at(-1),
+      ) ??
+      differs(
+        'publication holds',
+        reloadHoldLaw,
+        trace
+          .filter(
+            ({ checkpoint }) =>
+              checkpoint !== 'unawaited hold retirement' &&
+              checkpoint !== 'sibling failure over own replay',
+          )
+          .map(({ value }) => value),
+        expected.slice(0, reportSiblingFailure ? -2 : -1),
+      ) ??
+      pass
+    )
+  },
+  calibrations: [
+    {
+      name: 'a retired replay leaves an unhandled rejection',
+      law: unawaitedHoldLaw,
+      history: { constructed: 'ordinary truncate with a pending answer' },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'unawaited hold retirement'
+            ? {
+                ...entry,
+                value: {
+                  unawaitedHold: true,
+                  acquisitionRetired: true,
+                  unhandled: 1,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
 
 /**
  * # Does replay replace a source atomically under hostile timing?

@@ -5,6 +5,7 @@ import {
   resolvePublicValue,
 } from '../../src/query/live/bucket-facade-adapter.js'
 import { createTransaction } from '../../src/transactions.js'
+import { BUCKET_FACADE_REF } from '../../src/query/live/materialized-pipeline.js'
 import { oracleAssertion } from '../oracle-assertion-adapter.js'
 import { stripVirtualProps } from '../utils.js'
 import type { Collection } from '../../src/collection/index.js'
@@ -169,6 +170,20 @@ export class Driver {
     return this.entries().get(bucket)
   }
 
+  resolvePrivateFacade(bucketKey: BucketKey): Collection<Row, number> {
+    this.adapter.resolve({
+      [BUCKET_FACADE_REF]: { edgeId: `children`, bucketKey },
+    })
+    return this.entry(bucketKey)!.collection
+  }
+
+  heldActivityBuckets(): Array<BucketKey> {
+    const { held } = this.adapter as unknown as {
+      held?: { changes: { activity: Map<string, Map<BucketKey, number>> } }
+    }
+    return [...(held?.changes.activity.get(`children`)?.keys() ?? [])]
+  }
+
   /** Send operations to the graph as the materialization graph would. */
   send(ops: ReadonlyArray<Op>): void {
     for (const op of ops) {
@@ -205,6 +220,13 @@ export class Driver {
   /** Retire a bucket without retracting its rows, which a legal graph never does. */
   retireWithoutRetractions(bucket: BucketKey): void {
     this.activity.sendData(new MultiSet([[[bucket, true], -1]]))
+    this.graph.run()
+  }
+
+  /** Inject a contradictory canonical row at the graph output boundary. */
+  sendInvalidPublicKey(bucket: BucketKey, key: unknown): void {
+    const row: BucketRow = [key, { id: 99, v: 0 }, orderOf(0, 99)]
+    this.rows.sendData(new MultiSet([[[bucket, row], 1]]))
     this.graph.run()
   }
 

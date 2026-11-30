@@ -1,5 +1,6 @@
 import fc from 'fast-check'
 import { describe, expect } from 'vitest'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { stripVirtualProps } from '../utils.js'
 import {
   forwardAssertionJudgment,
@@ -8,6 +9,7 @@ import {
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
 import { oracleProperty } from '../oracle-config.js'
+import { pass, violation } from '../oracle-property.js'
 import {
   BUCKETS,
   Driver,
@@ -21,6 +23,7 @@ import type {
   Model,
   ModelRow,
   Op,
+  Row,
 } from './bucket-facade-rollback-support.js'
 
 /**
@@ -1049,6 +1052,495 @@ const fixedRollbackHistories: Array<{
 ]
 
 describe(`bucket facade rollback`, () => {
+  // A point update and its rollback need the touched key's prior projected
+  // row. Enumerating the facade's whole previous base adds work independent
+  // of the update. Compare the public base after the selected outcome as
+  // well, so omitting the undo reads cannot pass on work alone.
+  const pointWorkLaw = `A facade point update prepares and restores only the prior row it touches.`
+  const pointOutcomes = [`publish`, `rollback`] as const
+  type PointHistory = {
+    outcome: (typeof pointOutcomes)[number]
+    size: number
+    value: number
+  }
+  oracleProperty({
+    id: `bucket-facade.point-rollback-work`,
+    law: {
+      statement: pointWorkLaw,
+      authority: `ARCHITECTURE.md, Nested materialization and Coherent publication. Restoration changes only the keys the flush wrote.`,
+      limits: `One existing ordered facade, one changed value at a stable rank, with or without rollback. Work measures visits through ordered row iteration and projected row enumeration during the real flush.`,
+    },
+    owns: [`src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.flush`],
+    histories: {
+      arbitrary: fc.record({
+        outcome: fc.constantFrom(...pointOutcomes),
+        size: fc.integer({ min: 4, max: 24 }),
+        value: fc.integer({ min: 1, max: 24 }),
+      }),
+      runs: 16,
+      fixedSeeds: [20261125],
+      states: pointOutcomes,
+      constructed: pointOutcomes.map((outcome) => ({
+        name: outcome,
+        enters: [outcome],
+        build: (history: PointHistory) => ({ ...history, outcome }),
+      })),
+    },
+    model: ({ outcome, size, value }) => ({
+      otherRowsRead: [],
+      rows: Array.from({ length: size }, (_, id) => [
+        id,
+        id === 1 && outcome === `publish` ? value : 0,
+      ]),
+    }),
+    driver: ({ outcome, size, value }, observe) => {
+      const driver = new Driver()
+      const bucket = BUCKETS[0]
+      return withCleanup(
+        () => {
+          driver.send([
+            { type: `activate`, bucket },
+            ...Array.from({ length: size }, (_, id): Op => ({
+              type: `insert`,
+              bucket,
+              id,
+              v: 0,
+              rank: 0,
+            })),
+          ])
+          driver.adapter.flush().publish()
+          const { collection } = driver.entry(bucket)!
+          const state = collection._state
+          const entries = state.syncedData.entries
+          const accepted = state.acceptedSyncedEntries
+          const otherRowsRead = new Set<number>()
+          function* counted(rows: Iterable<[number, Row]>) {
+            for (const [id, row] of rows) {
+              if (id !== 1) otherRowsRead.add(id)
+              yield [id, row] as [number, Row]
+            }
+          }
+          state.syncedData.entries = () =>
+            counted(entries.call(state.syncedData))
+          state.acceptedSyncedEntries = () => counted(accepted.call(state))
+          try {
+            driver.send([{ type: `update`, bucket, id: 1, v: value, rank: 0 }])
+            const publication = driver.adapter.flush()
+            if (outcome === `rollback`) publication.rollback()
+            else publication.publish()
+          } finally {
+            state.syncedData.entries = entries
+            state.acceptedSyncedEntries = accepted
+          }
+          observe(`point update ended`, outcome)
+          observe(`point update work and base`, {
+            otherRowsRead: [...otherRowsRead].sort(
+              (left, right) => left - right,
+            ),
+            rows: [...collection.base]
+              .map(([id, row]) => [id, row.v])
+              .sort(([left], [right]) => left! - right!),
+          })
+        },
+        () => driver.cleanup(),
+      )
+    },
+    reached: ({ outcome }, trace) =>
+      trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `point update ended` && value === outcome,
+      )
+        ? [outcome]
+        : [],
+    check: (_history, trace, expected) => {
+      const checkpoint = `point update work and base`
+      const actual = trace.find((item) => item.checkpoint === checkpoint)?.value
+      return JSON.stringify(actual) === JSON.stringify(expected)
+        ? pass
+        : violation(
+            checkpoint,
+            `rollback read unrelated rows or changed the base`,
+            pointWorkLaw,
+            { actual, expected },
+          )
+    },
+  })
+
+  // Cleanup ended the adapter's ownership before the active flush returned
+  // from a receiving Collection's index. A rollback cannot reacquire it.
+  const cleanupLaw = `A flush that meets owner cleanup cannot restore the retired facade entries.`
+  const indexResults = [`returns`, `throws`] as const
+  type IndexCleanupHistory = {
+    result: (typeof indexResults)[number]
+    value: number
+  }
+  oracleProperty({
+    id: `bucket-facade.cleanup-during-preparation`,
+    law: {
+      statement: cleanupLaw,
+      authority: `ARCHITECTURE.md, Coherent publication, Nested materialization, and Cleanup, restart, and detached waiters.`,
+      limits: `Two active facades. The receiving index on one facade runs adapter cleanup while applying the accepted offer, then returns or throws. A later unpublished delta remains pending at cleanup. Ownership and pending work are measured at the adapter boundary.`,
+    },
+    owns: [
+      `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.flush`,
+      `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.prepareChanges`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        result: fc.constantFrom(...indexResults),
+        value: fc.integer({ min: 1, max: 12 }),
+      }),
+      fixedSeeds: [20261124],
+      runs: 12,
+      states: indexResults,
+      constructed: indexResults.map((result) => ({
+        name: result,
+        enters: [result],
+        build: (history: IndexCleanupHistory) => ({ ...history, result }),
+      })),
+    },
+    model: () => ({
+      owned: [],
+      pending: false,
+      statuses: [`cleaned-up`, `cleaned-up`],
+    }),
+    driver: ({ result, value }, observe) => {
+      const driver = new Driver()
+      return withCleanup(
+        () => {
+          const buckets = BUCKETS.slice(0, 2)
+          driver.send(
+            buckets.flatMap((bucket): Array<Op> => [
+              { type: `activate`, bucket },
+              { type: `insert`, bucket, id: 1, v: 0, rank: 0 },
+            ]),
+          )
+          driver.adapter.flush().publish()
+          const facades = buckets.map(
+            (bucket) => driver.entry(bucket)!.collection,
+          )
+          class CleanupIndex extends BTreeIndex<number> {
+            override update(key: number, previous: Row, next: Row) {
+              super.update(key, previous, next)
+              if (next.v !== value) return
+              driver.adapter.cleanup()
+              observe(`index ends the adapter run`, result)
+              if (result === `throws`) throw new Error(`retired index callback`)
+            }
+          }
+          facades[0]!.createIndex((row) => row.v, { indexType: CleanupIndex })
+          driver.send([
+            { type: `update`, bucket: BUCKETS[0], id: 1, v: value, rank: 0 },
+          ])
+          const apply = driver.adapter
+            .offerPendingChanges()
+            .stage(true, () => {})
+          apply.accept()
+          driver.send([
+            { type: `update`, bucket: BUCKETS[1], id: 1, v: value, rank: 0 },
+          ])
+          const publication = apply()
+          publication?.install()
+          publication?.publish()
+          observe(`retired facade ownership`, {
+            owned: buckets.filter((bucket) => driver.entry(bucket)),
+            pending: driver.adapter.hasPendingChanges(),
+            statuses: facades.map((facade) => facade.status),
+          })
+        },
+        () => driver.cleanup(),
+      )
+    },
+    reached: ({ result }, trace) =>
+      trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `index ends the adapter run` && value === result,
+      )
+        ? [result]
+        : [],
+    check: (_history, trace, expected) => {
+      const checkpoint = `retired facade ownership`
+      const actual = trace.find((item) => item.checkpoint === checkpoint)?.value
+      return JSON.stringify(actual) === JSON.stringify(expected)
+        ? pass
+        : violation(
+            checkpoint,
+            `cleanup restored retired ownership`,
+            cleanupLaw,
+            { actual, expected },
+          )
+    },
+  })
+
+  // A canonical bucket row supplies a public Collection key. A contradictory
+  // key ends the flush before it opens that facade's sync transaction, even
+  // when the same graph output contains a valid prefix for the facade.
+  const invalidKeyLaw = `A contradictory public key fails facade preparation before opening a sync transaction for that facade.`
+  const invalidKeyKinds = [`null`, `boolean`, `object`] as const
+  type InvalidKeyHistory = {
+    kind: (typeof invalidKeyKinds)[number]
+    value: number
+    prefix: number
+  }
+  oracleProperty({
+    id: `bucket-facade.invalid-public-key`,
+    law: {
+      statement: invalidKeyLaw,
+      authority: `ARCHITECTURE.md, Weighted relations and public keys and Coherent publication, plus AGENTS.md, Separate Valid Edge Cases from Contract Contradictions`,
+      limits: `One published facade, one to five valid preceding rows in its next flush, and one contradictory canonical row from the graph output. Production observations end at the adapter and its receiving Collection.`,
+    },
+    owns: [
+      `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.flush`,
+      `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.getEntry`,
+      `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.prepareChange`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        kind: fc.constantFrom(...invalidKeyKinds),
+        value: fc.integer({ min: -9, max: 9 }),
+        prefix: fc.integer({ min: 1, max: 5 }),
+      }),
+      fixedSeeds: [20261124],
+      runs: 12,
+      states: invalidKeyKinds,
+      constructed: invalidKeyKinds.map((kind) => ({
+        name: kind,
+        enters: [kind],
+        build: (history: InvalidKeyHistory) => ({ ...history, kind }),
+      })),
+    },
+    model: ({ value }) => ({
+      error: `Bucket facade row has no public key`,
+      opened: 0,
+      rows: [{ id: 1, v: value }],
+      events: 0,
+    }),
+    driver: ({ kind, value, prefix }, observe) => {
+      const driver = new Driver()
+      return withCleanup(
+        () => {
+          const bucket = BUCKETS[0]
+          driver.send([
+            { type: `activate`, bucket },
+            { type: `insert`, bucket, id: 1, v: value, rank: 0 },
+          ])
+          driver.adapter.flush().publish()
+          const { collection, sync: entrySync } = driver.entry(bucket)!
+          const sync = entrySync!
+          let events = 0
+          const subscriber = collection.subscribeChanges(
+            (changes) => {
+              events += changes.length
+            },
+            { includeInitialState: false },
+          )
+          const begin = sync.begin
+          let opened = 0
+          sync.begin = (options) => {
+            opened++
+            begin(options)
+          }
+          try {
+            driver.send(
+              Array.from({ length: prefix }, (_, index) => ({
+                type: `insert` as const,
+                bucket,
+                id: index + 2,
+                v: value,
+                rank: index + 1,
+              })),
+            )
+            const badKey =
+              kind === `null` ? null : kind === `boolean` ? false : { value }
+            driver.sendInvalidPublicKey(bucket, badKey)
+            observe(`canonical key contradiction`, {
+              kind,
+              existing: collection.has(1),
+              privatePrefix: !collection.has(prefix + 1),
+            })
+            let error: string | null = null
+            try {
+              driver.adapter.flush().publish()
+            } catch (thrown) {
+              error = thrown instanceof Error ? thrown.message : String(thrown)
+            }
+            observe(`after invalid public key`, {
+              error,
+              opened,
+              rows: collection.toArray.map(({ id, v }) => ({ id, v })),
+              events,
+            })
+          } finally {
+            sync.begin = begin
+            subscriber.unsubscribe()
+          }
+        },
+        () => driver.cleanup(),
+      )
+    },
+    reached: ({ kind }, trace) => {
+      const input = trace.find(
+        ({ checkpoint }) => checkpoint === `canonical key contradiction`,
+      )?.value as
+        { kind: string; existing: boolean; privatePrefix: boolean } | undefined
+      return input?.kind === kind && input.existing && input.privatePrefix
+        ? [kind]
+        : []
+    },
+    check: (_history, trace, expected) => {
+      const cut = `after invalid public key`
+      const actual = trace.find(({ checkpoint }) => checkpoint === cut)?.value
+      return JSON.stringify(actual) === JSON.stringify(expected)
+        ? pass
+        : violation(
+            cut,
+            `the facade accepted or began applying contradictory graph output`,
+            invalidKeyLaw,
+            { actual, expected },
+          )
+    },
+  })
+
+  // A held retirement survives a later graph turn that activates and retires
+  // the same bucket before that turn ends. The bucket stays inactive at the
+  // publication cut. A later public active interval gets a fresh facade.
+  const heldRetirementLaw = `Private activity cannot cancel an earlier held retirement or retain buckets absent from both published and held output.`
+  const retirementModes = [`retirement`, `unreferenced`, `referenced`] as const
+  type RetirementHistory = {
+    intervals: number
+    transient: number
+    mode: (typeof retirementModes)[number]
+  }
+  oracleProperty({
+    id: `bucket-facade.held-activity-retirement`,
+    law: {
+      statement: heldRetirementLaw,
+      authority: `ARCHITECTURE.md, Nested materialization, Coherent publication, and law 13 (Space)`,
+      limits: `One published D2 bucket, one accepted retirement, and up to fifteen individually activated and retired private buckets with or without a private root reference. Retention is measured at the facade adapter boundary.`,
+    },
+    owns: [`src/query/live/bucket-facade-adapter.ts`],
+    histories: {
+      arbitrary: fc.record({
+        intervals: fc.integer({ min: 0, max: 2 }),
+        transient: fc.integer({ min: 1, max: 15 }),
+        mode: fc.constantFrom(...retirementModes),
+      }),
+      fixedSeeds: [20261124],
+      runs: 12,
+      states: retirementModes,
+      constructed: retirementModes.map((mode) => ({
+        name: mode,
+        enters: [mode],
+        build: (history: RetirementHistory) => ({ ...history, mode }),
+      })),
+      fixed: [0, 1, 2].map((intervals) => ({
+        name: `retires a facade after ${intervals} private active intervals`,
+        history: { intervals, transient: 1, mode: `retirement` as const },
+      })),
+    },
+    model: ({ mode, transient }) => ({
+      admitted: mode === `retirement` ? 0 : transient,
+      retainedActivity: [BUCKETS[0]],
+      retainedPrivateFacades: [],
+      retained: [1],
+      retired: [],
+      newIdentity: true,
+      fresh: [1],
+    }),
+    driver: ({ intervals, transient, mode }, observe) => {
+      const driver = new Driver()
+      return withCleanup(
+        () => {
+          const bucket = BUCKETS[0]
+          const activate: ReadonlyArray<Op> = [
+            { type: `activate`, bucket },
+            { type: `insert`, bucket, id: 1, v: 2, rank: 0 },
+          ]
+          const retire: Op = { type: `retire`, bucket }
+          driver.send(activate)
+          driver.adapter.flush().publish()
+          const prior = driver.entry(bucket)!.collection
+          const acceptHeldOutput = () => {
+            const apply = driver.adapter
+              .offerPendingChanges()
+              .stage(true, () => {})
+            apply.accept()
+            return apply
+          }
+          driver.send([retire])
+          const applyHeldOutput = acceptHeldOutput()
+          for (let i = 0; i < intervals; i++) {
+            // Deliver consecutive graph output with no publication between the
+            // start and end of a private active interval.
+            driver.send(activate)
+            driver.send([retire])
+            acceptHeldOutput()
+          }
+          const privateBuckets: Array<BucketKey> = []
+          let admitted = 0
+          if (mode !== `retirement`) {
+            for (let i = 0; i < transient; i++) {
+              const temporary = `private-${i}`
+              privateBuckets.push(temporary)
+              driver.send([
+                { type: `activate`, bucket: temporary },
+                { type: `insert`, bucket: temporary, id: 1, v: i, rank: 0 },
+              ])
+              const resolved =
+                mode === `referenced`
+                  ? driver.resolvePrivateFacade(temporary)
+                  : undefined
+              acceptHeldOutput()
+              if (
+                driver.heldActivityBuckets().includes(temporary) &&
+                driver.entry(temporary)?.collection === resolved
+              )
+                admitted++
+              driver.send([{ type: `retire`, bucket: temporary }])
+              acceptHeldOutput()
+            }
+          }
+          observe(`admitted`, admitted)
+          observe(`retainedActivity`, driver.heldActivityBuckets())
+          observe(
+            `retainedPrivateFacades`,
+            privateBuckets.filter((key) => driver.entry(key)),
+          )
+          observe(`retained`, [...prior.keys()])
+          const publication = applyHeldOutput()
+          publication?.install()
+          publication?.publish()
+          observe(`retired`, [...prior.keys()])
+          driver.send(activate)
+          driver.adapter.flush().publish()
+          const next = driver.entry(bucket)!.collection
+          observe(`newIdentity`, next !== prior)
+          observe(`fresh`, [...next.keys()])
+        },
+        () => driver.cleanup(),
+      )
+    },
+    reached: ({ mode, transient }, trace) => {
+      const admitted = trace.find(
+        ({ checkpoint }) => checkpoint === `admitted`,
+      )?.value
+      return admitted === (mode === `retirement` ? 0 : transient) ? [mode] : []
+    },
+    check: (_history, trace, expected) => {
+      for (const [cut, value] of Object.entries(expected)) {
+        const actual = trace.find(({ checkpoint }) => checkpoint === cut)?.value
+        if (JSON.stringify(actual) !== JSON.stringify(value))
+          return violation(
+            cut,
+            `the facade did not match the published active interval`,
+            heldRetirementLaw,
+            { actual, expected: value },
+          )
+      }
+      return pass
+    },
+  })
+
   // Keep the complete independent model and its comparisons at each flush.
   // The shared adapter transports only authored assertion judgments; it does
   // not classify production, setup, or cleanup exceptions as law violations.

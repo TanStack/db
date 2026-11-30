@@ -96,6 +96,8 @@ export const properties: ReadonlyArray<string> = [
   `local-only.direct-write-fixed`,
 ]
 
+export const generatedProperties = [`subscription-replay.reload-hold-origin`]
+
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   // section: publication
   [
@@ -123,7 +125,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/collection-subscription-replay-oracle.property.test.ts`,
     `subscription-replay`,
-    `filtered-reentry completion-fixed`,
+    `filtered-reentry completion-fixed reload-hold-origin`,
   ],
   // section: state
   [

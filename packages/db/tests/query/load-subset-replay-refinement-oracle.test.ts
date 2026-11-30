@@ -20,7 +20,350 @@ import {
   recordedAssertionJudgment,
   rejectAt,
 } from '../oracle-assertion-adapter.js'
+import {
+  checkReplayWindow,
+  driveReplayWindow,
+  modelReplayWindow,
+  reachedReplayWindow,
+  replayWindowArbitrary,
+  replayWindowCases,
+  replayWindowState,
+} from './load-subset-replay-window-receiving-oracle.js'
+import {
+  checkReplayRace,
+  driveReplayRace,
+  heldReplayWorkLaw,
+  modelReplayRace,
+  partialWindowLaw,
+  reachedReplayRace,
+  replayRaceArbitrary,
+  replayRaceCases,
+  replayRaceLaw,
+  replayRaceStates,
+  settledWindowWorkState,
+} from './load-subset-replay-race-receiving-oracle.js'
+import {
+  checkReplayRun,
+  driveReplayRun,
+  modelReplayRun,
+  reachedReplayRun,
+  replayRunArbitrary,
+  replayRunCaseName,
+  replayRunCases,
+  replayRunLaw,
+} from './load-subset-replay-run-receiving-oracle.js'
+import type { ReplayRunHistory } from './load-subset-replay-run-receiving-oracle.js'
+import {
+  checkJoinedDemand,
+  checkWindowApplication,
+  driveJoinedDemand,
+  driveWindowApplication,
+  joinedDemandArbitrary,
+  joinedDemandCases,
+  joinedDemandLaw,
+  joinedDemandState,
+  modelJoinedDemand,
+  modelWindowApplication,
+  reachedJoinedDemand,
+  reachedWindowApplication,
+  windowApplicationArbitrary,
+  windowApplicationCases,
+  windowApplicationLaw,
+  windowApplicationState,
+} from './load-subset-window-application-receiving-oracle.js'
+import type {
+  JoinedDemandHistory,
+  WindowApplicationHistory,
+} from './load-subset-window-application-receiving-oracle.js'
 import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
+import type { ReplayRaceHistory } from './load-subset-replay-race-receiving-oracle.js'
+import type { ReplayWindowHistory } from './load-subset-replay-window-receiving-oracle.js'
+import {
+  checkIndexedReplacement,
+  driveIndexedReplacement,
+  indexedReplacementArbitrary,
+  indexedReplacementCases,
+  indexedReplacementLaw,
+  modelIndexedReplacement,
+  reachedIndexedReplacement,
+} from './load-subset-indexed-replacement-receiving-oracle.js'
+import type { IndexedReplacementHistory } from './load-subset-indexed-replacement-receiving-oracle.js'
+
+oracleProperty({
+  id: `replay.indexed-source-replacement`,
+  law: {
+    statement: indexedReplacementLaw,
+    authority: `ARCHITECTURE.md, Replay participants and failure and Coherent publication; glossary, truncate replay and exposed authoritative base.`,
+    limits: `One on-demand source of a Collection-valued Include, one snapshot transaction or ordinary truncate, a real index that installs or throws, and one held optional replay demand. Node and Chromium use the same observations.`,
+  },
+  owns: [
+    `src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`,
+    `src/collection/subscription.ts#CollectionSubscription.handleTruncate`,
+  ],
+  histories: {
+    arbitrary: indexedReplacementArbitrary,
+    runs: 12,
+    fixedSeeds: [20261124],
+    states: indexedReplacementCases,
+    constructed: indexedReplacementCases.map((scenario) => ({
+      name: scenario,
+      enters: [scenario],
+      build: (history: IndexedReplacementHistory) => ({ ...history, scenario }),
+    })),
+  },
+  model: modelIndexedReplacement,
+  driver: driveIndexedReplacement,
+  reached: reachedIndexedReplacement,
+  check: checkIndexedReplacement,
+})
+
+oracleProperty({
+  id: `replay.window-applied-root`,
+  law: {
+    statement: windowApplicationLaw,
+    authority: `query/live/ARCHITECTURE.md, Atomic window publication and applied sync receipts.`,
+    limits: `One eager indexed source. One or two source rank updates can precede a widening with the same membership, or the widening can add a second row. A persisting nonoptimistic live-row mutation may hold publication. A composed live-query adapter can hold an empty uncommitted transaction beside the already applied root row. A failing functional projection exercises the graph error boundary outside a pause.`,
+  },
+  owns: [
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
+    'src/collection/sync.ts#CollectionSyncManager.beginLoadSubsetOperation',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.trackRootApplication',
+  ],
+  histories: {
+    arbitrary: windowApplicationArbitrary(),
+    runs: 12,
+    fixedSeeds: [2241],
+    states: windowApplicationCases.map(windowApplicationState),
+    constructed: windowApplicationCases.map((scenario) => ({
+      name: windowApplicationState(scenario),
+      enters: [windowApplicationState(scenario)],
+      build: (base: WindowApplicationHistory) => ({ ...base, scenario }),
+    })),
+  },
+  model: modelWindowApplication,
+  driver: driveWindowApplication,
+  check: checkWindowApplication,
+  reached: reachedWindowApplication,
+  calibrations: [
+    {
+      name: 'the pending root update was never accepted',
+      law: windowApplicationLaw,
+      history: { constructed: 'held root application of 1 update' },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== 'before move'),
+    },
+  ],
+})
+
+oracleProperty({
+  id: `replay.window-held-joined-demand`,
+  law: {
+    statement: joinedDemandLaw,
+    authority: `query/live/ARCHITECTURE.md, Atomic window publication.`,
+    limits: `A ready ordered anti-join over one eager root and one indexed on-demand source. A root payload-only update preserves the key and rank. One joined answer applies before the move or remains held through the update. Every root that requires the answer can leave while the move is waiting. A replacement key can start a new acquisition before the obsolete answer arrives.`,
+  },
+  owns: [
+    'src/query/live/collection-subscriber.ts#CollectionSubscriber.setDemand',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.beginDemand',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
+  ],
+  histories: {
+    arbitrary: joinedDemandArbitrary(),
+    runs: 8,
+    fixedSeeds: [2241],
+    states: joinedDemandCases.map(joinedDemandState),
+    constructed: joinedDemandCases.map((scenario) => ({
+      name: joinedDemandState(scenario),
+      enters: [joinedDemandState(scenario)],
+      build: (base: JoinedDemandHistory) => ({ ...base, scenario }),
+    })),
+  },
+  model: modelJoinedDemand,
+  driver: driveJoinedDemand,
+  reached: reachedJoinedDemand,
+  check: checkJoinedDemand,
+  calibrations: [
+    {
+      name: 'an unchanged-key history reaches no live acquisition',
+      law: joinedDemandLaw,
+      history: { constructed: 'held joined demand with a marker' },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== 'joined demand'),
+    },
+  ],
+})
+
+oracleProperty({
+  id: `replay.retired-deferred-window`,
+  law: {
+    statement: `A deferred window belongs to the live query run that accepts it. Retirement before application aborts the move. After the window applies and completes, a request in the restarted run cannot decide the first move.`,
+    authority: `query/live/ARCHITECTURE.md, Atomic window publication and law 16.`,
+    limits: `Indexed on-demand sources, with one optional inline correlated source. A successful truncate replay publishes the settled window. Retirement follows its publication or the first operation receipt, and a restarted run may admit a new move while its own replay is held.`,
+  },
+  owns: [
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
+  ],
+  histories: {
+    arbitrary: replayRunArbitrary(),
+    runs: 12,
+    fixedSeeds: [2241],
+    states: replayRunCases.map(replayRunCaseName),
+    constructed: replayRunCases.map((scenario) => ({
+      name: replayRunCaseName(scenario),
+      enters: [replayRunCaseName(scenario)],
+      build: (base: ReplayRunHistory) => ({ ...base, scenario }),
+    })),
+  },
+  model: modelReplayRun,
+  driver: driveReplayRun,
+  check: checkReplayRun,
+  reached: reachedReplayRun,
+  calibrations: [
+    {
+      name: 'a retirement cut without the successful final replay',
+      law: replayRunLaw,
+      history: {
+        constructed: 'completed replay before cleanup in one microtask',
+      },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== 'retirement'),
+    },
+    {
+      name: 'a completed move waits for the restarted move to settle',
+      law: replayRunLaw,
+      history: {
+        constructed: 'published old window independent of restarted request',
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'new replay held'
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), priorMove: 'pending' },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+oracleProperty({
+  id: `replay.active-window-verdict`,
+  law: {
+    statement: `An in-flight window rejects with the exact error of its active replacement replay and keeps its last publication. Source reload transfers a move already in flight to the new replay. A successful replay allows the move to settle, and query cleanup aborts it.`,
+    authority: `query/live/ARCHITECTURE.md, Atomic window publication and Replay participants and failure.`,
+    limits: `One real indexed on-demand source, a window widening from one to two through four rows, and a source truncate while its ordered cursor is held. The provider controls the reissued first page or cursor.`,
+  },
+  owns: [
+    'src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToOrderedChanges',
+  ],
+  histories: {
+    arbitrary: replayWindowArbitrary(),
+    runs: 12,
+    fixedSeeds: [2241],
+    states: replayWindowCases.map(replayWindowState),
+    constructed: replayWindowCases.map((scenario) => ({
+      name: replayWindowState(scenario),
+      enters: [replayWindowState(scenario)],
+      build: (base: ReplayWindowHistory) => ({ ...base, ...scenario }),
+    })),
+  },
+  model: modelReplayWindow,
+  driver: driveReplayWindow,
+  check: checkReplayWindow,
+  reached: reachedReplayWindow,
+  calibrations: [
+    {
+      name: 'a constructed history reaches no held replay page',
+      law: 'The active replacement decides an in-flight window',
+      history: {
+        constructed:
+          'provider AbortError after holding the replayed first page',
+      },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== 'hold'),
+    },
+  ],
+})
+
+oracleProperty({
+  id: `replay.captured-window-verdict`,
+  law: {
+    statement: [replayRaceLaw, partialWindowLaw, heldReplayWorkLaw].join(' '),
+    authority: `query/live/ARCHITECTURE.md, Atomic window publication, Replay participants and failure, queued finite answer progress, and law 13 (Space).`,
+    limits: `Two independent on-demand inline children in one ordered query. Ordinary replay races have one demand per child. Two partial window requests can overlap while one replay holds the result. Two to five failed windows can observe the same independent replay through successive failures and repairs.`,
+  },
+  owns: [
+    'src/collection/subscription.ts#CollectionSubscription.createReplayCompletion',
+    'src/query/live/collection-subscriber.ts#CollectionSubscriber.setDemand',
+    'src/query/live/collection-subscriber.ts#CollectionSubscriber.truncateReplayPublicationControl',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.pendingSourceRecovery',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.waitForSourceRecovery',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.observeSourceRecovery',
+  ],
+  histories: {
+    arbitrary: replayRaceArbitrary(),
+    runs: 16,
+    fixedSeeds: [20261124],
+    states: replayRaceStates,
+    constructed: [
+      ...replayRaceCases.map((scenario) => {
+        const workState = settledWindowWorkState({ scenario })
+        return {
+          name: scenario,
+          enters: workState ? [scenario, workState] : [scenario],
+          build: (base: ReplayRaceHistory) => ({
+            ...base,
+            scenario,
+            abortError:
+              scenario === 'later replay fails and is replaced'
+                ? false
+                : base.abortError,
+          }),
+        }
+      }),
+      {
+        name: 'later replay fails with the provider AbortError',
+        enters: ['later replay fails and is replaced'],
+        build: (base: ReplayRaceHistory): ReplayRaceHistory => ({
+          ...base,
+          scenario: 'later replay fails and is replaced',
+          abortError: true,
+        }),
+      },
+    ],
+  },
+  model: modelReplayRace,
+  driver: driveReplayRace,
+  check: checkReplayRace,
+  reached: reachedReplayRace,
+  calibrations: [
+    {
+      name: 'a generated partial request reaches no admission checkpoint',
+      law: partialWindowLaw,
+      history: {
+        constructed: 'a partial request inherits an already settled window',
+      },
+      corrupt: (trace) =>
+        trace.filter(
+          ({ checkpoint }) => checkpoint !== 'partial window admission',
+        ),
+    },
+    {
+      name: 'a generated window trace reaches no repeated replay failures',
+      law: heldReplayWorkLaw,
+      history: {
+        constructed: 'successive rejected windows without a held peer',
+      },
+      corrupt: (trace) =>
+        trace.filter(
+          ({ checkpoint }) =>
+            checkpoint !== 'same replay across window failures',
+        ),
+    },
+  ],
+})
 
 /**
  * # Which ordered window does a truncate replay publish?
@@ -134,8 +477,11 @@ import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
  * before the drain, whose loads succeed. A history may start while the initial
  * preload's loads are held. A marker load whose request was aborted either
  * resolves without writing or rejects with `AbortError`, as the source
- * contract asks; an `AbortError` is not a failed load. The driver uses a real on-demand Collection with an index and an
- * ordered live query. At the end, every held load succeeds in order.
+ * contract asks. Its canceled acquisition cannot decide a failure. The
+ * active-window campaign separately treats an `AbortError` from a provider
+ * whose acquisition is still live as a failure. The driver uses a real
+ * on-demand Collection with an index and an ordered live query. At the end,
+ * every held load succeeds in order.
  *
  * The joined scenarios cross a LEFT join that keeps marked or unmarked rows
  * and an inner join, over an eager marker source or one that loads markers on

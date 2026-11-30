@@ -2,11 +2,14 @@ import { describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { Temporal } from 'temporal-polyfill'
 import { createCollection } from '../src/collection/index.js'
+import { createDeferred } from '../src/deferred.js'
 import { CollectionInErrorStateError } from '../src/errors.js'
 import { BasicIndex } from '../src/indexes/basic-index.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
 import { eq } from '../src/query/builder/functions.js'
 import { PropRef } from '../src/query/ir.js'
+import { whenSyncAccepted } from '../src/sync-receipt.js'
+import { createTransaction } from '../src/transactions.js'
 import { mockSyncCollectionOptions } from './utils'
 import { oracleProperty } from './oracle-config'
 import { expectExactIdentities } from './index-identity-oracle'
@@ -20,6 +23,7 @@ import {
 import { clean, rejection } from './calibration-rejection'
 import { indexTypes, withCollectionCleanup } from './index-update-support'
 import type { BaseIndex } from '../src/indexes/base-index.js'
+import type { SyncConfig } from '../src/types.js'
 
 /**
  * An index is a derived multimap from indexed value to source keys.
@@ -2042,6 +2046,591 @@ describe.each([
     })
   },
 )
+
+/**
+ * The exposed authoritative base contains applied rows (Collection.base and
+ * glossary). A queued source write that cannot install its index never applies.
+ * The Collection crashes with the index failure, retains the prior base at both
+ * failure callbacks, and rejects the applied receipt with the same cause. The
+ * acceptance receipt had already fulfilled while the write was held.
+ */
+const queuedApplicationStates = [
+  'BasicIndex applies the queued write',
+  'BasicIndex fails the queued write',
+  'BTreeIndex applies the queued write',
+  'BTreeIndex fails the queued write',
+] as const
+
+// A comparator can call a different indexed write while determining the
+// replacement's position. Both updates still belong to the ordered result.
+const reentrantIndexTypes = [`BasicIndex`, `BTreeIndex`] as const
+const reentrantIndexLaw = `An index replacement preserves a disjoint key inserted while the replacement is being compared.`
+oracleProperty({
+  id: `index-update.reentrant-comparator`,
+  law: {
+    statement: reentrantIndexLaw,
+    authority: `IndexInterface ordered lookup and coherent publication's independent-write rule.`,
+    limits: `Two ordinary index types, numeric order, one disjoint nested insert triggered by a comparator that still returns a stable numeric order.`,
+  },
+  owns: [`src/indexes/basic-index.ts`, `src/indexes/btree-index.ts`],
+  histories: {
+    arbitrary: fc.record({
+      type: fc.constantFrom(...reentrantIndexTypes),
+      stride: fc.integer({ min: 1, max: 32 }),
+    }),
+    fixedSeeds: [20261125],
+    runs: 16,
+    states: reentrantIndexTypes,
+    constructed: reentrantIndexTypes.map((type) => ({
+      name: type,
+      enters: [type],
+      build: (history: {
+        type: (typeof reentrantIndexTypes)[number]
+        stride: number
+      }) => ({ ...history, type }),
+    })),
+  },
+  model: () => ({
+    order: [`independent`, `peer`, `replaced`],
+    exact: [[`independent`], [`peer`], [`replaced`]],
+  }),
+  driver: ({ type, stride }, observe) => {
+    const IndexType = type === `BasicIndex` ? BasicIndex : BTreeIndex
+    const next = stride * 3
+    let inserted = false
+    const index: BaseIndex<string> = new IndexType(
+      1,
+      new PropRef([`value`]),
+      undefined,
+      {
+        compareFn: (left: number, right: number) => {
+          if (!inserted && (left === next || right === next)) {
+            inserted = true
+            index.add(`independent`, { value: stride })
+            observe(`nested index write`, type)
+          }
+          return left - right
+        },
+      },
+    )
+    index.add(`replaced`, { value: 0 })
+    index.add(`peer`, { value: stride * 2 })
+    index.update(`replaced`, { value: 0 }, { value: next })
+    observe(`both writes applied`, {
+      order: index.takeFromStart(3),
+      exact: [stride, stride * 2, next].map((value) => [
+        ...index.equalityLookup(value),
+      ]),
+    })
+  },
+  reached: ({ type }, trace) =>
+    trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `nested index write` && value === type,
+    )
+      ? [type]
+      : [],
+  check: (_history, trace, expected) => {
+    const checkpoint = `both writes applied`
+    const actual = trace.find(
+      (observation) => observation.checkpoint === checkpoint,
+    )?.value
+    return JSON.stringify(actual) === JSON.stringify(expected)
+      ? { kind: `pass` }
+      : {
+          kind: `violation`,
+          law: reentrantIndexLaw,
+          checkpoint,
+          difference: `an ordered lookup lost the independent write`,
+          values: { actual, expected },
+        }
+  },
+})
+
+// Prepare one point write in a retained comparator group with at least two
+// exact buckets. Replace the first inserted member or a later member, keeping
+// its exact value, changing only its exact bucket, or moving to another group.
+const pointWritePositions = [`representative`, `other member`] as const
+const pointWriteChanges = [
+  `same exact value`,
+  `same group`,
+  `other group`,
+] as const
+const pointWriteCases = pointWritePositions.flatMap((position) =>
+  pointWriteChanges.map((change) => ({
+    name: `${position} replacement with ${change}`,
+    position,
+    change,
+  })),
+)
+const pointWriteArbitrary = fc.record({
+  scenario: fc.constantFrom(...pointWriteCases),
+  width: fc.integer({ min: 16, max: 96 }),
+  laterOffset: fc.nat({ max: 95 }),
+})
+type PointWriteHistory = {
+  scenario: (typeof pointWriteCases)[number]
+  width: number
+  laterOffset: number
+}
+
+function pointWriteRows({ scenario, width, laterOffset }: PointWriteHistory) {
+  const rows = [
+    { key: 1, value: 0 },
+    ...Array.from({ length: width }, (_, offset) => ({
+      key: 1000 + offset,
+      value: 10 + (offset % 2),
+    })),
+    { key: 2, value: 30 },
+  ]
+  const target =
+    rows[
+      scenario.position === `representative`
+        ? 1
+        : 2 + (laterOffset % (width - 1))
+    ]!
+  const nextValue =
+    scenario.change === `same exact value`
+      ? target.value
+      : scenario.change === `same group`
+        ? 21 - target.value
+        : 30
+  return { rows, target, nextValue }
+}
+
+// Count yielded keys only during the write. These native iterator hooks see
+// copies of either a group map or an exact-membership set. Input construction
+// and the deliberately exhaustive order and membership reads stay outside.
+function observePointWrite<T>(
+  target: number,
+  width: number,
+  write: () => T,
+): { result: T; unrelatedReads: number } {
+  let unrelatedReads = 0
+  const observeIterator = <TIterator extends Iterator<unknown>>(
+    iterator: TIterator,
+  ) => {
+    const next = iterator.next.bind(iterator)
+    iterator.next = () => {
+      const result = next()
+      if (!result.done) {
+        const key = Array.isArray(result.value) ? result.value[0] : result.value
+        if (
+          typeof key === `number` &&
+          key >= 1000 &&
+          key < 1000 + width &&
+          key !== target
+        )
+          unrelatedReads++
+      }
+      return result
+    }
+    return iterator
+  }
+  const mapIterator = Map.prototype[Symbol.iterator]
+  const mapEntries = Map.prototype.entries
+  const mapKeys = Map.prototype.keys
+  const setIterator = Set.prototype[Symbol.iterator]
+  const setValues = Set.prototype.values
+  const watches = [
+    vi.spyOn(Map.prototype, Symbol.iterator).mockImplementation(function (
+      this: Map<unknown, unknown>,
+    ) {
+      return observeIterator(mapIterator.call(this))
+    }),
+    vi.spyOn(Map.prototype, `entries`).mockImplementation(function (
+      this: Map<unknown, unknown>,
+    ) {
+      return observeIterator(mapEntries.call(this))
+    }),
+    vi.spyOn(Map.prototype, `keys`).mockImplementation(function (
+      this: Map<unknown, unknown>,
+    ) {
+      return observeIterator(mapKeys.call(this))
+    }),
+    vi.spyOn(Set.prototype, Symbol.iterator).mockImplementation(function (
+      this: Set<unknown>,
+    ) {
+      return observeIterator(setIterator.call(this))
+    }),
+    vi.spyOn(Set.prototype, `values`).mockImplementation(function (
+      this: Set<unknown>,
+    ) {
+      return observeIterator(setValues.call(this))
+    }),
+  ]
+  try {
+    return { result: write(), unrelatedReads }
+  } finally {
+    for (const watch of watches) watch.mockRestore()
+  }
+}
+
+const pointWriteProbeValues = [0, 10, 11, 30]
+const pointWriteLaw = `A prepared BTree point write preserves the prior index until installation and does not scan the retained comparator group.`
+
+oracleProperty({
+  id: `index-update.prepared-point-write`,
+  law: {
+    statement: pointWriteLaw,
+    authority: `ARCHITECTURE.md, Coherent publication, governs retained reads. BTree point-operation expectations motivate the separate structural work comparison with a native point write.`,
+    limits: `One BTree point write with 16 to 96 members in one comparator-equal group and two other groups. Counts yielded unrelated keys from observed native iterators during preparation and installation. This structural check does not bound elapsed time or arbitrary custom-index work.`,
+  },
+  owns: [`src/indexes/btree-index.ts`],
+  histories: {
+    arbitrary: pointWriteArbitrary,
+    fixedSeeds: [20261125],
+    runs: 12,
+    states: pointWriteCases.map(({ name }) => name),
+    constructed: pointWriteCases.map((scenario) => ({
+      name: scenario.name,
+      enters: [scenario.name],
+      build: (history: PointWriteHistory) => ({ ...history, scenario }),
+    })),
+  },
+  model: (history) => {
+    const { rows, target, nextValue } = pointWriteRows(history)
+    // A flat row table computes the exact buckets and sorts by the declared
+    // comparator position then key, without using BTree storage.
+    const snapshot = (entries: typeof rows) => ({
+      byExact: pointWriteProbeValues.map((value) =>
+        entries
+          .filter((entry) => entry.value === value)
+          .map(({ key }) => key)
+          .sort((left, right) => left - right),
+      ),
+      order: entries
+        .slice()
+        .sort(
+          (left, right) =>
+            Math.floor(left.value / 10) - Math.floor(right.value / 10) ||
+            left.key - right.key,
+        )
+        .map(({ key }) => key),
+    })
+    return {
+      before: snapshot(rows),
+      after: snapshot(
+        rows.map((row) =>
+          row.key === target.key ? { ...row, value: nextValue } : row,
+        ),
+      ),
+    }
+  },
+  driver: (history, observe) => {
+    const { rows, target, nextValue } = pointWriteRows(history)
+    const createIndex = () => {
+      const index = new BTreeIndex<number>(
+        1,
+        new PropRef([`value`]),
+        undefined,
+        {
+          compareFn: (left: number, right: number) =>
+            Math.floor(left / 10) - Math.floor(right / 10),
+        },
+      )
+      index.build(rows.map((row) => [row.key, row]))
+      return index
+    }
+    const retained = createIndex()
+    const native = createIndex()
+    const snapshot = (index: BaseIndex<number>) => ({
+      byExact: pointWriteProbeValues.map((value) =>
+        [...index.equalityLookup(value)].sort((left, right) => left - right),
+      ),
+      order: index.takeFromStart(rows.length + 1),
+    })
+    const update = (index: BaseIndex<number>) =>
+      index.update(target.key, target, { value: nextValue, revised: true })
+    const count = <T>(write: () => T) =>
+      observePointWrite(target.key, history.width, write)
+    const direct = count(() => update(native))
+    const prepared = count(() => retained.preparePublication(update))
+    observe(`published index before installation`, snapshot(retained))
+    const installed = count(prepared.result.install)
+    observe(`published index after installation`, snapshot(retained))
+    observe(`native point write`, snapshot(native))
+    observe(`retained membership work`, {
+      scenario: history.scenario.name,
+      width: history.width,
+      preparing: prepared.unrelatedReads,
+      installing: installed.unrelatedReads,
+      native: direct.unrelatedReads,
+    })
+  },
+  reached: ({ scenario, width }, trace) =>
+    trace.some(({ checkpoint, value }) => {
+      const work = value as { scenario?: string; width?: number }
+      return (
+        checkpoint === `retained membership work` &&
+        work.scenario === scenario.name &&
+        work.width === width
+      )
+    })
+      ? [scenario.name]
+      : [],
+  check: (_history, trace, expected) => {
+    const observe = (checkpoint: string) =>
+      trace.find((entry) => entry.checkpoint === checkpoint)?.value
+    for (const [checkpoint, snapshot] of [
+      [`published index before installation`, expected.before],
+      [`published index after installation`, expected.after],
+      [`native point write`, expected.after],
+    ] as const) {
+      const actual = observe(checkpoint)
+      if (JSON.stringify(actual) !== JSON.stringify(snapshot)) {
+        return {
+          kind: `violation`,
+          law: pointWriteLaw,
+          checkpoint,
+          difference: `exact membership or order differs from the authored rows`,
+          values: { actual, expected: snapshot },
+        }
+      }
+    }
+    const checkpoint = `retained membership work`
+    const work = observe(checkpoint) as {
+      preparing: number
+      installing: number
+      native: number
+    }
+    // A representative retirement may visit its successor. Allow two extra
+    // visits for preparing and installing together, independent of group size.
+    return work.preparing + work.installing <= work.native + 2
+      ? { kind: `pass` }
+      : {
+          kind: `violation`,
+          law: pointWriteLaw,
+          checkpoint,
+          difference: `the prepared point write enumerated unrelated group memberships`,
+          values: {
+            actual: work,
+            expected: { maxPreparedReads: work.native + 2 },
+          },
+        }
+  },
+})
+
+const queuedApplicationArbitrary = fc.record({
+  scenario: fc.constantFrom(...queuedApplicationStates),
+  key: fc.nat({ max: 20 }),
+  next: fc.integer({ min: 3, max: 50 }),
+})
+type QueuedApplicationHistory = {
+  scenario: (typeof queuedApplicationStates)[number]
+  key: number
+  next: number
+}
+
+oracleProperty({
+  id: `index-update.queued-application`,
+  law: {
+    statement: `An accepted sync write exposes its authoritative row and fulfills its applied receipt only after its index installs. An index failure keeps the prior base and exact lookup visible to crash callbacks and rejects the applied receipt with the original cause.`,
+    authority: `Collection.base, the glossary's exposed authoritative base and applied receipt, and the index-update Collection boundary law.`,
+    limits: `One ordinary sync update to a two-row Collection, held behind one nonoptimistic local mutation. Both index types run a valid numeric comparator or throw at the first comparison with the queued value.`,
+  },
+  owns: [`src/collection/state.ts`, `src/collection/indexes.ts`],
+  histories: {
+    arbitrary: queuedApplicationArbitrary,
+    fixedSeeds: [20261124],
+    runs: 12,
+    states: queuedApplicationStates,
+    constructed: queuedApplicationStates.map((scenario) => ({
+      name: scenario,
+      enters: [scenario],
+      build: (history: QueuedApplicationHistory) => ({
+        ...history,
+        scenario,
+      }),
+    })),
+  },
+  model: ({ scenario, next }) => {
+    const fails = scenario.includes(`fails`)
+    const priorIndex = { byValue: [[0], [1], []], order: [0, 1] }
+    const nextIndex = { byValue: [[], [1], [0]], order: [1, 0] }
+    return {
+      held: {
+        base: 0,
+        index: priorIndex,
+        indexUpdateEntered: false,
+        acceptance: `fulfilled`,
+        application: `pending`,
+        callbackReads: [],
+      },
+      finished: {
+        base: fails ? 0 : next,
+        index: fails ? priorIndex : nextIndex,
+        indexUpdateEntered: true,
+        status: fails ? `crashed` : `ready`,
+        hasOriginalCause: fails,
+        acceptance: `fulfilled`,
+        application: fails ? `original cause` : `fulfilled`,
+        callbackReads: fails
+          ? [
+              [`health`, 0, priorIndex],
+              [`status`, 0, priorIndex],
+            ]
+          : [[`rows`, next, nextIndex, next]],
+      },
+    }
+  },
+  async driver({ scenario, key, next }, observe) {
+    type Row = { id: number; value: number }
+    const fault = new Error(`Index rejected the accepted sync update`)
+    const fails = scenario.includes(`fails`)
+    const IndexType = scenario.startsWith(`BasicIndex`)
+      ? BasicIndex
+      : BTreeIndex
+    let sync!: Parameters<SyncConfig<Row, number>[`sync`]>[0]
+    const collection = createCollection<Row, number>({
+      getKey: (row) => row.id,
+      sync: {
+        rowUpdateMode: `full`,
+        sync(actions) {
+          sync = actions
+          sync.begin()
+          sync.write({ type: `insert`, value: { id: key, value: 0 } })
+          sync.write({ type: `insert`, value: { id: key + 1, value: 2 } })
+          sync.commit()
+          sync.markReady()
+        },
+      },
+    })
+    await withCollectionCleanup(collection, async () => {
+      await collection.preload()
+      let indexUpdateEntered = false
+      const index = collection.createIndex((row) => row.value, {
+        indexType: IndexType,
+        options: {
+          compareFn: (left: unknown, right: unknown) => {
+            if (left === next || right === next) {
+              indexUpdateEntered = true
+              if (fails) throw fault
+            }
+            return Number(left) - Number(right)
+          },
+        },
+      })
+      const base = () => collection.base.get(key)?.value
+      const publicIndex = () => ({
+        byValue: [0, 2, next].map((value) =>
+          [...index.equalityLookup(value)].map((id) => id - key),
+        ),
+        order: index.takeFromStart(2).map((id) => id - key),
+      })
+      const callbackReads: Array<
+        [
+          string,
+          number | undefined,
+          ReturnType<typeof publicIndex>,
+          ...Array<number>,
+        ]
+      > = []
+      const rows = collection.subscribeChanges(
+        (changes) => {
+          callbackReads.push([
+            `rows`,
+            base(),
+            publicIndex(),
+            ...changes.map(({ value }) => value.value),
+          ])
+        },
+        { includeInitialState: false },
+      )
+      const status = collection.on(`status:crashed`, () => {
+        callbackReads.push([`status`, base(), publicIndex()])
+      })
+      const health = collection.on(`health:change`, () => {
+        if (collection.health.error?.cause === fault)
+          callbackReads.push([`health`, base(), publicIndex()])
+      })
+      const gate = createDeferred<void>()
+      const local = createTransaction({
+        autoCommit: false,
+        mutationFn: () => gate.promise,
+      })
+      local.mutate(() =>
+        collection.update(key, { optimistic: false }, (row) => {
+          row.value = -1
+        }),
+      )
+      const settled = local.commit().catch((error: unknown) => {
+        if (error !== fault) throw error
+      })
+      try {
+        sync.begin()
+        sync.write({ type: `update`, value: { id: key, value: next } })
+        const receipt = sync.commit()
+        const outcomes = { acceptance: `pending`, application: `pending` }
+        for (const [phase, result] of [
+          [`acceptance`, whenSyncAccepted(receipt)],
+          [`application`, receipt],
+        ] as const) {
+          void Promise.resolve(result).then(
+            () => {
+              outcomes[phase] = `fulfilled`
+            },
+            (error: unknown) => {
+              outcomes[phase] =
+                error === fault ? `original cause` : `other rejection`
+            },
+          )
+        }
+        await Promise.resolve()
+        observe(`queued source write is held`, {
+          base: base(),
+          index: publicIndex(),
+          indexUpdateEntered,
+          ...outcomes,
+          callbackReads: [...callbackReads],
+        })
+        gate.resolve()
+        await settled
+        await Promise.resolve()
+        observe(`queued source application finishes`, {
+          base: base(),
+          index: publicIndex(),
+          indexUpdateEntered,
+          status: collection.status,
+          hasOriginalCause: collection.health.error?.cause === fault,
+          ...outcomes,
+          callbackReads: [...callbackReads].sort(([left], [right]) =>
+            left.localeCompare(right),
+          ),
+        })
+      } finally {
+        gate.resolve()
+        await settled
+        rows.unsubscribe()
+        status()
+        health()
+      }
+    })
+  },
+  reached: ({ scenario }, trace) => {
+    const held = trace[0]?.value as { indexUpdateEntered?: boolean } | undefined
+    const finished = trace[1]?.value as
+      { indexUpdateEntered?: boolean } | undefined
+    return held?.indexUpdateEntered === false &&
+      finished?.indexUpdateEntered === true
+      ? [scenario]
+      : []
+  },
+  check: (_history, trace, expected) => {
+    for (const [index, value] of [expected.held, expected.finished].entries()) {
+      const actual = trace[index]
+      if (JSON.stringify(actual?.value) === JSON.stringify(value)) continue
+      return {
+        kind: `violation`,
+        checkpoint: actual?.checkpoint ?? `queued source application trace`,
+        law: `Only applied rows enter the exposed authoritative base`,
+        difference: `The base, receipt, or callback observed a different application`,
+        values: { expected: value, actual: actual?.value },
+      }
+    }
+    return { kind: `pass` }
+  },
+})
 
 /**
  * Exact string membership law for comparator groups: each exact value's

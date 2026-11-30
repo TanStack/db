@@ -23,6 +23,36 @@ import { oracleProperty } from '../oracle-config.js'
 import { flushPromises, withExpectedRejection } from '../utils.js'
 import { registerIncludesProperty } from './includes-registration-oracle.js'
 import {
+  checkFacadeQueuePublication,
+  driveFacadeQueuePublication,
+  facadeQueuePublicationArbitrary,
+  facadeQueuePublicationCases,
+  facadeQueuePublicationLaw,
+  modelFacadeQueuePublication,
+  reachedFacadeQueuePublication,
+} from './includes-facade-queue-publication-oracle.js'
+import {
+  acceptedApplicationWindowArbitrary,
+  acceptedApplicationWindowCases,
+  acceptedApplicationWindowLaw,
+  checkAcceptedApplicationWindow,
+  driveAcceptedApplicationWindow,
+  modelAcceptedApplicationWindow,
+  reachedAcceptedApplicationWindow,
+} from './includes-accepted-application-window-oracle.js'
+import {
+  checkHeldRootFacade,
+  driveHeldRootFacade,
+  expectedHeldRootFacade,
+  heldRootFacadeArbitrary,
+  heldRootFacadeCases,
+  heldRootFacadeLaw,
+  reachedHeldRootFacade,
+} from './includes-held-root-publication-oracle.js'
+import type { HeldRootHistory } from './includes-held-root-publication-oracle.js'
+import type { FacadeQueuePublicationHistory } from './includes-facade-queue-publication-oracle.js'
+import type { AcceptedApplicationWindowHistory } from './includes-accepted-application-window-oracle.js'
+import {
   assertDeleteIdentityEvents,
   assertFacadeRootSnapshots,
   assertRetiredFacade,
@@ -1571,6 +1601,82 @@ describe(`Collection-valued includes oracle`, () => {
   })
 
   oracleProperty({
+    id: `includes-collection.held-root-publication`,
+    law: {
+      statement: heldRootFacadeLaw,
+      authority: `ARCHITECTURE.md, Nested materialization, Coherent publication, Cleanup, restart, and detached waiters, applied settlement, and law 13 (Space)`,
+      limits: `Up to three existing facade buckets over an optional persisting root edit. An application can span two root writes or up to 15 insert/retract or route round trips, including accepted root batches with each child change. A configured sync wrapper can delay or abort an offer. Balanced changes cross a queued insert, an independent open snapshot, and a complete accepted snapshot held by a required facade. A rank-only move reorders two root rows through direct or wrapped delivery. Real facade indexes can throw during preparation or rollback. A root index can throw while installing an update or a new root key after facade preparation. A later facade's index can start an optimistic mutation on an earlier facade. Root or facade subscribers can throw after publication. Owner cleanup can end a held root application or run in a root subscriber during a route move. One restart follows each cleanup.`,
+    },
+    owns: [
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.extendPipelineWithChangeProcessing`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.applyChanges`,
+      `src/query/live/bucket-facade-adapter.ts`,
+      `src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`,
+      `src/collection/state.ts#CollectionStateManager.prepareSyncIndexes`,
+      `src/collection/state.ts#CollectionStateManager.createSyncedKeyLookup`,
+      `src/indexes/base-index.ts#BaseIndex.copyForPublication`,
+      `src/indexes/base-index.ts#BaseIndex.assertCanPreparePublication`,
+      `src/collection/indexes.ts#CollectionIndexesManager.createIndex`,
+      `src/collection/sync.ts#CollectionSyncManager.enterSync`,
+      `src/collection/lifecycle.ts#CollectionLifecycleManager.setStatus`,
+      `src/query/live/collection-subscriber.ts#CollectionSubscriber.sendChangesToPipeline`,
+    ],
+    histories: {
+      arbitrary: heldRootFacadeArbitrary(),
+      fixedSeeds: [20261124],
+      runs: 12,
+      states: heldRootFacadeCases.map(({ name }) => name),
+      constructed: heldRootFacadeCases.map((scenario) => ({
+        name: scenario.name,
+        enters: [scenario.name],
+        build: (base: HeldRootHistory) => ({ ...base, scenario }),
+      })),
+      fixed: [1, 7].flatMap((value) =>
+        heldRootFacadeCases.slice(0, 7).map((scenario) => ({
+          name: `${scenario.name} (${value})`,
+          history: { value, pairs: 1, scenario },
+        })),
+      ),
+    },
+    model: expectedHeldRootFacade,
+    driver: driveHeldRootFacade,
+    reached: reachedHeldRootFacade,
+    check: checkHeldRootFacade,
+  })
+
+  oracleProperty({
+    id: `includes-collection.accepted-application-window`,
+    law: {
+      statement: acceptedApplicationWindowLaw,
+      authority: `ARCHITECTURE.md, Atomic window publication and Coherent publication`,
+      limits: `An ordered two-root Collection-valued include, one persisting root edit, one widening move that crosses acceptance, an unchanged request after crash, and one subsequent move. The required facade index either applies or fails on the accepted update. A widening can also follow older child-only output while an affected or unaffected facade persists.`,
+    },
+    owns: [
+      `src/collection/lifecycle.ts#CollectionLifecycleManager.crash`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.syncFn`,
+    ],
+    histories: {
+      arbitrary: acceptedApplicationWindowArbitrary(),
+      fixedSeeds: [20261124],
+      runs: 12,
+      states: acceptedApplicationWindowCases,
+      constructed: acceptedApplicationWindowCases.map((scenario) => ({
+        name: scenario,
+        enters: [scenario],
+        build: (history: AcceptedApplicationWindowHistory) => ({
+          ...history,
+          scenario,
+        }),
+      })),
+    },
+    model: modelAcceptedApplicationWindow,
+    driver: driveAcceptedApplicationWindow,
+    reached: reachedAcceptedApplicationWindow,
+    check: checkAcceptedApplicationWindow,
+  })
+
+  oracleProperty({
     id: `includes-collection.facade-root-publication`,
     law: {
       statement: facadeRootPublicationLaw,
@@ -2012,4 +2118,40 @@ describe(`Collection-valued includes oracle`, () => {
       return runOptimisticChildHistory(...args)
     },
   )
+})
+
+// The root and child-only routes use the same coherent-publication judgment
+// across distinct facade Collections, with a held unrelated facade as a control.
+oracleProperty({
+  id: `includes-collection.facade-queue-publication`,
+  law: {
+    statement: facadeQueuePublicationLaw,
+    authority: `ARCHITECTURE.md, Coherent publication and applied sync receipts.`,
+    limits: `One to three source sync transactions over two parent buckets. Histories include child-only and root-bearing output, an unaffected persisting facade, two separately persisting affected facades, and retraction of an unpublished child insertion. A single earlier facade write applies or fails before later root output. An affected facade mutation with optimism enabled or disabled starts before the source write, during child-only or immediate root application, or when an accepted root resumes application.`,
+  },
+  owns: [
+    `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.handleChildOnlyHold`,
+    `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.offerPendingChanges`,
+    `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.extendPipelineWithChangeProcessing`,
+    `src/collection/state.ts#CollectionStateManager.commitPendingTransactions`,
+    `src/collection/state.ts#CollectionStateManager.onTransactionStateChange`,
+  ],
+  histories: {
+    arbitrary: facadeQueuePublicationArbitrary(),
+    fixedSeeds: [20261124],
+    runs: 12,
+    states: facadeQueuePublicationCases,
+    constructed: facadeQueuePublicationCases.map((scenario) => ({
+      name: scenario,
+      enters: [scenario],
+      build: (history: FacadeQueuePublicationHistory) => ({
+        ...history,
+        scenario,
+      }),
+    })),
+  },
+  model: modelFacadeQueuePublication,
+  driver: driveFacadeQueuePublication,
+  reached: reachedFacadeQueuePublication,
+  check: checkFacadeQueuePublication,
 })

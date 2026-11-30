@@ -1723,10 +1723,12 @@ export function expectedCleanedRestartDemand(
  * request, so readiness and the snapshot name one attempt. A later snapshot
  * is a newer attempt: it replaces the settled acquisition and loads again.
  *
- * The model predicts the adapter's loads and unloads, the settlement of the
- * parked request's `onLoadSubsetResult` promise, and the subscription's and
- * the Collection's status. Rows, asynchronous failures, and a second reload
- * are outside this account.
+ * The parked `onLoadSubsetResult` promise follows its logical demand. A
+ * second reload while the first answer is held aborts the first acquisition
+ * without settling that promise. The held replacement's success or failure
+ * decides it, including a provider failure whose error is an `AbortError`.
+ * This follows ARCHITECTURE's "Cleanup, restart, and detached waiters" and
+ * "Replay participants and failure" sections. Rows are outside this account.
  */
 export type ParkedReloadDemandCase = {
   newRun:
@@ -1734,16 +1736,30 @@ export type ParkedReloadDemandCase = {
     | `ready-then-snapshot`
     | `snapshot-then-ready`
     | `ready-then-later-snapshot`
+  answer: `success` | `error` | `abort-error`
+  reloadHeldReplay: boolean
 }
 
-export const parkedReloadDemandCases: ReadonlyArray<ParkedReloadDemandCase> = (
-  [
-    `ready`,
-    `ready-then-snapshot`,
-    `snapshot-then-ready`,
-    `ready-then-later-snapshot`,
-  ] as const
-).map((newRun) => ({ newRun }))
+const parkedReloadNewRuns = [
+  `ready`,
+  `ready-then-snapshot`,
+  `snapshot-then-ready`,
+  `ready-then-later-snapshot`,
+] as const
+
+export const parkedReloadDemandCases: ReadonlyArray<ParkedReloadDemandCase> =
+  parkedReloadNewRuns.map((newRun) => ({
+    newRun,
+    answer: `success`,
+    reloadHeldReplay: false,
+  }))
+
+export const parkedReloadDemandArbitrary: fc.Arbitrary<ParkedReloadDemandCase> =
+  fc.record({
+    newRun: fc.constantFrom(...parkedReloadNewRuns),
+    answer: fc.constantFrom(`success`, `error`, `abort-error`),
+    reloadHeldReplay: fc.boolean(),
+  })
 
 // Attempts that start work for each case. The reload's replay starts one
 // unless a snapshot supersedes it first; a later snapshot starts another.
@@ -1760,22 +1776,55 @@ const parkedReloadAttempts: Record<ParkedReloadDemandCase[`newRun`], number> = {
 
 export function expectedParkedReloadDemand({
   newRun,
-}: ParkedReloadDemandCase): {
-  loads: number
-  unloads: number
-  result: `fulfilled`
-  status: `ready`
-  collectionStatus: `ready`
-} {
+  answer,
+  reloadHeldReplay,
+}: ParkedReloadDemandCase) {
   const attempts = parkedReloadAttempts[newRun]
-  return {
-    loads: attempts,
-    // Each later attempt replaces the acquisition of the one before it.
-    unloads: attempts - 1,
-    result: `fulfilled`,
+  const settled = {
+    result: answer === `success` ? `fulfilled` : `provider-rejected`,
+    errors: answer === `success` ? [] : [`provider`],
     status: `ready`,
     collectionStatus: `ready`,
-  }
+  } as const
+  const retiredRuns = Number(reloadHeldReplay)
+  return [
+    {
+      checkpoint: `parked`,
+      value: { loads: 0, pending: true, receiptReported: true },
+    },
+    {
+      checkpoint: `held`,
+      value: { loads: 1, pending: true, signalLive: true },
+    },
+    ...(reloadHeldReplay
+      ? [
+          {
+            checkpoint: `retired replay`,
+            value: {
+              loads: 2,
+              pending: true,
+              retiredAborted: true,
+              signalLive: true,
+              errors: [],
+            },
+          },
+        ]
+      : []),
+    {
+      checkpoint: `provider settlement`,
+      value: { ...settled, liveSignal: true, answer },
+    },
+    {
+      checkpoint: `final`,
+      value: {
+        ...settled,
+        loads: attempts + retiredRuns,
+        // A source run retires with its adapter. A later same-run snapshot
+        // instead unloads the previous acquisition through that adapter.
+        unloads: attempts - 1,
+      },
+    },
+  ]
 }
 
 /**

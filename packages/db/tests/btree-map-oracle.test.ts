@@ -79,6 +79,103 @@ function runSplitComparator([size, rightKey]: [number, number]): void {
 
 const btreeAuthority = `BTree public API numeric Map contract stated above`
 
+// Private index preparation needs to edit a tree without changing the
+// published tree, including when the published tree also advances. Once
+// forked, each tree refines its own sorted Map and keeps the same payloads
+// at keys neither branch has overwritten.
+const forkLaw = `A BTree fork and its original expose independent sorted Maps after each branch's writes.`
+const forkShapes = [`split`, `merge`] as const
+type ForkHistory = {
+  shape: (typeof forkShapes)[number]
+  nodeSize: number
+  offset: number
+  actions: Array<[boolean, Action]>
+}
+
+oracleProperty<ForkHistory, Verdict, ForkHistory>({
+  id: `btree-map.fork`,
+  law: {
+    statement: forkLaw,
+    authority: `ARCHITECTURE.md, Coherent publication, and the numeric Map contract above. A fork stages tree edits before they can be installed.`,
+    limits: `Two branches over numeric keys and node sizes 4 through 8. Payloads are retained references. The tree does not isolate mutations to the payload objects themselves.`,
+  },
+  owns: [`src/utils/btree.ts`],
+  histories: {
+    arbitrary: fc.record({
+      shape: fc.constantFrom(...forkShapes),
+      nodeSize: fc.integer({ min: 4, max: 8 }),
+      offset: fc.integer({ min: 0, max: 8 }),
+      actions: fc.array(fc.tuple(fc.boolean(), arbitraryAction), {
+        minLength: 1,
+        maxLength: 20,
+      }),
+    }),
+    fixedSeeds: [20261125],
+    runs: 20,
+    states: forkShapes,
+    constructed: forkShapes.map((shape) => ({
+      name: shape,
+      enters: [shape],
+      build: (history: ForkHistory) => ({ ...history, shape }),
+    })),
+  },
+  resolve: (history) => history,
+  model: recordedAssertionJudgment,
+  driver: (history, observe) =>
+    recordAssertionJudgment(forkLaw, history, observe, () => {
+      const original = new BTree<number, Payload>(
+        (left, right) => left - right,
+        history.nodeSize,
+      )
+      const originalModel: ReferenceModel = new Map()
+      const keys = Array.from(
+        { length: 64 },
+        (_, key) => history.offset + key * 2,
+      )
+      for (const key of keys)
+        applyAction(original, originalModel, { type: `put`, key, v: key })
+      const draft = original.fork()
+      const draftModel = new Map(originalModel)
+      const originalValue = { v: -1 }
+      const draftValue = { v: -2 }
+      const originalInserted = original.set(-1, originalValue)
+      const draftInserted = draft.set(-2, draftValue)
+      originalModel.set(-1, { reference: originalValue, v: -1 })
+      draftModel.set(-2, { reference: draftValue, v: -2 })
+      if (originalInserted && draftInserted)
+        observe(`both branches accepted a write`, history.shape)
+      expectRefinement(original, originalModel, -1)
+      expectRefinement(draft, draftModel, -2)
+      const step = (onDraft: boolean, action: Action) => {
+        applyAction(
+          onDraft ? draft : original,
+          onDraft ? draftModel : originalModel,
+          action,
+        )
+        expectRefinement(original, originalModel, action.key)
+        expectRefinement(draft, draftModel, action.key)
+      }
+      for (const key of keys) {
+        step(
+          true,
+          history.shape === `split`
+            ? { type: `put`, key: key + 1, v: key }
+            : { type: `delete`, key },
+        )
+        step(false, { type: `put`, key, v: -key })
+      }
+      for (const [onDraft, action] of history.actions) step(onDraft, action)
+    }),
+  reached: ({ shape }, trace) =>
+    trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `both branches accepted a write` && value === shape,
+    )
+      ? [shape]
+      : [],
+  check: forwardAssertionJudgment,
+})
+
 oracleProperty({
   id: `btree-map.split-comparator`,
   law: {

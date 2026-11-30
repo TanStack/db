@@ -9,6 +9,8 @@ import {
   warnRemovalFailure,
 } from './base-index.js'
 import type { IndexComparisonOptions, IndexOperation } from './base-index.js'
+import { MapDraft } from '../utils/map-draft.js'
+import type { MutableMap } from '../utils/map-draft.js'
 
 export type BTreeIndexOptions = IndexComparisonOptions
 export interface RangeQueryOptions {
@@ -19,9 +21,10 @@ export interface RangeQueryOptions {
 }
 
 type SortKey = { value: any }
+type Bucket<TKey> = MutableMap<TKey, true>
 type Group<TKey> = SortKey & {
-  keys: Map<TKey, any>
-  buckets?: Map<unknown, Set<TKey>>
+  keys: MutableMap<TKey, any>
+  buckets?: MutableMap<unknown, Bucket<TKey>>
   representativeKey: TKey
   nextRepresentative?: IterableIterator<[TKey, any]>
 }
@@ -31,40 +34,117 @@ export class BTreeIndex<
   private orderedEntries = new BTree<SortKey, Group<TKey>>((a, b) =>
     this.compareFn(a.value, b.value),
   )
-  private valueMap = new Map<any, Group<TKey>>()
-  private indexedKeys = new Set<TKey>()
+  private valueMap: MutableMap<unknown, Group<TKey>> = new Map()
+  private indexedKeys: MutableMap<TKey, true> = new Map()
+  private draftGroups?: Map<Group<TKey>, Group<TKey>>
+
+  protected override forkForPublication(): this {
+    const draft = this.copyForPublication()
+    draft.valueMap = new MapDraft(this.valueMap)
+    draft.indexedKeys = new MapDraft(this.indexedKeys)
+    draft.orderedEntries = this.orderedEntries.fork()
+    draft.draftGroups = new Map()
+    return draft
+  }
+
+  private groupState(group: Group<TKey>): Group<TKey> {
+    return this.draftGroups?.get(group) ?? group
+  }
+
+  private editGroup(group: Group<TKey>): Group<TKey> {
+    const groups = this.draftGroups
+    if (!groups) return group
+    let draft = groups.get(group)
+    if (!draft) {
+      draft = {
+        value: group.value,
+        keys: new MapDraft(group.keys),
+        representativeKey: group.representativeKey,
+        nextRepresentative: undefined,
+        buckets: group.buckets && new MapDraft(group.buckets),
+      }
+      groups.set(group, draft)
+    }
+    return draft
+  }
+
+  protected override installPublicationDraft(draft: this): void {
+    for (const [group, state] of draft.draftGroups!) {
+      const keys = (state.keys as MapDraft<TKey, unknown>).install()
+      const buckets =
+        state.buckets instanceof MapDraft
+          ? state.buckets.install((bucket) =>
+              bucket instanceof MapDraft ? bucket.install() : bucket,
+            )
+          : state.buckets
+      Object.assign(group, state, {
+        keys,
+        buckets,
+        nextRepresentative: undefined,
+      })
+    }
+    ;(draft.valueMap as MapDraft<unknown, Group<TKey>>).install()
+    ;(draft.indexedKeys as MapDraft<TKey, true>).install()
+    this.orderedEntries = draft.orderedEntries
+    super.installPublicationDraft(draft)
+  }
+
+  private editBucket(
+    group: Group<TKey>,
+    exact: unknown,
+  ): Bucket<TKey> | undefined {
+    const buckets = group.buckets
+    return buckets instanceof MapDraft
+      ? buckets.editable(exact, (keys) => new MapDraft(keys))
+      : buckets?.get(exact)
+  }
 
   add(key: TKey, item: any): void {
     const value = this.evaluateAddedValue(key, item)
     const exact = normalizeValue(value)
-    this.addToBucket(key, value, exact)
+    this.prepareBucketInsert(this.orderedEntries, key, value, exact)()
     this.addRangeValue(value)
-    this.indexedKeys.add(key)
+    this.indexedKeys.set(key, true)
+    this.mutationVersion++
   }
 
-  private addToBucket(key: TKey, value: any, exact: unknown): void {
+  private prepareBucketInsert(
+    tree: BTree<SortKey, Group<TKey>>,
+    key: TKey,
+    value: any,
+    exact: unknown,
+  ): () => void {
     const group = this.valueMap.get(exact)
-    if (group) {
-      group.keys.set(key, value)
-      group.buckets?.get(exact)!.add(key)
-      return
-    }
-    const ordered = this.orderedEntries.get({ value })
-    if (ordered) {
-      ordered.buckets ??= new Map([
-        [normalizeValue(ordered.value), new Set(ordered.keys.keys())],
-      ])
-      ordered.buckets.set(exact, new Set([key]))
-      ordered.keys.set(key, value)
-      this.valueMap.set(exact, ordered)
-    } else {
-      const created = {
-        value,
-        keys: new Map([[key, value]]),
-        representativeKey: key,
+    if (group)
+      return () => {
+        const editable = this.editGroup(group)
+        editable.keys.set(key, value)
+        this.editBucket(editable, exact)?.set(key, true)
       }
-      // The tree compares before the exact lookup map changes.
-      this.orderedEntries.set(created, created)
+    const ordered = tree.get({ value })
+    if (ordered) {
+      const state = this.groupState(ordered)
+      const firstExact = state.buckets ? undefined : normalizeValue(state.value)
+      return () => {
+        const editable = this.editGroup(ordered)
+        editable.buckets ??= new Map([
+          [
+            firstExact,
+            new Map([...editable.keys.keys()].map((key) => [key, true])),
+          ],
+        ])
+        editable.buckets.set(exact, new Map([[key, true]]))
+        editable.keys.set(key, value)
+        this.valueMap.set(exact, ordered)
+      }
+    }
+    const created = {
+      value,
+      keys: new Map([[key, value]]),
+      representativeKey: key,
+    }
+    tree.set(created, created)
+    return () => {
       this.valueMap.set(exact, created)
     }
   }
@@ -81,14 +161,21 @@ export class BTreeIndex<
     this.removeFromBucket(key, exact)
     this.removeRangeValue(value)
     this.indexedKeys.delete(key)
+    this.mutationVersion++
   }
 
-  private removeFromBucket(key: TKey, exact: unknown): void {
-    const group = this.valueMap.get(exact)
-    if (!group?.keys.has(key)) return
-    const bucket = group.buckets?.get(exact)
-    if (group.buckets && !bucket?.has(key)) return
-    if (group.keys.size === 1) {
+  private removeFromBucket(
+    key: TKey,
+    exact: unknown,
+    removeOrderedEntry = true,
+  ): void {
+    const reference = this.valueMap.get(exact)
+    const current = reference && this.groupState(reference)
+    if (!current?.keys.has(key)) return
+    if (current.buckets && !current.buckets.get(exact)?.has(key)) return
+    const group = this.editGroup(reference!)
+    const bucket = this.editBucket(group, exact)
+    if (removeOrderedEntry && group.keys.size === 1) {
       this.orderedEntries.delete(group)
     }
     bucket?.delete(key)
@@ -119,22 +206,45 @@ export class BTreeIndex<
     }
     const oldExact = normalizeValue(oldValue)
     const newExact = normalizeValue(newValue)
-    const group = this.valueMap.get(newExact)
+    const reference = this.valueMap.get(newExact)
+    const group = reference && this.groupState(reference)
     const containsKey = group?.buckets
       ? group.buckets.get(newExact)?.has(key)
       : group?.keys.has(key)
     if (areSameValueZeroEqual(oldExact, newExact) && containsKey) {
-      group!.keys.set(key, newValue)
-      if (group!.representativeKey === key) group!.value = newValue
+      const editable = this.editGroup(reference!)
+      editable.keys.set(key, newValue)
+      if (editable.representativeKey === key) editable.value = newValue
       this.removeRangeValue(oldValue)
       this.addRangeValue(newValue)
+      this.mutationVersion++
       return
     }
-    this.removeFromBucket(key, oldExact)
-    this.removeRangeValue(oldValue)
-    this.addToBucket(key, newValue, newExact)
-    this.addRangeValue(newValue)
-    this.indexedKeys.add(key)
+    // Finish both ordered operations before changing the published buckets.
+    for (;;) {
+      const version = this.mutationVersion
+      const oldReference = this.valueMap.get(oldExact)
+      const oldGroup = oldReference && this.groupState(oldReference)
+      const removesGroup =
+        oldGroup?.keys.size === 1 &&
+        oldGroup.keys.has(key) &&
+        (!oldGroup.buckets || oldGroup.buckets.get(oldExact)?.has(key))
+      const tree =
+        removesGroup || !this.valueMap.has(newExact)
+          ? this.orderedEntries.fork()
+          : this.orderedEntries
+      if (removesGroup) tree.delete(oldGroup)
+      const install = this.prepareBucketInsert(tree, key, newValue, newExact)
+      if (version !== this.mutationVersion) continue
+      this.removeFromBucket(key, oldExact, false)
+      this.removeRangeValue(oldValue)
+      install()
+      this.orderedEntries = tree
+      this.addRangeValue(newValue)
+      this.indexedKeys.set(key, true)
+      this.mutationVersion++
+      return
+    }
   }
 
   build(entries: Iterable<[TKey, any]>): void {
@@ -143,9 +253,11 @@ export class BTreeIndex<
   }
 
   clear(): void {
+    this.mutationVersion++
     this.orderedEntries.clear()
     this.valueMap.clear()
     this.indexedKeys.clear()
+    this.draftGroups?.clear()
     this.clearRangeValues()
   }
 
@@ -169,8 +281,11 @@ export class BTreeIndex<
 
   protected exactBucketKeys(value: any): Iterable<TKey> | undefined {
     const exact = normalizeValue(value)
-    const group = this.valueMap.get(exact)
-    return group?.buckets ? group.buckets.get(exact) : group?.keys.keys()
+    const reference = this.valueMap.get(exact)
+    const group = reference && this.groupState(reference)
+    return group?.buckets
+      ? group.buckets.get(exact)?.keys()
+      : group?.keys.keys()
   }
 
   rangeQuery(options: RangeQueryOptions = {}): Set<TKey> {
@@ -191,7 +306,7 @@ export class BTreeIndex<
           this.compareFn(sortKey.value, from) === 0
         )
           return
-        for (const key of group.keys.keys()) result.add(key)
+        for (const key of this.groupState(group).keys.keys()) result.add(key)
       },
     )
     return result
@@ -208,7 +323,7 @@ export class BTreeIndex<
       ? this.orderedEntries.nextLowerPair(from)
       : this.orderedEntries.nextHigherPair(from)
     while (pair && result.length < n) {
-      for (const key of [...pair[1].keys.keys()].sort(
+      for (const key of [...this.groupState(pair[1]).keys.keys()].sort(
         reversed ? compareKeysReversed : compareKeys,
       )) {
         if (filterFn?.(key) ?? true) result.push(key)

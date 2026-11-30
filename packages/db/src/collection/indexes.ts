@@ -6,6 +6,10 @@ import { CollectionConfigurationError } from '../errors'
 import { isTemporal } from '../utils'
 import { builtInIndexResolverNames } from '../indexes/base-index'
 import { codedMessage, devBuild } from '../error-message'
+import {
+  FACADE_INDEX_PREPARATION,
+  LIVE_QUERY_INTERNAL,
+} from '../query/live/internal.js'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import type { BaseIndex, IndexConstructor } from '../indexes/base-index'
 import type { ChangeMessage } from '../types'
@@ -239,6 +243,12 @@ function cloneExpression(expression: BasicExpression): BasicExpression {
   return cloneIndexExpressionValue(expression) as BasicExpression
 }
 
+export type PreparedIndexUpdates<TKey extends string | number> = {
+  plans: Map<BaseIndex<TKey>, ReturnType<BaseIndex<TKey>[`preparePublication`]>>
+  isCurrent: () => boolean
+  install: () => void
+}
+
 export class CollectionIndexesManager<
   TOutput extends object = Record<string, unknown>,
   TKey extends string | number = string | number,
@@ -313,6 +323,13 @@ export class CollectionIndexesManager<
       config.options,
     )
 
+    const utils = this.state.config.utils
+    if (
+      utils &&
+      (LIVE_QUERY_INTERNAL in utils || FACADE_INDEX_PREPARATION in utils)
+    )
+      index.assertCanPreparePublication()
+
     // Build with current data
     index.build(this.state.entries())
 
@@ -383,31 +400,60 @@ export class CollectionIndexesManager<
    * Updates all indexes when the collection changes
    */
   public updateIndexes(changes: Array<ChangeMessage<TOutput, TKey>>): void {
-    try {
-      for (const index of this.indexes.values()) {
-        for (const change of changes) {
-          switch (change.type) {
-            case `insert`:
-              index.add(change.key, change.value)
-              break
-            case `update`:
-              if (change.previousValue) {
-                index.update(change.key, change.previousValue, change.value)
-              } else {
-                index.add(change.key, change.value)
-              }
-              break
-            case `delete`:
-              index.remove(change.key, change.value)
-              break
+    for (const index of this.indexes.values()) this.writeIndex(index, changes)
+  }
+
+  /** Prepare index changes while reads still use the installed index. */
+  public prepareUpdates(
+    changes: Array<ChangeMessage<TOutput, TKey>>,
+    previous?: PreparedIndexUpdates<TKey>,
+  ): PreparedIndexUpdates<TKey> {
+    const plans: PreparedIndexUpdates<TKey>[`plans`] = new Map()
+    for (const index of [...this.indexes.values()]) {
+      const prior = previous?.plans.get(index)
+      plans.set(
+        index,
+        prior?.isCurrent()
+          ? prior
+          : index.preparePublication((draft) =>
+              this.writeIndex(draft, changes),
+            ),
+      )
+    }
+    return {
+      plans,
+      isCurrent: () =>
+        this.indexes.size === plans.size &&
+        [...plans].every(
+          ([index, plan]) =>
+            this.indexes.get(index.id) === index && plan.isCurrent(),
+        ),
+      install: () => {
+        for (const plan of plans.values()) plan.install()
+      },
+    }
+  }
+
+  private writeIndex(
+    index: BaseIndex<TKey>,
+    changes: Array<ChangeMessage<TOutput, TKey>>,
+  ): void {
+    for (const change of changes) {
+      switch (change.type) {
+        case `insert`:
+          index.add(change.key, change.value)
+          break
+        case `update`:
+          if (change.previousValue) {
+            index.update(change.key, change.previousValue, change.value)
+          } else {
+            index.add(change.key, change.value)
           }
-        }
+          break
+        case `delete`:
+          index.remove(change.key, change.value)
+          break
       }
-    } catch (error) {
-      // Callers have written rows that are not yet published. Crash the
-      // collection instead of leaving it usable with unpublished rows.
-      this.lifecycle.crash(error)
-      throw error
     }
   }
 

@@ -1,0 +1,1431 @@
+import fc from 'fast-check'
+import { createCollection } from '../../src/collection/index.js'
+import { createDeferred } from '../../src/deferred.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
+import { eq, include } from '../../src/query/index.js'
+import { liveQueryCollectionOptions } from '../../src/query/live-query-collection.js'
+import {
+  whenSyncAccepted,
+  withAcceptedReceipt,
+} from '../../src/sync-receipt.js'
+import { createTransaction } from '../../src/transactions.js'
+import type { SyncConfig } from '../../src/types.js'
+import type { Observation, Verdict } from '../oracle-property.js'
+
+/**
+ * Coherent publication covers every changed facade in one graph result. An
+ * accepted root write and child-only writes obey the same rule for the
+ * Collections they update, even when only one facade changes. Its exposed
+ * authoritative base, visible row, and retained indexes keep the prior
+ * snapshot while an index prepares the new row. On failure, crash callbacks
+ * still read that snapshot. A facade whose rows this result leaves alone does
+ * not hold the publication. A private insertion that retracts before
+ * publication no longer affects that facade. A child-only result can precede
+ * an accepted root write. If that required facade fails to apply, the accepted
+ * root crashes with the same cause and publishes no result. A facade's later
+ * local mutation can crash it after its earlier write has already applied.
+ * An unrelated result can still publish because the earlier write succeeded.
+ * A mutation that starts persisting during another facade's index update can
+ * hold the same publication as a mutation that starts before the source
+ * writes. Its optimistic change can publish while the source writes remain
+ * private. See live/ARCHITECTURE.md, Coherent publication and applied sync
+ * receipts.
+ */
+export const facadeQueuePublicationLaw =
+  'Root and facade reads observe coherent graph publication, and failure of an earlier required facade rejects later accepted root application'
+
+const predecessorSucceeds =
+  'an earlier single-facade write applies before the root'
+const predecessorFails =
+  'an earlier single-facade application fails with the root accepted'
+const standaloneFacadeSucceeds =
+  'a standalone facade index prepares before publication'
+const standaloneFacadeFails =
+  'a standalone facade index failure preserves the prior snapshot'
+const preparingSingleFacade = 'the later facade index prepares the new row'
+const standaloneFacadeSettles = 'the standalone facade write finishes'
+const facadeDeltaCancels =
+  'a private child insertion is retracted while its facade still persists'
+const facadeDeltaReturns =
+  'a retracted facade write is replaced before another facade releases'
+const otherFacadeReleases = 'the other facade releases after the write returns'
+const childAfterRoot = 'a later child-only write follows the applied root'
+const facadeBlocksAgain =
+  'a facade starts persisting again before the root resumes'
+const facadeCrashesAfterSuccessfulPredecessor =
+  'a facade crashes independently after its earlier write applied'
+const facadeCrashesAfterInterveningRoot =
+  'a facade crashes independently after an intervening root publication'
+
+const preparationHolds = [
+  {
+    scenario: 'an independently persisting facade holds graph application',
+    start: 'before source write',
+    rootOutput: true,
+    firstPending: false,
+    optimistic: false,
+  },
+  {
+    scenario: 'a facade starts persisting during immediate graph application',
+    start: 'during facade index update',
+    rootOutput: true,
+    firstPending: false,
+    optimistic: false,
+  },
+  {
+    scenario: 'a facade starts persisting during resumed graph application',
+    start: 'during facade index update',
+    rootOutput: true,
+    firstPending: true,
+    optimistic: false,
+  },
+  {
+    scenario:
+      'an independent optimistic facade mutation holds graph application',
+    start: 'before source write',
+    rootOutput: true,
+    firstPending: false,
+    optimistic: true,
+  },
+  {
+    scenario:
+      'an optimistic facade mutation starts during immediate graph application',
+    start: 'during facade index update',
+    rootOutput: true,
+    firstPending: false,
+    optimistic: true,
+  },
+  {
+    scenario:
+      'an optimistic facade mutation starts during resumed graph application',
+    start: 'during facade index update',
+    rootOutput: true,
+    firstPending: true,
+    optimistic: true,
+  },
+  {
+    scenario: 'an already persisting second facade holds child-only output',
+    start: 'before source write',
+    rootOutput: false,
+    firstPending: false,
+    optimistic: false,
+  },
+  {
+    scenario: 'a facade starts persisting during child-only graph application',
+    start: 'during facade index update',
+    rootOutput: false,
+    firstPending: false,
+    optimistic: false,
+  },
+  {
+    scenario:
+      'an optimistic facade mutation starts during child-only graph application',
+    start: 'during facade index update',
+    rootOutput: false,
+    firstPending: false,
+    optimistic: true,
+  },
+] as const
+
+export const facadeQueuePublicationCases = [
+  'two changed facades with root output',
+  'two changed facades with child-only output',
+  'a root change follows blocked child-only output',
+  'both changed facades have persisting mutations',
+  'a persisting facade outside the graph update',
+  'facade output resumes before a later delayed root offer is accepted',
+  predecessorSucceeds,
+  predecessorFails,
+  facadeDeltaCancels,
+  facadeDeltaReturns,
+  facadeBlocksAgain,
+  ...preparationHolds.map(({ scenario }) => scenario),
+  facadeCrashesAfterSuccessfulPredecessor,
+  facadeCrashesAfterInterveningRoot,
+  standaloneFacadeSucceeds,
+  standaloneFacadeFails,
+] as const
+
+export function facadeQueuePublicationArbitrary() {
+  return fc.record({
+    keyOffset: fc.nat({ max: 12 }),
+    value: fc.integer({ min: 1, max: 40 }),
+    scenario: fc.constantFrom(...facadeQueuePublicationCases),
+  })
+}
+
+export type FacadeQueuePublicationHistory = {
+  keyOffset: number
+  value: number
+  scenario: (typeof facadeQueuePublicationCases)[number]
+}
+
+type VisibleValues = readonly [number, number, number]
+type Subscriber = 'root' | 'first facade' | 'second facade'
+type Event = {
+  subscriber: Subscriber
+  values: Array<number>
+  base: VisibleValues
+  rows: VisibleValues
+}
+type Publication = {
+  base: VisibleValues
+  rows: VisibleValues
+  events: Array<Event>
+}
+
+function publication(
+  base: VisibleValues,
+  subscribers: Array<Subscriber>,
+): Publication {
+  const [root, firstFacade, secondFacade] = base
+  const valueBySubscriber = {
+    root,
+    'first facade': firstFacade,
+    'second facade': secondFacade,
+  }
+  return {
+    base,
+    rows: base,
+    events: subscribers.sort().map((subscriber) => ({
+      subscriber,
+      values: [valueBySubscriber[subscriber]],
+      base,
+      rows: base,
+    })),
+  }
+}
+
+type PublicationObservation = Observation & {
+  alternatives?: ReadonlyArray<unknown>
+}
+
+function preparationHold(scenario: FacadeQueuePublicationHistory['scenario']) {
+  return preparationHolds.find((hold) => hold.scenario === scenario)
+}
+
+function independentFacadeCrash(
+  scenario: FacadeQueuePublicationHistory['scenario'],
+) {
+  return (
+    scenario === facadeCrashesAfterSuccessfulPredecessor ||
+    scenario === facadeCrashesAfterInterveningRoot
+  )
+}
+
+const sourceHasCompleteResult = 'source has the complete graph result'
+const secondFacadePersists = 'an affected facade persists before publication'
+const secondFacadeReleases = 'facade settlement releases the whole graph result'
+const earlierFacadeWriteIsHeld = 'the earlier standalone facade write is held'
+const earlierFacadeWriteApplies = 'the earlier standalone facade write applies'
+const interveningRootApplies = 'an intervening root publication completes'
+const facadeCrashesLocally =
+  'a later local mutation crashes only the earlier facade'
+const unrelatedResultApplies =
+  'the unrelated graph result applies after the local facade crash'
+
+function isStandaloneFacadeWrite(
+  scenario: FacadeQueuePublicationHistory['scenario'],
+) {
+  return (
+    scenario === standaloneFacadeSucceeds || scenario === standaloneFacadeFails
+  )
+}
+
+// The single changed facade holds one authored child. Its exact buckets
+// follow the same row as the retained base and the Collection read.
+function expectedFacadeIndexReads(
+  key: number,
+  proposed: number,
+  applied: boolean,
+) {
+  const visible = applied ? proposed : 0
+  return {
+    base: visible,
+    row: visible,
+    priorKeys: applied ? [] : [key],
+    proposedKeys: applied ? [key] : [],
+  }
+}
+
+// The applied base for a single graph result uses either all the old values
+// or all the source writes. Two results can apply together, or a child-only
+// result can apply before a later root result. Both facades read the same root
+// at their callbacks either way. A local optimistic edit can precede the
+// graph result as a separate publication over the previous authoritative base.
+export function modelFacadeQueuePublication({
+  keyOffset,
+  value,
+  scenario,
+}: FacadeQueuePublicationHistory): Array<PublicationObservation> {
+  const priorFacade = expectedFacadeIndexReads(keyOffset + 3, value + 1, false)
+  const appliedFacade = expectedFacadeIndexReads(keyOffset + 3, value + 1, true)
+  if (isStandaloneFacadeWrite(scenario)) {
+    const fails = scenario === standaloneFacadeFails
+    return [
+      { checkpoint: preparingSingleFacade, value: priorFacade },
+      {
+        checkpoint: standaloneFacadeSettles,
+        value: {
+          sourceValue: value + 1,
+          status: fails ? 'crashed' : 'ready',
+          originalCause: fails,
+          retained: fails ? priorFacade : appliedFacade,
+          publication: fails
+            ? publication([0, 0, 0], [])
+            : publication([0, value + 1, 0], ['first facade']),
+          crashReads: fails ? [priorFacade] : [],
+        },
+      },
+    ]
+  }
+  const preparation = preparationHold(scenario)
+  if (preparation) {
+    // This source transaction writes both facades and may write the root.
+    // All of its changes belong to one publication. With no root output,
+    // only the changed facades publish and there is no root receipt.
+    const values: VisibleValues = [
+      preparation.rootOutput ? value : 0,
+      value + 1,
+      value + 2,
+    ]
+    const waiting = publication([0, 0, 0], [])
+    if (preparation.optimistic) {
+      waiting.rows = [0, 0, -2]
+      waiting.events.push({
+        subscriber: 'second facade',
+        values: [-2],
+        base: waiting.base,
+        rows: waiting.rows,
+      })
+    }
+    const changed: Array<Subscriber> = ['first facade', 'second facade']
+    if (preparation.rootOutput) changed.push('root')
+    const applied = publication(values, changed)
+    const droppedOptimism = publication([0, 0, 0], ['second facade'])
+    const settledReceipt = preparation.rootOutput
+      ? { acceptance: 'fulfilled', application: 'fulfilled' }
+      : { acceptance: 'missing', application: 'missing' }
+    const events = (before: Array<Event>) =>
+      [...waiting.events, ...before, ...applied.events].sort((left, right) =>
+        left.subscriber.localeCompare(right.subscriber),
+      )
+    const settled = (before: Array<Event>) => ({
+      ...settledReceipt,
+      publication: { ...applied, events: events(before) },
+    })
+    return [
+      {
+        checkpoint: sourceHasCompleteResult,
+        value: {
+          distinctFacades: true,
+          firstPending: preparation.firstPending,
+          values,
+        },
+      },
+      {
+        checkpoint: secondFacadePersists,
+        value: {
+          start: preparation.start,
+          acceptance: settledReceipt.acceptance,
+          application: preparation.rootOutput ? 'pending' : 'missing',
+          secondPending: true,
+          earlyIndexUpdate:
+            preparation.start === 'before source write' ? false : undefined,
+          publication: waiting,
+        },
+      },
+      {
+        checkpoint: secondFacadeReleases,
+        value: settled([]),
+        // If this facade still has no accepted sync transaction, dropping
+        // its local optimism can first publish the previous coherent graph.
+        alternatives: preparation.optimistic
+          ? [settled(droppedOptimism.events)]
+          : undefined,
+      },
+    ]
+  }
+  if (independentFacadeCrash(scenario)) {
+    // The predecessor verdict belongs to its write. A later failure of the
+    // same Collection cannot change that verdict or affect a different
+    // graph result whose writes leave this facade alone.
+    const intervening = scenario === facadeCrashesAfterInterveningRoot
+    const firstValue = value + 1
+    const settledReceipt = { acceptance: 'fulfilled', application: 'fulfilled' }
+    return [
+      {
+        checkpoint: earlierFacadeWriteIsHeld,
+        value: {
+          firstPending: true,
+          facadeReceipt: { acceptance: 'fulfilled', application: 'pending' },
+          publication: publication([0, 0, 0], []),
+        },
+      },
+      {
+        checkpoint: earlierFacadeWriteApplies,
+        value: {
+          facadeReceipt: settledReceipt,
+          publication: publication([0, firstValue, 0], ['first facade']),
+        },
+      },
+      ...(intervening
+        ? [
+            {
+              checkpoint: interveningRootApplies,
+              value: publication([value + 3, firstValue, 0], ['root']),
+            },
+          ]
+        : []),
+      {
+        checkpoint: facadeCrashesLocally,
+        value: {
+          mutation: 'original cause',
+          facadeStatus: 'crashed',
+          facadeHasOriginalCause: true,
+          facadeReceipt: settledReceipt,
+          rootStatus: 'ready',
+          base: [intervening ? value + 3 : 0, firstValue, 0],
+        },
+      },
+      {
+        checkpoint: unrelatedResultApplies,
+        value: {
+          source: 'fulfilled',
+          rootStatus: 'ready',
+          rootHasOriginalCause: false,
+          receipt: settledReceipt,
+          publication: publication(
+            [value, firstValue, value + 2],
+            ['root', 'second facade'],
+          ),
+        },
+      },
+    ]
+  }
+  const delayedRoot = scenario === facadeQueuePublicationCases[5]
+  const singleFacadePredecessor =
+    scenario === predecessorSucceeds || scenario === predecessorFails
+  const fails = scenario === predecessorFails
+  const returns = scenario === facadeDeltaReturns
+  const cancels = scenario === facadeDeltaCancels || returns
+  const reblocks = scenario === facadeBlocksAgain
+  const childOnlyPredecessor = singleFacadePredecessor || reblocks
+  const laterRoot =
+    delayedRoot ||
+    childOnlyPredecessor ||
+    scenario === 'a root change follows blocked child-only output'
+  const twoHolds =
+    scenario === 'both changed facades have persisting mutations' || returns
+  const changesRoot = scenario !== 'two changed facades with child-only output'
+  const changesFirstFacade =
+    scenario !== 'a persisting facade outside the graph update' &&
+    scenario !== facadeDeltaCancels
+  const values: VisibleValues = [
+    changesRoot ? value : 0,
+    changesFirstFacade ? value + (reblocks ? 2 : 1) : 0,
+    childOnlyPredecessor || scenario === facadeDeltaCancels ? 0 : value + 2,
+  ]
+  const subscribers: Array<Subscriber> =
+    childOnlyPredecessor || scenario === facadeDeltaCancels
+      ? []
+      : ['second facade']
+  if (changesRoot) subscribers.push('root')
+  if (changesFirstFacade) subscribers.push('first facade')
+  const applied = publication(values, subscribers)
+  const prior = publication([0, 0, 0], [])
+  const predecessor = publication([0, value + 1, 0], ['first facade'])
+  const childOnly: VisibleValues = [0, values[1], values[2]]
+  const ordered = {
+    ...applied,
+    events: applied.events.map((event) =>
+      event.subscriber === 'root'
+        ? event
+        : { ...event, base: childOnly, rows: childOnly },
+    ),
+  }
+  return [
+    ...(laterRoot
+      ? [{ checkpoint: 'before later root source write', value: prior }]
+      : []),
+    {
+      checkpoint: 'source applies while first facade persists',
+      value: {
+        distinctFacades: true,
+        pending: true,
+        secondPending: twoHolds,
+        values: returns ? [value, 0, value + 2] : values,
+      },
+    },
+    {
+      checkpoint: 'first facade still persists',
+      value: changesFirstFacade || cancels ? prior : applied,
+    },
+    ...(cancels
+      ? [
+          {
+            checkpoint: 'private child insertion holds the accepted root',
+            value: {
+              acceptance: 'fulfilled',
+              application: 'pending',
+              sourceHasChild: true,
+              facadeHasChild: false,
+            },
+          },
+          {
+            checkpoint: 'private child retraction removes the root blocker',
+            value: {
+              acceptance: 'fulfilled',
+              application: returns ? 'pending' : 'fulfilled',
+              sourceHasChild: false,
+              facadeHasChild: false,
+              facadeStillPersists: true,
+              publication: returns ? prior : applied,
+            },
+          },
+        ]
+      : []),
+    ...(returns
+      ? [
+          {
+            checkpoint: otherFacadeReleases,
+            value: {
+              acceptance: 'fulfilled',
+              application: 'pending',
+              firstPending: true,
+              secondSettled: true,
+              sourceFirstValue: value + 1,
+              publication: prior,
+            },
+          },
+          {
+            checkpoint: 'the returned facade write releases the same receipt',
+            value: { acceptance: 'fulfilled', application: 'fulfilled' },
+          },
+        ]
+      : []),
+    ...(reblocks
+      ? [
+          {
+            checkpoint: 'earlier write settles and a new facade hold starts',
+            value: {
+              acceptance: 'fulfilled',
+              application: 'pending',
+              firstSettled: true,
+              facadeStillPersists: true,
+              publication: predecessor,
+            },
+          },
+          {
+            checkpoint: 'new facade hold releases the same root receipt',
+            value: { acceptance: 'fulfilled', application: 'fulfilled' },
+          },
+        ]
+      : []),
+    ...(singleFacadePredecessor
+      ? [
+          {
+            checkpoint: 'root accepted while its earlier facade write is held',
+            value: {
+              acceptance: 'fulfilled',
+              application: 'pending',
+              facadeReceipt: {
+                acceptance: 'fulfilled',
+                application: 'pending',
+              },
+              indexUpdateEntered: false,
+            },
+          },
+          { checkpoint: preparingSingleFacade, value: priorFacade },
+          {
+            checkpoint: 'earlier facade application settles',
+            value: {
+              indexUpdateEntered: true,
+              rootStatus: fails ? 'crashed' : 'ready',
+              rootHasOriginalCause: fails,
+              rootBase: fails ? 0 : value,
+              rootBaseAtCrash: fails ? [0] : undefined,
+              facadeStatus: fails ? 'crashed' : 'ready',
+              facadeHasOriginalCause: fails,
+              facadeBase: fails ? 0 : value + 1,
+              facadeAtFailure: fails
+                ? [
+                    ['facade health', priorFacade],
+                    ['facade status', priorFacade],
+                    ['root health', priorFacade],
+                    ['root status', priorFacade],
+                  ]
+                : undefined,
+              retainedFacade: fails ? priorFacade : appliedFacade,
+              facadeReceipt: {
+                acceptance: 'fulfilled',
+                application: fails ? 'original cause' : 'fulfilled',
+              },
+              receipt: {
+                acceptance: 'fulfilled',
+                application: fails ? 'original cause' : 'fulfilled',
+              },
+              failedGroupEvents: fails ? [] : undefined,
+            },
+          },
+        ]
+      : []),
+    ...(twoHolds && !returns
+      ? [{ checkpoint: 'second facade still persists', value: prior }]
+      : []),
+    ...(delayedRoot
+      ? [
+          {
+            checkpoint:
+              'eligible child-only result before later root acceptance',
+            value: {
+              accepted: false,
+              publication: publication(childOnly, [
+                'first facade',
+                'second facade',
+              ]),
+            },
+          },
+        ]
+      : []),
+    ...(!fails
+      ? [
+          {
+            checkpoint: 'facade mutations settled',
+            value: reblocks
+              ? {
+                  ...applied,
+                  events: [...predecessor.events, ...applied.events],
+                }
+              : delayedRoot
+                ? ordered
+                : applied,
+            alternatives:
+              laterRoot && !delayedRoot && !reblocks ? [ordered] : undefined,
+          },
+        ]
+      : []),
+    ...(scenario === predecessorSucceeds
+      ? [
+          {
+            checkpoint: childAfterRoot,
+            value: publication([value, value + 3, 0], ['first facade']),
+          },
+        ]
+      : []),
+  ]
+}
+
+export function checkFacadeQueuePublication(
+  _history: FacadeQueuePublicationHistory,
+  trace: ReadonlyArray<Observation>,
+  model: ReturnType<typeof modelFacadeQueuePublication>,
+): Verdict {
+  for (const [index, expected] of model.entries()) {
+    const actual = trace[index]
+    if (
+      actual?.checkpoint !== expected.checkpoint ||
+      ![expected.value, ...(expected.alternatives ?? [])].some(
+        (value) => JSON.stringify(actual.value) === JSON.stringify(value),
+      )
+    ) {
+      return {
+        kind: 'violation',
+        checkpoint: expected.checkpoint,
+        law: facadeQueuePublicationLaw,
+        difference: 'public reads or subscriber observations differ',
+        values: { expected: expected.value, actual },
+      }
+    }
+  }
+  return { kind: 'pass' }
+}
+
+export function reachedFacadeQueuePublication(
+  history: FacadeQueuePublicationHistory,
+  trace: ReadonlyArray<Observation>,
+) {
+  const singleFacadeIndexRan = trace.some(
+    ({ checkpoint }) => checkpoint === preparingSingleFacade,
+  )
+  if (isStandaloneFacadeWrite(history.scenario)) {
+    const outcome = trace.find(
+      ({ checkpoint }) => checkpoint === standaloneFacadeSettles,
+    )?.value as { sourceValue?: number } | undefined
+    return singleFacadeIndexRan && outcome?.sourceValue === history.value + 1
+      ? [history.scenario]
+      : []
+  }
+  const preparation = preparationHold(history.scenario)
+  if (preparation) {
+    const source = trace.find(
+      ({ checkpoint }) => checkpoint === sourceHasCompleteResult,
+    )?.value
+    const expected = modelFacadeQueuePublication(history)[0]?.value
+    const hold = trace.find(
+      ({ checkpoint }) => checkpoint === secondFacadePersists,
+    )?.value as { start?: string; secondPending?: boolean } | undefined
+    return JSON.stringify(source) === JSON.stringify(expected) &&
+      hold?.start === preparation.start &&
+      hold.secondPending
+      ? [history.scenario]
+      : []
+  }
+  if (independentFacadeCrash(history.scenario)) {
+    const held = trace.find(
+      ({ checkpoint }) => checkpoint === earlierFacadeWriteIsHeld,
+    )?.value as
+      | { firstPending?: boolean; facadeReceipt?: { acceptance?: string } }
+      | undefined
+    const localCrash = trace.find(
+      ({ checkpoint }) => checkpoint === facadeCrashesLocally,
+    )?.value as { facadeHasOriginalCause?: boolean } | undefined
+    return held?.firstPending &&
+      held.facadeReceipt?.acceptance === 'fulfilled' &&
+      localCrash?.facadeHasOriginalCause
+      ? [history.scenario]
+      : []
+  }
+  const witness = trace.find(
+    (entry) =>
+      entry.checkpoint === 'source applies while first facade persists',
+  )?.value
+  const expected = modelFacadeQueuePublication(history).find(
+    (entry) =>
+      entry.checkpoint === 'source applies while first facade persists',
+  )?.value
+  const predecessor = trace.find(
+    (entry) => entry.checkpoint === 'earlier facade application settles',
+  )?.value as { indexUpdateEntered?: boolean } | undefined
+  const beforeRelease = trace.find(
+    (entry) =>
+      entry.checkpoint ===
+      'root accepted while its earlier facade write is held',
+  )?.value as { indexUpdateEntered?: boolean } | undefined
+  const inserted = trace.find(
+    (entry) =>
+      entry.checkpoint === 'private child insertion holds the accepted root',
+  )?.value as { sourceHasChild?: boolean } | undefined
+  const retracted = trace.find(
+    (entry) =>
+      entry.checkpoint === 'private child retraction removes the root blocker',
+  )?.value as
+    { sourceHasChild?: boolean; facadeStillPersists?: boolean } | undefined
+  const renewedHold = trace.find(
+    (entry) =>
+      entry.checkpoint === 'earlier write settles and a new facade hold starts',
+  )?.value as
+    { firstSettled?: boolean; facadeStillPersists?: boolean } | undefined
+  const otherReleased = trace.find(
+    ({ checkpoint }) => checkpoint === otherFacadeReleases,
+  )?.value as { firstPending?: boolean; secondSettled?: boolean } | undefined
+  return JSON.stringify(witness) === JSON.stringify(expected) &&
+    ((history.scenario !== facadeDeltaCancels &&
+      history.scenario !== facadeDeltaReturns) ||
+      (inserted?.sourceHasChild === true &&
+        retracted?.sourceHasChild === false &&
+        retracted.facadeStillPersists === true)) &&
+    (history.scenario !== facadeDeltaReturns ||
+      (otherReleased?.firstPending === true &&
+        otherReleased.secondSettled === true)) &&
+    (history.scenario !== facadeBlocksAgain ||
+      (renewedHold?.firstSettled === true &&
+        renewedHold.facadeStillPersists === true)) &&
+    ((history.scenario !== predecessorSucceeds &&
+      history.scenario !== predecessorFails) ||
+      (beforeRelease?.indexUpdateEntered === false &&
+        predecessor?.indexUpdateEntered === true &&
+        singleFacadeIndexRan))
+    ? [history.scenario]
+    : []
+}
+
+type SourceRow = {
+  id: number
+  group: number
+  kind: 'parent' | 'child'
+  value: number
+}
+
+// Use one or two source sync transactions and two different parent buckets. Subscribe
+// directly to each facade as well as the root so a child-only split is public
+// even when the root holds no row changes to announce.
+export async function driveFacadeQueuePublication(
+  { keyOffset, value, scenario }: FacadeQueuePublicationHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  const firstParent: SourceRow = {
+    id: keyOffset + 1,
+    group: 1,
+    kind: 'parent',
+    value: 0,
+  }
+  const secondParent: SourceRow = {
+    id: keyOffset + 2,
+    group: 2,
+    kind: 'parent',
+    value: 0,
+  }
+  const firstChild: SourceRow = {
+    id: keyOffset + 3,
+    group: 1,
+    kind: 'child',
+    value: 0,
+  }
+  const secondChild: SourceRow = {
+    id: keyOffset + 4,
+    group: 2,
+    kind: 'child',
+    value: 0,
+  }
+  const transientChild = { ...firstChild, id: keyOffset + 5, value: value + 3 }
+  let sourceSync!: Parameters<SyncConfig<SourceRow>['sync']>[0]
+  const source = createCollection<SourceRow>({
+    getKey: (row) => row.id,
+    sync: {
+      rowUpdateMode: 'full',
+      sync(params) {
+        sourceSync = params
+        params.begin()
+        for (const row of [firstParent, secondParent, firstChild, secondChild])
+          params.write({ type: 'insert', value: row })
+        params.commit()
+        params.markReady()
+      },
+    },
+  })
+  const options = liveQueryCollectionOptions({
+    getKey: (row) => row.id,
+    query: (q) =>
+      q
+        .from({ parent: source })
+        .where(({ parent }) => eq(parent.kind, 'parent'))
+        .select(({ parent }) => ({
+          id: parent.id,
+          value: parent.value,
+          children: include(
+            q
+              .from({ child: source })
+              .where(({ child }) => eq(child.kind, 'child'))
+              .where(({ child }) => eq(child.group, parent.group))
+              .select(({ child }) => ({ id: child.id, value: child.value })),
+          ),
+        })),
+  })
+  const delayedRoot = scenario === facadeQueuePublicationCases[5]
+  const singleFacadePredecessor =
+    scenario === predecessorSucceeds || scenario === predecessorFails
+  const standaloneFacade = isStandaloneFacadeWrite(scenario)
+  const fails =
+    scenario === predecessorFails || scenario === standaloneFacadeFails
+  const returns = scenario === facadeDeltaReturns
+  const cancels = scenario === facadeDeltaCancels || returns
+  const reblocks = scenario === facadeBlocksAgain
+  const crashesIndependently = independentFacadeCrash(scenario)
+  const childOnlyPredecessor =
+    singleFacadePredecessor || reblocks || crashesIndependently
+  const preparation = preparationHold(scenario)
+  const fault = new Error(
+    crashesIndependently
+      ? 'A later local facade mutation failed'
+      : 'Earlier facade index application failed',
+  )
+  const classifyRejection = (error: unknown) =>
+    error === fault ? 'original cause' : 'other rejection'
+  const receipt = { acceptance: 'missing', application: 'missing' }
+  const facadeReceipt = { acceptance: 'missing', application: 'missing' }
+  let trackNextRoot = false
+  let indexUpdateEntered = false
+  let delayNext = false
+  let forwardRoot: (() => void) | undefined
+  let offeredAccepted = false
+  const root = createCollection(
+    delayedRoot || childOnlyPredecessor || cancels || preparation
+      ? {
+          ...options,
+          utils: options.utils,
+          sync: {
+            ...options.sync,
+            sync: (params) => {
+              let writes: Array<() => void> = []
+              return options.sync.sync({
+                ...params,
+                begin: (beginOptions) => {
+                  if (delayedRoot) writes.push(() => params.begin(beginOptions))
+                  else params.begin(beginOptions)
+                },
+                write: (message) => {
+                  if (delayedRoot) writes.push(() => params.write(message))
+                  else params.write(message)
+                },
+                commit: (signal) => {
+                  const batch = writes
+                  writes = []
+                  const commit = () => {
+                    for (const write of batch) write()
+                    return params.commit(signal)
+                  }
+                  if (!delayNext) {
+                    const application = commit()
+                    if (trackNextRoot) {
+                      trackNextRoot = false
+                      receipt.acceptance = 'pending'
+                      receipt.application = 'pending'
+                      void Promise.resolve(whenSyncAccepted(application)).then(
+                        () => {
+                          receipt.acceptance = 'fulfilled'
+                        },
+                        (error: unknown) => {
+                          receipt.acceptance = classifyRejection(error)
+                        },
+                      )
+                      void Promise.resolve(application).then(
+                        () => {
+                          receipt.application = 'fulfilled'
+                        },
+                        (error: unknown) => {
+                          receipt.application = classifyRejection(error)
+                        },
+                      )
+                    }
+                    return application
+                  }
+                  delayNext = false
+                  const accepted = createDeferred<void>()
+                  const applied = createDeferred<void>()
+                  forwardRoot = () => {
+                    forwardRoot = undefined
+                    const receipt = commit()
+                    void Promise.resolve(whenSyncAccepted(receipt)).then(() => {
+                      offeredAccepted = true
+                      accepted.resolve()
+                    }, accepted.reject)
+                    void Promise.resolve(receipt).then(
+                      () => applied.resolve(),
+                      applied.reject,
+                    )
+                  }
+                  return withAcceptedReceipt(applied.promise, accepted.promise)
+                },
+              })
+            },
+          },
+        }
+      : options,
+  )
+  let settleMutation!: () => void
+  const mutation = new Promise<void>((resolve) => {
+    settleMutation = resolve
+  })
+  const local = createTransaction({
+    autoCommit: false,
+    mutationFn: () => mutation,
+  })
+  let settleSecond!: () => void
+  const secondMutation = new Promise<void>((resolve) => {
+    settleSecond = resolve
+  })
+  const secondLocal = createTransaction({
+    autoCommit: false,
+    mutationFn: () => secondMutation,
+  })
+  const twoHolds =
+    scenario === 'both changed facades have persisting mutations' || returns
+  const laterRoot =
+    delayedRoot ||
+    childOnlyPredecessor ||
+    scenario === 'a root change follows blocked child-only output'
+  let secondCommit: ReturnType<typeof secondLocal.commit> | undefined
+  let committed: ReturnType<typeof local.commit> | undefined
+  let stopRootCrash: (() => void) | undefined
+  const subscriptions: Array<{ unsubscribe: () => void }> = []
+  try {
+    await root.preload()
+    const first = root.get(firstParent.id)!.children
+    const second = root.get(secondParent.id)!.children
+    let observedStart: (typeof preparationHolds)[number]['start'] | undefined
+    const startSecondHold = (
+      collection: typeof second,
+      key: number,
+      optimistic = false,
+    ) => {
+      secondLocal.mutate(() =>
+        collection.update(key, { optimistic }, (row: { value: number }) => {
+          row.value = -2
+        }),
+      )
+      secondCommit = secondLocal.commit()
+    }
+    const rootBase = () => root.base.get(secondParent.id)?.value
+    const facadeBase = () =>
+      first.base.get(firstChild.id)?.value as number | undefined
+    const retainedBase = first.base
+    const retainedIndex =
+      singleFacadePredecessor || standaloneFacade
+        ? first.createIndex((row: { value: number }) => row.value, {
+            indexType: BTreeIndex,
+          })
+        : undefined
+    const readRetainedFacade = () => ({
+      base: retainedBase.get(firstChild.id)?.value,
+      row: first.get(firstChild.id)?.value,
+      priorKeys: [...retainedIndex!.equalityLookup(0)],
+      proposedKeys: [...retainedIndex!.equalityLookup(value + 1)],
+    })
+    const rootBaseAtCrash: Array<number | undefined> = []
+    const facadeAtFailure: Array<
+      [string, ReturnType<typeof readRetainedFacade>]
+    > = []
+    if (scenario === predecessorFails)
+      stopRootCrash = root.on('status:crashed', () => {
+        rootBaseAtCrash.push(rootBase())
+      })
+    if (scenario === predecessorFails) {
+      for (const [name, collection] of [
+        ['facade', first],
+        ['root', root],
+      ] as const) {
+        const status = collection.on('status:crashed', () => {
+          facadeAtFailure.push([`${name} status`, readRetainedFacade()])
+        })
+        const health = collection.on('health:change', () => {
+          if (collection.health.error?.cause === fault)
+            facadeAtFailure.push([`${name} health`, readRetainedFacade()])
+        })
+        subscriptions.push({ unsubscribe: status }, { unsubscribe: health })
+      }
+    }
+    if (retainedIndex || crashesIndependently || preparation) {
+      type FacadeRow = Pick<SourceRow, 'id' | 'value'>
+      class ApplicationIndex extends BTreeIndex {
+        override update(
+          key: string | number,
+          previous: FacadeRow,
+          next: FacadeRow,
+        ) {
+          if (crashesIndependently && next.value === -3) throw fault
+          if (next.value === value + 1) {
+            indexUpdateEntered = true
+            if (retainedIndex)
+              observe(preparingSingleFacade, readRetainedFacade())
+            if (fails) throw fault
+          }
+          super.update(key, previous, next)
+          if (
+            next.value === value + 1 &&
+            preparation?.start === 'during facade index update' &&
+            !secondCommit
+          ) {
+            // The ordinary index update runs while the first facade installs
+            // its source write. Start a public mutation on the second facade
+            // before the adapter reaches its sync transaction.
+            startSecondHold(second, secondChild.id, preparation.optimistic)
+            observedStart = 'during facade index update'
+          }
+        }
+      }
+      first.createIndex((row: FacadeRow) => row.value, {
+        indexType: ApplicationIndex,
+      })
+    }
+    const getBase = () =>
+      [
+        root.base.get(secondParent.id)!.value,
+        first.base.get(firstChild.id)!.value,
+        second.base.get(secondChild.id)!.value,
+      ] as const
+    const getRows = () =>
+      [
+        root.get(secondParent.id)!.value,
+        first.get(firstChild.id)!.value,
+        second.get(secondChild.id)!.value,
+      ] as const
+    const events: Array<Event> = []
+    const record =
+      (subscriber: Subscriber) =>
+      (changes: ReadonlyArray<{ value: { value: number } }>) =>
+        events.push({
+          subscriber,
+          values: changes.map(({ value: row }) => row.value),
+          base: getBase(),
+          rows: getRows(),
+        })
+    subscriptions.push(
+      root.subscribeChanges(record('root'), { includeInitialState: false }),
+    )
+    const recordFirst = record('first facade')
+    subscriptions.push(
+      first.subscribeChanges(
+        (changes: Parameters<typeof recordFirst>[0]) => {
+          recordFirst(changes)
+          if (
+            reblocks &&
+            changes.some(({ value: row }) => row.value === value + 1)
+          ) {
+            // Start the new hold synchronously in the predecessor's callback,
+            // before any queued root resume can apply the later graph result.
+            startSecondHold(first, firstChild.id)
+          }
+        },
+        { includeInitialState: false },
+      ),
+    )
+    subscriptions.push(
+      second.subscribeChanges(record('second facade'), {
+        includeInitialState: false,
+      }),
+    )
+    const snapshot = () => ({
+      base: getBase(),
+      rows: getRows(),
+      events: events
+        .slice()
+        .sort((left, right) => left.subscriber.localeCompare(right.subscriber)),
+    })
+
+    if (standaloneFacade) {
+      const crashReads: Array<ReturnType<typeof readRetainedFacade>> = []
+      subscriptions.push({
+        unsubscribe: first.on('status:crashed', () => {
+          crashReads.push(readRetainedFacade())
+        }),
+      })
+      sourceSync.begin()
+      sourceSync.write({
+        type: 'update',
+        value: { ...firstChild, value: value + 1 },
+      })
+      try {
+        await sourceSync.commit()
+      } catch (error) {
+        if (error !== fault) throw error
+      }
+      observe(standaloneFacadeSettles, {
+        sourceValue: source.base.get(firstChild.id)?.value,
+        status: first.status,
+        originalCause: first.health.error?.cause === fault,
+        retained: readRetainedFacade(),
+        publication: snapshot(),
+        crashReads,
+      })
+      return
+    }
+
+    if (!preparation || preparation.firstPending) {
+      local.mutate(() =>
+        first.update(
+          firstChild.id,
+          { optimistic: false },
+          (row: { value: number }) => {
+            row.value = -1
+          },
+        ),
+      )
+      committed = local.commit()
+    }
+    if (twoHolds || preparation?.start === 'before source write') {
+      startSecondHold(second, secondChild.id, preparation?.optimistic)
+      observedStart = 'before source write'
+    }
+    trackNextRoot = cancels || preparation !== undefined
+    sourceSync.begin()
+    if (
+      !laterRoot &&
+      scenario !== 'two changed facades with child-only output' &&
+      preparation?.rootOutput !== false
+    )
+      sourceSync.write({ type: 'update', value: { ...secondParent, value } })
+    if (cancels) sourceSync.write({ type: 'insert', value: transientChild })
+    else if (scenario !== 'a persisting facade outside the graph update')
+      sourceSync.write({
+        type: 'update',
+        value: { ...firstChild, value: value + 1 },
+      })
+    if (!childOnlyPredecessor && scenario !== facadeDeltaCancels)
+      sourceSync.write({
+        type: 'update',
+        value: { ...secondChild, value: value + 2 },
+      })
+    await sourceSync.commit()
+    if (preparation) {
+      observe(sourceHasCompleteResult, {
+        distinctFacades: first !== second,
+        firstPending: local.state === 'persisting',
+        values: [
+          source.base.get(secondParent.id)!.value,
+          source.base.get(firstChild.id)!.value,
+          source.base.get(secondChild.id)!.value,
+        ],
+      })
+      settleMutation()
+      await committed
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe(secondFacadePersists, {
+        start: observedStart,
+        ...receipt,
+        secondPending: secondLocal.state === 'persisting',
+        earlyIndexUpdate:
+          preparation.start === 'before source write'
+            ? indexUpdateEntered
+            : undefined,
+        publication: snapshot(),
+      })
+      settleSecond()
+      await secondCommit
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe(secondFacadeReleases, { ...receipt, publication: snapshot() })
+      return
+    }
+    if (singleFacadePredecessor || crashesIndependently) {
+      // Facades install their own sync adapter. Retain the exact Promise core
+      // returned for the one earlier write while its application is held.
+      const heldReceipt: Promise<void> | undefined =
+        first._state.pendingSyncedTransactions[0]?.applied.promise
+      if (heldReceipt) {
+        facadeReceipt.acceptance = 'pending'
+        facadeReceipt.application = 'pending'
+        void Promise.resolve(whenSyncAccepted(heldReceipt)).then(
+          () => {
+            facadeReceipt.acceptance = 'fulfilled'
+          },
+          (error: unknown) => {
+            facadeReceipt.acceptance = classifyRejection(error)
+          },
+        )
+        void heldReceipt.then(
+          () => {
+            facadeReceipt.application = 'fulfilled'
+          },
+          (error: unknown) => {
+            facadeReceipt.application = classifyRejection(error)
+          },
+        )
+      }
+    }
+    if (crashesIndependently) {
+      await Promise.resolve()
+      observe(earlierFacadeWriteIsHeld, {
+        firstPending: local.state === 'persisting',
+        facadeReceipt: { ...facadeReceipt },
+        publication: snapshot(),
+      })
+      settleMutation()
+      await committed
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe(earlierFacadeWriteApplies, {
+        facadeReceipt: { ...facadeReceipt },
+        publication: snapshot(),
+      })
+      events.length = 0
+      if (scenario === facadeCrashesAfterInterveningRoot) {
+        sourceSync.begin()
+        sourceSync.write({
+          type: 'update',
+          value: { ...secondParent, value: value + 3 },
+        })
+        await sourceSync.commit()
+        observe(interveningRootApplies, snapshot())
+      }
+      const localFailure = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      let mutation = 'fulfilled'
+      try {
+        localFailure.mutate(() =>
+          first.update(
+            firstChild.id,
+            { optimistic: true },
+            (row: { value: number }) => {
+              row.value = -3
+            },
+          ),
+        )
+      } catch (error) {
+        mutation = classifyRejection(error)
+      }
+      observe(facadeCrashesLocally, {
+        mutation,
+        facadeStatus: first.status,
+        facadeHasOriginalCause: first.health.error?.cause === fault,
+        facadeReceipt: { ...facadeReceipt },
+        rootStatus: root.status,
+        base: getBase(),
+      })
+      events.length = 0
+      trackNextRoot = true
+      sourceSync.begin()
+      sourceSync.write({ type: 'update', value: { ...secondParent, value } })
+      sourceSync.write({
+        type: 'update',
+        value: { ...secondChild, value: value + 2 },
+      })
+      let sourceResult = 'fulfilled'
+      try {
+        await sourceSync.commit()
+      } catch (error) {
+        sourceResult = classifyRejection(error)
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe(unrelatedResultApplies, {
+        source: sourceResult,
+        rootStatus: root.status,
+        rootHasOriginalCause: root.health.error?.cause === fault,
+        receipt: { ...receipt },
+        publication: snapshot(),
+      })
+      return
+    }
+    if (laterRoot) {
+      observe('before later root source write', snapshot())
+      delayNext = delayedRoot
+      trackNextRoot = childOnlyPredecessor
+      sourceSync.begin()
+      sourceSync.write({ type: 'update', value: { ...secondParent, value } })
+      if (reblocks)
+        sourceSync.write({
+          type: 'update',
+          value: { ...firstChild, value: value + 2 },
+        })
+      await sourceSync.commit()
+    }
+    observe('source applies while first facade persists', {
+      distinctFacades: first !== second,
+      pending: local.state === 'persisting',
+      secondPending: secondLocal.state === 'persisting',
+      values: [
+        source.base.get(secondParent.id)!.value,
+        source.base.get(firstChild.id)!.value,
+        source.base.get(secondChild.id)!.value,
+      ],
+    })
+    observe('first facade still persists', snapshot())
+    if (cancels) {
+      const childMembership = () => ({
+        sourceHasChild: source.base.has(transientChild.id),
+        facadeHasChild:
+          first.base.has(transientChild.id) || first.has(transientChild.id),
+      })
+      observe('private child insertion holds the accepted root', {
+        ...receipt,
+        ...childMembership(),
+      })
+      sourceSync.begin()
+      sourceSync.write({ type: 'delete', key: transientChild.id })
+      await sourceSync.commit()
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe('private child retraction removes the root blocker', {
+        ...receipt,
+        ...childMembership(),
+        facadeStillPersists: local.state === 'persisting',
+        publication: snapshot(),
+      })
+      if (returns) {
+        sourceSync.begin()
+        sourceSync.write({
+          type: 'update',
+          value: { ...firstChild, value: value + 1 },
+        })
+        await sourceSync.commit()
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        settleSecond()
+        await secondCommit
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        observe(otherFacadeReleases, {
+          ...receipt,
+          firstPending: local.state === 'persisting',
+          secondSettled: secondLocal.state === 'completed',
+          sourceFirstValue: source.base.get(firstChild.id)?.value,
+          publication: snapshot(),
+        })
+      }
+    }
+    if (singleFacadePredecessor)
+      observe('root accepted while its earlier facade write is held', {
+        ...receipt,
+        facadeReceipt: { ...facadeReceipt },
+        indexUpdateEntered,
+      })
+
+    settleMutation()
+    if (fails) {
+      await committed?.catch((error: unknown) => {
+        if (error !== fault) throw error
+      })
+    } else await committed
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    if (returns)
+      observe('the returned facade write releases the same receipt', {
+        ...receipt,
+      })
+    if (reblocks) {
+      observe('earlier write settles and a new facade hold starts', {
+        ...receipt,
+        firstSettled: local.state === 'completed',
+        facadeStillPersists: secondLocal.state === 'persisting',
+        publication: snapshot(),
+      })
+      settleSecond()
+      await secondCommit
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe('new facade hold releases the same root receipt', { ...receipt })
+    }
+    if (singleFacadePredecessor) {
+      observe('earlier facade application settles', {
+        indexUpdateEntered,
+        rootStatus: root.status,
+        rootHasOriginalCause: root.health.error?.cause === fault,
+        rootBase: rootBase(),
+        rootBaseAtCrash: fails ? [...rootBaseAtCrash] : undefined,
+        facadeStatus: first.status,
+        facadeHasOriginalCause: first.health.error?.cause === fault,
+        facadeBase: facadeBase(),
+        facadeAtFailure: fails
+          ? [...facadeAtFailure].sort(([left], [right]) =>
+              left.localeCompare(right),
+            )
+          : undefined,
+        retainedFacade: readRetainedFacade(),
+        facadeReceipt: { ...facadeReceipt },
+        receipt: { ...receipt },
+        failedGroupEvents: fails ? [...events] : undefined,
+      })
+      if (fails) return
+    }
+    if (twoHolds && !returns) {
+      observe('second facade still persists', snapshot())
+      settleSecond()
+      await secondCommit
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    }
+    if (delayedRoot) {
+      observe('eligible child-only result before later root acceptance', {
+        accepted: offeredAccepted,
+        publication: snapshot(),
+      })
+      forwardRoot?.()
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    }
+    observe('facade mutations settled', snapshot())
+    if (scenario === predecessorSucceeds) {
+      events.length = 0
+      sourceSync.begin()
+      sourceSync.write({
+        type: 'update',
+        value: { ...firstChild, value: value + 3 },
+      })
+      await sourceSync.commit()
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe(childAfterRoot, snapshot())
+    }
+  } finally {
+    settleMutation()
+    settleSecond()
+    await committed?.catch(() => {})
+    await secondCommit?.catch(() => {})
+    stopRootCrash?.()
+    for (const subscription of subscriptions) subscription.unsubscribe()
+    await root.cleanup()
+    await source.cleanup()
+  }
+}

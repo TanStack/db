@@ -8,7 +8,10 @@ import {
   configureOracles,
   validateOraclePropertyRegistry,
 } from '@tanstack/oracles'
-import { convertedProperties } from './property-registry/index.js'
+import {
+  convertedProperties,
+  generatedProperties,
+} from './property-registry/index.js'
 
 export * from '@tanstack/oracles'
 
@@ -933,6 +936,7 @@ export const registeredOracleProperties = validateOraclePropertyRegistry([
   ...paginationMatrixProperties,
   ...includesMatrixProperties,
   ...convertedProperties,
+  ...generatedProperties,
 ])
 
 /**

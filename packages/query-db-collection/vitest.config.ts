@@ -11,6 +11,7 @@ export default defineConfig({
       exclude: [
         `tests/offline-executor-refresh-oracle.test.ts`,
         `tests/ownership-lifecycle.oracle.test.ts`,
+        `tests/queued-answer-progress-oracle.test.ts`,
         `tests/persisted-rejected-write-cutoff-oracle.test.ts`,
         `tests/persisted-direct-ownership-oracle.test.ts`,
         `tests/immediate-eager-materialization-oracle.test.ts`,

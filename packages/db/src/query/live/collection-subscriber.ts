@@ -1,5 +1,5 @@
 import { normalizeExpressionPaths } from '../compiler/expressions.js'
-import { LoadSubsetOperationAbortedError } from '../../errors.js'
+import { getTruncateReplayDiscard } from '../../collection/subscription.js'
 import { OrderedSourceLoader } from './ordered-source-loader.js'
 import {
   computeSubscriptionOrderByHints,
@@ -239,22 +239,20 @@ export class CollectionSubscriber<
     subscription: CollectionSubscription,
     plan: LazyDemandPlan,
     keys: Set<unknown>,
-  ): void {
+  ): true | undefined {
     const update = this.demand.setDemand(subscription, plan, keys)
     if (!update.changed) return
 
-    if (update.empty) {
+    // A synchronous demand has no participant to keep. The current graph
+    // turn (or initial subscription setup) will check readiness itself.
+    if (update.ready === true) {
       this.collectionConfigBuilder.retireDemand(plan.id)
       return
     }
-    const generation = this.collectionConfigBuilder.beginDemand(
-      plan.id,
-      update.ready instanceof Promise,
-    )
-    const settle = () =>
-      this.collectionConfigBuilder.settleDemand(plan.id, generation)
-    if (update.ready instanceof Promise) {
-      void update.ready.then(settle, (error) =>
+    const generation = this.collectionConfigBuilder.beginDemand(plan.id)
+    void update.ready.then(
+      () => this.collectionConfigBuilder.settleDemand(plan.id, generation),
+      (error) =>
         this.collectionConfigBuilder.failDemand(
           subscription,
           this.collection,
@@ -262,15 +260,15 @@ export class CollectionSubscriber<
           generation,
           error,
         ),
-      )
-    } else {
-      settle()
-    }
+    )
+    return true
   }
 
   private sendChangesToPipeline(
     changes: Iterable<ChangeMessage<any, string | number>>,
   ): void {
+    if (this.collectionConfigBuilder.liveQueryCollection?.status === `crashed`)
+      return
     const changesArray = Array.isArray(changes) ? changes : [...changes]
     const reconciledChanges = reconcileChangesForD2(
       changesArray,
@@ -381,13 +379,12 @@ export class CollectionSubscriber<
           if (retired) loader?.resetCursor()
           // A window move in flight follows the replay that replaces its
           // loads: it fails when the replay fails, without advancing the
-          // window (Atomic window publication, law 16). An aborted replay
+          // window (Atomic window publication, law 16). A discarded replay
           // decides nothing: the replay that replaced it joins the move too.
           const replay = subscriptionHolder.current?.pendingTruncateReplacement
           if (replay) {
             const decided = replay.catch((error: unknown) => {
-              if (!(error instanceof LoadSubsetOperationAbortedError))
-                throw error
+              if (!getTruncateReplayDiscard(replay)) throw error
             })
             // With no move in flight, nothing waits for the verdict.
             void decided.catch(() => undefined)
@@ -487,6 +484,8 @@ export class CollectionSubscriber<
     }
     return {
       start: (retired) => onStart?.(retired),
+      observeCompletion: (completion) =>
+        this.collectionConfigBuilder.observeSourceRecovery(completion),
       siblingReplays: () =>
         this.collectionConfigBuilder.siblingReplays(
           this.collection,

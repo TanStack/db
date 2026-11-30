@@ -12,6 +12,8 @@ import {
 } from './base-index.js'
 import type { IndexComparisonOptions, IndexOperation } from './base-index.js'
 import type { RangeQueryOptions } from './btree-index.js'
+import { MapDraft } from '../utils/map-draft.js'
+import type { MutableMap } from '../utils/map-draft.js'
 
 export type { RangeQueryOptions } from './btree-index.js'
 
@@ -38,12 +40,44 @@ export class BasicIndex<
   TKey extends string | number = string | number,
 > extends BaseIndex<TKey> {
   // Map for O(1) equality lookups: indexedValue -> Set of PKs
-  private valueMap = new Map<any, Set<TKey>>()
+  private valueMap: MutableMap<unknown, Set<TKey>> = new Map()
   // Sorted array of unique indexed values for range queries
   private sortedValues: Array<any> = []
   private sortedExactValues: Array<unknown> = []
+  private sharesOrder = false
   // Set of all indexed PKs
-  private indexedKeys = new Set<TKey>()
+  private indexedKeys: MutableMap<TKey, true> = new Map()
+
+  protected override forkForPublication(): this {
+    const draft = this.copyForPublication()
+    draft.valueMap = new MapDraft(this.valueMap)
+    draft.sortedValues = this.sortedValues
+    draft.sortedExactValues = this.sortedExactValues
+    draft.sharesOrder = true
+    draft.indexedKeys = new MapDraft(this.indexedKeys)
+    return draft
+  }
+
+  protected override installPublicationDraft(draft: this): void {
+    ;(draft.valueMap as MapDraft<unknown, Set<TKey>>).install()
+    ;(draft.indexedKeys as MapDraft<TKey, true>).install()
+    this.sortedValues = draft.sortedValues
+    this.sortedExactValues = draft.sortedExactValues
+    super.installPublicationDraft(draft)
+  }
+
+  private editBucket(value: unknown): Set<TKey> | undefined {
+    return this.valueMap instanceof MapDraft
+      ? this.valueMap.editable(value, (keys) => new Set(keys))
+      : this.valueMap.get(value)
+  }
+
+  private editOrder(): void {
+    if (!this.sharesOrder) return
+    this.sortedValues = this.sortedValues.slice()
+    this.sortedExactValues = this.sortedExactValues.slice()
+    this.sharesOrder = false
+  }
 
   /**
    * Adds a value to the index
@@ -55,28 +89,33 @@ export class BasicIndex<
     this.addToBucket(key, normalizedValue, indexedValue)
     this.addRangeValue(indexedValue)
 
-    this.indexedKeys.add(key)
+    this.indexedKeys.set(key, true)
+    this.mutationVersion++
   }
 
   private addToBucket(
     key: TKey,
     normalizedValue: unknown,
     value: unknown,
+    position?: number,
   ): void {
-    const keySet = this.valueMap.get(normalizedValue)
+    const keySet = this.editBucket(normalizedValue)
     if (keySet) {
       // Value already exists, just add the key to the set
       keySet.add(key)
     } else {
       // New value. Find its sorted position first: a comparator failure must
       // throw before the index changes.
-      const orderedValue = orderValue(value)
-      const insertIdx = findInsertPositionInArray(
-        this.sortedValues,
-        orderedValue,
-        this.compareFn,
-      )
+      const orderedValue = position === undefined ? orderValue(value) : value
+      const insertIdx =
+        position ??
+        findInsertPositionInArray(
+          this.sortedValues,
+          orderedValue,
+          this.compareFn,
+        )
       this.valueMap.set(normalizedValue, new Set([key]))
+      this.editOrder()
       this.sortedValues.splice(insertIdx, 0, orderedValue)
       this.sortedExactValues.splice(insertIdx, 0, normalizedValue)
     }
@@ -91,54 +130,66 @@ export class BasicIndex<
       indexedValue = this.evaluateIndexExpression(item)
     } catch (error) {
       warnRemovalFailure(key, error)
-      this.indexedKeys.delete(key)
+      if (this.indexedKeys.delete(key)) this.mutationVersion++
       return
     }
 
     const normalizedValue = normalizeValue(indexedValue)
 
-    this.removeFromBucket(key, normalizedValue, indexedValue)
+    this.removeFromBucket(
+      key,
+      normalizedValue,
+      this.removalPosition(key, normalizedValue, indexedValue),
+    )
     this.removeRangeValue(indexedValue)
 
     this.indexedKeys.delete(key)
+    this.mutationVersion++
+  }
+
+  private removalPosition(
+    key: TKey,
+    normalizedValue: unknown,
+    value: unknown,
+    compare = this.compareFn,
+  ): number | undefined {
+    const keySet = this.valueMap.get(normalizedValue)
+    if (keySet?.size !== 1 || !keySet.has(key)) return
+    const orderedValue = orderValue(value)
+    let sortedIndex = findInsertPositionInArray(
+      this.sortedValues,
+      orderedValue,
+      compare,
+    )
+    // Distinct equality keys may share one comparator position.
+    while (
+      sortedIndex < this.sortedValues.length &&
+      compare(this.sortedValues[sortedIndex], orderedValue) === 0
+    ) {
+      if (
+        areSameValueZeroEqual(
+          this.sortedExactValues[sortedIndex],
+          normalizedValue,
+        )
+      )
+        return sortedIndex
+      sortedIndex++
+    }
+    return undefined
   }
 
   private removeFromBucket(
     key: TKey,
     normalizedValue: unknown,
-    value: unknown,
+    position: number | undefined,
   ): void {
-    const keySet = this.valueMap.get(normalizedValue)
-    if (keySet?.has(key)) {
-      // The last key for this value leaves the sorted array too. Locate it
-      // before any change, so a comparator failure leaves the index unchanged.
-      if (keySet.size === 1) {
-        const orderedValue = orderValue(value)
-        let sortedIndex = findInsertPositionInArray(
-          this.sortedValues,
-          orderedValue,
-          this.compareFn,
-        )
-        // Distinct equality keys may share one comparator position.
-        while (
-          sortedIndex < this.sortedValues.length &&
-          this.compareFn(this.sortedValues[sortedIndex], orderedValue) === 0
-        ) {
-          if (
-            areSameValueZeroEqual(
-              this.sortedExactValues[sortedIndex],
-              normalizedValue,
-            )
-          ) {
-            this.sortedValues.splice(sortedIndex, 1)
-            this.sortedExactValues.splice(sortedIndex, 1)
-            break
-          }
-          sortedIndex++
-        }
-        this.valueMap.delete(normalizedValue)
-      }
-      keySet.delete(key)
+    const keySet = this.editBucket(normalizedValue)
+    if (!keySet?.delete(key)) return
+    if (keySet.size === 0) this.valueMap.delete(normalizedValue)
+    if (position !== undefined) {
+      this.editOrder()
+      this.sortedValues.splice(position, 1)
+      this.sortedExactValues.splice(position, 1)
     }
   }
 
@@ -166,14 +217,41 @@ export class BasicIndex<
     ) {
       this.removeRangeValue(oldIndexedValue)
       this.addRangeValue(newIndexedValue)
+      this.mutationVersion++
       return
     }
 
-    this.removeFromBucket(key, oldValue, oldIndexedValue)
-    this.removeRangeValue(oldIndexedValue)
-    this.addToBucket(key, newValue, newIndexedValue)
-    this.addRangeValue(newIndexedValue)
-    this.indexedKeys.add(key)
+    // Compare against the prospective order before changing either bucket.
+    const orderedValue = orderValue(newIndexedValue)
+    for (;;) {
+      const version = this.mutationVersion
+      // A comparator can write another key. Stop comparing stale positions
+      // after reentry, then plan against the updated order.
+      const compare = (left: unknown, right: unknown) =>
+        version === this.mutationVersion ? this.compareFn(left, right) : 0
+      const removal = this.removalPosition(
+        key,
+        oldValue,
+        oldIndexedValue,
+        compare,
+      )
+      const insertion = this.valueMap.has(newValue)
+        ? undefined
+        : findInsertPositionInArray(
+            this.sortedValues,
+            orderedValue,
+            compare,
+            removal,
+          )
+      if (version !== this.mutationVersion) continue
+      this.removeFromBucket(key, oldValue, removal)
+      this.removeRangeValue(oldIndexedValue)
+      this.addToBucket(key, newValue, orderedValue, insertion)
+      this.addRangeValue(newIndexedValue)
+      this.indexedKeys.set(key, true)
+      this.mutationVersion++
+      return
+    }
   }
 
   /**
@@ -185,7 +263,7 @@ export class BasicIndex<
     for (const [key, item] of entries) {
       const indexedValue = this.evaluateAddedValue(key, item)
       const value = normalizeValue(indexedValue)
-      const keys = this.valueMap.get(value)
+      const keys = this.editBucket(value)
       if (keys) keys.add(key)
       else {
         this.valueMap.set(value, new Set([key]))
@@ -193,7 +271,7 @@ export class BasicIndex<
         this.sortedExactValues.push(value)
       }
       this.addRangeValue(indexedValue)
-      this.indexedKeys.add(key)
+      this.indexedKeys.set(key, true)
     }
 
     // Array.sort moves raw undefined values last without comparing them.
@@ -211,9 +289,11 @@ export class BasicIndex<
    * Clears all data from the index
    */
   clear(): void {
+    this.mutationVersion++
     this.valueMap.clear()
     this.sortedValues = []
     this.sortedExactValues = []
+    this.sharesOrder = false
     this.indexedKeys.clear()
     this.clearRangeValues()
   }

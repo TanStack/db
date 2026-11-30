@@ -2,6 +2,7 @@ import { registeredOracleProperties } from './oracle-config.js'
 import {
   convertedOwners,
   convertedProperties,
+  generatedProperties,
 } from './property-registry/index.js'
 
 /**
@@ -1091,7 +1092,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/bucket-facade-rollback-oracle.property.test.ts`,
     `bucket-facade`,
-    `rollback-history`,
+    `rollback-history point-rollback-work`,
   ],
   [
     `db/tests/query/aggregate-select-oracle.property.test.ts`,
@@ -1344,7 +1345,7 @@ const ownerGroups: ReadonlyArray<
     `sqlite-persistence`,
     `boolean-arity`,
   ],
-  [`db/tests/btree-map-oracle.test.ts`, `btree-map`, `history`],
+  [`db/tests/btree-map-oracle.test.ts`, `btree-map`, `history fork`],
   [
     `db/tests/indexed-db/persistence-oracle.test.ts`,
     `indexeddb`,
@@ -1528,6 +1529,10 @@ const replayTestNames = new Map([
   [`load-subset.joint-replay`, `load-subset\\.joint-replay > random seed`],
   [`evaluators.like`, `evaluators\\.like > random seed`],
   [`evaluators.in`, `evaluators\\.in > random seed`],
+  ...generatedProperties.map(
+    (property) =>
+      [property, `${property.replaceAll(`.`, `\\.`)} > random seed`] as const,
+  ),
   ...[
     `aggregate.select-shapes`,
     `aggregate.select-required`,
@@ -1895,8 +1900,6 @@ const reseededProperties = new Set<string>()
 // Keep their literal registry names here; the owner groups still supply their
 // receiving files and any shared source module.
 const enumeratedProperties = new Set([
-  // Every property that the declareOracle removal added is an enumerated
-  // source: one test per history, and no random campaign.
   ...convertedProperties,
   ...[`rxdb`, `powersync`].flatMap((adapter) =>
     [`controlled`, `node-sqlite`].map(

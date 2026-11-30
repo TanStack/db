@@ -401,11 +401,26 @@ export type LoadSubsetFn = (options: LoadSubsetOptions) => true | Promise<void>
 
 /**
  * Confirms that a committed sync transaction is visible, or resolves when it
- * becomes visible. An accepted transaction always applies in commit order. A
- * receipt rejects with an error named `AbortError` only if its signal aborted
- * before acceptance, or if cleanup abandons the transaction.
+ * becomes visible. Accepted transactions apply in commit order. If a required
+ * facade fails in preparation, the live-query root crashes and the receipt
+ * rejects with the original cause. A signal aborted before acceptance and
+ * cleanup that abandons the transaction reject with `AbortError`.
  */
 export type SyncAppliedReceipt = true | Promise<void>
+
+declare const syncPublicationBrand: unique symbol
+
+/** Opaque identity for the live-query publication attached to a sync transaction. */
+export type SyncPublicationIdentity = { readonly [syncPublicationBrand]: true }
+
+export interface SyncBeginOptions {
+  snapshot?: boolean
+  /**
+   * A wrapping sync must forward this exact value with the same transaction,
+   * including across buffering or an asynchronous durable step.
+   */
+  publication?: SyncPublicationIdentity
+}
 
 /**
  * Releases the exact acquisition created for `options`.
@@ -456,15 +471,17 @@ export interface SyncConfig<
      * row, as `truncate({ markReady: false })` at its start does. A reload's
      * new run replaces the kept rows only with a snapshot or `truncate()`.
      */
-    begin: (options?: { snapshot?: boolean }) => void
+    begin: (options?: SyncBeginOptions) => void
     write: (message: ChangeMessageOrDeleteKeyMessage<T, TKey>) => void
     /**
      * Commit the active sync transaction in FIFO order. Core accepts it at
-     * once, and an accepted transaction always applies. Returns `true` when
-     * its writes are visible, or a receipt that resolves when they become
-     * visible. While an optimistic transaction is persisting, it becomes
-     * visible when that transaction settles, together with the drop of its
-     * optimistic state. A signal that is already aborted abandons the
+     * once. If preparation of required related state or index installation
+     * fails, the Collection crashes. A synchronous commit throws the original
+     * cause and a deferred applied receipt rejects with it. Returns `true`
+     * when its writes are visible, or a receipt that resolves when they
+     * become visible. A persisting optimistic transaction holds those
+     * writes until it settles and drops its optimistic state. A signal that
+     * is already aborted abandons the
      * transaction before acceptance, and the receipt rejects with an error
      * named `AbortError`. Aborting after acceptance has no effect.
      */
@@ -1307,6 +1324,8 @@ export interface SubscribeChangesOptions<
   truncateReplayPublication?: {
     /** `retired`: a reload retired the sync run, and no truncate came. */
     readonly start: (retired: boolean) => void
+    /** A new replay barrier that can join an already waiting window. */
+    readonly observeCompletion?: (completion: Promise<void>) => void
     readonly succeed: () => void
     /** The replay could not load every active demand again: its failures, in failure order. */
     readonly fail?: (errors: Array<Error>) => void

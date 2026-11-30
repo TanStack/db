@@ -17,7 +17,9 @@ import { createSourceRecord } from '../../utils/source-record.js'
 import { codedMessage, devBuild } from '../../error-message.js'
 import { collectSourceRefs } from '../ir.js'
 import { findProblems } from '../../collection/health-tree.js'
+import { getTruncateReplayDiscard } from '../../collection/subscription.js'
 import { isFailedStatus } from '../../live-query-primitives.js'
+import { whenSyncAccepted } from '../../sync-receipt.js'
 import { reducePublicKeys } from './public-key-reduction.js'
 import { CollectionSubscriber } from './collection-subscriber.js'
 import { getCollectionBuilder } from './collection-registry.js'
@@ -51,7 +53,9 @@ import type {
   KeyedStream,
   ResultStream,
   StringCollationConfig,
+  SyncAppliedReceipt,
   SyncConfig,
+  SyncPublicationIdentity,
   UtilsRecord,
 } from '../../types.js'
 import type { Context, GetResult } from '../builder/types.js'
@@ -102,6 +106,19 @@ type SyncMethods<TResult extends object> = Parameters<
   SyncConfig<TResult>[`sync`]
 >[0]
 
+type SourceRecoveryFailure = { error: unknown }
+type SourceRecoveryListener = (failure?: SourceRecoveryFailure) => void
+type SourceRecoveryWaiter = {
+  observe: (completion: Promise<void>) => void
+  reject: (error: unknown) => void
+}
+
+function createPausedGraphCompletion(): Deferred<void> {
+  const completion = createDeferred<void>()
+  void completion.promise.catch(() => {})
+  return completion
+}
+
 export class CollectionConfigBuilder<
   TContext extends Context,
   TResult extends object = GetResult<TContext>,
@@ -125,6 +142,15 @@ export class CollectionConfigBuilder<
   readonly queryCompareOptions: StringCollationConfig
 
   private isGraphRunning = false
+  private pauseGraphRequested = false
+  private readonly shouldPauseGraph = () => this.pauseGraphRequested
+  private pausedGraph:
+    | {
+        task?: ReturnType<typeof setTimeout>
+        completion: Deferred<void>
+        pendingApplications: number
+      }
+    | undefined
   private graphInputRevision = 0
 
   // Current sync run state (set when sync starts, cleared when it stops)
@@ -134,7 +160,7 @@ export class CollectionConfigBuilder<
   public currentSyncState: FullSyncState | undefined
 
   // Error state tracking
-  private fatalQueryError = false
+  private fatalQueryError: { error: unknown } | undefined
   private lastSubsetError: unknown | undefined
   // The query's own reload: its new run publishes nothing until its graph
   // result is complete (law 9), then commits that result as the snapshot
@@ -238,7 +264,7 @@ export class CollectionConfigBuilder<
     {
       generation: number
       settled: boolean
-      participant?: Deferred<void>
+      participant: Deferred<void>
     }
   >()
   private demandGeneration = 0
@@ -256,6 +282,14 @@ export class CollectionConfigBuilder<
   // resolves only once it settles, so an awaited call reflects the window
   // that won. A superseded call that fails still rejects with its own error.
   private latestWindowRequest: Promise<void> | undefined
+  // A deferred request supplies the inheritance base before it can start the
+  // physical window operation that updates currentWindow.
+  private deferredWindowRequest: WindowOptions | undefined
+  private readonly sourceRecoveryObservers = new Set<SourceRecoveryWaiter>()
+  private readonly sourceRecoveryListeners = new WeakMap<
+    Promise<void>,
+    Set<SourceRecoveryListener>
+  >()
   // Map of lexical source IDs to optimizable ORDER BY state
   optimizableOrderByCollections = createSourceRecord<OrderByOptimizationInfo>()
 
@@ -401,63 +435,52 @@ export class CollectionConfigBuilder<
     }
 
     validateLimit(options.limit)
+    if (this.fatalQueryError) return Promise.reject(this.fatalQueryError.error)
 
     // Keep caller-owned objects out of the long-lived query state. A caller may
     // reuse and mutate its options object after this operation settles.
     const baseWindow =
-      this.currentWindow ?? this.settledWindow ?? this.initialWindow
+      this.deferredWindowRequest ??
+      this.currentWindow ??
+      this.settledWindow ??
+      this.initialWindow
     const requestedWindow: WindowOptions = {
       offset: options.offset ?? baseWindow?.offset,
       limit: options.limit ?? baseWindow?.limit,
     }
     const request = ++this.windowRequestGeneration
+    const syncRun = this.syncRunGeneration
+    this.deferredWindowRequest = undefined
+    const failedRecovery = this.failedSourceRecovery()
+    if (failedRecovery) return (this.latestWindowRequest = failedRecovery)
     const sourceRecovery = this.pendingSourceRecovery()
-    if (sourceRecovery) {
-      const syncRuns = this.syncRuns()
+    if (sourceRecovery.length) {
+      this.deferredWindowRequest = requestedWindow
       const resume = async (): Promise<void> => {
-        // Wait for every replay that holds publication, including one a
-        // newer truncate starts meanwhile. A replay that a newer truncate or
-        // a retired demand discards rejects its completion with an
-        // AbortError, but it did not fail. Cleanup and a reload end the sync
-        // run the move waits in, and the move rejects with that error.
-        for (
-          let recovery: Promise<void> | undefined = sourceRecovery;
-          recovery;
-          recovery = this.pendingSourceRecovery()
-        ) {
-          try {
-            await recovery
-          } catch (error) {
-            if (
-              !(error instanceof LoadSubsetOperationAbortedError) ||
-              syncRuns !== this.syncRuns()
-            )
-              throw error
+        try {
+          const recovery = this.waitForSourceRecovery(sourceRecovery, syncRun)
+          await recovery.promise
+          recovery.finish()
+          if (syncRun !== this.syncRunGeneration)
+            throw new LoadSubsetOperationAbortedError()
+          if (this.fatalQueryError) throw this.fatalQueryError.error
+          // A newer call wins, even if this deferred one resumes after it.
+          if (request !== this.windowRequestGeneration) {
+            await this.latestWindowRequest
+            return
           }
+          // A failed replay rejects the call. Otherwise it applies the window.
+          const settlement = this.setWindow(requestedWindow)
+          // The resumed call settles on behalf of this one.
+          this.latestWindowRequest = deferred
+          if (settlement !== true) await settlement
+        } finally {
+          if (this.deferredWindowRequest === requestedWindow)
+            this.deferredWindowRequest = undefined
         }
-        // A newer call wins, even if this deferred one resumes after it.
-        if (request !== this.windowRequestGeneration) {
-          await this.latestWindowRequest
-          return
-        }
-        // A failed replay rejects the call. Otherwise it applies the window.
-        const settlement = this.setWindow(requestedWindow)
-        // The resumed call settles on behalf of this one.
-        this.latestWindowRequest = deferred
-        if (settlement !== true) await settlement
       }
       const deferred = resume()
       return (this.latestWindowRequest = deferred)
-    }
-    if (this.hasFailedSourceRecovery()) {
-      return (this.latestWindowRequest = Promise.reject(
-        this.lastSubsetError ??
-          new Error(
-            devBuild() && process.env.NODE_ENV !== `production`
-              ? `Source recovery failed`
-              : codedMessage(147),
-          ),
-      ))
     }
     const windowOperationGeneration = ++this.windowOperationGeneration
     const loadOperation =
@@ -512,9 +535,14 @@ export class CollectionConfigBuilder<
         if (windowOperationGeneration === this.windowOperationGeneration) {
           this.settledWindow = requestedWindow
         }
-        return request === this.windowRequestGeneration
-          ? undefined
-          : this.latestWindowRequest
+        // A completed move can follow a superseding request in this run only.
+        if (
+          syncRun === this.syncRunGeneration &&
+          request !== this.windowRequestGeneration
+        ) {
+          return this.latestWindowRequest
+        }
+        return undefined
       },
       (error) => {
         if (windowOperationGeneration === this.windowOperationGeneration) {
@@ -543,20 +571,18 @@ export class CollectionConfigBuilder<
     return this.lazySources.has(sourceId)
   }
 
-  beginDemand(planId: string, pending = false): number {
+  beginDemand(planId: string): number {
     const generation = ++this.demandGeneration
     const previous = this.activeDemands.get(planId)
-    const participant = pending ? createDeferred<void>() : undefined
-    if (participant) {
-      void participant.promise.catch(() => {})
-      this.trackSubsetLoadOperationPromise(participant.promise)
-    }
+    const participant = createDeferred<void>()
+    void participant.promise.catch(() => {})
+    this.trackSubsetLoadOperationPromise(participant.promise)
     this.activeDemands.set(planId, {
       generation,
       settled: false,
       participant,
     })
-    previous?.participant?.resolve()
+    previous?.participant.resolve()
     return generation
   }
 
@@ -620,7 +646,9 @@ export class CollectionConfigBuilder<
             this.subscriptions[source.sourceId]?.hasPendingTruncateReplacement,
         )
       )
-        subscription.failReplacement(normalized)
+        subscription.failReplacement(normalized, () =>
+          this.rejectPausedGraphWaiters(normalized),
+        )
       this.maybeRunGraphFn?.()
       return
     }
@@ -747,8 +775,19 @@ export class CollectionConfigBuilder<
    * fails the query.
    */
   failReplay(sourceId: string, errors: Array<Error>): void {
+    this.rejectPausedGraphWaiters(errors[0])
     if (this.reportFailedRequest(`replay:${sourceId}`, errors)) return
     this.failQuery(errors[0]!.message, errors[0])
+  }
+
+  private rejectPausedGraphWaiters(error: unknown): void {
+    // Reject existing graph waiters. Keep the task and applied receipts;
+    // future requests read the replay verdict from its owning subscription.
+    const paused = this.pausedGraph
+    if (paused) {
+      paused.completion.reject(error)
+      paused.completion = createPausedGraphCompletion()
+    }
   }
 
   // After the first ready, a failed load is a request error on this query's
@@ -763,16 +802,6 @@ export class CollectionConfigBuilder<
   /** A request settled later, or the query no longer needs its data. */
   clearFailedRequest(key: string): void {
     this.liveQueryCollection?._lifecycle.clearRequestError(key)
-  }
-
-  /** This query's sync run and its sources' sync runs. */
-  private syncRuns(): string {
-    return [
-      this.syncRunGeneration,
-      ...this.collectionSources.map(({ collection }) =>
-        collection._sync.getSyncRunGeneration(),
-      ),
-    ].join()
   }
 
   /** Replays of other subscriptions to a source's collection that still load. */
@@ -799,21 +828,102 @@ export class CollectionConfigBuilder<
     )
   }
 
-  private pendingSourceRecovery(): Promise<void> | undefined {
+  private pendingSourceRecovery(): Array<Promise<void>> {
     const pending = Object.values(this.subscriptions).flatMap((subscription) =>
       subscription.pendingTruncateReplacement
         ? [subscription.pendingTruncateReplacement]
         : [],
     )
-    return pending.length > 0
-      ? Promise.all(pending).then(() => undefined)
-      : undefined
+    if (this.pausedGraph) pending.push(this.pausedGraph.completion.promise)
+    return pending
   }
 
-  private hasFailedSourceRecovery(): boolean {
-    return Object.values(this.subscriptions).some(
-      (subscription) => subscription.hasFailedTruncateReplacement,
+  private listenersForSourceRecovery(
+    completion: Promise<void>,
+  ): Set<SourceRecoveryListener> {
+    const existing = this.sourceRecoveryListeners.get(completion)
+    if (existing) return existing
+
+    // Native Promise reactions cannot be detached. Register one per replay
+    // and hold only the listeners of windows still waiting for its verdict.
+    const listeners = new Set<SourceRecoveryListener>()
+    this.sourceRecoveryListeners.set(completion, listeners)
+    const settle = (failure?: SourceRecoveryFailure) => {
+      this.sourceRecoveryListeners.delete(completion)
+      for (const notify of listeners) notify(failure)
+    }
+    void completion.then(
+      () => settle(),
+      (error: unknown) => settle({ error }),
     )
+    return listeners
+  }
+
+  private waitForSourceRecovery(
+    initial: Array<Promise<void>>,
+    syncRun: number,
+  ) {
+    const result = createDeferred<void>()
+    const pending = new Map<Promise<void>, SourceRecoveryListener>()
+    let failure: SourceRecoveryFailure | undefined
+    const stop = () => {
+      this.sourceRecoveryObservers.delete(waiter)
+      for (const [completion, listener] of pending)
+        this.sourceRecoveryListeners.get(completion)?.delete(listener)
+      pending.clear()
+    }
+    const waiter: SourceRecoveryWaiter = {
+      observe: (completion) => {
+        if (!result.isPending() || pending.has(completion)) return
+        const listener: SourceRecoveryListener = (outcome) => {
+          pending.delete(completion)
+          if (
+            outcome &&
+            (getTruncateReplayDiscard(completion) !== `same-run` ||
+              syncRun !== this.syncRunGeneration)
+          ) {
+            waiter.reject(outcome.error)
+          } else if (pending.size === 0) {
+            result.resolve()
+          }
+        }
+        pending.set(completion, listener)
+        this.listenersForSourceRecovery(completion).add(listener)
+      },
+      reject: (error) => {
+        failure = { error }
+        stop()
+        result.reject(error)
+      },
+    }
+    this.sourceRecoveryObservers.add(waiter)
+    for (const completion of initial) waiter.observe(completion)
+    return {
+      promise: result.promise,
+      finish: () => {
+        // A terminal failure can arrive after the final replay settled,
+        // before this window's Promise continuation gets control.
+        stop()
+        if (failure) throw failure.error
+      },
+    }
+  }
+
+  observeSourceRecovery(completion: Promise<void>): void {
+    for (const waiter of this.sourceRecoveryObservers)
+      waiter.observe(completion)
+  }
+
+  private rejectSourceRecoveryWaiters(error: unknown): void {
+    for (const waiter of this.sourceRecoveryObservers) waiter.reject(error)
+  }
+
+  private failedSourceRecovery(): Promise<void> | undefined {
+    for (const subscription of Object.values(this.subscriptions)) {
+      const failure = subscription.failedTruncateReplacement
+      if (failure) return failure
+    }
+    return undefined
   }
 
   getSyncRunGeneration(): number {
@@ -828,10 +938,51 @@ export class CollectionConfigBuilder<
     return this.graphInputRevision
   }
 
+  private pauseGraph(): void {
+    let paused = this.pausedGraph
+    if (!paused) {
+      const completion = createPausedGraphCompletion()
+      paused = this.pausedGraph = { completion, pendingApplications: 0 }
+      // Window operations can wait for publication without making the
+      // completion a participant in the publication barrier it awaits.
+      this.trackSubsetLoadOperationPromise(completion.promise)
+    }
+    paused.task = setTimeout(() => {
+      paused.task = undefined
+      this.scheduleGraphRun()
+    }, 0)
+  }
+
+  private trackRootApplication(receipt: SyncAppliedReceipt): void {
+    if (receipt === true) return
+    this.trackSubsetLoadOperationPromise(receipt)
+    const paused = this.pausedGraph
+    if (!paused) return
+    paused.pendingApplications++
+    void receipt.then(
+      () => {
+        if (this.pausedGraph !== paused) return
+        if (--paused.pendingApplications === 0) this.scheduleGraphRun()
+      },
+      (error: unknown) => {
+        if (this.pausedGraph === paused) this.finishPausedGraph(() => error)
+      },
+    )
+  }
+
+  private finishPausedGraph(failure?: () => unknown): void {
+    const paused = this.pausedGraph
+    if (!paused) return
+    this.pausedGraph = undefined
+    clearTimeout(paused.task)
+    if (failure) paused.completion.reject(failure())
+    else paused.completion.resolve()
+  }
+
   // Every graph turn checks ordered demand after D2 reaches a checkpoint.
   // The source loader owns the fixed-point latches that prevent repeat requests.
   maybeRunGraph() {
-    if (this.isGraphRunning) {
+    if (this.isGraphRunning || this.pausedGraph?.task !== undefined) {
       // no nested runs of the graph
       // which is possible if a loader synchronously sends more source rows
       return
@@ -847,9 +998,10 @@ export class CollectionConfigBuilder<
     }
 
     this.isGraphRunning = true
+    this.pauseGraphRequested = false
+    const syncRunGeneration = this.syncRunGeneration
 
     try {
-      const syncRunGeneration = this.syncRunGeneration
       const config = this.currentSyncConfig
       const { begin, commit } = config
       const syncState = this.currentSyncState
@@ -858,7 +1010,6 @@ export class CollectionConfigBuilder<
         this.currentSyncConfig === config &&
         this.currentSyncState === syncState
 
-      // Don't run if the live query is in an error state
       if (this.fatalQueryError) {
         return
       }
@@ -869,7 +1020,7 @@ export class CollectionConfigBuilder<
         while (syncState.graph.pendingWork() || !checkedLoaders) {
           if (syncState.graph.pendingWork()) {
             try {
-              syncState.graph.run()
+              syncState.graph.run(this.shouldPauseGraph)
             } catch (error) {
               // A first load that already failed in this run reported its
               // error.
@@ -886,7 +1037,13 @@ export class CollectionConfigBuilder<
               }
               throw error
             }
-            if (!isCurrentSyncRun()) return
+            if (!isCurrentSyncRun() || this.fatalQueryError) return
+            if (this.pauseGraphRequested) {
+              // Only a lazy-demand tap requests this pause. The tap forwards
+              // its input to a connected operator before D2 returns here.
+              this.pauseGraph()
+              return
+            }
           }
           // A synchronous loader can write while this graph run is active.
           // Process that input before publishing, even if this turn began empty.
@@ -915,7 +1072,20 @@ export class CollectionConfigBuilder<
         // 2. All source collections have had a chance to send their initial data
         // This prevents marking ready before data is processed (fixes isReady=true with empty data)
         this.updateLiveQueryStatus(config)
+        // An ordered failure belongs to its own operation. A later move
+        // can retry it once this graph turn has settled.
+        if (
+          isCurrentSyncRun() &&
+          this.pausedGraph?.pendingApplications === 0 &&
+          this.isResultComplete()
+        ) {
+          this.finishPausedGraph()
+        }
       }
+    } catch (error) {
+      if (syncRunGeneration === this.syncRunGeneration)
+        this.finishPausedGraph(() => error)
+      throw error
     } finally {
       this.isGraphRunning = false
     }
@@ -973,7 +1143,7 @@ export class CollectionConfigBuilder<
     this.liveQueryCollection = config.collection
     this.reloadSnapshotPending = config.collection._lifecycle.reloading
     // Reset error state from any previous sync run so a restarted sync can become ready again.
-    this.fatalQueryError = false
+    this.fatalQueryError = undefined
     this.lastSubsetError = undefined
     // Store config and syncState as instance properties for the duration of this sync run
     this.currentSyncConfig = config
@@ -983,6 +1153,16 @@ export class CollectionConfigBuilder<
       subscribedToAllCollections: false,
       unsubscribeCallbacks: new Set<() => void>(),
     }
+    syncState.unsubscribeCallbacks.add(
+      config.collection._lifecycle.onCrash((error) => {
+        this.enterErrorState(
+          devBuild() && process.env.NODE_ENV !== `production`
+            ? `Live query Collection crashed`
+            : codedMessage(212),
+          error,
+        )
+      }),
+    )
 
     let tornDown = false
     const teardown = () => {
@@ -990,6 +1170,7 @@ export class CollectionConfigBuilder<
       tornDown = true
       if (this.syncRunGeneration === syncRunGeneration) {
         this.syncRunGeneration++
+        this.sourceRecoveryObservers.clear()
       }
 
       // Release every source in one attempt; the first failure wins after the
@@ -1047,6 +1228,8 @@ export class CollectionConfigBuilder<
   private clearSyncRunState(): void {
     // Late window settlement belongs to the discarded graph, not its restart.
     this.windowOperationGeneration++
+    this.deferredWindowRequest = undefined
+    this.finishPausedGraph(() => new LoadSubsetOperationAbortedError())
     // Clear current sync run state
     this.currentSyncConfig = undefined
     this.currentSyncState = undefined
@@ -1063,7 +1246,7 @@ export class CollectionConfigBuilder<
       this.currentWindow = undefined
       this.settledWindow = this.initialWindow
     }
-    this.fatalQueryError = false
+    this.fatalQueryError = undefined
     this.reloadSnapshotPending = false
 
     // Reset caches so a fresh graph/pipeline is compiled on next start
@@ -1172,6 +1355,7 @@ export class CollectionConfigBuilder<
     // transaction, avoiding duplicate key errors when joins produce multiple outputs
     // for the same key (e.g., first output with null, then output with joined data).
     let pendingChanges: Map<unknown, Changes<TResult>> = new Map()
+    let rootOffer: { hasNewOutput: boolean } | undefined
 
     pipeline.pipe(
       output((data) => {
@@ -1210,13 +1394,22 @@ export class CollectionConfigBuilder<
     syncState.flushPendingChanges = () => {
       const hasParentChanges = pendingChanges.size > 0
       const hasChildChanges = bucketFacades?.hasPendingChanges() ?? false
+      if (rootOffer) {
+        rootOffer.hasNewOutput ||= hasParentChanges || hasChildChanges
+        bucketFacades?.publishHeldChildOnlyIfReady()
+        return
+      }
       // A reload's run holds its result until it is complete, then commits
       // it as a snapshot, also an empty one.
       const snapshot = this.reloadSnapshotPending
       if (snapshot && !this.isResultComplete()) return
       const writesRoot = hasParentChanges || snapshot
 
-      if (!writesRoot && !hasChildChanges) {
+      if (
+        !writesRoot &&
+        !hasChildChanges &&
+        !bucketFacades?.hasChildOnlyHold()
+      ) {
         return
       }
 
@@ -1251,11 +1444,25 @@ export class CollectionConfigBuilder<
         ReturnType<BucketFacadeAdapter[`flush`]> | undefined
       let rootPublication:
         ReturnType<Collection[`_deferPublication`]> | undefined
+      let withdrawOffer: (() => void) | undefined
+      const state = config.collection._state
+      const relatedFacades = facadeCompilations?.length
+        ? bucketFacades
+        : undefined
+      const generation = this.syncRunGeneration
+      if (
+        !writesRoot &&
+        relatedFacades?.handleChildOnlyHold(() =>
+          this.scheduleGraphRunIfSyncRunCurrent(generation),
+        )
+      )
+        return
       try {
-        facadePublication = bucketFacades?.flush()
-        rootPublication = writesRoot
-          ? config.collection._deferPublication()
-          : undefined
+        if (!writesRoot) facadePublication = bucketFacades?.flush()
+        rootPublication =
+          writesRoot && !relatedFacades
+            ? config.collection._deferPublication()
+            : undefined
         const changesToApply: Map<unknown, Changes<TResult>> = bucketFacades
           ? new Map(
               [...pendingChanges].map(([key, changes]) => {
@@ -1272,35 +1479,79 @@ export class CollectionConfigBuilder<
               }),
             )
           : pendingChanges
-        // New facades are not reachable until their root row is installed, so
-        // make them ready first. A facade failure then leaves the root intact,
-        // and the root commit is the final state change before publication.
         facadePublication?.prepare()
         if (writesRoot) {
-          begin(snapshot ? { snapshot } : undefined)
+          const layoutChanged = hasOrderOnlyMove(changesToApply)
+          let publication: SyncPublicationIdentity | undefined
+          if (relatedFacades) {
+            const offeredRoot = pendingChanges
+            const offeredFacades = relatedFacades.offerPendingChanges()
+            const offer = (rootOffer = { hasNewOutput: false })
+            pendingChanges = new Map()
+            const current = () =>
+              this.currentSyncState === syncState && rootOffer === offer
+            const finish = () => {
+              rootOffer = undefined
+              if (offer.hasNewOutput)
+                queueMicrotask(() =>
+                  this.scheduleGraphRunIfSyncRunCurrent(generation),
+                )
+            }
+            withdrawOffer = () => {
+              if (!current()) return
+              mergeRootChanges(offeredRoot, pendingChanges)
+              pendingChanges = offeredRoot
+              offeredFacades.restore()
+              finish()
+            }
+            publication = config.collection._sync.createPublicationIdentity({
+              layoutChanged,
+              stage: (deferred, resume, canApply) => {
+                const prepare = offeredFacades.stage(deferred, resume, canApply)
+                const accept = prepare.accept
+                return Object.assign(prepare, {
+                  accept: () => {
+                    accept()
+                    if (current()) {
+                      this.reloadSnapshotPending = false
+                      finish()
+                    }
+                  },
+                })
+              },
+            })
+          } else if (layoutChanged) {
+            publication = config.collection._sync.createPublicationIdentity({
+              layoutChanged,
+            })
+          }
+          begin(snapshot || publication ? { snapshot, publication } : undefined)
           let lookup: ((key: string | number) => boolean) | undefined
           const hasSyncedKey = (key: string | number) => {
             // A snapshot replaces every row, so no earlier row exists for
             // the batch it holds.
             if (snapshot) return false
-            lookup ??= config.collection._state.createSyncedKeyLookup()
+            lookup ??= state.createSyncedKeyLookup()
             return lookup(key)
           }
           changesToApply.forEach(
             this.applyChanges.bind(this, config, hasSyncedKey),
           )
-          if (hasOrderOnlyMove(changesToApply)) {
-            markLayoutChange(config.collection)
+          const receipt = commit()
+          if (rootOffer && withdrawOffer) {
+            const accepted = whenSyncAccepted(receipt)
+            if (accepted !== true) void accepted.catch(withdrawOffer)
           }
-          commit()
-          this.reloadSnapshotPending = false
+          this.trackRootApplication(receipt)
+          if (!relatedFacades) this.reloadSnapshotPending = false
         }
       } catch (error) {
         rootPublication?.discard()
         facadePublication?.rollback()
+        withdrawOffer?.()
         throw error
       }
-      pendingChanges = new Map()
+      if (!withdrawOffer) pendingChanges = new Map()
 
       let publicationError: unknown
       for (const publish of [
@@ -1497,8 +1748,9 @@ export class CollectionConfigBuilder<
    * request error after the first ready never reaches here.
    */
   private failQuery(message: string, error?: unknown) {
-    if (!this.enterErrorState(message)) return
-    this.liveQueryCollection?._lifecycle.fail(error ?? new Error(message))
+    const failure = error ?? new Error(message)
+    if (!this.enterErrorState(message, failure)) return
+    this.liveQueryCollection?._lifecycle.fail(failure)
   }
 
   /**
@@ -1506,14 +1758,18 @@ export class CollectionConfigBuilder<
    * or a contract violation such as a source cleaned up under this query.
    */
   private crashQuery(message: string, error?: unknown) {
-    this.enterErrorState(message)
-    this.liveQueryCollection?._lifecycle.crash(error ?? new Error(message))
+    const failure = error ?? new Error(message)
+    this.enterErrorState(message, failure)
+    this.liveQueryCollection?._lifecycle.crash(failure)
   }
 
   /** Returns false when the query already ended. */
-  private enterErrorState(message: string): boolean {
+  private enterErrorState(message: string, error: unknown): boolean {
     if (this.fatalQueryError) return false
-    this.fatalQueryError = true
+    this.fatalQueryError = { error }
+    this.rejectSourceRecoveryWaiters(error)
+    this.liveQueryCollection?._sync.rejectLoadSubsetOperations(() => error)
+    this.finishPausedGraph(() => error)
     console.error(
       devBuild() && process.env.NODE_ENV !== `production`
         ? `[Live Query Error] ${message}`
@@ -1625,8 +1881,22 @@ export class CollectionConfigBuilder<
 
       const lazyCallbacks = this.lazySourcesCallbacks[sourceId]
       if (lazyCallbacks) {
-        lazyCallbacks.setDemand = (plan, keys) =>
-          collectionSubscriber.setDemand(subscription, plan, keys)
+        lazyCallbacks.setDemand = (plan, keys) => {
+          // A replay-held graph may receive cached rows while starting new
+          // asynchronous demand. Re-entry can keep reading and releasing
+          // that same cache before its already queued answer can run.
+          const replaying =
+            this.isGraphRunning &&
+            Object.values(this.subscriptions).some(
+              (source) => source.hasPendingReloadReplay,
+            )
+          const pending = collectionSubscriber.setDemand(
+            subscription,
+            plan,
+            keys,
+          )
+          if (replaying && pending) this.pauseGraphRequested = true
+        }
         for (const plan of lazyCallbacks.plans ?? []) {
           // A window requested before start with a nonzero offset can drop
           // the rows a static filter names, so it gets no static demand.
@@ -1743,7 +2013,23 @@ function hasOrderOnlyMove<T>(
   return false
 }
 
-/** Mark the collection's next commit as layout-changing. */
-function markLayoutChange(collection: { _markLayoutChange: () => void }): void {
-  collection._markLayoutChange()
+/** Recover an unaccepted root offer ahead of graph output that followed it. */
+function mergeRootChanges<T>(
+  older: Map<unknown, Changes<T>>,
+  newer: Map<unknown, Changes<T>>,
+): void {
+  for (const [key, change] of newer) {
+    if (change.deletes > 0) {
+      accumulateChanges(older, [
+        [key, [change.previousValue, change.previousOrderByIndex]],
+        -change.deletes,
+      ])
+    }
+    if (change.inserts > 0) {
+      accumulateChanges(older, [
+        [key, [change.value, change.orderByIndex]],
+        change.inserts,
+      ])
+    }
+  }
 }

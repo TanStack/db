@@ -6,6 +6,7 @@ import type { ConvertedOwnerGroup } from './index.js'
 export const properties: ReadonlyArray<string> = [
   // db-ivm
   `ivm.temporal-group-key`,
+  `ivm.graph-drain-work`,
   `ivm.hash-identity-fixed`,
   `ivm.hash-identity-digest-collision`,
   `ivm.incrementalization-law-cells`,
@@ -31,8 +32,15 @@ export const properties: ReadonlyArray<string> = [
   `vue.use-live-query-publication`,
 ]
 
+export const generatedProperties = [`ivm.graph-pause`]
+
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   // db-ivm
+  [
+    `db-ivm/tests/d2-work-oracle.test.ts`,
+    `ivm`,
+    `graph-pause graph-drain-work`,
+  ],
   [
     `db-ivm/tests/temporal-group-key-oracle.test.ts`,
     `ivm`,

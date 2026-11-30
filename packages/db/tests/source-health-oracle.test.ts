@@ -5777,6 +5777,7 @@ function applyLazyStep(
 // The states the lazy grammar's later laws depend on (ORC-015). Only the
 // generated property records them.
 const lazyReachStates = [
+  `required lazy load fails before query readiness`,
   `reload during the first load`,
   `truncate while a reload is in flight`,
   `replay load fails`,
@@ -6221,6 +6222,13 @@ async function runLazyHistory(
       const treeBefore = query.health
       const factsBefore = JSON.stringify(project(treeBefore))
       const announcedBefore = announcements
+      const queryStatusBeforeStep = query.status
+      const firstLazyFailure =
+        step.kind === `settle-fail` &&
+        queryStatusBeforeStep === `loading` &&
+        children.status === `ready` &&
+        loads.length > 0 &&
+        !model.demand.replayActive
       // Only a demand change can leave every fact as it was; a reload, a
       // settled load, or a source call can change a fact and change it back.
       const demandOnly = step.kind === `parent` || step.kind === `unparent`
@@ -6252,8 +6260,34 @@ async function runLazyHistory(
           report()
         }
       } else if (step.kind === `settle-fail`) {
-        // Each failure has its own message, so two problems never look alike.
-        settle([...loads], false)
+        // The initial query owns its failed demand. A rejection for that
+        // provider error must reach the query, without escaping to the host.
+        if (firstLazyFailure) {
+          const serials = loads.map(({ serial }) => serial)
+          const runner = process
+            .listeners(`unhandledRejection`)
+            .find(
+              (listener) => listener.name === `vitestUnhandledRejectionHandler`,
+            )
+          const unhandled: Array<unknown> = []
+          const onUnhandled = (error: unknown, promise: Promise<unknown>) => {
+            if (serials.some((serial) => causes.get(serial) === error))
+              unhandled.push(error)
+            else runner?.(error, promise)
+          }
+          if (runner) process.off(`unhandledRejection`, runner)
+          process.on(`unhandledRejection`, onUnhandled)
+          try {
+            settle([...loads], false)
+            await flushPromises()
+          } finally {
+            process.off(`unhandledRejection`, onUnhandled)
+            if (runner) process.on(`unhandledRejection`, runner)
+          }
+          oracleAssertion(`first lazy failure has no unhandled rejection`, () =>
+            expect(unhandled).toEqual([]),
+          )
+        } else settle([...loads], false)
       } else if (step.kind.startsWith(`settle-`)) {
         const pick = step.kind.startsWith(`settle-first`)
           ? loads[0]
@@ -6346,6 +6380,8 @@ async function runLazyHistory(
       oracleAssertion(`runLazyHistory:6063`, () =>
         expect(query.status, `${label}: query status`).toBe(model.gate),
       )
+      if (firstLazyFailure && query.status === `error`)
+        reach?.reach(`required lazy load fails before query readiness`)
       watcher?.check(label)
       const { demand } = model
       if (watcher && demand.replayActive)
@@ -6486,11 +6522,11 @@ async function runLazyHistory(
 describe(`lazy join demand grammar`, () => {
   const key = fc.constantFrom<RowKey>(1, 2, 3)
   const step: fc.Arbitrary<LazyStep> = fc.oneof(
-    key.map((k): LazyStep => ({ kind: `parent`, key: k })),
-    key.map((k): LazyStep => ({ kind: `unparent`, key: k })),
-    key.map((k): LazyStep => ({ kind: `remote-delete`, key: k })),
-    fc
-      .constantFrom(
+    fc.record({ kind: fc.constant(`parent` as const), key }),
+    fc.record({ kind: fc.constant(`unparent` as const), key }),
+    fc.record({ kind: fc.constant(`remote-delete` as const), key }),
+    fc.record({
+      kind: fc.constantFrom(
         `settle-ok` as const,
         `settle-fail` as const,
         `settle-first-ok` as const,
@@ -6505,8 +6541,8 @@ describe(`lazy join demand grammar`, () => {
         `report` as const,
         `fail` as const,
         `crash` as const,
-      )
-      .map((kind): LazyStep => ({ kind })),
+      ),
+    }),
   )
   const named: Record<string, ReadonlyArray<LazyStep>> = {
     'a failed first load fails the query': [{ kind: `settle-fail` }],
@@ -7429,9 +7465,8 @@ describe(`lazy join demand grammar`, () => {
   ]
   // Each named history, fixed regression, and cleanup case replays through
   // the lazy driver and its independent demand model, as the generated
-  // property's histories do. The generated arbitrary maps its steps without
-  // an unmapper, so it cannot take these histories back; they register as
-  // one enumerated property.
+  // property's histories do. Their explicit options include legal controls
+  // outside the generated property's input domain.
   oracleProperty<LazyFixedHistory, Verdict>({
     id: `source-health.lazy-demand-fixed`,
     law: {
@@ -7443,6 +7478,8 @@ describe(`lazy join demand grammar`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/query/live/collection-subscriber.ts#CollectionSubscriber.setDemand`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.beginDemand`,
     ],
     histories: lazyFixedHistories,
     label: ({ name }) => name,
@@ -7624,6 +7661,7 @@ describe(`lazy join demand grammar`, () => {
   // does not name. The reach check fails for a declared state that these
   // examples do not enter.
   const lazyExamples = [
+    lazyExample(null, [{ kind: `settle-fail` }]),
     ...lazyReachPrefixes.map((prefix) => lazyExample(prefix, [])),
     // The provider deletes a row after a reload's run ended.
     lazyExample(failedReload, [{ kind: `remote-delete`, key: 1 }]),
@@ -7644,12 +7682,10 @@ describe(`lazy join demand grammar`, () => {
     ),
   ]
   const lazyArbitrary = fc.tuple(
-    fc
-      .tuple(
-        fc.option(fc.constantFrom(...lazyReachPrefixes), { freq: 4 }),
-        fc.array(step, { maxLength: 10 }),
-      )
-      .map(([prefix, rest]): LazySteps => ({ prefix, rest })),
+    fc.record({
+      prefix: fc.option(fc.constantFrom(...lazyReachPrefixes), { freq: 4 }),
+      rest: fc.array(step, { maxLength: 10 }),
+    }),
     lazyOptions,
   )
   type LazyHistory = [LazySteps, LazyOptions]
@@ -7711,12 +7747,34 @@ describe(`lazy join demand grammar`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/query/live/collection-subscriber.ts#CollectionSubscriber.setDemand`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.beginDemand`,
     ],
     histories: {
       arbitrary: lazyArbitrary,
       runs: 100,
       fixedSeeds: [],
       measured: lazyReachStates,
+      states: [`required lazy load fails before query readiness`],
+      constructed: [
+        {
+          name: `first required lazy load rejects`,
+          enters: [`required lazy load fails before query readiness`],
+          build: ([{ rest }, options]: LazyHistory): LazyHistory => [
+            {
+              prefix: null,
+              rest: [{ kind: `settle-fail` }, ...rest.slice(0, 9)],
+            },
+            {
+              ...options,
+              asyncChildReady: false,
+              generatedHoldChildReady: false,
+              withEffect: false,
+              deferredStart: undefined,
+            },
+          ],
+        },
+      ],
     },
     model: recordedAssertionJudgment,
     driver: (history, observe) =>

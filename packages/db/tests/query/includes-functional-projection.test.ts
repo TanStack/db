@@ -281,8 +281,14 @@ describe(`functional projection output compatibility`, () => {
         failureAt === `flush`
           ? vi
               .spyOn(BucketFacadeAdapter.prototype, `flush`)
-              .mockImplementation(function (this: BucketFacadeAdapter) {
-                const publication = originalFlush.call(this)
+              .mockImplementation(function (
+                this: BucketFacadeAdapter,
+                atomic?: true,
+              ) {
+                const publication = Reflect.apply(originalFlush, this, [
+                  atomic,
+                ]) as ReturnType<typeof originalFlush>
+                if (!publication) return publication
                 return {
                   ...publication,
                   prepare: () => {

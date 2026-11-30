@@ -105,7 +105,7 @@ const lifecycleOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/bucket-facade-rollback-oracle.property.test.ts`,
     `bucket-facade`,
-    `rollback-fixed`,
+    `rollback-fixed held-activity-retirement invalid-public-key cleanup-during-preparation`,
   ],
   [
     `db/tests/query/cold-join-reconciliation-oracle.test.ts`,
@@ -122,6 +122,8 @@ const otherProperties: ReadonlyArray<string> = [
   `pooled-live-query.publication-fixed`,
   `pooled-live-query.release-timing`,
   `ordered-source-loader.staged-window`,
+  `ordered-source-loader.joined-drain`,
+  `ordered-source-loader.synchronous-chain`,
   `mixed-index-order.public-order`,
   `mixed-index-order.on-demand-window`,
   `derived-publication.queued-batches`,
@@ -187,7 +189,7 @@ const otherOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/ordered-source-loader-oracle.test.ts`,
     `ordered-source-loader`,
-    `staged-window`,
+    `staged-window joined-drain synchronous-chain synchronous-truncate held-widening`,
   ],
   [
     `db/tests/query/mixed-index-order-oracle.test.ts`,
@@ -197,12 +199,12 @@ const otherOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/derived-delete-reconciliation-oracle.test.ts`,
     `derived-publication`,
-    `queued-batches`,
+    `queued-batches reentrant-membership`,
   ],
   [
     `db/tests/query/load-subset-replay-refinement-oracle.test.ts`,
     `replay`,
-    `ordered-window-regressions ordered-window-fixed`,
+    `ordered-window-regressions ordered-window-fixed active-window-verdict window-applied-root window-held-joined-demand retired-deferred-window captured-window-verdict`,
   ],
   [
     `db/tests/query/index-path-collision-oracle.test.ts`,
@@ -363,7 +365,27 @@ export const properties: ReadonlyArray<string> = [
   ...otherProperties,
 ]
 
+export const generatedProperties = [
+  `replay.indexed-source-replacement`,
+  `bucket-facade.held-activity-retirement`,
+  `bucket-facade.invalid-public-key`,
+  `bucket-facade.cleanup-during-preparation`,
+  `derived-publication.reentrant-membership`,
+  `ordered-source-loader.synchronous-truncate`,
+  `ordered-source-loader.held-widening`,
+  `replay.active-window-verdict`,
+  `replay.window-applied-root`,
+  `replay.window-held-joined-demand`,
+  `replay.retired-deferred-window`,
+  `replay.captured-window-verdict`,
+]
+
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
+  [
+    `db/tests/query/load-subset-replay-refinement-oracle.test.ts`,
+    `replay`,
+    `indexed-source-replacement`,
+  ],
   ...paginationOwners,
   ...orderedWorkOwners,
   ...lifecycleOwners,

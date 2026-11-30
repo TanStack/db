@@ -2,6 +2,7 @@ import { describe, expect } from 'vitest'
 import { oracleProperty } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
@@ -15,6 +16,8 @@ import type { AdapterState } from './includes-space-helpers.js'
  * facade to each active bucket and releases retired buckets. Its space law
  * bounds retained facades by reachable relationships. A facade must not be
  * created per leaf or retained for a retired bucket at initial publication.
+ * A legal nested query reaches its initial publication, including when it
+ * creates the first facade for an include edge.
  *
  * The default fixture has two branches per root, five twigs per branch, and
  * ten leaves per twig. Facades exist for the root-to-branch, branch-to-twig, and
@@ -43,7 +46,9 @@ function expectedFacadeCount(rootCount: number): number {
 // constructed and retained facade with the reachable-bucket count above.
 async function judgeReachableFacades(rootCount: number): Promise<void> {
   await withSpaceFixture(rootCount, async (fixture, entries) => {
-    await fixture.live.preload()
+    await oracleAssertion(`initial nested facade publication`, () =>
+      expect(fixture.live.preload()).resolves.toBeUndefined(),
+    )
 
     const adapters = new Set(entries.mock.contexts as Array<AdapterState>)
     const created = new Set(

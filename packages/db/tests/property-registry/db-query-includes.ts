@@ -105,6 +105,13 @@ export const properties: ReadonlyArray<string> = [
   `includes.scoped-alpha-fixed`,
 ]
 
+export const generatedProperties = [
+  `bucket-facade.point-rollback-work`,
+  `includes-collection.held-root-publication`,
+  `includes-collection.accepted-application-window`,
+  `includes-collection.facade-queue-publication`,
+]
+
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/includes-space-oracle.test.ts`,
@@ -179,7 +186,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/includes-collection-oracle.property.test.ts`,
     `includes-collection`,
-    `retired-held-facade delete-facade-identity facade-application-failure facade-root-publication shared-facade-retirement held-truncate-reorder fixed-relationship exhaustive-two-step checkpoint-failure held-ordered-repair root-event-observation rollback-retained-child`,
+    `retired-held-facade delete-facade-identity facade-application-failure facade-root-publication held-root-publication accepted-application-window facade-queue-publication shared-facade-retirement held-truncate-reorder fixed-relationship exhaustive-two-step checkpoint-failure held-ordered-repair root-event-observation rollback-retained-child`,
   ],
   [
     `db/tests/query/includes-alias-shadowing-oracle.test.ts`,

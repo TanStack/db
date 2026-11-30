@@ -53,6 +53,11 @@ export const properties: ReadonlyArray<string> = [
   `offline.connectivity-replay`,
 ]
 
+export const generatedProperties = [
+  `query-db.queued-answer-progress`,
+  `query-db.queued-answer-replay-verdict`,
+]
+
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   // query-db-collection (refetch)
   [
@@ -85,6 +90,11 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
     `query-db-collection/tests/cursor-pagination-oracle.no-peek.integration.test.ts`,
     `cursor-pagination`,
     `no-peek-bridge`,
+  ],
+  [
+    `query-db-collection/tests/queued-answer-progress-oracle.test.ts`,
+    `query-db`,
+    `queued-answer-progress queued-answer-replay-verdict`,
   ],
   [
     `query-db-collection/tests/includes-work-counter-oracle.test.ts`,

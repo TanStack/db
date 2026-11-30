@@ -957,7 +957,11 @@ export class OrderedSourceLoader {
         !this.pending &&
         this.graphHasProcessedInput(graphInputRevision)
       ) {
+        const continuation = this.stagedContinuation
         this.consumeStagedContinuation()
+        // Staged again to wait for joined work: that work's settlement
+        // resumes it, and nothing here can change until then.
+        if (this.stagedContinuation === continuation) break
       }
     } finally {
       this.drainingNoInputContinuations = false
@@ -1096,9 +1100,9 @@ export class OrderedSourceLoader {
     this.graphCheckedDuringRequest = undefined
     let observing = false
     const graphInputRevision = this.getGraphInputRevision?.()
-    // A request belongs to the ordering epoch it is issued in. Its own
-    // synchronous delivery can invalidate ordering before it returns; it
-    // still proves no coverage for the newer epoch.
+    // Synchronous delivery can reset the cursor or invalidate ordering before
+    // the request returns. Its result belongs to the generations at issue.
+    const issuedOrderedLoadGeneration = this.orderedLoadGeneration
     const issuedOrderingGeneration = this.orderingInvalidationGeneration
     try {
       try {
@@ -1137,7 +1141,7 @@ export class OrderedSourceLoader {
           ? this.work.epoch
           : undefined
       const stamp: RequestStamp = {
-        orderedLoadGeneration: this.orderedLoadGeneration,
+        orderedLoadGeneration: issuedOrderedLoadGeneration,
         authorityGeneration: this.authorityGeneration,
         orderingInvalidationGeneration: issuedOrderingGeneration,
         role: isFullSource
