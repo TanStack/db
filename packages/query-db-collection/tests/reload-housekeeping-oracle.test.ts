@@ -823,3 +823,141 @@ oracleProperty({
     return pass
   },
 })
+
+/**
+ * A rejected startup retention scan leaves the run without a usable baseline.
+ * An active run reports that failure before readiness or a provider request.
+ * If cleanup already retired the run, the late rejection changes nothing.
+ */
+const startupScanRefusals = (['fake', 'sqlite'] as const).flatMap((storage) =>
+  (['eager', 'on-demand'] as const).flatMap((mode) =>
+    [false, true].map((retired) => ({ storage, mode, retired })),
+  ),
+)
+const startupScanRefusalState = (
+  history: (typeof startupScanRefusals)[number],
+) =>
+  `${history.storage} ${history.mode} ${history.retired ? 'retired' : 'active'}`
+
+oracleProperty({
+  id: 'query-db.retention.startup-scan-refusal',
+  law: {
+    statement:
+      'A startup retention scan refusal fails the active run with its original cause. A late refusal cannot affect a retired run.',
+    authority:
+      'Collection initial readiness and sync-run ownership in the live-query architecture.',
+    limits:
+      'One expired entry, one source, no observer before the scan. Memory and Node SQLite storage with an injected scan refusal.',
+  },
+  owns: ['src/query-sync.ts#startQuerySync'],
+  histories: {
+    enumerated: startupScanRefusals,
+    states: startupScanRefusals.map(startupScanRefusalState),
+  },
+  model: ({ retired }) => ({
+    status: retired ? 'cleaned-up' : 'error',
+    reports: retired ? [] : ['original'],
+    calls: 0,
+  }),
+  async driver(history, observe) {
+    const { storage: kind, mode, retired } = history
+    const { persistedCollectionOptions } =
+      await import('../../db-sqlite-persistence-core/src/index.js')
+    const id = 'startup-scan-refusal'
+    const storage = createStorage(kind, [], id)
+    const scanStarted = createDeferred<void>()
+    const releaseScan = createDeferred<void>()
+    const refusal = new Error('retention scan refused')
+    const queryClient = new QueryClient()
+    const queryFn = vi.fn(async () => [{ id: 'row', value: 1 }])
+    const queryKey = [id]
+    const queryHash = hashKey(queryKey)
+    // The source receives the same retained metadata in eager and scoped
+    // storage. The scan still reads through the actual persistence host.
+    const retained = createInMemorySyncMetadataApi({
+      collectionMetadata: new Map([
+        [
+          `queryCollection:gc:${queryHash}`,
+          { queryHash, mode: 'ttl', expiresAt: Date.now() - 60_000 },
+        ],
+      ]),
+    })
+    const options = queryCollectionOptions({
+      id,
+      queryClient,
+      queryFn,
+      queryKey,
+      syncMode: mode,
+      getKey: ({ id: key }) => key,
+    })
+    const reports: Array<string> = []
+    const collection = createCollection(
+      persistedCollectionOptions({
+        ...options,
+        persistence: storage.persistence,
+        sync: {
+          ...options.sync,
+          sync(params) {
+            const metadata = params.metadata!
+            const persistence = metadata.persistence!
+            return options.sync.sync({
+              ...params,
+              fail(error) {
+                reports.push(error === refusal ? 'original' : 'different')
+                params.fail(error)
+              },
+              metadata: {
+                ...metadata,
+                collection: retained.api.collection,
+                persistence: {
+                  ...persistence,
+                  async scanPersistedRows() {
+                    await persistence.scanPersistedRows()
+                    scanStarted.resolve()
+                    await releaseScan.promise
+                    throw refusal
+                  },
+                },
+              },
+            })
+          },
+        },
+      }),
+    )
+    try {
+      collection.startSyncImmediate()
+      if (mode === 'on-demand') {
+        void Promise.resolve(collection._sync.loadSubset({})).catch(() => {})
+      }
+      await scanStarted.promise
+      const cleanup = retired ? collection.cleanup() : undefined
+      releaseScan.resolve()
+      await cleanup
+      await flushPromises()
+      observe('reach', startupScanRefusalState(history))
+      observe('outcome', {
+        status: collection.status,
+        reports,
+        calls: queryFn.mock.calls.length,
+      })
+    } finally {
+      releaseScan.resolve()
+      try {
+        await collection.cleanup()
+      } finally {
+        queryClient.clear()
+        await storage.close()
+      }
+    }
+  },
+  check(_history, trace, expected) {
+    return (
+      differs(
+        'outcome',
+        'startup retention scan refusal',
+        trace.find(({ checkpoint }) => checkpoint === 'outcome')?.value,
+        expected,
+      ) ?? pass
+    )
+  },
+})

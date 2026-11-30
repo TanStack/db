@@ -972,6 +972,7 @@ const staticOracleProperties = [
   `collection-index.runtime-metadata`,
   `ordered-runtime.startup`,
   `query-db.retention.startup-expiry-race`,
+  `query-db.retention.startup-scan-refusal`,
   `subquery.public-parent-routing`,
   `subquery.include-payload-projection`,
   `indexeddb.settled-history`,

@@ -1214,9 +1214,16 @@ const startupRetirementStates = [
 
 const distinctPartialRelease = `partial release of distinct requests`
 const distinctTailRelease = `release of a later distinct request`
+const startupSignalAbort = `signal abort before observer admission`
+const abortsStartupSignal = (history: StartupRetirementHistory) =>
+  history.bySignal && !history.sharedOptions && history.retirement !== `cleanup`
 
 function observesDistinctRelease(history: StartupRetirementHistory) {
-  return !history.sharedOptions && history.retirement === `partial release`
+  return (
+    !history.bySignal &&
+    !history.sharedOptions &&
+    history.retirement === `partial release`
+  )
 }
 
 const startupRetirementHistory = fc.record({
@@ -1224,6 +1231,7 @@ const startupRetirementHistory = fc.record({
   sharedOptions: fc.boolean(),
   keepOne: fc.boolean(),
   releaseTail: fc.boolean(),
+  bySignal: fc.boolean(),
   retirement: fc.constantFrom(...startupRetirementStates),
 })
 
@@ -1250,7 +1258,7 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
   law: {
     statement: `An acquisition released during startup retention maintenance rejects with AbortError and cannot start provider work. Cleanup releases all pending acquisitions. Surviving acquisitions of the same demand share one fetch.`,
     authority: `Collection subscription lifecycle acquisition cancellation and the Query DB ownership lifecycle startup retention and per-call ownership contracts.`,
-    limits: `A warm Query DB module, one on-demand Collection, until-revalidated metadata, identical semantic demands, and a controlled provider.`,
+    limits: `A warm Query DB module, one on-demand Collection, until-revalidated metadata, equivalent demands, and release or signal cancellation before observer admission.`,
   },
   owns: [`src/query.ts#queryCollectionOptions`],
   histories: {
@@ -1261,20 +1269,38 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
       ...startupRetirementStates,
       distinctPartialRelease,
       distinctTailRelease,
+      startupSignalAbort,
     ],
     constructed: [
+      ...([`full release`, `partial release`] as const).map((retirement) => ({
+        name: `${retirement} by signal`,
+        enters: [retirement, startupSignalAbort],
+        build: (history: StartupRetirementHistory) =>
+          rememberStartupConstruction(
+            { ...history, bySignal: true, sharedOptions: false, retirement },
+            [retirement, startupSignalAbort],
+          ),
+      })),
       ...startupRetirementStates.map((retirement) => ({
         name: retirement,
         enters: [retirement],
         build: (history: StartupRetirementHistory) =>
-          rememberStartupConstruction({ ...history, retirement }, [retirement]),
+          rememberStartupConstruction(
+            { ...history, bySignal: false, retirement },
+            [retirement],
+          ),
       })),
       {
         name: distinctPartialRelease,
         enters: [`partial release`, distinctPartialRelease],
         build: (history) =>
           rememberStartupConstruction(
-            { ...history, sharedOptions: false, retirement: `partial release` },
+            {
+              ...history,
+              bySignal: false,
+              sharedOptions: false,
+              retirement: `partial release`,
+            },
             [`partial release`, distinctPartialRelease],
           ),
       },
@@ -1290,6 +1316,7 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
             {
               ...history,
               sharedOptions: false,
+              bySignal: false,
               retirement: `partial release`,
               releaseTail: true,
             },
@@ -1316,6 +1343,9 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
               ? [{ checkpoint: `reach`, value: distinctTailRelease }]
               : []),
           ]
+        : []),
+      ...(abortsStartupSignal(history)
+        ? [{ checkpoint: `reach`, value: startupSignalAbort }]
         : []),
       {
         checkpoint: `settlement`,
@@ -1355,8 +1385,12 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
           mode: `until-revalidated`,
         }),
     })
-    const requests = Array.from({ length: history.requests }, () =>
-      history.sharedOptions ? subset : { ...subset },
+    const controllers = Array.from(
+      { length: history.requests },
+      () => new AbortController(),
+    )
+    const requests = controllers.map(({ signal }) =>
+      history.sharedOptions ? subset : { ...subset, signal },
     )
     const settlements = Promise.allSettled(
       requests.map((request) => collection._sync.loadSubset(request)),
@@ -1374,8 +1408,11 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
             : 1
       for (const request of history.releaseTail
         ? requests.slice(-retired)
-        : requests.slice(0, retired))
-        collection._sync.unloadSubset(request)
+        : requests.slice(0, retired)) {
+        if (abortsStartupSignal(history))
+          controllers[requests.indexOf(request)]!.abort()
+        else collection._sync.unloadSubset(request)
+      }
       record(
         `reach`,
         retired === requests.length ? `full release` : `partial release`,
@@ -1385,6 +1422,11 @@ oracleProperty<StartupRetirementHistory, Array<Observation>>({
       record(`reach`, distinctPartialRelease)
       if (history.releaseTail) record(`reach`, distinctTailRelease)
     }
+    if (
+      abortsStartupSignal(history) &&
+      controllers.some(({ signal }) => signal.aborted)
+    )
+      record(`reach`, startupSignalAbort)
     const outcomes = await settlements
     record(`settlement`, {
       fulfilled: outcomes.filter(({ status }) => status === `fulfilled`).length,

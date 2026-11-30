@@ -1796,7 +1796,8 @@ function startupRefetchModel(history: StartupRefetchHistory) {
         }
       : mode === 'cleanup'
         ? {
-            outcome: 'AbortError',
+            outcome: throwOnError ? 'AbortError' : 'fulfilled',
+            ...(!throwOnError && { fetched: [{ id: 'first', value: 1 }] }),
             ids: [],
             beforeRuntime: !duringMaintenance,
             ...(duringMaintenance ? { beforeMaintenance: true } : {}),
@@ -1964,14 +1965,19 @@ async function driveStartupRefetch(
         : {}),
     })
     return call.then(
-      ([result]) =>
-        atSettlement(
+      ([result]) => ({
+        ...atSettlement(
           result?.isError
             ? 'error result'
             : result?.isSuccess
               ? 'fulfilled'
               : 'missing result',
         ),
+        ...(mode === 'cleanup' &&
+          !throwOnError && {
+            fetched: result?.data,
+          }),
+      }),
       (error: unknown) =>
         atSettlement(
           error === selectError
@@ -2136,7 +2142,7 @@ const startupRefetchHistories = (['fake', 'sqlite'] as const).flatMap(
   (storage) =>
     startupRefetchModes.flatMap((mode): Array<StartupRefetchHistory> => [
       { mode, storage, throwOnError: true },
-      ...(mode === 'select refusal'
+      ...(mode === 'select refusal' || mode === 'cleanup'
         ? [{ mode, storage, throwOnError: false }]
         : []),
     ]),

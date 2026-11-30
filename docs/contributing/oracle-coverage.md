@@ -9692,3 +9692,31 @@ healthy module delivery that takes longer than the former 50 ms deadline.
 The deadline reported a failed recovery in all five delayed histories.
 Awaiting preload preserves the original failure and retirement comparisons
 and lets all five delayed recoveries publish.
+
+### Retention startup cancellation and scan refusal
+
+- **Law.** A subset whose signal aborts before observer admission starts no
+  provider work of its own. A run whose required retention scan fails reports
+  the original error before readiness. Cleanup retires the run's authority to
+  report a later failure. These laws follow the live-query architecture's
+  source cancellation and initial readiness contracts.
+- **Reach.** The warm startup retirement grammar aborts every request or a
+  subset of equivalent requests, with distinct signals and surviving peers.
+  The scan refusal oracle crosses eager and on-demand startup, active and
+  retired runs, and memory and Node SQLite. It injects the expiry metadata at
+  the sync boundary and reads through the storage host before refusing.
+- **RED and GREEN.** On `3cf77708f` the aborted demand can pass observer
+  admission, and all four active scan-refusal histories stay loading. The
+  on-demand scan also produces unhandled rejections. The repaired receivers
+  reject the aborted demands, report the original scan failure once in
+  active runs, and let the retired cases finish without a late report.
+  Restoring the prior startup handoff reproduces both failures.
+- **Limits.** One held retention scan before the first Query observer,
+  one Collection and a controlled provider. The startup retirement
+  comparison covers settlement after maintenance. The cold import owner
+  separately covers settlement while module delivery stays held.
+
+The cold refetch owner also compares retired runs with `throwOnError` true
+and false. The default returns the completed Query result while the retired
+Collection publishes no rows. This follows *Explicit Refetch Inside a
+Handler* in the Query Collection guide.

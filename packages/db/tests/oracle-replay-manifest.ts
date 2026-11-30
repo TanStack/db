@@ -1909,7 +1909,7 @@ const ownerGroups: ReadonlyArray<
   [
     `query-db-collection/tests/reload-housekeeping-oracle.test.ts`,
     `query-db.retention`,
-    `startup-expiry-race`,
+    `startup-expiry-race startup-scan-refusal`,
   ],
   [
     `db/tests/query/ordered-runtime-startup-oracle.test.ts`,
@@ -2480,6 +2480,7 @@ const enumeratedProperties = new Set([
   `query-db.ownership.sync-start-refusal`,
   `ordered-runtime.startup`,
   `query-db.retention.startup-expiry-race`,
+  `query-db.retention.startup-scan-refusal`,
   `subquery.public-parent-routing`,
   `subquery.include-payload-projection`,
   `collection-index.runtime-metadata`,

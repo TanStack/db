@@ -684,20 +684,14 @@ export function startQuerySync(
     advancedRuntime &&
     (hasExpiredStartupRetention || (isOnDemand && hasStartupRetention))
   startupRetentionSettled = !waitForStartup
-  const initializeStartup = async (loaded: NonNullable<typeof ext>) => {
-    try {
-      if (hasStartupRetention) {
-        const maintenance = loaded.runMaintenance(() =>
-          loaded.consumeStartupRetention(),
-        )
-        if (waitForStartup) await maintenance
-      }
-    } finally {
-      startupRetentionSettled = true
-    }
-  }
   const startupRetentionMaintenancePromise =
-    advancedRuntime && ext ? initializeStartup(ext) : Promise.resolve()
+    advancedRuntime && hasStartupRetention && ext
+      ? ext
+          .runMaintenance(() => ext!.consumeStartupRetention())
+          .then(() => {
+            startupRetentionSettled = true
+          })
+      : Promise.resolve()
 
   const cancelPersistedRetentionExpiry = (hashedQueryKey: string) => {
     ext?.cancelExpiry(hashedQueryKey)
@@ -858,6 +852,7 @@ export function startQuerySync(
       return createQueryObserver(key, hashKey(key), opts)
     }
     if (!startupRetentionSettled) {
+      if (runFailed) return startupRetentionMaintenancePromise
       // Immutable request data may be reused; ownership belongs to each call.
       const acquisition = {}
       const pending = pendingStartupLoads.get(opts) ?? new Set<object>()
@@ -868,6 +863,7 @@ export function startQuerySync(
           throw new LoadSubsetOperationAbortedError()
         }
         if (pending.size === 0) pendingStartupLoads.delete(opts)
+        if (opts.signal?.aborted) throw new LoadSubsetOperationAbortedError()
         const resumed = createQueryFromOpts(opts)
         return resumed === true ? undefined : resumed
       })
@@ -2062,14 +2058,20 @@ export function startQuerySync(
       }
       void ready.then(clearStartup, clearStartup)
     }
-  } else {
-    if (startupRetentionSettled) {
-      readyRun()
-    } else {
-      // In on-demand mode, there is no initial query, but retained-placeholder
-      // maintenance still needs to finish before the collection is treated as ready.
-      void startupRetentionMaintenancePromise.then(readyRun)
-    }
+  } else if (startupRetentionSettled) {
+    readyRun()
+  }
+  if (advancedRuntime && hasStartupRetention) {
+    void startupRetentionMaintenancePromise.then(
+      () => {
+        if (isOnDemand) readyRun()
+      },
+      (error: unknown) => {
+        pendingStartupLoads.clear()
+        if (activeSyncSession[0] !== syncSession) return
+        if (!waitForStartup || !failBeforeReady(error)) reportError(error)
+      },
+    )
   }
 
   // Always subscribe when sync starts (this could be from preload(), startSync config, or first subscriber)
