@@ -1332,6 +1332,11 @@ type BufferedSyncTransaction<T extends object, TKey extends string | number> = {
 type StagedRow<T> = { present: boolean; value?: T; partial: boolean }
 
 type StoredRow<T, TKey> = { key: TKey; value: T; metadata?: unknown }
+type StorageReadTransaction<TKey> = {
+  preserveHydrationSeedKeys: ReadonlySet<TKey>
+  preserveHydrationMetadata?: Map<TKey, boolean>
+}
+
 type StoredRowEdit<T, TKey> = {
   row: StoredRow<T, TKey>
   writeRow: boolean
@@ -3815,30 +3820,34 @@ class PersistedCollectionRuntime<
   /**
    * Opens a storage read's transaction. Core keeps the status of each key it
    * lists, a seed's included, so a later seed can still replace a seed, and
-   * records adapter authority for every other write. Without a list, the
-   * read is adapter work. A `begin` that opened no transaction, as in a
-   * retired sync run, marks nothing.
+   * records adapter authority for every other write. A `begin` that
+   * opens no transaction, as in a retired sync run, marks nothing.
    */
   private beginStorageRead(
-    statuses: ReadonlyMap<TKey, `seed` | `kept`> | undefined,
+    controls: SyncControlFns<T, TKey>,
+    statuses: ReadonlyMap<TKey, `seed` | `kept`>,
     sourceTruncate = false,
-  ): void {
+  ): StorageReadTransaction<TKey> | undefined {
     const state = this.collection?._state
-    const queued = state?.pendingSyncedTransactions.length ?? 0
-    this.syncControls.begin?.()
+    if (!state || controls !== this.syncControls) return
+    const queued = state.pendingSyncedTransactions.length
+    controls.begin?.()
+    if (controls !== this.syncControls) return
     const pending =
-      state && state.pendingSyncedTransactions.length > queued
+      state.pendingSyncedTransactions.length > queued
         ? state.pendingSyncedTransactions.at(-1)
         : undefined
-    if (!pending || !statuses) return
-    pending.preserveHydrationSeedKeys = new Set(statuses.keys())
+    if (!pending) return
     pending.sourceTruncate = sourceTruncate
     for (const [key, status] of statuses)
-      if (status === `seed`) state!.hydrationSeedKeys.add(key)
+      if (status === `seed`) state.hydrationSeedKeys.add(key)
+    return Object.assign(pending, {
+      preserveHydrationSeedKeys: new Set(statuses.keys()),
+    })
   }
 
-  private writeStorageRow(value: T): void {
-    this.syncControls.write?.({
+  private writeStorageRow(value: T, controls: SyncControlFns<T, TKey>): void {
+    controls.write?.({
       type: `update`,
       value,
       [syncWriteNamesWholeRow]: true,
@@ -3847,27 +3856,31 @@ class PersistedCollectionRuntime<
 
   private applyStoredRow(
     edit: StoredRowEdit<T, TKey>,
+    controls: SyncControlFns<T, TKey>,
+    transaction: StorageReadTransaction<TKey>,
     unreadPeerMetadata?: Map<TKey, PersistedRowMetadataMutation<TKey>>,
   ): void {
+    if (controls !== this.syncControls) return
     const { row, writeRow, metadata } = edit
     // A row the read covers follows its own metadata decision.
     unreadPeerMetadata?.delete(row.key)
-    if (writeRow) this.writeStorageRow(row.value)
-    if (metadata === undefined) return
+    if (writeRow) this.writeStorageRow(row.value, controls)
+    // getKey can synchronously reload the Collection during write().
+    if (controls !== this.syncControls || metadata === undefined) return
     const { key } = row
     // A completed comparison settles the earlier unknown observation even
     // when the metadata agrees. Compare after any truncate in this read.
     if (this.peerWritesUnknown) this.keysKnownSincePeerWrites.set(key, `both`)
-    const rowMetadata = this.syncControls.metadata?.row
-    if (equalPersistedSnapshotValues(rowMetadata?.get(key), row.metadata))
+    const rowMetadata = controls.metadata?.row
+    if (
+      !rowMetadata ||
+      equalPersistedSnapshotValues(rowMetadata.get(key), row.metadata)
+    )
       return
-    if (metadata === `source`) {
-      const pending = this.collection?._state.pendingSyncedTransactions.at(-1)
-      if (pending?.preserveHydrationSeedKeys?.has(key))
-        (pending.preserveHydrationMetadata ??= new Map()).set(key, false)
-    }
-    if (row.metadata === undefined) rowMetadata?.delete(key)
-    else rowMetadata?.set(key, row.metadata)
+    if (metadata === `source` && transaction.preserveHydrationSeedKeys.has(key))
+      (transaction.preserveHydrationMetadata ??= new Map()).set(key, false)
+    if (row.metadata === undefined) rowMetadata.delete(key)
+    else rowMetadata.set(key, row.metadata)
   }
 
   private withInternalApply<TResult>(task: () => TResult): TResult {
@@ -4250,14 +4263,8 @@ class PersistedCollectionRuntime<
     unreadPeerMetadata?: Map<TKey, PersistedRowMetadataMutation<TKey>>,
   ): SyncAppliedReceipt {
     const state = this.collection?._state
-    if (
-      !state ||
-      !this.syncControls.begin ||
-      !this.syncControls.write ||
-      !this.syncControls.commit
-    ) {
-      return true
-    }
+    if (!state) return true
+    const controls = this.syncControls
 
     const validation = validationRows && {
       accepted: Array.from(state.acceptedSyncedEntries()),
@@ -4281,7 +4288,8 @@ class PersistedCollectionRuntime<
     return this.withInternalApply(() => {
       // A full durable snapshot validates already accepted keys, including
       // held rows. Only requested rows can admit previously unseen keys.
-      this.beginStorageRead(statuses)
+      const transaction = this.beginStorageRead(controls, statuses)
+      if (!transaction) return true
       if (validation) {
         for (const [key, currentValue] of validation.accepted) {
           if (this.holdsHydrationSeed(key)) continue
@@ -4289,16 +4297,20 @@ class PersistedCollectionRuntime<
           if (durable)
             this.applyStoredRow(
               this.resolveStoredRow(state, durable, currentValue, `subset`),
+              controls,
+              transaction,
               unreadPeerMetadata,
             )
-          else this.syncControls.write?.({ type: `delete`, key })
+          else controls.write?.({ type: `delete`, key })
         }
       }
-      for (const edit of edits) this.applyStoredRow(edit, unreadPeerMetadata)
+      for (const edit of edits)
+        this.applyStoredRow(edit, controls, transaction, unreadPeerMetadata)
+      if (controls !== this.syncControls) return true
       this.applyUnreadPeerMetadata(unreadPeerMetadata)
       if (collectionMetadata)
         this.applyCollectionMetadataSnapshot(collectionMetadata)
-      return this.syncControls.commit?.() ?? true
+      return controls.commit?.() ?? true
     })
   }
 
@@ -4373,14 +4385,8 @@ class PersistedCollectionRuntime<
     unreadPeerMetadata?: Map<TKey, PersistedRowMetadataMutation<TKey>>,
   ): SyncAppliedReceipt {
     const state = this.collection?._state
-    if (
-      !state ||
-      !this.syncControls.begin ||
-      !this.syncControls.write ||
-      !this.syncControls.commit
-    ) {
-      return true
-    }
+    if (!state) return true
+    const controls = this.syncControls
 
     // A seed accepted during a hold holds its row before it is public.
     const hydratedKeys = new Set(
@@ -4437,17 +4443,23 @@ class PersistedCollectionRuntime<
       // A reload's truncate replaces rows and keeps source authority and
       // metadata, including metadata without a row (D9/D11/D15/D16). A reset
       // truncates source authority too, except for the seeds this tab holds.
-      this.beginStorageRead(statuses, replayDemand)
-      if (truncate) this.syncControls.truncate?.()
-      for (const key of dropped)
-        this.syncControls.write?.({ type: `delete`, key })
+      const transaction = this.beginStorageRead(
+        controls,
+        statuses,
+        replayDemand,
+      )
+      if (!transaction) return true
+      if (truncate) controls.truncate?.()
+      for (const key of dropped) controls.write?.({ type: `delete`, key })
       for (const value of seedRows)
-        if (value !== undefined) this.writeStorageRow(value)
-      for (const edit of edits) this.applyStoredRow(edit, unreadPeerMetadata)
+        if (value !== undefined) this.writeStorageRow(value, controls)
+      for (const edit of edits)
+        this.applyStoredRow(edit, controls, transaction, unreadPeerMetadata)
+      if (controls !== this.syncControls) return true
       this.applyUnreadPeerMetadata(unreadPeerMetadata)
 
       this.applyCollectionMetadataSnapshot(collectionMetadata)
-      return this.syncControls.commit?.() ?? true
+      return controls.commit?.() ?? true
     })
   }
 

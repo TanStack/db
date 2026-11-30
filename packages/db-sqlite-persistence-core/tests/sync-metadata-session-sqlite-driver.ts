@@ -65,6 +65,7 @@ export class PersistedOperationFailed extends Error {}
 
 type RestartableRecoveryDriver = RecoveryDriver & {
   restartSource: () => Promise<void>
+  reloadSource: () => Promise<void>
   restoreDemand: (options?: LoadSubsetOptions) => Promise<void>
   retireDemand: () => void
   subscribeRows: (notify: () => void) => () => void
@@ -91,6 +92,7 @@ export async function createSQLiteDriver(
     preloadDemand?: boolean
     beforeMetadataTraceRead?: (scoped: boolean) => void
     beforeHydrationScope?: () => Promise<void>
+    afterHydrationScope?: (error?: unknown) => void
     beforePullSince?: () => void | Promise<void>
     beforeRowKeyLookup?: (row: Row) => void
     sourceCommitController?: () => AbortController | null
@@ -271,12 +273,21 @@ export async function createSQLiteDriver(
         return task(scoped)
       }),
     )
-  adapters[0]!.runInHydrationScope = options.beforeHydrationScope
-    ? async (task) => {
-        await options.beforeHydrationScope!()
-        return runHydrate(task)
-      }
-    : runHydrate
+  adapters[0]!.runInHydrationScope =
+    options.beforeHydrationScope || options.afterHydrationScope
+      ? async (task) => {
+          await options.beforeHydrationScope?.()
+          let failure: unknown
+          try {
+            return await runHydrate(task)
+          } catch (error) {
+            failure = error
+            throw error
+          } finally {
+            options.afterHydrationScope?.(failure)
+          }
+        }
+      : runHydrate
   const pendingEnsures = new Set<Promise<unknown>>()
   for (const coordinator of coordinators) {
     const request = coordinator.requestEnsureRemoteSubset.bind(coordinator)
@@ -556,6 +567,7 @@ export async function createSQLiteDriver(
       recorder.discard()
       await stopped
     },
+    reloadSource: () => collection.reload(),
     restartSource: async () => {
       await collection.cleanup()
       recorder.discard()

@@ -1118,6 +1118,7 @@ const peerMetadataDemands = [`active`, `retired`] as const
 type NamedMetadataReload = {
   demand: (typeof peerMetadataDemands)[number]
   changesRow: boolean
+  heldSeed: boolean
   edit: (typeof peerMetadataEdits)[number]
   value: number
 }
@@ -1125,32 +1126,39 @@ const namedMetadataReloadState = ({
   demand,
   changesRow,
   edit,
+  heldSeed,
 }: Omit<NamedMetadataReload, `value`>) =>
-  `${demand} / ${edit} / ${changesRow ? `with row reread` : `metadata alone`}`
+  `${demand} / ${edit} / ${changesRow ? `with row reread` : `metadata alone`}${heldSeed ? ` / held seed` : ``}`
 const namedMetadataReloadCases = peerMetadataDemands.flatMap((demand) =>
-  [false, true].flatMap((changesRow) =>
-    peerMetadataEdits.map((edit) => ({ demand, changesRow, edit })),
-  ),
+  peerMetadataEdits.flatMap((edit) => [
+    { demand, changesRow: false, edit, heldSeed: false },
+    { demand, changesRow: true, edit, heldSeed: false },
+    { demand, changesRow: true, edit, heldSeed: true },
+  ]),
 )
 oracleProperty<NamedMetadataReload, unknown>({
   id: `sync-metadata-session.sqlite-named-metadata-alongside-row-reload`,
   law: {
-    statement: `A named metadata write for an absent key reaches the receiving source, even when the same peer notice requires a reread of a different public row. Subscribers to that row see the metadata from the same peer write.`,
+    statement: `A named metadata write for an absent key or a held seed reaches the receiving source, even when the same notice requires a reread of a different row. Subscribers see the named metadata with the changed row. A later seed can supply unwritten row data while preserving named metadata.`,
     authority: `Sync metadata session decisions D11 (named writes) and D16 (run-only metadata), and the Collection subscription contract for one commit.`,
-    limits: `Node SQLite, one on-demand receiver with active or retired demand and one named set or clear of metadata for a key with no row.`,
+    limits: `Node SQLite, one on-demand receiver with active or retired demand and one named set or clear of metadata for an absent key or held hydration seed.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.invalidateFromCommittedTxUnsafe`,
     `src/persisted.ts#PersistedCollectionRuntime.applyUnreadPeerMetadata`,
     `src/persisted.ts#PersistedCollectionRuntime.applyNamedPeerMetadata`,
+    `src/persisted.ts#PersistedCollectionRuntime.replaceCollectionSnapshot`,
   ],
   histories: {
-    arbitrary: fc.record({
-      demand: fc.constantFrom(...peerMetadataDemands),
-      changesRow: fc.boolean(),
-      edit: fc.constantFrom(...peerMetadataEdits),
-      value: recoveryValueArbitrary,
-    }),
+    arbitrary: fc
+      .record({
+        demand: fc.constantFrom(...peerMetadataDemands),
+        changesRow: fc.boolean(),
+        heldSeed: fc.boolean(),
+        edit: fc.constantFrom(...peerMetadataEdits),
+        value: recoveryValueArbitrary,
+      })
+      .filter(({ heldSeed, changesRow }) => !heldSeed || changesRow),
     fixedSeeds: [2_220_056],
     runs: 8,
     states: namedMetadataReloadCases.map(namedMetadataReloadState),
@@ -1163,16 +1171,19 @@ oracleProperty<NamedMetadataReload, unknown>({
       }
     }),
   },
-  model: ({ changesRow, edit, value }) => {
+  model: ({ changesRow, edit, heldSeed, value }) => {
     const metadata = edit === `set` ? { peer: value } : absentMarker
     return {
       row: changesRow ? { ...cachedRow, v: { peer: value } } : cachedRow,
       metadata,
       subscriber: changesRow ? [metadata] : [],
+      afterLateSeed: heldSeed
+        ? { row: { id: 2, v: { later: value } }, metadata }
+        : undefined,
     }
   },
   driver: async (history, observe) => {
-    const { demand, changesRow, edit, value } = history
+    const { demand, changesRow, edit, heldSeed, value } = history
     const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
       recordRecoveryInputs: false,
     })
@@ -1187,12 +1198,16 @@ oracleProperty<NamedMetadataReload, unknown>({
           },
         ],
       })
-      await driver.writeThroughPeerCoordinator({
-        mutations: [],
-        rowMetadataMutations: [
-          { type: `set`, key: 2, value: { older: value } },
-        ],
-      })
+      if (heldSeed) {
+        driver.seed!(2, { id: 2, v: { first: value } }, { older: value })
+      } else {
+        await driver.writeThroughPeerCoordinator({
+          mutations: [],
+          rowMetadataMutations: [
+            { type: `set`, key: 2, value: { older: value } },
+          ],
+        })
+      }
       if (demand === `retired`) driver.retireDemand()
       const row = { ...cachedRow, v: { peer: value } }
       const subscriber: Array<unknown> = []
@@ -1211,10 +1226,19 @@ oracleProperty<NamedMetadataReload, unknown>({
         ],
       })
       const { base, rowMetadata } = driver.observe()
+      unsubscribe()
+      unsubscribe = undefined
+      let afterLateSeed: { row: unknown; metadata: unknown } | undefined
+      if (heldSeed) {
+        driver.seed!(2, { id: 2, v: { later: value } }, { later: value })
+        const later = driver.observe()
+        afterLateSeed = { row: later.base[2], metadata: later.rowMetadata[2] }
+      }
       observe(`received`, {
         row: base[1],
         metadata: rowMetadata[2],
         subscriber,
+        afterLateSeed,
       })
       observe(`route`, namedMetadataReloadState(history))
     } finally {
@@ -1239,4 +1263,165 @@ oracleProperty<NamedMetadataReload, unknown>({
     trace.flatMap(({ checkpoint, value }) =>
       checkpoint === `route` ? [value as string] : [],
     ),
+})
+
+// A source can reload its Collection while interpreting a row key. The
+// retiring SQLite read cannot use controls from the replacement sync run.
+const nativeReadRetirementActions = [`cleanup`, `reload`] as const
+const retiringNativeReads = [
+  `bounded demand`,
+  `peer read with demand`,
+  `peer read after demand retires`,
+] as const
+type NativeReadRetirement = {
+  action: (typeof nativeReadRetirementActions)[number]
+  read: (typeof retiringNativeReads)[number]
+  value: number
+}
+const nativeReadRetirementState = ({
+  action,
+  read,
+}: Omit<NativeReadRetirement, `value`>) =>
+  read === `bounded demand` ? action : read
+const nativeReadRetirementCuts = [
+  ...nativeReadRetirementActions.map((action) => ({
+    action,
+    read: `bounded demand` as const,
+  })),
+  { action: `reload` as const, read: `peer read with demand` as const },
+  {
+    action: `reload` as const,
+    read: `peer read after demand retires` as const,
+  },
+]
+const nativeReadRetirementLaw = `a retiring SQLite read leaves the replacement run usable`
+
+oracleProperty<NativeReadRetirement, unknown>({
+  id: `sync-metadata-session.sqlite-retirement-during-metadata-read`,
+  law: {
+    statement: `Cleanup or reload during a row-key callback retires the pending storage application. The old storage scope and the new sync run settle without a provider error.`,
+    authority: `Project glossary, cleanup and reload invalidate the old sync run.`,
+    limits: `One real Node SQLite on-demand Collection and a reentrant row-key callback during a bounded cache read or a peer reread carrying collection metadata.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.applyStoredRow`,
+    `src/persisted.ts#PersistedCollectionRuntime.applyRowsToCollection`,
+    `src/persisted.ts#PersistedCollectionRuntime.replaceCollectionSnapshot`,
+  ],
+  histories: {
+    arbitrary: fc
+      .record({
+        action: fc.constantFrom(...nativeReadRetirementActions),
+        read: fc.constantFrom(...retiringNativeReads),
+        value: recoveryValueArbitrary,
+      })
+      .filter(
+        ({ action, read }) => read === `bounded demand` || action === `reload`,
+      ),
+    fixedSeeds: [2_220_063],
+    runs: 8,
+    states: nativeReadRetirementCuts.map(nativeReadRetirementState),
+    constructed: nativeReadRetirementCuts.map((cut) => ({
+      name: nativeReadRetirementState(cut),
+      enters: [nativeReadRetirementState(cut)],
+      build: (history: NativeReadRetirement) => ({ ...history, ...cut }),
+    })),
+  },
+  model: () => ({ scope: `retired`, restart: `ready`, row: undefined }),
+  driver: async ({ action, read, value }, observe) => {
+    const scopeSettled = createEventGate()
+    let scope: string | undefined
+    let armed = false
+    let retirement: Promise<void> | undefined
+    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
+      preloadDemand: read !== `bounded demand`,
+      recordRecoveryInputs: false,
+      afterHydrationScope: (error) => {
+        if (!retirement || scope !== undefined) return
+        scope = error instanceof Error ? error.name : `retired`
+        scopeSettled.resolve()
+      },
+      beforeRowKeyLookup: (row) => {
+        if (!armed || row.id !== 1) return
+        armed = false
+        retirement =
+          action === `reload` ? driver.reloadSource() : driver.stopSource()
+        void retirement.catch(() => {})
+      },
+    })
+    const settled = (promise: Promise<void>, success: string) =>
+      promise.then(
+        () => success,
+        (error: unknown) => (error instanceof Error ? error.name : `rejected`),
+      )
+    try {
+      if (read === `bounded demand`) {
+        await driver.peer!(
+          1,
+          `reload`,
+          cachedRow,
+          { version: value },
+          false,
+          false,
+        )
+        armed = true
+        await driver.restoreDemand({ limit: 1 }).catch(() => {})
+      } else {
+        await driver.writeThroughPeerCoordinator({
+          mutations: [
+            { type: `insert`, key: 3, value: { id: 3, v: `stream position` } },
+          ],
+        })
+        if (read === `peer read after demand retires`) driver.retireDemand()
+        armed = true
+        await driver
+          .writeThroughPeerCoordinator({
+            mutations: [
+              {
+                type: `update`,
+                key: 1,
+                value: { id: 1, v: { version: value } },
+              },
+            ],
+            collectionMetadataMutations: [
+              {
+                type: `set`,
+                key: restoreMetadataKey,
+                value: { retired: value },
+              },
+            ],
+          })
+          .catch(() => {})
+      }
+      if (!retirement) throw new Error(`the storage read did not retire`)
+      await scopeSettled.promise
+      const restart = await settled(retirement, `ready`)
+      if (action === `cleanup`) await driver.restartSource()
+      observe(`native retirement`, nativeReadRetirementState({ action, read }))
+      observe(`native scope and reload`, {
+        scope,
+        restart,
+        row: read === `bounded demand` ? driver.restoredRow() : undefined,
+      })
+    } finally {
+      await driver.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `native retirement` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) => {
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `native scope and reload`,
+    )?.value
+    return isDeepStrictEqual(actual, expected)
+      ? pass
+      : violation(
+          `native scope and reload`,
+          `retiring the read failed a live receipt`,
+          nativeReadRetirementLaw,
+          { actual, expected },
+        )
+  },
 })

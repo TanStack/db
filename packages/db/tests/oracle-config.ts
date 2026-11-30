@@ -873,6 +873,7 @@ const staticOracleProperties = [
   `sync-metadata-session.sqlite-observed-peer-metadata`,
   `sync-metadata-session.sqlite-recovery-schedules`,
   `sync-metadata-session.sqlite-notice-across-restart`,
+  `sync-metadata-session.sqlite-retirement-during-metadata-read`,
   `sync-metadata-session.sqlite-baseline-acceptance`,
   `sync-metadata-session.sqlite-named-metadata-alongside-row-reload`,
   `sync-metadata-session.sqlite-reload-object-authority`,

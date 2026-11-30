@@ -6950,3 +6950,170 @@ registerSourcePublicationOracle({
   property: `sqlite-persistence.source-publication.recording`,
   owns: [`src/persisted.ts`],
 })
+
+// A row-key callback can retire the run inside a storage write. The old
+// request may stop, and its failed application cannot fail the next run.
+const retirementActions = [`cleanup`, `reload`] as const
+const retirementReads = [`bounded demand`, `source baseline`] as const
+type MetadataReadRetirement = {
+  action: (typeof retirementActions)[number]
+  read: (typeof retirementReads)[number]
+  rank: number
+}
+const readRetirementState = ({
+  action,
+  read,
+}: Omit<MetadataReadRetirement, `rank`>) => `${action} / ${read}`
+const readRetirementCuts = retirementActions.flatMap((action) =>
+  retirementReads.map((read) => ({ action, read })),
+)
+const retiringMetadataReadLaw = `retiring a storage read leaves source receipts coherent`
+
+oracleProperty<MetadataReadRetirement, unknown>({
+  id: `persistence.retirement-during-metadata-read`,
+  law: {
+    statement: `When a row-key callback retires a run during a storage read, the old load settles without a provider failure and the next run can accept a source row.`,
+    authority: `Cleanup and reload invalidate the old sync run in the project glossary.`,
+    limits: `Controlled storage and coordinator, one on-demand Collection and one row-key callback during a bounded read or a source baseline request.`,
+  },
+  owns: [`src/persisted.ts#PersistedCollectionRuntime.applyStoredRow`],
+  histories: {
+    arbitrary: fc.record({
+      action: fc.constantFrom(...retirementActions),
+      read: fc.constantFrom(...retirementReads),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_062],
+    runs: 8,
+    states: readRetirementCuts.map(readRetirementState),
+    constructed: readRetirementCuts.map((cut) => ({
+      name: readRetirementState(cut),
+      enters: [readRetirementState(cut)],
+      build: (history: MetadataReadRetirement) => ({ ...history, ...cut }),
+    })),
+  },
+  model: ({ rank }) => ({
+    oldLoad: `retired`,
+    freshReceipt: `accepted`,
+    restart: `ready`,
+    freshKeys: [`live-${rank}`],
+  }),
+  driver: async ({ action, read, rank }, observe) => {
+    const adapter = createRecordingAdapter()
+    const coordinator = createCoordinatorHarness()
+    const started = [createEventGate(), createEventGate()]
+    const old = { id: `old-${rank}`, title: `Retired row` }
+    let starts = 0
+    let armed = false
+    let retired: Promise<void> | undefined
+    let source!: TodoSyncParams
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: `retire-read-${rank}`,
+        syncMode: `on-demand`,
+        getKey: (row) => {
+          if (armed && row.id === old.id) {
+            armed = false
+            adapter.rows.clear()
+            retired =
+              action === `cleanup` ? collection.cleanup() : collection.reload()
+            void retired.catch(() => {})
+          }
+          return row.id
+        },
+        sync: {
+          sync: (controls) => {
+            source = controls
+            source.markReady()
+            started[starts++]?.resolve()
+            return { loadSubset: () => true }
+          },
+        },
+        persistence: { adapter, coordinator },
+      }),
+    )
+    try {
+      collection.startSyncImmediate()
+      await atPersistedOracleCheckpoint(started[0]!.promise, `source started`)
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          term: 1,
+          seq: 1,
+          latestRowVersion: 1,
+          txId: `unknown`,
+          requiresFullReload: true,
+        },
+        undefined,
+        collection.id,
+      )
+      source.begin()
+      await whenSyncAccepted(source.commit())
+
+      adapter.rows.set(old.id, old)
+      adapter.rowMetadata.set(old.id, { revision: rank })
+      armed = true
+      const capability = source.metadata?.persistence
+      if (!capability)
+        throw new Error(`the source has no persistence capability`)
+      const request =
+        read === `source baseline`
+          ? capability.hydrateBaseline()
+          : collection._sync.loadSubset({ limit: 1 })
+      const oldLoad = await Promise.resolve(request).then(
+        () => `retired`,
+        (error: unknown) =>
+          error instanceof Error
+            ? error.name === `AbortError`
+              ? `retired`
+              : error.name
+            : `rejected`,
+      )
+      if (!retired)
+        throw new Error(`the row-key callback did not retire the sync run`)
+      const restart = await retired.then(
+        () => `ready`,
+        (error: unknown) => (error instanceof Error ? error.name : `rejected`),
+      )
+      if (action === `cleanup`) collection.startSyncImmediate()
+      await atPersistedOracleCheckpoint(
+        started[1]!.promise,
+        `fresh source started`,
+      )
+      const freshReceipt = await Promise.resolve()
+        .then(async () => {
+          source.begin()
+          source.write({
+            type: `insert`,
+            value: { id: `live-${rank}`, title: `Live row` },
+          })
+          await whenSyncAccepted(source.commit())
+          return `accepted`
+        })
+        .catch((error: unknown) =>
+          error instanceof Error ? error.name : `rejected`,
+        )
+      observe(`getKey retirement`, readRetirementState({ action, read }))
+      observe(`old load and fresh source`, {
+        oldLoad,
+        freshReceipt,
+        restart,
+        freshKeys: [...collection.base.keys()],
+      })
+    } finally {
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `getKey retirement` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `old load and fresh source`,
+      retiringMetadataReadLaw,
+      trace.find(({ checkpoint }) => checkpoint === `old load and fresh source`)
+        ?.value,
+      expected,
+    ) ?? pass,
+})

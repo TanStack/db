@@ -17,6 +17,7 @@ import {
   atPersistedOracleCheckpoint,
   createCoordinatorHarness,
   createEventGate,
+  createFailStopCoordinatorHarness,
   createRecordingAdapter,
   flushAsyncWork,
 } from './persisted-support'
@@ -781,6 +782,489 @@ oracleProperty<RereadMetadata, unknown>({
       `exposed row and metadata`,
       newerMetadataLaw,
       trace.find(({ checkpoint }) => checkpoint === `exposed row and metadata`)
+        ?.value,
+      expected,
+    ) ?? pass,
+})
+
+// Starting a cache rotation withdraws authority from a reply that is still
+// in flight. The retired provider may reject new work even while the live
+// Collection waits for the rotation to acquire its apply turn.
+const rotationReplyKinds = [
+  `detailed reply`,
+  `full reply`,
+  `rejected reply`,
+] as const
+type RotationReply = {
+  kind: (typeof rotationReplyKinds)[number]
+  rank: number
+}
+const rotationReplyLaw = `a retired cache reply cannot fail the live Collection`
+
+oracleProperty<RotationReply, unknown>({
+  id: `persistence.gap-reply-during-cache-rotation`,
+  law: {
+    statement: `After scoped recovery starts, a reply for the retired cache claim leaves the Collection usable and lets the new cache claim take effect.`,
+    authority: `Persisted cache claim and sync run invalidation in the project glossary, and the cache rotation contract in the oracle coverage map.`,
+    limits: `One managed on-demand Collection with a controlled coordinator and storage. Retired storage rejects a new hydration scope. The provider supplies no further remote rows during rotation.`,
+  },
+  owns: [`src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`],
+  histories: {
+    arbitrary: fc.record({
+      kind: fc.constantFrom(...rotationReplyKinds),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_061],
+    runs: 8,
+    states: rotationReplyKinds,
+    constructed: rotationReplyKinds.map((kind) => ({
+      name: kind,
+      enters: [kind],
+      build: (history: RotationReply) => ({ ...history, kind }),
+    })),
+  },
+  model: ({ rank }) => ({
+    recovery: `fulfilled`,
+    receipt: `accepted`,
+    status: `ready`,
+    keys: [`live-${rank}`],
+  }),
+  driver: async ({ kind, rank }, observe) => {
+    const adapter = createRecordingAdapter()
+    const oldStorage = `old-cache-${rank}`
+    const newStorage = `new-cache-${rank}`
+    const coordinator = createFailStopCoordinatorHarness(oldStorage)
+    const waiting = createEventGate()
+    const releaseReply = createEventGate()
+    const retired = { id: `retired-${rank}`, title: `Retired durable row` }
+    let storageId = oldStorage
+    let rotating = false
+    const claim = () => ({
+      storageCollectionId: storageId,
+      claimId: storageId,
+      expiresAtMs: Date.now() + 60_000,
+    })
+    adapter.claimCacheGeneration = () => Promise.resolve(claim())
+    adapter.renewCacheGenerationClaim = () =>
+      Promise.resolve(claim().expiresAtMs)
+    adapter.releaseCacheGenerationClaim = () => Promise.resolve()
+    adapter.rotateCacheGeneration = () => {
+      storageId = newStorage
+      return Promise.resolve(claim())
+    }
+    adapter.runInHydrationScope = async (task) => {
+      if (rotating && storageId === oldStorage)
+        throw new Error(`storage retired the old cache claim`)
+      return task(adapter)
+    }
+    coordinator.pullSince = async () => {
+      waiting.resolve()
+      await releaseReply.promise
+      if (kind === `rejected reply`) throw new Error(`retired leader`)
+      const reply = {
+        type: `rpc:pullSince:res` as const,
+        rpcId: `held-reply`,
+        ok: true as const,
+        latestTerm: 1,
+        latestSeq: 2,
+        latestRowVersion: 2,
+      }
+      if (kind === `full reply`) return { ...reply, requiresFullReload: true }
+      return {
+        ...reply,
+        requiresFullReload: false,
+        changedKeys: [retired.id],
+        deletedKeys: [],
+        deltas: [
+          {
+            txId: `retired-delta`,
+            latestRowVersion: 2,
+            changedRows: [{ key: retired.id, value: retired }],
+            deletedKeys: [],
+            rowMetadataMutations: [],
+            collectionMetadataMutations: [],
+          },
+        ],
+      }
+    }
+    let source!: TodoSyncParams
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: `cache-rotation-gap-${rank}`,
+        syncMode: `on-demand`,
+        getKey: (row) => row.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            source.markReady()
+            return {
+              loadSubset: () => true,
+              restartAfterScopedRecovery: () => {},
+            }
+          },
+        },
+        persistence: { adapter, coordinator },
+      }),
+    )
+    try {
+      await collection.stateWhenReady()
+      await collection._sync.loadSubset({})
+      coordinator.emit({
+        type: `tx:committed`,
+        term: 1,
+        seq: 2,
+        latestRowVersion: 2,
+        txId: `gap-trigger`,
+        requiresFullReload: false,
+        changedRows: [],
+        deletedKeys: [],
+      })
+      await atPersistedOracleCheckpoint(
+        waiting.promise,
+        `old cache reply is held`,
+      )
+      const start = source.metadata?.persistence?.startScopedRecovery
+      if (!start) throw new Error(`source has no scoped recovery control`)
+      rotating = true
+      const recovery = Promise.resolve(start()).then(
+        () => `fulfilled`,
+        () => `rejected`,
+      )
+      releaseReply.resolve()
+      const recovered = await atPersistedOracleCheckpoint(
+        recovery,
+        `cache rotation receipt`,
+      )
+      const receipt = await Promise.resolve()
+        .then(async () => {
+          source.begin()
+          source.write({
+            type: `insert`,
+            value: { id: `live-${rank}`, title: `Live row` },
+          })
+          await whenSyncAccepted(source.commit())
+          return `accepted`
+        })
+        .catch(() => `rejected`)
+      observe(`reply during scoped recovery`, kind)
+      observe(`live source after rotation`, {
+        recovery: recovered,
+        receipt,
+        status: collection.status,
+        keys: [...collection.base.keys()],
+      })
+    } finally {
+      releaseReply.resolve()
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `reply during scoped recovery` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `live source after rotation`,
+      rotationReplyLaw,
+      trace.find(
+        ({ checkpoint }) => checkpoint === `live source after rotation`,
+      )?.value,
+      expected,
+    ) ?? pass,
+})
+
+// Reload retires the old sync run while keeping rows and accepted writes. A
+// reset in the new sync run must apply over the earlier accepted delete even
+// when the consumer still sees the old seed during the hold.
+const resetAfterHeldDeleteLaw = `a reset after reload does not revive a deleted seed`
+const resetAfterHeldDeleteState = `an accepted seed deletion is held across reload`
+oracleProperty<{ rank: number }, unknown>({
+  id: `persistence.reset-after-reload-with-held-delete`,
+  law: {
+    statement: `A reset in a reloaded on-demand Collection publishes its durable rows and leaves an earlier accepted seed deletion effective. The following source commit can still reach acceptance.`,
+    authority: `Project glossary (reload and accepted sync transaction) and sync metadata session decisions D19 and D20.`,
+    limits: `Controlled storage and reset delivery with bounded demand and one unrelated optimistic hold. The reset notice arrives in the replacement sync run.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.replaceCollectionSnapshot`,
+  ],
+  histories: {
+    arbitrary: fc.record({ rank: fc.integer({ min: 1, max: 100 }) }),
+    fixedSeeds: [2_220_064],
+    runs: 8,
+    states: [resetAfterHeldDeleteState],
+    constructed: [
+      {
+        name: resetAfterHeldDeleteState,
+        enters: [resetAfterHeldDeleteState],
+        build: ({ rank }: { rank: number }) => ({ rank }),
+      },
+    ],
+  },
+  model: ({ rank }) => ({
+    seedVisibleBeforeReset: true,
+    afterReset: [{ id: `restored`, title: `Durable ${rank}` }],
+    status: `ready`,
+    followingReceipt: `accepted`,
+  }),
+  driver: async ({ rank }, observe) => {
+    const adapter = createRecordingAdapter()
+    const coordinator = createCoordinatorHarness()
+    const unblock = createEventGate()
+    const demandRead = createEventGate()
+    const loadSubset = adapter.loadSubset.bind(adapter)
+    let reloaded = false
+    adapter.loadSubset = async (...args) => {
+      const rows = await loadSubset(...args)
+      if (reloaded) demandRead.resolve()
+      return rows
+    }
+    const client = new DbClient()
+    let source!: TodoSyncParams
+    const collection = client.collection(
+      collectionOptions(
+        persistedCollectionOptions<Todo, string>({
+          id: `reset-after-reload-with-held-delete`,
+          syncMode: `on-demand`,
+          getKey: (row) => row.id,
+          sync: {
+            sync: (controls) => {
+              source = controls
+              controls.markReady()
+              return { loadSubset: () => true }
+            },
+          },
+          onInsert: () => unblock.promise,
+          persistence: { adapter, coordinator },
+        }),
+      ),
+    )
+
+    try {
+      collection.startSyncImmediate()
+      await collection._sync.loadSubset({ limit: 1 })
+      client.hydrate({
+        collections: [
+          {
+            collectionId: collection.id,
+            rows: [
+              {
+                key: `seed`,
+                value: { id: `seed`, title: `Seed ${rank}` },
+              },
+            ],
+          },
+        ],
+      })
+      const hold = collection.insert({ id: `held`, title: `Unrelated write` })
+      source.begin()
+      source.write({ type: `delete`, key: `seed` })
+      const deletion = source.commit()
+      const accepted = Promise.resolve(whenSyncAccepted(deletion))
+      await atPersistedOracleCheckpoint(accepted, `held delete accepted`)
+      const retiredSource = source
+      await atPersistedOracleCheckpoint(collection.reload(), `reload ready`)
+      reloaded = source !== retiredSource
+
+      const loading = Promise.resolve(collection._sync.loadSubset({ limit: 1 }))
+      void loading.catch(() => undefined)
+      await atPersistedOracleCheckpoint(
+        demandRead.promise,
+        `replacement demand read`,
+      )
+      await flushAsyncWork()
+      const seedVisibleBeforeReset = collection.base.has(`seed`)
+      if (seedVisibleBeforeReset) observe(`held delete across reload`, true)
+
+      adapter.rows.set(`restored`, { id: `restored`, title: `Durable ${rank}` })
+      coordinator.emit(
+        { type: `collection:reset`, schemaVersion: 2, resetEpoch: 1 },
+        undefined,
+        collection.id,
+      )
+      // The source boundary waits for the peer notice ahead of this commit.
+      const followingReceipt = await Promise.resolve()
+        .then(async () => {
+          source.begin()
+          await whenSyncAccepted(source.commit())
+        })
+        .then(
+          () => `accepted`,
+          () => `rejected`,
+        )
+      observe(`reset after held delete`, {
+        seedVisibleBeforeReset,
+        afterReset: [...collection.base.values()],
+        status: collection.status,
+        followingReceipt,
+      })
+      unblock.resolve()
+      await hold.when(`settled`)
+      await loading
+    } finally {
+      unblock.resolve()
+      await client.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.some(({ checkpoint }) => checkpoint === `held delete across reload`)
+      ? [resetAfterHeldDeleteState]
+      : [],
+  check: (_, trace, expected) =>
+    differs(
+      `reset after held delete`,
+      resetAfterHeldDeleteLaw,
+      trace.find(({ checkpoint }) => checkpoint === `reset after held delete`)
+        ?.value,
+      expected,
+    ) ?? pass,
+})
+
+// A failed subset owns no rows. The source update can recover its unseen
+// fields and metadata while the sync run is current. Reload during that
+// handoff instead invalidates the pending source receipt.
+const baselineHandoffLaw = `a recovery handoff belongs to its original sync run`
+const baselineHandoffPaths = [
+  `current recovery`,
+  `reload during the recovered baseline write`,
+  `reload during the partial source write`,
+] as const
+type BaselineHandoff = {
+  path: (typeof baselineHandoffPaths)[number]
+  rank: number
+}
+oracleProperty<BaselineHandoff, unknown>({
+  id: `persistence.failed-read-recovery-during-reload`,
+  law: {
+    statement: `A queued partial source update can recover its missing fields and metadata after a failed subset read. Reload during the handoff aborts the retired source receipt and publishes none of its data.`,
+    authority: `Sync metadata session decisions D12 and D21, and project glossary (sync run invalidation and reload).`,
+    limits: `One controlled durable row and a failed bounded subset read. Reload is reentrant from the Collection's getKey callback during the handoff to core.`,
+  },
+  owns: [`src/persisted.ts#PersistedCollectionRuntime.seedBaselineMetadata`],
+  histories: {
+    arbitrary: fc.record({
+      path: fc.constantFrom(...baselineHandoffPaths),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_065],
+    runs: 8,
+    states: baselineHandoffPaths,
+    constructed: baselineHandoffPaths.map((path) => ({
+      name: path,
+      enters: [path],
+      build: (input: BaselineHandoff) => ({ ...input, path }),
+    })),
+  },
+  model: ({ path, rank }) => ({
+    receipt: path === `current recovery` ? `accepted` : `AbortError`,
+    status: `ready`,
+    row:
+      path === `current recovery`
+        ? { id: `cached`, title: `Update ${rank}`, detail: `Durable ${rank}` }
+        : undefined,
+    metadata: path === `current recovery` ? { rank } : undefined,
+  }),
+  driver: async ({ path, rank }, observe) => {
+    const adapter = createRecordingAdapter([
+      { id: `cached`, title: `Baseline ${rank}`, detail: `Durable ${rank}` },
+    ])
+    adapter.rowMetadata.set(`cached`, { rank })
+    const coordinator = createCoordinatorHarness()
+    const entered = createEventGate()
+    const release = createEventGate()
+    const reload = createEventGate()
+    adapter.loadSubset = async () => {
+      entered.resolve()
+      await release.promise
+      throw new Error(`the subset read failed`)
+    }
+    let source!: TodoSyncParams
+    let armed = false
+    const handoff = { reached: false }
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: `recovery-reload`,
+        syncMode: `on-demand`,
+        getKey: (row) => {
+          if (armed) {
+            handoff.reached = true
+            if (
+              (path === `reload during the recovered baseline write` &&
+                row.title === `Baseline ${rank}`) ||
+              (path === `reload during the partial source write` &&
+                row.title === `Update ${rank}`)
+            ) {
+              armed = false
+              void collection.reload().then(reload.resolve, reload.reject)
+            }
+          }
+          return row.id
+        },
+        sync: {
+          sync: (controls) => {
+            source = controls
+            controls.markReady()
+            return { loadSubset: () => true }
+          },
+        },
+        persistence: { adapter, coordinator },
+      }),
+    )
+    try {
+      collection.startSyncImmediate()
+      const loading = Promise.resolve(collection._sync.loadSubset({ limit: 1 }))
+      void loading.catch(() => undefined)
+      await atPersistedOracleCheckpoint(
+        entered.promise,
+        `failed cache read started`,
+      )
+      const retiredSource = source
+      source.begin()
+      source.write({
+        type: `update`,
+        value: { id: `cached`, title: `Update ${rank}` },
+      })
+      const receipt = Promise.resolve(source.commit()).then(
+        () => `accepted`,
+        (error: unknown) =>
+          error instanceof Error ? error.name : String(error),
+      )
+      armed = true
+      release.resolve()
+      const outcome = await atPersistedOracleCheckpoint(
+        receipt,
+        `source receipt settled`,
+      )
+      if (path !== `current recovery`)
+        await atPersistedOracleCheckpoint(
+          reload.promise,
+          `replacement source ready`,
+        )
+      if (
+        handoff.reached &&
+        (path === `current recovery` || source !== retiredSource)
+      )
+        observe(`recovery handoff path`, path)
+      observe(`source after failed read`, {
+        receipt: outcome,
+        status: collection.status,
+        row: collection.base.get(`cached`),
+        metadata: source.metadata?.row.get(`cached`),
+      })
+    } finally {
+      release.resolve()
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `recovery handoff path` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `source after failed read`,
+      baselineHandoffLaw,
+      trace.find(({ checkpoint }) => checkpoint === `source after failed read`)
         ?.value,
       expected,
     ) ?? pass,

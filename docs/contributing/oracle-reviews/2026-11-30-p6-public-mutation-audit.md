@@ -122,15 +122,60 @@ The direct replay changed the number of pulls. The checked public maps had
 the same keys and values, and the durability comparisons agreed. That run
 does not demonstrate a public row or receipt violation.
 
-The remaining 15 anchors have no verified public counterexample. The
-open questions follow the code selected by each operator.
+## Disposition of the last 15 anchors
 
-| Original operators | Open question |
+The follow-up started at `1e3ac890f`. Thirteen more original operators
+change a public row, a source receipt, a provider promise, or the next
+Collection preload. The reentrant metadata operators share a repair to the
+retiring read. The other public cases retain the production guards and
+add distinguishing histories.
+
+| Original operators | Public distinction and executable witness |
 | --- | --- |
-| `M1721`, `M1849`, `M1850`, `M1853`, `M1854` | Can cleanup or re-entry between transaction setup and a metadata edit affect the next live run? The tested recovery cuts exposed no such difference. |
-| `M2271`, `M2292` | Can a held or previously applied row, or a row restored by reset, lose row or metadata authority? The targeted reset and subset probes did not distinguish these rules. |
-| `M2139`, `M2141`, `M2144`, `M2230`, `M3300`, `M3301` | Can obsolete row admission miss its retirement check and affect a live row, a source receipt, or an exposed error? Several paths check the generation again before applying rows. |
-| `M3036`, `M3078` | Can a pull, full replay, or later fallback complete after claim expiry or cleanup and interfere with the next live notice? The existing new-seed and sequence-gap histories did not establish a public difference. |
+| `M1721` | Reload during handoff from failed-read recovery changes the retired source receipt from `AbortError` to `TypeError`. The current-run neighbor still accepts and preserves the recovered row and metadata in `persistence.failed-read-recovery-during-reload`. |
+| `M1849`, `M1850`, `M1853` | Cleanup inside a storage row's `getKey` lets these variants reject the old source baseline request with `TypeError`. `persistence.retirement-during-metadata-read` compares that request and the following run's source receipt. The parent also failed without mutation under reentrant reload. The repair binds each storage read to its own controls and transaction. |
+| `M1854` | The old dynamic pending-transaction lookup read a preservation set that could belong to another phase. For a live storage transaction, `beginStorageRead` always initializes the set before applying a row. The repair removes the optional-set access and uses the initialized transaction directly. |
+| `M2139`, `M2141` | A provider snapshot can reenter cleanup while the source certifies it. The exact mutants reject the retired source's baseline promise with `TypeError`; `persistence.resume-baseline-cleanup-settlement` checks that promise and the new run. |
+| `M2144` | The changed OR operand would matter if Collection state were absent while the required row controls were installed, or the reverse. The wrapper installs and clears both together without a callback between those assignments. The exact mutant survived the witnessed cleanup cut. The repair removes the redundant control tests from the state guard. |
+| `M2230` | Cleanup during the durable row comparison rejects the provider's hydration callback with `TypeError`. `persistence.reconciliation-scope-cleanup-settlement` reads the callback's settlement through the adapter and confirms the following preload. |
+| `M2271` | An ordinary reread can accidentally classify a peer's named metadata as seed metadata. The next seed then overwrites it. The native `sqlite-named-metadata-alongside-row-reload` oracle checks both the subscriber's read at publication and the late seed's row and metadata afterward. |
+| `M2292` | Reload retains an accepted delete under an optimistic hold. A later reset can try to write the absent seed row, crash the Collection, and reject a source receipt. `persistence.reset-after-reload-with-held-delete` checks the restored durable row and following receipt. |
+| `M3036` | An old gap reply arriving after cache rotation starts can open retired storage and reject the next live source receipt. `persistence.gap-reply-during-cache-rotation` crosses detailed, full, and rejected replies and checks readiness, visible rows, and source settlement. |
+| `M3078`, `M3300`, `M3301` | A rejected pull or a targeted reload can start old provider work after cleanup and keep the fresh preload waiting on it. `persistence.retired-peer-work-leaves-fresh-preload-unblocked` compares the actual preload's settlement before the retired provider gate is released. |
+
+The follow-up checks observable receipts and publications. It does not
+count a private map update, an extra operation alone, or a test timeout
+as proof that a public guarantee broke.
+
+### Retirement during a storage row write
+
+- **Law** — Cleanup and reload invalidate the old sync run. A storage write
+  that reenters either cannot use the next run's controls. Authority comes
+  from the cleanup and reload entries in the project glossary.
+- **Reach** — The controlled oracle crosses cleanup and reload with
+  bounded demand and the source baseline capability. The Node SQLite
+  receiver crosses cleanup and reload during the real SQLite scope and
+  checks a peer reread carrying metadata with active and retired demand.
+  Each constructed state reached five histories in both campaigns.
+- **RED** — At `1e3ac890f`, reload from `getKey` rejected the original
+  source baseline and the provider's hydration callback with
+  `TransactionError` in the controlled and native receivers.
+- **GREEN** — Capturing the read's controls and pending transaction lets
+  both native and controlled retirement settle. The new run accepts its
+  source row, and the ordinary read, held-seed, and reset neighbors pass.
+- **Mutant** — Sending a retiring read's metadata to the new controls
+  restores the rejection. The controlled and native comparators reject it
+  at their settlement checkpoints. Removing the final control fence
+  fails the matching active- or retired-demand peer reread.
+- **Limits** — The exact provider scheduling and throwing scope in the
+  retirement and cache-rotation comparisons are controlled. The existing
+  Chromium OPFS witness checks normal receiving and generation rotation.
+
+Run the affected properties with seed 2220047:
+
+```sh
+TANSTACK_DB_ORACLE_SEED=2220047 pnpm --filter @tanstack/db-sqlite-persistence-core exec vitest run tests/persisted-oracle.test.ts tests/persisted-peer-read-authority-oracle.test.ts tests/persisted-retired-peer-work-oracle.test.ts tests/sync-metadata-recovery-oracle.test.ts -t 'retirement-during-metadata-read|failed-read-recovery-during-reload|reset-after-reload-with-held-delete|gap-reply-during-cache-rotation|retired-peer-work|resume-baseline-cleanup|reconciliation-scope-cleanup|named-metadata-alongside-row-reload' --coverage.enabled=false
+```
 
 ## Broader sweep
 
@@ -159,3 +204,19 @@ The full Chromium OPFS witness passed against the leaner repair. Earlier
 full attempts had timed out during generation rotation. The isolated
 generation-rotation history passed on the baseline and on repeats with
 the repairs.
+
+
+The follow-up at seed 2220047 ran all 198 candidates in the five
+functions changed by the retirement repair. The first fixed-route pass
+recorded 112 assertion kills, 66 survivors, 13 unreached mutants, three
+crashes, and four timeouts. Targeted replays on the same production code
+reject dropping the reset's truncate, writing an absent held seed,
+dropping a missing row from the replacement's deletes, and marking
+source metadata as seed metadata. The public anchor verdicts above use
+the exact original edits or the retired guard's invariant, with direct
+comparisons where a fixed-route sweep omitted a relevant state.
+
+The final focused Node suites passed 591 and 615 cases. Chromium OPFS
+passed on both the parent and the retirement repair. This includes the
+existing real-host generation rotation history. The cache provider
+suspension and fault-injected accessors remain controlled premises.

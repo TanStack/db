@@ -1927,7 +1927,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sync-metadata-recovery-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-recovery-schedules sqlite-notice-across-restart sqlite-baseline-acceptance sqlite-reload-object-authority sqlite-named-metadata-alongside-row-reload`,
+    `sqlite-recovery-schedules sqlite-notice-across-restart sqlite-retirement-during-metadata-read sqlite-baseline-acceptance sqlite-reload-object-authority sqlite-named-metadata-alongside-row-reload`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-missing-row-oracle.test.ts`,

@@ -5838,8 +5838,13 @@ retired-demand deletion and the public rows after a delayed same-term
 notice around reset. The controlled validation campaign constructs and
 measures the optional metadata API cases for bounded reads, targeted
 notices, and full peer reloads. The native SQLite campaign checks the
-triggering notice's metadata after real storage fallback. These histories
-do not assert an intermediate private edit.
+triggering notice's metadata after real storage fallback and named
+metadata on a retained hydration seed. The follow-up also measures source
+and provider promise settlement after reentrant cleanup or reload, fresh
+preload while retired work is gated, and source acceptance after a cache
+rotation. The controlled and native SQLite row-key cases compare
+retirement of a storage read and its next sync run. The controlled
+provider schedules do not establish native multi-tab timing.
 
 P6 bug-class closeout (2026-11-28,
 [review record](oracle-reviews/2026-11-28-p6-metadata-bug-class.md)): auditing
