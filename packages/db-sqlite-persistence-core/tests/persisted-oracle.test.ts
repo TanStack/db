@@ -87,6 +87,304 @@ import type {
   TodoSyncParams,
 } from './persisted-support'
 
+// D4, D11, and D15 distinguish cached rows from observed source writes.
+// A cache read can update a cached seed without claiming it. The same
+// changed row counts as a source write when a notice names it or leaves
+// the authorship unknown. A late chunk distinguishes the two outcomes.
+const validationSeedRoutes = [
+  `complete subset read`,
+  `retired demand with an unrelated notice`,
+  `retired demand with a named write`,
+  `retired demand with an unnamed write`,
+] as const
+type ValidationSeedHistory = {
+  route: (typeof validationSeedRoutes)[number]
+  rank: number
+}
+const validationSeedLaw = `validation keeps cached rows replaceable by hydration`
+oracleProperty<ValidationSeedHistory, unknown>({
+  id: `persistence.validation-seed-authority`,
+  law: {
+    statement: `Validation can refresh a cached row without claiming source authority. A later hydration seed replaces that row unless the read observed a named or unknown source write to it.`,
+    authority: `Sync metadata session decisions D4, D11, and D15.`,
+    limits: `One on-demand receiver with controlled storage and notices, one previously cached row and one unrelated sibling.`,
+  },
+  owns: [`src/persisted.ts#PersistedCollectionRuntime.applyRowsToCollection`],
+  histories: {
+    arbitrary: fc.record({
+      route: fc.constantFrom(...validationSeedRoutes),
+      rank: fc.integer({ min: 1, max: 10_000 }),
+    }),
+    fixedSeeds: [2_220_067],
+    runs: 12,
+    states: validationSeedRoutes,
+    constructed: validationSeedRoutes.map((route) => ({
+      name: route,
+      enters: [route],
+      build: (history: ValidationSeedHistory) => ({ ...history, route }),
+    })),
+  },
+  model: ({ route, rank }) => ({
+    validated: { id: `cached`, title: `Durable ${rank}` },
+    later:
+      route === `complete subset read` ||
+      route === `retired demand with an unrelated notice`
+        ? { id: `cached`, title: `Seed ${rank}` }
+        : { id: `cached`, title: `Durable ${rank}` },
+  }),
+  driver: async ({ route, rank }, observe) => {
+    const cached = { id: `cached`, title: `Older ${rank}` }
+    const sibling = { id: `sibling`, title: `Unrelated` }
+    const adapter = createRecordingAdapter([cached, sibling])
+    const coordinator = createCoordinatorHarness()
+    const durable = { ...cached, title: `Durable ${rank}` }
+    const changedSibling = { ...sibling, title: `Changed` }
+    const client = new DbClient()
+    let source!: TodoSyncParams
+    const collection = client.collection(
+      collectionOptions(
+        persistedCollectionOptions<Todo, string>({
+          id: `validation-seed-authority-${rank}`,
+          syncMode: `on-demand`,
+          getKey: (row) => row.id,
+          sync: {
+            sync: (controls) => {
+              source = controls
+              source.markReady()
+              return { loadSubset: () => true }
+            },
+          },
+          persistence: { adapter, coordinator },
+        }),
+      ),
+    )
+    try {
+      collection.startSyncImmediate()
+      const demand = { limit: 4 }
+      await collection._sync.loadSubset(demand)
+      const loaded = collection.base.has(cached.id)
+      const previousReads = adapter.loadResumeSnapshotCalls.length
+      adapter.rows.set(cached.id, durable)
+      if (route === `complete subset read`) {
+        await collection._sync.loadSubset({})
+      } else {
+        collection._sync.unloadSubset(demand)
+        adapter.rows.set(sibling.id, changedSibling)
+        const notice = {
+          type: `tx:committed` as const,
+          term: 1,
+          seq: 1,
+          latestRowVersion: 1,
+          txId: `validation`,
+        }
+        coordinator.emit(
+          route === `retired demand with an unnamed write`
+            ? { ...notice, requiresFullReload: true }
+            : {
+                ...notice,
+                requiresFullReload: false,
+                changedRows: [
+                  {
+                    key: sibling.id,
+                    value: changedSibling,
+                  },
+                  ...(route === `retired demand with a named write`
+                    ? [{ key: durable.id, value: durable }]
+                    : []),
+                ],
+                deletedKeys: [],
+                rowMetadataMutations: [],
+              },
+          undefined,
+          collection.id,
+        )
+        source.begin()
+        await whenSyncAccepted(source.commit())
+      }
+      if (
+        loaded &&
+        (route === `complete subset read`
+          ? adapter.loadSubsetCalls.some(
+              ({ options }) => options.limit === undefined,
+            )
+          : adapter.loadResumeSnapshotCalls.length > previousReads)
+      )
+        observe(`validation path`, route)
+      const validated = collection.base.get(cached.id)
+      client.hydrate({
+        collections: [
+          {
+            collectionId: collection.id,
+            rows: [
+              { key: cached.id, value: { ...cached, title: `Seed ${rank}` } },
+            ],
+          },
+        ],
+      })
+      observe(`validation and later seed`, {
+        validated,
+        later: collection.base.get(cached.id),
+      })
+    } finally {
+      await client.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `validation path` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `validation and later seed`,
+      validationSeedLaw,
+      trace.find(({ checkpoint }) => checkpoint === `validation and later seed`)
+        ?.value,
+      expected,
+    ) ?? pass,
+})
+
+// A storage comparison can call user code while it reads a stored value.
+// A reentrant reload invalidates the old comparison. Its source authority
+// cannot change what a subsequent cache read does to the new run's seed.
+const validationLifetimes = [
+  `current comparison`,
+  `reload during comparison`,
+] as const
+type ValidationLifetime = {
+  lifetime: (typeof validationLifetimes)[number]
+  rank: number
+}
+const validationLifetimeLaw = `only an accepted storage read claims source authority`
+oracleProperty<ValidationLifetime, unknown>({
+  id: `persistence.retired-validation-seed-authority`,
+  law: {
+    statement: `An unnamed durable read can claim a changed row in its own sync run. A reentrant reload cannot transfer that claim to the replacement run or let a subsequent cache read displace its seed.`,
+    authority: `Sync metadata session decisions D4 and D15, and the Collection reload contract.`,
+    limits: `A controlled on-demand receiver and a stored row whose property getter reenters Collection reload during comparison.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.resolveStoredRow`,
+    `src/persisted.ts#PersistedCollectionRuntime.applyStoredRow`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      lifetime: fc.constantFrom(...validationLifetimes),
+      rank: fc.integer({ min: 1, max: 10_000 }),
+    }),
+    fixedSeeds: [2_220_068],
+    runs: 8,
+    states: validationLifetimes,
+    constructed: validationLifetimes.map((lifetime) => ({
+      name: lifetime,
+      enters: [lifetime],
+      build: (history: ValidationLifetime) => ({ ...history, lifetime }),
+    })),
+  },
+  model: ({ lifetime, rank }) => {
+    const title =
+      lifetime === `current comparison` ? `Durable ${rank}` : `Seed ${rank}`
+    return { afterSeed: title, afterRead: title }
+  },
+  driver: async ({ lifetime, rank }, observe) => {
+    const cached = { id: `cached`, title: `Older ${rank}` }
+    const adapter = createRecordingAdapter([cached])
+    const coordinator = createCoordinatorHarness()
+    const client = new DbClient()
+    const reloaded = createEventGate()
+    const comparison = { entered: false }
+    let source!: TodoSyncParams
+    const collection = client.collection(
+      collectionOptions(
+        persistedCollectionOptions<Todo, string>({
+          id: `retired-validation-seed-${rank}`,
+          syncMode: `on-demand`,
+          getKey: (row) => row.id,
+          sync: {
+            sync: (controls) => {
+              source = controls
+              source.markReady()
+              return { loadSubset: () => true }
+            },
+          },
+          persistence: { adapter, coordinator },
+        }),
+      ),
+    )
+    try {
+      collection.startSyncImmediate()
+      const demand = { limit: 4 }
+      await collection._sync.loadSubset(demand)
+      collection._sync.unloadSubset(demand)
+      const originalSource = source
+      adapter.rows.set(cached.id, {
+        id: cached.id,
+        get title() {
+          if (!comparison.entered) {
+            comparison.entered = true
+            if (lifetime === `reload during comparison`)
+              void collection.reload().then(reloaded.resolve, reloaded.reject)
+          }
+          return `Durable ${rank}`
+        },
+      })
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          term: 1,
+          seq: 1,
+          latestRowVersion: 1,
+          txId: `unnamed comparison`,
+          requiresFullReload: true,
+        },
+        undefined,
+        collection.id,
+      )
+      if (lifetime === `reload during comparison`)
+        await atPersistedOracleCheckpoint(reloaded.promise, `replacement ready`)
+      else {
+        source.begin()
+        await whenSyncAccepted(source.commit())
+      }
+      if (
+        comparison.entered &&
+        (source === originalSource) === (lifetime === `current comparison`)
+      )
+        observe(`comparison lifetime`, lifetime)
+      client.hydrate({
+        collections: [
+          {
+            collectionId: collection.id,
+            rows: [
+              { key: cached.id, value: { ...cached, title: `Seed ${rank}` } },
+            ],
+          },
+        ],
+      })
+      const afterSeed = collection.base.get(cached.id)?.title
+      await collection._sync.loadSubset({ limit: 5 })
+      observe(`seed through the next read`, {
+        afterSeed,
+        afterRead: collection.base.get(cached.id)?.title,
+      })
+    } finally {
+      await client.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `comparison lifetime` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `seed through the next read`,
+      validationLifetimeLaw,
+      trace.find(
+        ({ checkpoint }) => checkpoint === `seed through the next read`,
+      )?.value,
+      expected,
+    ) ?? pass,
+})
+
 /**
  * # Does persisted wrapping preserve one Collection history?
  *

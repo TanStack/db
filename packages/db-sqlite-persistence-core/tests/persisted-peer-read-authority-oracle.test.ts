@@ -1122,23 +1122,39 @@ oracleProperty<{ rank: number }, unknown>({
 
 // A failed subset owns no rows. The source update can recover its unseen
 // fields and metadata while the sync run is current. Reload during that
-// handoff instead invalidates the pending source receipt.
+// handoff instead invalidates the pending source receipt. An accepted row
+// delete ends the authority of an earlier seed. After reload, recovery can
+// supply an object the previous run deleted if it now exists in storage.
+// An accepted source write held by optimism survives that run's retirement.
+// Its metadata still wins over a later hydration seed.
 const baselineHandoffLaw = `a recovery handoff belongs to its original sync run`
 const baselineHandoffPaths = [
   `current recovery`,
   `reload during the recovered baseline write`,
   `reload during the partial source write`,
+  `reload during recovery with another accepted source write`,
+  `fresh seed after reloaded recovery handoff`,
+  `recovery after deleting a bare seed in the previous run`,
+  `recovery after deleting a metadata seed in the previous run`,
 ] as const
 type BaselineHandoff = {
   path: (typeof baselineHandoffPaths)[number]
   rank: number
 }
+const interruptsRecoveryHandoff = (path: BaselineHandoff[`path`]) =>
+  path === `reload during the recovered baseline write` ||
+  path === `reload during the partial source write` ||
+  path === `reload during recovery with another accepted source write` ||
+  path === `fresh seed after reloaded recovery handoff`
+const deletesPriorSeed = (path: BaselineHandoff[`path`]) =>
+  path === `recovery after deleting a bare seed in the previous run` ||
+  path === `recovery after deleting a metadata seed in the previous run`
 oracleProperty<BaselineHandoff, unknown>({
   id: `persistence.failed-read-recovery-during-reload`,
   law: {
-    statement: `A queued partial source update can recover its missing fields and metadata after a failed subset read. Reload during the handoff aborts the retired source receipt and publishes none of its data.`,
-    authority: `Sync metadata session decisions D12 and D21, and project glossary (sync run invalidation and reload).`,
-    limits: `One controlled durable row and a failed bounded subset read. Reload is reentrant from the Collection's getKey callback during the handoff to core.`,
+    statement: `A queued partial source update can recover its missing fields and metadata after a failed subset read. Reload during the handoff aborts the retired source receipt, preserves other accepted writes and publishes none of the aborted data. A prior run's deleted seed leaves no authority over a new cached row.`,
+    authority: `Sync metadata session decisions D4, D9, D12 and D21, and project glossary (sync run invalidation and reload).`,
+    limits: `One controlled durable row and a failed bounded subset read. Reload occurs before the failed read or reentrantly in the Collection's getKey callback during the handoff to core.`,
   },
   owns: [`src/persisted.ts#PersistedCollectionRuntime.seedBaselineMetadata`],
   histories: {
@@ -1155,25 +1171,59 @@ oracleProperty<BaselineHandoff, unknown>({
       build: (input: BaselineHandoff) => ({ ...input, path }),
     })),
   },
-  model: ({ path, rank }) => ({
-    receipt: path === `current recovery` ? `accepted` : `AbortError`,
-    status: `ready`,
-    row:
-      path === `current recovery`
-        ? { id: `cached`, title: `Update ${rank}`, detail: `Durable ${rank}` }
-        : undefined,
-    metadata: path === `current recovery` ? { rank } : undefined,
-  }),
+  model: ({ path, rank }) => {
+    const freshSeed = path === `fresh seed after reloaded recovery handoff`
+    const interrupted = interruptsRecoveryHandoff(path)
+    const held =
+      path === `reload during recovery with another accepted source write`
+    return {
+      receipt: interrupted ? `AbortError` : `accepted`,
+      status: `ready`,
+      row: interrupted
+        ? undefined
+        : { id: `cached`, title: `Update ${rank}`, detail: `Durable ${rank}` },
+      metadata: held ? { source: rank } : interrupted ? undefined : { rank },
+      lateSeed: held
+        ? {
+            row: { id: `cached`, title: `Late seed ${rank}` },
+            metadata: { source: rank },
+          }
+        : freshSeed
+          ? {
+              row: { id: `cached`, title: `Late seed ${rank}` },
+              metadata: { seed: rank },
+            }
+          : undefined,
+    }
+  },
   driver: async ({ path, rank }, observe) => {
-    const adapter = createRecordingAdapter([
-      { id: `cached`, title: `Baseline ${rank}`, detail: `Durable ${rank}` },
-    ])
-    adapter.rowMetadata.set(`cached`, { rank })
+    const row = {
+      id: `cached`,
+      title: `Baseline ${rank}`,
+      detail: `Durable ${rank}`,
+    }
+    const adapter = createRecordingAdapter([row])
+    adapter.rowMetadata.set(row.id, { rank })
     const coordinator = createCoordinatorHarness()
+    const acknowledge = coordinator.requestApplyCommittedTx
+    coordinator.requestApplyCommittedTx = async (id, tx, scoped) => {
+      await (scoped ?? adapter).applyCommittedTx(
+        { kind: `eager`, collectionId: id },
+        tx,
+      )
+      return acknowledge(id, tx, scoped)
+    }
     const entered = createEventGate()
     const release = createEventGate()
     const reload = createEventGate()
-    adapter.loadSubset = async () => {
+    const releaseOptimistic = createEventGate()
+    const freshSeed = path === `fresh seed after reloaded recovery handoff`
+    const holdsAnotherCommit =
+      path === `reload during recovery with another accepted source write`
+    let failLoad = true
+    const load = adapter.loadSubset.bind(adapter)
+    adapter.loadSubset = async (...args) => {
+      if (!failLoad) return load(...args)
       entered.resolve()
       await release.promise
       throw new Error(`the subset read failed`)
@@ -1181,37 +1231,114 @@ oracleProperty<BaselineHandoff, unknown>({
     let source!: TodoSyncParams
     let armed = false
     const handoff = { reached: false }
-    const collection = createCollection(
-      persistedCollectionOptions<Todo, string>({
-        id: `recovery-reload`,
-        syncMode: `on-demand`,
-        getKey: (row) => {
-          if (armed) {
-            handoff.reached = true
-            if (
-              (path === `reload during the recovered baseline write` &&
-                row.title === `Baseline ${rank}`) ||
-              (path === `reload during the partial source write` &&
-                row.title === `Update ${rank}`)
-            ) {
-              armed = false
-              void collection.reload().then(reload.resolve, reload.reject)
+    const client = new DbClient()
+    const collection = client.collection(
+      collectionOptions(
+        persistedCollectionOptions<Todo, string>({
+          id: `recovery-reload`,
+          syncMode: `on-demand`,
+          getKey: (item) => {
+            if (armed) {
+              handoff.reached = true
+              if (
+                (path === `reload during the recovered baseline write` &&
+                  item.title === `Baseline ${rank}`) ||
+                ((path === `reload during the partial source write` ||
+                  holdsAnotherCommit ||
+                  freshSeed) &&
+                  item.title === `Update ${rank}`)
+              ) {
+                armed = false
+                void collection.reload().then(reload.resolve, reload.reject)
+              }
             }
-          }
-          return row.id
-        },
-        sync: {
-          sync: (controls) => {
-            source = controls
-            controls.markReady()
-            return { loadSubset: () => true }
+            return item.id
           },
-        },
-        persistence: { adapter, coordinator },
-      }),
+          sync: {
+            sync: (controls) => {
+              source = controls
+              controls.markReady()
+              return { loadSubset: () => true }
+            },
+          },
+          onInsert: () => releaseOptimistic.promise,
+          persistence: { adapter, coordinator },
+        }),
+      ),
     )
     try {
       collection.startSyncImmediate()
+      if (deletesPriorSeed(path)) {
+        await atPersistedOracleCheckpoint(
+          collection.stateWhenReady(),
+          `initial source ready`,
+        )
+        client.hydrate({
+          collections: [
+            {
+              collectionId: collection.id,
+              rows: [
+                {
+                  key: row.id,
+                  value: { ...row, title: `Seed ${rank}` },
+                  ...(path ===
+                  `recovery after deleting a metadata seed in the previous run`
+                    ? { metadata: { seed: rank } }
+                    : {}),
+                },
+              ],
+            },
+          ],
+        })
+        if (collection.base.get(row.id)?.title !== `Seed ${rank}`)
+          throw new Error(`the Collection did not accept the first seed`)
+        source.begin()
+        source.write({ type: `delete`, key: row.id })
+        await source.commit()
+        if (collection.base.has(row.id) || adapter.rows.has(row.id))
+          throw new Error(`the prior source delete did not settle`)
+        const previousSource = source
+        await atPersistedOracleCheckpoint(
+          collection.reload(),
+          `reloaded source ready`,
+        )
+        if (source === previousSource)
+          throw new Error(`the Collection did not replace its sync run`)
+
+        // A peer can write the storage row while this receiver sees no notice.
+        // The new run learns that row and metadata from the failed-read baseline.
+        await adapter.applyCommittedTx(
+          { kind: `eager`, collectionId: collection.id },
+          {
+            txId: `peer after reload`,
+            term: 2,
+            seq: 1,
+            rowVersion: 2,
+            mutations: [{ type: `insert`, key: row.id, value: row }],
+            rowMetadataMutations: [
+              { type: `set`, key: row.id, value: { rank } },
+            ],
+          },
+        )
+      }
+      const held = holdsAnotherCommit
+        ? collection.insert({ id: `optimistic`, title: `Held ${rank}` })
+        : undefined
+      if (held) {
+        await atPersistedOracleCheckpoint(
+          collection.stateWhenReady(),
+          `initial source ready while optimistic write persists`,
+        )
+        source.begin()
+        source.metadata!.row.set(row.id, { source: rank })
+        await whenSyncAccepted(source.commit())
+        if (
+          source.metadata?.row.get(row.id) === undefined ||
+          collection.base.has(row.id)
+        )
+          throw new Error(`the first source metadata write did not remain held`)
+        adapter.rowMetadata.set(row.id, { rank })
+      }
       const loading = Promise.resolve(collection._sync.loadSubset({ limit: 1 }))
       void loading.catch(() => undefined)
       await atPersistedOracleCheckpoint(
@@ -1235,25 +1362,56 @@ oracleProperty<BaselineHandoff, unknown>({
         receipt,
         `source receipt settled`,
       )
-      if (path !== `current recovery`)
+      if (interruptsRecoveryHandoff(path))
         await atPersistedOracleCheckpoint(
           reload.promise,
           `replacement source ready`,
         )
       if (
         handoff.reached &&
-        (path === `current recovery` || source !== retiredSource)
+        (!interruptsRecoveryHandoff(path) || source !== retiredSource)
       )
         observe(`recovery handoff path`, path)
-      observe(`source after failed read`, {
+      const afterRead = {
         receipt: outcome,
         status: collection.status,
-        row: collection.base.get(`cached`),
-        metadata: source.metadata?.row.get(`cached`),
-      })
+        row: collection.base.get(row.id),
+        metadata: source.metadata?.row.get(row.id),
+      }
+      let lateSeed: { row: Todo | undefined; metadata: unknown } | undefined
+      if (held || freshSeed) {
+        client.hydrate({
+          collections: [
+            {
+              collectionId: collection.id,
+              rows: [
+                {
+                  key: row.id,
+                  value: { id: row.id, title: `Late seed ${rank}` },
+                  metadata: { seed: rank },
+                },
+              ],
+            },
+          ],
+        })
+        releaseOptimistic.resolve()
+        await held?.when(`settled`)
+        if (freshSeed) {
+          if (collection.base.get(row.id)?.title !== `Late seed ${rank}`)
+            throw new Error(`the replacement run did not accept the late seed`)
+          failLoad = false
+          await collection._sync.loadSubset({ limit: 2 })
+        }
+        lateSeed = {
+          row: collection.base.get(row.id),
+          metadata: source.metadata?.row.get(row.id),
+        }
+      }
+      observe(`source after failed read`, { ...afterRead, lateSeed })
     } finally {
       release.resolve()
-      await collection.cleanup()
+      releaseOptimistic.resolve()
+      await client.cleanup()
     }
   },
   reached: (_, trace) =>

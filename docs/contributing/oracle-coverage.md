@@ -5849,6 +5849,14 @@ preload while retired work is gated, and source acceptance after a cache
 rotation. The controlled and native SQLite row-key cases compare
 retirement of a storage read and its next sync run. The controlled
 provider schedules do not establish native multi-tab timing.
+The independent review adds controlled validation histories in which an
+unrelated notice refreshes a cache seed and a later DbClient chunk replaces
+it. The named and unknown-author neighbors establish source authority.
+Reentrant reload histories observe the replacement seed after the next
+bounded read. The native peer-order property compares a live notice and
+detailed replay with the receiving source and a fresh sync run. The
+native baseline property also observes recovery after a bare seed was
+deleted before reload, at the source receipt before gap recovery.
 
 P6 bug-class closeout (2026-11-28,
 [review record](oracle-reviews/2026-11-28-p6-metadata-bug-class.md)): auditing

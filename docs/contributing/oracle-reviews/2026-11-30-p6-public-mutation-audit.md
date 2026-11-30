@@ -267,3 +267,45 @@ existing enumerated registration and adds no unit test (ORC-016).
 ORC-004, ORC-007 and ORC-015 do not apply to this finite enumeration.
 The edit adds no model state or model-only terms (ORC-008–009). No
 shared-fault hypothesis requires a second formulation (ORC-011).
+
+## Independent review of the green CI head
+
+The review targeted `533f0b6c0532bf1cc6f829e73bb1a54761634daa`.
+Its eight items concern authority during validation and recovery, metadata
+order in the leader RPC, and retained work and state.
+
+| Review item | Disposition and test evidence |
+| --- | --- |
+| 1. Validation loses seed status | Fixed. D4, D11, and D15 distinguish a cache refresh from a source write. A complete subset read or a reload after an unrelated named notice accepted the changed cached row and then refused a later DbClient seed. Both campaigns fail at the later seed on the reviewed head. Named and unknown-author source writes still prevent a seed from replacing the row. Planning validation and subset edits before opening their transaction preserves each cached row's status. Suppressing the validation status alone reproduces six intended comparator failures. |
+| 2. Baseline uses the last pending transaction | The lookup can reach an unrelated held transaction after reload. Its same-key metadata guard already protects a write the held transaction contains. The public test reaches the overlap and confirms that the held source write beats a late seed. Dropping the guard on the reviewed head makes the late seed overwrite it. The core now captures the open transaction when the wrapper begins it and stages recovery metadata only while that transaction remains writable. |
+| 3. Explicit metadata set survives a delete | Accepted design under D11 and D16 when the set follows the delete. The native coordinator path observes the set in the current run and its absence in durable storage and after restart. Suppressing the explicit set fails both campaigns. The source wrapper already folds away a set that precedes a delete. Item 6 demonstrates the separate route that lost that order. |
+| 4. Row resolution claims authority before application | Fixed. An accessor can reload during a storage comparison. The old comparison then marked the key in the replacement run. The next bounded read overwrote the replacement run's hydration seed. Both campaigns fail at the next read and pass with the write recorded only from the current transaction. Moving the side effect back into resolution restores the four failures. |
+| 5. Private state writes cross ownership boundaries | Fixed at the two reviewed sites. The Collection exposes a query for bare metadata provenance. Core owns the provenance update and the bound baseline write, including the rule that an explicit source metadata edit takes precedence. The storage replacement transaction still uses its existing internal state interface. |
+| 6. Leader RPC derives metadata a second time | Fixed. Native SQLite reproduces a set before delete that the leader turned into an explicit set after delete. The live publication, settled source metadata, notice, and detailed replay all expose the stale set. The durable and restarted rows correctly remain absent. The leader now keeps inline edits in order and uses the existing publisher. The original leader path fails both comparison campaigns when reintroduced. |
+| 7. Reload materializes accepted rows twice | The work observation is confirmed. A 20-row retired-demand probe visits 40 accepted entries with the old pre-read array and 21 with the new existence check. Public rows agree in both runs. The read still takes a fresh accepted-row snapshot after the storage await, because that await can admit rows. |
+| 8. Bare metadata provenance outlives its seed | Fixed. Run one applies a bare seed and deletes it, then reloads. Run two does not receive a peer's notice for a new durable row. Failed-read recovery accepts the partial update but loses its metadata at the receipt. The non-bare neighbor passes. Both native and controlled campaigns reproduce the failure. A replay of the dropped notice can later hide it, so the native observer reads the actual source receipt. Core retires bare provenance when source metadata supersedes it and when a newer seed supplies metadata. A row update without a metadata write keeps it. |
+
+A sibling of item 2 failed independently. A source receipt correctly rejected
+with `AbortError` after a reentrant reload, but its retired partial update
+still marked the row as source-written in the new run. A new seed initially
+published and then disappeared at the next bounded read. The wrapper now
+records a source write only for its original sync run. This leaves the
+normal acceptance and aborted-receipt paths under the same comparison.
+
+**Reach and receiving cuts.** The controlled validation properties use
+fixed and random campaigns for complete subset reads, retired demand
+with unrelated, named, and unnamed peer notices, and reload during a
+comparison. The row is read immediately after validation and after the
+late hydration chunk. The recovery property compares the old source
+receipt and new source reads through the bounded reread. The native
+ordered-peer property constructs five cells in both campaigns. It observes
+the real coordinator notice, detailed SQLite replay, subscriber callback,
+settled receiver, direct durable reads, and a fresh sync run. The native
+baseline property uses two real coordinators and withholds the notice until
+the source receipt identifies what the failed-read recovery supplied.
+
+**Limits.** The reentrant value and key callbacks use controlled storage.
+The native receiver runs in one process. Chromium OPFS covers real browser
+reload and source handoff through its existing witnesses. The run-order
+probe for accepted rows measures visits in the retired-demand case.
+It supplies no general latency or table-scan bound.

@@ -192,6 +192,8 @@ const baselineRecoveryStates = [
   `cached baseline followed by a late seed`,
   `cached baseline after a named metadata clear`,
   `cached baseline after a local metadata clear`,
+  `cached peer baseline after reloading a deleted bare seed`,
+  `cached peer baseline after reloading a deleted metadata seed`,
   `unobserved peer baseline`,
   `unobserved peer baseline followed by a late seed`,
   `unobserved peer baseline after truncate`,
@@ -652,13 +654,16 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
     ),
 })
 const baselineRecoveryLaw = `recovered row and metadata follow the source commit outcome`
+const reloadsDeletedSeed = (mode: BaselineHistory[`mode`]) =>
+  mode === `cached peer baseline after reloading a deleted bare seed` ||
+  mode === `cached peer baseline after reloading a deleted metadata seed`
 
 oracleProperty<BaselineHistory, unknown>({
   id: `sync-metadata-session.sqlite-baseline-acceptance`,
   law: {
-    statement: `A partial source update after a failed read recovers unobserved durable metadata unless the update writes its own metadata. A known cache read keeps a named metadata clear. A source commit that aborts before core acceptance leaves no recovery metadata behind.`,
+    statement: `A partial source update after a failed read recovers unobserved durable metadata unless the update writes its own metadata. A known cache read keeps a named metadata clear. After the previous run deletes a seed, that seed cannot veto the next run's recovery. A source commit that aborts before core acceptance leaves no recovery metadata behind.`,
     authority: `Sync metadata session decisions D4, D9, D12, D15, D18 and D21, and the glossary's sync run invalidation.`,
-    limits: `One on-demand Node SQLite Collection with a cached row outside active demand, one failed subset read, a buffered partial update, and optional prior peer reload or source truncate. Cancellation or cleanup can occur in a row-key lookup before acceptance. The clear is compared at the receipt, before a later unknown reload supplies new evidence.`,
+    limits: `One on-demand Node SQLite Collection with a cached row outside active demand, one failed subset read, a buffered partial update, and optional prior peer reload, source truncate, or Collection reload after a delete. Cancellation or cleanup can occur in a row-key lookup before acceptance. The receipt comparison precedes later gap recovery.`,
   },
   owns: [`src/persisted.ts#PersistedCollectionRuntime.seedBaselineMetadata`],
   histories: {
@@ -695,7 +700,8 @@ oracleProperty<BaselineHistory, unknown>({
   model: ({ mode, value }) => {
     const cleanup = mode === `cleanup during recovery handoff`
     const abort = cleanup || mode === `abort before core acceptance`
-    const fromPeer = mode.startsWith(`unobserved peer`)
+    const fromPeer =
+      mode.startsWith(`unobserved peer`) || reloadsDeletedSeed(mode)
     const keepsClear = mode.endsWith(`metadata clear`) && !fromPeer
     const unchangedAbsence =
       mode === `unobserved peer baseline with unchanged metadata absence`
@@ -718,7 +724,11 @@ oracleProperty<BaselineHistory, unknown>({
         : seedSuppliesMetadata
           ? { seed: value }
           : durableMetadata,
-      metadataAtReceipt: keepsClear ? absentMarker : undefined,
+      metadataAtReceipt: keepsClear
+        ? absentMarker
+        : reloadsDeletedSeed(mode)
+          ? durableMetadata
+          : undefined,
       durableMetadata,
       receipt: abort ? `rejected` : `applied`,
       cleanupError: cleanup ? `AbortError` : undefined,
@@ -745,8 +755,10 @@ oracleProperty<BaselineHistory, unknown>({
       sourceCommitController: () =>
         mode === `cached baseline without an abort signal` ? null : controller,
       onReceiptApplied: () => {
-        // The next unknown notice can supply a new value after this receipt.
-        if (keepsClear) metadataAtReceipt = driver.observe().rowMetadata[1]
+        // A later gap recovery can supply new metadata. The receipt
+        // observes the metadata from the failed-read baseline itself.
+        if (keepsClear || reloadsDeletedSeed(mode))
+          metadataAtReceipt = driver.observe().rowMetadata[1]
       },
       onReceiptRejection: (error) => {
         rejectedReceipt = { error }
@@ -818,6 +830,43 @@ oracleProperty<BaselineHistory, unknown>({
         )
         if (driver.observe().rowMetadata[1] !== absentMarker)
           throw new Error(`the dropped notice reached the receiving source`)
+      }
+      if (reloadsDeletedSeed(mode)) {
+        driver.seed!(
+          1,
+          cachedRow,
+          mode ===
+            `cached peer baseline after reloading a deleted metadata seed`
+            ? { seed: value }
+            : undefined,
+        )
+        if (!isDeepStrictEqual(driver.observe().base[1], cachedRow))
+          throw new Error(`the first run did not accept the seed`)
+        driver.begin()
+        driver.delete(1)
+        await driver.commit()
+        if (
+          driver.observe().base[1] !== absentMarker ||
+          driver.storedRows?.()[1] !== absentMarker
+        )
+          throw new Error(`the previous run's delete did not settle`)
+        await driver.reloadSource()
+        await driver.writeThroughPeerCoordinator(
+          {
+            mutations: [{ type: `insert`, key: 1, value: cachedRow }],
+            rowMetadataMutations: [
+              { type: `set`, key: 1, value: { peer: value } },
+            ],
+          },
+          true,
+        )
+        if (
+          driver.observe().rowMetadata[1] !== absentMarker ||
+          !isDeepStrictEqual(driver.storedRowMetadata?.()[1], { peer: value })
+        )
+          throw new Error(
+            `the new peer row did not stay outside the receiving source`,
+          )
       }
       if (mode === `unobserved peer baseline after deleted bare seed`) {
         driver.seed!(1, cachedRow, undefined)
@@ -1262,6 +1311,174 @@ oracleProperty<NamedMetadataReload, unknown>({
   reached: (_history, trace) =>
     trace.flatMap(({ checkpoint, value }) =>
       checkpoint === `route` ? [value as string] : [],
+    ),
+})
+
+/**
+ * D11 orders each source write to a row and its metadata. A deletion clears
+ * earlier metadata. A later explicit set still belongs to the current sync
+ * run, even after the row disappears (D16). Only metadata on a durable row
+ * returns after restart. Compare the real local-mutation notice and SQLite
+ * replay with the receiving Collection's publication and restored state.
+ */
+const peerMetadataOrderLaw = `peer delivery preserves the order of row and metadata writes`
+const orderedPeerMetadataCuts = [
+  `local mutations set then delete`,
+  `committed transaction set then delete`,
+  `committed transaction delete then set`,
+  `local mutations keep the written row`,
+  `local mutations recreate the deleted row`,
+] as const
+type OrderedPeerMetadata = {
+  cut: (typeof orderedPeerMetadataCuts)[number]
+  value: number
+}
+oracleProperty<OrderedPeerMetadata, unknown>({
+  id: `sync-metadata-session.sqlite-ordered-peer-metadata`,
+  law: {
+    statement: `A peer's row delete clears earlier metadata, and an explicit set after the delete is visible only in the current sync run. A metadata write on a retained row also survives restart. Live delivery and detailed SQLite replay preserve the same effective metadata writes.`,
+    authority: `Sync metadata session decisions D11 (last source write) and D16 (run-only metadata), and the Collection subscription contract for one publication.`,
+    limits: `Two native SQLite-backed on-demand Collections, one same-key delete or update batch, a live notice, detailed storage replay, and a restart. No leader change or browser storage claims beyond this driver.`,
+  },
+  owns: [
+    `src/broadcast-coordinator.ts#BroadcastCollectionCoordinator.applyLocalMutationsOnce`,
+    `src/persisted.ts#getPersistedTxRowMetadataMutations`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      cut: fc.constantFrom(...orderedPeerMetadataCuts),
+      value: recoveryValueArbitrary,
+    }),
+    fixedSeeds: [2_220_066],
+    runs: 8,
+    states: orderedPeerMetadataCuts,
+    constructed: orderedPeerMetadataCuts.map((cut) => ({
+      name: cut,
+      enters: [cut],
+      build: (history: OrderedPeerMetadata) => ({ ...history, cut }),
+    })),
+  },
+  model: ({ cut, value }) => {
+    const keepsRow =
+      cut === `local mutations keep the written row` ||
+      cut === `local mutations recreate the deleted row`
+    const local = cut.startsWith(`local mutations`)
+    const hasMetadata =
+      keepsRow || cut === `committed transaction delete then set`
+    // A retained row keeps the cached fields of a partial update. An
+    // earlier delete removes those fields before a later update.
+    const row =
+      cut === `local mutations keep the written row`
+        ? { ...cachedRow, v: { after: value } }
+        : keepsRow
+          ? { id: 1, v: { after: value } }
+          : absentMarker
+    const writtenMetadata = { written: value }
+    const metadata = hasMetadata ? writtenMetadata : absentMarker
+    const durableMetadata = keepsRow ? writtenMetadata : absentMarker
+    const effectiveWrites = hasMetadata
+      ? [{ type: `set`, key: 1, value: writtenMetadata }]
+      : []
+    return {
+      publication: [{ row, metadata }],
+      live: { row, metadata },
+      restart: { row, metadata: durableMetadata },
+      durable: { row, metadata: durableMetadata },
+      transport: {
+        notice: local ? effectiveWrites : undefined,
+        replay: effectiveWrites,
+      },
+    }
+  },
+  driver: async ({ cut, value }, observe) => {
+    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
+      recordRecoveryInputs: false,
+    })
+    const read = () => {
+      const { base, rowMetadata } = driver.observe()
+      return { row: base[1], metadata: rowMetadata[1] }
+    }
+    let unsubscribe: (() => void) | undefined
+    try {
+      // Deliver the initial stream position before the tested write. A
+      // missed-prefix snapshot would lose otherwise known run-only metadata.
+      await driver.writeThroughPeerCoordinator({
+        mutations: [
+          { type: `insert`, key: 3, value: { id: 3, v: `stream position` } },
+        ],
+      })
+      const publication: Array<ReturnType<typeof read>> = []
+      unsubscribe = driver.subscribeRows(() => publication.push(read()))
+
+      const update = {
+        type: `update` as const,
+        key: 1,
+        value: { id: 1, v: { after: value } },
+        metadata: { written: value },
+        metadataChanged: true,
+      }
+      const remove = { type: `delete` as const, key: 1, value: cachedRow }
+      const writeMutation = { ...update, mutationId: `write-metadata` }
+      const deleteMutation = { ...remove, mutationId: `delete-row` }
+      const transport = cut.startsWith(`local mutations`)
+        ? await driver.writeThroughPeerLocalMutations(
+            cut === `local mutations set then delete`
+              ? [writeMutation, deleteMutation]
+              : cut === `local mutations recreate the deleted row`
+                ? [deleteMutation, writeMutation]
+                : [writeMutation],
+          )
+        : {
+            notice: undefined,
+            replay: await driver.writeThroughPeerCoordinator(
+              cut === `committed transaction set then delete`
+                ? { mutations: [update, remove] }
+                : {
+                    mutations: [remove],
+                    rowMetadataMutations: [
+                      { type: `set`, key: 1, value: update.metadata },
+                    ],
+                  },
+            ),
+          }
+      const live = read()
+      const durable = {
+        row: driver.storedRows?.()[1],
+        metadata: driver.storedRowMetadata?.()[1],
+      }
+      unsubscribe()
+      unsubscribe = undefined
+      await driver.restartSource()
+      await driver.restoreDemand()
+      observe(`ordered peer metadata`, {
+        publication,
+        live,
+        durable,
+        restart: read(),
+        transport,
+      })
+      observe(`delivered peer route`, cut)
+    } finally {
+      unsubscribe?.()
+      await driver.cleanup()
+    }
+  },
+  check: (_history, trace, expected) => {
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `ordered peer metadata`,
+    )?.value
+    return isDeepStrictEqual(actual, expected)
+      ? pass
+      : violation(
+          `ordered peer metadata`,
+          `live delivery or durable replay changed the effective metadata write`,
+          peerMetadataOrderLaw,
+          { actual, expected },
+        )
+  },
+  reached: (_history, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `delivered peer route` ? [value as string] : [],
     ),
 })
 

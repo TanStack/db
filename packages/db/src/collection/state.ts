@@ -176,7 +176,7 @@ export class CollectionStateManager<
   public hydratedKeys = new Set<TKey>()
   // A bare DbClient seed can supply metadata absence even when source
   // authority prevents it from supplying the row.
-  public bareHydratedMetadataKeys?: Set<TKey>
+  private bareHydratedMetadataKeys?: Set<TKey>
   // DbClient may receive a stale hydration chunk after adapter work. Each key
   // whose row metadata an applied adapter write fixed maps to whether that
   // write deleted the row: row metadata is a separate object, closed to later
@@ -907,6 +907,16 @@ export class CollectionStateManager<
     return this.pendingSyncedTransactions.at(-1)?.committed === false
   }
 
+  /** Remember which accepted DbClient metadata seeds supplied absence. */
+  noteHydratedMetadata(key: TKey, bare: boolean): void {
+    if (bare) (this.bareHydratedMetadataKeys ??= new Set()).add(key)
+    else this.bareHydratedMetadataKeys?.delete(key)
+  }
+
+  hasBareHydratedMetadata(key: TKey): boolean {
+    return this.bareHydratedMetadataKeys?.has(key) === true
+  }
+
   /** Whether an accepted sync transaction is not yet visible. */
   hasHeldSyncTransaction(): boolean {
     return this.pendingSyncedTransactions.some(
@@ -1355,14 +1365,14 @@ export class CollectionStateManager<
         }
 
         for (const [key, metadataWrite] of transaction.rowMetadataWrites) {
-          if (
-            !(
-              transaction.preserveHydrationMetadata?.get(key) ??
-              transaction.preserveHydrationSeedKeys?.has(key)
-            ) &&
-            !this.appliedAdapterKeys?.has(key)
-          )
-            this.appliedAdapterKeys?.set(key, false)
+          if (!(
+            transaction.preserveHydrationMetadata?.get(key) ??
+            transaction.preserveHydrationSeedKeys?.has(key)
+          )) {
+            this.bareHydratedMetadataKeys?.delete(key)
+            if (!this.appliedAdapterKeys?.has(key))
+              this.appliedAdapterKeys?.set(key, false)
+          }
           if (metadataWrite.type === `delete`) {
             this.syncedMetadata.delete(key)
             continue

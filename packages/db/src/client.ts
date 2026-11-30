@@ -1217,13 +1217,15 @@ export class DbClient {
 
     for (const row of seeds) {
       if (hydrating && authority.metadata(row.key)) continue
+      if (hydrating)
+        collection._state.noteHydratedMetadata(
+          row.key,
+          row.metadata === undefined,
+        )
       // The latest seed wins whole, so one without metadata clears it.
       if (row.metadata !== undefined)
         rowMetadataWrites.set(row.key, { type: `set`, value: row.metadata })
-      else if (hydrating) {
-        rowMetadataWrites.set(row.key, { type: `delete` })
-        ;(collection._state.bareHydratedMetadataKeys ??= new Set()).add(row.key)
-      }
+      else if (hydrating) rowMetadataWrites.set(row.key, { type: `delete` })
     }
 
     if (seedKind) {

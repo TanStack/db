@@ -1542,6 +1542,11 @@ const ownerGroups: ReadonlyArray<
     `generation-notice`,
   ],
   [
+    `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
+    `persistence`,
+    `validation-seed-authority retired-validation-seed-authority`,
+  ],
+  [
     `db-sqlite-persistence-core/tests/persisted-optimistic-history-oracle.property.test.ts`,
     `sqlite-persistence`,
     `optimistic-history`,
@@ -1927,7 +1932,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sync-metadata-recovery-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-recovery-schedules sqlite-notice-across-restart sqlite-retirement-during-metadata-read sqlite-baseline-acceptance sqlite-reload-object-authority sqlite-named-metadata-alongside-row-reload`,
+    `sqlite-recovery-schedules sqlite-notice-across-restart sqlite-retirement-during-metadata-read sqlite-baseline-acceptance sqlite-reload-object-authority sqlite-named-metadata-alongside-row-reload sqlite-ordered-peer-metadata`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-missing-row-oracle.test.ts`,

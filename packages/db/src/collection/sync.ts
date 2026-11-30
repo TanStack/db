@@ -616,6 +616,28 @@ export class CollectionSyncManager<
     pendingTransaction.rowMetadataWrites.set(key, write)
   }
 
+  /** Bind recovered metadata to the transaction the persistence wrapper opened. */
+  public captureBaselineRowMetadata():
+    ((key: TKey, value: unknown, preserveSeed: boolean) => void) | undefined {
+    const transaction = this.state.pendingSyncedTransactions.at(-1)
+    if (!transaction || transaction.committed) return
+    return (key, value, preserveSeed) => {
+      if (
+        this.state.pendingSyncedTransactions.at(-1) !== transaction ||
+        transaction.committed ||
+        transaction.invalidationError !== undefined ||
+        transaction.rowMetadataWrites.has(key)
+      )
+        return
+      this.writeExplicitRowMetadata(
+        key,
+        value === undefined ? { type: `delete` } : { type: `set`, value },
+      )
+      if (preserveSeed)
+        (transaction.preserveHydrationMetadata ??= new Map()).set(key, true)
+    }
+  }
+
   private createSyncMetadataApi(
     isCurrentSync: () => boolean,
   ): SyncMetadataApi<TKey> {

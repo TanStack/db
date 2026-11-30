@@ -49,7 +49,11 @@ import type {
   RecoveryPhase,
 } from '../../db/tests/sync-metadata-recovery-oracle'
 import type { LoadSubsetOptions, SyncConfig } from '@tanstack/db'
-import type { HydrationPersistenceAdapter, PersistedTx } from '../src'
+import type {
+  HydrationPersistenceAdapter,
+  PersistedMutationEnvelope,
+  PersistedTx,
+} from '../src'
 import type {
   ReceiptState,
   SessionAction,
@@ -71,6 +75,12 @@ type RestartableRecoveryDriver = RecoveryDriver & {
   subscribeRows: (notify: () => void) => () => void
   restoredRow: () => unknown
   replayedDroppedNotice: () => boolean
+  writeThroughPeerLocalMutations: (
+    mutations: Array<PersistedMutationEnvelope>,
+  ) => Promise<{
+    notice: PersistedTx[`rowMetadataMutations`]
+    replay: PersistedTx[`rowMetadataMutations`]
+  }>
   writeThroughPeerCoordinator: (
     writes: Pick<
       PersistedTx,
@@ -330,7 +340,12 @@ export async function createSQLiteDriver(
     peerSubmitted = undefined
     return peerApply(...args)
   }
-  const notices: Array<{ reload: boolean; txId: string }> = []
+  const notices: Array<{
+    reload: boolean
+    txId: string
+    rowVersion: number
+    rowMetadata: PersistedTx[`rowMetadataMutations`]
+  }> = []
   const noticeWaiters = new Set<() => void>()
   const actions: Array<Actions> = []
   let durableRows: ReadonlyArray<{
@@ -343,11 +358,15 @@ export async function createSQLiteDriver(
       type: string
       txId: string
       requiresFullReload?: boolean
+      latestRowVersion: number
+      rowMetadataMutations?: PersistedTx[`rowMetadataMutations`]
     }
     if (payload.type === `tx:committed`) {
       notices.push({
         reload: payload.requiresFullReload === true,
         txId: payload.txId,
+        rowVersion: payload.latestRowVersion,
+        rowMetadata: payload.rowMetadataMutations,
       })
       for (const wake of noticeWaiters) wake()
     }
@@ -399,8 +418,12 @@ export async function createSQLiteDriver(
     } while (pendingEnsures.size > 0)
     durableRows = await adapters[0]!.loadSubset(target, {})
   }
-  const awaitNotice = (after: number, reload: boolean, txId: string) =>
-    new Promise<void>((resolve, reject) => {
+  const awaitNotice = (
+    after: number,
+    reload: boolean,
+    position: string | number,
+  ) =>
+    new Promise<(typeof notices)[number]>((resolve, reject) => {
       const timer = setTimeout(() => {
         noticeWaiters.delete(check)
         reject(
@@ -408,19 +431,38 @@ export async function createSQLiteDriver(
         )
       }, 5_000)
       const check = () => {
-        if (
-          !notices
-            .slice(after)
-            .some((entry) => entry.reload === reload && entry.txId === txId)
-        )
-          return
+        const notice = notices
+          .slice(after)
+          .find(
+            (entry) =>
+              entry.reload === reload &&
+              (typeof position === `string`
+                ? entry.txId === position
+                : entry.rowVersion === position),
+          )
+        if (!notice) return
         clearTimeout(timer)
         noticeWaiters.delete(check)
-        resolve()
+        resolve(notice)
       }
       noticeWaiters.add(check)
       check()
     })
+  const readReplayRowMetadata = async (
+    fromRowVersion: number,
+    txId: string,
+  ) => {
+    const replay = await adapters[0]!
+      .pullSince(target, fromRowVersion)
+      .catch((cause: unknown) => {
+        throw new PersistedOperationFailed(`the peer replay read failed`, {
+          cause,
+        })
+      })
+    if (replay.requiresFullReload) return undefined
+    return replay.deltas.find((delta) => delta.txId === txId)
+      ?.rowMetadataMutations
+  }
   let resolveMutation: (() => void) | undefined
   const clients = [new DbClient(), new DbClient()]
   const collections = clients.map((client, index) =>
@@ -472,8 +514,10 @@ export async function createSQLiteDriver(
       ),
     )
   await quiesce()
-  const sync = actions[0]!
-  const metadata = sync.metadata!
+  // A reload replaces the sync callbacks. Each authored action uses the
+  // current run, and each tracked receipt still belongs to its own commit.
+  const currentSource = () => actions[0]!
+  const currentMetadata = () => currentSource().metadata!
   const collection = collections[0]!
   let nextDirectPeerTx = 0
   const receipts: Array<Promise<void>> = []
@@ -503,7 +547,7 @@ export async function createSQLiteDriver(
   const abort = () => {
     const controller = new AbortController()
     controller.abort()
-    const receipt = sync.commit(controller.signal)
+    const receipt = currentSource().commit(controller.signal)
     depth--
     if (receipt !== true)
       receipts.push(
@@ -591,6 +635,28 @@ export async function createSQLiteDriver(
         .dehydrate()
         .collections.find((chunk) => chunk.collectionId === collectionId)
         ?.rows.find((row) => row.key === 1),
+    writeThroughPeerLocalMutations: async (mutations) => {
+      const before = notices.length
+      const { latestRowVersion } = await adapters[0]!.loadResumeSnapshot(
+        target,
+        { includeRows: false },
+      )
+      const result = await coordinators[1]!.requestApplyLocalMutations(
+        storageId,
+        mutations,
+        seedClaim?.claimId,
+      )
+      if (!result.ok)
+        throw new PersistedOperationFailed(
+          `the peer local mutations were rejected: ${result.code}`,
+        )
+      const notice = await awaitNotice(before, false, result.latestRowVersion)
+      await quiesce()
+      return {
+        notice: notice.rowMetadata,
+        replay: await readReplayRowMetadata(latestRowVersion, notice.txId),
+      }
+    },
     writeThroughPeerCoordinator: async (writes, dropNotice = false) => {
       const before = notices.length
       const { latestRowVersion } = await adapters[0]!.loadResumeSnapshot(
@@ -626,20 +692,11 @@ export async function createSQLiteDriver(
           },
         )
       })
-      const replay = await adapters[0]!
-        .pullSince(target, latestRowVersion)
-        .catch((cause: unknown) => {
-          throw new PersistedOperationFailed(`the peer replay read failed`, {
-            cause,
-          })
-        })
-      if (replay.requiresFullReload) return undefined
-      return replay.deltas.find((delta) => delta.txId === txId)
-        ?.rowMetadataMutations
+      return readReplayRowMetadata(latestRowVersion, txId)
     },
     consumerCheckpoint: `final`,
     begin: () => {
-      sync.begin()
+      currentSource().begin()
       depth++
     },
     commit: async () => {
@@ -651,7 +708,7 @@ export async function createSQLiteDriver(
         : new AbortController()
       if (activeReadRelease && depth === 1 && controller)
         readCommits.push(controller)
-      const receipt = sync.commit(controller?.signal)
+      const receipt = currentSource().commit(controller?.signal)
       depth--
       receiptStates.push(receipt === true ? `applied` : `pending`)
       if (receipt === true) options.onReceiptApplied?.()
@@ -686,16 +743,24 @@ export async function createSQLiteDriver(
     },
     cancel: abort,
     abandon: () => readCommits.pop()!.abort(),
-    rowSet: (key, value) => metadata.row.set(key, value),
-    rowDelete: (key) => metadata.row.delete(key),
+    rowSet: (key, value) => currentMetadata().row.set(key, value),
+    rowDelete: (key) => currentMetadata().row.delete(key),
     insert: (_key, value, meta) =>
-      sync.write({ type: `insert`, value: value as Row, ...rowMetadata(meta) }),
+      currentSource().write({
+        type: `insert`,
+        value: value as Row,
+        ...rowMetadata(meta),
+      }),
     update: (_key, value, meta) =>
-      sync.write({ type: `update`, value: value as Row, ...rowMetadata(meta) }),
-    delete: (key) => sync.write({ type: `delete`, key }),
-    truncate: () => sync.truncate(),
-    collectionSet: (key, value) => metadata.collection.set(key, value),
-    collectionDelete: (key) => metadata.collection.delete(key),
+      currentSource().write({
+        type: `update`,
+        value: value as Row,
+        ...rowMetadata(meta),
+      }),
+    delete: (key) => currentSource().write({ type: `delete`, key }),
+    truncate: () => currentSource().truncate(),
+    collectionSet: (key, value) => currentMetadata().collection.set(key, value),
+    collectionDelete: (key) => currentMetadata().collection.delete(key),
     hold: (store, readHold, readFails, optimistic) => {
       if (store)
         throw new Error(`the SQLite session driver does not use store holds`)
@@ -793,25 +858,29 @@ export async function createSQLiteDriver(
         `SQLITE_METADATA_NOTICE ${JSON.stringify({ lane: productionPath.name, notice, received: notices.length - before })}`,
       )
     },
-    observe: () => ({
-      rowMetadata: {
-        1: read(metadata.row.get(1)),
-        2: read(metadata.row.get(2)),
-      },
-      collection: Object.fromEntries(
-        sessionCollectionKeys.map((key) => [
-          key,
-          read(metadata.collection.get(key)),
-        ]),
-      ),
-      list: sorted(metadata.collection.list()),
-      prefixList: sorted(metadata.collection.list(`gc:`)),
-      base: {
-        1: read(collection.base.get(1)),
-        2: read(collection.base.get(2)),
-      },
-      receipts: [...receiptStates],
-    }),
+    observe: () => {
+      // Restart installs new sync controls. Read the current source's metadata.
+      const metadata = currentMetadata()
+      return {
+        rowMetadata: {
+          1: read(metadata.row.get(1)),
+          2: read(metadata.row.get(2)),
+        },
+        collection: Object.fromEntries(
+          sessionCollectionKeys.map((key) => [
+            key,
+            read(metadata.collection.get(key)),
+          ]),
+        ),
+        list: sorted(metadata.collection.list()),
+        prefixList: sorted(metadata.collection.list(`gc:`)),
+        base: {
+          1: read(collection.base.get(1)),
+          2: read(collection.base.get(2)),
+        },
+        receipts: [...receiptStates],
+      }
+    },
     storedRows: () =>
       Object.fromEntries(
         [1, 2].map((key) => [
