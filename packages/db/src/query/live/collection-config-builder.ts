@@ -1158,7 +1158,7 @@ export class CollectionConfigBuilder<
         this.enterErrorState(
           devBuild() && process.env.NODE_ENV !== `production`
             ? `Live query Collection crashed`
-            : codedMessage(212),
+            : codedMessage(264),
           error,
         )
       }),

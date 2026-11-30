@@ -1064,7 +1064,7 @@ A live query's pool option takes pooledLiveQueries from @tanstack/db, or nothing
 
 These are plain `Error`, `TypeError`, `RangeError`, or
 `AggregateError` values, and `console` messages about runtime failures.
-Each heading names the source file under `packages/db/src` that writes it.
+Each heading names the source file under `packages/db/src` that wrote the message.
 
 <a id="error-88"></a>
 
@@ -1660,7 +1660,7 @@ Bucket facade row has no public key
 
 ## Error 147: `query/live/collection-config-builder.ts`
 
-Development builds show this message, with `${...}` replaced by values:
+Earlier releases used this message:
 
 ```text
 Source recovery failed
@@ -2648,4 +2648,24 @@ Development builds show this message, with `${...}` replaced by values:
 
 ```text
 LiveQueryObserver requires finite Collection row and layout revision clocks
+```
+
+<a id="error-263"></a>
+
+## Error 263: `indexes/base-index.ts`
+
+Development builds show this message, with `${...}` replaced by values:
+
+```text
+An index used in a live-query publication must support private preparation
+```
+
+<a id="error-264"></a>
+
+## Error 264: `query/live/collection-config-builder.ts`
+
+Development builds show this message, with `${...}` replaced by values:
+
+```text
+Live query Collection crashed
 ```

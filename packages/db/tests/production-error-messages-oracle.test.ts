@@ -36,6 +36,7 @@
  *   `fixtures/error-site-messages.json`, with its code: the literal text and
  *   the interpolated expressions, independent of formatting. The same
  *   expressions in the same scope give the same message for every input.
+ *   A retired site keeps its published code and docs link for earlier builds.
  *   Descriptor error 113 follows the same missing-client condition from source
  *   construction to query consumption; its new template is framework-neutral.
  *   Cache conflict 234 also names getKey/schema options after the maintainer's
@@ -425,6 +426,7 @@ describe(`production error messages`, () => {
         template: string
         literals: Array<string>
         kind?: `warning`
+        retired?: true
       }
     > = JSON.parse(readFileSync(sitesPath, `utf8`))
 
@@ -452,7 +454,11 @@ describe(`production error messages`, () => {
         ]),
       )
       expect(sites.coded).toHaveLength(Object.keys(current).length)
-      expect(current).toEqual(frozen)
+      expect(current).toEqual(
+        Object.fromEntries(
+          Object.entries(frozen).filter(([, site]) => !site.retired),
+        ),
+      )
     }
 
     function expectShowableValuesPassed(): void {
@@ -529,7 +535,11 @@ describe(`production error messages`, () => {
         readFileSync(codesPath, `utf8`),
       )
       const classCodes = new Set(Object.values(codes))
-      expect(sites.coded.filter(({ code }) => classCodes.has(code))).toEqual([])
+      expect(
+        Object.keys(frozen)
+          .map(Number)
+          .filter((code) => classCodes.has(code)),
+      ).toEqual([])
     }
 
     const siteChecks: ReadonlyArray<readonly [string, () => void]> = [

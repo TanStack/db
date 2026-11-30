@@ -391,7 +391,8 @@
   "147": {
     "file": "query/live/collection-config-builder.ts",
     "template": "Source recovery failed",
-    "literals": ["Source recovery failed"]
+    "literals": ["Source recovery failed"],
+    "retired": true
   },
   "148": {
     "file": "query/live/collection-config-builder.ts",
@@ -998,5 +999,17 @@
     "literals": [
       "LiveQueryObserver requires finite Collection row and layout revision clocks"
     ]
+  },
+  "263": {
+    "file": "indexes/base-index.ts",
+    "template": "An index used in a live-query publication must support private preparation",
+    "literals": [
+      "An index used in a live-query publication must support private preparation"
+    ]
+  },
+  "264": {
+    "file": "query/live/collection-config-builder.ts",
+    "template": "Live query Collection crashed",
+    "literals": ["Live query Collection crashed"]
   }
 }
