@@ -2009,6 +2009,11 @@ type ModelTruncate = {
 }
 type ModelEvent = ModelTruncate | ModelWrite
 
+// Storage evidence explains which keys an unnamed reload could account for.
+// A comparison can settle a key without supplying a source write.
+type StorageEvidence =
+  { compared: ReadonlyArray<SessionRowKey> } | { wrote: SessionRowKey }
+
 /** Whether an event truncates this row's data and metadata. */
 function truncatesRow(event: ModelEvent, key: string | number): boolean {
   return event.truncate && event.keeps?.has(key) !== true
@@ -2103,13 +2108,7 @@ export class SessionModel {
   private abandoning: number | undefined
   /** Whether a reset happened; later notices then reload storage. */
   private fenced = false
-  /**
-   * Whether an unknown-author reload occurred since the last local write to a
-   * key (D13/D15): a held seed shields differing stored metadata until a named
-   * notice ends the seed and reads storage.
-   */
-  private peerWritesUnknown = false
-  private knownSincePeerWrites = new Set<SessionRowKey>()
+  private storageEvidence: Array<StorageEvidence> = []
   private noticesBlocked = false
   /**
    * What a reload restores for each row: storage's row and metadata, which
@@ -2302,7 +2301,7 @@ export class SessionModel {
               !event.value.present),
         )
       if (!writesRow && !writesMetadata) continue
-      this.knownSincePeerWrites.add(key)
+      this.storageEvidence.push({ wrote: key })
       const previous = this.storage.get(key) ?? {
         row: absent,
         metadata: absent,
@@ -2545,24 +2544,19 @@ export class SessionModel {
       const rowUpdateWrites: Array<[ObjectStore, SessionRowKey, ModelValue]> = [
         [`row`, key, updatedRow],
       ]
-      if (
-        notice === `rowUpdate` &&
-        this.peerWritesUnknown &&
-        !this.knownSincePeerWrites.has(key)
-      ) {
+      if (notice === `rowUpdate` && this.owesStorageComparison(key)) {
         // The named row update ends the hold that could have hidden this
         // key during the last unknown observation (D13). Compare once against
         // storage under D15. A later named notice cannot reopen that cut (D18).
-        const storedMetadata = this.storage.get(key)?.metadata ?? absent
-        const currentMetadata = this.fold(
+        this.compareStoredObject(
+          rowUpdateWrites,
           `rowMetadata`,
           key,
-          this.acceptedEntries(),
+          this.storage.get(key)?.metadata ?? absent,
+          this.fold(`rowMetadata`, key, this.acceptedEntries()),
         )
-        if (canonical(storedMetadata) !== canonical(currentMetadata))
-          rowUpdateWrites.push([`rowMetadata`, key, storedMetadata])
       }
-      this.knownSincePeerWrites.add(key)
+      this.storageEvidence.push({ wrote: key })
       this.acceptPeerFrame(
         notice === `row`
           ? [
@@ -2581,6 +2575,28 @@ export class SessionModel {
       return
     }
     this.observeUnknownStorage()
+  }
+
+  /** D13, D15 and D18. The latest relevant observation decides the debt. */
+  private owesStorageComparison(key: SessionRowKey): boolean {
+    for (let index = this.storageEvidence.length - 1; index >= 0; index--) {
+      const entry = this.storageEvidence[index]!
+      if (`compared` in entry) return !entry.compared.includes(key)
+      if (entry.wrote === key) return false
+    }
+    return false
+  }
+
+  /** D15. Equality creates no write. An observed clear is a value here. */
+  private compareStoredObject(
+    edits: Array<[ObjectStore, SessionRowKey, ModelValue]>,
+    store: `row` | `rowMetadata`,
+    key: SessionRowKey,
+    stored: ModelValue,
+    current: ModelValue,
+  ): void {
+    if (canonical(stored) !== canonical(current))
+      edits.push([store, key, stored])
   }
 
   /**
@@ -2632,13 +2648,12 @@ export class SessionModel {
    * it performs no peer write. The fold uses only this model's storage.
    */
   observeUnknownStorage(): void {
-    this.peerWritesUnknown = true
-    this.knownSincePeerWrites.clear()
     // A held seed keeps the peer's write from this tab until a notice names
     // the row; a write of the row by this tab stores this tab's row over it
     // (decision 17).
     const current = this.acceptedEntries()
     const writes: Array<[ObjectStore, SessionRowKey, ModelValue]> = []
+    const compared: Array<SessionRowKey> = []
     for (const other of sessionRowKeys) {
       if (this.holdsDbClientSeed(other)) continue
       const { row: storedRow, metadata: storedMetadata } = this.storage.get(
@@ -2648,19 +2663,20 @@ export class SessionModel {
       // Comparing the durable row or detecting its deletion resolves the
       // uncertainty for this key, even when D15 finds no new write. Held
       // seeds skipped above owe this comparison after their hold ends.
-      if (storedRow.present || currentRow.present)
-        this.knownSincePeerWrites.add(other)
+      if (storedRow.present || currentRow.present) compared.push(other)
       // This tab cannot tell what a source wrote, so stored metadata that
       // differs is a source write too (decision 15). Only after a notice that
       // names its keys does a reload keep a seed's metadata (decision 18).
-      const rowChanged = canonical(storedRow) !== canonical(currentRow)
-      const metadataChanged =
-        canonical(storedMetadata) !==
-        canonical(this.fold(`rowMetadata`, other, current))
-      if (!rowChanged && !metadataChanged) continue
-      if (rowChanged) writes.push([`row`, other, storedRow])
-      if (metadataChanged) writes.push([`rowMetadata`, other, storedMetadata])
+      this.compareStoredObject(writes, `row`, other, storedRow, currentRow)
+      this.compareStoredObject(
+        writes,
+        `rowMetadata`,
+        other,
+        storedMetadata,
+        this.fold(`rowMetadata`, other, current),
+      )
     }
+    this.storageEvidence.push({ compared })
     if (writes.length > 0) this.acceptPeerFrame(writes)
   }
 
