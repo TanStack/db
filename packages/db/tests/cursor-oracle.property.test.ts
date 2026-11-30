@@ -113,7 +113,7 @@ async function expectLocalTupleOrder(
   terms: ReadonlyArray<Term>,
   boundary: ReadonlyArray<unknown>,
   candidate: ReadonlyArray<unknown>,
-  fault?: `reverse-observed-order`,
+  fault?: `reverse-observed-order` | `repeat-one-leading-read`,
 ): Promise<void> {
   const input = [
     { id: `candidate`, values: candidate },
@@ -121,7 +121,7 @@ async function expectLocalTupleOrder(
     { id: `later`, values: candidate },
     { id: `earlier`, values: boundary },
   ]
-  let firstTermReads = 0
+  const firstTermReads = new Map<string, number>()
   const collection = createCollection<{ id: string; [key: string]: unknown }>({
     getKey: (value) => value.id,
     autoIndex: `off`,
@@ -136,7 +136,7 @@ async function expectLocalTupleOrder(
               ...row(values),
               observed: {
                 get first() {
-                  firstTermReads++
+                  firstTermReads.set(id, (firstTermReads.get(id) ?? 0) + 1)
                   return values[0]
                 },
               },
@@ -163,7 +163,7 @@ async function expectLocalTupleOrder(
         expression: new PropRef([`observed`, `first`]),
       }
       for (const limit of [1, 2]) {
-        firstTermReads = 0
+        firstTermReads.clear()
         const actual = collection
           .currentStateAsChanges({
             orderBy: order,
@@ -179,10 +179,16 @@ async function expectLocalTupleOrder(
         )
         // The #2491 scan work target permits at most one read of the stable
         // leading value per row during one snapshot.
-        oracleAssertion(
-          `stable leading order field reads for limit ${limit}`,
-          () => expect(firstTermReads).toBeLessThanOrEqual(input.length),
-        )
+        const reads =
+          fault === `repeat-one-leading-read`
+            ? new Map([[input[0]!.id, 2]])
+            : firstTermReads
+        for (const { id } of input) {
+          oracleAssertion(
+            `stable leading order field reads for ${id} at limit ${limit}`,
+            () => expect(reads.get(id) ?? 0).toBeLessThanOrEqual(1),
+          )
+        }
       }
     },
     () => [() => collection.cleanup()],
@@ -535,6 +541,22 @@ describe(`buildCursor properties`, () => {
       ),
     check: forwardAssertionJudgment,
     calibrations: [
+      {
+        name: `rejects two reads of one row even below the aggregate bound`,
+        law: `cursor.local-order-fixed`,
+        history: { enumerated: 0 },
+        driver: (plan, observe) =>
+          recordAssertionJudgment(
+            `cursor.local-order-fixed`,
+            plan,
+            observe,
+            () =>
+              expectLocalTupleOrder(
+                ...localOrderFixed,
+                `repeat-one-leading-read`,
+              ),
+          ),
+      },
       {
         name: `rejects a reversed observed order`,
         law: `cursor.local-order-fixed`,

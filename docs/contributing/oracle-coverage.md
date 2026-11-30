@@ -9555,7 +9555,9 @@ the exact-width and partial-width grammars.
 
 The #2491 scan work target is at most one read of the stable leading order
 field per input row during one snapshot. Both seeded and random campaigns
-enforce it for limits one and two. The parent and a mutant that reads the
+enforce it by counting each row separately for limits one and two. A calibration
+rejects two reads of one row even when the total remains below four. The parent
+and a mutant that reads the
 values on every comparison both exceed four reads. This evidence covers
 unindexed, nullable numeric terms and stable nested getters. It does not
 cover indexed traversal, stateful getters, or adapter continuation.

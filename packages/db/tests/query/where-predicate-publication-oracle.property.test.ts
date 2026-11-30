@@ -326,11 +326,14 @@ async function observeHistory(
     recordSubscribers(`after subscribe`)
     const where = irPredicate(history.predicate)
     const snapshot = collection.currentStateAsChanges({ where })
-    if (!snapshot) throw new Error(`an unoptimized snapshot must return rows`)
+    oracleAssertion(
+      `${indexType?.name ?? `scan`} after subscribe direct snapshot`,
+      () => expect(snapshot).toBeDefined(),
+    )
     record(
       `after subscribe`,
       `direct snapshot`,
-      snapshot.map((change) => change.key),
+      snapshot!.map((change) => change.key),
     )
 
     if (indexType && hasIndexedConjunct(history.predicate)) {
@@ -338,13 +341,14 @@ async function observeHistory(
         where,
         optimizedOnly: true,
       })
-      if (!indexed) {
-        throw new Error(`an indexed equality conjunct must serve the snapshot`)
-      }
+      oracleAssertion(
+        `${indexType.name} after subscribe index-only snapshot`,
+        () => expect(indexed).toBeDefined(),
+      )
       record(
         `after subscribe`,
         `index-only snapshot`,
-        indexed.map((change) => change.key),
+        indexed!.map((change) => change.key),
       )
     }
 
@@ -433,8 +437,8 @@ async function runHistory(history: History): Promise<void> {
   }
 }
 
-// The check is `runHistory`: it runs each generated history with and without a
-// BasicIndex, and compares every consumer's observed key set with the model's
+// The check is `runHistory`: it runs each generated history unindexed, with a
+// BasicIndex, and with a BTreeIndex. It compares every consumer's observed key set with the model's
 // keys after each checkpoint. The model is `expectedTruth`, the Kleene
 // evaluator, and `expectedVisible`, which adds the touched-row rule for a
 // subscriber without initial state. The named and generated properties reach
