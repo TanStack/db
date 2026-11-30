@@ -2009,8 +2009,8 @@ type ModelTruncate = {
 }
 type ModelEvent = ModelTruncate | ModelWrite
 
-// Storage evidence explains which keys an unnamed reload could account for.
-// A comparison can settle a key without supplying a source write.
+// The model keeps events to tell when metadata last had evidence from
+// storage. A comparison can settle the metadata without a source write.
 type StorageEvidence =
   { compared: ReadonlyArray<SessionRowKey> } | { wrote: SessionRowKey }
 
@@ -2544,7 +2544,7 @@ export class SessionModel {
       const rowUpdateWrites: Array<[ObjectStore, SessionRowKey, ModelValue]> = [
         [`row`, key, updatedRow],
       ]
-      if (notice === `rowUpdate` && this.owesStorageComparison(key)) {
+      if (notice === `rowUpdate` && this.owesStorageMetadataComparison(key)) {
         // The named row update ends the hold that could have hidden this
         // key during the last unknown observation (D13). Compare once against
         // storage under D15. A later named notice cannot reopen that cut (D18).
@@ -2578,7 +2578,7 @@ export class SessionModel {
   }
 
   /** D13, D15 and D18. The latest relevant observation decides the debt. */
-  private owesStorageComparison(key: SessionRowKey): boolean {
+  private owesStorageMetadataComparison(key: SessionRowKey): boolean {
     for (let index = this.storageEvidence.length - 1; index >= 0; index--) {
       const entry = this.storageEvidence[index]!
       if (`compared` in entry) return !entry.compared.includes(key)

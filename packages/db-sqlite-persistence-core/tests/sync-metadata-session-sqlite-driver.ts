@@ -93,6 +93,7 @@ export async function createSQLiteDriver(
     beforeRowKeyLookup?: (row: Row) => void
     sourceCommitController?: () => AbortController
     onReceiptRejection?: (error: unknown) => void
+    onReceiptApplied?: () => void
     recordRecoveryInputs?: boolean
     includeReplayDetails?: boolean
   } = {},
@@ -630,11 +631,13 @@ export async function createSQLiteDriver(
       const receipt = sync.commit(controller.signal)
       depth--
       receiptStates.push(receipt === true ? `applied` : `pending`)
-      if (receipt !== true)
+      if (receipt === true) options.onReceiptApplied?.()
+      else
         receipts.push(
           receipt.then(
             () => {
               receiptStates[index] = `applied`
+              options.onReceiptApplied?.()
             },
             (error: unknown) => {
               options.onReceiptRejection?.(error)

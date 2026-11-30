@@ -639,3 +639,52 @@ checks the result for truthiness, so both values stop the old notice at the
 same checkpoint. These are the returns after the replay scope and after the
 fallback reload. The corresponding stable anchors still need an explicit
 maintainer allowance under the repository's gap ratchet.
+
+### Shared SQLite read resolver
+
+- **Law.** D5 and D15 give row data and row metadata their own authority.
+  D13 keeps a held row seed until a source writes the row. D18 keeps the
+  metadata this run knows across a cache read. A named peer metadata clear
+  settles prior uncertainty about metadata. The next read can still find
+  a changed row. Under D21, a recovered update and its metadata become
+  visible at the source transaction's receipt.
+- **Reach.** The native campaigns construct a missed notice after a named
+  metadata clear, and a named metadata write before the first demand for a
+  changed row. Each fixed and random construction reaches its case five
+  times. The clear case compares the source metadata getter at the applied
+  receipt and compares the durable metadata after settlement. The demand
+  case compares the row and metadata after a later DbClient seed.
+- **RED.** With the expanded recovery oracle and the resolver from
+  `bf1364aec`, `vitest run tests/sync-metadata-recovery-oracle.test.ts
+  -t 'cached baseline after a named metadata clear|named metadata clear survives'`
+  failed at the receipt observation. The metadata getter exposed the
+  durable value from the notice this run missed. An older unknown reload
+  had left the key unresolved even after the later named clear.
+- **GREEN.** The shared resolver chooses row and metadata edits once for
+  subset reads, retired-demand validation, and replacement. The named peer
+  metadata edit settles only metadata. At seed `2220047`, the two new
+  constructions, their regression, and the baseline generated campaigns
+  pass. A later unknown notice can still supply the durable metadata.
+- **Mutant.** Omitting the evidence from a named metadata edit restores
+  the wrong value at the receipt. Treating a named metadata edit as
+  evidence about the row lets a late seed replace the changed row.
+  Ignoring the earlier metadata writer also resurrects the cleared
+  value at the receipt. The native oracle rejects all three variations.
+- **Limits.** The new clear and first-demand histories use Node SQLite and
+  two Browser coordinators. They read the source getter, dehydrate, and
+  settled SQLite data. They do not inspect private SQL statements.
+
+The inline metadata property now includes a receiver with no row demand.
+Its source must read the named inline metadata even though it cannot reload
+the row. All 36 tests in that property pass at seed `2220047`. Both dropping
+the notice's metadata field and replacing its value with `undefined` fail at
+the receiving source getter while SQLite and replay still hold the value.
+
+The same seed passed 225 core checks, 836 SQLite recovery, replacement and
+source-order checks, and 139 selected validation and reload checks.
+The real Chromium OPFS reload witness passed on a separate run.
+
+The recovery method uses a bare return when interrupted and returns `true`
+on success. Its caller already tests whether the result is truthy. The
+earlier `false` return anchors are gone, and the replay and restart checks
+pass with the same seed.

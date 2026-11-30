@@ -182,12 +182,14 @@ oracleProperty<number, Array<string>, Array<RecoverySchedule>>({
 /**
  * The row and baseline metadata enter core with the recovered partial update.
  * Under D15 a newer stored row that this run has not seen supplies its
- * metadata. Under D21, an update that aborts before handoff contributes
- * neither the row nor its recovery metadata to the source's next read.
+ * metadata after an unknown notice. A known cache read keeps a named clear
+ * (D18). Under D21, an update that aborts before handoff contributes neither
+ * the row nor its recovery metadata to the source's next read.
  */
 const baselineRecoveryStates = [
   `cached baseline`,
   `cached baseline followed by a late seed`,
+  `cached baseline after a named metadata clear`,
   `unobserved peer baseline`,
   `unobserved peer baseline followed by a late seed`,
   `unobserved peer baseline after truncate`,
@@ -220,8 +222,9 @@ const reloadFollowups = [
   `late seed while the reload is held`,
 ] as const
 type ReloadAuthorityHistory = {
-  demand: (typeof reloadDemandStates)[number]
-  notice: (typeof reloadNotices)[number]
+  demand: (typeof reloadDemandStates)[number] | `new demand`
+  notice:
+    (typeof reloadNotices)[number] | `named metadata after an unknown reload`
   row: (typeof reloadRowStates)[number]
   followup: (typeof reloadFollowups)[number]
   value: number
@@ -233,17 +236,30 @@ const reloadAuthorityState = ({
   followup,
 }: Omit<ReloadAuthorityHistory, `value`>) =>
   `${demand} / ${notice} / ${row} / ${followup}`
-const reloadAuthorityCases = reloadDemandStates.flatMap((demand) =>
-  reloadNotices.flatMap((notice) =>
-    reloadRowStates
-      .filter(
-        (row) => notice !== `replayed metadata` || row === `unchanged row`,
-      )
-      .flatMap((row) =>
-        reloadFollowups.map((followup) => ({ demand, notice, row, followup })),
-      ),
+const reloadAuthorityCases: Array<Omit<ReloadAuthorityHistory, `value`>> = [
+  ...reloadDemandStates.flatMap((demand) =>
+    reloadNotices.flatMap((notice) =>
+      reloadRowStates
+        .filter(
+          (row) => notice !== `replayed metadata` || row === `unchanged row`,
+        )
+        .flatMap((row) =>
+          reloadFollowups.map((followup) => ({
+            demand,
+            notice,
+            row,
+            followup,
+          })),
+        ),
+    ),
   ),
-)
+  {
+    demand: `new demand`,
+    notice: `named metadata after an unknown reload`,
+    row: `changed row`,
+    followup: `late seed`,
+  },
+]
 const reloadAuthorityLaw = `a reload establishes authority separately for each object`
 
 /**
@@ -255,32 +271,46 @@ const reloadAuthorityLaw = `a reload establishes authority separately for each o
  * A named row write establishes row authority even when its value is unchanged.
  * Losing the notice does not change that rule when replay names the write.
  * A metadata-only delta writes the named row and collection metadata.
+ * A named metadata write leaves an earlier unknown row change for the next
+ * read that covers the row. That row can still supersede a later seed.
  */
 oracleProperty<ReloadAuthorityHistory, unknown>({
   id: `sync-metadata-session.sqlite-reload-object-authority`,
   law: {
     statement: `An unknown reload promotes changed row data and changed metadata independently. A named row write supersedes the earlier row seed even when the value agrees. Detailed replay applies the collection metadata it names. These rules apply while demand is active and after it retires.`,
     authority: `Sync metadata session decisions D4, D5, D9, D11, D15 and D18.`,
-    limits: `One on-demand cached row, a named row notice or full reload over real Node SQLite, and a later source insert or DbClient seed. The detailed replay case supplies recorded SQLite deltas through the optional coordinator response. An unrelated hydration seed allows a reload to remain held by an optimistic transaction.`,
+    limits: `One on-demand cached row, a named notice or full reload over real Node SQLite, and a later source insert or DbClient seed. The detailed replay case supplies recorded SQLite deltas through the optional coordinator response. An unrelated hydration seed allows a reload to remain held by an optimistic transaction. A new demand can first read a row after a metadata-only notice.`,
   },
   owns: [
-    `src/persisted.ts#PersistedCollectionRuntime.storedStatus`,
-    `src/persisted.ts#PersistedCollectionRuntime.writeStoredMetadata`,
+    `src/persisted.ts#PersistedCollectionRuntime.resolveStoredRow`,
+    `src/persisted.ts#PersistedCollectionRuntime.applyStoredRow`,
     `src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`,
   ],
   histories: {
-    arbitrary: fc
-      .record({
-        demand: fc.constantFrom(...reloadDemandStates),
-        notice: fc.constantFrom(...reloadNotices),
-        row: fc.constantFrom(...reloadRowStates),
-        followup: fc.constantFrom(...reloadFollowups),
+    arbitrary: fc.oneof(
+      {
+        weight: reloadAuthorityCases.length - 1,
+        arbitrary: fc
+          .record({
+            demand: fc.constantFrom(...reloadDemandStates),
+            notice: fc.constantFrom(...reloadNotices),
+            row: fc.constantFrom(...reloadRowStates),
+            followup: fc.constantFrom(...reloadFollowups),
+            value: recoveryValueArbitrary,
+          })
+          .filter(
+            ({ notice, row }) =>
+              notice !== `replayed metadata` || row === `unchanged row`,
+          ),
+      },
+      fc.record({
+        demand: fc.constant(`new demand` as const),
+        notice: fc.constant(`named metadata after an unknown reload` as const),
+        row: fc.constant(`changed row` as const),
+        followup: fc.constant(`late seed` as const),
         value: recoveryValueArbitrary,
-      })
-      .filter(
-        ({ notice, row }) =>
-          notice !== `replayed metadata` || row === `unchanged row`,
-      ),
+      }),
+    ),
     fixedSeeds: [2_220_050],
     runs: 8,
     states: reloadAuthorityCases.map(reloadAuthorityState),
@@ -350,8 +380,11 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
     const held = followup === `late seed while the reload is held`
     const replayed = notice.startsWith(`replayed`)
     const metadataOnly = notice === `replayed metadata`
+    const unseenRow = notice === `named metadata after an unknown reload`
+    const published =
+      row === `changed row` ? { id: 1, v: { peer: value } } : cachedRow
     const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      preloadDemand: !metadataOnly,
+      preloadDemand: !metadataOnly && !unseenRow,
       recordRecoveryInputs: false,
       includeReplayDetails: replayed,
     })
@@ -369,7 +402,13 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
         // test row, so that write is not recovered as unknown authorship.
         await driver.writeThroughPeerCoordinator({
           mutations: [
-            { type: `insert`, key: 3, value: { id: 3, v: `stream position` } },
+            unseenRow
+              ? { type: `insert`, key: 1, value: published }
+              : {
+                  type: `insert`,
+                  key: 3,
+                  value: { id: 3, v: `stream position` },
+                },
           ],
         })
       }
@@ -379,23 +418,22 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
         driver.seed!(1, cachedRow, cachedMetadata)
         await driver.restoreDemand()
       }
-      if (!isDeepStrictEqual(live().row, cachedRow))
+      if (!isDeepStrictEqual(live().row, unseenRow ? absentMarker : cachedRow))
         throw new Error(`the source has not read its cached row`)
       if (demand === `retired`) driver.retireDemand()
       if (held) {
         driver.seed!(2, { id: 2, v: `retained seed` }, undefined)
         driver.hold(false, false)
       }
-      const published =
-        row === `changed row` ? { id: 1, v: { peer: value } } : cachedRow
       if (notice !== `unknown`) {
         // Supply an actual row operation. An equal source re-insert can
         // persist metadata alone, which would not name a row write.
         await driver.writeThroughPeerCoordinator(
           {
-            mutations: metadataOnly
-              ? []
-              : [{ type: `insert`, key: 1, value: published }],
+            mutations:
+              metadataOnly || unseenRow
+                ? []
+                : [{ type: `insert`, key: 1, value: published }],
             rowMetadataMutations: [
               { type: `set`, key: 1, value: { peer: value } },
             ],
@@ -413,6 +451,11 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
           },
           replayed,
         )
+        if (unseenRow) {
+          if (live().row !== absentMarker)
+            throw new Error(`the metadata notice admitted an undemanded row`)
+          await driver.restoreDemand()
+        }
         if (replayed)
           await driver.writeThroughPeerCoordinator({
             mutations: [
@@ -494,9 +537,9 @@ const baselineRecoveryLaw = `recovered row and metadata follow the source commit
 oracleProperty<BaselineHistory, unknown>({
   id: `sync-metadata-session.sqlite-baseline-acceptance`,
   law: {
-    statement: `A partial source update after a failed read recovers unobserved durable metadata unless the update writes its own metadata. A source commit that aborts before core acceptance leaves no recovery metadata behind.`,
+    statement: `A partial source update after a failed read recovers unobserved durable metadata unless the update writes its own metadata. A known cache read keeps a named metadata clear. A source commit that aborts before core acceptance leaves no recovery metadata behind.`,
     authority: `Sync metadata session decisions D4, D9, D12, D15, D18 and D21, and the glossary's sync run invalidation.`,
-    limits: `One on-demand Node SQLite Collection with a cached row outside active demand, one failed subset read, a buffered partial update, and optional prior peer reload or source truncate. Cancellation or cleanup can occur in a row-key lookup before acceptance.`,
+    limits: `One on-demand Node SQLite Collection with a cached row outside active demand, one failed subset read, a buffered partial update, and optional prior peer reload or source truncate. Cancellation or cleanup can occur in a row-key lookup before acceptance. The clear is compared at the receipt, before a later unknown reload supplies new evidence.`,
   },
   owns: [`src/persisted.ts#PersistedCollectionRuntime.seedBaselineMetadata`],
   histories: {
@@ -521,12 +564,20 @@ oracleProperty<BaselineHistory, unknown>({
         name: `an aborted recovery leaves the source metadata absent`,
         history: { mode: `abort before core acceptance`, value: 0 },
       },
+      {
+        name: `a named metadata clear survives a known cache read`,
+        history: {
+          mode: `cached baseline after a named metadata clear`,
+          value: 0,
+        },
+      },
     ],
   },
   model: ({ mode, value }) => {
     const cleanup = mode === `cleanup during recovery handoff`
     const abort = cleanup || mode === `abort before core acceptance`
     const fromPeer = mode.startsWith(`unobserved peer`)
+    const keepsClear = mode === `cached baseline after a named metadata clear`
     const unchangedAbsence =
       mode === `unobserved peer baseline with unchanged metadata absence`
     const seedSuppliesMetadata =
@@ -538,7 +589,7 @@ oracleProperty<BaselineHistory, unknown>({
         ? absentMarker
         : mode === `unobserved peer baseline with a source metadata set`
           ? { source: value }
-          : fromPeer
+          : fromPeer || keepsClear
             ? { peer: value }
             : cachedMetadata
     return {
@@ -548,6 +599,7 @@ oracleProperty<BaselineHistory, unknown>({
         : seedSuppliesMetadata
           ? { seed: value }
           : durableMetadata,
+      metadataAtReceipt: keepsClear ? absentMarker : undefined,
       durableMetadata,
       receipt: abort ? `rejected` : `applied`,
       cleanupError: cleanup ? `AbortError` : undefined,
@@ -556,11 +608,13 @@ oracleProperty<BaselineHistory, unknown>({
   driver: async ({ mode, value }, observe) => {
     const controller = new AbortController()
     const cleanup = mode === `cleanup during recovery handoff`
+    const keepsClear = mode === `cached baseline after a named metadata clear`
     const unchangedAbsence =
       mode === `unobserved peer baseline with unchanged metadata absence`
     let armed = false
     let stopping: Promise<void> | undefined
     let cleanupError: string | undefined
+    let metadataAtReceipt: unknown
     let rejectedReceipt: { error: unknown } | undefined
     const driver = await createSQLiteDriver(persistedReadUnhydratedGrammar, {
       preloadDemand: false,
@@ -568,6 +622,10 @@ oracleProperty<BaselineHistory, unknown>({
       // property checks the later row recovery directly.
       recordRecoveryInputs: false,
       sourceCommitController: () => controller,
+      onReceiptApplied: () => {
+        // The next unknown notice can supply a new value after this receipt.
+        if (keepsClear) metadataAtReceipt = driver.observe().rowMetadata[1]
+      },
       onReceiptRejection: (error) => {
         rejectedReceipt = { error }
         if (cleanup)
@@ -587,6 +645,7 @@ oracleProperty<BaselineHistory, unknown>({
         await driver.commit()
       }
       if (
+        keepsClear ||
         mode === `unobserved peer baseline after named clear` ||
         mode === `unobserved peer baseline after named set` ||
         mode === `unobserved peer baseline clears older metadata`
@@ -603,7 +662,7 @@ oracleProperty<BaselineHistory, unknown>({
         })
         if (!isDeepStrictEqual(driver.observe().rowMetadata[1], previous))
           throw new Error(`the receiving source missed the named metadata set`)
-        if (mode.endsWith(`clear`)) {
+        if (keepsClear || mode.endsWith(`clear`)) {
           await driver.writeThroughPeerCoordinator({
             mutations: [],
             rowMetadataMutations: [{ type: `delete`, key: 1 }],
@@ -613,6 +672,21 @@ oracleProperty<BaselineHistory, unknown>({
               `the receiving source missed the named metadata clear`,
             )
         }
+      }
+      if (keepsClear) {
+        // A later durable value reaches the recovery read with its notice
+        // lost. This run knows only the earlier named clear.
+        await driver.writeThroughPeerCoordinator(
+          {
+            mutations: [],
+            rowMetadataMutations: [
+              { type: `set`, key: 1, value: { peer: value } },
+            ],
+          },
+          true,
+        )
+        if (driver.observe().rowMetadata[1] !== absentMarker)
+          throw new Error(`the dropped notice reached the receiving source`)
       }
       if (mode === `unobserved peer baseline after deleted bare seed`) {
         driver.seed!(1, cachedRow, undefined)
@@ -665,6 +739,7 @@ oracleProperty<BaselineHistory, unknown>({
       observe(`settled recovery`, {
         row: current.base[1],
         metadata: current.rowMetadata[1],
+        metadataAtReceipt,
         durableMetadata: driver.storedRowMetadata?.()[1],
         receipt: current.receipts.at(-1),
         cleanupError,

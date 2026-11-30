@@ -353,11 +353,14 @@ oracleProperty<RestoreInput, RestoreModel, RestorePlan>({
  * PersistedTx can name a set or a clear on its row mutation. An explicit
  * rowMetadataMutations entry for that key takes precedence in SQLite. A
  * later row deletion clears metadata and drops an earlier inline write.
+ * A named notice can deliver metadata to a source before any query demands
+ * its row. That source cannot recover the metadata by reloading its row.
  */
 const peerWriteModes = [
   `row-only update`,
   `row-only delete`,
   `inline set`,
+  `inline set without demand`,
   `inline clear`,
   `inline set with an empty explicit list`,
   `inline set followed by row delete`,
@@ -375,7 +378,7 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
   law: {
     statement: `A receiving source reads a peer's committed row metadata after the named notice. The replay delta carries the same metadata writes, including sets and clears supplied on a PersistedTx row mutation.`,
     authority: `Sync metadata session decisions D9, D11 and D18, and the PersistedTx row mutation contract.`,
-    limits: `Two real Node SQLite coordinators and an eager receiver. An update of an existing row with inline and explicit metadata writes, optionally followed by a delete, and row-only updates and deletes.`,
+    limits: `Two real Node SQLite coordinators and an eager or undemanded on-demand receiver. An update of an existing row with inline and explicit metadata writes, optionally followed by a delete, and row-only updates and deletes.`,
   },
   owns: [
     `src/broadcast-coordinator.ts#BroadcastCollectionCoordinator.publishCommittedTx`,
@@ -424,7 +427,20 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
   driver: async ({ mode, value }, observe) => {
     let driver: Awaited<ReturnType<typeof createSQLiteDriver>> | undefined
     try {
-      driver = await createSQLiteDriver(persistedPeerGrammar)
+      const noDemand = mode === `inline set without demand`
+      driver = noDemand
+        ? await createSQLiteDriver(persistedPeerOnDemandGrammar, {
+            preloadDemand: false,
+            recordRecoveryInputs: false,
+          })
+        : await createSQLiteDriver(persistedPeerGrammar)
+      if (noDemand) {
+        await driver.writeThroughPeerCoordinator({
+          mutations: [{ type: `insert`, key: 2, value: { id: 2, v: value } }],
+        })
+        if (driver.observe().base[1] !== absentMarker)
+          throw new Error(`the receiving source already read the test row`)
+      }
       const write: PersistedTx[`mutations`][number] = {
         type: `update`,
         key: 1,
