@@ -85,10 +85,7 @@ export function validateSyncPersistenceCapability<
     requireFunction(resumeSnapshot, key, `resumeSnapshot.${key}`)
   }
   if (resumeSnapshot.expectSourceProgress !== undefined) {
-    for (const key of [
-      `expectSourceProgress`,
-      `getSourceProgressCompatible`,
-    ]) {
+    for (const key of [`expectSourceProgress`, `getSourceProgressCompatible`]) {
       requireFunction(resumeSnapshot, key, `resumeSnapshot.${key}`)
     }
   }

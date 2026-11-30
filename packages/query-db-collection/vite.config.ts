@@ -16,7 +16,10 @@ const config = defineConfig({
         const marker = `const advancedRuntime = true as boolean`
         if (!source.includes(marker))
           this.error(`Cannot specialize the eager Query DB runtime`)
-        return source.replace(marker, `const advancedRuntime = false as boolean`)
+        return source.replace(
+          marker,
+          `const advancedRuntime = false as boolean`,
+        )
       },
     },
   ],

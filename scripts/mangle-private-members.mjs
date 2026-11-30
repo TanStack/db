@@ -73,7 +73,11 @@ const publicApiNames = new Set()
   const indexFile = program.getSourceFile(path.join(dbSrc, 'index.ts'))
   const indexSymbol = indexFile && checker.getSymbolAtLocation(indexFile)
   const addPublicClassChain = (decl) => {
-    if (!decl || !ts.isClassDeclaration(decl) || publicExportedClasses.has(decl))
+    if (
+      !decl ||
+      !ts.isClassDeclaration(decl) ||
+      publicExportedClasses.has(decl)
+    )
       return
     publicExportedClasses.add(decl)
     for (const clause of decl.heritageClauses ?? []) {
@@ -96,7 +100,10 @@ const publicApiNames = new Set()
           ? checker.getAliasedSymbol(exp)
           : exp
       for (const decl of target.declarations ?? []) {
-        if (ts.isClassDeclaration(decl) && inDbSrc(decl.getSourceFile().fileName))
+        if (
+          ts.isClassDeclaration(decl) &&
+          inDbSrc(decl.getSourceFile().fileName)
+        )
           addPublicClassChain(decl)
       }
     }
@@ -202,14 +209,12 @@ const isNonPublicClassMember = (decl) => {
 }
 
 const isInternalTypeMember = (decl) => {
-  if (
-    !(
-      ts.isPropertySignature(decl) ||
-      ts.isMethodSignature(decl) ||
-      ts.isPropertyAssignment(decl) ||
-      ts.isShorthandPropertyAssignment(decl)
-    )
-  )
+  if (!(
+    ts.isPropertySignature(decl) ||
+    ts.isMethodSignature(decl) ||
+    ts.isPropertyAssignment(decl) ||
+    ts.isShorthandPropertyAssignment(decl)
+  ))
     return false
   const fileName = decl.getSourceFile().fileName
   if (!inDbSrc(fileName)) return false
@@ -280,7 +285,9 @@ for (const file of dbFiles) {
   const checkDecls = (name, declarations, node) => {
     if (declarations.length === 0)
       return mark(name, `unresolved use at ${where(node)}`)
-    const other = declarations.find((decl) => !isAllowedInternalDecl(name, decl))
+    const other = declarations.find(
+      (decl) => !isAllowedInternalDecl(name, decl),
+    )
     if (other)
       mark(
         name,

@@ -17,10 +17,7 @@ import {
 } from '../utils/index-optimization.js'
 import { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
 import { OrderedSourceLoader } from '../query/live/ordered-source-loader.js'
-import {
-  ensureIndexForExpression,
-  ensureIndexForField,
-} from './auto-index.js'
+import { ensureIndexForExpression, ensureIndexForField } from './auto-index.js'
 import {
   cloneCollectionIndexMetadata,
   createCollectionIndexMetadata,

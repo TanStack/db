@@ -61,10 +61,7 @@ function decrementInteger(x: string): string | null {
  * Generates a base-62 fractional index string that sorts strictly between
  * `a` and `b` in code-point order (or before `b` / after `a` when null).
  */
-export function generateKeyBetween(
-  a: string | null,
-  b: string | null,
-): string {
+export function generateKeyBetween(a: string | null, b: string | null): string {
   if (a != null && b != null && a > b) {
     const tmp = a
     a = b

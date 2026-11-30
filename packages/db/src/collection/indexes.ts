@@ -13,10 +13,7 @@ import type { IndexOptions } from '../indexes/index-options'
 import type { SingleRowRefProxy } from '../query/builder/ref-proxy'
 import type { CollectionLifecycleManager } from './lifecycle'
 import type { CollectionStateManager } from './state'
-import type {
-  CollectionEventsManager,
-  CollectionIndexMetadata,
-} from './events'
+import type { CollectionEventsManager, CollectionIndexMetadata } from './events'
 
 export class CollectionIndexesManager<
   TOutput extends object = Record<string, unknown>,

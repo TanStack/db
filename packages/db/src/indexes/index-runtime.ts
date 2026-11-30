@@ -1,7 +1,10 @@
 import { DEFAULT_COMPARE_OPTIONS } from '../utils.js'
 import { hasVirtualPropPath } from '../virtual-props.js'
 import { devBuild } from '../error-message.js'
-import { checkCollectionSizeForIndex, isDevModeEnabled } from './index-registry.js'
+import {
+  checkCollectionSizeForIndex,
+  isDevModeEnabled,
+} from './index-registry.js'
 import type {
   BaseIndex,
   IndexConstructor,
@@ -79,16 +82,14 @@ export function supportsOrderedRange<TKey extends string | number>(
 export function getIndexRuntimeFromReader<
   TKey extends string | number = string | number,
 >(reader: IndexReader<TKey> | undefined): IndexRuntime | undefined {
-  return (
-    reader as { readonly [INDEX_RUNTIME]?: IndexRuntime } | undefined
-  )?.[INDEX_RUNTIME]
+  return (reader as { readonly [INDEX_RUNTIME]?: IndexRuntime } | undefined)?.[
+    INDEX_RUNTIME
+  ]
 }
 
 export function getIndexRuntimeFromConstructor<
   TKey extends string | number = string | number,
->(
-  IndexType: IndexConstructor<TKey> | undefined,
-): IndexRuntime | undefined {
+>(IndexType: IndexConstructor<TKey> | undefined): IndexRuntime | undefined {
   return (IndexType as IndexConstructorWithRuntime<TKey> | undefined)?.[
     INDEX_RUNTIME
   ]
@@ -99,8 +100,7 @@ export function getCollectionIndexRuntime<
 >(collection: CollectionLike<any, TKey>): IndexRuntime | undefined {
   if (collection.indexes.size > 0) {
     const first = collection.indexes.values().next().value as
-      | IndexWithRuntime<TKey>
-      | undefined
+      IndexWithRuntime<TKey> | undefined
     if (first?.[INDEX_RUNTIME]) return first[INDEX_RUNTIME]
   }
   const defaultType = (
@@ -189,11 +189,7 @@ function adviseIndexForExpression<
       return
     const first = func.args[0]
     if (first?.type !== `ref` || first.path.length === 0) return
-    ensureCollectionIndexForField(
-      first.path.join(`_`),
-      first.path,
-      collection,
-    )
+    ensureCollectionIndexForField(first.path.join(`_`), first.path, collection)
   }
   visit(expression)
 }

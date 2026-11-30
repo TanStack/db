@@ -18,10 +18,12 @@ import { deepEquals } from '../../utils.js'
 import { devBuild } from '../../error-message.js'
 import { compileExpression } from './evaluators.js'
 import { getSourceAliasesFromExpression } from './expressions.js'
-import type { IStreamBuilder,
+import type {
+  IStreamBuilder,
   KeyValue,
   SetSizeCallback,
-  groupedOrderByWithFractionalIndex } from '@tanstack/db-ivm'
+  groupedOrderByWithFractionalIndex,
+} from '@tanstack/db-ivm'
 import type { CompareOptions } from '../builder/types.js'
 import type { WindowOptions } from './types.js'
 import type { Grouping } from './grouping.js'

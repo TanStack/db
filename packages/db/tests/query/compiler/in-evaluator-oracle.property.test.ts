@@ -346,7 +346,9 @@ function driveIn(
   const list = plan.listFromRow
     ? new PropRef([`row`, `list`])
     : new Value(plan.list)
-  const evaluate = compileExpression(inArray(new PropRef([`row`, `value`]), list))
+  const evaluate = compileExpression(
+    inArray(new PropRef([`row`, `value`]), list),
+  )
   evaluate({ row: { value: `a`, list: [`a`] } })
   observe(
     `evaluation returned`,

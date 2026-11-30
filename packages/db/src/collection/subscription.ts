@@ -273,7 +273,10 @@ export class CollectionSubscription
 
     // Auto-index for where expressions if enabled
     if (options.whereExpression) {
-      ensureCollectionIndexForExpression(options.whereExpression, this.collection)
+      ensureCollectionIndexForExpression(
+        options.whereExpression,
+        this.collection,
+      )
     }
 
     this.callback = (changes) => {

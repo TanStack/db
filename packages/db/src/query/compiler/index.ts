@@ -373,12 +373,13 @@ function compileQueryInternal(
     childCorrelationField &&
     joinsParentDirectly
   ) {
-    const filteredMainInput = parentRuntime.compiler.filterMainInputByParentKeys(
-      sources[mainSource]!,
-      childCorrelationField,
-      parentKeyStream,
-      valueIdentity,
-    )
+    const filteredMainInput =
+      parentRuntime.compiler.filterMainInputByParentKeys(
+        sources[mainSource]!,
+        childCorrelationField,
+        parentKeyStream,
+        valueIdentity,
+      )
     sources[mainSource] = filteredMainInput
     pipeline = wrapInputWithAlias(filteredMainInput, mainSource)
   } else if (parentKeyStream && parentRuntime && !isParentRouted) {
@@ -672,7 +673,8 @@ function compileQueryInternal(
       query.select,
       query.fnHaving,
       groupByMainSource,
-      sourceCarriesInternalRouteState || (includesStage?.hasRoutingFns ?? false),
+      sourceCarriesInternalRouteState ||
+        (includesStage?.hasRoutingFns ?? false),
     )
   }
 

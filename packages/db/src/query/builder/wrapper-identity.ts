@@ -1,8 +1,5 @@
 export type IncludeWrapperKind =
-  | `include`
-  | `toArray`
-  | `concatToArray`
-  | `materialize`
+  `include` | `toArray` | `concatToArray` | `materialize`
 
 export interface IncludeWrapperBuilderRuntime {
   builder: {

@@ -731,7 +731,10 @@ export function replaceAggregatesByRefs(
         (arg: BasicExpression | Aggregate) =>
           replaceAggregatesByRefs(arg, selectClause),
       )
-      return copyFuncCompiler(funcExpr, new Func(funcExpr.name, transformedArgs))
+      return copyFuncCompiler(
+        funcExpr,
+        new Func(funcExpr.name, transformedArgs),
+      )
     }
 
     case `ref`:

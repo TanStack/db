@@ -464,8 +464,8 @@ export class CollectionSubscriber<
           onLoadSubsetResult(result, options)
         },
         () =>
-          this.collectionConfigBuilder.liveQueryCollection?.status === `ready` &&
-          !this.collectionConfigBuilder.hasActiveWindowOperation(),
+          this.collectionConfigBuilder.liveQueryCollection?.status ===
+            `ready` && !this.collectionConfigBuilder.hasActiveWindowOperation(),
         () => this.collectionConfigBuilder.getGraphInputRevision(),
         () =>
           orderByInfo.joinedFilterSourceIds?.some((sourceId) =>

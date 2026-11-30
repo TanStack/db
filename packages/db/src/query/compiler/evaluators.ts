@@ -9,10 +9,7 @@ import {
   getParentContextProjectedValue,
 } from '../equality-value-identity.js'
 import { getNamespacedRouteMetadata } from './route-metadata.js'
-import {
-  getFallbackFuncCompiler,
-  getFuncCompiler,
-} from './func-registry.js'
+import { getFallbackFuncCompiler, getFuncCompiler } from './func-registry.js'
 import {
   compileAnd,
   compileArray,

@@ -23,7 +23,10 @@ export function attachFuncCompiler<T extends { name: string }>(
   return func
 }
 
-export function copyFuncCompiler<T extends object>(source: object, target: T): T {
+export function copyFuncCompiler<T extends object>(
+  source: object,
+  target: T,
+): T {
   const compiler = funcCompilers.get(source)
   if (compiler) funcCompilers.set(target, compiler)
   return target

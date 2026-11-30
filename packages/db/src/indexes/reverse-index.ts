@@ -10,9 +10,9 @@ export class ReverseIndex<
   private originalIndex: IndexInterface<TKey>
 
   get [INDEX_RUNTIME](): IndexRuntime | undefined {
-    return (
-      this.originalIndex as { readonly [INDEX_RUNTIME]?: IndexRuntime }
-    )[INDEX_RUNTIME]
+    return (this.originalIndex as { readonly [INDEX_RUNTIME]?: IndexRuntime })[
+      INDEX_RUNTIME
+    ]
   }
 
   /**

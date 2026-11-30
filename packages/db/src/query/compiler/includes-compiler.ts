@@ -230,10 +230,7 @@ function filterMainInputByParentKeys(
       parentContext,
     ]),
     reduce((values: Array<[unknown, number]>) =>
-      values.map(([value, multiplicity]) => [
-        value,
-        multiplicity > 0 ? 1 : 0,
-      ]),
+      values.map(([value, multiplicity]) => [value, multiplicity > 0 ? 1 : 0]),
     ),
   )
 
@@ -647,7 +644,9 @@ export type CompileIncludesStageResult = {
   ) => NamespacedAndKeyedStream
   tagSelectedRouting: (
     pipeline: NamespacedAndKeyedStream,
-    copySelectedRow: (row: Record<PropertyKey, any>) => Record<PropertyKey, any>,
+    copySelectedRow: (
+      row: Record<PropertyKey, any>,
+    ) => Record<PropertyKey, any>,
   ) => NamespacedAndKeyedStream
 }
 
@@ -983,7 +982,9 @@ function compileIncludesStage(
 
   const tagSelectedRouting = (
     currentPipeline: NamespacedAndKeyedStream,
-    copySelectedRow: (row: Record<PropertyKey, any>) => Record<PropertyKey, any>,
+    copySelectedRow: (
+      row: Record<PropertyKey, any>,
+    ) => Record<PropertyKey, any>,
   ): NamespacedAndKeyedStream => {
     if (includesRoutingFns.length === 0) return currentPipeline
     return currentPipeline.pipe(
