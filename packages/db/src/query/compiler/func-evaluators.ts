@@ -57,12 +57,6 @@ export function isCaseWhenConditionTrue(value: any): boolean {
   return Boolean(value)
 }
 
-export function compileArray(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  return (data) => compiledArgs.map((evaluate) => evaluate(data))
-}
-
 export function compileEq(
   compiledArgs: Array<FuncArgEvaluator>,
 ): FuncArgEvaluator {
@@ -112,30 +106,6 @@ function compileComparison(
   }
 }
 
-export function compileGt(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  return compileComparison(compiledArgs, true, false)
-}
-
-export function compileGte(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  return compileComparison(compiledArgs, true, true)
-}
-
-export function compileLt(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  return compileComparison(compiledArgs, false, false)
-}
-
-export function compileLte(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  return compileComparison(compiledArgs, false, true)
-}
-
 function compileLogical(
   compiledArgs: Array<FuncArgEvaluator>,
   shortCircuit: boolean,
@@ -149,18 +119,6 @@ function compileLogical(
     }
     return hasUnknown ? null : !shortCircuit
   }
-}
-
-export function compileAnd(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  return compileLogical(compiledArgs, false)
-}
-
-export function compileOr(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  return compileLogical(compiledArgs, true)
 }
 
 export function compileNot(
@@ -293,30 +251,6 @@ function compileLikePattern(
   }
 }
 
-export function compileLike(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  return compileLikePattern(compiledArgs, false)
-}
-
-export function compileIlike(
-  compiledArgs: Array<FuncArgEvaluator>,
-): FuncArgEvaluator {
-  return compileLikePattern(compiledArgs, true)
-}
-
-export const compileUpper = /* @__PURE__ */ unary((value) =>
-  typeof value === `string` ? value.toUpperCase() : value,
-)
-
-export const compileLower = /* @__PURE__ */ unary((value) =>
-  typeof value === `string` ? value.toLowerCase() : value,
-)
-
-export const compileLength = /* @__PURE__ */ unary((value) =>
-  typeof value === `string` || Array.isArray(value) ? value.length : 0,
-)
-
 export function compileConcat(
   compiledArgs: Array<FuncArgEvaluator>,
 ): FuncArgEvaluator {
@@ -383,20 +317,6 @@ export function compileCaseWhen(
   }
 }
 
-export const compileAdd = /* @__PURE__ */ binary((a, b) => (a ?? 0) + (b ?? 0))
-
-export const compileSubtract = /* @__PURE__ */ binary(
-  (a, b) => (a ?? 0) - (b ?? 0),
-)
-
-export const compileMultiply = /* @__PURE__ */ binary(
-  (a, b) => (a ?? 0) * (b ?? 0),
-)
-
-export const compileDivide = /* @__PURE__ */ binary((a, b) =>
-  (b ?? 0) !== 0 ? (a ?? 0) / b! : null,
-)
-
 function toDateValue(value: any): Date | null {
   if (value instanceof Date) {
     return Number.isNaN(value.getTime()) ? null : value
@@ -414,14 +334,6 @@ function evaluateStrftime(format: string, date: Date): string {
   const iso = date.toISOString()
   return format === `%Y-%m-%d` ? iso.slice(0, 10) : iso
 }
-
-export const compileDate = /* @__PURE__ */ unary(
-  (value) => toDateValue(value)?.toISOString().slice(0, 10) ?? null,
-)
-
-export const compileDatetime = /* @__PURE__ */ unary(
-  (value) => toDateValue(value)?.toISOString() ?? null,
-)
 
 export function compileStrftime(
   compiledArgs: Array<FuncArgEvaluator>,
@@ -442,43 +354,47 @@ export function compileStrftime(
   }
 }
 
-export const compileIsUndefined = /* @__PURE__ */ unary(
-  (value) => value === undefined,
-)
-
-export const compileIsNull = /* @__PURE__ */ unary((value) => value === null)
-
-// Received IR addresses this complete, private table by name. Its null
+// Received IR addresses this complete, private table by name. Define simple
+// compilers at their sole entry instead of retaining a second binding layer. Its null
 // prototype keeps Object member names outside the built-in opcode domain.
 const builtInFuncCompilers = {
   __proto__: null,
-  array: compileArray,
+  array: (args: Array<FuncArgEvaluator>) => (data: unknown) =>
+    args.map((evaluate) => evaluate(data)),
   eq: compileEq,
-  gt: compileGt,
-  gte: compileGte,
-  lt: compileLt,
-  lte: compileLte,
-  and: compileAnd,
-  or: compileOr,
+  gt: (args: Array<FuncArgEvaluator>) => compileComparison(args, true, false),
+  gte: (args: Array<FuncArgEvaluator>) => compileComparison(args, true, true),
+  lt: (args: Array<FuncArgEvaluator>) => compileComparison(args, false, false),
+  lte: (args: Array<FuncArgEvaluator>) => compileComparison(args, false, true),
+  and: (args: Array<FuncArgEvaluator>) => compileLogical(args, false),
+  or: (args: Array<FuncArgEvaluator>) => compileLogical(args, true),
   not: compileNot,
   in: compileIn,
-  like: compileLike,
-  ilike: compileIlike,
-  upper: compileUpper,
-  lower: compileLower,
-  length: compileLength,
+  like: (args: Array<FuncArgEvaluator>) => compileLikePattern(args, false),
+  ilike: (args: Array<FuncArgEvaluator>) => compileLikePattern(args, true),
+  upper: unary((value) =>
+    typeof value === `string` ? value.toUpperCase() : value,
+  ),
+  lower: unary((value) =>
+    typeof value === `string` ? value.toLowerCase() : value,
+  ),
+  length: unary((value) =>
+    typeof value === `string` || Array.isArray(value) ? value.length : 0,
+  ),
   concat: compileConcat,
   coalesce: compileCoalesce,
   caseWhen: compileCaseWhen,
-  add: compileAdd,
-  subtract: compileSubtract,
-  multiply: compileMultiply,
-  divide: compileDivide,
-  date: compileDate,
-  datetime: compileDatetime,
+  add: binary((a, b) => (a ?? 0) + (b ?? 0)),
+  subtract: binary((a, b) => (a ?? 0) - (b ?? 0)),
+  multiply: binary((a, b) => (a ?? 0) * (b ?? 0)),
+  divide: binary((a, b) => ((b ?? 0) !== 0 ? (a ?? 0) / b! : null)),
+  date: unary(
+    (value) => toDateValue(value)?.toISOString().slice(0, 10) ?? null,
+  ),
+  datetime: unary((value) => toDateValue(value)?.toISOString() ?? null),
   strftime: compileStrftime,
-  isUndefined: compileIsUndefined,
-  isNull: compileIsNull,
+  isUndefined: unary((value) => value === undefined),
+  isNull: unary((value) => value === null),
 }
 
 export function getBuiltInFuncCompiler(name: string): FuncCompiler | undefined {

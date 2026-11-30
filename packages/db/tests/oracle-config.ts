@@ -973,6 +973,7 @@ const staticOracleProperties = [
   `collection-index.cursor-capability`,
   `ordered-runtime.startup`,
   `ordered-runtime.initial-cut`,
+  `ordered-runtime.window-startup`,
   `query-db.retention.startup-expiry-race`,
   `query-db.retention.startup-scan-refusal`,
   `subquery.public-parent-routing`,

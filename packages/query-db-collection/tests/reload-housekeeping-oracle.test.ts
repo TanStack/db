@@ -924,7 +924,7 @@ oracleProperty({
       }),
     ...(mode === 'eager' &&
       failure !== 'scan' &&
-      !retired && { refetch: 'original' }),
+      !retired && { refetch: 'original', listeners: 0 }),
   }),
   async driver(history, observe) {
     const {
@@ -1047,6 +1047,19 @@ oracleProperty({
         },
       }),
     )
+    const listeners = new Set<() => void>()
+    const on = collection.on.bind(collection)
+    vi.spyOn(collection, 'on').mockImplementation(
+      (...args: Parameters<typeof collection.on>) => {
+        const off = on(...args)
+        if (args[0] !== 'subscribers:change') return off
+        listeners.add(off)
+        return () => {
+          listeners.delete(off)
+          off()
+        }
+      },
+    )
     try {
       await peer?.preload()
       if (cache === 'cached')
@@ -1114,7 +1127,9 @@ oracleProperty({
             ?.map((row) => row.id) ?? [],
         refusal: refusalObserved,
         ...(path === 'source' && load && { load: loadResult }),
-        ...(mode === 'eager' && failure !== 'scan' && !retired && { refetch }),
+        ...(mode === 'eager' &&
+          failure !== 'scan' &&
+          !retired && { refetch, listeners: listeners.size }),
       })
     } finally {
       scanReleased = false

@@ -9,23 +9,29 @@
 // - it never appears as a string literal in packages/db/src;
 // - no other package's src or tests reads `.name` or a quoted `'name'`.
 //
-// Each cache value must be unique and must not be an identifier anywhere in
-// db or db-ivm src, so a renamed member cannot collide with a real property.
+// Each cache value must be unique and cannot already name a property in db
+// or db-ivm source. Local variable bindings occupy a separate namespace.
 //
 //   node scripts/mangle-private-members.mjs          check the cache (CI)
 //   node scripts/mangle-private-members.mjs --write  update the cache
 //
 // --write keeps existing assignments, drops names that are no longer safe,
 // and gives new safe names the next free short names, most-used first.
+// Add --compact to reassign all private spellings by frequency after a safety
+// change. Every output module uses the same checked cache in that build.
 import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
+import { build } from 'esbuild'
+import { assertPackageDistFresh } from '../packages/db/scripts/assert-dist-fresh.mjs'
+import { propertyNames } from './mangle-property-names.mjs'
 import { distTestFiles } from '../packages/db/scripts/dist-test-files.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const cachePath = path.join(root, 'packages/db/mangle-cache.json')
 const write = process.argv.includes('--write')
+const compact = process.argv.includes('--compact')
 
 const walk = (dir, exts) =>
   readdirSync(dir).flatMap((entry) => {
@@ -36,6 +42,56 @@ const walk = (dir, exts) =>
   })
 const dbSrc = path.join(root, 'packages/db/src')
 const dbFiles = walk(dbSrc, ['.ts'])
+// Prefer properties retained by the typical eager app when refreshing the
+// private wire. Lazy feature chunks still receive unique checked names.
+const appFiles = new Set()
+if (compact) {
+  for (const pkg of ['db', 'react-db', 'query-db-collection'])
+    await assertPackageDistFresh(root, pkg)
+  const { metafile } = await build({
+    absWorkingDir: root,
+    entryPoints: ['scripts/size-scenarios/app.js'],
+    bundle: true,
+    minify: true,
+    splitting: true,
+    write: false,
+    metafile: true,
+    outdir: 'out',
+    format: 'esm',
+    platform: 'browser',
+    tsconfigRaw: '{}',
+    external: ['react', 'react-dom', '@tanstack/query-core'],
+    alias: Object.fromEntries(
+      ['db', 'db-ivm', 'react-db', 'query-db-collection'].map((pkg) => [
+        `@tanstack/${pkg}`,
+        path.join(root, 'packages', pkg, 'dist/esm/index.js'),
+      ]),
+    ),
+    define: { 'process.env.NODE_ENV': '"production"' },
+  })
+  const outputs = metafile.outputs
+  const pending = Object.keys(outputs).filter(
+    (key) => outputs[key].entryPoint === 'scripts/size-scenarios/app.js',
+  )
+  if (pending.length !== 1)
+    throw new Error('Missing typical app entry for private-name allocation')
+  const seen = new Set()
+  for (const key of pending) {
+    if (seen.has(key)) continue
+    seen.add(key)
+    for (const [input, details] of Object.entries(outputs[key].inputs))
+      if (details.bytesInOutput > 0)
+        appFiles.add(
+          path
+            .resolve(root, input)
+            .replace('/dist/esm/', '/src/')
+            .replace(/\.js$/, '.ts'),
+        )
+    for (const imported of outputs[key].imports)
+      if (imported.kind === 'import-statement' && imported.path in outputs)
+        pending.push(imported.path)
+  }
+}
 const ivmFiles = walk(path.join(root, 'packages/db-ivm/src'), ['.ts'])
 
 const config = ts.getParsedCommandLineOfConfigFile(
@@ -110,6 +166,65 @@ const publicApiNames = new Set()
     }
   }
 
+  // Public signatures can expose inferred objects and non-exported result
+  // types. Follow the checker-resolved return graph, including nested generic
+  // arguments, without walking implementation blocks or external-library APIs.
+  const visitedTypes = new Set()
+  const visitPublicType = (type) => {
+    if (!type || visitedTypes.has(type)) return
+    visitedTypes.add(type)
+    if (type.isUnionOrIntersection()) type.types.forEach(visitPublicType)
+    for (const argument of type.aliasTypeArguments ?? [])
+      visitPublicType(argument)
+    if (
+      type.flags & ts.TypeFlags.Object &&
+      type.objectFlags & ts.ObjectFlags.Reference
+    )
+      checker.getTypeArguments(type).forEach(visitPublicType)
+    const declarations =
+      (type.aliasSymbol ?? type.getSymbol())?.declarations ?? []
+    const local = declarations.filter((decl) =>
+      inDbSrc(decl.getSourceFile().fileName),
+    )
+    if (declarations.length && !local.length) return
+    for (const decl of local) {
+      if (ts.isClassDeclaration(decl)) addPublicClassChain(decl)
+      visitPublicDecl(decl)
+    }
+    // Named declarations already expose their members and signatures through
+    // syntax. Expanding instantiated recursive APIs would revisit the same
+    // declaration with arbitrarily many generic substitutions.
+    if (
+      local.some(
+        (decl) =>
+          ts.isClassDeclaration(decl) ||
+          ts.isInterfaceDeclaration(decl) ||
+          ts.isTypeAliasDeclaration(decl),
+      )
+    )
+      return
+    for (const signature of type.getCallSignatures()) {
+      if (
+        signature.declaration &&
+        inDbSrc(signature.declaration.getSourceFile().fileName)
+      )
+        visitPublicType(checker.getReturnTypeOfSignature(signature))
+    }
+    for (const property of type.getProperties()) {
+      const decl = property.valueDeclaration ?? property.declarations?.[0]
+      if (
+        !decl ||
+        !inDbSrc(decl.getSourceFile().fileName) ||
+        isPrivateMember(decl)
+      )
+        continue
+      const name = property.getName()
+      publicApiNames.add(name)
+      if (!name.startsWith('_'))
+        visitPublicType(checker.getTypeOfSymbolAtLocation(property, decl))
+    }
+  }
+
   const visitedDecls = new Set()
   const visitPublicDecl = (decl) => {
     if (!decl || visitedDecls.has(decl)) return
@@ -117,6 +232,7 @@ const publicApiNames = new Set()
     visitedDecls.add(decl)
 
     const walkTypeNode = (node) => {
+      if (isPrivateMember(node) && !ts.isParameter(node)) return
       if (
         (ts.isPropertySignature(node) ||
           ts.isMethodSignature(node) ||
@@ -165,6 +281,15 @@ const publicApiNames = new Set()
         node.name.text.startsWith('_')
       ) {
         return
+      }
+      if (
+        ts.isFunctionLike(node) &&
+        !node.type &&
+        !hasModifier(node, ts.SyntaxKind.PrivateKeyword)
+      ) {
+        const signature = checker.getSignatureFromDeclaration(node)
+        if (signature)
+          visitPublicType(checker.getReturnTypeOfSignature(signature))
       }
       ts.forEachChild(node, walkTypeNode)
     }
@@ -230,6 +355,12 @@ const isEligibleInternalName = (name) =>
 const privateCandidates = new Set()
 const candidates = new Set()
 const useCounts = new Map()
+const appUseCounts = new Map()
+const countUse = (name, file) => {
+  useCounts.set(name, (useCounts.get(name) ?? 0) + 1)
+  if (appFiles.has(file))
+    appUseCounts.set(name, (appUseCounts.get(name) ?? 0) + 1)
+}
 for (const file of dbFiles) {
   const visit = (node) => {
     if (isClassMemberDecl(node) && node.name && ts.isIdentifier(node.name)) {
@@ -298,7 +429,7 @@ for (const file of dbFiles) {
   const checkName = (nameNode) => {
     const name = nameNode.text
     if (!candidates.has(name)) return
-    useCounts.set(name, (useCounts.get(name) ?? 0) + 1)
+    countUse(name, file)
     const symbol = checker.getSymbolAtLocation(nameNode)
     checkDecls(name, symbol?.declarations ?? [], nameNode)
   }
@@ -327,7 +458,7 @@ for (const file of dbFiles) {
     else if (ts.isShorthandPropertyAssignment(node)) {
       const name = node.name.text
       if (candidates.has(name)) {
-        useCounts.set(name, (useCounts.get(name) ?? 0) + 1)
+        countUse(name, file)
         const ctxProp = checker
           .getContextualType(node.parent)
           ?.getProperty(name)
@@ -339,7 +470,7 @@ for (const file of dbFiles) {
       if (ts.isIdentifier(key)) {
         const name = key.text
         if (candidates.has(name)) {
-          useCounts.set(name, (useCounts.get(name) ?? 0) + 1)
+          countUse(name, file)
           const parentType = checker.getTypeAtLocation(node.parent)
           const prop = parentType.getProperty(name)
           checkDecls(name, prop?.declarations ?? [], node)
@@ -414,11 +545,17 @@ for (const name of candidates) {
 }
 
 const safe = new Set([...candidates].filter((name) => !unsafe.has(name)))
-const identifiers = new Set(
-  [...dbFiles, ...ivmFiles]
-    .map((file) => readFileSync(file, 'utf8'))
-    .join('\n')
-    .match(/[A-Za-z_$][\w$]*/g),
+const existingProperties = new Set(
+  [...dbFiles, ...ivmFiles].flatMap((file) => [
+    ...propertyNames(
+      ts.createSourceFile(
+        file,
+        readFileSync(file, 'utf8'),
+        ts.ScriptTarget.Latest,
+        true,
+      ),
+    ),
+  ]),
 )
 const cache = JSON.parse(readFileSync(cachePath, 'utf8'))
 
@@ -426,7 +563,12 @@ if (write) {
   const next = {}
   const taken = new Set()
   for (const [name, short] of Object.entries(cache))
-    if (safe.has(name) && !identifiers.has(short) && !taken.has(short)) {
+    if (
+      !compact &&
+      safe.has(name) &&
+      !existingProperties.has(short) &&
+      !taken.has(short)
+    ) {
       next[name] = short
       taken.add(short)
     }
@@ -443,13 +585,14 @@ if (write) {
     .filter((name) => !(name in next))
     .sort(
       (a, b) =>
-        (useCounts.get(b) ?? 0) * b.length -
-          (useCounts.get(a) ?? 0) * a.length || a.localeCompare(b),
+        (appUseCounts.get(b) ?? 0) - (appUseCounts.get(a) ?? 0) ||
+        (useCounts.get(b) ?? 0) - (useCounts.get(a) ?? 0) ||
+        a.localeCompare(b),
     )
   for (const name of added) {
     let short
     do short = free.next().value
-    while (identifiers.has(short) || taken.has(short) || safe.has(short))
+    while (existingProperties.has(short) || taken.has(short) || safe.has(short))
     next[name] = short
     taken.add(short)
   }
@@ -465,8 +608,10 @@ if (write) {
     if (!candidates.has(name))
       problems.push(`${name}: no longer a private member (run --write)`)
     else if (unsafe.has(name)) problems.push(`${name}: ${unsafe.get(name)}`)
-    if (identifiers.has(short))
-      problems.push(`${name} -> ${short}: ${short} is an identifier in src`)
+    if (existingProperties.has(short))
+      problems.push(
+        `${name} -> ${short}: ${short} is an existing property in src`,
+      )
     if (shorts.has(short))
       problems.push(`${name} -> ${short}: also used for ${shorts.get(short)}`)
     shorts.set(short, name)

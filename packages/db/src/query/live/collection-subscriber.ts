@@ -54,6 +54,7 @@ export class CollectionSubscriber<
   // Direct load tracking callback for ordered path (set during subscribeToOrderedChanges,
   // used by loadNextItems for subsequent requestLimitedSnapshot calls)
   private orderedLoader: OrderedSourceLoader | undefined
+  private orderedLoaderStart: Promise<void> | undefined
   // Each needed key's failed request is a request error until a later load
   // of the key succeeds or the query no longer needs it. Lazily created when
   // lazy demand is actually used.
@@ -484,8 +485,9 @@ export class CollectionSubscriber<
     if (LoaderCtor) {
       startLoader(LoaderCtor)
     } else {
-      const pendingStart = loadOnDemandRuntime()
+      const pendingStart = (this.orderedLoaderStart = loadOnDemandRuntime()
         .then((runtime) => {
+          this.orderedLoaderStart = undefined
           startLoader(runtime.OrderedSourceLoader)
           if (subscriptionHolder.current) {
             this.collectionConfigBuilder.scheduleGraphRunIfSyncRunCurrent(
@@ -497,7 +499,7 @@ export class CollectionSubscriber<
           if (subscriptionHolder.current)
             this.collectionConfigBuilder.recordSubsetError(error, true)
           throw error
-        })
+        }))
       this.collectionConfigBuilder.trackOrderedLoadPromise(pendingStart, true)
       this.collectionConfigBuilder.trackSubsetLoadPromise(pendingStart)
     }
@@ -569,9 +571,13 @@ export class CollectionSubscriber<
     }
 
     try {
-      const pending = this.orderedLoader?.loadMore(
-        this.collectionConfigBuilder.getActiveWindowOperationGeneration(),
-      )
+      // Startup joins the operation before a loader exists. Its requests and
+      // continuations then join through the existing subset-load tracker.
+      const pending =
+        this.orderedLoaderStart ??
+        this.orderedLoader?.loadMore(
+          this.collectionConfigBuilder.getActiveWindowOperationGeneration(),
+        )
       if (pending) {
         this.collectionConfigBuilder.trackSubsetLoadOperationPromise(pending)
       }

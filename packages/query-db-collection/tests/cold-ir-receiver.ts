@@ -1,5 +1,6 @@
 import { QueryClient } from '@tanstack/query-core'
 import { createCollection } from '@tanstack/db'
+import { withOracleCleanup } from '../../db/tests/oracle-cleanup.js'
 import { queryCollectionOptions } from '../src/query.js'
 import type { LoadSubsetOptions, SyncConfigRes } from '@tanstack/db'
 
@@ -12,10 +13,19 @@ export async function receiveColdSubset(
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
+  let leadingReads = 0
+  const matching = { ...row, eligible: true }
+  Object.defineProperty(matching, 'leadingRead', {
+    get() {
+      leadingReads++
+      return true
+    },
+  })
+  const nonmatching = { ...row, id: 2, eligible: false }
   const options = queryCollectionOptions({
     queryClient: client,
     queryKey: ['cold-received-subset'],
-    queryFn: async () => [row],
+    queryFn: () => Promise.resolve(request.orderBy ? [matching] : []),
     getKey: (item) => item.id,
     syncMode: 'on-demand',
   })
@@ -33,17 +43,19 @@ export async function receiveColdSubset(
       },
     },
   })
-  try {
+  return withOracleCleanup(async () => {
     await receiver.preload()
     // An ownerless direct row makes a later unbounded subset fetch reconcile
     // the received WHERE expression as well as ordered-page expressions.
-    await receiver.utils.writeInsert(row)
+    await receiver.utils.writeInsert(
+      request.orderBy ? [matching] : [matching, nonmatching],
+    )
     if (!sync?.loadSubset) throw new Error('Missing subset receiver')
     const result = sync.loadSubset(request)
     if (result !== true) await result
-    return receiver.toArray.map((item) => item.id)
-  } finally {
-    await receiver.cleanup()
-    client.clear()
-  }
+    return {
+      rows: receiver.toArray.map((item) => item.id),
+      orderedEvaluation: leadingReads > 0,
+    }
+  }, [() => receiver.cleanup(), () => client.clear()])
 }

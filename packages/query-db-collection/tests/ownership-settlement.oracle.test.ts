@@ -27,6 +27,7 @@ import {
   violation,
 } from '../../db/tests/oracle-property.js'
 
+import { withOracleCleanup } from '../../db/tests/oracle-cleanup.js'
 import { createDeferred } from '../../db/src/deferred.js'
 import { queryCollectionOptions } from '../src/query.js'
 import { InvalidQueryResultError } from '../src/errors.js'
@@ -2229,6 +2230,7 @@ const bootstrapRefusals = [
   'bootstrap key factory',
   'construct enabled',
   'bootstrap subscribe',
+  'install options',
   'install subscribe',
   'runtime import',
   'warm subscribe',
@@ -2299,7 +2301,7 @@ oracleProperty({
       'refusal phase',
       history.refusal === 'warm subscribe' ||
         history.refusal === 'warm construct' ||
-        history.refusal === 'install subscribe'
+        ['install subscribe', 'install options'].includes(history.refusal)
         ? 'advanced'
         : history.refusal === 'bootstrap subscribe' ||
             history.refusal === 'construct enabled'
@@ -2309,6 +2311,7 @@ oracleProperty({
             ? 'eager'
             : undefined,
     ),
+    fact('installation subscription', history.refusal === 'install subscribe'),
     fact('peer adoption', 'adopted' in history),
     fact('startup refusal', history.refusal),
     fact('resources after refusal', {
@@ -2316,14 +2319,14 @@ oracleProperty({
         Number(history.peer) +
         Number(
           history.refusal === 'runtime import' ||
-            history.refusal === 'install subscribe',
+            ['install subscribe', 'install options'].includes(history.refusal),
         ),
       watchers: Number(history.peer),
       listeners: 0,
       observers: Number(
         (history.peer && 'cached' in history) || 'adopted' in history,
       ),
-      ...(!['runtime import', 'install subscribe'].includes(
+      ...(!['runtime import', 'install subscribe', 'install options'].includes(
         history.refusal,
       ) && {
         write: 'SyncNotInitializedError',
@@ -2344,274 +2347,327 @@ oracleProperty({
   async driver(history: StartRefusalHistory, observe) {
     const { refusal, peer: hasPeer } = history
     const delivery = createDeferred<void>()
-    vi.resetModules()
-    const { queryCollectionOptions: optionsFor } =
-      await import('../src/query.js')
-    const { createCollection: makeCollection } = await import('@tanstack/db')
-    const { persistedCollectionOptions } =
-      await import('../../db-sqlite-persistence-core/src/index.js')
-    const { createStorage } =
-      await import('./persisted-direct-write-support.js')
-    const id = 'startup-refusal'
-    const storage =
-      'storage' in history ? createStorage(history.storage, [], id) : undefined
-    let installing = false
-    let enteredAdvanced = false
-    let refusalPhase: string | undefined
-    if (storage) {
-      vi.doMock('../src/query-sync', async (original) => {
-        await delivery.promise
-        installing = true
-        if (refusal === 'runtime import') throw keyError
-        const module = await original<typeof QuerySyncModule>()
-        return {
-          ...module,
-          startQuerySync(...args: Parameters<typeof module.startQuerySync>) {
-            enteredAdvanced = true
-            return module.startQuerySync(...args)
-          },
-        }
-      })
-    }
-    if (refusal === 'warm subscribe' || refusal === 'warm construct') {
-      delivery.resolve()
-      // Constructing on-demand options starts the actual advanced runtime
-      // import. This receiver then starts after that same module is warm.
-      optionsFor({
-        queryClient: createQueryClient(),
-        queryKey: ['warm-runtime'],
-        syncMode: 'on-demand',
-        queryFn: async () => [],
-        getKey: (row: { id: string }) => row.id,
-      })
-      await import('../src/query-sync')
-      await new Promise<void>((resolve) => setTimeout(resolve, 0))
-    }
-    const client = createQueryClient()
-    client.setQueryDefaults([id], { gcTime: Infinity })
-    const mount = vi.spyOn(client, 'mount')
-    const unmount = vi.spyOn(client, 'unmount')
-    const mounts = () => mount.mock.calls.length - unmount.mock.calls.length
-    const cache = client.getQueryCache()
-    const subscribe = cache.subscribe
-    const watchers = new Set<() => void>()
-    let observerAdded = false
-    let armed = false
-    const retireObservers = new Set<() => void>()
-    const stopRecording = subscribe((event) => {
-      if (event.type === 'observerAdded')
-        retireObservers.add(() => event.observer.destroy())
-      if (
-        armed &&
-        event.type === 'observerAdded' &&
-        event.query.queryKey[0] === id
-      )
-        observerAdded = true
-    })
-    vi.spyOn(cache, 'subscribe').mockImplementation((listener) => {
-      const detach = subscribe(listener)
-      watchers.add(detach)
-      return () => {
-        watchers.delete(detach)
-        detach()
-      }
-    })
-    const peer = hasPeer
-      ? makeCollection(
-          optionsFor({
-            queryClient: client,
-            queryKey: ['cached' in history ? id : 'startup-peer'],
-            queryFn: async () => [{ id: 'peer' }],
-            getKey: ({ id }) => id,
-          }),
-        )
-      : undefined
-    const keyError = new Error('query key refused startup')
-    const queryFn = vi.fn(async () => [{ id: 'result' }])
-    let keyReads = 0
-    let adoptionObserved = false
-    let retireAdopted: (() => void) | undefined
-    const options = optionsFor({
-      id,
-      queryClient: client,
-      queryKey: () => {
-        if (armed) {
-          keyReads++
-          if (
-            refusal === 'key factory' ||
-            (refusal === 'bootstrap key factory' && keyReads === 2)
-          )
-            throw keyError
-        }
-        return [id]
+    const teardown: Array<() => unknown> = [
+      () => {
+        delivery.resolve()
+        vi.doUnmock('../src/query-sync')
       },
-      enabled: () => {
+    ]
+    return withOracleCleanup(async () => {
+      vi.resetModules()
+      const { queryCollectionOptions: optionsFor } =
+        await import('../src/query.js')
+      const { createCollection: makeCollection } = await import('@tanstack/db')
+      const { persistedCollectionOptions } =
+        await import('../../db-sqlite-persistence-core/src/index.js')
+      const { createStorage } =
+        await import('./persisted-direct-write-support.js')
+      const id = 'startup-refusal'
+      const storage =
+        'storage' in history
+          ? createStorage(history.storage, [], id)
+          : undefined
+      teardown.push(() => storage?.close())
+      let installing = false
+      let enteredAdvanced = false
+      let refusalPhase: string | undefined
+      if (storage) {
+        vi.doMock('../src/query-sync', async (original) => {
+          await delivery.promise
+          installing = true
+          if (refusal === 'runtime import') throw keyError
+          const module = await original<typeof QuerySyncModule>()
+          return {
+            ...module,
+            startQuerySync(...args: Parameters<typeof module.startQuerySync>) {
+              enteredAdvanced = true
+              return module.startQuerySync(...args)
+            },
+          }
+        })
+      }
+      if (refusal === 'warm subscribe' || refusal === 'warm construct') {
+        delivery.resolve()
+        // Constructing on-demand options starts the actual advanced runtime
+        // import. This receiver then starts after that same module is warm.
+        optionsFor({
+          queryClient: createQueryClient(),
+          queryKey: ['warm-runtime'],
+          syncMode: 'on-demand',
+          queryFn: async () => [],
+          getKey: (row: { id: string }) => row.id,
+        })
+        await import('../src/query-sync')
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      }
+      const client = createQueryClient()
+      teardown.splice(1, 0, () => client.clear())
+      client.setQueryDefaults([id], { gcTime: Infinity })
+      const mount = vi.spyOn(client, 'mount')
+      const unmount = vi.spyOn(client, 'unmount')
+      const mounts = () => mount.mock.calls.length - unmount.mock.calls.length
+      const cache = client.getQueryCache()
+      const subscribe = cache.subscribe
+      const watchers = new Set<() => void>()
+      let observerAdded = false
+      let armed = false
+      let preparedObserver: unknown
+      let installationSubscription = false
+      const subscribeObserver = QueryObserver.prototype.subscribe
+      const subscriptionSpy = vi
+        .spyOn(QueryObserver.prototype, 'subscribe')
+        .mockImplementation(function (
+          this: QueryObserver,
+          ...args: Parameters<typeof subscribeObserver>
+        ) {
+          const unsubscribe = subscribeObserver.apply(this, args)
+          if (armed && !enteredAdvanced) preparedObserver = this
+          if (armed && enteredAdvanced && refusal === 'install subscribe') {
+            installationSubscription = this === preparedObserver
+            refusalPhase = 'advanced'
+            throw keyError
+          }
+          return unsubscribe
+        })
+      teardown.splice(1, 0, () => subscriptionSpy.mockRestore())
+      const retireObservers = new Set<() => void>()
+      const stopRecording = subscribe((event) => {
+        if (event.type === 'observerAdded')
+          retireObservers.add(() => event.observer.destroy())
         if (
           armed &&
-          (([
-            'bootstrap subscribe',
-            'eager subscribe',
-            'warm subscribe',
-          ].includes(refusal) &&
-            observerAdded) ||
-            (refusal === 'install subscribe' && installing) ||
-            ['construct enabled', 'warm construct', 'eager construct'].includes(
-              refusal,
-            ))
-        ) {
-          if ('adopted' in history && !adoptionObserved) {
-            adoptionObserved = true
-            const observer = new QueryObserver(client, {
-              queryKey: [id],
-              enabled: false,
-              queryFn: async () => [{ id: 'peer' }],
-            })
-            client.setQueryData([id], [{ id: 'peer' }])
-            const unsubscribe = observer.subscribe(() => {})
-            retireAdopted = () => {
-              unsubscribe()
-              observer.destroy()
-            }
-          }
-          refusalPhase = enteredAdvanced
-            ? 'advanced'
-            : watchers.size > Number(hasPeer)
-              ? 'bootstrap'
-              : 'eager'
-          throw keyError
-        }
-        return false
-      },
-      queryFn,
-      getKey: ({ id: key }) => key,
-    })
-    const metadata = createInMemorySyncMetadataApi<string, { id: string }>().api
-    const collection = makeCollection(
-      storage
-        ? persistedCollectionOptions({
-            ...options,
-            persistence: storage.persistence,
-          })
-        : {
-            ...options,
-            sync: {
-              sync: (params: Parameters<typeof options.sync.sync>[0]) =>
-                options.sync.sync(
-                  refusal === 'persistence capability'
-                    ? {
-                        ...params,
-                        metadata: { ...metadata, persistence: undefined! },
-                      }
-                    : params,
-                ),
-            },
-          },
-    )
-    const listeners = new Set<() => void>()
-    const on = collection.on.bind(collection)
-    vi.spyOn(collection, 'on').mockImplementation(
-      (...args: Parameters<typeof collection.on>) => {
-        const off = on(...args)
-        if (args[0] !== 'subscribers:change') return off
-        listeners.add(off)
+          event.type === 'observerAdded' &&
+          event.query.queryKey[0] === id
+        )
+          observerAdded = true
+      })
+      vi.spyOn(cache, 'subscribe').mockImplementation((listener) => {
+        const detach = subscribe(listener)
+        watchers.add(detach)
         return () => {
-          listeners.delete(off)
-          off()
+          watchers.delete(detach)
+          detach()
         }
-      },
-    )
-    try {
-      await peer?.preload()
-      if ('cached' in history && history.cached && !hasPeer)
-        client.setQueryData([id], [{ id: 'cached' }])
-      armed = true
-      const starting = settle(
-        Promise.resolve().then(() => collection.preload()),
-      )
-      if (refusal === 'install subscribe' || refusal === 'runtime import')
-        delivery.resolve()
-      const started = await starting
-      const error = started.outcome === 'rejected' ? started.error : undefined
-      const errorName = diagnosticField(error, 'name')
-      const expectedPhase =
-        refusal === 'warm subscribe' ||
-        refusal === 'warm construct' ||
-        refusal === 'install subscribe'
-          ? 'advanced'
-          : refusal === 'bootstrap subscribe' || refusal === 'construct enabled'
-            ? 'bootstrap'
-            : refusal === 'eager subscribe' || refusal === 'eager construct'
-              ? 'eager'
-              : undefined
-      observe(
-        'reach',
-        refusalPhase === expectedPhase
-          ? refusalReach(history)
-          : `unexpected ${refusalPhase} refusal`,
-      )
-      observe('refusal phase', refusalPhase)
-      observe('peer adoption', adoptionObserved)
-      observe(
-        'startup refusal',
-        error === keyError ||
-          (error instanceof Error && error.cause === keyError)
-          ? refusal
-          : errorName === 'InvalidSyncPersistenceCapabilityError'
-            ? 'persistence capability'
-            : errorName,
-      )
-      const failedInstallation =
-        refusal === 'runtime import' || refusal === 'install subscribe'
-      const write = failedInstallation
-        ? undefined
-        : await settle(
-            Promise.resolve().then(() =>
-              options.utils.writeInsert({ id: 'write' }),
-            ),
+      })
+      const peer = hasPeer
+        ? makeCollection(
+            optionsFor({
+              queryClient: client,
+              queryKey: ['cached' in history ? id : 'startup-peer'],
+              queryFn: async () => [{ id: 'peer' }],
+              getKey: ({ id }) => id,
+            }),
           )
-      observe('resources after refusal', {
-        mounts: mounts(),
-        watchers: watchers.size,
-        listeners: listeners.size,
-        observers:
-          cache.find({ queryKey: [id], exact: true })?.getObserversCount() ?? 0,
-        ...(write && {
-          write:
-            write.outcome === 'rejected'
-              ? diagnosticField(write.error, 'name')
-              : 'accepted',
-        }),
-        providerCalls: queryFn.mock.calls.length,
-        ...('cached' in history && {
-          cacheExists:
-            cache.find({ queryKey: [id], exact: true }) !== undefined,
-          cache:
-            client
-              .getQueryData<Array<{ id: string }>>([id])
-              ?.map(({ id: key }) => key) ?? [],
-        }),
+        : undefined
+      const keyError = new Error('query key refused startup')
+      const queryFn = vi.fn(async () => [{ id: 'result' }])
+      let keyReads = 0
+      let adoptionObserved = false
+      let retireAdopted: (() => void) | undefined
+      const options = optionsFor({
+        id,
+        queryClient: client,
+        queryKey: () => {
+          if (armed) {
+            keyReads++
+            if (
+              refusal === 'key factory' ||
+              (refusal === 'bootstrap key factory' && keyReads === 2)
+            )
+              throw keyError
+          }
+          return [id]
+        },
+        enabled: () => {
+          if (
+            armed &&
+            (([
+              'bootstrap subscribe',
+              'eager subscribe',
+              'warm subscribe',
+            ].includes(refusal) &&
+              observerAdded) ||
+              (refusal === 'install options' && installing) ||
+              [
+                'construct enabled',
+                'warm construct',
+                'eager construct',
+              ].includes(refusal))
+          ) {
+            if ('adopted' in history && !adoptionObserved) {
+              adoptionObserved = true
+              const observer = new QueryObserver(client, {
+                queryKey: [id],
+                enabled: false,
+                queryFn: async () => [{ id: 'peer' }],
+              })
+              client.setQueryData([id], [{ id: 'peer' }])
+              const unsubscribe = observer.subscribe(() => {})
+              retireAdopted = () => {
+                unsubscribe()
+                observer.destroy()
+              }
+            }
+            refusalPhase = enteredAdvanced
+              ? 'advanced'
+              : watchers.size > Number(hasPeer)
+                ? 'bootstrap'
+                : 'eager'
+            throw keyError
+          }
+          return false
+        },
+        queryFn,
+        getKey: ({ id: key }) => key,
       })
-      await collection.cleanup()
-      await peer?.cleanup()
-      observe('resources after cleanup', {
-        mounts: mounts(),
-        watchers: watchers.size,
-      })
-    } finally {
-      armed = false
-      installing = false
-      delivery.resolve()
-      vi.doUnmock('../src/query-sync')
-      await Promise.allSettled([collection.cleanup(), peer?.cleanup()])
-      stopRecording()
-      retireAdopted?.()
-      for (const retire of retireObservers) retire()
-      for (const detach of watchers) detach()
-      for (const off of listeners) off()
-      while (mounts() > 0) client.unmount()
-      client.clear()
-      await storage?.close()
-    }
+      const metadata = createInMemorySyncMetadataApi<string, { id: string }>()
+        .api
+      const collection = makeCollection(
+        storage
+          ? persistedCollectionOptions({
+              ...options,
+              persistence: storage.persistence,
+            })
+          : {
+              ...options,
+              sync: {
+                sync: (params: Parameters<typeof options.sync.sync>[0]) =>
+                  options.sync.sync(
+                    refusal === 'persistence capability'
+                      ? {
+                          ...params,
+                          metadata: { ...metadata, persistence: undefined! },
+                        }
+                      : params,
+                  ),
+              },
+            },
+      )
+      const listeners = new Set<() => void>()
+      const on = collection.on.bind(collection)
+      vi.spyOn(collection, 'on').mockImplementation(
+        (...args: Parameters<typeof collection.on>) => {
+          const off = on(...args)
+          if (args[0] !== 'subscribers:change') return off
+          listeners.add(off)
+          return () => {
+            listeners.delete(off)
+            off()
+          }
+        },
+      )
+      return withOracleCleanup(async () => {
+        await peer?.preload()
+        if ('cached' in history && history.cached && !hasPeer)
+          client.setQueryData([id], [{ id: 'cached' }])
+        armed = true
+        const starting = settle(
+          Promise.resolve().then(() => collection.preload()),
+        )
+        if (
+          ['install subscribe', 'install options', 'runtime import'].includes(
+            refusal,
+          )
+        )
+          delivery.resolve()
+        const started = await starting
+        const error = started.outcome === 'rejected' ? started.error : undefined
+        const errorName = diagnosticField(error, 'name')
+        const expectedPhase =
+          refusal === 'warm subscribe' ||
+          refusal === 'warm construct' ||
+          ['install subscribe', 'install options'].includes(refusal)
+            ? 'advanced'
+            : refusal === 'bootstrap subscribe' ||
+                refusal === 'construct enabled'
+              ? 'bootstrap'
+              : refusal === 'eager subscribe' || refusal === 'eager construct'
+                ? 'eager'
+                : undefined
+        observe(
+          'reach',
+          refusalPhase === expectedPhase
+            ? refusalReach(history)
+            : `unexpected ${refusalPhase} refusal`,
+        )
+        observe('refusal phase', refusalPhase)
+        observe('installation subscription', installationSubscription)
+        observe('peer adoption', adoptionObserved)
+        observe(
+          'startup refusal',
+          error === keyError ||
+            (error instanceof Error && error.cause === keyError)
+            ? refusal
+            : errorName === 'InvalidSyncPersistenceCapabilityError'
+              ? 'persistence capability'
+              : errorName,
+        )
+        const failedInstallation = [
+          'runtime import',
+          'install subscribe',
+          'install options',
+        ].includes(refusal)
+        const write = failedInstallation
+          ? undefined
+          : await settle(
+              Promise.resolve().then(() =>
+                options.utils.writeInsert({ id: 'write' }),
+              ),
+            )
+        observe('resources after refusal', {
+          mounts: mounts(),
+          watchers: watchers.size,
+          listeners: listeners.size,
+          observers:
+            cache.find({ queryKey: [id], exact: true })?.getObserversCount() ??
+            0,
+          ...(write && {
+            write:
+              write.outcome === 'rejected'
+                ? diagnosticField(write.error, 'name')
+                : 'accepted',
+          }),
+          providerCalls: queryFn.mock.calls.length,
+          ...('cached' in history && {
+            cacheExists:
+              cache.find({ queryKey: [id], exact: true }) !== undefined,
+            cache:
+              client
+                .getQueryData<Array<{ id: string }>>([id])
+                ?.map(({ id: key }) => key) ?? [],
+          }),
+        })
+        await collection.cleanup()
+        await peer?.cleanup()
+        observe('resources after cleanup', {
+          mounts: mounts(),
+          watchers: watchers.size,
+        })
+      }, [
+        () => {
+          armed = false
+          installing = false
+          delivery.resolve()
+          vi.doUnmock('../src/query-sync')
+        },
+        () => collection.cleanup(),
+        () => peer?.cleanup(),
+        () => stopRecording(),
+        () => retireAdopted?.(),
+        () => {
+          for (const retire of retireObservers) retire()
+        },
+        () => {
+          for (const detach of watchers) detach()
+        },
+        () => {
+          for (const off of listeners) off()
+        },
+        () => {
+          while (mounts() > 0) client.unmount()
+        },
+      ])
+    }, teardown)
   },
   check: (_history, trace, expected) =>
     checkCuts(trace, expected, 'Query sync start ownership'),

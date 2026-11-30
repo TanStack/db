@@ -162,7 +162,26 @@ oracleProperty({
     subscription: history.expected === null ? [] : [1],
     snapshot: history.expected === null ? [] : [1],
     prototype: true,
-    ...('subset' in history && { subsetRows: [1] }),
+    ...('subset' in history && {
+      subsetRows: history.subset === 'where' ? [2] : [1],
+      ...(history.subset === 'order' && { orderedEvaluation: true }),
+    }),
+    ...(history.first === 'query' && {
+      compilerSurface: {
+        fields: [
+          'aliasRemapping',
+          'aliasToCollectionId',
+          'collectionId',
+          'pipeline',
+          'sourceWhereClauses',
+          'valueIdentity',
+        ],
+        identityMethods: ['equality', 'exact', 'serializeEquality'],
+        mapped: true,
+        remapping: true,
+        filters: true,
+      },
+    }),
     ...('receivedQuery' in history && {
       queryRows: history.expected ? [1] : [],
     }),
@@ -255,11 +274,23 @@ oracleProperty({
           await import('../../../../query-db-collection/tests/cold-ir-receiver.js')
         const request =
           history.subset === 'where'
-            ? { where: func<boolean>('not', [func('isNull', [single])]) }
+            ? {
+                where: func<boolean>('and', [
+                  func<boolean>('eq', [
+                    ref(['eligible']),
+                    { type: 'val', value: true } as BasicExpression,
+                  ]),
+                  func<boolean>('not', [func('isNull', [single])]),
+                ]),
+              }
             : {
                 orderBy: [
                   {
-                    expression: single,
+                    expression: func('caseWhen', [
+                      ref(['leadingRead']),
+                      single,
+                      { type: 'val', value: null } as BasicExpression,
+                    ]),
                     compareOptions: {
                       direction: 'asc' as const,
                       nulls: 'first' as const,
@@ -270,7 +301,10 @@ oracleProperty({
                 limit: 1,
               }
         try {
-          observe('subsetRows', await receiveColdSubset(row, request))
+          const result = await receiveColdSubset(row, request)
+          observe('subsetRows', result.rows)
+          if (history.subset === 'order')
+            observe('orderedEvaluation', result.orderedEvaluation)
         } catch (error) {
           observe('subsetRows', {
             error: error instanceof Error ? error.message : String(error),
@@ -293,7 +327,7 @@ oracleProperty({
             const { D2, output } = await import('@tanstack/db-ivm')
             const graph = new D2()
             const input = graph.newInput<[number, typeof row]>()
-            const { pipeline } = compileQuery(
+            const result = compileQuery(
               plan,
               { items: input },
               { [collection.id]: collection },
@@ -303,6 +337,36 @@ oracleProperty({
               {},
               () => {},
             )
+            const surface = result as unknown as Record<string, unknown>
+            const identity = surface.valueIdentity as
+              Record<string, unknown> | undefined
+            const aliases = surface.aliasToCollectionId as
+              Record<string, unknown> | undefined
+            const remapping = surface.aliasRemapping as
+              Record<string, unknown> | undefined
+            observe('compilerSurface', {
+              fields: [
+                'aliasRemapping',
+                'aliasToCollectionId',
+                'collectionId',
+                'pipeline',
+                'sourceWhereClauses',
+                'valueIdentity',
+              ].filter((field) => field in surface),
+              identityMethods: [
+                'equality',
+                'exact',
+                'serializeEquality',
+              ].filter(
+                (field) =>
+                  typeof Reflect.get(identity ?? {}, field) === 'function',
+              ),
+              mapped: aliases?.items === collection.id,
+              remapping:
+                remapping !== undefined && Object.keys(remapping).length === 0,
+              filters: surface.sourceWhereClauses instanceof Map,
+            })
+            const { pipeline } = result
             pipeline.pipe(
               output((message) => {
                 for (const [[, [value]], weight] of message.getInner()) {

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { vi } from 'vitest'
 import { differs, oracleProperty, pass } from '../oracle-config.js'
+import { withOracleCleanup } from '../oracle-cleanup.js'
 import { createDeferred } from '../../src/deferred.js'
 import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
 
@@ -328,6 +329,312 @@ oracleProperty({
         trace.map((entry) =>
           entry.checkpoint === 'immediate'
             ? { ...entry, value: { rows: [1, 2], status: 'ready' } }
+            : entry,
+        ),
+    },
+  ],
+})
+
+/**
+ * A window operation started during cold loader admission has the same
+ * publication obligation as one started with an available loader. It cannot
+ * advance getWindow or settle until its completed window is public. Cleanup
+ * aborts unfinished operations; a completed literal operation stays complete.
+ * The held host module and provider are independent boundaries. Superseding
+ * moves must settle on the last requested window after their shared work.
+ */
+const startupWindowHistories = (['cold', 'warm'] as const).flatMap(
+  (temperature) =>
+    (temperature === 'cold'
+      ? (['success', 'refusal'] as const)
+      : (['success'] as const)
+    ).flatMap((outcome) =>
+      (['synchronous', 'asynchronous'] as const).flatMap((settlement) =>
+        [false, true].flatMap((retired) =>
+          [false, true].map((superseded) => ({
+            temperature,
+            outcome,
+            settlement,
+            retired,
+            superseded,
+          })),
+        ),
+      ),
+    ),
+)
+const startupWindowState = (h: (typeof startupWindowHistories)[number]) =>
+  `${h.temperature} ${h.outcome} ${h.settlement} ${h.retired ? 'retired' : 'active'} ${h.superseded ? 'superseded' : 'single'}`
+
+oracleProperty({
+  id: 'ordered-runtime.window-startup',
+  law: {
+    statement:
+      'A window move joins pending loader startup and acquisition until publication. Startup refusal or cleanup rejects unfinished moves without advancing their settled window.',
+    authority:
+      'ARCHITECTURE.md: Atomic window publication, cleanup, and the approved cold initial cut.',
+    limits:
+      'One unindexed numeric source, cold/warm actual module delivery, literal/Promise provider answers, one or two window moves, module refusal and cleanup before release.',
+  },
+  owns: [
+    'src/query/live/collection-subscriber.ts',
+    'src/query/live/collection-config-builder.ts#setWindow',
+  ],
+  histories: {
+    enumerated: startupWindowHistories,
+    states: startupWindowHistories.map(startupWindowState),
+  },
+  model(h) {
+    const mayCompleteImmediately =
+      h.temperature === 'warm' && h.settlement === 'synchronous'
+    const limits = h.superseded ? [2, 3] : [2]
+    const last = limits.at(-1)!
+    // The initial synchronous cut does not impose synchronous explicit moves.
+    // Accept either scheduling choice, but each choice owes a coherent window.
+    return (mayCompleteImmediately ? [false, true] : [false]).map(
+      (immediate) => ({
+        immediate: {
+          literal: limits.map(() => immediate),
+          rows: immediate
+            ? [1, 2, 3].slice(0, last)
+            : mayCompleteImmediately
+              ? [1]
+              : [],
+          window: { offset: 0, limit: immediate ? last : 1 },
+        },
+        ...(h.settlement === 'asynchronous' &&
+          !h.retired &&
+          h.outcome === 'success' && {
+            'before provider': {
+              completed: limits.map(() => false),
+              rows: [],
+              window: { offset: 0, limit: 1 },
+            },
+          }),
+        settlements: limits.map((limit) =>
+          immediate || (!h.retired && h.outcome === 'success')
+            ? {
+                outcome: 'fulfilled',
+                rows: [1, 2, 3].slice(0, immediate ? limit : last),
+                window: { offset: 0, limit: immediate ? limit : last },
+              }
+            : { outcome: h.retired ? 'abort' : 'module refusal' },
+        ),
+      }),
+    )
+  },
+  async driver(h, observe) {
+    vi.resetModules()
+    const { createCollection, createLiveQueryCollection } =
+      await import('../../src/index.js')
+    const { loadOnDemandRuntime } =
+      await import('../../src/query/live/on-demand-runtime.js')
+    const requested = createDeferred<void>()
+    const deliver = createDeferred<void>()
+    const delivered = createDeferred<void>()
+    const provider = createDeferred<void>()
+    const providerStarted = createDeferred<void>()
+    const hostEvents: Array<'success' | 'refusal'> = []
+    const refusal = new Error('window startup module refusal')
+    vi.doMock(
+      '../../src/query/live/ordered-source-loader.js',
+      async (original) => {
+        requested.resolve()
+        try {
+          await deliver.promise
+          const module = await original()
+          hostEvents.push('success')
+          return module
+        } catch (error) {
+          hostEvents.push('refusal')
+          throw error
+        } finally {
+          delivered.resolve()
+        }
+      },
+    )
+    const truth = [
+      { id: 1, rank: 1 },
+      { id: 2, rank: 2 },
+      { id: 3, rank: 3 },
+    ]
+    const source = createCollection<{ id: number; rank: number }>({
+      getKey: (row) => row.id,
+      syncMode: 'on-demand',
+      autoIndex: 'off',
+      sync: {
+        sync({ markReady, begin, write, commit }) {
+          markReady()
+          return {
+            loadSubset(options) {
+              providerStarted.resolve()
+              const supply = () => {
+                if (options.signal?.aborted) return
+                begin()
+                for (const row of truth.slice(0, options.limit ?? truth.length))
+                  write({
+                    type: source.has(row.id) ? 'update' : 'insert',
+                    value: row,
+                  })
+                commit()
+              }
+              if (h.settlement === 'asynchronous')
+                return provider.promise.then(supply)
+              supply()
+              return true
+            },
+          }
+        },
+      },
+    })
+    const live = createLiveQueryCollection((q) =>
+      q
+        .from({ row: source })
+        .orderBy(({ row }) => row.rank)
+        .limit(1),
+    )
+    return withOracleCleanup(async () => {
+      await requested.promise
+      if (h.temperature === 'warm') {
+        deliver.resolve()
+        await loadOnDemandRuntime()
+      }
+      const temperature = hostEvents.includes('success') ? 'warm' : 'cold'
+      const preload = live.preload().catch(() => {})
+      const settlements: Array<unknown> = []
+      const literal: Array<boolean> = []
+      const waits: Array<Promise<void>> = []
+      const snapshot = () => ({
+        outcome: 'fulfilled',
+        rows: live.toArray.map((row) => row.id),
+        window: live.utils.getWindow(),
+      })
+      for (const limit of h.superseded ? [2, 3] : [2]) {
+        const index = literal.length
+        try {
+          const result = live.utils.setWindow({ limit })
+          literal.push(result === true)
+          if (result === true) settlements[index] = snapshot()
+          else
+            waits.push(
+              result.then(
+                () => {
+                  settlements[index] = snapshot()
+                },
+                (error: unknown) => {
+                  const failure = error as Error
+                  settlements[index] = {
+                    outcome:
+                      failure.name === 'AbortError'
+                        ? 'abort'
+                        : failure === refusal || failure.cause === refusal
+                          ? 'module refusal'
+                          : String(error),
+                  }
+                },
+              ),
+            )
+        } catch (error) {
+          literal.push(false)
+          settlements[index] = { outcome: String(error) }
+        }
+      }
+      observe('immediate', {
+        literal,
+        rows: live.toArray.map((row) => row.id),
+        window: live.utils.getWindow(),
+      })
+      if (h.retired) await live.cleanup()
+      const retired = live.status === 'cleaned-up'
+      if (h.outcome === 'refusal') deliver.reject(refusal)
+      else deliver.resolve()
+      await delivered.promise
+      if (
+        h.settlement === 'asynchronous' &&
+        !h.retired &&
+        h.outcome === 'success'
+      ) {
+        await providerStarted.promise
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+        observe('before provider', {
+          completed: literal.map(
+            (_result, index) => settlements[index] !== undefined,
+          ),
+          rows: live.toArray.map((row) => row.id),
+          window: live.utils.getWindow(),
+        })
+      }
+      provider.resolve()
+      await Promise.all([preload, ...waits])
+      observe(
+        'reach',
+        startupWindowState({
+          ...h,
+          temperature,
+          retired,
+          outcome: hostEvents.includes('refusal') ? 'refusal' : 'success',
+        }),
+      )
+      observe('settlements', settlements)
+    }, [
+      () => {
+        deliver.resolve()
+        provider.resolve()
+        vi.doUnmock('../../src/query/live/ordered-source-loader.js')
+      },
+      () => live.cleanup(),
+      () => source.cleanup(),
+    ])
+  },
+  check(_h, trace, allowed) {
+    const compare = (expected: (typeof allowed)[number]) => {
+      for (const [cut, value] of Object.entries(expected)) {
+        const mismatch = differs(
+          cut,
+          'window startup publication',
+          trace.find((entry) => entry.checkpoint === cut)?.value,
+          value,
+        )
+        if (mismatch) return mismatch
+      }
+      return pass
+    }
+    if (allowed.some((expected) => compare(expected) === pass)) return pass
+    return compare(allowed[0]!)
+  },
+  calibrations: [
+    {
+      name: 'rejects a cold move that announces completion before delivery',
+      history: { enumerated: 0 },
+      law: 'window startup publication',
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'immediate'
+            ? {
+                ...entry,
+                value: {
+                  literal: [true],
+                  rows: [],
+                  window: { offset: 0, limit: 2 },
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: 'rejects completion after import while the provider still waits',
+      history: { enumerated: 4 },
+      law: 'window startup publication',
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'before provider'
+            ? {
+                ...entry,
+                value: {
+                  completed: [true],
+                  rows: [],
+                  window: { offset: 0, limit: 2 },
+                },
+              }
             : entry,
         ),
     },

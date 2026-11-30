@@ -228,8 +228,7 @@ oracleProperty({
   },
   owns: [
     `src/query/compiler/evaluators.ts#compileExpression`,
-    `src/query/compiler/func-evaluators.ts#compileLike`,
-    `src/query/compiler/func-evaluators.ts#compileIlike`,
+    `src/query/compiler/func-evaluators.ts#compileLikePattern`,
   ],
   histories: {
     arbitrary: likeCase,

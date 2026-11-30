@@ -19,6 +19,7 @@ import { afterEach, expect } from 'vitest'
 import { Temporal } from 'temporal-polyfill'
 import { BTreeIndex, BasicIndex, IR, coalesce } from '../src'
 import { INDEX_RUNTIME } from '../src/indexes/index-runtime.js'
+import { evaluateReferenceExpression } from './reference-expression-oracle.js'
 import { collections, createSource } from './collection-index-value-fixture.js'
 import { differs, oracleProperty, pass } from './oracle-config.js'
 import {
@@ -227,24 +228,34 @@ oracleProperty({
     authority:
       'requestLimitedSnapshot cursor contract, architecture ordered continuation, and AGENTS.md fail-fast rule for contradictory collaborator signals.',
     limits:
-      'A real B-tree reader, optionally stripped of its runtime capability, with no boundary or one numeric boundary. This does not define arbitrary custom index metadata support.',
+      'A real B-tree reader, optionally stripped of its runtime capability, with no boundary or one numeric boundary at each installed rank. Cursor meaning is independently evaluated immediately before, at, and after the boundary. This does not define arbitrary custom index metadata support.',
   },
   owns: ['src/collection/subscription.ts#requestLimitedSnapshot'],
   histories: {
     enumerated: [false, true].flatMap((bare) =>
-      [false, true].map((boundary) => ({ bare, boundary })),
+      [undefined, 1, 2, 3].map((boundary) => ({ bare, boundary })),
     ),
     states: ['native reader', 'bare reader'],
   },
   model: ({ bare, boundary }) => [
-    { error: false, rows: [boundary ? 2 : 1], requests: 1, cursor: boundary },
-    ...(bare && boundary
-      ? [{ error: true, rows: [], requests: 0, cursor: false }]
+    {
+      error: false,
+      rows: [boundary ?? 1],
+      requests: 1,
+      cursor:
+        boundary !== undefined
+          ? { from: [false, false, true], current: [false, true, false] }
+          : undefined,
+    },
+    ...(bare && boundary !== undefined
+      ? [{ error: true, rows: [], requests: 0, cursor: undefined }]
       : []),
   ],
   async driver({ bare, boundary }, observe) {
     const { createCollection } = await import('../src/collection/index.js')
-    const requests: Array<boolean> = []
+    const requests: Array<
+      { from: Array<unknown>; current: Array<unknown> } | undefined
+    > = []
     const source = createCollection<{ id: number; rank: number }>({
       getKey: (row) => row.id,
       syncMode: 'on-demand',
@@ -253,11 +264,26 @@ oracleProperty({
           begin()
           write({ type: 'insert', value: { id: 1, rank: 1 } })
           write({ type: 'insert', value: { id: 2, rank: 2 } })
+          write({ type: 'insert', value: { id: 3, rank: 3 } })
           commit()
           markReady()
           return {
             loadSubset(options) {
-              requests.push(options.cursor !== undefined)
+              const cursor = options.cursor
+              const points =
+                boundary === undefined
+                  ? []
+                  : [boundary - 1, boundary, boundary + 1]
+              requests.push(
+                cursor && {
+                  from: points.map((rank) =>
+                    evaluateReferenceExpression(cursor.whereFrom, { rank }),
+                  ),
+                  current: points.map((rank) =>
+                    evaluateReferenceExpression(cursor.whereCurrent, { rank }),
+                  ),
+                },
+              )
               return true
             },
           }
@@ -302,7 +328,7 @@ oracleProperty({
             },
           ],
           limit: 1,
-          minValues: boundary ? [2] : undefined,
+          minValues: boundary !== undefined ? [boundary] : undefined,
         })
       } catch {
         error = true
@@ -311,7 +337,7 @@ oracleProperty({
         error,
         rows,
         requests: requests.length,
-        cursor: requests[0] ?? false,
+        cursor: requests[0],
       })
     } finally {
       subscription.unsubscribe()

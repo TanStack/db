@@ -1919,7 +1919,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/ordered-runtime-startup-oracle.test.ts`,
     `ordered-runtime`,
-    `startup initial-cut`,
+    `startup initial-cut window-startup`,
   ],
   [
     `db/tests/query/compiler/cold-public-ir-oracle.test.ts`,
@@ -2485,6 +2485,7 @@ const enumeratedProperties = new Set([
   `query-db.ownership.sync-start-refusal`,
   `ordered-runtime.startup`,
   `ordered-runtime.initial-cut`,
+  `ordered-runtime.window-startup`,
   `query-db.retention.startup-expiry-race`,
   `query-db.retention.startup-scan-refusal`,
   `subquery.public-parent-routing`,
