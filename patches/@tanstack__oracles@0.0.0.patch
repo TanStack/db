@@ -1,3 +1,20 @@
+diff --git a/oracle-gaps/classify.mjs b/oracle-gaps/classify.mjs
+index 7911e960a61af15a695489fd3f4e0284bf92aced..a1241c2ce70c44ed3344afe15712156e73fcf85e 100644
+--- a/oracle-gaps/classify.mjs
++++ b/oracle-gaps/classify.mjs
+@@ -291,8 +291,10 @@ export function baselineOf(firstRows, secondRows, failing = []) {
+   const leftOut = new Set([...nondeterministic, ...laws])
+   const reachedBy = new Map()
+   for (const [key, row] of firstRows)
+-    for (const id of row.hits)
+-      reachedBy.set(id, [...(reachedBy.get(id) ?? []), key])
++    for (const id of row.hits) {
++      if (!reachedBy.has(id)) reachedBy.set(id, [])
++      reachedBy.get(id).push(key)
++    }
+   const rank = new Map([...firstRows.keys()].map((key, i) => [key, i]))
+   // Each deterministic test's work, the site evaluations its production
+   // code made (capture-setup.mjs `calls`), where the two runs agree and
 diff --git a/oracle-gaps/schemata.mjs b/oracle-gaps/schemata.mjs
 index 57aebfad3a5f4ecd1c69779feeba4b9addb2d078..c9d89c044810cfe6769b86eed627f0795577c304 100644
 --- a/oracle-gaps/schemata.mjs

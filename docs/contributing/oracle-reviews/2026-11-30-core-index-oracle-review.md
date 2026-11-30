@@ -175,8 +175,8 @@ property/element/call/method continuations. Its original-source execution is
 independent of the instrumenter's AST decisions. Nullish receivers establish
 the failure; present receivers and parenthesized forms are nearby controls.
 
-The framework fix is carried here as a pnpm patch on the existing oracle-tool
-version. No package version, production source or product expectation changes.
+The framework fixes are [upstream in TanStack/oracles#308](https://github.com/TanStack/oracles/pull/308)
+and carried here as a pnpm patch on the existing oracle-tool version. No package version, production source or product expectation changes.
 The committed lockfile records the patch hash, and a frozen install applies it.
 The config and five authored mutants now live in this repository, so this
 command needs no scratch files or separate framework checkout:
@@ -196,8 +196,16 @@ Final installed-tool result: both instrumented baselines pass (76 cursor and
 reproducible routes, zero crashes, zero unowned warnings and zero gaps. This
 closes the selected review-mutant audit and its baseline blocker. It remains a
 selected five-mutant audit, not an exhaustive generated-mutant search.
-The executed report is `/tmp/2502-gap-installed-patch/summary.md` with structured
+The final executed report is `/tmp/2502-gap-installed-final/summary.md` with structured
 results beside it. The normal five-file run still passes all 623 tests.
+
+The broader framework validation also found quadratic reach-list copying after
+its 33,406-test baseline passed. The tool now appends to fresh internal lists.
+Its existing classification oracle passes 282 tests before and after, and kills
+a mutant that drops earlier reaching tests. A supplemental 2,000-row/four-site
+probe reduces measured array-element iteration from 8,010,000 to 14,000 while
+retaining every key. This is a deterministic work measurement, not an elapsed
+DB performance claim. The dependency patch includes both framework fixes.
 
 ## Loss audit and reviewer assessment
 
