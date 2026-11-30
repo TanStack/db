@@ -720,6 +720,9 @@ pass with the same seed.
   row. Both reads apply collection metadata.
 - **Mutant.** Replacing a skipped snapshot with an empty array again
   removes the late seed. The generated and fixed histories reject it.
+  Accessing a skipped snapshot's rows directly makes the next source
+  receipt reject. The same oracle catches this at the public receipt,
+  and rejects it in the scoped gap report.
 - **Limits.** The phased history uses the real persisted wrapper and
   DbClient with a controlled adapter and coordinator. It covers no-demand
   validation after demand retires.

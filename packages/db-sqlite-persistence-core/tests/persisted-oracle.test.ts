@@ -2210,11 +2210,18 @@ describe(`persistedCollectionOptions`, () => {
     // A peer rescan owes its collection metadata even when there are no
     // accepted rows. It has no row work in the empty case.
     if (retired)
-      cuts.push({
-        checkpoint: `peer collection metadata`,
-        law: `retired demand receives collection metadata`,
-        value: rank,
-      })
+      cuts.push(
+        {
+          checkpoint: `following source receipt`,
+          law: `the read lets the next source transaction reach acceptance`,
+          value: `accepted`,
+        },
+        {
+          checkpoint: `peer collection metadata`,
+          law: `retired demand receives collection metadata`,
+          value: rank,
+        },
+      )
     if (empty || deleted)
       cuts.push({
         checkpoint: `retired row reads`,
@@ -2424,7 +2431,14 @@ describe(`persistedCollectionOptions`, () => {
           }
           // This empty source commit sits behind the notice's application on
           // the wrapper's apply lock, so the observation includes its I/O.
-          await drainNotice()
+          observe(
+            `following source receipt`,
+            await drainNotice().then(
+              () => `accepted`,
+              (error: unknown) =>
+                error instanceof Error ? error.name : `rejected`,
+            ),
+          )
           observe(
             `peer collection metadata`,
             source.metadata?.collection.get(`peer`),
