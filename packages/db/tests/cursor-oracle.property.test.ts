@@ -29,7 +29,7 @@ import type { Term } from './cursor-order-terms.js'
  * than silently approximate it. A read of the public snapshot still checks
  * multi-term nullable ordering without claiming composite cursor support.
  * The grammar covers finite integers, null, undefined, one to four order
- * terms, and two public Collection rows read after collection.preload() fulfills.
+ * terms, and four public Collection rows read after collection.preload() fulfills.
  * The comparison cut is the return from collection.currentStateAsChanges().
  * It does not establish provider ordering, other value types, or a whole
  * paginated query's acquisition and publication behavior.
@@ -115,14 +115,34 @@ async function expectLocalTupleOrder(
   candidate: ReadonlyArray<unknown>,
   fault?: `reverse-observed-order`,
 ): Promise<void> {
+  const input = [
+    { id: `candidate`, values: candidate },
+    { id: `boundary`, values: boundary },
+    { id: `later`, values: candidate },
+    { id: `earlier`, values: boundary },
+  ]
+  let firstTermReads = 0
   const collection = createCollection<{ id: string; [key: string]: unknown }>({
     getKey: (value) => value.id,
     autoIndex: `off`,
     sync: {
       sync: ({ begin, write, commit, markReady }) => {
         begin()
-        write({ type: `insert`, value: { ...row(candidate), id: `candidate` } })
-        write({ type: `insert`, value: { ...row(boundary), id: `boundary` } })
+        for (const { id, values } of input) {
+          write({
+            type: `insert`,
+            value: {
+              id,
+              ...row(values),
+              observed: {
+                get first() {
+                  firstTermReads++
+                  return values[0]
+                },
+              },
+            },
+          })
+        }
         commit()
         markReady()
       },
@@ -131,24 +151,22 @@ async function expectLocalTupleOrder(
   return withHistoryCleanup(
     async () => {
       await collection.preload()
-      const expected =
-        compareTuple(candidate, boundary, terms) >= 0
-          ? [`boundary`, `candidate`]
-          : [`candidate`, `boundary`]
+      // Stable ordering retains the public collection's iteration order
+      // when every authored term ties.
+      const byId = new Map(input.map((entry) => [entry.id, entry]))
+      const expected = Array.from(collection.keys(), (id) => byId.get(id)!)
+        .sort((left, right) => compareTuple(left.values, right.values, terms))
+        .map(({ id }) => id)
+      const order = orderBy(terms)
+      order[0] = {
+        ...order[0]!,
+        expression: new PropRef([`observed`, `first`]),
+      }
       for (const limit of [1, 2]) {
+        firstTermReads = 0
         const actual = collection
           .currentStateAsChanges({
-            orderBy: [
-              ...orderBy(terms),
-              {
-                expression: new PropRef([`id`]),
-                compareOptions: {
-                  direction: `asc`,
-                  nulls: `first`,
-                  stringSort: `lexical`,
-                },
-              },
-            ],
+            orderBy: order,
             limit,
           })
           ?.map(({ key }) => key)
@@ -158,6 +176,12 @@ async function expectLocalTupleOrder(
               ? actual?.slice().reverse()
               : actual,
           ).toEqual(expected.slice(0, limit)),
+        )
+        // The #2491 scan work target permits at most one read of the stable
+        // leading value per row during one snapshot.
+        oracleAssertion(
+          `stable leading order field reads for limit ${limit}`,
+          () => expect(firstTermReads).toBeLessThanOrEqual(input.length),
         )
       }
     },
@@ -174,6 +198,18 @@ const exactCursorArbitrary = fc
       fc.array(valueArbitrary, { minLength: length, maxLength: length }),
     ),
   )
+
+// The local-order constructor rewrites candidate values, so its arbitrary
+// must be able to shrink a rewritten tuple outside the original context.
+const exactLocalOrderArbitrary = fc.oneof(
+  ...[1, 2, 3, 4].map((width) =>
+    fc.tuple(
+      fc.array(termArbitrary, { minLength: width, maxLength: width }),
+      fc.array(valueArbitrary, { minLength: width, maxLength: width }),
+      fc.array(valueArbitrary, { minLength: width, maxLength: width }),
+    ),
+  ),
+)
 
 const partialCursorArbitrary = fc
   .tuple(
@@ -194,6 +230,24 @@ type CursorCase = [
   Array<number | null | undefined>,
   Array<number | null | undefined>,
 ]
+
+const allTermsTie = `all-authored-terms-tie`
+const tiedLocalOrderHistories = {
+  states: [allTermsTie],
+  constructed: [
+    {
+      name: `copy the generated boundary into the candidate's authored terms`,
+      enters: [allTermsTie],
+      build: ([terms, boundary, candidate]: CursorCase): CursorCase => [
+        terms,
+        boundary,
+        candidate.map((value, index) =>
+          index < terms.length ? boundary[index] : value,
+        ),
+      ],
+    },
+  ],
+}
 
 const assertScalarCursor = ([term, boundary, candidate]: [
   Term,
@@ -240,6 +294,7 @@ function acceptRejection(name: string, error: unknown): never {
 }
 
 const cursorAuthority = `CursorExpressions.whereFrom API contract and ordered continuation in query/live/ARCHITECTURE.md`
+const localOrderAuthority = `Collection.currentStateAsChanges orderBy and limit, stable Array.prototype.sort tie ordering, and the #2491 ordered-scan work target`
 
 // The two width-two boundary values that a composite-width builder must reject.
 const compositeTerm: Term = { direction: `asc`, nulls: `last` }
@@ -464,11 +519,11 @@ describe(`buildCursor properties`, () => {
   oracleProperty({
     id: `cursor.local-order-fixed`,
     law: {
-      statement: `The public snapshot orders nullable tuples by all authored terms after preload fulfills.`,
-      authority: cursorAuthority,
+      statement: `The public snapshot returns the stable ordered prefix and reads each row's stable leading order field at most once.`,
+      authority: localOrderAuthority,
       limits: `One fixed leading-tie history with a nullable descending trailing term, which the generated width grammars cannot take back.`,
     },
-    owns: [`src/utils/cursor.ts#buildCursor`],
+    owns: [`src/collection/change-events.ts#currentStateAsChanges`],
     histories: [localOrderFixed],
     label: () =>
       `orders a leading tie by a nullable trailing term in the public snapshot after preload fulfills`,
@@ -479,7 +534,6 @@ describe(`buildCursor properties`, () => {
         assertLocalTupleOrder(plan.history),
       ),
     check: forwardAssertionJudgment,
-    // A leading-only order would place boundary first by the id tie-breaker.
     calibrations: [
       {
         name: `rejects a reversed observed order`,
@@ -532,22 +586,31 @@ describe(`buildCursor properties`, () => {
   oracleProperty({
     id: `cursor.exact-local-order`,
     law: {
-      statement: `The public snapshot orders nullable tuples by all authored terms after preload fulfills.`,
-      authority: `CursorExpressions.whereFrom API contract and ordered continuation in query/live/ARCHITECTURE.md`,
+      statement: `The public snapshot returns the stable ordered prefix and reads each row's stable leading order field at most once.`,
+      authority: localOrderAuthority,
       limits: `The existing bounded nullable integer and order-term grammar; no provider ordering or paginated acquisition claim.`,
     },
-    owns: [`src/utils/cursor.ts#buildCursor`],
+    owns: [`src/collection/change-events.ts#currentStateAsChanges`],
     histories: {
-      arbitrary: exactCursorArbitrary,
+      ...tiedLocalOrderHistories,
+      arbitrary: exactLocalOrderArbitrary,
       runs: 300,
       fixedSeeds: [fixedSeed],
     },
     resolve: (history) => ({ history }),
     model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(`cursor.exact-local-order`, plan, observe, () =>
-        assertLocalTupleOrder(plan.history),
-      ),
+    driver: async (plan, observe) => {
+      await recordAssertionJudgment(
+        `cursor.exact-local-order`,
+        plan,
+        observe,
+        () => assertLocalTupleOrder(plan.history),
+      )
+      const [terms, boundary, candidate] = plan.history
+      if (compareTuple(candidate, boundary, terms) === 0) {
+        observe(`reach`, allTermsTie)
+      }
+    },
     check: forwardAssertionJudgment,
   })
 
@@ -576,22 +639,31 @@ describe(`buildCursor properties`, () => {
   oracleProperty({
     id: `cursor.partial-local-order`,
     law: {
-      statement: `The public snapshot uses every authored order term even when boundary width differs.`,
-      authority: `CursorExpressions.whereFrom API contract and ordered continuation in query/live/ARCHITECTURE.md`,
+      statement: `The public snapshot returns the stable ordered prefix and reads each row's stable leading order field at most once.`,
+      authority: localOrderAuthority,
       limits: `The existing bounded nullable integer and order-term grammar; no provider ordering or paginated acquisition claim.`,
     },
-    owns: [`src/utils/cursor.ts#buildCursor`],
+    owns: [`src/collection/change-events.ts#currentStateAsChanges`],
     histories: {
+      ...tiedLocalOrderHistories,
       arbitrary: partialCursorArbitrary,
       runs: 200,
       fixedSeeds: [fixedSeed],
     },
     resolve: (history) => ({ history }),
     model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(`cursor.partial-local-order`, plan, observe, () =>
-        assertLocalTupleOrder(plan.history),
-      ),
+    driver: async (plan, observe) => {
+      await recordAssertionJudgment(
+        `cursor.partial-local-order`,
+        plan,
+        observe,
+        () => assertLocalTupleOrder(plan.history),
+      )
+      const [terms, boundary, candidate] = plan.history
+      if (compareTuple(candidate, boundary, terms) === 0) {
+        observe(`reach`, allTermsTie)
+      }
+    },
     check: forwardAssertionJudgment,
   })
 

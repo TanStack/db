@@ -9541,3 +9541,31 @@ behavior claim. The original next-receipt guard fails the generated instrument;
 a targeted mutant accepting an unrelated receipt and a mutant losing the final
 observation both fail. This targeted evidence is not a complete mutation audit of
 the lifecycle driver. See [issue #2484 evidence](oracle-reviews/issue-2484-event-checkpoint.md).
+
+## Unindexed ordered snapshot work (#2491)
+
+The cursor oracle also owns the local ordering observed through
+`Collection.currentStateAsChanges` after preload. It uses an independent
+nullable tuple comparison and the collection's public iteration order to
+judge prefixes, including the order of rows tied on every authored term.
+Its four-row driver inserts two copies of each generated tuple under distinct
+keys. The constructed histories copy the generated boundary into the
+candidate's authored terms, with five full ties per campaign for each of
+the exact-width and partial-width grammars.
+
+The #2491 scan work target is at most one read of the stable leading order
+field per input row during one snapshot. Both seeded and random campaigns
+enforce it for limits one and two. The parent and a mutant that reads the
+values on every comparison both exceed four reads. This evidence covers
+unindexed, nullable numeric terms and stable nested getters. It does not
+cover indexed traversal, stateful getters, or adapter continuation.
+
+## B-tree equality conjuncts (#2491)
+
+The WHERE predicate publication oracle runs each existing history unindexed,
+with a BasicIndex, and with a BTreeIndex. When an indexed field has a direct
+equality conjunct, an additional `optimizedOnly` snapshot after subscription
+must equal the same independent Kleene result. This checkpoint can distinguish
+an incorrect exact bucket from full-scan fallback. A mutant that supplies an
+empty bucket for a matching B-tree equality conjunct fails both generated
+campaigns and the fixed matching-row history.

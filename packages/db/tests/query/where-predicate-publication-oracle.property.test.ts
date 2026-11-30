@@ -46,7 +46,7 @@
  * to an equivalent value, or a second update to one key in the same
  * transaction, is dropped from the history: whether a net no-op publishes is
  * change detection, which the change-event history oracle owns. Each history
- * runs with and without a `BasicIndex` on `v`.
+ * runs unindexed and with a `BasicIndex` or `BTreeIndex` on `v`.
  *
  * Production driver: a `mockSyncCollectionOptions` Collection; a live-query
  * Collection built with the public `eq`/`not`/`and`/`or` builder functions;
@@ -54,7 +54,8 @@
  * using the equivalent IR (a subscriber is the callback of one subscription); peer subscribers whose `eq` predicates share one field
  * with different literals, plus one on a virtual field, so published changes
  * must be routed to exactly the subscribers they can satisfy; and the public
- * `Collection.currentStateAsChanges` snapshot.
+ * `Collection.currentStateAsChanges` snapshot. An index-only read also
+ * checks equality conjuncts without permitting a scan fallback.
  *
  * Refinement check: each consumer's exact key set equals the model after the
  * subscribers attach and after each sync transaction commits. Direct
@@ -85,6 +86,7 @@
 import { describe, expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { BasicIndex } from '../../src/indexes/basic-index.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { and, eq, not, or } from '../../src/query/builder/functions.js'
 import { createLiveQueryCollection } from '../../src/query/index.js'
 import {
@@ -172,11 +174,25 @@ function sourceRow(id: string, v: FieldValue): Row {
   return v === MISSING ? { id } : { id, v }
 }
 
+// A direct equality conjunct on v can use the index created by this
+// driver, even when the full predicate still needs to filter the result.
+function hasIndexedConjunct(predicate: Predicate): boolean {
+  if (predicate.kind === `and`) {
+    return predicate.args.some(hasIndexedConjunct)
+  }
+  return (
+    predicate.kind === `eq` &&
+    ((predicate.left.kind === `field` && predicate.right.kind === `literal`) ||
+      (predicate.right.kind === `field` && predicate.left.kind === `literal`))
+  )
+}
+
 type Consumer =
   | `live query`
   | `subscriber with initial state`
   | `subscriber without initial state`
   | `direct snapshot`
+  | `index-only snapshot`
   | `peer ${string}`
 
 // Peers share one field with different literals, plus one on a second field,
@@ -200,7 +216,7 @@ let collectionSerial = 0
 
 async function observeHistory(
   history: History,
-  indexed: boolean,
+  indexType?: typeof BasicIndex | typeof BTreeIndex,
 ): Promise<{ observations: Array<Observation>; model: Array<Observation> }> {
   const seeds: Array<SeedRow & { id: string }> =
     history.kind === `snapshot`
@@ -283,8 +299,8 @@ async function observeHistory(
   const subscriptions: Array<{ unsubscribe: () => void }> = []
   await withOracleCleanup(async () => {
     await collection.stateWhenReady()
-    if (indexed) {
-      collection.createIndex((row) => row.v, { indexType: BasicIndex })
+    if (indexType) {
+      collection.createIndex((row) => row.v, { indexType })
     }
     // Pending optimistic inserts stay local: the adapter's onInsert awaits a
     // sync acknowledgement that this history never sends.
@@ -308,15 +324,29 @@ async function observeHistory(
       ),
     )
     recordSubscribers(`after subscribe`)
-    const snapshot = collection.currentStateAsChanges({
-      where: irPredicate(history.predicate),
-    })
+    const where = irPredicate(history.predicate)
+    const snapshot = collection.currentStateAsChanges({ where })
     if (!snapshot) throw new Error(`an unoptimized snapshot must return rows`)
     record(
       `after subscribe`,
       `direct snapshot`,
       snapshot.map((change) => change.key),
     )
+
+    if (indexType && hasIndexedConjunct(history.predicate)) {
+      const indexed = collection.currentStateAsChanges({
+        where,
+        optimizedOnly: true,
+      })
+      if (!indexed) {
+        throw new Error(`an indexed equality conjunct must serve the snapshot`)
+      }
+      record(
+        `after subscribe`,
+        `index-only snapshot`,
+        indexed.map((change) => change.key),
+      )
+    }
 
     if (history.kind === `changes`) {
       let nextKey = 0
@@ -390,9 +420,9 @@ async function observeHistory(
 }
 
 async function runHistory(history: History): Promise<void> {
-  for (const indexed of [false, true]) {
-    const { observations, model } = await observeHistory(history, indexed)
-    const path = `${indexed ? `index` : `scan`} path for ${describePredicate(history.predicate)}`
+  for (const indexType of [undefined, BasicIndex, BTreeIndex]) {
+    const { observations, model } = await observeHistory(history, indexType)
+    const path = `${indexType?.name ?? `scan`} path for ${describePredicate(history.predicate)}`
     const listObservations = (list: Array<Observation>) =>
       list.map((o) => `${o.checkpoint} ${o.consumer}: [${o.keys.join(`,`)}]`)
     oracleAssertion(path, () =>
@@ -460,11 +490,12 @@ describe(`WHERE predicate publication oracle`, () => {
     law: {
       statement: `Every filtered consumer publishes exactly the TRUE rows at each original comparison checkpoint.`,
       authority: `The SQL three-valued filtering and subscription contract stated at the start of this owner.`,
-      limits: `The unchanged bounded predicate and source-transaction grammar, on scan and BasicIndex paths; cleanup and restart remain outside generated histories.`,
+      limits: `The unchanged bounded predicate and source-transaction grammar, on scan, BasicIndex and BTreeIndex paths; cleanup and restart remain outside generated histories.`,
     },
     owns: [
       'src/collection/index.ts#createCollection',
       'src/indexes/basic-index.ts',
+      'src/utils/index-optimization.ts#optimizeExpressionWithIndexes',
       'src/query/live-query-collection.ts#createLiveQueryCollection',
     ],
     histories: {
@@ -496,6 +527,7 @@ describe(`WHERE predicate publication oracle`, () => {
     owns: [
       'src/collection/index.ts#createCollection',
       'src/indexes/basic-index.ts',
+      'src/utils/index-optimization.ts#optimizeExpressionWithIndexes',
       'src/query/live-query-collection.ts#createLiveQueryCollection',
     ],
     histories: [...namedFixedHistories.keys()],
