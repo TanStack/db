@@ -1568,6 +1568,14 @@ the replay nothing. Releasing the owner removes its work from readiness. Work
 started inside the current replay attempt holds publication until it
 settles or aborts.
 
+A raw truncate callback runs before the index verdict. A commit that
+forwards the signal of an acquisition predating the replacement stays
+unaccepted at that checkpoint. An applied replacement rejects that commit
+with `AbortError`. If index application fails, the receipt rejects with the
+original error. The earlier acquisition keeps its signal until retirement.
+Independent transactions follow their own admission against the queued
+replacement.
+
 A reload can replay a live subscription's demand without emitting a
 truncate. An ordered Effect resets its cursor when either replay starts.
 The current replay's completion resumes its ordered loader and schedules
@@ -1842,7 +1850,8 @@ Index preparation uses isolated storage. BasicIndex and BTreeIndex prepare
 their own storage while retained index handles continue to read installed
 data. A custom index whose own write methods change additional mutable
 storage supplies its private draft and installs it without calling
-application code. The Collection updates the original index handle when it
+application code. The installer only adopts prepared storage and must finish
+without throwing. The Collection updates the original index handle when it
 installs the graph result.
 
 A live-query Collection or its facade rejects a custom index with no private
@@ -1881,6 +1890,14 @@ moving the settled window. Only
 cleanup can retire the crashed run. A subscriber exception after rows apply
 leaves the application's receipt fulfilled.
 
+A custom index installer that throws violates the installation contract.
+Discard the grouped change notifications and propagate the original error.
+If the group has accepted root output, leave the root's prior rows installed,
+crash the root, and reject its unapplied receipts with that error. In a
+child-only group the failed facade crashes, the error propagates from the
+flush, and the root keeps its prior status. A staged facade may already
+contain installed rows or custom index storage.
+
 Classify root deltas against authoritative membership, including earlier queued
 sync writes, not the optimistic public view. An optimistic delete must not turn
 a balanced graph update into an authoritative delete. This does not bypass the
@@ -1913,10 +1930,11 @@ queries must all observe the same fully materialized commit. The facade adapter
 may defer event delivery across its Collection transactions, but it must not
 defer state or index installation. Routing and identity remain inside D2.
 
-A failed flush is atomic. If a facade write or the root commit fails, every
-facade the flush wrote returns to its rows, order, and key mapping from before
-the flush, the facades it created are disposed, and no facade publishes an
-event or a layout revision. The child deltas that flush consumed stay pending
+A failed flush under the installation contract is atomic. If a facade write
+or the root commit fails, every facade the flush wrote returns to its rows,
+order, and key mapping from before the flush, the facades it created are
+disposed, and no facade publishes an event or a layout revision. The child
+deltas that flush consumed stay pending
 with the builder's pending root rows, so the next successful flush publishes
 each of them exactly once. No graph output reaches the adapter between a flush
 and its rollback, because the flush runs inside the graph run; a rollback that

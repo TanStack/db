@@ -163,7 +163,7 @@ interface PendingSyncedTransaction<
   TKey extends string | number = string | number,
 > {
   committed: boolean
-  applicationStarted: boolean
+  appliedSuccessfully: boolean
   layoutChanged: boolean
   /** The offered publication can be taken only when this transaction commits. */
   publication?: SyncPublicationIdentity
@@ -365,6 +365,13 @@ export class CollectionStateManager<
   >()
   private syncApplicationWaiters?: Set<() => void>
   private truncateReplayStarts?: Array<() => void>
+  private subsetAcquisitionRevisions?: WeakMap<AbortSignal, number>
+  private subsetAcquisitionRevision = 0
+  private truncateAnswers?: {
+    acquisitionRevision: number
+    receipts?: Array<Deferred<void>>
+    applyingTransactions?: Array<PendingSyncedTransaction<TOutput, TKey>>
+  }
   private syncRunGeneration = 0
   public isLocalOnly = false
   /**
@@ -1019,6 +1026,7 @@ export class CollectionStateManager<
 
   /** A retired sync run's open transaction can never commit. */
   discardOpenSyncTransactions(): void {
+    this.rejectTruncateAnswers()
     const committed = this.pendingSyncedTransactions.filter(
       (transaction) => transaction.committed,
     )
@@ -1172,7 +1180,11 @@ export class CollectionStateManager<
     // The source keys that an accepted transaction writes.
     const acceptedSourceKeys = new Set<TKey>()
 
-    for (const transaction of this.pendingSyncedTransactions) {
+    const applying = this.truncateAnswers?.applyingTransactions
+    const transactions = applying
+      ? [...applying, ...this.pendingSyncedTransactions]
+      : this.pendingSyncedTransactions
+    for (const transaction of transactions) {
       if (transaction.invalidationError !== undefined) continue
       // Only an open transaction can become invalid and need this rollback.
       const before = transaction.committed
@@ -1257,6 +1269,37 @@ export class CollectionStateManager<
   /** Register replay during the truncate event for delivery after index installation. */
   public afterTruncateApplies(start: () => void): void {
     this.truncateReplayStarts!.push(start)
+  }
+
+  /** Record the signal before the adapter can submit an answer reentrantly. */
+  public recordSubsetAcquisition(signal: AbortSignal): void {
+    const revisions = (this.subsetAcquisitionRevisions ??= new WeakMap())
+    revisions.set(signal, ++this.subsetAcquisitionRevision)
+  }
+
+  /** At the raw truncate, an older acquisition's answer awaits the verdict. */
+  public holdTruncateAnswer(
+    signal: AbortSignal,
+    transaction: PendingSyncedTransaction<TOutput, TKey>,
+  ): boolean {
+    const truncate = this.truncateAnswers
+    if (!truncate) return false
+    const revision = this.subsetAcquisitionRevisions?.get(signal)
+    if (revision === undefined || revision > truncate.acquisitionRevision)
+      return false
+
+    this.removeOpenSyncTransaction(transaction)
+    ;(truncate.receipts ??= []).push(transaction.applied)
+    this.refreshPendingSyncedProjection()
+    return true
+  }
+
+  private rejectTruncateAnswers(failure?: { error: unknown }): void {
+    const truncate = this.truncateAnswers
+    this.truncateAnswers = undefined
+    if (!truncate?.receipts) return
+    const reason = failure ? failure.error : new SyncTransactionAbortedError()
+    for (const receipt of truncate.receipts) receipt.reject(reason)
   }
 
   resumeSyncApplication = (): void => {
@@ -1535,7 +1578,10 @@ export class CollectionStateManager<
       install: () => {
         this.preparedSyncIndexes.delete(preparation)
         this.stagedRelatedTransaction = undefined
-        this.commitNextPendingTransactionBatch(plan, [transaction])
+        const { failure } = this.commitNextPendingTransactionBatch(plan, [
+          transaction,
+        ])
+        if (failure) throw failure.error
       },
       discard: (error: unknown = new SyncTransactionAbortedError()) => {
         if (this.stagedRelatedTransaction === transaction)
@@ -1648,7 +1694,8 @@ export class CollectionStateManager<
         // Public truncate listeners can change optimistic transactions at
         // this cut. Replay waits for index installation before aborting its
         // existing acquisitions or starting a replacement attempt.
-        if (mode === `ordinary`) this.emitTruncate(truncateReplayStarts!)
+        if (mode === `ordinary`)
+          this.emitTruncate(truncateReplayStarts!, committedSyncedTransactions)
       }
 
       // Attribution belongs to the whole atomic batch. A repeated write must
@@ -1723,7 +1770,11 @@ export class CollectionStateManager<
 
     // The retained base now includes every removed committed transaction.
     // Rebuild only the projection for still-open transactions.
-    if (!preparing) this.refreshPendingSyncedProjection()
+    if (!preparing) {
+      if (mode === `ordinary` && hasTruncateSync && this.truncateAnswers)
+        this.truncateAnswers.applyingTransactions = undefined
+      this.refreshPendingSyncedProjection()
+    }
 
     // Maintain optimistic state appropriately
     // Clear optimistic state since sync operations will now provide the authoritative data.
@@ -1832,7 +1883,19 @@ export class CollectionStateManager<
     return { events, truncateReplayStarts }
   }
 
-  private emitTruncate(replay: Array<() => void>): void {
+  private emitTruncate(
+    replay: Array<() => void>,
+    applyingTransactions?: Array<PendingSyncedTransaction<TOutput, TKey>>,
+  ): void {
+    if (this.subsetAcquisitionRevisions) {
+      const answers = (this.truncateAnswers ??= {
+        acquisitionRevision: 0,
+      })
+      answers.acquisitionRevision = this.subsetAcquisitionRevision
+      // Raw listeners see the clear. Queue admission still sees the complete
+      // replacement that the drain took out of the queue.
+      answers.applyingTransactions = applyingTransactions
+    }
     this.truncateReplayStarts = replay
     try {
       this._events.emit(`truncate`, {
@@ -1925,6 +1988,9 @@ export class CollectionStateManager<
               return { processed: false }
             }
           } while (!prepared.isCurrent())
+          // Facade events stay deferred. If an installer fails, the root
+          // must still hold its prior rows when the group crashes.
+          for (const publication of publications) publication.install()
         }
       } catch (error) {
         if (this.syncRunGeneration !== syncRunGeneration)
@@ -1947,13 +2013,6 @@ export class CollectionStateManager<
         committedSyncedTransactions.length,
       )
 
-      // Application is now the point of no return. Event listeners run before
-      // the receipts resolve, so a signal aborted from one of those listeners
-      // must not cancel writes that are already becoming visible.
-      for (const transaction of committedSyncedTransactions) {
-        transaction.applicationStarted = true
-      }
-
       const batchKeys = this.syncBatchKeys(committedSyncedTransactions)
       // A truncate listener can register an index before the new rows arrive.
       const restoreIndexedBatch =
@@ -1965,13 +2024,20 @@ export class CollectionStateManager<
             )
           : undefined
 
-      const { events, truncateReplayStarts } = this.applySyncRows(
-        committedSyncedTransactions,
-        hasTruncateSync,
-        batchKeys,
-        prepared ? `prepared` : `ordinary`,
-        prepared?.orderedRows,
-      )
+      let appliedRows: ReturnType<typeof this.applySyncRows>
+      try {
+        appliedRows = this.applySyncRows(
+          committedSyncedTransactions,
+          hasTruncateSync,
+          batchKeys,
+          prepared ? `prepared` : `ordinary`,
+          prepared?.orderedRows,
+        )
+      } catch (error) {
+        if (hasTruncateSync && !prepared) this.rejectTruncateAnswers({ error })
+        throw error
+      }
+      const { events, truncateReplayStarts } = appliedRows
 
       let indexFailure: { error: unknown } | undefined
       try {
@@ -1980,6 +2046,7 @@ export class CollectionStateManager<
       } catch (error) {
         indexFailure = { error }
       }
+      if (hasTruncateSync && !prepared) this.rejectTruncateAnswers(indexFailure)
       // Index callbacks can run cleanup before subscribers see this batch.
       // The in-flight transactions are already outside the cleanup queue.
       if (this.syncRunGeneration !== syncRunGeneration) {
@@ -2007,9 +2074,6 @@ export class CollectionStateManager<
         }
         return { processed: true, failure: indexFailure }
       }
-      if (relatedPublications)
-        for (const publication of relatedPublications) publication.install()
-
       // End batching and emit all events (combines any batched events with sync events)
       // Subscribers and ready callbacks can throw. Keep the first error so
       // the applied receipts below still settle.
@@ -2041,10 +2105,12 @@ export class CollectionStateManager<
         if (relatedPublications)
           for (const publication of relatedPublications)
             capture(publication.ready)
-        if (prepared && truncateReplayStarts)
+        if (prepared && truncateReplayStarts) {
           for (const transaction of committedSyncedTransactions)
             if (transaction.truncate)
               capture(() => this.emitTruncate(truncateReplayStarts))
+          this.rejectTruncateAnswers()
+        }
         if (truncateReplayStarts) {
           for (const start of truncateReplayStarts) {
             if (this.syncRunGeneration !== syncRunGeneration) break
@@ -2076,6 +2142,7 @@ export class CollectionStateManager<
       }
 
       for (const transaction of committedSyncedTransactions) {
+        transaction.appliedSuccessfully = true
         transaction.applied.resolve()
       }
       return { processed: true, failure }
@@ -2092,14 +2159,7 @@ export class CollectionStateManager<
     transaction: PendingSyncedTransaction<TOutput, TKey>,
     reason: unknown = new SyncTransactionAbortedError(),
   ): void {
-    if (
-      transaction.committed ||
-      this.pendingSyncedTransactions.at(-1) !== transaction
-    )
-      throw new SyncQueueInvariantError(
-        `only the open last sync transaction can be canceled`,
-      )
-    this.pendingSyncedTransactions.pop()
+    this.removeOpenSyncTransaction(transaction)
     const canceledKeys = new Set<TKey>()
     for (const operation of transaction.operations) {
       canceledKeys.add(operation.key as TKey)
@@ -2132,6 +2192,19 @@ export class CollectionStateManager<
       // no longer suppressed by a sync transaction that will never publish.
       this.recomputeOptimisticState(false)
     }
+  }
+
+  private removeOpenSyncTransaction(
+    transaction: PendingSyncedTransaction<TOutput, TKey>,
+  ): void {
+    if (
+      transaction.committed ||
+      this.pendingSyncedTransactions.at(-1) !== transaction
+    )
+      throw new SyncQueueInvariantError(
+        `only the open last sync transaction can be canceled`,
+      )
+    this.pendingSyncedTransactions.pop()
   }
 
   /**
@@ -2212,6 +2285,7 @@ export class CollectionStateManager<
    */
   public cleanup(): void {
     this.syncRunGeneration++
+    this.rejectTruncateAnswers()
     this.syncApplicationWaiters = undefined
     this.stagedRelatedTransaction = undefined
     for (const transaction of this.transactions.values())

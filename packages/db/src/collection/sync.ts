@@ -318,7 +318,7 @@ export class CollectionSyncManager<
             const snapshot = options?.snapshot === true
             this.state.pendingSyncedTransactions.push({
               committed: false,
-              applicationStarted: false,
+              appliedSuccessfully: false,
               layoutChanged: false,
               publication: options?.publication,
               operations: [],
@@ -429,6 +429,11 @@ export class CollectionSyncManager<
               )
               return pendingTransaction.applied.promise
             }
+            if (
+              signal &&
+              this.state.holdTruncateAnswer(signal, pendingTransaction)
+            )
+              return pendingTransaction.applied.promise
 
             pendingTransaction.layoutChanged ||=
               application?.layoutChanged ?? false
@@ -488,8 +493,8 @@ export class CollectionSyncManager<
             // held by a persisting optimistic transaction becomes visible when
             // that transaction settles.
             this.state.acceptSyncTransaction(pendingTransaction)
-            if (isCurrentSync() && !pendingTransaction.applied.isPending())
-              return true
+            // A publication callback can retire this run after it applied.
+            if (pendingTransaction.appliedSuccessfully) return true
             return withAcceptedReceipt(pendingTransaction.applied.promise, true)
           },
           markReady: () => {
@@ -1119,6 +1124,7 @@ export class CollectionSyncManager<
     loadSubset: NonNullable<typeof this.syncLoadSubsetFn>,
     options: LoadSubsetOptions,
   ): LoadSubsetRequestResult {
+    if (options.signal) this.state.recordSubsetAcquisition(options.signal)
     this.loadSubsetDepth++
     try {
       return loadSubset(options)

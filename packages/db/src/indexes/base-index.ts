@@ -163,7 +163,9 @@ export abstract class BaseIndex<
    * Prepare a batch on an isolated receiver, then install its storage without
    * invoking index code. A subclass with additional mutable storage must
    * isolate it in `forkForPublication` and install it in
-   * `installPublicationDraft`. Ordinary index writes advance mutationVersion.
+   * `installPublicationDraft`. The installer only adopts prepared storage
+   * and must finish without throwing. Run validation and application code
+   * during preparation. Ordinary index writes advance mutationVersion.
    * @internal
    */
   public preparePublication(write: (index: BaseIndex<TKey>) => void): {

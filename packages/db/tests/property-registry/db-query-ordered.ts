@@ -190,7 +190,7 @@ const otherOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/ordered-source-loader-oracle.test.ts`,
     `ordered-source-loader`,
-    `staged-window joined-drain synchronous-chain synchronous-truncate held-widening`,
+    `staged-window joined-drain synchronous-chain synchronous-truncate held-widening snapshot-read-authority`,
   ],
   [
     `db/tests/query/mixed-index-order-oracle.test.ts`,

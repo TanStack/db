@@ -178,7 +178,16 @@ export class BucketFacadeAdapter {
       return
     const publication = this.prepareHeldChanges()
     if (!publication) return
-    publication.install()
+    try {
+      publication.install()
+    } catch (error) {
+      try {
+        publication.rollback()
+      } catch {
+        // Discarding the incomplete publication cannot replace its cause.
+      }
+      throw error
+    }
     withPublicationContext(() =>
       runAllCallbacks([publication.ready, publication.publish]),
     )

@@ -94,11 +94,12 @@ oracleProperty({
   law: {
     statement: indexedReplacementLaw,
     authority: `ARCHITECTURE.md, Replay participants and failure and Coherent publication; glossary, truncate replay and exposed authoritative base.`,
-    limits: `One on-demand source of a Collection-valued Include, one snapshot transaction or ordinary truncate, a real index that installs or throws, and one held optional replay demand. Node and Chromium use the same observations.`,
+    limits: `One on-demand source of a Collection-valued Include, one snapshot transaction or ordinary truncate, and a real index that installs or throws. A direct subscriber may already hold an acquisition when the raw truncate callback enters. The callback can submit its old answer with the original signal before or after the subscription listeners run. The ordinary truncate also tests independent admission on the replacement key and the rejected answer's key. Node and Chromium use the same observations.`,
   },
   owns: [
     `src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`,
     `src/collection/subscription.ts#CollectionSubscription.handleTruncate`,
+    `src/collection/sync.ts#CollectionSyncManager.startSync`,
   ],
   histories: {
     arbitrary: indexedReplacementArbitrary,
@@ -115,6 +116,43 @@ oracleProperty({
   driver: driveIndexedReplacement,
   reached: reachedIndexedReplacement,
   check: checkIndexedReplacement,
+  calibrations: [
+    {
+      name: `a failed replacement aborts its old acquisition before inspection`,
+      law: indexedReplacementLaw,
+      history: {
+        constructed: `indexed snapshot with held old acquisition fails`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `old acquisition at raw truncate`
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), signalAborted: true },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `the old answer appears accepted inside the truncate callback`,
+      law: indexedReplacementLaw,
+      history: {
+        constructed: `indexed snapshot with early old answer succeeds`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `old acquisition at raw truncate`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  receipt: { accepted: `fulfilled`, applied: `pending` },
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })
 
 oracleProperty({

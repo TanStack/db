@@ -486,5 +486,12 @@
   "writeSyncedRow": "hT",
   "hasFatalQueryError": "hU",
   "prepareIndexWrite": "hV",
-  "writeDepth": "hW"
+  "writeDepth": "hW",
+  "rejectTruncateAnswers": "hX",
+  "truncateAnswers": "hY",
+  "subsetAcquisitionRevisions": "hZ",
+  "syncIndexChanges": "h_",
+  "removeOpenSyncTransaction": "h$",
+  "subsetAcquisitionRevision": "h0",
+  "entriesBeforeSync": "h1"
 }

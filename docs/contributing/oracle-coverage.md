@@ -9321,6 +9321,23 @@ The existing bucket-facade adapter owner also checks that a private active
 interval with zero net activity cannot cancel an already accepted retirement.
 A later published activation must receive a fresh facade.
 
+The indexed replacement receiver runs old-answer offers from truncate
+listeners registered on either side of the subscription. It crosses ordinary
+truncate and snapshot with successful and failed index application. It
+compares acceptance at raw commit return, original cause or AbortError after
+the verdict, the prior signal, and source and facade publications. Independent
+offers reuse both the rejected answer's key and a key already in the queued
+replacement. The retained-state oracle separately compares the receipt that
+already applied when its subscriber retires and restarts the sync run.
+
+The facade queue owner stages a malformed installation in the first or
+second required facade, before or after its own storage swap. Accepted-root
+histories compare the prior root base in crash callbacks and the original
+cause on every root application receipt. Child-only histories compare the
+source commit failure, failed facade status, and later delivery to the
+healthy facade. A valid custom installation adopts prepared storage without
+throwing.
+
 The Includes owner also constructs a separately persisting facade. The
 held-root histories check application receipts and public reads across both
 settlement orders and root rollback. The facade queue histories compare
@@ -9385,6 +9402,14 @@ accepted from the failing comparison keeps its own applied receipt. A
 subscriber-created microtask must run before the already-attached applied
 receipt reaction. The calibration reverses only that order. These histories
 use indexes registered before the failed batch.
+
+The comparator-time registration property adds an index during an ordinary
+immediate, held, or truncate sync application. It checks metadata delivery,
+the rows in the new handle when registration returns, both index handles
+in the publication or crash callback, and the final application verdict.
+Both built-in registration orders and ordinary legacy index writes run
+through the Node and Chromium comparison. The truncate histories first
+observe the existing synchronous clear callback.
 
 The index-update reentry histories require an independent insert from a
 comparison to survive the outer replacement. Repeating a truly unchanged

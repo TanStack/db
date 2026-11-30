@@ -2164,14 +2164,16 @@ oracleProperty({
   law: {
     statement: facadeQueuePublicationLaw,
     authority: `ARCHITECTURE.md, Coherent publication and applied sync receipts.`,
-    limits: `One to three source sync transactions over two parent buckets. Histories include child-only and root-bearing output, an unaffected persisting facade, two separately persisting affected facades, and retraction of an unpublished child insertion. A single earlier facade write applies or fails before later root output. An affected facade mutation with optimism enabled or disabled starts before the source write, during child-only or immediate root application, or when an accepted root resumes application.`,
+    limits: `One to three source sync transactions over two parent buckets. Histories include child-only and root-bearing output, an unaffected persisting facade, two separately persisting affected facades, and retraction of an unpublished child insertion. A single earlier facade write applies or fails before later root output. An affected facade mutation with optimism enabled or disabled starts before the source write, during child-only or immediate root application, or when an accepted root resumes application. A malformed installer throws on either facade during a grouped installation, after zero, one, or two root offers. The model requires terminal failure for accepted root application and suppression of success callbacks. It does not model recovery of malformed custom index storage.`,
   },
   owns: [
     `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.handleChildOnlyHold`,
     `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.offerPendingChanges`,
+    `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.publishHeldChildOnlyIfReady`,
     `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.extendPipelineWithChangeProcessing`,
     `src/collection/state.ts#CollectionStateManager.commitPendingTransactions`,
     `src/collection/state.ts#CollectionStateManager.onTransactionStateChange`,
+    `src/collection/state.ts#CollectionStateManager.stageRelatedSyncApplication`,
   ],
   histories: {
     arbitrary: facadeQueuePublicationArbitrary(),

@@ -21,14 +21,24 @@ import { clean, rejection } from './calibration-rejection'
 import { indexTypes, withCollectionCleanup } from './index-update-support'
 import {
   checkQueuedApplication,
+  checkQueuedRegistration,
   driveQueuedApplication,
+  driveQueuedRegistration,
   modelQueuedApplication,
+  modelQueuedRegistration,
   queuedApplicationArbitrary,
   queuedApplicationStates,
+  queuedRegistrationArbitrary,
+  queuedRegistrationCases,
+  queuedRegistrationLaw,
   reachedQueuedApplication,
+  reachedQueuedRegistration,
 } from './index-queued-application-oracle'
 import type { BaseIndex } from '../src/indexes/base-index.js'
-import type { QueuedApplicationHistory } from './index-queued-application-oracle'
+import type {
+  QueuedApplicationHistory,
+  QueuedRegistrationHistory,
+} from './index-queued-application-oracle'
 
 /**
  * An index is a derived multimap from indexed value to source keys.
@@ -2505,6 +2515,31 @@ oracleProperty({
         ),
     },
   ],
+})
+
+oracleProperty({
+  id: `index-update.reentrant-registration`,
+  law: {
+    statement: queuedRegistrationLaw,
+    authority: `Collection.createIndex, the glossary's public snapshot and exposed authoritative base, and the Collection index membership law.`,
+    limits: `Numeric stable comparators over two-row source Collections. Registrations happen inside built-in index comparisons during immediate, held, or ordinary truncate application. Both built-in registration orders and a legacy mutable index are covered. The legacy comparator succeeds.`,
+  },
+  owns: [`src/collection/indexes.ts`, `src/collection/state.ts`],
+  histories: {
+    arbitrary: queuedRegistrationArbitrary,
+    fixedSeeds: [20261130],
+    runs: 20,
+    states: queuedRegistrationCases.map(({ name }) => name),
+    constructed: queuedRegistrationCases.map((scenario) => ({
+      name: scenario.name,
+      enters: [scenario.name],
+      build: (history: QueuedRegistrationHistory) => ({ ...history, scenario }),
+    })),
+  },
+  model: modelQueuedRegistration,
+  driver: driveQueuedRegistration,
+  reached: reachedQueuedRegistration,
+  check: checkQueuedRegistration,
 })
 
 /**

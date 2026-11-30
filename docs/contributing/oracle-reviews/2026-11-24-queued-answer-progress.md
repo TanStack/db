@@ -939,3 +939,12 @@ observed at that checkpoint.
 The built-in source repair keeps the legacy custom source write entry points.
 The BTree fork and adapter work observations measure their stated local
 structures. Node and Chromium runs establish the named receiving histories.
+
+The later review and CI checks exercised four more boundaries.
+
+| Law and checkpoint | RED and GREEN evidence |
+| --- | --- |
+| Admission follows the indexed replacement verdict when the raw truncate listener forwards the earlier acquisition's signal. | Both listener orders, replacement forms and index outcomes exposed premature acceptance in Node and Chromium. Sixteen scenarios reach five histories in each fixed and random Node campaign. The repaired receiver passed 55 Node and 23 Chromium checks. Restoring early admission rejected 23 checks. Dropping the queued replacement from the admission projection rejected four independent-write controls. |
+| A source index registered during another index's comparison starts from published rows and joins the same successful application. | The ordinary receiver reproduced the mismatch across both built-in roles, immediate and held writes, and raw truncate. The repaired owner passed 119 Node and 36 Chromium checks. Building from proposed rows and skipping the late install each fail at their own comparison. Legacy source methods retain their ordinary callbacks. |
+| A malformed facade installer cannot publish group success. | The existing facade queue owner failed 12 Node and six Chromium cases before repair. The integrated Includes selection passed 1,025 Node tests and 37 Chromium histories. Swallowing the original failure fails the first cut. Leaving delivery deferred after a child-only failure fails the next independent write. The root's prior base remains visible during its crash callback. The contract requires custom installation to adopt prepared storage without throwing. |
+| A commit that applies synchronously reports successful application even when its subscriber restarts the Collection. | The existing retained-state oracle and restart controls rejected eight cases in CI and locally. Returning the recorded application result passed 147 focused tests, including queued membership controls. |

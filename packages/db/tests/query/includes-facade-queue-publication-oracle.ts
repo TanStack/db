@@ -9,7 +9,7 @@ import {
   withAcceptedReceipt,
 } from '../../src/sync-receipt.js'
 import { createTransaction } from '../../src/transactions.js'
-import type { SyncConfig } from '../../src/types.js'
+import type { SyncAppliedReceipt, SyncConfig } from '../../src/types.js'
 import type { Observation, Verdict } from '../oracle-property.js'
 
 /**
@@ -32,9 +32,14 @@ import type { Observation, Verdict } from '../oracle-property.js'
  * index preparation, after the first facade's preparation completed.
  * Eligibility still covers every facade. See live/ARCHITECTURE.md, Coherent
  * publication and applied sync receipts.
+ * A custom index installer must only adopt its prepared storage. If it
+ * throws, stop the group with the original cause and deliver no successful
+ * change callbacks. A root with accepted output crashes and its applied
+ * receipts reject. A child-only group has no root receipt; its source commit
+ * reports the error. The contract cannot restore arbitrary custom storage.
  */
 export const facadeQueuePublicationLaw =
-  'Root and facade reads observe coherent graph publication, and failure of an earlier required facade rejects later accepted root application'
+  'Root and facade reads observe coherent graph publication, and a required facade failure stops that publication with the original cause'
 
 const predecessorSucceeds =
   'an earlier single-facade write applies before the root'
@@ -69,6 +74,29 @@ const lateFacadePreparations = [true, false].flatMap((rootOutput) =>
 const laterIndexPrepares = 'a newly registered facade index prepares'
 const afterLaterIndex = 'the graph result after later facade preparation'
 const afterFacadePersistence = 'the graph result after facade persistence'
+const beforeFacadeInstall = 'before grouped facade installation'
+const facadeInstallOutcome = 'after grouped facade installation'
+const facadeInstallAttempts = 'grouped facade installation attempts'
+const healthyFacadePublishes = 'a later write publishes to the other facade'
+
+const groupedFacadeInstalls = [
+  { rootOffers: 1, output: 'one accepted root offer' },
+  { rootOffers: 2, output: 'two accepted root offers' },
+  { rootOffers: 0, output: 'child-only output' },
+].flatMap(({ rootOffers, output }) =>
+  (['first facade', 'second facade', null] as const).map((faultyFacade) => ({
+    rootOffers,
+    faultyFacade,
+    scenario:
+      `grouped facade installation with ${output} ${faultyFacade ? `fails at the ${faultyFacade}` : 'succeeds'}` as const,
+  })),
+)
+
+function groupedFacadeInstall(
+  scenario: FacadeQueuePublicationHistory['scenario'],
+) {
+  return groupedFacadeInstalls.find((plan) => plan.scenario === scenario)
+}
 
 function lateFacadePreparation(
   scenario: FacadeQueuePublicationHistory['scenario'],
@@ -164,6 +192,7 @@ export const facadeQueuePublicationCases = [
   standaloneFacadeSucceeds,
   standaloneFacadeFails,
   ...lateFacadePreparations.map(({ scenario }) => scenario),
+  ...groupedFacadeInstalls.map(({ scenario }) => scenario),
 ] as const
 
 export function facadeQueuePublicationArbitrary() {
@@ -284,6 +313,54 @@ export function modelFacadeQueuePublication({
   value,
   scenario,
 }: FacadeQueuePublicationHistory): Array<PublicationObservation> {
+  const installation = groupedFacadeInstall(scenario)
+  if (installation) {
+    const { rootOffers, faultyFacade } = installation
+    const rootCrashes = rootOffers > 0 && faultyFacade !== null
+    const healthyFacade =
+      faultyFacade === 'first facade' ? 'second facade' : 'first facade'
+    const receipts = (application: string) =>
+      Array.from({ length: rootOffers }, () => ({
+        acceptance: 'fulfilled',
+        application,
+      }))
+    return [
+      {
+        checkpoint: beforeFacadeInstall,
+        value: {
+          receipts: receipts('pending'),
+          successCallbacks: [],
+        },
+      },
+      {
+        checkpoint: facadeInstallOutcome,
+        value: {
+          receipts: receipts(faultyFacade ? 'original cause' : 'fulfilled'),
+          rootStatus: rootCrashes ? 'crashed' : 'ready',
+          rootHasOriginalCause: rootCrashes,
+          rootBase: rootOffers && !faultyFacade ? value + rootOffers - 1 : 0,
+          rootBaseAtCrash: rootCrashes ? [0] : [],
+          failedFacadeStatus: faultyFacade ? 'crashed' : null,
+          failedFacadeHasOriginalCause: faultyFacade !== null,
+          sourceFailure:
+            faultyFacade && rootOffers === 0 ? 'original cause' : null,
+          successCallbacks: faultyFacade
+            ? []
+            : rootOffers
+              ? ['first facade', 'root', 'second facade']
+              : ['first facade', 'second facade'],
+        },
+      },
+      ...(faultyFacade && !rootOffers
+        ? [
+            {
+              checkpoint: healthyFacadePublishes,
+              value: { value: value + 10, successCallbacks: [healthyFacade] },
+            },
+          ]
+        : []),
+    ]
+  }
   const latePreparation = lateFacadePreparation(scenario)
   if (latePreparation) {
     const { persists, rootOutput } = latePreparation
@@ -725,6 +802,28 @@ export function reachedFacadeQueuePublication(
   history: FacadeQueuePublicationHistory,
   trace: ReadonlyArray<Observation>,
 ) {
+  const installation = groupedFacadeInstall(history.scenario)
+  if (installation) {
+    const held = trace.find(
+      ({ checkpoint }) => checkpoint === beforeFacadeInstall,
+    )?.value as
+      | { receipts: ReadonlyArray<{ acceptance: string; application: string }> }
+      | undefined
+    const attempts = trace.find(
+      ({ checkpoint }) => checkpoint === facadeInstallAttempts,
+    )?.value as ReadonlyArray<string> | undefined
+    const reachedInstall = installation.faultyFacade
+      ? attempts?.includes(installation.faultyFacade)
+      : attempts?.length === 2
+    return reachedInstall &&
+      held?.receipts.length === installation.rootOffers &&
+      held.receipts.every(
+        ({ acceptance, application }) =>
+          acceptance === 'fulfilled' && application === 'pending',
+      )
+      ? [history.scenario]
+      : []
+  }
   const latePreparation = lateFacadePreparation(history.scenario)
   if (latePreparation) {
     const preparation = trace.find(
@@ -924,6 +1023,7 @@ export async function driveFacadeQueuePublication(
     singleFacadePredecessor || reblocks || crashesIndependently
   const preparation = preparationHold(scenario)
   const latePreparation = lateFacadePreparation(scenario)
+  const installation = groupedFacadeInstall(scenario)
   const fault = new Error(
     crashesIndependently
       ? 'A later local facade mutation failed'
@@ -933,6 +1033,31 @@ export async function driveFacadeQueuePublication(
     error === fault ? 'original cause' : 'other rejection'
   const receipt = { acceptance: 'missing', application: 'missing' }
   const facadeReceipt = { acceptance: 'missing', application: 'missing' }
+  const installerReceipts: Array<typeof receipt> = []
+  const trackReceipt = (
+    verdict: typeof receipt,
+    application: SyncAppliedReceipt,
+  ) => {
+    verdict.acceptance = 'pending'
+    verdict.application = 'pending'
+    void Promise.resolve(whenSyncAccepted(application)).then(
+      () => {
+        verdict.acceptance = 'fulfilled'
+      },
+      (error: unknown) => {
+        verdict.acceptance = classifyRejection(error)
+      },
+    )
+    void Promise.resolve(application).then(
+      () => {
+        verdict.application = 'fulfilled'
+      },
+      (error: unknown) => {
+        verdict.application = classifyRejection(error)
+      },
+    )
+  }
+  let trackInstallerReceipts = false
   let trackNextRoot = false
   let indexUpdateEntered = false
   let delayNext = false
@@ -943,7 +1068,8 @@ export async function driveFacadeQueuePublication(
       childOnlyPredecessor ||
       cancels ||
       preparation ||
-      latePreparation
+      latePreparation ||
+      installation
       ? {
           ...options,
           utils: options.utils,
@@ -970,26 +1096,14 @@ export async function driveFacadeQueuePublication(
                   }
                   if (!delayNext) {
                     const application = commit()
+                    if (trackInstallerReceipts) {
+                      const verdict = { ...receipt }
+                      installerReceipts.push(verdict)
+                      trackReceipt(verdict, application)
+                    }
                     if (trackNextRoot) {
                       trackNextRoot = false
-                      receipt.acceptance = 'pending'
-                      receipt.application = 'pending'
-                      void Promise.resolve(whenSyncAccepted(application)).then(
-                        () => {
-                          receipt.acceptance = 'fulfilled'
-                        },
-                        (error: unknown) => {
-                          receipt.acceptance = classifyRejection(error)
-                        },
-                      )
-                      void Promise.resolve(application).then(
-                        () => {
-                          receipt.application = 'fulfilled'
-                        },
-                        (error: unknown) => {
-                          receipt.application = classifyRejection(error)
-                        },
-                      )
+                      trackReceipt(receipt, application)
                     }
                     return application
                   }
@@ -1145,6 +1259,7 @@ export async function driveFacadeQueuePublication(
       ] as const
     const events: Array<Event> = []
     const standaloneChanges: Array<FacadeChange> = []
+    const installerSuccessCallbacks: Array<Subscriber> = []
     const record =
       (subscriber: Subscriber) =>
       (
@@ -1155,6 +1270,10 @@ export async function driveFacadeQueuePublication(
           previousValue?: Pick<SourceRow, 'id' | 'value'>
         }>,
       ) => {
+        if (installation) {
+          installerSuccessCallbacks.push(subscriber)
+          return
+        }
         if (standaloneFacade && subscriber === 'first facade') {
           for (const { type, key, value: row, previousValue } of changes)
             standaloneChanges.push({
@@ -1206,6 +1325,114 @@ export async function driveFacadeQueuePublication(
         .slice()
         .sort((left, right) => left.subscriber.localeCompare(right.subscriber)),
     })
+
+    if (installation) {
+      const { rootOffers, faultyFacade } = installation
+      const attempts: Array<string> = []
+      type FacadeRow = Pick<SourceRow, 'id' | 'value'>
+      const installIndex = (
+        facade: typeof first,
+        subscriber: 'first facade' | 'second facade',
+      ) => {
+        class PublicationIndex extends BTreeIndex {
+          protected override installPublicationDraft(draft: this): void {
+            attempts.push(subscriber)
+            const throws = subscriber === faultyFacade
+            // This deliberately violates the installation contract, both
+            // before and after adopting the prepared index storage.
+            if (!throws || keyOffset % 2 === 0)
+              super.installPublicationDraft(draft)
+            if (throws) throw fault
+          }
+        }
+        facade.createIndex((row: FacadeRow) => row.value, {
+          indexType: PublicationIndex,
+        })
+      }
+      installIndex(first, 'first facade')
+      installIndex(second, 'second facade')
+      const failedFacade =
+        faultyFacade === 'first facade' ? first : faultyFacade ? second : null
+      stopRootCrash = root.on('status:crashed', () => {
+        rootBaseAtCrash.push(rootBase())
+      })
+      const reportBeforeInstall = () =>
+        observe(beforeFacadeInstall, {
+          receipts: installerReceipts.map((verdict) => ({ ...verdict })),
+          successCallbacks: [...installerSuccessCallbacks],
+        })
+      if (rootOffers) {
+        local.mutate(() =>
+          root.update(secondParent.id, { optimistic: false }, (row) => {
+            row.value = -1
+          }),
+        )
+        committed = local.commit()
+        void committed.catch(() => {})
+        trackInstallerReceipts = true
+      } else reportBeforeInstall()
+
+      let sourceFailure: string | null = null
+      for (let offer = 0; offer < Math.max(rootOffers, 1); offer++) {
+        sourceSync.begin()
+        if (rootOffers)
+          sourceSync.write({
+            type: 'update',
+            value: { ...secondParent, value: value + offer },
+          })
+        for (const [index, child] of [firstChild, secondChild].entries()) {
+          sourceSync.write({
+            type: 'update',
+            value: { ...child, value: value + offer + index + 1 },
+          })
+        }
+        try {
+          await sourceSync.commit()
+        } catch (error) {
+          sourceFailure = classifyRejection(error)
+        }
+      }
+      if (rootOffers) {
+        reportBeforeInstall()
+        settleMutation()
+        await committed?.catch(() => {})
+      }
+      await Promise.resolve()
+      observe(facadeInstallOutcome, {
+        receipts: installerReceipts.map((verdict) => ({ ...verdict })),
+        rootStatus: root.status,
+        rootHasOriginalCause: root.health.error?.cause === fault,
+        rootBase: rootBase(),
+        rootBaseAtCrash: [...rootBaseAtCrash],
+        failedFacadeStatus: failedFacade?.status ?? null,
+        failedFacadeHasOriginalCause:
+          failedFacade?.health.error?.cause === fault,
+        sourceFailure,
+        successCallbacks: [...installerSuccessCallbacks].sort(),
+      })
+      const groupAttempts = [...attempts]
+      if (faultyFacade && !rootOffers) {
+        // The failed child-only group cannot leave the healthy facade's
+        // delivery deferred. This new write only affects that facade.
+        const [facade, child] =
+          faultyFacade === 'first facade'
+            ? [second, secondChild]
+            : [first, firstChild]
+        installerSuccessCallbacks.length = 0
+        sourceSync.begin()
+        sourceSync.write({
+          type: 'update',
+          value: { ...child, value: value + 10 },
+        })
+        await sourceSync.commit()
+        observe(healthyFacadePublishes, {
+          value: facade.base.get(child.id)?.value,
+          successCallbacks: [...installerSuccessCallbacks],
+        })
+      }
+      observe(facadeInstallAttempts, groupAttempts)
+      return
+    }
 
     if (latePreparation) {
       const { rootOutput, persists } = latePreparation
