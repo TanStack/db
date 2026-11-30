@@ -127,7 +127,7 @@ export class BTreeIndex<
       const firstExact = state.buckets ? undefined : normalizeValue(state.value)
       return () => {
         const editable = this.editGroup(ordered)
-        editable.buckets ??= new Map([
+        editable.buckets ??= new Map<unknown, Bucket<TKey>>([
           [
             firstExact,
             new Map([...editable.keys.keys()].map((key) => [key, true])),
