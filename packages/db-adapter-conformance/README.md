@@ -7,6 +7,82 @@ adapter's public behavior with the model at each checkpoint.
 
 The package is private while its first oracle settles.
 
+The [cross-adapter receiving review](../../docs/contributing/oracle-reviews/2026-11-17-cross-adapter-shared.md)
+records the new laws' receiving paths across adapters, rejected transfers,
+actual Node/browser results, independent reviews and remaining repairs. A
+Direct stream API is not a universal adapter policy: key projection, cached
+readiness, decoder recovery, automatic confirmation and row scope retain each
+adapter's public contract. Existing primary owners receive those distinctions.
+
+## Running the receiving portfolio
+
+From the repository root, run `pnpm test:collection-adapters:oracles` for the
+Node portfolio and `pnpm test:collection-adapters:oracles:browser` for actual
+Chromium receiving paths. The browser command requires the installed Playwright
+Chromium runtime and localhost access; persisted paths use worker/OPFS.
+Each command attempts every group in sequence and exits nonzero if any group
+fails, including setup failures or child signals. Known SDK defects remain
+failures in these commands.
+
+Recorded Direct SDK 0.1.1 receiving runs use Node 26 because that SDK calls a
+Map API missing from Node 24. The repository keeps its maintained-Node policy;
+the [SDK compatibility proposal](../../docs/contributing/oracle-reviews/2026-11-17-powersync-sdk-node-map-compatibility.md)
+passes isolated tests on Node 24 and 26. Node 22 validation and an upstream
+release remain open. Installed dependencies are unchanged.
+
+Append `--list` to either command to print its command manifest without running
+campaigns. Adapter package `test:oracles` scripts name their Node owners;
+Neon uses its explicit `vitest.neon.config.ts`, because the package's default
+configuration excludes Neon receiving tests. The browser command selects each
+package's dedicated browser configuration. The older root `test:oracles`
+command retains its core/query/persistence scope; use the receiving portfolio
+commands when changing shared adapter laws.
+
+## Direct PowerSync receiving portfolio
+
+The Direct adapter now receives the eager lifecycle, complete-result reload,
+initial-gate failure, decode/refusal, on-demand stream ownership, persisted
+startup and shared-client composition laws. Mutation confirmation reuses the
+core shared judgment. Node and actual Chromium receive the same models and
+comparisons; persisted paths include controlled storage, Node SQLite and
+Chromium worker/OPFS where the affected contract crosses durability.
+
+Decode/refusal runs in eager and on-demand mode. The on-demand stream family
+also varies equal/distinct parameters, single-stream priority forwarding,
+empty mappers, mapper failures and peer-preserving retry. Persisted stream-health
+checks do not establish saved-demand coverage or durable offline reopen. A
+separate primary-model receiver now exposes a saved-demand reset defect through
+real disk SQLite and worker/OPFS. Its repair and adjacent refresh histories now
+have independent approval. The decoder receiver also covers cold/cached startup,
+ordinary/unprintable thrown values and legal readiness orderings. The coverage
+map and receiving reviews retain the exact evidence and limits.
+
+The shared persisted-demand receiver also runs Query, Electric, native
+PowerSync, TrailBase and lazy Convex through physical storage close/reopen on
+Node SQLite and Chromium worker/OPFS. It reuses the primary persistence model
+for exact/empty coverage, unfinished/failed/overlapping demand, per-load waits,
+early source failure and identical or changed-value late answers. A separate
+Convex peer receiver checks that a finite provider prefix preserves an
+accepted but unapplied wider persisted demand, including a tied boundary.
+RxDB, Neon and local adapters
+use eager acquisition and retain their startup/reload receiving profiles.
+The [cross-adapter saved-demand review](../../docs/contributing/oracle-reviews/2026-11-18-other-adapters-persisted-demand.md)
+records the scope and broader receiving obligations separately.
+
+These are separate judgments. A passing startup replacement does not establish
+on-demand stream ownership or mutation confirmation. The
+[coverage map](../../docs/contributing/oracle-coverage.md#direct-powersync-receiving-portfolio)
+names each owner and observation boundary. Versioned review records linked there
+retain the pre-production results, review corrections and exact replay routes.
+
+The [request-fixture correction](../../docs/contributing/oracle-reviews/2026-11-23-powersync-request-fixtures.md)
+supersedes the earlier SDK checkpoint-event dependency claim. Subscription
+arguments resolve once per HTTP request; changing their errors on one response
+was an invalid receiving premise. Direct now exercises transport interruption
+and changed/unchanged successor checkpoints. The shared-client family separately
+checks request-scoped stream rejection, healthy-peer table changes and recovery.
+Generic result-error coverage remains in the reference and Convex receivers.
+
 ## Eager live-source oracle
 
 `src/eager-live-source-oracle.ts` checks an eager Collection whose provider
@@ -58,13 +134,109 @@ Implement `EagerLiveSourceDriver`:
 - **`txidEvidence`:** `change` when txids travel on each row message, so a batch with no change carries none; default `batch`.
 - **`observedView`:** if your rows or keys differ from the conformance row, wrap the Collection with `observedView` and a one-to-one mapping. `conformanceKey` maps string keys; `toSqlRow` and `fromSqlRow` map an absent `note` to and from SQL `NULL`.
 
-Declare only the capabilities your adapter supports; the grammar generates
-only the steps they allow. Then run `eagerLiveSourceProperty(driver, reach)`
-with `fc.assert`. `reach` is a `ReachCounter` (`beginHistory`, `reach`);
-count the states `reachStatesFor(driver)` lists and fail the run when one
-was reached fewer than five times, so histories that miss a state the laws
-need do not pass silently. The in-repo campaigns use `createOracleReach`
-from `packages/db/tests/oracle-reach.ts`.
+Declare only the capabilities your adapter supports. All eager live-source
+receivers register their campaigns with `oracleProperty`. The shared
+`tests/eager-live-source-property-oracle.ts` registration retains the model and
+comparison for the upstream receivers. Each campaign keeps its original run budget and seed 2118 beside
+a random campaign. Five independently seeded constructed histories per recipe
+make every state in `reachStatesFor(driver)` required. The recipes vary rows,
+values, and generated suffixes inside the same capability-dependent grammar.
+The original arbitrary's random choices are unchanged.
+The shared comparison also checks every generated construction against its
+declared states; a missing entry fails even when the pinned framework loses
+the generated construction's association. The construction declares what is
+required, and the existing production path records what actually happened.
+
+Receivers using that registration encode Dates and `Float64Array` values as tagged data.
+`resolveEagerLiveSourceHistory` restores the native values before the provider,
+model, and comparison run, so the strict FID-1 judgments remain unchanged. The
+registration adapter records a `ConformanceViolation` under its original law
+and checkpoint; driver failures and secondary cleanup diagnostics retain their
+original error objects. Electric's default error-handler variant and Convex's
+React and wrapped-client variants have named fixed/fresh campaigns and direct
+replay routes. The vendored Neon receiver uses the same registration while its
+documented failure-channel baseline remains RED.
+RxDB and PowerSync retain the receiving constructions in
+`tests/eager-live-source-oracle-suite.ts`. TrailBase retains its shared Node and
+Chromium receiving suite. These registrations keep their existing laws, run
+budgets, and stronger generated-state comparisons. Both registration paths use
+the same independent model and checker.
+See the [conversion evidence](../../docs/contributing/oracle-reviews/2026-11-10-eager-source-primary-conversions.md).
+
+## Persisted startup conformance
+
+`tests/persisted-startup-oracle.ts` owns complete-result replacement across a
+persisted restore. It applies to both push adapters and client-cache adapters.
+The bare eager-source family does not generate persisted rows. Replacement
+uses the same READY-3/PUB-7 judgment, with scope-local ownership for sources
+such as Query and persistence's durable acceptance contract.
+
+`tests/persisted-startup-driver.ts` composes a real adapter with persistence.
+An adapter supplies its Collection, response delivery, refresh, and optional
+scoped ownership projection. `tests/persisted-startup-host.ts` supplies
+controlled storage and real Node SQLite. The shared suite enforces separate
+reach for each host and fixed/random 80-history campaign. It compares startup
+public/durable rows before refresh, public rows inside refresh fulfillment,
+durable rows after refresh, and a local-only reopen. It also shares the reload
+owner's one-row-read law. A scoped adapter checks exact source/peer ownership.
+
+Query receives the shared property with five cache/fetch origins, ownerless
+saved rows, peer ownership, and peer-only overlaps. Convex, Electric, TrailBase, RxDB and PowerSync also receive it through
+their installed SDK or controlled provider boundary. Chromium worker/OPFS runs
+116 Query histories, 104 PowerSync histories, 32 RxDB histories and 26 histories
+for each of Convex, Electric and TrailBase. The browser repeats
+these histories in one profile and removes fixture-owned OPFS files. It also
+runs 22 protocol-admission histories for each of RxDB and PowerSync. Every receiver
+crosses ordinary and network-first rendering, empty and nonempty baselines,
+and a persisting optimistic transaction. RxDB and PowerSync prove source
+commit invocation before releasing a held restore; gate release alone does
+not count as response delivery. Both Node hosts also judge the independent
+persistence capability protocol through the real RxDB/PowerSync sync boundary.
+The persistence-loss calibration wraps hydration-scoped adapters, requires an
+actual dropped write, and fails if its clean candidate fails.
+
+PowerSync's first persisted startup keeps source commits bounded by
+`syncBatchSize`; RxDB keeps its existing full-load source commit. After
+hydration, both delete only saved omissions in bounded commits. The work
+judgment rejects startup snapshot replacement and truncate, excess source
+writes and excess deletes. PowerSync also crosses provider IDs transformed
+by deserialization. Retained nonempty reloads keep atomic snapshots.
+See the [batching evidence](../../docs/contributing/oracle-reviews/2026-11-10-persisted-startup-batching.md).
+
+`tests/persisted-baseline-lifecycle-oracle.ts` separately judges cleanup,
+reload and terminal source failure while the hydration continuation is held.
+RxDB and PowerSync receive it on controlled persistence, Node SQLite and actual
+Chromium worker/OPFS, using the same model and comparison. See the
+[lifecycle evidence](../../docs/contributing/oracle-reviews/2026-11-10-persisted-baseline-lifecycle.md).
+
+Package-local RxDB/PowerSync registrations also invoke the shared capability
+suite, so package-scoped test discovery and mutation audits include the protocol
+owner. The 22-history grammar and judgment stay in this package.
+
+`tests/eager-reload-oracle.ts` reuses the complete-result judgment for unwrapped
+RxDB/PowerSync receivers. These histories cross fresh startup and empty/nonempty
+reload baselines with an optional persisting optimistic insert. Unwrapped sources
+are necessary: persistence's own snapshot choice can mask a broken retained-row
+predicate. After mutation settlement and applied receipts, source rows must equal
+the complete result. Readiness alone proves acceptance, so fulfillment during a
+persisting mutation can still expose the coherent retained baseline and overlay.
+Chromium's `eager-gap-conformance-witness.opfs.spec.ts` receives the same 24
+histories per adapter, plus 104 eager Query precedence, 48 on-demand Query scope,
+two cached-peer claims, and 24 TrailBase lifecycle histories from their primary owners. These 226 histories enforce separate reach
+and share their owners' comparisons.
+
+```sh
+pnpm --filter @tanstack/query-db-collection exec vitest run --coverage.enabled=false --typecheck.enabled=false tests/persisted-startup-conformance-oracle.test.ts
+pnpm --filter @tanstack/convex-db-collection exec vitest run --coverage.enabled=false --typecheck.enabled=false tests/persisted-startup-conformance-oracle.property.test.ts
+pnpm --filter @tanstack/browser-db-sqlite-persistence exec playwright test --config playwright.opfs.config.ts persisted-startup-conformance-witness.opfs.spec.ts
+```
+
+Restoring the original Query implementation fails startup at these receiving
+boundaries. Removing Convex's first-result truncate also fails here; it survived
+the bare eager grammar because restart starts with no rows. Current Convex
+passes. These witnesses establish the shared replacement law on the exercised
+paths, not every adapter or the rest of the persistence family. The coverage
+map and [migration log](MIGRATION.md) retain the remaining work.
 
 ## Drivers
 
@@ -74,14 +246,19 @@ from `packages/db/tests/oracle-reach.ts`.
   an outage-threshold variant, and 45 hostile mutants of the adapter, each of which the check must reject
   with its law.
   It runs in the default `pnpm test`.
-- **Neon Realtime** (`tests/neon/`): `@neon/realtime-tanstack` 0.1.1, vendored
-  unchanged from `neondatabase/neon-pkgs` at
-  `7ac55e3e7b9e491cc53fa6225bab29d700b729e2` (Apache-2.0, see
-  `tests/neon/vendor/LICENSE`), except a `@ts-nocheck` header because it
-  targets the TanStack DB 0.9 sync API. It runs on this workspace's TanStack
-  DB with a controlled raw live-query subscription. It is expected to fail
-  until the adapter is updated, so it has its own config:
-  `pnpm --filter @tanstack/db-adapter-conformance test:neon`.
+- **Neon Realtime** (`tests/neon/`): the `@neon/realtime-tanstack`0.1.1 source
+  from `neondatabase/neon-pkgs@7ac55e3e` is vendored under Apache-2.0 (see
+  `tests/neon/vendor/LICENSE`) with a local adapter repair proposal. Controlled
+  raw subscriptions and the installed `@neon/realtime`0.2 SDK over controlled
+  v2 WebSocket frames receive the shared eager, reload, exact-query isolation,
+  initial receipt cleanup and idempotent removal judgments. Node and actual
+  Chromium run the same owners. The installed SDK remains RED on retained
+  transaction proof after terminal close; isolated upstream SDK proposals pass
+  all538 Node and413 Chromium checks. No installed dependency was modified.
+  Upstream adapter/SDK patch artifacts, original RED gates, calibrated mutants
+  and limits are in the [Neon review](../../docs/contributing/oracle-reviews/2026-11-17-cross-adapter-neon.md).
+  These tests make no deployed-service claim. Run `pnpm --filter
+@tanstack/db-adapter-conformance test:neon` and `test:oracles:neon-browser`.
 
 - **Convex** (`packages/convex-db-collection/tests/conformance-driver.ts`):
   the published adapter in eager mode over the real Convex JavaScript
@@ -97,6 +274,11 @@ from `packages/db/tests/oracle-reach.ts`.
   the published adapter in eager mode over a real local PowerSync database,
   with per-batch commits and a declared propagation step (`settle`). It runs
   in that package's default `pnpm test`.
+- **PowerSync (Direct)** (`packages/powersync-direct-db-collection/tests/conformance-driver.ts`):
+  the adapter in eager mode over the real `@powersync/standalone-client`,
+  through a fake sync service that writes the protocol's lines, with
+  per-batch commits and `retry-policy` (a failed response body). It runs in
+  that package's default `pnpm test`.
 - **TrailBase** (`packages/trailbase-db-collection/tests/conformance-driver.ts`):
   the published adapter in eager mode over a controlled `RecordApi`, with
   per-change commits, `duplicate-key-delivery` (a paged list can return one

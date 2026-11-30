@@ -1,5 +1,31 @@
 # @tanstack/db
 
+## 1.0.0-rc.1.6
+
+### Patch Changes
+
+- Keep live query Effect callbacks behind the truncate replay when it starts as a subset acquisition completes. For Effects with `skipInitial`, suppress replay callbacks when the replay starts during initial acquisition and resume ordinary callbacks after the current replay settles. Keep the previous joined live-query window visible while its repair refills after truncate or reload, including after a synchronous adapter reply. A newer truncate can replace an aborted refill without waiting for its transport to settle. Revalidate the ordered prefix when a replay retirement deletes a source row before a new boundary is established. Reuse a retained full-source demand when a retry unload starts truncate replay before releasing that demand. ([#2477](https://github.com/TanStack/db/pull/2477))
+
+- Make the TypeScript peer dependency optional so JavaScript consumers do not automatically install the compiler. Keep the existing minimum version requirement for projects that install TypeScript. ([#2417](https://github.com/TanStack/db/pull/2417))
+
+- Start the replacement of an ordered repair before an obsolete step runs. When the source ordering changed while a repair's next page or refill was waiting, for example behind joined work, the obsolete repair issued one more request before it was replaced. ([#2419](https://github.com/TanStack/db/pull/2419))
+
+- Updated dependencies [[`83c8ebd`](https://github.com/TanStack/db/commit/83c8ebdf60d8a3bd5d2e2aa8c12870023691c634)]:
+  - @tanstack/db-ivm@1.0.0-rc.1.4
+
+## 1.0.0-rc.1.5
+
+### Patch Changes
+
+- An explicit `cleanup()` now keeps the optimistic rows of a transaction that is still persisting cleared after the Collection restarts. Previously, a write made after the restart brought those rows back, so a row that cleanup had discarded reappeared. The transaction still holds its Collection until it settles. ([#2382](https://github.com/TanStack/db/pull/2382))
+
+- Show a row that a restarted sync run writes again after cleanup. A live-query observer (and so `useLiveQuery` in every framework adapter) that stayed subscribed through a Collection's cleanup and restart showed no row when the new sync run wrote a row equal to one it showed before cleanup, or when an on-demand restart reloaded it. The observer's Collection subscription now keeps none of the rows from before cleanup. ([#2378](https://github.com/TanStack/db/pull/2378))
+
+- Update runtime dependencies while preserving the public API and CommonJS loading. Preserve Solid reactivity for own data fields and persist Electric snapshot resume checkpoints before subset loads succeed. ([#2374](https://github.com/TanStack/db/pull/2374))
+
+- Updated dependencies [[`6ec538e`](https://github.com/TanStack/db/commit/6ec538ecd3c8a966e6a1e93d88b82023021a47a4)]:
+  - @tanstack/db-ivm@1.0.0-rc.1.3
+
 ## 1.0.0-rc.1.4
 
 ### Patch Changes

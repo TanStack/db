@@ -1,4 +1,3 @@
-import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { IR, createCollection, getLoadSubsetDemandKey } from '@tanstack/db'
 import {
@@ -18,9 +17,13 @@ import {
 import type { Row } from './helpers/demand-coverage-driver.js'
 import type { SQLiteDriver } from '../src/index.js'
 
+// Node 22 omits node:sqlite from builtinModules, which Vitest uses to
+// externalize imports in jsdom. Load the real built-in directly.
+const { DatabaseSync } = process.getBuiltinModule(`node:sqlite`)
+
 /**
  * Supplemental checks beside the persisted demand coverage oracle
- * (`persisted-demand-coverage-oracle.test.ts`). These pin two behaviors that
+ * (`persisted-demand-coverage-oracle.test.ts`). These check two behaviors that
  * the opt-in must leave as they were, and whose laws other owners hold, so
  * they are ordinary examples rather than inputs to the coverage judgment
  * (ORC-016):

@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/trailbase-db-collection",
-  "version": "1.0.0-rc.1.4",
+  "version": "1.0.0-rc.1.6",
   "description": "TrailBase collection for TanStack DB",
   "author": "Sebastian Jeltsch",
   "license": "MIT",
@@ -18,10 +18,11 @@
   ],
   "scripts": {
     "build": "vite build",
+    "test:build": "node ../../scripts/check-built-package.mjs",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",
-    "test:oracles": "vitest run tests/lifecycle-oracle.property.test.ts",
+    "test:oracles": "vitest run --coverage.enabled=false tests/eager-live-source-conformance-oracle.property.test.ts tests/lifecycle-oracle.property.test.ts tests/mutation-events-sdk-oracle.property.test.ts tests/persisted-startup-conformance-oracle.property.test.ts tests/sdk-eager-gate-conformance-oracle.property.test.ts tests/sdk-eager-live-source-conformance-oracle.property.test.ts tests/sdk-eager-reload-conformance-oracle.property.test.ts tests/sdk-persisted-startup-conformance-oracle.property.test.ts",
     "test:e2e": "vitest --run --config vitest.e2e.config.ts"
   },
   "type": "module",
@@ -49,15 +50,19 @@
   "dependencies": {
     "@standard-schema/spec": "^1.1.0",
     "@tanstack/db": "workspace:*",
-    "@tanstack/store": "^0.9.2",
     "debug": "^4.4.3",
-    "trailbase": "^0.10.0"
+    "trailbase": "^0.14.3"
   },
   "peerDependencies": {
     "typescript": ">=4.7"
   },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
+  },
   "devDependencies": {
-    "@types/debug": "^4.1.12",
-    "@vitest/coverage-istanbul": "^5.0.5"
+    "@types/debug": "^4.1.13",
+    "@vitest/coverage-istanbul": "^5.1.0"
   }
 }

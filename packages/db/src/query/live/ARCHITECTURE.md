@@ -440,8 +440,8 @@ produce. The exported `compileQuery` receiver checks both compilation orders
 through FROM, JOIN and union placement at initial graph drain. Its raw output
 comparison is differential and supplies no independent Effect-root attribution
 policy. Optimizer cloning can prevent an original raw-key cache hit in union
-placement; that path checks propagation and transparency instead.
-Separate static receiving-type gaps remain in the
+placement; that path checks propagation and transparency instead. Separate
+static receiving-type limits remain in the
 [deferred oracle record](../../../../../docs/contributing/oracle-reviews/2026-10-29-pr-2171-deferred-oracles.md).
 
 D2 hashes enumerable symbol keys and uses exact local-symbol identity plus
@@ -946,6 +946,9 @@ next public batch reconciles retained subscriber rows against the installed
 state, including deletions for keys that do not return. An empty ready batch
 also reconciles an empty replacement. On-demand sources cannot infer absence
 from their partial installed state; their replay barrier owns replacement.
+A live-query observer's subscription retains no rows across cleanup: the
+observer's `cleaned-up` snapshot shows none, so every row of the next sync
+run, including one equal to a row it showed before, reaches it as new.
 
 ### Source cancellation and applied settlement
 
@@ -1070,11 +1073,13 @@ replacement, and clears the loader's completion marker so an explicit retry
 of the window can issue the request again. That explicit retry retires and
 releases the earlier failed acquisition before installing its replacement, so
 a later truncate replays one logical demand rather than both attempts. The
-failed read stops being the loader's source demand before its lease is
-released. A replay that settles during or after a throwing release therefore
-cannot count the released read as complete source coverage. A
-successful authoritative replay clears its source-recovery gate, but it does
-not clear an unrelated failed window operation. A later explicit window move
+failed read stops being the loader's source demand when the retry reaches
+its own lease, before calling its unload. If an earlier unload starts replay,
+the failed read's retained demand participates in that replay and already
+supplies its covering read. A replay that starts from the full-source lease's
+own unload needs a fresh covering read. A successful authoritative replay
+clears its source-recovery gate, but it does not clear an unrelated failed
+window operation. A later explicit window move
 revalidates that physical window before publishing it.
 
 A finite page or tie-boundary request can remain in flight when full-source
@@ -1138,7 +1143,10 @@ new repair acquisitions remain. Every acquisition in this chain uses
 reusing completed or in-flight work. A source-order invalidation generation
 fences the chain. If another qualifying mutation arrives before it finishes,
 core starts a replacement repair before releasing the publication barrier and
-before the obsolete chain can issue another tie or refill. A qualifying change
+before the obsolete chain can issue another tie or refill. That holds for a
+step that a continuation the chain staged, or a window move that joined work
+blocked, would resume after the mutation: resuming it starts the replacement
+instead. A qualifying change
 that a retirement release delivers after the chain succeeds belongs to the
 same fence, including a delete of a row in its prefix, such as the boundary row or a tie the prefix holds: the repair keeps that newer debt, the next ordered pass starts its
 replacement before the barrier releases, and a window move waiting for the
@@ -1234,8 +1242,10 @@ timeout. A request the provider never answers keeps its work slot, so an
 authoritative read that never settles holds its repair or recovery until the
 subscription ends; recovery from a provider that stops answering belongs to the
 adapter or the subscription lifecycle.
-A request issued before a cursor reset that later fails still raises the repair
-debt, but it cannot drop work staged after the reset.
+An aborted acquisition ends its ordered participant. Its transport can settle
+later without affecting the loader or holding publication. A request issued
+before a cursor reset that fails without abort can still raise the repair debt,
+but cannot drop work staged after the reset.
 A failed or canceled request, an invalidation before any request has
 settled, or a boundary that cannot be expressed still requires the full-source
 recovery above. A bounded repair failure likewise upgrades its
@@ -1425,7 +1435,11 @@ publication; it does not report success until its own chosen window is visible.
 A joined demand already pending when the move begins is part of this operation
 if it blocks the ordered continuation. Retiring that demand releases its
 participant; a later failure from the obsolete request cannot fail the move.
-The resumed root page and refill still belong to the operation.
+The resumed root page and refill still belong to the operation. A root
+truncate replay can finish while an ordered repair still owes a joined-filter
+window. The next graph pass checks that window inside the same repair.
+Any root refill it needs inherits the publication hold even when joined
+demand has already settled.
 Window controllers treat `getWindow()` as settled state, not the current lease
 request. An overlapping preload joins its lease's pending window promise rather
 than replacing it with the smaller committed page count. Lease release may also
@@ -1505,9 +1519,9 @@ that repair finishes inside the graph run that publishes its window, so no
 callback can observe a partial window and no participant is needed. At flush, equal insert/delete counts are classified against the
 last callback-visible membership and value: absent-to-absent produces no event,
 while present-to-present produces an update only when the value changed.
-If truncate replay aborts an obsolete repair participant, its replacement
-completion inherits the same callback hold; the abort alone does not freeze or
-dispose the still-live Effect. Any unhandled participant failure never exposes
+When a repair participant settles during truncate replay, the pending
+replacement inherits the callback hold. This includes an aborted participant
+and a successful repair whose acquisition release started the replay. Any unhandled participant failure never exposes
 the private intermediate state: source-error handling disposes the Effect and
 clears the retained delta and participants. With `skipInitial`, an asynchronous
 initial ordered chain also stays behind the gate until all initial participants
@@ -1531,6 +1545,11 @@ its logical owner, but an owner whose current acquisition was aborted owes
 the replay nothing. Releasing the owner removes its work from readiness. Work
 started inside the current replay attempt holds publication until it
 settles or aborts.
+
+A reload can replay a live subscription's demand without emitting a
+truncate. An ordered Effect resets its cursor when either replay starts.
+The current replay's completion resumes its ordered loader and schedules
+the graph pass that checks any remaining refill.
 Core installs each tentative acquisition and binds it to the current replay
 attempt before calling adapter code. A reentrant release or newer truncate can
 therefore see and retire the exact work it supersedes; work returned after that
@@ -2095,10 +2114,10 @@ expected-failure guard for a planner or ownership defect that this graph does
 not own.
 
 Run the DB oracle set with `pnpm test:oracles` from `packages/db`. Broad
-properties use FastCheck's random seed, while structural matrices keep fixed
-seeds so each run covers the same named cells. Increase both corpora with
-`TANSTACK_DB_ORACLE_RUNS_MULTIPLIER=10 pnpm test:oracles`. Preserve FastCheck's
-reported seed and shrink path while reducing a failure. Replay a broad
+properties draw a random campaign seed, while structural matrices use fixed-seed
+campaigns so each run covers the same named cells. Increase both corpora with
+`TANSTACK_DB_ORACLE_RUNS_MULTIPLIER=10 pnpm test:oracles`. Preserve the reported
+campaign seed and shrink path while reducing a failure. Reseed a broad
 campaign with `TANSTACK_DB_ORACLE_SEED=<seed> pnpm test:oracles`, then add the
 smallest case as a deterministic regression trace.
 

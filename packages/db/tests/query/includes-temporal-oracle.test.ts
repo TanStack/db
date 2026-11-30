@@ -1,5 +1,5 @@
 import { fc, test as fcTest } from '@fast-check/vitest'
-import { describe, expect, it } from 'vitest'
+import { describe, expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { createDeferred } from '../../src/deferred.js'
 import { BasicIndex } from '../../src/indexes/basic-index.js'
@@ -15,12 +15,24 @@ import {
 } from '../../src/query/index.js'
 import { runTrace } from '../trace-runner.js'
 import {
+  oracleFixedSeed,
+  oracleProperty,
   oraclePropertyOptions,
   oracleReplayTest,
+  oracleRoute,
+  oracleRouteOf,
   oracleRuns,
 } from '../oracle-config.js'
-import { declareOracle } from '../oracle-declaration.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../oracle-assertion-adapter.js'
 import { captureMicrotaskErrors, flushPromises } from '../utils.js'
+import {
+  expectReleaseReentryObservation,
+  expectScheduledDemandObservation,
+} from './includes-temporal-check-oracle.js'
 import {
   correlationKeys,
   createColdPosts,
@@ -32,6 +44,7 @@ import {
   nextCollectionId,
   startPreload,
 } from './includes-temporal-support.js'
+import type { ScheduledDemandObservation } from './includes-temporal-check-oracle.js'
 import type { Collection } from '../../src/collection/index.js'
 import type { Deferred } from '../../src/deferred.js'
 import type { LoadSubsetOptions } from '../../src/types.js'
@@ -83,7 +96,7 @@ import type {
  * imply one physical acquisition or one provider transport. The fast/late
  * phase is a fixture clock around source startup, not an ordered query window.
  * fast-check schedules current and obsolete completions in new orders, while
- * fixed scheduler orders pin both directions.
+ * fixed scheduler orders cover both directions.
  *
  * The production drivers use real Collections, compiled includes, applied
  * receipts, release callbacks, replay barriers, and source writes. They observe
@@ -355,29 +368,6 @@ async function expectScheduledAcquisitionsRespectCurrentDemand(
   ])
 }
 
-type ScheduledDemandObservation = {
-  completed: Array<string>
-  ready: boolean
-  rows: Array<{ id: number; comments: Array<{ id: number; body: string }> }>
-}
-
-// The public row depends on whether the current acquisition's promise fulfilled.
-// An obsolete acquisition's settlement alone cannot add its child row.
-function expectScheduledDemandObservation(
-  observation: ScheduledDemandObservation,
-  index: number,
-): void {
-  expect(observation.completed).toHaveLength(index + 1)
-  const currentCompleted = observation.completed.includes(`demand-1`)
-  expect(observation.rows).toEqual([
-    {
-      id: 1,
-      comments: currentCompleted ? [{ id: 200, body: `current` }] : [],
-    },
-  ])
-  if (currentCompleted) expect(observation.ready).toBe(true)
-}
-
 async function expectDemandReactivationRetriesAfterReleaseFailure(
   keys: ReadonlyArray<number>,
 ): Promise<void> {
@@ -456,26 +446,6 @@ async function expectDemandReactivationRetriesAfterReleaseFailure(
   ])
 }
 
-type ReleaseReentryObservation = {
-  changed: boolean
-  empty: boolean
-  loadCount: number
-  requestedKeys: Array<Array<number>>
-}
-
-function expectReleaseReentryObservation(
-  observed: ReleaseReentryObservation,
-  keys: ReadonlyArray<number>,
-): void {
-  const expectedKeys = [...keys].sort((left, right) => left - right)
-  expect(observed).toEqual({
-    changed: true,
-    empty: false,
-    loadCount: 2,
-    requestedKeys: [expectedKeys, expectedKeys],
-  })
-}
-
 // Model D: source Collection readiness gates initial-query readiness only for
 // an eager source.
 //
@@ -486,7 +456,7 @@ function expectReleaseReentryObservation(
 // "the first query loads immediately (on-demand)" (TanStack DB 0.5 release
 // post). An eager source serves no subset demand, so its Collection readiness
 // is the only evidence. The architecture's initial-readiness law states this
-// rule; this lane is its executable owner.
+// rule; this oracle is its oracle owner.
 //
 // The law has three kinds of consumer. A live-query Collection becomes ready,
 // and its preload settles, at initial-query readiness. A one-shot read resolves
@@ -529,7 +499,7 @@ function expectReleaseReentryObservation(
 // The live-query shapes put the lagging source at a direct root, a
 // single-result root, an ordered root window, a correlated include child,
 // the lazy side of a join, an eager root that sets `syncMode: 'eager'`, and
-// an eager root that leaves `syncMode` at its default. The Effect lane uses
+// an eager root that leaves `syncMode` at its default. The Effect production path uses
 // the direct, lazy-join, and both eager-root shapes; Effects over an ordered
 // window or an include are not covered here. The eager roots are the nearby
 // witnesses: a design that ignores source readiness entirely completes them
@@ -547,12 +517,15 @@ function expectReleaseReentryObservation(
 // treats an aborted lazy-demand load as a failure enters error. Between a
 // truncate and its settlement the replay barrier owns publication, so the
 // model does not judge live-query rows there; the metamorphic twin does.
+// The direct Effect also receives a fulfilled acquisition and a truncate in
+// the same turn, before fulfillment observers run. The replacement's rows
+// belong to initial suppression, while the first later matching write emits.
 //
 // The driver uses real Collections, a live-query preload or `createEffect`,
 // and controlled source writes. Each step is followed by a timer turn. Each
 // checkpoint compares the consumer's observation and the number of
 // acquisitions; the ordered shape records only that it acquired. A rejected acquisition, source error, and later demand changes
-// are outside this lane; Models A to C, the Effect disposal oracle, and the
+// are outside this grammar; Models A to C, the Effect disposal oracle, and the
 // subscription lifecycle oracle own them. The Electric live-query tests hold
 // the receiving witnesses for a real progressive source and for an on-demand
 // source that is ready before its subset loads.
@@ -581,7 +554,29 @@ const isReadConsumer = (consumer: LaggingSourceConsumer): boolean =>
   consumer === `state-when-ready`
 
 type LaggingSourceStep =
-  `deliver` | `settle` | `source-ready` | `change` | `rekey` | `truncate`
+  | `deliver`
+  | `settle`
+  | `source-ready`
+  | `change`
+  | `rekey`
+  | `truncate`
+  | `settle-and-truncate`
+  | `deliver-replay`
+  | `settle-replay`
+  | `reload-pending-replay`
+  | `obsolete-fulfills`
+  | `obsolete-rejects`
+  | `change-after-obsolete`
+
+type LaggingSourceInitialReply = `literal` | `truncate before literal`
+
+type LaggingSourceReach =
+  | `held replay after same-turn initial fulfillment`
+  | `direct replay settled with aborted initial transport unresolved`
+  | `joined replay settled with aborted initial transport unresolved`
+  | `reload settled after replacing a held initial replay`
+  | `direct replay replaces a reentrant literal initial acquisition`
+  | `joined replay replaces a reentrant literal initial acquisition`
 
 const LAGGING_SOURCE_SHAPES: Record<LaggingSourceShape, LaggingSourceMode> = {
   direct: `on-demand`,
@@ -650,9 +645,67 @@ function disturbedHistories(
   ]
 }
 
+// Keep the initial delivery and the source-ready and ordinary-write positions.
+// Replace its settlement with a same-turn truncate, one replay delivery, and
+// the actual settlement that opens the initial gate.
+function sameTurnReplayHistories(): Array<Array<LaggingSourceStep>> {
+  return laggingSourceHistories(`on-demand`).map((history) =>
+    history.flatMap((step) =>
+      step === `settle`
+        ? [`settle-and-truncate`, `deliver-replay`, `settle`]
+        : [step],
+    ),
+  )
+}
+
+// The original transport can ignore abort indefinitely. Its signal and the
+// newer replay's result, rather than its response, decide initial suppression.
+function abortedInitialHistories(): Array<Array<LaggingSourceStep>> {
+  return [false, true].flatMap((deliverInitial) =>
+    [false, true].flatMap((readyBeforeReplay) =>
+      [false, true].flatMap((reloadPendingReplay) =>
+        ([undefined, `obsolete-fulfills`, `obsolete-rejects`] as const).map(
+          (lateOutcome): Array<LaggingSourceStep> => [
+            ...(readyBeforeReplay ? [`source-ready` as const] : []),
+            ...(deliverInitial ? [`deliver` as const] : []),
+            `truncate`,
+            ...(reloadPendingReplay ? [`reload-pending-replay` as const] : []),
+            `deliver-replay`,
+            `settle-replay`,
+            ...(readyBeforeReplay ? [] : [`source-ready` as const]),
+            `change`,
+            ...(lateOutcome === undefined
+              ? []
+              : [lateOutcome, `change-after-obsolete` as const]),
+          ],
+        ),
+      ),
+    ),
+  )
+}
+
+// A literal first result has no transport to keep initial suppression open.
+function literalInitialHistories() {
+  return ([`literal`, `truncate before literal`] as const).flatMap(
+    (initialReply) =>
+      [false, true].map((earlyReady) => {
+        const steps: Array<LaggingSourceStep> = []
+        if (earlyReady) steps.push(`source-ready`)
+        if (initialReply === `truncate before literal`)
+          steps.push(`deliver-replay`, `settle-replay`)
+        steps.push(`change`)
+        if (!earlyReady) steps.push(`source-ready`)
+        return { initialReply, steps }
+      }),
+  )
+}
+
 const INITIAL_POST_ID = 2
 
 const CHANGED_POST_ID = 4
+
+const REPLAY_POST_ID = 6
+const LATE_CHANGE_POST_ID = 8
 
 type LaggingSourceFacts = {
   delivered: boolean
@@ -790,6 +843,7 @@ function recordLaggingSourceWrite(
 type LaggingPosts = {
   collection: Collection<ProgressivePost>
   acquisitions: Array<Deferred<void>>
+  signals: Array<AbortSignal | undefined>
   write: (post: { id: number; userId: number }) => void
   truncate: () => void
   markReady: () => void
@@ -803,8 +857,11 @@ function createLaggingPosts(
   mode: LaggingSourceMode,
   explicitMode: boolean,
   readyAtStart = false,
+  holdAborted = false,
+  initialReply?: LaggingSourceInitialReply,
 ): LaggingPosts {
   const acquisitions: Array<Deferred<void>> = []
+  const signals: Array<AbortSignal | undefined> = []
   let sync:
     | {
         begin: () => void
@@ -825,11 +882,23 @@ function createLaggingPosts(
         if (mode === `eager`) return undefined
         return {
           loadSubset: ({ signal }) => {
+            const first = acquisitions.length === 0
             const acquisition = createDeferred<void>()
             acquisitions.push(acquisition)
-            signal?.addEventListener(`abort`, () =>
-              acquisition.reject(new LoadSubsetOperationAbortedError()),
-            )
+            signals.push(signal)
+            if (first && initialReply !== undefined) {
+              if (initialReply === `truncate before literal`) {
+                begin()
+                truncate()
+                expect(commit()).toBe(true)
+              }
+              acquisition.resolve()
+              return true
+            }
+            if (!holdAborted)
+              signal?.addEventListener(`abort`, () =>
+                acquisition.reject(new LoadSubsetOperationAbortedError()),
+              )
             return acquisition.promise
           },
         }
@@ -839,6 +908,7 @@ function createLaggingPosts(
   return {
     collection,
     acquisitions,
+    signals,
     write: (post) => {
       sync!.begin()
       sync!.write({ type: `insert`, value: { ...post, title: `selected` } })
@@ -1029,29 +1099,65 @@ function applyLaggingSourceStep(
   { shape, main, twin, facts, rekeyUsers }: LaggingSourceContext,
 ): void {
   const sources = [main.source, ...(twin ? [twin.source] : [])]
-  if (step === `deliver` || step === `change`) {
-    const post =
-      step === `deliver`
-        ? { id: INITIAL_POST_ID, userId: 2 }
-        : { id: CHANGED_POST_ID, userId: facts.parentId }
+  if (
+    step === `deliver` ||
+    step === `change` ||
+    step === `deliver-replay` ||
+    step === `change-after-obsolete`
+  ) {
+    const post = {
+      id:
+        step === `deliver`
+          ? INITIAL_POST_ID
+          : step === `deliver-replay`
+            ? REPLAY_POST_ID
+            : step === `change-after-obsolete`
+              ? LATE_CHANGE_POST_ID
+              : CHANGED_POST_ID,
+      userId:
+        step === `change` || step === `change-after-obsolete`
+          ? facts.parentId
+          : 2,
+    }
     for (const source of sources) source.write(post)
     if (step === `deliver`) facts.delivered = true
-    else facts.changed = true
+    else if (step === `change`) facts.changed = true
     recordLaggingSourceWrite(shape, facts, post)
   } else if (step === `rekey`) {
     rekeyUsers!()
     facts.parentId = 3
     facts.disturbed = true
-  } else if (step === `truncate`) {
-    for (const source of sources) source.truncate()
+  } else if (step === `truncate` || step === `settle-and-truncate`) {
+    for (const source of sources) {
+      if (step === `settle-and-truncate`) {
+        expect(source.acquisitions).toHaveLength(1)
+        expect(source.acquisitions[0]!.isPending()).toBe(true)
+        source.acquisitions[0]!.resolve()
+      }
+      source.truncate()
+    }
     facts.posts = []
     facts.disturbed = true
     facts.replayPending = true
-  } else if (step === `settle`) {
-    for (const source of sources)
-      for (const acquisition of source.acquisitions) acquisition.resolve()
+  } else if (step === `reload-pending-replay`) {
+    for (const source of sources) void source.collection.reload()
+  } else if (step === `settle` || step === `settle-replay`) {
+    for (const source of sources) {
+      source.acquisitions.forEach((acquisition, index) => {
+        if (step === `settle` || !source.signals[index]?.aborted)
+          acquisition.resolve()
+      })
+    }
     facts.settled = true
     facts.replayPending = false
+  } else if (step === `obsolete-fulfills` || step === `obsolete-rejects`) {
+    for (const source of sources) {
+      source.acquisitions.forEach((acquisition, index) => {
+        if (!source.signals[index]?.aborted) return
+        if (step === `obsolete-fulfills`) acquisition.resolve()
+        else acquisition.reject(new Error(`aborted initial transport rejected`))
+      })
+    }
   } else {
     // The twin's source has been ready since its start.
     main.source.markReady()
@@ -1071,6 +1177,9 @@ function applyLaggingSourceStep(
 function createLaggingSourceDriver(
   consumer: LaggingSourceConsumer,
   shape: LaggingSourceShape,
+  holdAborted: boolean,
+  initialReply: LaggingSourceInitialReply | undefined,
+  reach: (state: LaggingSourceReach) => void,
 ): TraceDriver<LaggingSourceStep, LaggingSourceContext> {
   const mode = LAGGING_SOURCE_SHAPES[shape]
   return {
@@ -1083,6 +1192,14 @@ function createLaggingSourceDriver(
         shape === `eager-default`
           ? undefined
           : createReadyUsers()
+      const createSource = (readyAtStart: boolean) =>
+        createLaggingPosts(
+          mode,
+          shape !== `eager-default`,
+          readyAtStart,
+          holdAborted,
+          initialReply,
+        )
       return {
         shape,
         mode,
@@ -1091,21 +1208,21 @@ function createLaggingSourceDriver(
         facts: {
           delivered: false,
           changed: false,
-          settled: false,
+          settled: initialReply === `literal`,
           sourceReady: false,
-          disturbed: false,
+          disturbed: initialReply === `truncate before literal`,
           parentId: 2,
           posts: [],
           writtenAfterReadiness: [],
           exitsAfterReadiness: 0,
           idsAtReadiness: undefined,
           readOwes: undefined,
-          replayPending: false,
+          replayPending: initialReply === `truncate before literal`,
         },
         main: startLaggingSourceConsumer(
           consumer,
           shape,
-          createLaggingPosts(mode, shape !== `eager-default`),
+          createSource(false),
           users?.collection,
         ),
         twin:
@@ -1113,14 +1230,28 @@ function createLaggingSourceDriver(
             ? startLaggingSourceConsumer(
                 consumer,
                 shape,
-                createLaggingPosts(mode, true, true),
+                createSource(true),
                 users?.collection,
               )
             : undefined,
       }
     },
-    start: async () => {
+    start: async ({ main, twin }) => {
       await flushPromises()
+      if (initialReply === undefined) return
+      const reentered = initialReply === `truncate before literal`
+      for (const { source } of [main, ...(twin ? [twin] : [])]) {
+        expect(source.acquisitions).toHaveLength(reentered ? 2 : 1)
+        expect(source.signals[0]?.aborted).toBe(reentered)
+        expect(source.acquisitions[0]?.isPending()).toBe(false)
+        if (reentered) expect(source.acquisitions[1]?.isPending()).toBe(true)
+      }
+      if (reentered)
+        reach(
+          shape === `direct`
+            ? `direct replay replaces a reentrant literal initial acquisition`
+            : `joined replay replaces a reentrant literal initial acquisition`,
+        )
     },
     apply: async (step, context) => {
       applyLaggingSourceStep(step, context)
@@ -1144,6 +1275,38 @@ function createLaggingSourceDriver(
         context.main.source,
         ...(context.twin ? [context.twin.source] : []),
       ]
+      if (step === `settle-and-truncate`) {
+        for (const source of sources) {
+          expect(source.acquisitions).toHaveLength(2)
+          expect(source.acquisitions[1]!.isPending()).toBe(true)
+        }
+        reach(`held replay after same-turn initial fulfillment`)
+      }
+      if (step === `reload-pending-replay`) {
+        for (const source of sources) {
+          expect(source.signals[1]?.aborted).toBe(true)
+          expect(source.acquisitions[1]?.isPending()).toBe(true)
+          expect(source.acquisitions.at(-1)?.isPending()).toBe(true)
+        }
+      }
+      if (step === `settle-replay`) {
+        for (const source of sources) {
+          expect(source.acquisitions.length).toBeGreaterThan(1)
+          expect(source.signals[0]?.aborted).toBe(true)
+          expect(source.acquisitions[0]?.isPending()).toBe(
+            initialReply === undefined,
+          )
+          expect(source.acquisitions.at(-1)?.isPending()).toBe(false)
+        }
+        if (initialReply === undefined)
+          reach(
+            shape === `direct`
+              ? `direct replay settled with aborted initial transport unresolved`
+              : `joined replay settled with aborted initial transport unresolved`,
+          )
+        if (sources.every(({ signals }) => signals[1]?.aborted))
+          reach(`reload settled after replacing a held initial replay`)
+      }
       while (
         step === `settle` &&
         sources.some((source) =>
@@ -1268,22 +1431,30 @@ async function expectLaggingSourceTraceMatches(
   consumer: LaggingSourceConsumer,
   shape: LaggingSourceShape,
   steps: ReadonlyArray<LaggingSourceStep>,
+  initialReply: LaggingSourceInitialReply | undefined,
+  reach: (state: LaggingSourceReach) => void,
 ): Promise<void> {
   await runTrace({
     steps,
-    driver: createLaggingSourceDriver(consumer, shape),
+    driver: createLaggingSourceDriver(
+      consumer,
+      shape,
+      steps.includes(`settle-replay`),
+      initialReply,
+      reach,
+    ),
     projection: laggingSourceProjection(consumer, shape),
   })
 }
 
-// Each generated lane uses one grammar and one check in both campaigns. A
-// seed-and-path replay selects only its requested random lane.
+// Each generated campaign uses one grammar and one check in both campaigns. A
+// seed-and-path replay selects only its requested random campaign.
 function temporalCampaigns(property: string, fixedSeed: number) {
   return [
     {
       label: `fixed seed ${fixedSeed}`,
       test: oracleReplayTest(fcTest),
-      options: { numRuns: oracleRuns(20), seed: fixedSeed },
+      options: oracleFixedSeed(fixedSeed, { numRuns: oracleRuns(20) }),
     },
     {
       label: `random or replayed seed`,
@@ -1293,32 +1464,23 @@ function temporalCampaigns(property: string, fixedSeed: number) {
   ]
 }
 
-declareOracle({
-  check: [
-    expectReadinessMatches,
-    expectScheduledDemandObservation,
-    expectReleaseReentryObservation,
-    expectLaggingSourceTraceMatches,
-  ],
-  model: [
-    expectedReadinessObservation,
-    expectedLiveQueryObservation,
-    expectedReadObservation,
-    expectedEffectObservation,
-  ],
-})
+const readinessLaw = `Initial preload completes when every reachable demand is covered by a settled request: an empty outer relation does not wait for an undemanded child, and a demanded child loads before readiness.`
+const demandSchedulingLaw = `An obsolete acquisition's settlement cannot add its child row or settle current readiness, in either completion order.`
+const releaseReentryLaw = `A failed adapter release never suppresses the reacquisition of a later demand incarnation.`
+const laggingSourceLaw = `Source Collection readiness gates initial-query readiness only for an eager source. An on-demand source reaches readiness when its current demand settles, even while an obsolete aborted transport remains unresolved.`
 
-describe(`includes temporal oracle`, () => {
-  it(`an empty outer does not wait for an undemanded child`, () =>
-    expectReadinessMatches([]))
-
-  it(`loads a demanded child before becoming ready`, async () => {
-    await expectReadinessMatches([
+const readinessFixedHistories = [
+  { name: `an empty outer does not wait for an undemanded child`, posts: [] },
+  {
+    name: `loads a demanded child before becoming ready`,
+    posts: [
       { id: 1, authorId: `selected`, title: `one` },
       { id: 2, authorId: `selected`, title: `two` },
-    ])
-  })
+    ],
+  },
+]
 
+describe(`includes temporal oracle`, () => {
   // Grammar: one route is retired and reactivated, leaving one obsolete and
   // one current acquisition. The scheduler permutes their two completions.
   // Retire, reactivate, and completion order each distinguish the stale-demand
@@ -1333,44 +1495,101 @@ describe(`includes temporal oracle`, () => {
   )) {
     campaign.test.prop([demandScheduler], campaign.options)(
       `acquisition settlements preserve current demand with ${campaign.label}`,
-      expectScheduledAcquisitionsRespectCurrentDemand,
+      (
+        ...args: Parameters<
+          typeof expectScheduledAcquisitionsRespectCurrentDemand
+        >
+      ) => {
+        oracleRoute(oracleRouteOf(campaign.options))
+        return expectScheduledAcquisitionsRespectCurrentDemand(...args)
+      },
     )
   }
 
-  it.each([{ order: [1, 2] }, { order: [2, 1] }])(
-    `observes every completion in fixed scheduler order $order`,
-    ({ order }) =>
-      expectScheduledAcquisitionsRespectCurrentDemand(fc.schedulerFor(order)),
-  )
-
-  it(`rejects an obsolete child row at the first scheduled checkpoint`, () => {
-    expect(() =>
-      expectScheduledDemandObservation(
-        {
-          completed: [`demand-0`],
-          ready: false,
-          rows: [{ id: 1, comments: [{ id: 100, body: `obsolete` }] }],
-        },
-        0,
+  oracleProperty({
+    id: `includes-temporal.demand-scheduling-orders`,
+    law: {
+      statement: demandSchedulingLaw,
+      authority: `The demand, cancellation, progressive timing, and source readiness contracts in packages/db/src/query/live/ARCHITECTURE.md (initial readiness, stale demand, and applied settlement laws), stated at the start of this owner.`,
+      limits: `The two enumerated completion orders of one obsolete and one current acquisition.`,
+    },
+    owns: [
+      `src/collection/index.ts#createCollection`,
+      `src/indexes/basic-index.ts`,
+      `src/query/effect.ts#createEffect`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/query-once.ts#queryOnce`,
+    ],
+    histories: [{ order: [1, 2] }, { order: [2, 1] }],
+    label: ({ order }) =>
+      `observes every completion in fixed scheduler order [ ${order.join(`, `)} ]`,
+    resolve: (history) => ({ ...history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(demandSchedulingLaw, plan, observe, () =>
+        expectScheduledAcquisitionsRespectCurrentDemand(
+          fc.schedulerFor([...plan.order]),
+        ),
       ),
-    ).toThrowError(expect.objectContaining({ name: `AssertionError` }))
+    check: forwardAssertionJudgment,
   })
 
-  it(`reactivated demand retries after its prior release fails`, () =>
-    expectDemandReactivationRetriesAfterReleaseFailure([1]))
-
-  it(`rejects a failed release that suppresses reacquisition`, () => {
-    expect(() =>
-      expectReleaseReentryObservation(
-        {
-          changed: false,
-          empty: false,
-          loadCount: 1,
-          requestedKeys: [[1]],
-        },
-        [1],
+  oracleProperty({
+    id: `includes-temporal.readiness-fixed`,
+    law: {
+      statement: readinessLaw,
+      authority: `The demand, cancellation, progressive timing, and source readiness contracts in packages/db/src/query/live/ARCHITECTURE.md (initial readiness, stale demand, and applied settlement laws), stated at the start of this owner.`,
+      limits: `Two named outer relations: an empty outer and two rows demanding one selected child.`,
+    },
+    owns: [
+      `src/collection/index.ts#createCollection`,
+      `src/indexes/basic-index.ts`,
+      `src/query/effect.ts#createEffect`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/query-once.ts#queryOnce`,
+    ],
+    histories: readinessFixedHistories,
+    label: ({ name }) => name,
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(readinessLaw, plan, observe, () =>
+        expectReadinessMatches(plan.history.posts),
       ),
-    ).toThrowError(expect.objectContaining({ name: `AssertionError` }))
+    check: forwardAssertionJudgment,
+  })
+
+  oracleProperty({
+    id: `includes-temporal.release-reentry-fixed`,
+    law: {
+      statement: releaseReentryLaw,
+      authority: `The demand, cancellation, progressive timing, and source readiness contracts in packages/db/src/query/live/ARCHITECTURE.md (initial readiness, stale demand, and applied settlement laws), stated at the start of this owner.`,
+      limits: `The single-key fixed witness, the smallest history of the release-reentry grammar.`,
+    },
+    owns: [
+      `src/collection/index.ts#createCollection`,
+      `src/indexes/basic-index.ts`,
+      `src/query/effect.ts#createEffect`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/query-once.ts#queryOnce`,
+    ],
+    histories: [
+      {
+        name: `reactivated demand retries after its prior release fails`,
+        keys: [1],
+      },
+    ],
+    label: ({ name }) => name,
+    resolve: (history) => ({ ...history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(releaseReentryLaw, plan, observe, () =>
+        expectDemandReactivationRetriesAfterReleaseFailure(plan.keys),
+      ),
+    check: forwardAssertionJudgment,
   })
 
   // Grammar: a nonempty unique key set is acquired, retired through a failed
@@ -1392,7 +1611,14 @@ describe(`includes temporal oracle`, () => {
   )) {
     campaign.test.prop([releaseKeys], campaign.options)(
       `failed release never suppresses a later demand incarnation with ${campaign.label}`,
-      expectDemandReactivationRetriesAfterReleaseFailure,
+      (
+        ...args: Parameters<
+          typeof expectDemandReactivationRetriesAfterReleaseFailure
+        >
+      ) => {
+        oracleRoute(oracleRouteOf(campaign.options))
+        return expectDemandReactivationRetriesAfterReleaseFailure(...args)
+      },
     )
   }
 
@@ -1417,17 +1643,74 @@ describe(`includes temporal oracle`, () => {
     }
     const cells = Object.entries(consumers).flatMap(([consumer, shapes]) =>
       shapes.flatMap((shape) =>
-        disturbedHistories(shape).map((steps) => ({
+        [
+          ...[
+            ...disturbedHistories(shape),
+            ...(consumer === `effect` && shape === `direct`
+              ? sameTurnReplayHistories()
+              : []),
+            ...(consumer === `effect` &&
+            (shape === `direct` || shape === `join`)
+              ? abortedInitialHistories()
+              : []),
+          ].map((steps) => ({ steps, initialReply: undefined })),
+          ...(consumer === `effect` && (shape === `direct` || shape === `join`)
+            ? literalInitialHistories()
+            : []),
+        ].map(({ steps, initialReply }) => ({
           consumer: consumer as LaggingSourceConsumer,
           shape,
           steps,
-          history: steps.join(` → `),
+          initialReply,
+          history: [initialReply, ...steps].filter(Boolean).join(` → `),
         })),
       ),
     )
-    it.each(cells)(`$consumer $shape: $history`, ({ consumer, shape, steps }) =>
-      expectLaggingSourceTraceMatches(consumer, shape, steps),
-    )
+    oracleProperty({
+      id: `includes-temporal.lagging-source`,
+      law: {
+        statement: laggingSourceLaw,
+        authority: `The demand, cancellation, progressive timing, and source readiness contracts in packages/db/src/query/live/ARCHITECTURE.md (initial readiness, stale demand, and applied settlement laws), stated at the start of this owner.`,
+        limits: `The enumerated consumer, shape, and disturbed-history cells over controlled source Collections.`,
+      },
+      owns: [
+        `src/collection/index.ts#createCollection`,
+        `src/indexes/basic-index.ts`,
+        `src/query/effect.ts#createEffect`,
+        `src/query/live-query-collection.ts#createLiveQueryCollection`,
+        `src/query/live/subset-demand-controller.ts`,
+        `src/query/query-once.ts#queryOnce`,
+      ],
+      histories: {
+        enumerated: cells,
+        states: [
+          `held replay after same-turn initial fulfillment`,
+          `direct replay settled with aborted initial transport unresolved`,
+          `joined replay settled with aborted initial transport unresolved`,
+          `reload settled after replacing a held initial replay`,
+          `direct replay replaces a reentrant literal initial acquisition`,
+          `joined replay replaces a reentrant literal initial acquisition`,
+        ],
+      },
+      label: ({ consumer, shape, history }) =>
+        `${consumer} ${shape}: ${history}`,
+      resolve: (cell) => ({ ...cell }),
+      model: recordedAssertionJudgment,
+      driver: async (plan, observe) => {
+        const reached = new Set<LaggingSourceReach>()
+        await recordAssertionJudgment(laggingSourceLaw, plan, observe, () =>
+          expectLaggingSourceTraceMatches(
+            plan.consumer,
+            plan.shape,
+            plan.steps,
+            plan.initialReply,
+            (state) => reached.add(state),
+          ),
+        )
+        for (const state of reached) observe(`reach`, state)
+      },
+      check: forwardAssertionJudgment,
+    })
   })
 
   // Grammar: one parent receives 2..4 distinct-key children while its acquisition
@@ -1450,6 +1733,7 @@ describe(`includes temporal oracle`, () => {
     campaign.test.prop([partialBodies], campaign.options)(
       `publishes each partial child prefix before the acquisition promise fulfills with ${campaign.label}`,
       async (bodies) => {
+        oracleRoute(oracleRouteOf(campaign.options))
         for (const form of [`array`, `materialized`] as const) {
           const parents = createMutablePosts([
             { id: 1, authorId: `selected`, title: `Receiving children` },
