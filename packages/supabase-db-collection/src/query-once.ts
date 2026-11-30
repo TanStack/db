@@ -1,4 +1,4 @@
-import { Query, queryOnce } from '@tanstack/db'
+import { IR, Query, queryOnce } from '@tanstack/db'
 import { parsedColumns } from './db'
 import { isPushable, queryIrToSearch } from './postgrest-filters'
 import { postgrestRequest } from './postgrest-request'
@@ -6,7 +6,6 @@ import { serializeQueryIR } from './serialize'
 import type {
   BaseQueryBuilder,
   ExtractContext,
-  IR,
   InferResultType,
   InitialQueryBuilder,
   QueryBuilder,
@@ -147,10 +146,25 @@ function filtersOf(ir: SerializedQueryIR): Array<SerializedWhere> {
   ]
 }
 
-/** A filter PostgREST applies exactly, so no row needs filtering afterwards */
-function isPushableFilter(where: SerializedWhere): boolean {
-  if ('type' in where) return isPushable(where, { stripAlias: true })
-  return !where.residual && isPushable(where.expression, { stripAlias: true })
+/**
+ * A filter PostgREST applies exactly, so no row needs filtering afterwards. A
+ * filter that reads a column through `parse` is not: PostgREST compares the
+ * stored value where TanStack DB compares the parsed one, so it stays in
+ * TanStack DB, as the Collection's own loads keep it.
+ */
+function isPushableFilter(
+  where: SerializedWhere,
+  parsed: Set<string>,
+): boolean {
+  if (!('type' in where)) {
+    return !where.residual && isPushableFilter(where.expression, parsed)
+  }
+  return (
+    isPushable(where, { stripAlias: true }) &&
+    IR.collectPropRefs(where as IR.BasicExpression).every(
+      ({ path }) => !parsed.has(path[1]!),
+    )
+  )
 }
 
 /**
@@ -199,7 +213,7 @@ function serverAggregateOf(
   if (
     parsed === null ||
     !setsOnly(ir, SERVER_AGGREGATE_CLAUSES) ||
-    !filtersOf(serialized).every(isPushableFilter)
+    !filtersOf(serialized).every((where) => isPushableFilter(where, parsed))
   ) {
     return null
   }

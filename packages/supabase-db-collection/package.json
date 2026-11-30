@@ -22,6 +22,8 @@
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest run",
+    "test:oracles:browser": "vitest run --config vitest.browser-oracles.config.ts",
+    "test:oracles": "vitest run --coverage.enabled=false tests/eager-live-source-oracle.property.test.ts tests/eager-reload-oracle.property.test.ts tests/persisted-startup-oracle.property.test.ts tests/patch-concurrency-oracle.property.test.ts tests/mutation-confirmation-oracle.property.test.ts tests/query-client-ownership-oracle.property.test.ts tests/db-client-routing-oracle.property.test.ts tests/realtime-receipt-oracle.property.test.ts tests/query-once-aggregate-oracle.property.test.ts",
     "test:e2e": "vitest run --config vitest.e2e.config.ts"
   },
   "type": "module",
@@ -59,7 +61,6 @@
   },
   "devDependencies": {
     "@supabase/supabase-js": "^2.107.0",
-    "@tanstack/db-collection-e2e": "workspace:*",
     "@tanstack/query-core": "^5.107.1",
     "@vitest/coverage-istanbul": "^5.1.0",
     "zod": "^4.6.7"
