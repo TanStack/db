@@ -35,14 +35,11 @@ function serverSubset(
   const localOrder = orderBy?.some(({ expression }) =>
     usesParsedColumn(expression, parse),
   )
-  const localCursor =
-    usesParsedColumn(cursor?.whereFrom, parse) ||
-    usesParsedColumn(cursor?.whereCurrent, parse)
+  // A cursor compares the order's columns, so a local order covers it.
   const capped = limit !== undefined || offset || cursor
   const residual =
     where && capped && !isPushable(where, { localTextRanges: true })
-  if (!localPredicate && !localOrder && !localCursor && !residual)
-    return options
+  if (!localPredicate && !localOrder && !residual) return options
 
   return {
     ...options,
@@ -207,8 +204,8 @@ async function fetchAllPages<TItem>(
 
 /**
  * Read one already-in-budget subset's full window: the keyset tie request (if
- * any) plus the main paged request. This is what runs once per chunk when
- * `splitLoadSubsetOptions` had to split an oversized subset into several.
+ * any) plus the main paged request. This runs once per chunk; an unsplit
+ * subset is one chunk.
  */
 async function loadWindow<TItem>(
   supabase: SupabaseClient,
@@ -411,16 +408,13 @@ export const supabaseQueryFn = async <TItem extends object>(
       measureSubset(supabase, tableName, keys, chunkOptions),
   })
 
-  const rows =
-    chunks.length === 1
-      ? await loadWindow<object>(
-          supabase,
-          tableName,
-          keys,
-          chunks[0]!,
-          ctx.signal,
-        )
-      : await loadChunks<object>(supabase, tableName, keys, chunks, ctx.signal)
+  const rows = await loadChunks<object>(
+    supabase,
+    tableName,
+    keys,
+    chunks,
+    ctx.signal,
+  )
   return rows.map((row) => parseRow<TItem>(row, conversions))
 }
 
@@ -434,7 +428,7 @@ export const supabaseOnInsert = async <TItem extends object>(
     transaction.mutations.map(async (mutation) => {
       const { data } = await postgrestRequest<TItem>(supabase, tableName, {
         method: 'POST',
-        search: new URLSearchParams({ select: '*' }),
+        search: new URLSearchParams(),
         body: serializeRow(mutation.modified, conversions),
         returnRows: true,
         single: true,
@@ -466,7 +460,6 @@ export const supabaseOnUpdate = async <TItem extends object>(
         keys,
         serializeRow(original, conversions),
       )
-      search.set('select', '*')
       const { data } = await postgrestRequest<TItem>(supabase, tableName, {
         method: 'PATCH',
         search,

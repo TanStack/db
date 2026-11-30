@@ -176,7 +176,7 @@ describe('parse and serialize', () => {
     expect(writes).toEqual([
       {
         method: 'POST',
-        search: '?select=*',
+        search: '',
         body: {
           id: '42',
           title: 'Insert',
@@ -214,7 +214,7 @@ describe('parse and serialize', () => {
     expect(writes).toEqual([
       {
         method: 'PATCH',
-        search: '?id=eq.7&select=*',
+        search: '?id=eq.7',
         body: {
           title: 'Relaunch',
           tags: ['updated'],

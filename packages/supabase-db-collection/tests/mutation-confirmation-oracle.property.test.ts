@@ -92,10 +92,31 @@ let serial = 0
 // Simulate only the writes in the history grammar. The primary-key filter
 // selects rows from the provider's own storage. A server trigger changes
 // name and stable in the returned representation.
+// What the client asked for in its headers: PostgREST returns the written
+// rows only under `Prefer: return=representation`, and one object instead of
+// an array only under the object `Accept`, which fails unless exactly one row.
+type Representation = { returnRows: boolean; single: boolean }
+
+function represent(
+  rows: Array<unknown>,
+  { returnRows, single }: Representation,
+  created: boolean,
+): Response {
+  if (!returnRows) return new Response(null, { status: created ? 201 : 204 })
+  if (!single) return Response.json(rows, { status: created ? 201 : 200 })
+  if (rows.length !== 1)
+    return Response.json(
+      { message: `JSON object requested, multiple (or no) rows returned` },
+      { status: 406 },
+    )
+  return Response.json(rows[0], { status: created ? 201 : 200 })
+}
+
 function applyRequest(
   request: MutationRequest,
   rows: Map<number, Row>,
   convertKey: boolean,
+  representation: Representation,
 ) {
   const reject = { affected: 0, response: refused() }
   if (request.path !== tablePath) return reject
@@ -138,7 +159,11 @@ function applyRequest(
   rows.set(confirmed.id, confirmed)
   return {
     affected: 1,
-    response: Response.json(serverRow(confirmed, convertKey)),
+    response: represent(
+      [serverRow(confirmed, convertKey)],
+      representation,
+      request.method === `POST`,
+    ),
   }
 }
 
@@ -259,6 +284,7 @@ oracleProperty({
   driver: async ({ operation, peer, delivery, convertKey }, observe) => {
     const hasEcho = isEchoCut(delivery)
     const request = Promise.withResolvers<MutationRequest>()
+    let representation: Representation = { returnRows: false, single: false }
     const reply = Promise.withResolvers<Response>()
     const initial = mutationConfirmationRows(operation, `initial`, peer)
     const serverRows = new Map(initial.map((row) => [row.id, row]))
@@ -276,6 +302,14 @@ oracleProperty({
             const url = new URL(
               resource instanceof Request ? resource.url : resource,
             )
+            const headers = new Headers(options.headers)
+            representation = {
+              returnRows: (headers.get(`prefer`) ?? ``).includes(
+                `return=representation`,
+              ),
+              single:
+                headers.get(`accept`) === `application/vnd.pgrst.object+json`,
+            }
             request.resolve({
               method: options.method,
               path: url.pathname,
@@ -414,7 +448,7 @@ oracleProperty({
       const result =
         delivery === `refused`
           ? { affected: 0, response: refused() }
-          : applyRequest(received, serverRows, convertKey)
+          : applyRequest(received, serverRows, convertKey, representation)
       writes = result.affected
       const echo = async (cut: EchoCut) => {
         const event = events[operation]

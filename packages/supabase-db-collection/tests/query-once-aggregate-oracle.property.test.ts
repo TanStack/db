@@ -55,6 +55,10 @@ type Truth = boolean | null
 const TABLE_PATH = `/rest/v1/query_once_rows`
 /** PostgREST's `db-max-rows`: the local stack's `max_rows = 2`. */
 const MAX_ROWS = 2
+/** The longest request URL the gateway accepts; longer ones fail. */
+const MAX_URL_LENGTH = 8000
+/** Requests served so far: ties take a different order on every other one. */
+let served = 0
 const NUMERIC: ReadonlyArray<Column> = [`id`, `score`]
 const INSTANT: ReadonlyArray<Column> = [`recorded_at`]
 const COLUMNS: ReadonlyArray<Column> = [
@@ -320,8 +324,28 @@ function select(selection: string, rows: Array<Wire>): Array<unknown> {
   return [row]
 }
 
+/**
+ * Rows tied under the requested order come back in a different order on
+ * every other request, as Postgres is free to do; only a total order is
+ * stable across requests. With no order, the whole result is one tie group.
+ */
+function breakTies(
+  rows: Array<Wire>,
+  tied: (a: Wire, b: Wire) => boolean,
+): Array<Wire> {
+  if (served % 2 === 0) return rows
+  const result: Array<Wire> = []
+  for (let start = 0; start < rows.length;) {
+    let end = start + 1
+    while (end < rows.length && tied(rows[start]!, rows[end]!)) end++
+    result.push(...rows.slice(start, end).reverse())
+    start = end
+  }
+  return result
+}
+
 function order(spec: string | null, rows: Array<Wire>): Array<Wire> {
-  if (spec === null) return rows
+  if (spec === null) return breakTies(rows, () => true)
   const sorts = spec.split(`,`).map((term) => {
     const match =
       /^([a-z_]+)(?:\.(asc|desc))?(?:\.(nullsfirst|nullslast))?$/.exec(term)
@@ -334,7 +358,7 @@ function order(spec: string | null, rows: Array<Wire>): Array<Wire> {
       nullsFirst: match[3] ? match[3] === `nullsfirst` : descending,
     }
   })
-  return [...rows].sort((a, b) => {
+  const compare = (a: Wire, b: Wire) => {
     for (const { column, descending, nullsFirst } of sorts) {
       const left = stored(column, a[column])
       const right = stored(column, b[column])
@@ -345,12 +369,16 @@ function order(spec: string | null, rows: Array<Wire>): Array<Wire> {
       return descending ? -sign : sign
     }
     return 0
-  })
+  }
+  return breakTies([...rows].sort(compare), (a, b) => compare(a, b) === 0)
 }
 
 // ── The controlled PostgREST ────────────────────────────────────────
 
 function respond(rows: ReadonlyArray<Wire>, url: URL): Response {
+  served++
+  if (url.href.length > MAX_URL_LENGTH)
+    throw failure(`414`, `Request-URI Too Long`)
   if (url.pathname !== TABLE_PATH)
     throw failure(`42P01`, `relation ${url.pathname} does not exist`)
   const params = url.searchParams

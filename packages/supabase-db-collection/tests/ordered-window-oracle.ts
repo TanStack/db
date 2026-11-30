@@ -533,11 +533,23 @@ export function registerOrderedWindowOracle({
             `settled ordered window`,
             result.map(({ id }) => id),
           )
+      } catch (error) {
+        // A load that throws is a violation to judge, not a crash to discard.
+        observe(`load failure`, String(error))
       } finally {
         await collection.cleanup()
       }
     },
     check: ({ predicate, limit }, trace, expected) => {
+      const loadFailure = trace.find(
+        ({ checkpoint }) => checkpoint === `load failure`,
+      )
+      if (loadFailure)
+        return violation(
+          `load failure`,
+          String(loadFailure.value),
+          `filtered window: ${predicate}`,
+        )
       if (expected.convertedCursorRows) {
         const actual = trace.find(
           ({ checkpoint }) => checkpoint === `converted cursor acquisition`,

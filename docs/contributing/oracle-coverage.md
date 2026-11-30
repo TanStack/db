@@ -8930,6 +8930,32 @@ Supabase stack started with the CLI (2026-11-30): all 10 e2e files and 293
 tests passed, including the shared server-aggregate oracle and the ordered
 window with the parsed-filter fix.
 
+The first seed-2413 sweep of `functions.ts` on Node ran 214 mutants: 139
+killed, 8 crashed, 75 gaps. Most gaps were fidelity holes in the controlled
+receivers rather than missing laws. The controlled PostgREST now returns
+rows tied under the requested order in a different order on every other
+request, as Postgres may, so only a total order is stable across pages; it
+rejects a request URL longer than the adapter's 8000-character budget, as
+the gateway does; and the mutation driver honours `Prefer:
+return=representation` and the object `Accept`, answering with no body, an
+array, or a 406 as PostgREST would. The ordered-window driver records a load
+that throws as an observation that the check rejects, so the eight crashes
+became kills. Dead code left `functions.ts`: the `select=*` on insert and
+update, which PostgREST's representation already returns; the parsed-cursor
+test of the server subset, which the parsed-order test implies because a
+cursor compares the order's columns; and two row-conversion unit tests
+dropped the `select` from their expected write URLs. The second sweep ran
+205 mutants: 159 killed, 0 crashed, 46 gaps. The remaining gaps fall into
+three groups that need new histories rather than fidelity: cancellation of
+an in-flight paged or chunked load, whose abort plumbing no history exercises
+because the controlled PostgREST answers at once; the cursor and offset
+parts of the subset query key, whose distinctness only two concurrent
+windows of one subset could show; and the key-order and page-boundary
+details of offset paging, which the two-row cap and total orders make
+indistinguishable in rows. Explicit request methods and signal arguments
+that the client defaults, and the widest-page URL estimate, are equivalent
+under these receivers.
+
 The filtered ordered-window oracle also moved into a shared module,
 `tests/ordered-window-oracle.ts`, that the local-stack e2e receiver and the
 controlled Node receiver register through. The controlled PostgREST caps
