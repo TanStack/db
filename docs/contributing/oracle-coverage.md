@@ -9588,6 +9588,32 @@ the lifecycle driver. See [issue #2484 evidence](oracle-reviews/issue-2484-event
   outside these histories. The ordered lifecycle owner checks the synchronous
   cut whenever an index or the loaded runtime supplies the loader.
 
+### Eager refetch during startup retention maintenance
+
+- **Law.** Explicit refetch bypasses `enabled: false`. A successful result
+  settles at its application boundary outside a mutation and at its fetch
+  boundary inside a mutation handler. Cleanup cancels work owned by the
+  retired sync run. See the Query Collection guide's *Explicit Refetch
+  Inside a Handler* and *Utility Methods*.
+- **Reach.** The `query-db.ownership.cold-refetch` oracle adds 24 histories
+  across memory and native Node SQLite. Each host reaches two live and two
+  expired histories for each of ordinary and handler refetch before import,
+  one expired history for each refetch during a held scan, and cleanup once
+  at each gate. It compares provider calls while the gate is held, the
+  result and exposed authoritative base at settlement, and final rows.
+- **RED.** On `15c4b63d6`, all 16 expired histories fulfill without a Query
+  result. The eight neighboring live histories pass. Run
+  `pnpm --filter @tanstack/query-db-collection test tests/ownership-settlement.oracle.test.ts --coverage.enabled=false -t cold-refetch`.
+- **GREEN.** All 73 tests in the owner pass. Refetch waits for observer
+  admission through import and retention maintenance. With a prepared
+  observer, the provider still starts before module delivery.
+- **Mutant.** Keep the import wait but omit the maintenance wait. All 12
+  expired refetch histories and the two cleanup histories during maintenance
+  fail at settlement. Cleanup before import still passes.
+- **Limits.** One disabled eager Query and one retained hash per history.
+  The new histories use controlled provider replies. They make no browser
+  chunk-delivery or multi-process persistence claim.
+
 ### Eager results during retention expiry
 
 - **Law.** Expiring a retention entry releases its own claims. A result

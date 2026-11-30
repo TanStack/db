@@ -106,6 +106,8 @@ export function startQuerySync(
     applyRefetchResultWhenUnsubscribed,
     ensureEagerSubscription,
     removeQueryOwnership,
+    eagerStartup,
+    getBaseQueryKey,
   ] = bindings
   const {
     begin,
@@ -852,7 +854,7 @@ export function startQuerySync(
     opts: LoadSubsetOptions = {},
   ): true | Promise<void> => {
     if (!advancedRuntime) {
-      const key = typeof queryKey === `function` ? queryKey({}) : queryKey
+      const key = getBaseQueryKey()
       return createQueryObserver(key, hashKey(key), opts)
     }
     if (!startupRetentionSettled) {
@@ -2035,6 +2037,7 @@ export function startQuerySync(
     },
   )
 
+  let retireEagerStartup: (() => void) | undefined
   // If syncMode is eager, create the initial query without any predicates
   if (isEager) {
     const result = createQueryFromOpts({})
@@ -2042,6 +2045,22 @@ export function startQuerySync(
       void result.catch(() => {
         // Errors are handled by the query result handler.
       })
+    }
+    if (advancedRuntime && waitForStartup) {
+      // The continuation in createQueryFromOpts installs the observer before
+      // this promise settles. It need not wait for the first Query result.
+      const ready = new Promise<true | void>((resolve, reject) => {
+        retireEagerStartup = () => resolve()
+        void startupRetentionMaintenancePromise.then(
+          () => resolve(true),
+          reject,
+        )
+      })
+      eagerStartup[0] = ready
+      const clearStartup = () => {
+        if (eagerStartup[0] === ready) eagerStartup[0] = undefined
+      }
+      void ready.then(clearStartup, clearStartup)
     }
   } else {
     if (startupRetentionSettled) {
@@ -2190,6 +2209,7 @@ export function startQuerySync(
       activeSyncSession[0] = undefined
       if (advancedRuntime) patchScopedCaches[0] = undefined
     }
+    if (advancedRuntime) retireEagerStartup?.()
     if (advancedRuntime) ext?.clearOnDemandState()
     if (advancedRuntime) pendingStartupLoads.clear()
     ensureEagerSubscription[0] = () => {}

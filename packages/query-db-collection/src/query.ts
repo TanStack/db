@@ -75,13 +75,12 @@ type InferSchemaInput<T> = T extends StandardSchemaV1
 type TQueryKeyBuilder<TQueryKey> = (opts: LoadSubsetOptions) => TQueryKey
 
 type AdvancedSyncModule = typeof AdvancedSync
-let cachedAdvancedSync: AdvancedSyncModule | undefined
-let advancedSync: Promise<AdvancedSyncModule> | undefined
+let advancedSync: AdvancedSyncModule | Promise<AdvancedSyncModule> | undefined
 
 function loadAdvancedSync() {
   if (!advancedSync) {
     advancedSync = import('./query-sync').then(
-      (module) => (cachedAdvancedSync = module),
+      (module) => (advancedSync = module),
       (error: unknown) => {
         advancedSync = undefined
         throw error
@@ -846,7 +845,7 @@ function createQueryRuntime(
     observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
   ): QueryObserverResult<Array<any>, any> => observer.getCurrentResult()
   let activeMutationHandlerCount = 0
-  let eagerStartup: Promise<SyncConfigRes | void> | undefined
+  const eagerStartup: [Promise<SyncConfigRes | true | void>?] = []
 
   // Query Cache fetch actions give each request a stable identity. Observer
   // results and their exact Collection applications are attached to that
@@ -1148,17 +1147,24 @@ function createQueryRuntime(
    *
    * @returns Promise that resolves with each QueryObserverResult
    */
-  const refetchQueryResults = async (
-    opts: Parameters<RefetchFn>[0],
-    awaitApplications: boolean,
-  ): ReturnType<RefetchFn> => {
+  const refetch: RefetchFn = async (opts) => {
+    const awaitApplications = !isMutationPublicationBlocked()
+    const syncSession = activeSyncSession[0]
+    // Eager refetch can arrive before import or while retention defers the
+    // first observer. A prepared observer may fetch during import.
+    while (eagerStartup[0] && hashToQueryKey.size === 0) {
+      await eagerStartup[0]
+      if (activeSyncSession[0] !== syncSession) {
+        if (opts?.throwOnError) throw new LoadSubsetOperationAbortedError()
+        return []
+      }
+    }
     const allQueryKeys = [...hashToQueryKey.values()]
-    const startup = awaitApplications ? eagerStartup : undefined
+    const startup = awaitApplications ? eagerStartup[0] : undefined
 
     // A replaced eager Query must reattach before refetch. An idle observer
     // on the same Query is applied explicitly below to avoid an extra fetch.
     ensureEagerSubscription[0]()
-    const syncSession = activeSyncSession[0]
     const recoveryEpoch = scopedRecoveryEpoch[0]
     const recoveryChanged = () =>
       scopedRecoveryPending[0] || recoveryEpoch !== scopedRecoveryEpoch[0]
@@ -1209,10 +1215,6 @@ function createQueryRuntime(
           )
         }
         result = await fetch
-
-        if (recoveryChanged()) {
-          throw new CancelledError()
-        }
       } catch (error) {
         if (recoveryChanged()) {
           throw new CancelledError()
@@ -1220,6 +1222,7 @@ function createQueryRuntime(
         recordCausalResult(getResult(queryObserver))
         throw error
       }
+      if (recoveryChanged()) throw new CancelledError()
 
       if (startup && !isMutationPublicationBlocked()) {
         // The cold eager observer starts transport before the persisted
@@ -1294,9 +1297,6 @@ function createQueryRuntime(
     }
     return false
   }
-
-  const refetch: RefetchFn = (opts) =>
-    refetchQueryResults(opts, !isMutationPublicationBlocked())
 
   const ownedByAnotherCollection = (query: AnyQuery): boolean => {
     for (const owner of queryCollectionCacheOwners.get(query) ?? []) {
@@ -1575,148 +1575,6 @@ function createQueryRuntime(
     earlierCommits?: () => Promise<void> | undefined
   } | null = null
 
-  // Enhanced internalSync that captures write functions for manual use
-  const makeOptions = (
-    start: (params: QuerySyncParams) => SyncConfigRes,
-  ): CollectionConfig<
-    Record<string, unknown>,
-    string | number,
-    never,
-    QueryCollectionUtils
-  > & { utils: QueryCollectionUtils } => {
-    const enhancedInternalSync: SyncConfig<any>[`sync`] = (syncParams) => {
-      // A direct write validates against every earlier commit, so track when
-      // the last commit is accepted.
-      let earlierCommits: Promise<void> | undefined
-      const commit: typeof syncParams.commit = (signal) => {
-        const applied = syncParams.commit(signal)
-        const accepted = whenSyncAccepted(applied)
-        if (accepted !== true) {
-          const tail = accepted.then(
-            () => {
-              if (earlierCommits === tail) earlierCommits = undefined
-            },
-            () => {
-              if (earlierCommits === tail) earlierCommits = undefined
-            },
-          )
-          earlierCommits = tail
-        }
-        return applied
-      }
-      const params = { ...syncParams, commit }
-      const { begin, write, collection } = params
-      queryClient.mount()
-      let queryClientMounted = true
-
-      const unmountQueryClient = () => {
-        if (queryClientMounted) {
-          queryClient.unmount()
-          queryClientMounted = false
-        }
-      }
-
-      const contextQueryKey = getBaseQueryKey() as Array<unknown>
-
-      // Store references for manual write operations
-      const currentWriteContext = {
-        collection,
-        queryClient,
-        queryKey: contextQueryKey,
-        getKey: getKey as (item: any) => string | number,
-        begin,
-        write,
-        commit,
-        updateCacheData,
-        reserveDirectWrite,
-        claimDirectWriteKeys,
-        noteWaitingDirectWrite,
-        earlierCommits: () => earlierCommits,
-      }
-      writeContext = currentWriteContext
-
-      // Call the original internalSync logic, pairing QueryClient mount with the
-      // collection sync lifecycle so focus/reconnect managers dispatch events for
-      // standalone QueryClient usage.
-      const sync = start(params)
-
-      return {
-        ...sync,
-        cleanup: () => {
-          if (writeContext === currentWriteContext) writeContext = null
-          return runCleanupWithLocalTeardown(sync.cleanup, unmountQueryClient)
-        },
-      }
-    }
-
-    // Create write utils using the manual-sync module
-    const writeUtils = createWriteUtils<any, string | number, any>(
-      () => writeContext,
-    )
-
-    // Explicit refetches use the fetch boundary while any handler is active.
-    const runMutationHandler = <TParams>(
-      handler: ((params: TParams) => Promise<void>) | undefined,
-    ): ((params: TParams) => Promise<void>) | undefined =>
-      handler &&
-      (async (params) => {
-        activeMutationHandlerCount++
-        try {
-          await handler(params)
-        } finally {
-          activeMutationHandlerCount--
-        }
-      })
-
-    // Create utils instance with state and dependencies passed explicitly
-    const utils: QueryCollectionUtils = new QueryCollectionUtilsImpl(
-      state,
-      refetch,
-      writeUtils,
-    )
-
-    const sync = withCollectionSyncConfigFactory(
-      { sync: enhancedInternalSync },
-      (source, utilities, startSyncIfIdle) => {
-        const boundUtilities = utilities as Record<
-          string,
-          (...args: Array<any>) => any
-        >
-        for (const name of Object.keys(writeUtils)) {
-          const write = boundUtilities[name]!
-          boundUtilities[name] = (...args) => {
-            startSyncIfIdle()
-            return write(...args)
-          }
-        }
-        return source
-      },
-    )
-
-    const options = {
-      ...baseCollectionConfig,
-      getKey,
-      syncMode,
-      sync,
-      onInsert: runMutationHandler(onInsert),
-      onUpdate: runMutationHandler(onUpdate),
-      onDelete: runMutationHandler(onDelete),
-      utils,
-    }
-
-    return withCollectionConfigFactory(
-      options,
-      (client) =>
-        queryCollectionOptions({
-          ...config,
-          queryClient:
-            client.getDependency<QueryClient>(`queryClient`) ??
-            config.queryClient,
-          id: options.id,
-        }) as typeof options,
-    )
-  }
-
   const watchQueryCache = (remove: (hash: string) => void) =>
     queryClient.getQueryCache().subscribe((event) => {
       const query = event.query
@@ -1951,87 +1809,88 @@ function createQueryRuntime(
     return [key, query, release]
   }
 
-  const bindSync = () =>
-    [
-      releaseQueryCache,
-      nextQueryCollectionAuthorityPosition,
-      watchQueryCache,
-      patchScopedCaches,
-      openQueryObserver,
-      activeSyncSession,
-      pendingResultApplications,
-      requiredCacheGenerationFetchStart,
-      scopedRecoveryPending,
-      findCachedQuery,
-      baseKey,
-      fetchStartGenerations,
-      hashKey as (key: QueryKey) => string,
-      queryCollectionCurrentFetchStarts,
-      directWriteGeneration,
-      getQuery,
-      observers,
-      hashToQueryKey,
-      getExceptionalResultSettlement,
-      pendingReadyUnsubscribes,
-      CancelledError,
-      queryToRows,
-      unownedDirectWritePositions,
-      getKey,
-      unsubscribes,
-      queryRefCounts,
-      persistedGcTime,
-      validateQueryKeyPrefix,
-      queryCollectionDirectCachePatches,
-      unpatchedCacheVersions,
-      cacheOwnerToken,
-      queryCollectionSuccessfulFetchVersions,
-      hasCurrentCacheGenerationFetch,
-      getRecordedResultApplicationSettlement,
-      devBuild,
-      rowToQueries,
-      directWriteKeyGenerations,
-      acceptedRowPositions,
-      removeRowOwner,
-      scopedRecoveryEpoch,
-      latestAcceptedRowPosition,
-      compileAuthoredExpression,
-      getLoadSubsetDemandKey,
-      makeComparator,
-      toBooleanPredicate,
-      QUERY_COLLECTION_GC_PREFIX,
-      queryKey,
-      LoadSubsetOperationAbortedError,
-      cancelPreWriteFetch,
-      observerDefaults.enabled,
-      queryClient,
-      trackOwnedCacheQuery,
-      queryCollectionSuccessfulFetchData,
-      select,
-      getResult,
-      InvalidQueryResultError,
-      pendingDirectWrites,
-      isMutationPublicationBlocked,
-      queryCollectionSuccessfulFetchStarts,
-      deepEquals,
-      addRowOwner,
-      whenSyncAccepted,
-      recordResultApplicationSettlement,
-      writingDirectCache,
-      hasAppliedOwnership,
-      awaitingFetchSuccessVersions,
-      awaitingFetchSuccessNotification,
-      deferredResults,
-      updateCacheDataForKey,
-      applyRefetchResultWhenUnsubscribed,
-      ensureEagerSubscription,
-      removeQueryOwnership,
-    ] as const
+  const bindings = [
+    releaseQueryCache,
+    nextQueryCollectionAuthorityPosition,
+    watchQueryCache,
+    patchScopedCaches,
+    openQueryObserver,
+    activeSyncSession,
+    pendingResultApplications,
+    requiredCacheGenerationFetchStart,
+    scopedRecoveryPending,
+    findCachedQuery,
+    baseKey,
+    fetchStartGenerations,
+    hashKey as (key: QueryKey) => string,
+    queryCollectionCurrentFetchStarts,
+    directWriteGeneration,
+    getQuery,
+    observers,
+    hashToQueryKey,
+    getExceptionalResultSettlement,
+    pendingReadyUnsubscribes,
+    CancelledError,
+    queryToRows,
+    unownedDirectWritePositions,
+    getKey,
+    unsubscribes,
+    queryRefCounts,
+    persistedGcTime,
+    validateQueryKeyPrefix,
+    queryCollectionDirectCachePatches,
+    unpatchedCacheVersions,
+    cacheOwnerToken,
+    queryCollectionSuccessfulFetchVersions,
+    hasCurrentCacheGenerationFetch,
+    getRecordedResultApplicationSettlement,
+    devBuild,
+    rowToQueries,
+    directWriteKeyGenerations,
+    acceptedRowPositions,
+    removeRowOwner,
+    scopedRecoveryEpoch,
+    latestAcceptedRowPosition,
+    compileAuthoredExpression,
+    getLoadSubsetDemandKey,
+    makeComparator,
+    toBooleanPredicate,
+    QUERY_COLLECTION_GC_PREFIX,
+    queryKey,
+    LoadSubsetOperationAbortedError,
+    cancelPreWriteFetch,
+    observerDefaults.enabled,
+    queryClient,
+    trackOwnedCacheQuery,
+    queryCollectionSuccessfulFetchData,
+    select,
+    getResult,
+    InvalidQueryResultError,
+    pendingDirectWrites,
+    isMutationPublicationBlocked,
+    queryCollectionSuccessfulFetchStarts,
+    deepEquals,
+    addRowOwner,
+    whenSyncAccepted,
+    recordResultApplicationSettlement,
+    writingDirectCache,
+    hasAppliedOwnership,
+    awaitingFetchSuccessVersions,
+    awaitingFetchSuccessNotification,
+    deferredResults,
+    updateCacheDataForKey,
+    applyRefetchResultWhenUnsubscribed,
+    ensureEagerSubscription,
+    removeQueryOwnership,
+    eagerStartup,
+    getBaseQueryKey,
+  ] as const
 
   const openSyncRun = (persistence: SyncPersistenceCapabilityV1 | null) => {
     const syncSession = {}
     patchScopedCaches[0] = undefined
     activeSyncSession[0] = syncSession
-    eagerStartup = undefined
+    eagerStartup[0] = undefined
     pendingResultApplications.clear()
     scopedRecoveryPending[0] = false
     const rotationPosition =
@@ -2084,20 +1943,23 @@ function createQueryRuntime(
       onDemand,
     ]
     if (!onDemand && capability === null && !retention?.length)
-      return startEagerSync(input, bindSync())
+      return startEagerSync(input, bindings)
 
-    const bindings = bindSync()
+    const runtime = loadAdvancedSync()
     const run = (module: AdvancedSyncModule) =>
       module.startQuerySync(input, bindings)
-    if (cachedAdvancedSync) return run(cachedAdvancedSync)
+    if (!(runtime instanceof Promise)) return run(runtime)
 
     const expired = retention?.some(({ key, value }) => {
       if (!value || typeof value !== `object`) return false
-      const entry = value as Record<string, unknown>
+      const entry = value as {
+        queryHash?: unknown
+        mode?: unknown
+        expiresAt: number
+      }
       return (
         entry.queryHash === key.slice(QUERY_COLLECTION_GC_PREFIX.length) &&
         entry.mode === `ttl` &&
-        typeof entry.expiresAt === `number` &&
         Number.isFinite(entry.expiresAt) &&
         entry.expiresAt <= Date.now()
       )
@@ -2121,7 +1983,7 @@ function createQueryRuntime(
       stopWatching()
       releaseBootstrap()
       activeSyncSession[0] = undefined
-      eagerStartup = undefined
+      eagerStartup[0] = undefined
       const hashes = new Set(hashToQueryKey.keys())
       observers.clear()
       hashToQueryKey.clear()
@@ -2134,19 +1996,19 @@ function createQueryRuntime(
     let retireStartup: (() => void) | undefined
     const pending = new Map<LoadSubsetOptions, Set<() => void>>()
     const startup = new Promise<SyncConfigRes | void>((resolve, reject) => {
-      if (prepared) retireStartup = resolve
-      void loadAdvancedSync()
+      retireStartup = resolve
+      void runtime
         .then((module) => {
           if (active) {
+            eagerStartup[0] = undefined
             installed = run(module)
-            if (activeSyncSession[0] === session) eagerStartup = undefined
             releaseBootstrap()
           }
           resolve(installed)
         })
         .catch(reject)
     })
-    if (prepared) eagerStartup = startup
+    if (!onDemand) eagerStartup[0] = startup
     void startup.catch((error: unknown) => {
       if (!active) return
       stopBeforeInstall()
@@ -2214,7 +2076,139 @@ function createQueryRuntime(
     }
   }
 
-  return { bindSync, options: makeOptions(startCollectionSync) }
+  const enhancedInternalSync: SyncConfig<any>[`sync`] = (syncParams) => {
+    // A direct write validates against every earlier commit, so track when
+    // the last commit is accepted.
+    let earlierCommits: Promise<void> | undefined
+    const commit: typeof syncParams.commit = (signal) => {
+      const applied = syncParams.commit(signal)
+      const accepted = whenSyncAccepted(applied)
+      if (accepted !== true) {
+        const clear = () => {
+          if (earlierCommits === tail) earlierCommits = undefined
+        }
+        const tail = accepted.then(clear, clear)
+        earlierCommits = tail
+      }
+      return applied
+    }
+    const params = { ...syncParams, commit }
+    const { begin, write, collection } = params
+    queryClient.mount()
+    let queryClientMounted = true
+
+    const unmountQueryClient = () => {
+      if (queryClientMounted) {
+        queryClient.unmount()
+        queryClientMounted = false
+      }
+    }
+
+    const contextQueryKey = getBaseQueryKey() as Array<unknown>
+
+    // Store references for manual write operations
+    const currentWriteContext = {
+      collection,
+      queryClient,
+      queryKey: contextQueryKey,
+      getKey: getKey as (item: any) => string | number,
+      begin,
+      write,
+      commit,
+      updateCacheData,
+      reserveDirectWrite,
+      claimDirectWriteKeys,
+      noteWaitingDirectWrite,
+      earlierCommits: () => earlierCommits,
+    }
+    writeContext = currentWriteContext
+
+    // Call the original internalSync logic, pairing QueryClient mount with the
+    // collection sync lifecycle so focus/reconnect managers dispatch events for
+    // standalone QueryClient usage.
+    const sync = startCollectionSync(params)
+
+    return {
+      ...sync,
+      cleanup: () => {
+        if (writeContext === currentWriteContext) writeContext = null
+        return runCleanupWithLocalTeardown(sync.cleanup, unmountQueryClient)
+      },
+    }
+  }
+
+  // Create write utils using the manual-sync module
+  const writeUtils = createWriteUtils<any, string | number, any>(
+    () => writeContext,
+  )
+
+  // Explicit refetches use the fetch boundary while any handler is active.
+  const runMutationHandler = <TParams>(
+    handler: ((params: TParams) => Promise<void>) | undefined,
+  ): ((params: TParams) => Promise<void>) | undefined =>
+    handler &&
+    (async (params) => {
+      activeMutationHandlerCount++
+      try {
+        await handler(params)
+      } finally {
+        activeMutationHandlerCount--
+      }
+    })
+
+  // Create utils instance with state and dependencies passed explicitly
+  const utils: QueryCollectionUtils = new QueryCollectionUtilsImpl(
+    state,
+    refetch,
+    writeUtils,
+  )
+
+  const sync = withCollectionSyncConfigFactory(
+    { sync: enhancedInternalSync },
+    (source, utilities, startSyncIfIdle) => {
+      const boundUtilities = utilities as Record<
+        string,
+        (...args: Array<any>) => any
+      >
+      for (const name of Object.keys(writeUtils)) {
+        const write = boundUtilities[name]!
+        boundUtilities[name] = (...args) => {
+          startSyncIfIdle()
+          return write(...args)
+        }
+      }
+      return source
+    },
+  )
+
+  const options = {
+    ...baseCollectionConfig,
+    getKey,
+    syncMode,
+    sync,
+    onInsert: runMutationHandler(onInsert),
+    onUpdate: runMutationHandler(onUpdate),
+    onDelete: runMutationHandler(onDelete),
+    utils,
+  }
+
+  const collectionOptions: CollectionConfig<
+    Record<string, unknown>,
+    string | number,
+    never,
+    QueryCollectionUtils
+  > & { utils: QueryCollectionUtils } = withCollectionConfigFactory(
+    options,
+    (client) =>
+      queryCollectionOptions({
+        ...config,
+        queryClient:
+          client.getDependency<QueryClient>(`queryClient`) ??
+          config.queryClient,
+        id: options.id,
+      }) as typeof options,
+  )
+  return { bindings, options: collectionOptions }
 }
 
 type PreparedEagerQuery = [
@@ -2224,7 +2218,7 @@ type PreparedEagerQuery = [
 ]
 
 type QueryRuntime = ReturnType<typeof createQueryRuntime>
-export type QuerySyncBindings = ReturnType<QueryRuntime[`bindSync`]>
+export type QuerySyncBindings = QueryRuntime[`bindings`]
 export interface QuerySubsetRequest {
   options: LoadSubsetOptions
   initialDataOptions: {

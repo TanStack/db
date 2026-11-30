@@ -1737,14 +1737,17 @@ oracleProperty({
 /**
  * A refetch during persisted eager startup owes the same application boundary
  * as a refetch in an installed sync run. The first provider request can already
- * be running. Joining it preserves that request, and a later physical fetch
+ * be running. Expired retention delays the first request until the runtime
+ * is installed and maintenance releases the expired entry. Joining an
+ * existing request preserves it, and a later fetch
  * can supersede its still-unapplied result. A mutation handler waits for the
  * provider only, so it can finish while runtime delivery is held.
  *
- * Enumerate each schedule with memory persistence and real SQLite. The module
- * gate controls installation while the provider and SQLite run normally. Capture
- * the exact promise outcome and base rows inside each refetch's settlement
- * callback, before awaiting preload or releasing any other operation.
+ * Enumerate each schedule with memory persistence and native SQLite. Hold
+ * module delivery or the expiry scan while the provider and storage run
+ * normally. The model predicts provider work at the corresponding gate and
+ * rows at the contract's fetch or application boundary. The driver captures
+ * promise outcomes and base rows in the refetch settlement callback.
  */
 const startupRefetchModes = [
   'runtime refusal',
@@ -1760,9 +1763,20 @@ type StartupRefetchHistory = {
   mode: (typeof startupRefetchModes)[number]
   storage: 'fake' | 'sqlite'
   throwOnError: boolean
+  retention?: 'expired' | 'live'
+  duringMaintenance?: true
 }
 
-function startupRefetchModel({ mode, throwOnError }: StartupRefetchHistory) {
+const retentionRefetchReach = ({
+  mode,
+  storage,
+  retention,
+  duringMaintenance,
+}: StartupRefetchHistory) =>
+  `${storage} ${retention} retention ${mode} ${duringMaintenance ? 'during maintenance' : 'before import'}`
+
+function startupRefetchModel(history: StartupRefetchHistory) {
+  const { mode, throwOnError, retention, duringMaintenance } = history
   if (mode === 'runtime refusal') {
     return [
       fact('reach', mode),
@@ -1780,17 +1794,32 @@ function startupRefetchModel({ mode, throwOnError }: StartupRefetchHistory) {
           selectionObserved: true,
         }
       : mode === 'cleanup'
-        ? { outcome: 'AbortError', ids: [], beforeRuntime: true }
+        ? {
+            outcome: 'AbortError',
+            ids: [],
+            beforeRuntime: !duringMaintenance,
+            ...(duringMaintenance ? { beforeMaintenance: true } : {}),
+          }
         : {
             outcome: 'fulfilled',
             ids: applied ? [mode === 'superseded' ? 'second' : 'first'] : [],
-            ...(mode === 'handler' ? { beforeRuntime: true } : {}),
+            ...(mode === 'handler'
+              ? { beforeRuntime: retention !== 'expired' }
+              : {}),
           }
   return [
     ...(mode === 'join first fetch'
       ? [fact('provider calls before refetch', 1)]
       : []),
-    fact('reach', mode),
+    ...(retention
+      ? [
+          fact('reach', retentionRefetchReach(history)),
+          fact(
+            'provider calls at held startup',
+            retention === 'expired' ? 0 : 1,
+          ),
+        ]
+      : [fact('reach', mode)]),
     ...(mode === 'superseded' ? [fact('superseded row publications', 0)] : []),
     fact(
       'settlements',
@@ -1798,7 +1827,14 @@ function startupRefetchModel({ mode, throwOnError }: StartupRefetchHistory) {
         ? [{ outcome: 'AbortError', stalePublished: false }, result]
         : [result],
     ),
-    fact('provider calls', mode === 'superseded' ? 2 : 1),
+    fact(
+      'provider calls',
+      mode === 'superseded'
+        ? 2
+        : mode === 'cleanup' && retention === 'expired'
+          ? 0
+          : 1,
+    ),
     fact(
       'final rows',
       mode === 'select refusal' || mode === 'cleanup'
@@ -1809,9 +1845,16 @@ function startupRefetchModel({ mode, throwOnError }: StartupRefetchHistory) {
 }
 
 async function driveStartupRefetch(
-  { mode, storage: kind, throwOnError }: StartupRefetchHistory,
+  history: StartupRefetchHistory,
   observe: RecordFact,
 ) {
+  const {
+    mode,
+    storage: kind,
+    throwOnError,
+    retention,
+    duringMaintenance,
+  } = history
   vi.resetModules()
   const { queryCollectionOptions: coldOptions } =
     await import('../src/query.js')
@@ -1822,6 +1865,8 @@ async function driveStartupRefetch(
   const moduleRequested = createDeferred<void>()
   const deliverModule = createDeferred<void>()
   const runtimeError = new Error('runtime import failed')
+  const maintenanceStarted = createDeferred<void>()
+  const finishMaintenance = createDeferred<void>()
   vi.doMock('../src/query-sync', async (importOriginal) => {
     moduleRequested.resolve()
     await deliverModule.promise
@@ -1868,7 +1913,26 @@ async function driveStartupRefetch(
       sync: {
         ...options.sync,
         sync(params) {
-          const configured = options.sync.sync(params)
+          const persistence = params.metadata?.persistence
+          const configured = options.sync.sync(
+            duringMaintenance && params.metadata && persistence
+              ? {
+                  ...params,
+                  metadata: {
+                    ...params.metadata,
+                    persistence: {
+                      ...persistence,
+                      async scanPersistedRows() {
+                        const rows = await persistence.scanPersistedRows()
+                        maintenanceStarted.resolve()
+                        await finishMaintenance.promise
+                        return rows
+                      },
+                    },
+                  },
+                }
+              : params,
+          )
           entered.resolve()
           return configured
         },
@@ -1876,6 +1940,7 @@ async function driveStartupRefetch(
     }),
   )
   let moduleDelivered = false
+  let maintenanceReleased = false
   let supersededPublications = 0
   let stopRecording: (() => void) | undefined
   const snapshot = (
@@ -1889,6 +1954,9 @@ async function driveStartupRefetch(
         : { ids: [...collection.base.keys()] }),
       ...(mode === 'handler' || mode === 'cleanup'
         ? { beforeRuntime: !moduleDelivered }
+        : {}),
+      ...(duringMaintenance && mode === 'cleanup'
+        ? { beforeMaintenance: !maintenanceReleased }
         : {}),
       ...(mode === 'select refusal'
         ? { selectionObserved: select.mock.calls.length > 0 }
@@ -1913,6 +1981,27 @@ async function driveStartupRefetch(
   }
 
   try {
+    if (retention) {
+      const hash = hashKey(queryKey)
+      const value = {
+        queryHash: hash,
+        mode: 'ttl',
+        expiresAt: Date.now() + (retention === 'expired' ? -60_000 : 600_000),
+      }
+      await storage.persistence.adapter.applyCommittedTx(
+        { kind: 'eager', collectionId: id },
+        {
+          txId: 'seed-retention',
+          term: 1,
+          seq: 1,
+          rowVersion: 1,
+          mutations: [],
+          collectionMetadataMutations: [
+            { type: 'set', key: `queryCollection:gc:${hash}`, value },
+          ],
+        },
+      )
+    }
     const preload = settle(collection.preload())
     await entered.promise
     await moduleRequested.promise
@@ -1943,6 +2032,11 @@ async function driveStartupRefetch(
       })
       return
     }
+    if (duringMaintenance) {
+      moduleDelivered = true
+      deliverModule.resolve()
+      await maintenanceStarted.promise
+    }
     if (mode === 'join first fetch')
       observe('provider calls before refetch', queryFn.mock.calls.length)
     if (mode === 'superseded') {
@@ -1969,8 +2063,22 @@ async function driveStartupRefetch(
             mode === 'superseded',
           ),
     ]
+    if (retention) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe('reach', retentionRefetchReach(history))
+      observe('provider calls at held startup', queryFn.mock.calls.length)
+    }
+    if (retention === 'expired' && mode !== 'cleanup') {
+      moduleDelivered = true
+      deliverModule.resolve()
+      maintenanceReleased = true
+      finishMaintenance.resolve()
+    }
     firstReply.resolve(first)
-    if (!(await boundary(() => queryClient.getQueryData(queryKey) === first))) {
+    if (
+      retention !== 'expired' &&
+      !(await boundary(() => queryClient.getQueryData(queryKey) === first))
+    ) {
       throw new Error('first provider result did not reach Query cache')
     }
     if (mode === 'superseded') {
@@ -1995,10 +2103,13 @@ async function driveStartupRefetch(
     }
     moduleDelivered = true
     deliverModule.resolve()
-    observe('reach', mode)
+    maintenanceReleased = true
+    finishMaintenance.resolve()
+    if (!retention) observe('reach', mode)
     const settlements = await Promise.all(refetches)
     await mutationSettled
-    await preload
+    // A missed refetch leaves the disabled Collection loading indefinitely.
+    if (!retention || queryFn.mock.calls.length > 0) await preload
     if (mode === 'superseded')
       observe('superseded row publications', supersededPublications)
     observe('settlements', settlements)
@@ -2006,6 +2117,7 @@ async function driveStartupRefetch(
     observe('final rows', [...collection.base.keys()])
   } finally {
     deliverModule.resolve()
+    finishMaintenance.resolve()
     firstReply.resolve(first)
     secondReply.resolve(second)
     vi.doUnmock('../src/query-sync')
@@ -2029,6 +2141,32 @@ const startupRefetchHistories = (['fake', 'sqlite'] as const).flatMap(
     ]),
 )
 
+// Cross both real persistence entry points with the presence of an eager
+// observer at the held delivery cut. Compare application, mutation-handler
+// fetch settlement, and cleanup while refetch waits for an observer.
+const retentionRefetchHistories = (['fake', 'sqlite'] as const).flatMap(
+  (storage): Array<StartupRefetchHistory> => [
+    ...(['expired', 'live'] as const).flatMap((retention) =>
+      (['manual', 'handler'] as const).flatMap((mode) =>
+        [false, true].map((throwOnError) => ({
+          storage,
+          mode,
+          retention,
+          throwOnError,
+        })),
+      ),
+    ),
+    { storage, mode: 'cleanup', retention: 'expired', throwOnError: true },
+    ...(['manual', 'handler', 'cleanup'] as const).map((mode) => ({
+      storage,
+      mode,
+      retention: 'expired' as const,
+      throwOnError: true,
+      duringMaintenance: true as const,
+    })),
+  ],
+)
+
 oracleProperty({
   id: 'query-db.ownership.cold-refetch',
   law: {
@@ -2037,12 +2175,15 @@ oracleProperty({
     authority:
       'docs/collections/query-collection.md#explicit-refetch-inside-a-handler',
     limits:
-      'Held eager runtime import, one Query, memory or Node SQLite persistence, controlled fetches, refetch schedules and runtime failure followed by restart.',
+      'Held eager runtime import or retention scan, one Query, memory or Node SQLite persistence, controlled fetches, cleanup and runtime failure followed by restart.',
   },
   owns: ['src/query.ts#queryCollectionOptions'],
   histories: {
-    enumerated: startupRefetchHistories,
-    states: startupRefetchModes,
+    enumerated: [...startupRefetchHistories, ...retentionRefetchHistories],
+    states: [
+      ...startupRefetchModes,
+      ...new Set(retentionRefetchHistories.map(retentionRefetchReach)),
+    ],
   },
   model: startupRefetchModel,
   driver: driveStartupRefetch,
