@@ -9,9 +9,13 @@ import {
 } from './functions'
 import { getQueryClient } from './query-client'
 import { syncTableSubscription } from './realtime'
-import type { TableEntry } from './realtime'
+import type { RealtimeSyncRun } from './realtime'
 import type { ColumnConversions, RowConversions } from './row-conversions'
-import type { CollectionImpl, StringCollationConfig } from '@tanstack/db'
+import type {
+  CollectionImpl,
+  StringCollationConfig,
+  SyncConfigRes,
+} from '@tanstack/db'
 import type { QueryClient } from '@tanstack/query-core'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
@@ -59,64 +63,6 @@ interface SupabaseCollectionOptions<
   syncMode?: 'on-demand' | 'eager'
   /** The name of the table in the database */
   tableName: string
-}
-
-// Per-QueryClient registry of table entries, with a single cache subscription
-// per client. Weakly keyed so a discarded QueryClient (and the Supabase clients
-// and collections its entries reference) can be garbage collected.
-const queryClientRegistries = new WeakMap<
-  QueryClient,
-  Map<string, TableEntry>
->()
-
-const ensureQueryCacheSubscription = (
-  queryClient: QueryClient,
-): Map<string, TableEntry> => {
-  const existing = queryClientRegistries.get(queryClient)
-  if (existing) {
-    return existing
-  }
-
-  const tables = new Map<string, TableEntry>()
-  queryClientRegistries.set(queryClient, tables)
-
-  queryClient.getQueryCache().subscribe((args) => {
-    if (args.type !== 'observerAdded' && args.type !== 'observerRemoved') {
-      return
-    }
-    for (const [tableName, entry] of tables) {
-      syncTableSubscription(queryClient, tableName, entry)
-    }
-  })
-
-  return tables
-}
-
-const registerTable = (
-  queryClient: QueryClient,
-  tableName: string,
-  supabase: SupabaseClient,
-  realtimeUseFilter: boolean,
-): TableEntry => {
-  const tables = ensureQueryCacheSubscription(queryClient)
-
-  let entry = tables.get(tableName)
-  if (!entry) {
-    entry = {
-      supabase,
-      collectionRef: null,
-      conversions: {},
-      realtimeChannel: null,
-      realtimeFiltersKey: null,
-      realtimePendingChannel: null,
-      realtimePendingFiltersKey: null,
-      rejectedFilterKeys: new Set(),
-      realtimeUseFilter,
-    }
-    tables.set(tableName, entry)
-  }
-
-  return entry
 }
 
 /**
@@ -173,19 +119,18 @@ const createSupabaseConfig = <TSchema extends StandardSchemaV1>(
   // Key columns used to match rows on update and delete.
   const keyColumns = keys as Array<string>
 
-  // A server-side Supabase client has no `channel`, so Realtime is a no-op there
-  // and the table is never registered. Checking here keeps attachSupabaseListeners
-  // able to always return a live subscription.
-  let entry: TableEntry | null = null
-  if (realtime && typeof supabase.channel === 'function') {
-    entry = registerTable(queryClient, tableName, supabase, realtimeUseFilter)
-  }
+  // Query Collection copies this metadata onto its own observers. A symbol
+  // key identifies the Collection without changing cache keys or SSR data.
+  const realtimeOwner =
+    realtime && typeof supabase.channel === 'function' ? Symbol() : undefined
   const config = queryCollectionOptions({
     id: tableName,
     queryClient,
     getKey,
     schema,
-    queryKey: (ctx) => subsetOptionsToQueryKey(tableName, ctx),
+    meta: realtimeOwner && { [realtimeOwner]: true },
+    queryKey: (ctx) =>
+      subsetOptionsToQueryKey(tableName, ctx, conversions.parse),
     syncMode,
     // Known limitation: the initial fetch does not wait for the Realtime channel
     // to finish subscribing. A row written in the window between this fetch and
@@ -218,14 +163,61 @@ const createSupabaseConfig = <TSchema extends StandardSchemaV1>(
       // Keeps the hooks query-db-collection attaches to its sync config, such
       // as the factory that lets a direct write start an idle collection.
       ...config.sync,
-      sync: (
-        ...args: Parameters<typeof originalSync>
-      ): ReturnType<typeof originalSync> => {
-        if (entry) {
-          entry.collectionRef = args[0].collection
-          entry.conversions = conversions
+      sync: (params: Parameters<typeof originalSync>[0]) => {
+        if (!realtimeOwner) return originalSync(params)
+        const run: RealtimeSyncRun = {
+          collection: params.collection,
+          conversions,
+          realtimeUseFilter,
+          rejectedFilterKeys: new Set(),
+          observers: new Map(),
+          supabase,
         }
-        return originalSync(...args)
+        const reconcile = () => syncTableSubscription(tableName, run)
+        const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+          if (
+            event.type !== 'observerAdded' &&
+            event.type !== 'observerRemoved'
+          )
+            return
+          const { meta } = event.observer.options
+          if (!(meta as Record<symbol, unknown> | undefined)?.[realtimeOwner])
+            return
+          if (event.type === 'observerAdded') {
+            // Query Collection installs the request options on every
+            // observer it owns.
+            run.observers.set(event.observer, meta!.loadSubsetOptions!.where)
+          } else {
+            run.observers.delete(event.observer)
+          }
+          reconcile()
+        })
+        const retire = () => {
+          unsubscribe()
+          run.observers.clear()
+          reconcile()
+        }
+        try {
+          // Query Collection's sync always returns a handle object with
+          // `cleanup`, never a bare cleanup function or nothing.
+          const sync = originalSync({
+            ...params,
+            fail(error) {
+              retire()
+              params.fail(error)
+            },
+          }) as SyncConfigRes
+          return {
+            ...sync,
+            cleanup() {
+              retire()
+              return sync.cleanup?.()
+            },
+          }
+        } catch (error) {
+          retire()
+          throw error
+        }
       },
     },
   }

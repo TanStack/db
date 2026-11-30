@@ -1,4 +1,5 @@
 import { REALTIME_SUBSCRIBE_STATES } from '@supabase/supabase-js'
+import { SyncTransactionAbortedError } from '@tanstack/db'
 import {
   DeleteOperationItemNotFoundError,
   UpdateOperationItemNotFoundError,
@@ -12,8 +13,7 @@ import type {
   RealtimePostgresUpdatePayload,
   SupabaseClient,
 } from '@supabase/supabase-js'
-import type { Collection } from '@tanstack/db'
-import type { QueryClient } from '@tanstack/query-core'
+import type { Collection, LoadSubsetOptions } from '@tanstack/db'
 
 type ChangeEvent = 'INSERT' | 'UPDATE' | 'DELETE'
 
@@ -49,9 +49,11 @@ export const isSynced = <T extends object, TKey extends string | number>(
  * Direct writes are applied asynchronously, so the row can be removed — e.g. by
  * the local delete handler confirming the same delete — between the
  * {@link isSynced} check and the write landing. The row is gone either way.
+ * Retiring the sync run also cancels any direct write still queued for it.
  */
-const ignoreRemovedRow = (error: unknown) => {
+const ignoreCancelledWrite = (error: unknown) => {
   if (
+    error instanceof SyncTransactionAbortedError ||
     error instanceof UpdateOperationItemNotFoundError ||
     error instanceof DeleteOperationItemNotFoundError
   ) {
@@ -120,14 +122,14 @@ export const attachSupabaseListeners = <
   const handleKnownUpdate = (payload: RealtimePostgresUpdatePayload<T>) => {
     const row = parseRow<T>(payload.new, conversions)
     if (isSynced(collection, collection.getKeyFromItem(row))) {
-      collection.utils.writeUpdate(row).catch(ignoreRemovedRow)
+      collection.utils.writeUpdate(row).catch(ignoreCancelledWrite)
     }
   }
 
   const handleDelete = (payload: RealtimePostgresDeletePayload<T>) => {
     const id = collection.getKeyFromItem(parseRow<T>(payload.old, conversions))
     if (isSynced(collection, id)) {
-      collection.utils.writeDelete(id).catch(ignoreRemovedRow)
+      collection.utils.writeDelete(id).catch(ignoreCancelledWrite)
     }
   }
 
@@ -184,32 +186,27 @@ export const attachSupabaseListeners = <
 }
 
 /**
- * A table's Realtime channel lifecycle state, held by the registry in
- * {@link ./db}. The joined channel and any in-flight swap are tracked
- * separately so a replacement can be superseded or torn down without losing the
- * channel that is still delivering changes.
+ * A Collection sync run owns its Realtime channels and the observers whose
+ * active demand determines the channel's filters.
  */
-export interface TableEntry {
-  /**
-   * The collection receiving realtime writes. Its row type comes from the
-   * caller's schema, so the registry (keyed only by table name) cannot name it.
-   */
-  collectionRef: Collection<any, any> | null
+export interface RealtimeSyncRun {
+  collection: Collection<any, any>
+  observers: Map<object, LoadSubsetOptions['where']>
   /** Converts Realtime payload rows to the rows the collection holds. */
   conversions: ColumnConversions
-  /** The joined channel currently delivering changes (null when none). */
-  realtimeChannel: ReturnType<SupabaseClient['channel']> | null
+  /** The joined channel currently delivering changes, when there is one. */
+  realtimeChannel?: ReturnType<SupabaseClient['channel']>
   /** Serialized set of Realtime filters the current channel was subscribed with */
-  realtimeFiltersKey: string | null
+  realtimeFiltersKey?: string
   /**
    * A replacement channel that is still subscribing and has not joined yet. It
    * is tracked separately from {@link realtimeChannel} so an in-flight swap can
    * be superseded or torn down without losing the channel that is still
    * delivering changes.
    */
-  realtimePendingChannel: ReturnType<SupabaseClient['channel']> | null
+  realtimePendingChannel?: ReturnType<SupabaseClient['channel']>
   /** Serialized set of Realtime filters {@link realtimePendingChannel} is subscribing with */
-  realtimePendingFiltersKey: string | null
+  realtimePendingFiltersKey?: string
   /**
    * Whether WHERE clauses are pushed to Realtime as server-side filters. When
    * `false`, the table always subscribes with a catch-all and filters
@@ -251,6 +248,14 @@ const nextChannelTopic = (tableName: string) => {
   return `${realtimeChannelTopicPrefix(tableName)}${channelCount}`
 }
 
+function releasePendingChannel(entry: RealtimeSyncRun) {
+  const pending = entry.realtimePendingChannel
+  if (!pending) return
+  entry.realtimePendingChannel = undefined
+  entry.realtimePendingFiltersKey = undefined
+  entry.supabase.removeChannel(pending)
+}
+
 /**
  * Opens a channel for `filters` as the table's *pending* channel. The joined
  * channel keeps listening until the replacement actually joins, so no change
@@ -265,10 +270,8 @@ const nextChannelTopic = (tableName: string) => {
  * reconnects it instead of leaving the table with no subscription at all.
  */
 function subscribeToChanges(
-  queryClient: QueryClient,
-  entry: TableEntry,
+  entry: RealtimeSyncRun,
   tableName: string,
-  collection: Collection<any, any>,
   filters: URLSearchParams,
   filtersKey: string,
 ) {
@@ -277,17 +280,13 @@ function subscribeToChanges(
 
   // A swap already in flight is now stale: tear it down before opening the next
   // so a superseded replacement never leaks.
-  if (entry.realtimePendingChannel) {
-    entry.supabase.removeChannel(entry.realtimePendingChannel)
-    entry.realtimePendingChannel = null
-    entry.realtimePendingFiltersKey = null
-  }
+  releasePendingChannel(entry)
 
   const subscription = attachSupabaseListeners(
     entry.supabase,
     nextChannelTopic(tableName),
     tableName,
-    collection,
+    entry.collection,
     filters,
     entry.conversions,
   )
@@ -307,17 +306,14 @@ function subscribeToChanges(
     }
     entry.realtimeChannel = subscription.channel
     entry.realtimeFiltersKey = filtersKey
-    entry.realtimePendingChannel = null
-    entry.realtimePendingFiltersKey = null
+    entry.realtimePendingChannel = undefined
+    entry.realtimePendingFiltersKey = undefined
   }
 
   const onError = () => {
-    if (superseded()) {
-      entry.supabase.removeChannel(subscription.channel)
-      return
-    }
-    entry.realtimePendingChannel = null
-    entry.realtimePendingFiltersKey = null
+    if (superseded()) return
+    entry.realtimePendingChannel = undefined
+    entry.realtimePendingFiltersKey = undefined
 
     if (filtersKey !== CATCH_ALL_KEY) {
       // A filtered subscription the server refused: drop it, remember it, and
@@ -325,7 +321,7 @@ function subscribeToChanges(
       // decision the observer makes — while the previous channel keeps working.
       entry.supabase.removeChannel(subscription.channel)
       entry.rejectedFilterKeys.add(filtersKey)
-      syncTableSubscription(queryClient, tableName, entry)
+      syncTableSubscription(tableName, entry)
       return
     }
 
@@ -349,15 +345,12 @@ function subscribeToChanges(
   const onClosed = () => {
     // A terminal close before joining will not reconnect: drop it and hand the
     // swap back to the still-open previous channel.
-    if (superseded()) {
-      entry.supabase.removeChannel(subscription.channel)
-      return
-    }
+    if (superseded()) return
     entry.supabase.removeChannel(subscription.channel)
     entry.realtimeChannel = previousChannel
     entry.realtimeFiltersKey = previousFiltersKey
-    entry.realtimePendingChannel = null
-    entry.realtimePendingFiltersKey = null
+    entry.realtimePendingChannel = undefined
+    entry.realtimePendingFiltersKey = undefined
   }
 
   subscription.outcome.then((status) => {
@@ -379,32 +372,17 @@ function subscribeToChanges(
  * and the rejection fallback route through it.
  */
 export function syncTableSubscription(
-  queryClient: QueryClient,
   tableName: string,
-  entry: TableEntry,
+  entry: RealtimeSyncRun,
 ) {
-  const queries = queryClient.getQueryCache().findAll({
-    queryKey: [tableName],
-    type: 'active',
-  })
-
-  // No active queries: tear down any existing subscription, including a swap
-  // still in flight, so neither the joined nor the pending channel leaks.
-  if (queries.length === 0) {
+  // A retired run and a run without active demand both release their channels.
+  if (entry.observers.size === 0) {
     if (entry.realtimeChannel) {
       entry.supabase.removeChannel(entry.realtimeChannel)
     }
-    if (entry.realtimePendingChannel) {
-      entry.supabase.removeChannel(entry.realtimePendingChannel)
-    }
-    entry.realtimeChannel = null
-    entry.realtimeFiltersKey = null
-    entry.realtimePendingChannel = null
-    entry.realtimePendingFiltersKey = null
-    return
-  }
-
-  if (!entry.collectionRef) {
+    entry.realtimeChannel = undefined
+    entry.realtimeFiltersKey = undefined
+    releasePendingChannel(entry)
     return
   }
 
@@ -414,10 +392,10 @@ export function syncTableSubscription(
   let filters = CATCH_ALL_FILTERS
   let filtersKey = CATCH_ALL_KEY
   if (entry.realtimeUseFilter) {
-    const whereExpressions = queries.map(
-      (query) => query.meta?.loadSubsetOptions?.where,
+    filters = realtimeFiltersToSearch(
+      [...entry.observers.values()],
+      entry.conversions.parse,
     )
-    filters = realtimeFiltersToSearch(whereExpressions)
     filtersKey = filters.toString()
     if (entry.rejectedFilterKeys.has(filtersKey)) {
       filters = CATCH_ALL_FILTERS
@@ -425,25 +403,11 @@ export function syncTableSubscription(
     }
   }
 
-  // Reuse the existing subscription when the set of filters hasn't changed.
-  // While a swap is in flight the pending channel already targets the new
-  // filters, so compare against it to avoid firing the same swap twice.
-  const currentFiltersKey = entry.realtimePendingChannel
-    ? entry.realtimePendingFiltersKey
-    : entry.realtimeFiltersKey
-  if (
-    (entry.realtimeChannel || entry.realtimePendingChannel) &&
-    currentFiltersKey === filtersKey
-  ) {
-    return
+  // When demand returns to the joined channel's coverage, retire only the
+  // pending replacement. A matching pending channel can keep joining.
+  if (entry.realtimeFiltersKey === filtersKey) {
+    releasePendingChannel(entry)
+  } else if (entry.realtimePendingFiltersKey !== filtersKey) {
+    subscribeToChanges(entry, tableName, filters, filtersKey)
   }
-
-  subscribeToChanges(
-    queryClient,
-    entry,
-    tableName,
-    entry.collectionRef,
-    filters,
-    filtersKey,
-  )
 }
