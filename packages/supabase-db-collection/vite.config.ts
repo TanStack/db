@@ -1,6 +1,6 @@
 import { defineConfig, mergeConfig } from 'vitest/config'
 import { tanstackViteConfig } from '@tanstack/vite-config'
-import packageJson from './package.json'
+import packageJson from './package.json' with { type: 'json' }
 
 const config = defineConfig({
   // Inlines the published version at build time (and under vitest) so the
@@ -11,7 +11,7 @@ const config = defineConfig({
   test: {
     name: packageJson.name,
     include: [`tests/**/*.test.ts`],
-    exclude: [`e2e/**/*`],
+    exclude: [`e2e/**/*`, `tests/**/*.browser.test.ts`],
     // Not jsdom: `isServer` from query-core is false under jsdom, which makes
     // `getQueryClient()` hand every collection the same module-level
     // QueryClient, so cached queries leak between tests.
@@ -20,6 +20,9 @@ const config = defineConfig({
     typecheck: {
       enabled: true,
       include: [`tests/**/*.test.ts`, `tests/**/*.test-d.ts`],
+      // The TypeScript program still checks these files. Vitest's static
+      // collector cannot find tests registered through oracleProperty.
+      exclude: [`tests/**/*.property.test.ts`, `tests/**/*.browser.test.ts`],
     },
   },
 })

@@ -1,5 +1,7 @@
+import { usesParsedColumn } from '../row-conversions'
 import { toPostgrestParams } from './common'
 import type { PostgrestParam } from './common'
+import type { ColumnConversions } from '../row-conversions'
 import type { LoadSubsetOptions } from '@tanstack/db'
 
 type WhereExpression = LoadSubsetOptions['where']
@@ -63,16 +65,22 @@ const isRealtimeParam = (param: PostgrestParam): param is ColumnParam => {
  */
 export function realtimeFiltersToSearch(
   whereExpressions: Array<WhereExpression>,
+  parse?: ColumnConversions['parse'],
 ): URLSearchParams {
   const groups = new Set<string>()
 
   for (const where of whereExpressions) {
+    if (usesParsedColumn(where, parse)) return new URLSearchParams()
     let params: Array<PostgrestParam>
     try {
       // `strict` throws on anything unpushable (server aggregates, functions);
       // `quoteScalars` matches the request path's quoting so reserved characters
       // survive the comma-joined condition list.
-      params = toPostgrestParams(where, { quoteScalars: true, strict: true })
+      params = toPostgrestParams(where, {
+        localTextRanges: true,
+        quoteScalars: true,
+        strict: true,
+      })
     } catch {
       return new URLSearchParams()
     }

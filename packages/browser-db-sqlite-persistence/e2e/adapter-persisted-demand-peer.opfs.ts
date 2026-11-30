@@ -1,5 +1,6 @@
 /** The peer recorder runs in real Chromium over closed/reopened worker/OPFS. */
 import { convexPersistedDemandSource } from '../../convex-db-collection/tests/persisted-demand-source'
+import { supabasePersistedDemandSource } from '../../supabase-db-collection/tests/persisted-demand-source'
 import { observePersistedDemandPeer } from '../../db-adapter-conformance/tests/persisted-demand-peer-driver'
 import { retainOracleCleanupObservation } from '../../db/tests/oracle-cleanup'
 import {
@@ -9,8 +10,13 @@ import {
 import { removeStartupOPFSArtifacts } from './persisted-startup-opfs-cleanup'
 import type { DemandPeerHistory } from '../../db-adapter-conformance/tests/persisted-demand-peer-driver'
 
+const sources = {
+  convex: convexPersistedDemandSource,
+  supabase: supabasePersistedDemandSource,
+}
 let sequence = 0
 async function runAdapterPersistedDemandPeer(
+  name: keyof typeof sources,
   history: DemandPeerHistory,
   id: string,
 ) {
@@ -21,7 +27,7 @@ async function runAdapterPersistedDemandPeer(
       observePersistedDemandPeer(
         history,
         id,
-        convexPersistedDemandSource,
+        sources[name],
         async () => {
           const database = await openBrowserWASQLiteOPFSDatabase({
             databaseName,
@@ -31,6 +37,7 @@ async function runAdapterPersistedDemandPeer(
             close: () => database.close?.(),
           }
         },
+        name === `supabase` ? 2 : 4,
       ),
     [() => removeStartupOPFSArtifacts(databaseName)],
   )

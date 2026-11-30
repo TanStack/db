@@ -70,6 +70,15 @@ describe('automatic X-Client-Info header', () => {
     })
     await insertTx.when('settled')
 
+    // PostgREST returns the whole stored row for a partial PATCH.
+    mockFetch.mockResolvedValueOnce(
+      Response.json({
+        id: 2,
+        name: 'Bobby',
+        email: 'bob@test.com',
+        active: true,
+      }),
+    )
     const updateTx = collection.update('2', (draft) => {
       draft.name = 'Bobby'
     })

@@ -185,7 +185,6 @@ export function createMockChannel({
     }),
     confirmSubscribed: (status = 'SUBSCRIBED') => {
       pending?.(status)
-      pending = undefined
     },
   }
   return channel
@@ -221,8 +220,7 @@ export function createRealtimeUsersCollection(
     syncMode?: 'on-demand' | 'eager'
   } = {},
 ) {
-  // A fresh QueryClient keeps the module-level realtime registry in db.ts
-  // isolated per test.
+  // A fresh QueryClient isolates the observers and their cached queries.
   const queryClient = new QueryClient()
   const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
     global: { fetch: mockFetch },

@@ -1,3 +1,5 @@
+import { IR } from '@tanstack/db'
+
 /**
  * Per-column conversions from a row as it travels over the wire to the row the
  * collection holds (`parse`), and back (`serialize`).
@@ -39,6 +41,16 @@ export interface ColumnConversions {
   parse?: Record<string, (value: unknown) => unknown>
   serialize?: Record<string, (value: never) => unknown>
 }
+
+export const usesParsedColumn = (
+  expression: IR.BasicExpression | undefined,
+  parse: ColumnConversions['parse'],
+) =>
+  expression &&
+  parse &&
+  IR.collectPropRefs(expression).some(({ path }) =>
+    Object.hasOwn(parse, path[0] ?? ''),
+  )
 
 const convertRow = (
   row: object,

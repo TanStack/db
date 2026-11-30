@@ -1,5 +1,5 @@
 import { IR } from '@tanstack/db'
-import { flattenAnd, mergeInFilters } from './common'
+import { canMergeMemberships, flattenAnd, mergeInFilters } from './common'
 import type { LoadSubsetOptions } from '@tanstack/db'
 import type { SerializedExpression as Expression } from '../serialize'
 
@@ -243,7 +243,10 @@ export function splitLoadSubsetOptions(
     return [options]
   }
 
-  const conjuncts = mergeInFilters(flattenAnd(options.where))
+  const filters = flattenAnd(options.where)
+  const conjuncts = canMergeMemberships(options)
+    ? mergeInFilters(filters)
+    : filters
   if (splittableConjuncts(conjuncts).length === 0) {
     return [options]
   }

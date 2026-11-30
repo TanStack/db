@@ -1,3 +1,4 @@
+import type { LoadSubsetOptions } from '@tanstack/db'
 import type { SerializedExpression as Expression } from '../serialize'
 
 type Comparison = { column: string; operator: string; value: string }
@@ -6,6 +7,8 @@ export type PostgrestParam =
 
 interface FilterOptions {
   mergeIn?: boolean
+  /** Text range predicates use JavaScript lexical order in Collection reads. */
+  localTextRanges?: boolean
   /**
    * Quote top-level scalar values (the Realtime path). PostgREST sends each
    * comparison as its own `column=op.value` query param, so top-level scalars
@@ -129,6 +132,13 @@ function renderComparison(
   }
   if (!SCALAR_OPERATORS.includes(expr.name)) return null
   let value = right.value
+  if (
+    options.localTextRanges &&
+    typeof value === 'string' &&
+    ['gt', 'gte', 'lt', 'lte'].includes(expr.name)
+  ) {
+    return null
+  }
   if (expr.name === 'like' || expr.name === 'ilike') {
     // TanStack uses SQL %/_ wildcards, but treats * and backslashes literally.
     // PostgREST always rewrites * to %, so such patterns cannot be pushed.
@@ -169,6 +179,18 @@ function toFilterString(
   return comparison
     ? `${comparison.column}.${comparison.operator}.${comparison.value}`
     : null
+}
+
+/**
+ * A union of IN predicates is safe only when the client can filter the
+ * complete result. A bounded provider window needs their intersection.
+ */
+export function canMergeMemberships({
+  limit,
+  offset,
+  cursor,
+}: LoadSubsetOptions): boolean {
+  return limit === undefined && !offset && !cursor
 }
 
 // Preserve the live adapter's union of duplicate IN demands. This deliberately

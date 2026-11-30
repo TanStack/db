@@ -6,6 +6,7 @@ const packageDirectory = dirname(fileURLToPath(import.meta.url))
 
 export default defineConfig({
   base: `./`,
+  define: { __SUPABASE_DB_COLLECTION_VERSION__: JSON.stringify(`test`) },
   resolve: {
     alias: {
       '@tanstack/db': resolve(packageDirectory, `../db/src`),

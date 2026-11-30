@@ -22,6 +22,11 @@ const makeSupabase = (): SupabaseClient =>
 export const makeUsersCollection = ({
   realtime = false,
   realtimeUseFilter = false,
+  parseName,
+}: {
+  realtime?: boolean
+  realtimeUseFilter?: boolean
+  parseName?: (value: unknown) => string
 } = {}) => {
   const supabase = makeSupabase()
   const collection = createCollection(
@@ -33,6 +38,7 @@ export const makeUsersCollection = ({
       queryClient: new QueryClient(),
       realtime,
       realtimeUseFilter,
+      parse: parseName ? { name: parseName } : undefined,
     }),
   )
   return { collection, supabase }

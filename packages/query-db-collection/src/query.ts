@@ -30,6 +30,7 @@ import type { UpdateCacheData } from './manual-sync'
 import type {
   BaseCollectionConfig,
   ChangeMessage,
+  CleanupFn,
   CollectionConfig,
   DeleteMutationFnParams,
   InsertMutationFnParams,
@@ -4459,23 +4460,6 @@ export function queryCollectionOptions(
     }
     const params = { ...syncParams, commit }
     const { begin, write, collection } = params
-    let queryClientMounted = false
-
-    const mountQueryClient = () => {
-      if (!queryClientMounted) {
-        queryClient.mount()
-        queryClientMounted = true
-      }
-    }
-
-    const unmountQueryClient = () => {
-      if (queryClientMounted) {
-        queryClient.unmount()
-        queryClientMounted = false
-      }
-    }
-
-    mountQueryClient()
 
     // Get the base query key for the context (handle both static and function-based keys)
     const contextQueryKey =
@@ -4498,12 +4482,28 @@ export function queryCollectionOptions(
       noteWaitingDirectWrite,
       earlierCommits: () => earlierCommits,
     }
+    queryClient.mount()
     writeContext = currentWriteContext
+    let queryClientMounted = true
+    const retire = (cleanup?: CleanupFn) => {
+      if (writeContext === currentWriteContext) writeContext = null
+      return runCleanupWithLocalTeardown(cleanup, () => {
+        if (queryClientMounted) {
+          queryClient.unmount()
+          queryClientMounted = false
+        }
+      })
+    }
 
-    // Call the original internalSync logic, pairing QueryClient mount with the
-    // collection sync lifecycle so focus/reconnect managers dispatch events for
-    // standalone QueryClient usage.
-    const syncResult = internalSync(params)
+    // Standalone QueryClients need a mount for focus and reconnect events.
+    // On a synchronous failure, core has no returned cleanup handler to call.
+    let syncResult
+    try {
+      syncResult = internalSync(params)
+    } catch (error) {
+      retire()
+      throw error
+    }
     const sync =
       typeof syncResult === `function`
         ? { cleanup: syncResult }
@@ -4513,10 +4513,7 @@ export function queryCollectionOptions(
 
     return {
       ...sync,
-      cleanup: () => {
-        if (writeContext === currentWriteContext) writeContext = null
-        return runCleanupWithLocalTeardown(sync.cleanup, unmountQueryClient)
-      },
+      cleanup: () => retire(sync.cleanup),
     }
   }
 

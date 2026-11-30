@@ -59,8 +59,16 @@ function makeServer(rows: Array<EventRecord>) {
       return Promise.resolve(json(rows, `0-${rows.length - 1}/${rows.length}`))
     }
     const body = JSON.parse(String(init?.body ?? '{}'))
+    const search = new URL(String(input)).searchParams
     writes.push({ method, search: new URL(String(input)).search, body })
-    // PATCH and POST return the stored row, as `Prefer: return=representation`
+    if (method === 'PATCH') {
+      const id = Number(search.get('id')?.slice(3))
+      const row = rows.find((record) => record.id === id)
+      if (!row) throw new Error(`Unknown row ${id}`)
+      Object.assign(row, body)
+      return Promise.resolve(json(row))
+    }
+    // POST returns the stored row, as `Prefer: return=representation`
     // asks: bigints as JSON numbers, with a column the server filled in.
     return Promise.resolve(
       json({ ...body, id: Number(body.id ?? 1), endsAt: body.endsAt ?? null }),
@@ -199,6 +207,7 @@ describe('parse and serialize', () => {
 
     const tx = collection.update('7', (draft) => {
       draft.title = 'Relaunch'
+      draft.tags = new Set(['updated'])
     })
     await tx.when('settled')
 
@@ -207,11 +216,8 @@ describe('parse and serialize', () => {
         method: 'PATCH',
         search: '?id=eq.7&select=*',
         body: {
-          id: '7',
           title: 'Relaunch',
-          startsAt: '2024-05-06T07:08:09.123Z',
-          endsAt: '2024-05-07T07:08:09.123Z',
-          tags: ['a', 'b'],
+          tags: ['updated'],
         },
       },
     ])

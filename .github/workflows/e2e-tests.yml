@@ -104,6 +104,13 @@ jobs:
         working-directory: packages/supabase-db-collection
         run: supabase start -x studio,mailpit,storage-api,imgproxy,postgres-meta,edge-runtime,logflare,vector,supavisor
 
+      - name: Run Supabase adapter oracles in Chromium
+        if: matrix.group == 'supabase'
+        working-directory: packages/supabase-db-collection
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          pnpm test:oracles:browser
+
       - name: Run Supabase E2E tests
         if: matrix.group == 'supabase'
         working-directory: packages/supabase-db-collection

@@ -2,6 +2,7 @@ import { DeleteOperationItemNotFoundError } from '@tanstack/query-db-collection'
 import {
   cursorCurrentToSearch,
   cursorWhereFromToSearch,
+  isPushable,
   keyColumnsToSearch,
   loadSubsetOptionsToSearch,
   splitLoadSubsetOptions,
@@ -9,7 +10,7 @@ import {
 } from './postgrest-filters'
 import { postgrestRequest } from './postgrest-request'
 import { isSynced } from './realtime'
-import { parseRow, serializeRow } from './row-conversions'
+import { parseRow, serializeRow, usesParsedColumn } from './row-conversions'
 import type { ColumnConversions } from './row-conversions'
 import type {
   DeleteMutationFnParams,
@@ -20,10 +21,45 @@ import type {
 import type { QueryClient, QueryMeta } from '@tanstack/query-core'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
+/**
+ * PostgREST may return a superset for local filtering. A server window over
+ * that superset can exclude rows the live query still needs. Parsed columns
+ * can also differ in both value and order, so their comparisons stay local.
+ */
+function serverSubset(
+  options: LoadSubsetOptions,
+  parse: ColumnConversions['parse'],
+): LoadSubsetOptions {
+  const { where, orderBy, cursor, offset, limit } = options
+  const localPredicate = usesParsedColumn(where, parse)
+  const localOrder = orderBy?.some(({ expression }) =>
+    usesParsedColumn(expression, parse),
+  )
+  const localCursor =
+    usesParsedColumn(cursor?.whereFrom, parse) ||
+    usesParsedColumn(cursor?.whereCurrent, parse)
+  const capped = limit !== undefined || offset || cursor
+  const residual =
+    where && capped && !isPushable(where, { localTextRanges: true })
+  if (!localPredicate && !localOrder && !localCursor && !residual)
+    return options
+
+  return {
+    ...options,
+    where: localPredicate ? undefined : where,
+    orderBy: localOrder ? undefined : orderBy,
+    cursor: undefined,
+    offset: undefined,
+    limit: limit === 0 ? 0 : undefined,
+  }
+}
+
 export const subsetOptionsToQueryKey = (
   tableName: string,
-  ctx: LoadSubsetOptions,
+  demand: LoadSubsetOptions,
+  parse?: ColumnConversions['parse'],
 ): Array<string> => {
+  const ctx = serverSubset(demand, parse)
   // The key shares the request URL's where/order/limit encoding
   // (`subsetParamsToSearch`) so the two cannot drift; the constant `select` is
   // excluded because it never distinguishes one subset from another.
@@ -32,8 +68,7 @@ export const subsetOptionsToQueryKey = (
   // ownership by this key, so distinct windows of the same subset (same
   // where/order/limit, different cursor/offset) must not collide — otherwise a
   // later page's result would take over the earlier page's rows and delete them.
-  // The key still starts with `[tableName]` so `syncTableSubscription` keeps
-  // matching every window of the table by prefix.
+  // Each window still extends the Query Collection's `[tableName]` base key.
   const search = subsetParamsToSearch(ctx)
   if (ctx.cursor) {
     try {
@@ -363,7 +398,10 @@ export const supabaseQueryFn = async <TItem extends object>(
     conversions = {},
   }: { keys?: Array<string>; conversions?: ColumnConversions } = {},
 ): Promise<Array<TItem>> => {
-  const options = ctx.meta?.loadSubsetOptions ?? {}
+  const options = serverSubset(
+    ctx.meta?.loadSubsetOptions ?? {},
+    conversions.parse,
+  )
   // The query key stays the full, unchunked subset (subsetOptionsToQueryKey
   // never sees these chunks), so this fan-out is invisible to
   // query-db-collection: one query still owns every row it returns.
@@ -432,7 +470,7 @@ export const supabaseOnUpdate = async <TItem extends object>(
       const { data } = await postgrestRequest<TItem>(supabase, tableName, {
         method: 'PATCH',
         search,
-        body: serializeRow({ ...original, ...changes }, conversions),
+        body: serializeRow(changes, conversions),
         returnRows: true,
         single: true,
       })

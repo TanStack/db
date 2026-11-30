@@ -40,6 +40,7 @@ import {
   toBooleanPredicate,
 } from '../../db/src/query/compiler/evaluators.js'
 import { queryCollectionOptions } from '../src/query.js'
+import { registerStartupResourceOracle } from './startup-resources-oracle.js'
 import {
   categorySubset,
   cleanups,
@@ -56,6 +57,21 @@ import type { LoadSubsetOptions } from '@tanstack/db'
 import type { QueryFunctionContext } from '@tanstack/query-core'
 
 afterEach(runCleanups)
+
+registerStartupResourceOracle({
+  id: `query-db.startup-resources`,
+  owns: [`src/query.ts#queryCollectionOptions`],
+  create: (queryClient, id) =>
+    createCollection(
+      queryCollectionOptions({
+        queryClient,
+        queryKey: [`startup-rows`],
+        queryFn: async () => [{ id }],
+        getKey: (row) => row.id,
+      }),
+    ),
+})
+
 type RecordFact = (checkpoint: string, value: unknown) => void
 
 /** Wait for a production boundary without computing an expected row. If the

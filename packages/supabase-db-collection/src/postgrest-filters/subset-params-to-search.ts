@@ -2,6 +2,7 @@ import { parseOrderByExpression } from '@tanstack/db'
 import {
   appendLimit,
   appendOrder,
+  canMergeMemberships,
   paramsToSearch,
   toPostgrestParams,
 } from './common'
@@ -18,7 +19,12 @@ export function subsetParamsToSearch(
   options: LoadSubsetOptions,
 ): URLSearchParams {
   const { where, orderBy, limit } = options
-  const search = paramsToSearch(toPostgrestParams(where, { mergeIn: true }))
+  const search = paramsToSearch(
+    toPostgrestParams(where, {
+      mergeIn: canMergeMemberships(options),
+      localTextRanges: true,
+    }),
+  )
   appendOrder(
     search,
     parseOrderByExpression(orderBy).map((sort) => ({
