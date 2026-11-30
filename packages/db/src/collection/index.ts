@@ -1292,7 +1292,9 @@ export class CollectionImpl<
    * `error` becomes `ready` at `markReady()`. If the new run fails first, the
    * rows and status stay and the node shows the new error. On a live query, it reloads each of its sources that has an
    * `error`, and then the query itself if its own node has an `error`: a
-   * failed first load or a failed request for more data.
+   * failed first load or a failed request for more data. A live query whose
+   * first load failed because a source's first load failed also reloads
+   * itself once that source's reload commits and no source shows an error.
    *
    * Returns the promise of a reload in flight when called again. Rejects on a
    * `crashed` Collection: a crash is not recovered in place. Clean the

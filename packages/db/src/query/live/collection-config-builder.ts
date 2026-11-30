@@ -48,6 +48,7 @@ import type { HealthSource } from '../../collection/health-tree.js'
 import type {
   CollectionConfigSingleRowOption,
   CollectionDependent,
+  HealthNode,
   KeyedStream,
   ResultStream,
   StringCollationConfig,
@@ -133,8 +134,11 @@ export class CollectionConfigBuilder<
     Parameters<SyncConfig<TResult>[`sync`]>[0] | undefined
   public currentSyncState: FullSyncState | undefined
 
-  // Error state tracking
-  private fatalQueryError = false
+  // What ended this sync run's first load, which decides what recovers it
+  // (R9): only a failure of `sources` recovers with them. A failed `request`,
+  // or a `final` source cleanup under the query, waits for the query's own
+  // reload. A crash ends the sync run itself.
+  private failedRun: `sources` | `request` | `final` | undefined
   private lastSubsetError: unknown | undefined
   // The query's own reload: its new run publishes nothing until its graph
   // result is complete (law 9), then commits that result as the snapshot
@@ -162,8 +166,7 @@ export class CollectionConfigBuilder<
       .map(({ collection }) => collection)
       .filter(
         (collection, index, all) =>
-          all.indexOf(collection) === index &&
-          findProblems(collection.health).some((node) => node.error !== null),
+          all.indexOf(collection) === index && hasError(collection.health),
       )
     // Only a query that was not running starts: a cleanup that ends it during
     // the reload cancels the reload, as the app ended it.
@@ -859,7 +862,7 @@ export class CollectionConfigBuilder<
         this.currentSyncState === syncState
 
       // Don't run if the live query is in an error state
-      if (this.fatalQueryError) {
+      if (this.failedRun) {
         return
       }
 
@@ -973,7 +976,7 @@ export class CollectionConfigBuilder<
     this.liveQueryCollection = config.collection
     this.reloadSnapshotPending = config.collection._lifecycle.reloading
     // Reset error state from any previous sync run so a restarted sync can become ready again.
-    this.fatalQueryError = false
+    this.failedRun = undefined
     this.lastSubsetError = undefined
     // Store config and syncState as instance properties for the duration of this sync run
     this.currentSyncConfig = config
@@ -1063,7 +1066,7 @@ export class CollectionConfigBuilder<
       this.currentWindow = undefined
       this.settledWindow = this.initialWindow
     }
-    this.fatalQueryError = false
+    this.failedRun = undefined
     this.reloadSnapshotPending = false
 
     // Reset caches so a fresh graph/pipeline is compiled on next start
@@ -1413,6 +1416,8 @@ export class CollectionConfigBuilder<
           : codedMessage(260, { collectionId }),
         event.collection._lifecycle.getSyncError(),
       )
+      // The source's new run re-issues a request that failed before (R7).
+      if (this.failedRun === `request`) this.failedRun = `sources`
       return
     }
 
@@ -1438,7 +1443,12 @@ export class CollectionConfigBuilder<
   }
 
   private handleSourceCleanupStart(collectionId: string): Error | undefined {
-    if (this.fatalQueryError) return
+    // A failed query keeps its status, but a source cleaned up under it can
+    // no longer recover it.
+    if (this.failedRun) {
+      this.failedRun = `final`
+      return
+    }
     const error = new Error(
       devBuild() && process.env.NODE_ENV !== `production`
         ? `Source collection '${collectionId}' was manually cleaned up while live query '${this.id}' depends on it. ` +
@@ -1454,7 +1464,7 @@ export class CollectionConfigBuilder<
    */
   private updateLiveQueryStatus(config: SyncMethods<TResult>) {
     // Don't update status if already in error
-    if (this.fatalQueryError || !this.isResultComplete()) return
+    if (this.failedRun || !this.isResultComplete()) return
     // A reload's run commits its complete result as its snapshot first. The
     // snapshot completes the reload, so a run that keeps its result private
     // (after a failed window move or ordered load) does not mark ready.
@@ -1512,8 +1522,8 @@ export class CollectionConfigBuilder<
 
   /** Returns false when the query already ended. */
   private enterErrorState(message: string): boolean {
-    if (this.fatalQueryError) return false
-    this.fatalQueryError = true
+    if (this.failedRun) return false
+    this.failedRun = `request`
     console.error(
       devBuild() && process.env.NODE_ENV !== `production`
         ? `[Live Query Error] ${message}`
@@ -1574,9 +1584,21 @@ export class CollectionConfigBuilder<
       if (!relayed.has(collection)) {
         relayed.add(collection)
         syncState.unsubscribeCallbacks.add(
-          collection.on(`health:change`, () =>
-            this.liveQueryCollection?._emitHealthChange(),
-          ),
+          collection.on(`health:change`, () => {
+            this.liveQueryCollection?._emitHealthChange()
+            // R9: once no source shows an error, which only a source's
+            // reload commit causes, a query whose first load failed with a
+            // source's reloads itself. The microtask lets the source's reload
+            // return its new loader first, because that commit can happen
+            // inside sync(). The reload's own failure shows on the query.
+            queueMicrotask(() => {
+              if (
+                this.failedRun === `sources` &&
+                !this.liveQueryCollection!.health.sources.some(hasError)
+              )
+                void this.liveQueryCollection!._sync.reload()
+            })
+          }),
         )
       }
       let cleanupStartError: Error | undefined
@@ -1746,4 +1768,8 @@ function hasOrderOnlyMove<T>(
 /** Mark the collection's next commit as layout-changing. */
 function markLayoutChange(collection: { _markLayoutChange: () => void }): void {
   collection._markLayoutChange()
+}
+
+function hasError(node: HealthNode): boolean {
+  return findProblems(node).some(({ error }) => error !== null)
 }
