@@ -501,7 +501,7 @@ export class BucketFacadeAdapter {
         this.dependsOnFacadeFailure(write, this.pending, kind)
       ) {
         if (!atomic) this.discardPendingFacade(write)
-        if (childOnlyHold && this.held === childOnlyHold) this.clearHold()
+        if (childOnlyHold) this.clearHold()
         throw write.failure.error
       }
     }
@@ -545,12 +545,10 @@ export class BucketFacadeAdapter {
         return write.refresh()
       } catch (error) {
         if (this.cleanedUp) return false
-        if (childOnlyHold) {
-          // End this failed publication while preserving the failed facade's
-          // cause for later dependent writes.
-          if (this.held === childOnlyHold) this.clearHold()
-          this.failFacadeWrite({ entry, edgeId, bucketKey }, error)
-        }
+        // Retire only this failed child-only hold. A reentrant root offer
+        // may already have accepted a new hold that depends on this facade.
+        if (childOnlyHold && this.held === childOnlyHold) this.clearHold()
+        this.failFacadeWrite({ entry, edgeId, bucketKey }, error)
         entry.collection._lifecycle.crash(error)
         throw error
       }

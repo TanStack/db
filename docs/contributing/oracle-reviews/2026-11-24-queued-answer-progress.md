@@ -1063,14 +1063,76 @@ passed five generated runs in each Node campaign after repair. Chromium passed
 failed hold at either terminal boundary and forgetting the failed facade's
 cause each failed the shared comparison.
 
-The combined follow-up passed 2,728 Node checks, 310 Chromium histories,
-557 built-package checks, and all 125 replay registry checks. The two targeted
-gap CLI runs rejected all
-eight selected deliberate regressions. Compared with `d3aec600e`, the DB
-bundle adds 8,503 gzip bytes and the typical app adds 5,154. This follow-up
+The grouped preparation owner now also exercises a root-bearing offer that
+throws before acceptance. Coherent publication and applied sync receipts in
+[the architecture](../../../packages/db/src/query/live/ARCHITECTURE.md) govern
+both offers. The immediate offer throws the original cause before returning
+a receipt and leaves the root ready with its previous rows. A later offer
+accepts behind root persistence. Its application must reject with that
+same cause, and the root crash callback must see the previous root and facade
+rows. The driver also compares the absence of successful changes and repeated
+preparation. The first BTree fault throws only once so a retry can otherwise
+appear to succeed.
+
+The final shared comparison ran three generated histories per construction
+with seed `20261130` on Node and Chromium. With production pinned to
+`91fd319066b1d3ffe2ea7220d0e46440bb1da664`, each host rejected all three new
+histories at `after the later write can apply` and passed the 15 neighboring
+histories. The old adapter retried the failed draft, fulfilled the later
+receipt and emitted changes. The repaired adapter records the original
+preparation failure before crashing the facade. All 18 histories passed in
+each host. Restoring the child-only condition on failure recording again
+rejected the three new histories in both hosts, with the 15 controls green.
+The registered Node fixed and random campaigns also reach the construction
+five times each. The gap CLI ran the Includes owner at seed `20261130`
+and rejected that same authored omission. Its baseline passed 923 tests
+and this selection reported zero gaps. A receipt-observing sync wrapper
+receives the immediate root failure and the later dependent accepted offer.
+The other constructions cover immediate and held child-only failure and
+independent facade delivery. These witnesses exercise controlled core sync
+rather than a particular provider's scheduling.
+
+The combined follow-up at `91fd31906` passed 2,728 Node checks, 310 Chromium
+histories, 557 built-package checks, and all 125 replay registry checks. The
+two targeted gap CLI runs rejected all eight selected deliberate regressions.
+Compared with `d3aec600e`, the DB bundle adds 8,503 gzip bytes and the
+typical app adds 5,154. This follow-up
 adds 200 DB bytes and 32 typical app bytes over `e129a9bfc`. It reuses the
 existing facade failure ledger and hold cleanup for both terminal routes,
 while retaining retryable deltas.
+
+The nested child-only receiver next observes the identity of a healthy empty
+facade. When its route retirement publishes, its next activation uses a new
+facade. A route that returns before retirement publishes keeps its existing
+facade. Forcing the terminal discard to remove the whole edge lost the
+healthy route's retirement. Both Node campaigns and five Chromium histories
+rejected the retained identity. Five neighboring Chromium histories also
+confirmed the same identity when the route returned privately.
+
+A buffered root offer can reach core while an older child-only hold
+prepares. A facade index forwards that offer, then throws. The later root
+accepts behind its own persistence and still needs the failed facade when
+it applies. Its applied receipt rejects with the original cause and its
+prior rows remain visible. Nine Node checks and three Chromium witnesses
+passed. Clearing the newer hold at the older failure let application fulfill
+and published a partial result. Both Node campaigns and all three sampled
+Chromium failure histories rejected that change. The two publication and
+failure ordering controls passed on both hosts.
+
+The rollback owner constructs a healthy facade whose sync commit throws
+`undefined` after the underlying commit. The flush keeps its retryable
+deltas and the next flush publishes them once. The exact value alone cannot
+identify a crash because a ready facade also has no crash cause. Five histories
+reached the case per Node campaign. Both deliberate changes that inferred a
+crash from the matching value failed the scoped gap CLI comparison.
+
+The raw comparator owner now names both cleanup and reload call sites. The
+gap CLI rejected omitting either view retirement call in addition to omitting
+the retirement step itself.
+
+The integrated check with these additions passed 2,749 Node checks and all
+489 Chromium histories in the queued-answer receiving suite. The package
+build, test TypeScript and oracle lint passed.
 
 Real staged facade transactions are row-only writes. Their
 readiness runs after installation. The new histories throw from the first

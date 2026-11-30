@@ -2686,7 +2686,9 @@ oracleProperty({
   owns: [
     `src/collection/state.ts`,
     `src/collection/indexes.ts`,
+    `src/collection/sync.ts#CollectionSyncManager.cleanup`,
     `src/collection/sync.ts#CollectionSyncManager.invalidateSyncCallbacks`,
+    `src/collection/sync.ts#CollectionSyncManager.reload`,
   ],
   histories: {
     arbitrary: sourceComparatorArbitrary,

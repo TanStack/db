@@ -16,11 +16,23 @@ import {
   reachedFacadeReadiness,
 } from './includes-facade-readiness-oracle.js'
 import {
+  driveFailedFacadeRetirement,
+  failedFacadeRetirementCases,
+  modelFailedFacadeRetirement,
+  reachedFailedFacadeRetirement,
+} from './includes-facade-retirement-after-failure-oracle.js'
+import {
   driveFailedGroupedPreparation,
   failedGroupedPreparationCases,
   modelFailedGroupedPreparation,
   reachedFailedGroupedPreparation,
 } from './includes-grouped-facade-preparation-failure-oracle.js'
+import {
+  driveReentrantRootOffer,
+  modelReentrantRootOffer,
+  reachedReentrantRootOffer,
+  reentrantRootOfferCases,
+} from './includes-reentrant-root-offer-oracle.js'
 import type { SyncAppliedReceipt, SyncConfig } from '../../src/types.js'
 import type { Observation, Verdict } from '../oracle-property.js'
 
@@ -34,12 +46,16 @@ import type { Observation, Verdict } from '../oracle-property.js'
  * not hold the publication. A private insertion that retracts before
  * publication no longer affects that facade. A child-only result can precede
  * an accepted root write. If that required facade fails to apply, the accepted
- * root crashes with the same cause and publishes no result. A facade's later
- * local mutation can crash it after its earlier write has already applied.
+ * root crashes with the same cause and publishes no result. An index can
+ * forward an already offered root commit during older child-only preparation.
+ * The accepted root keeps the older dependency. A facade's later local
+ * mutation can crash it after its earlier write has already applied.
  * An unrelated result can still publish because the earlier write succeeded.
  * A subsequent child-only result for a different facade can apply even when
  * an earlier standalone write or child-only group failed preparation. The
  * failed facade keeps its prior rows.
+ * An empty bucket can retire beside a failed nested facade. Its next route
+ * gets a fresh facade once that retirement has published.
  * A mutation that starts persisting during another facade's index update can
  * hold the same publication as a mutation that starts before the source
  * writes. Its optimistic change can publish while the source writes remain
@@ -283,8 +299,16 @@ export const facadeQueuePublicationCases = [
   ...lateFacadePreparations.map(({ scenario }) => scenario),
   ...groupedFacadeInstalls.map(({ scenario }) => scenario),
   ...failedGroupedPreparationCases,
+  ...failedFacadeRetirementCases,
   ...facadeReadinessPlans.map(({ scenario }) => scenario),
+  ...reentrantRootOfferCases,
 ] as const
+
+function reentrantRootOffer(
+  scenario: (typeof facadeQueuePublicationCases)[number],
+) {
+  return reentrantRootOfferCases.find((candidate) => candidate === scenario)
+}
 
 function failedGroupedPreparation(
   scenario: (typeof facadeQueuePublicationCases)[number],
@@ -292,6 +316,12 @@ function failedGroupedPreparation(
   return failedGroupedPreparationCases.find(
     (candidate) => candidate === scenario,
   )
+}
+
+function failedFacadeRetirement(
+  scenario: FacadeQueuePublicationHistory['scenario'],
+) {
+  return failedFacadeRetirementCases.find((candidate) => candidate === scenario)
 }
 
 export function facadeQueuePublicationArbitrary() {
@@ -479,8 +509,22 @@ export function modelFacadeQueuePublication({
   value,
   scenario,
 }: FacadeQueuePublicationHistory): Array<PublicationObservation> {
+  const reentrantOffer = reentrantRootOffer(scenario)
+  if (reentrantOffer)
+    return modelReentrantRootOffer({
+      keyOffset,
+      value,
+      scenario: reentrantOffer,
+    })
   const readiness = facadeReadiness(scenario)
   if (readiness) return modelFacadeReadiness({ keyOffset, value }, readiness)
+  const retirement = failedFacadeRetirement(scenario)
+  if (retirement)
+    return modelFailedFacadeRetirement({
+      keyOffset,
+      value,
+      scenario: retirement,
+    })
   const failedGroup = failedGroupedPreparation(scenario)
   if (failedGroup)
     return modelFailedGroupedPreparation({
@@ -1176,9 +1220,25 @@ export function reachedFacadeQueuePublication(
   history: FacadeQueuePublicationHistory,
   trace: ReadonlyArray<Observation>,
 ) {
+  const reentrantOffer = reentrantRootOffer(history.scenario)
+  if (reentrantOffer)
+    return reachedReentrantRootOffer(
+      { ...history, scenario: reentrantOffer },
+      trace,
+    )
+      ? [history.scenario]
+      : []
   const readiness = facadeReadiness(history.scenario)
   if (readiness)
     return reachedFacadeReadiness(history, readiness, trace)
+      ? [history.scenario]
+      : []
+  const retirement = failedFacadeRetirement(history.scenario)
+  if (retirement)
+    return reachedFailedFacadeRetirement(
+      { ...history, scenario: retirement },
+      trace,
+    )
       ? [history.scenario]
       : []
   const failedGroup = failedGroupedPreparation(history.scenario)
@@ -1400,9 +1460,21 @@ export async function driveFacadeQueuePublication(
   { keyOffset, value, scenario }: FacadeQueuePublicationHistory,
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
+  const reentrantOffer = reentrantRootOffer(scenario)
+  if (reentrantOffer)
+    return driveReentrantRootOffer(
+      { keyOffset, value, scenario: reentrantOffer },
+      observe,
+    )
   const readiness = facadeReadiness(scenario)
   if (readiness)
     return driveFacadeReadiness({ keyOffset, value }, readiness, observe)
+  const retirement = failedFacadeRetirement(scenario)
+  if (retirement)
+    return driveFailedFacadeRetirement(
+      { keyOffset, value, scenario: retirement },
+      observe,
+    )
   const failedGroup = failedGroupedPreparation(scenario)
   if (failedGroup)
     return driveFailedGroupedPreparation(

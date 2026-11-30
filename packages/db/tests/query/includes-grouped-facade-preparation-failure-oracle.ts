@@ -18,15 +18,22 @@ import type { Observation } from '../oracle-property.js'
  * prepare its index. It leaves the prior public snapshot, and the failing
  * facade crashes with the actual cause. An unrelated facade can publish its
  * own work when its queue permits it. A later accepted root result includes
- * the earlier child-only output and its failure. See ARCHITECTURE.md,
+ * the earlier child-only output and its failure. An immediate root offer
+ * can fail before returning a receipt, but a later accepted root whose
+ * output still needs the crashed facade must reject application with the
+ * same cause. See ARCHITECTURE.md,
  * Coherent publication and applied sync receipts.
  */
+const facadeCrashesBeforeRootAcceptance =
+  'an accepted root preserves the failure of a facade that crashed before acceptance'
+
 export const failedGroupedPreparationCases = [
   'an independent facade applies after grouped preparation fails',
   'an independent facade resumes after grouped preparation fails',
   'an accepted root depends on a failed child-only group',
   'an independent facade applies after held grouped preparation fails',
   'an independent facade applies after a second group touches the failed facade',
+  facadeCrashesBeforeRootAcceptance,
 ] as const
 
 type Scenario = (typeof failedGroupedPreparationCases)[number]
@@ -45,7 +52,9 @@ const firstHold = 'the original child-only group waits for its own facade'
 // and leave a third facade outside its causal scope. Expected row values come
 // from the authored source and the publication's own readiness and verdict.
 export function modelFailedGroupedPreparation({ value, scenario }: History) {
-  const depends = scenario === failedGroupedPreparationCases[2]
+  const failedBeforeAcceptance = scenario === facadeCrashesBeforeRootAcceptance
+  const depends =
+    failedBeforeAcceptance || scenario === failedGroupedPreparationCases[2]
   const held = scenario === failedGroupedPreparationCases[1] || depends
   return [
     ...(scenario === failedGroupedPreparationCases[3]
@@ -67,6 +76,12 @@ export function modelFailedGroupedPreparation({ value, scenario }: History) {
         error: 'original cause',
         rootStatus: 'ready',
         failedFacadeHasOriginalCause: true,
+        ...(failedBeforeAcceptance
+          ? {
+              rootOffer: 'original cause without a receipt',
+              rootValues: [0, 0, 0],
+            }
+          : {}),
         facadeValues: [0, 0, 0],
         valuesAtCrash: [[0, 0, 0]],
         events: [],
@@ -107,6 +122,12 @@ export function modelFailedGroupedPreparation({ value, scenario }: History) {
         acceptance: depends ? 'fulfilled' : 'missing',
         application: depends ? 'original cause' : 'missing',
         events: depends ? [] : [[2, value + 10]],
+        ...(failedBeforeAcceptance
+          ? {
+              rootValues: [0, 0, 0],
+              valuesAtRootCrash: [{ root: [0, 0, 0], facades: [0, 0, 0] }],
+            }
+          : {}),
         reenteredFailedPreparation: false,
         scheduledFailures: [],
       },
@@ -185,7 +206,10 @@ export async function driveFailedGroupedPreparation(
   const fault = new Error('required grouped facade preparation failed')
   const rejection = (error: unknown) =>
     error === fault ? 'original cause' : 'unexpected rejection'
+  const failedBeforeAcceptance = scenario === facadeCrashesBeforeRootAcceptance
   let track = false
+  let observeFirstRootOffer = false
+  let rootOffer = 'missing'
   let acceptance = 'missing'
   let application = 'missing'
   const readReceipt = (receipt: SyncAppliedReceipt) => {
@@ -208,9 +232,16 @@ export async function driveFailedGroupedPreparation(
         options.sync.sync({
           ...params,
           commit(signal) {
-            const receipt = params.commit(signal)
-            if (track) readReceipt(receipt)
-            return receipt
+            try {
+              const receipt = params.commit(signal)
+              if (observeFirstRootOffer) rootOffer = 'returned a receipt'
+              if (track) readReceipt(receipt)
+              return receipt
+            } catch (error) {
+              if (observeFirstRootOffer)
+                rootOffer = `${rejection(error)} without a receipt`
+              throw error
+            }
           },
         }),
     },
@@ -268,13 +299,19 @@ export async function driveFailedGroupedPreparation(
     const facades: Array<Collection<Row>> = parents.map(
       ({ id }) => root.get(id)!.children,
     )
+    const rootValues = () => parents.map(({ id }) => root.base.get(id)?.value)
     const facadeValues = () =>
       facades.map(
         (facade, index) => facade.base.get(children[index]!.id)?.value,
       )
     const events: Array<[number, number]> = []
     const valuesAtCrash: Array<ReturnType<typeof facadeValues>> = []
+    const valuesAtRootCrash: Array<{
+      root: ReturnType<typeof rootValues>
+      facades: ReturnType<typeof facadeValues>
+    }> = []
     const attempts: Array<number> = []
+    let indexThrew = false
     const rootSubscription = root.subscribeChanges(
       (changes) => {
         for (const { value: row } of changes) events.push([-1, row.value])
@@ -282,6 +319,16 @@ export async function driveFailedGroupedPreparation(
       { includeInitialState: false },
     )
     subscriptions.push(() => rootSubscription.unsubscribe())
+    if (failedBeforeAcceptance) {
+      subscriptions.push(
+        root.on('status:crashed', () => {
+          valuesAtRootCrash.push({
+            root: rootValues(),
+            facades: facadeValues(),
+          })
+        }),
+      )
+    }
     const stop = facades[1]!.on('status:crashed', () => {
       valuesAtCrash.push(facadeValues())
     })
@@ -299,7 +346,10 @@ export async function driveFailedGroupedPreparation(
         override update(id: string | number, previous: Row, next: Row) {
           if (next.value === value) {
             attempts.push(index)
-            if (index === 1) throw fault
+            if (index === 1 && (!failedBeforeAcceptance || !indexThrew)) {
+              indexThrew = true
+              throw fault
+            }
           }
           super.update(id, previous, next)
         }
@@ -312,7 +362,11 @@ export async function driveFailedGroupedPreparation(
       : undefined
     firstSettlement = first?.settlement
     recordScheduledFailures()
-    let groupError = await write(children.slice(0, 2), value)
+    const firstRows = children.slice(0, 2)
+    if (failedBeforeAcceptance) firstRows.push(parents[1]!)
+    observeFirstRootOffer = failedBeforeAcceptance
+    let groupError = await write(firstRows, value)
+    observeFirstRootOffer = false
     if (heldFirst) {
       observe(firstHold, {
         error: groupError,
@@ -329,14 +383,17 @@ export async function driveFailedGroupedPreparation(
       error: groupError,
       rootStatus: root.status,
       failedFacadeHasOriginalCause: facades[1]!.health.error?.cause === fault,
+      ...(failedBeforeAcceptance
+        ? { rootOffer, rootValues: rootValues() }
+        : {}),
       facadeValues: facadeValues(),
       valuesAtCrash,
       events: [...events],
     })
     const firstAttempts = [...attempts]
-    const sourceApplied = children
-      .slice(0, 2)
-      .every(({ id }) => source.base.get(id)?.value === value)
+    const sourceApplied = firstRows.every(
+      ({ id }) => source.base.get(id)?.value === value,
+    )
     const originalAttempts = attempts.length
     if (scenario === failedGroupedPreparationCases[4]) {
       const retryError = await write(children.slice(1), value + 5)
@@ -348,7 +405,8 @@ export async function driveFailedGroupedPreparation(
         reenteredFailedPreparation: attempts.length !== originalAttempts,
       })
     }
-    const depends = scenario === failedGroupedPreparationCases[2]
+    const depends =
+      failedBeforeAcceptance || scenario === failedGroupedPreparationCases[2]
     const target = depends ? parents[2]! : children[2]!
     const local = createTransaction({
       autoCommit: false,
@@ -387,6 +445,9 @@ export async function driveFailedGroupedPreparation(
       acceptance,
       application,
       events: [...events],
+      ...(failedBeforeAcceptance
+        ? { rootValues: rootValues(), valuesAtRootCrash }
+        : {}),
       reenteredFailedPreparation: attempts.length !== originalAttempts,
       scheduledFailures,
     })

@@ -1864,9 +1864,11 @@ registration metadata and `index:added` delivery. A source Collection
 can still register a custom index for its own sync writes.
 
 Until core accepts that transaction, its proposed root and facade deltas stay
-private and do not join any older accepted batch. If the offer is rejected
-before acceptance, retain its deltas ahead of newer graph output for the next
-successful flush.
+private and do not join any older accepted batch. If an offer can be retried
+after rejection before acceptance, retain its deltas ahead of newer graph
+output. A required facade that crashes during preparation cannot apply later
+in that run. A later dependent root application rejects with the original
+cause even when the earlier offer never reached acceptance.
 
 The live-query builder supplies a sync publication identity in
 `begin({ publication })`. A wrapping sync forwards that exact value with

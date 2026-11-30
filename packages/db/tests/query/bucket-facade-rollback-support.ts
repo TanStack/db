@@ -91,14 +91,18 @@ export function orderOf(rank: number, id: number): string {
 export function injectFailure(
   sync: FacadeSync,
   method: `commit` | `write` | `staged`,
+  throwUndefined = false,
 ): void {
+  const error = throwUndefined
+    ? undefined
+    : new Error(`injected facade write failure`)
   if (method === `staged`) {
     // The facade's writes are staged, then the commit throws before it
     // commits, so the sync transaction stays open with those writes.
     const commit = sync.commit
     sync.commit = () => {
       sync.commit = commit
-      throw new Error(`injected facade write failure`)
+      throw error
     }
     return
   }
@@ -107,14 +111,14 @@ export function injectFailure(
     sync.commit = () => {
       sync.commit = commit
       commit()
-      throw new Error(`injected facade write failure`)
+      throw error
     }
     return
   }
   const write = sync.write
   sync.write = () => {
     sync.write = write
-    throw new Error(`injected facade write failure`)
+    throw error
   }
 }
 

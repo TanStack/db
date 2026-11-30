@@ -40,11 +40,11 @@ import type {
  *    commit throws during a flush, or the root commit fails after `prepare()`,
  *    every facade returns to its rows, order and key mapping from before the
  *    flush, the facades the flush created leave the adapter, and no facade
- *    publishes an event or a layout revision. Every change pending at a failed
- *    flush, whether the facade write threw or the root commit failed, stays
- *    pending, so the next successful flush publishes it exactly once. The
- *    live-query builder keeps its pending root changes after a failed root
- *    commit; the facade rows those root rows refer to must survive with them.
+ *    publishes an event or a layout revision. A retryable flush keeps its
+ *    pending changes so the next successful flush publishes them exactly once.
+ *    An injected commit exception can throw an Error or undefined while its
+ *    facade remains ready. The live-query builder keeps its pending root
+ *    changes and their facade rows after a retryable root commit failure.
  *    A successful flush publishes, for each facade, an event for each row a
  *    pending operation touched, at most once per row, and no event for any
  *    other row. Replaying those events on the rows the facade showed before
@@ -161,6 +161,7 @@ import type {
  */
 
 const PROPERTY = `bucket-facade.rollback-history`
+const retryableUndefined = `retryable facade commit throws undefined`
 const IDS = [1, 2, 3, 4, 5, 6] as const
 
 /**
@@ -395,6 +396,7 @@ async function runHistory(
     }>
     outcome: Outcome
     throwPick: number
+    throwUndefined?: boolean
     local?: number
     shareId?: boolean
     changeShown?: `delete` | `update`
@@ -403,6 +405,7 @@ async function runHistory(
     cleanup?: number
     settleLocal?: boolean
   }>,
+  observeUndefinedFailure?: () => void,
 ): Promise<void> {
   const driver = new Driver()
   let published: Model = new Map()
@@ -546,6 +549,7 @@ async function runHistory(
         if (outcome === `throwNew` && newTargets.length === 0)
           outcome = `publish`
         if (outcome === `contradict` && !contradicted) outcome = `publish`
+        const throwsUndefined = outcome === `throw` && step.throwUndefined
         if (
           outcome === `throw` ||
           outcome === `throwWrite` ||
@@ -561,6 +565,7 @@ async function runHistory(
               : outcome === `throwWrite`
                 ? `write`
                 : `staged`,
+            throwsUndefined,
           )
         } else if (outcome === `throwNew`) {
           driver.failNewFacade(newTargets[step.throwPick % newTargets.length]!)
@@ -569,7 +574,18 @@ async function runHistory(
         driver.takeReads()
         driver.takeChanges()
         const created = driver.recordCreated()
-        if (outcome !== `publish` && outcome !== `rollback`) {
+        if (throwsUndefined) {
+          let failure: { cause: unknown } | undefined
+          try {
+            driver.adapter.flush()
+          } catch (cause) {
+            failure = { cause }
+            observeUndefinedFailure?.()
+          }
+          oracleAssertion(label, () =>
+            expect(failure, label).toStrictEqual({ cause: undefined }),
+          )
+        } else if (outcome !== `publish` && outcome !== `rollback`) {
           oracleAssertion(label, () =>
             expect(() => driver.adapter.flush(), label).toThrow(
               outcome === `contradict`
@@ -765,6 +781,9 @@ const choice = fc.record({
   v: fc.integer({ min: 0, max: 9 }),
   rank: fc.integer({ min: 0, max: 9 }),
 })
+const unmapOptionalBucket = (bucket: unknown): number =>
+  bucket === undefined ? -1 : typeof bucket === `number` ? bucket : NaN
+
 const step = fc.record({
   choices: fc.array(choice, { minLength: 1, maxLength: 6 }),
   outcome: fc.constantFrom<Outcome>(
@@ -778,15 +797,22 @@ const step = fc.record({
     `contradict`,
   ),
   throwPick: fc.nat(3),
+  throwUndefined: fc.boolean(),
   // About two steps in five add an optimistic row to a facade first.
   local: fc
     .integer({ min: -3, max: BUCKETS.length - 1 })
-    .map((bucket) => (bucket < 0 ? undefined : bucket)),
+    .map<number | undefined>(
+      (bucket) => (bucket < 0 ? undefined : bucket),
+      unmapOptionalBucket,
+    ),
   // About two steps in five hold a facade's sync commits behind a persisting
   // transaction during the flush.
   hold: fc
     .integer({ min: -3, max: BUCKETS.length - 1 })
-    .map((bucket) => (bucket < 0 ? undefined : bucket)),
+    .map<number | undefined>(
+      (bucket) => (bucket < 0 ? undefined : bucket),
+      unmapOptionalBucket,
+    ),
   // A hold stays open for this step and up to two more.
   holdFor: fc.integer({ min: 0, max: 2 }),
   // An optimistic row sometimes takes a graph id.
@@ -802,9 +828,15 @@ const step = fc.record({
   // About one step in eight cleans up a shown facade from outside.
   cleanup: fc
     .integer({ min: -28, max: BUCKETS.length - 1 })
-    .map((bucket) => (bucket < 0 ? undefined : bucket)),
+    .map<number | undefined>(
+      (bucket) => (bucket < 0 ? undefined : bucket),
+      unmapOptionalBucket,
+    ),
   // About one step in six first rolls back the open optimistic rows.
-  settleLocal: fc.integer({ min: 0, max: 5 }).map((n) => n === 0),
+  settleLocal: fc.integer({ min: 0, max: 5 }).map(
+    (n) => n === 0,
+    (settles) => (settles === true ? 0 : settles === false ? 1 : NaN),
+  ),
 })
 const history = fc.array(step, { minLength: 1, maxLength: 8 })
 // runHistory runs one generated or fixed history through the real adapter and
@@ -1636,7 +1668,7 @@ describe(`bucket facade rollback`, () => {
     law: {
       statement: `Failed facade flushes restore all written facades without unrelated row reads, events, or layout revisions; successful flushes publish pending changes once.`,
       authority: `ARCHITECTURE.md Coherent publication and the three facade laws stated above.`,
-      limits: `The unchanged one-edge, four-bucket, one-to-eight-step grammar; held spanning commits keep their existing row-only comparison.`,
+      limits: `One edge, four buckets and one to eight steps. Held spanning commits keep their row-only comparison. A retryable error after the underlying commit can be an Error object or undefined.`,
     },
     owns: [
       'src/query/live/bucket-facade-adapter.ts',
@@ -1646,15 +1678,43 @@ describe(`bucket facade rollback`, () => {
       arbitrary: history,
       runs: 150,
       fixedSeeds: [2081],
-      states: [],
-      constructed: [],
+      states: [retryableUndefined],
+      constructed: [
+        {
+          name: retryableUndefined,
+          enters: [retryableUndefined],
+          build: (steps) => {
+            const row = { ...steps[0]!.choices[0]!, kind: 0 }
+            const initial = { ...steps[0]!, local: undefined, hold: undefined }
+            return [
+              { ...initial, choices: [row, row], outcome: `publish` },
+              {
+                ...initial,
+                choices: [{ ...row, v: (row.v + 1) % 10 }],
+                outcome: `throw`,
+                throwUndefined: true,
+              },
+              {
+                ...initial,
+                choices: [{ ...row, id: (row.id + 1) % IDS.length }],
+                outcome: `publish`,
+              },
+              ...steps.slice(1, 6),
+            ]
+          },
+        },
+      ],
     },
     resolve: (steps) => ({ steps }),
     model: recordedAssertionJudgment,
     driver: (plan: { steps: Parameters<typeof runHistory>[0] }, observe) =>
       recordAssertionJudgment(PROPERTY, plan, observe, () =>
-        runHistory(plan.steps),
+        runHistory(plan.steps, () => observe(retryableUndefined, true)),
       ),
+    reached: (_steps, trace) =>
+      trace.some(({ checkpoint }) => checkpoint === retryableUndefined)
+        ? [retryableUndefined]
+        : [],
     check: forwardAssertionJudgment,
   })
 

@@ -9344,6 +9344,14 @@ fault leaves the prior bases visible at the facade's crash callback. Later
 writes to an independent facade apply on their own queue. A repeated group
 that still needs the failed facade and a genuinely accepted dependent root
 preserve the same cause without repeating preparation.
+The same owner also fails an immediate root-bearing offer before it can
+return a receipt. A later dependent offer accepts while root persistence
+holds application. At release it rejects with the failed facade's exact cause,
+and the root crash callback and settled reads retain every prior row. No
+successful root or facade change is delivered, and the failed draft is never
+prepared again. Node and Chromium compare the same checkpoints. Recording
+preparation failures only for child-only output lets the later receipt
+fulfill and fails the comparison in both hosts.
 
 The Includes owner also constructs a separately persisting facade. The
 held-root histories check application receipts and public reads across both
@@ -9357,6 +9365,10 @@ wrapped root offer can wait for acceptance while older facade output applies.
 A throwing predecessor index checks the original failure, the accepted root's
 applied receipt, and its prior exposed authoritative base at crash callbacks.
 Node and Chromium share the corresponding comparisons.
+The predecessor's index can also forward a buffered offer inside its
+comparison. The root accepts while persisting and later rejects application
+with the original cause. Exact root and facade rows and the absence of
+successful events distinguish a lost hold from a failed publication.
 After a held standalone facade write rejects, child-only histories touch
 either that facade or a healthy one. The healthy facade publishes its row
 and callback once its own queue permits application. The successful local
@@ -9372,6 +9384,11 @@ after fulfillment or terminal rejection, including after a second update
 needs the failed facade and rejects. A dependent result reports the original
 cause and delivers no changes. Node and Chromium compare the source commit
 result, retained facade rows and index, and callback-time public reads.
+Nested child-only histories retire an empty healthy facade beside a failed
+one. They compare the new facade's identity when the route returns after
+publication, and the retained identity when the route returns privately.
+The rollback owner also compares a retryable exception whose thrown value is
+`undefined`. The next flush must still publish the retained changes once.
 Two further generated histories recheck facade eligibility before the
 accepted root applies. One inserts a child privately behind a facade's
 persisting mutation and retracts the child before that mutation settles.
