@@ -512,7 +512,10 @@ export function modelFacadeQueuePublication({
           facadeReceipt,
           rootStatus: 'ready',
           rootReceipt,
-          publication: publication([0, firstValue, value + 2], ['second facade']),
+          publication: publication(
+            [0, firstValue, value + 2],
+            ['second facade'],
+          ),
         },
       },
     ]
@@ -958,10 +961,12 @@ export function reachedFacadeQueuePublication(
     ({ checkpoint }) => checkpoint === preparingSingleFacade,
   )
   if (isUnrelatedChildAfterStandaloneWrite(history.scenario)) {
-    const held = trace.find(({ checkpoint }) => checkpoint === standaloneWriteHeld)
-      ?.value as { localPersists?: boolean; sourceValue?: number } | undefined
-    const later = trace.find(({ checkpoint }) => checkpoint === unrelatedChildFinished)
-      ?.value as { sourceValue?: number } | undefined
+    const held = trace.find(
+      ({ checkpoint }) => checkpoint === standaloneWriteHeld,
+    )?.value as { localPersists?: boolean; sourceValue?: number } | undefined
+    const later = trace.find(
+      ({ checkpoint }) => checkpoint === unrelatedChildFinished,
+    )?.value as { sourceValue?: number } | undefined
     return singleFacadeIndexRan &&
       held?.localPersists &&
       held.sourceValue === history.value + 1 &&
