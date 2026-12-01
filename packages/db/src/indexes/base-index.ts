@@ -52,10 +52,22 @@ export const builtInIndexResolverNames = new WeakMap<object, string>()
  */
 export type IndexOperation = (typeof comparisonFunctions)[number]
 
+export const reversedRangeOperation = {
+  gt: `lt`,
+  gte: `lte`,
+  lt: `gt`,
+  lte: `gte`,
+} as const
+export type RangeOperation = keyof typeof reversedRangeOperation
+
 export interface IndexComparisonOptions {
   compareFn?: (a: any, b: any) => number
   compareOptions?: CompareOptions
 }
+
+/** Internal access to an exact bucket for synchronous index intersections. */
+export const readExactBucket = Symbol()
+export type KeyBucket<TKey> = Pick<Set<TKey>, `keys` | `has`>
 
 /** The read-side surface consumers use on a resolved (possibly reversed) index. */
 export type IndexReader<TKey extends string | number = string | number> = Pick<
@@ -69,6 +81,7 @@ export type IndexReader<TKey extends string | number = string | number> = Pick<
   | `supportsRangeOptimization`
   | `supportsOrderOptimization`
   | `canOptimizeRangeFor`
+  | typeof readExactBucket
 >
 
 export interface IndexInterface<
@@ -83,6 +96,7 @@ export interface IndexInterface<
 
   lookup: (operation: IndexOperation, value: any) => Set<TKey>
 
+  [readExactBucket]?: (value: unknown) => KeyBucket<TKey> | undefined
   equalityLookup: (value: any) => Set<TKey>
   inArrayLookup: (values: Array<any>) => Set<TKey>
 

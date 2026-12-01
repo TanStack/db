@@ -16,12 +16,17 @@ export function equalityKey(value: unknown): string | undefined {
     : undefined
 }
 
-export function readPath(row: Row, path: Array<string>): unknown {
+export function readPath(
+  row: Row,
+  path: Array<string>,
+  propagateError = false,
+): unknown {
   try {
     let value: unknown = row
     for (const segment of path) value = (value as Row | undefined)?.[segment]
     return value
-  } catch {
+  } catch (error) {
+    if (propagateError) throw error
     // The full predicate treats a throwing read as false.
     return undefined
   }
