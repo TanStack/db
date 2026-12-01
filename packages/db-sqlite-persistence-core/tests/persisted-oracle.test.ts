@@ -15,6 +15,7 @@ import {
 import {
   PersistedCollectionDurabilityError,
   persistedCollectionOptions,
+  resolvePersistedStorageTarget,
 } from '../src'
 import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
 import {
@@ -3407,6 +3408,181 @@ describe(`persistedCollectionOptions`, () => {
           ({ checkpoint }) =>
             checkpoint === `rowless metadata after startup notice`,
         )?.value,
+        expected,
+      ) ?? pass,
+  })
+
+  // The provider authorizes the startup snapshot and index requests for one
+  // claim. If that claim expires during the read, startup needs a new claim
+  // before it may use the snapshot or bootstrap indexes.
+  const startupClaimCuts = [
+    `claim stays live`,
+    `claim expires during the read`,
+  ] as const
+  type StartupClaim = { cut: (typeof startupClaimCuts)[number]; rank: number }
+  const startupClaimLaw = `startup only uses a live provider claim`
+
+  oracleProperty<StartupClaim, unknown>({
+    id: `persistence.startup-metadata-claim-admission`,
+    law: {
+      statement: `A managed startup uses the cursor from a live cache claim and performs its index work under that claim. If the read outlives its claim, startup uses the replacement cache before it enters the source.`,
+      authority: `The SQLite cache claim lifetime contract and the persisted resume snapshot contract.`,
+      limits: `One on-demand Collection, controlled clock, one held startup snapshot, and one named index.`,
+    },
+    owns: [
+      `src/persisted.ts#PersistedCollectionRuntime.loadStartupMetadataInternal`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        cut: fc.constantFrom(...startupClaimCuts),
+        rank: fc.integer({ min: 1, max: 100 }),
+      }),
+      fixedSeeds: [2_220_082],
+      runs: 8,
+      states: startupClaimCuts,
+      constructed: startupClaimCuts.map((cut) => ({
+        name: cut,
+        enters: [cut],
+        build: (history) => ({ ...history, cut }),
+      })),
+    },
+    model: ({ cut, rank }) => ({
+      result: `ready`,
+      cursor:
+        cut === `claim stays live` ? `original ${rank}` : `rotated ${rank}`,
+      expiredIndexRequest: false,
+    }),
+    driver: async ({ cut, rank }, observe) => {
+      let now = Date.now()
+      const original = {
+        storageCollectionId: `first-${rank}`,
+        claimId: `first-claim-${rank}`,
+        expiresAtMs: now + 90_000,
+      }
+      let claim = original
+      const adapter = createRecordingAdapter()
+      const readEntered = createEventGate()
+      const releaseRead = createEventGate()
+      const repeatedRead = createEventGate()
+      const releaseRepeatedRead = createEventGate()
+      let reads = 0
+      adapter.getCacheGenerationNow = () => now
+      adapter.claimCacheGeneration = () => Promise.resolve(claim)
+      adapter.releaseCacheGenerationClaim = () => Promise.resolve()
+      adapter.renewCacheGenerationClaim = () =>
+        Promise.resolve(now < claim.expiresAtMs ? claim.expiresAtMs : undefined)
+      adapter.rotateCacheGeneration = () => {
+        claim = {
+          storageCollectionId: `rotated-${rank}`,
+          claimId: `rotated-claim-${rank}`,
+          expiresAtMs: now + 90_000,
+        }
+        return Promise.resolve(claim)
+      }
+      const read = adapter.loadResumeSnapshot
+      adapter.loadResumeSnapshot = async (target, options) => {
+        if (++reads > 8) {
+          repeatedRead.resolve()
+          await releaseRepeatedRead.promise
+        }
+        const saved = await read(target, options)
+        const authority = resolvePersistedStorageTarget(
+          target,
+          options?.cacheGenerationClaimId,
+        )
+        if (reads === 1) {
+          readEntered.resolve()
+          await releaseRead.promise
+        }
+        return {
+          ...saved,
+          collectionMetadata: [
+            {
+              key: `cursor`,
+              value:
+                authority.claimId === original.claimId
+                  ? `original ${rank}`
+                  : `rotated ${rank}`,
+            },
+          ],
+        }
+      }
+      let expiredIndexRequest = false
+      const ensureIndex = adapter.ensureIndex
+      adapter.ensureIndex = (target, signature, spec, options) => {
+        const authority = resolvePersistedStorageTarget(
+          target,
+          options?.cacheGenerationClaimId,
+        )
+        if (
+          authority.claimId === original.claimId &&
+          now >= original.expiresAtMs
+        ) {
+          expiredIndexRequest = true
+          return Promise.reject(new Error(`Provider claim expired`))
+        }
+        return ensureIndex(target, signature, spec, options)
+      }
+      let cursor: unknown
+      const collection = createCollection(
+        persistedCollectionOptions<Todo, string>({
+          id: `startup-admission-${rank}`,
+          syncMode: `on-demand`,
+          getKey: (row) => row.id,
+          defaultIndexType: BasicIndex,
+          persistence: { adapter },
+          sync: {
+            sync: (source) => {
+              cursor = source.metadata?.collection.get(`cursor`)
+              source.markReady()
+            },
+          },
+        }),
+      )
+      collection.createIndex((row) => row.title, { name: `title` })
+      collection.startSyncImmediate()
+      const settled = Promise.race([
+        collection.stateWhenReady().then(
+          () => `ready` as const,
+          () => `failed` as const,
+        ),
+        repeatedRead.promise.then(() => `pending` as const),
+      ])
+      try {
+        const entered = await atPersistedOracleCheckpoint(
+          Promise.race([
+            readEntered.promise.then(() => true),
+            settled.then(() => false),
+          ]),
+          `managed startup read or settlement`,
+        )
+        if (entered) {
+          if (cut === `claim expires during the read`)
+            now = original.expiresAtMs + 1
+          releaseRead.resolve()
+          observe(`startup claim reached`, cut)
+        }
+        observe(`managed startup`, {
+          result: await settled,
+          cursor,
+          expiredIndexRequest,
+        })
+      } finally {
+        releaseRead.resolve()
+        const cleanup = collection.cleanup()
+        releaseRepeatedRead.resolve()
+        await cleanup
+      }
+    },
+    reached: (_, trace) =>
+      trace.flatMap(({ checkpoint, value }) =>
+        checkpoint === `startup claim reached` ? [value as string] : [],
+      ),
+    check: (_, trace, expected) =>
+      differs(
+        `managed startup`,
+        startupClaimLaw,
+        trace.find(({ checkpoint }) => checkpoint === `managed startup`)?.value,
         expected,
       ) ?? pass,
   })

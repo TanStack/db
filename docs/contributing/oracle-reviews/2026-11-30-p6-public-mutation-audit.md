@@ -867,3 +867,17 @@ times each. The oracle rejects treating a 128-key targeted notice as a
 full reload (M3211 in the earlier inventory, M3204 in the current one).
 The targeted and reset-recovery suites passed 45 checks at seed 2220047.
 Five anchors remain open from the original inventory.
+
+### A managed startup read outlives its claim
+
+A managed provider can return a cursor after its read's claim expires.
+The Collection must use the replacement cache before entering the source.
+The provider must also receive no index request under the expired claim.
+That boundary matters even if later recovery would give the source the
+right cursor.
+
+The fixed and random campaigns construct the live and expired cuts five
+times each. At seed 2220047 all three startup properties passed 33 tests.
+The claim property rejected five variants of the startup renewal check,
+including skipping renewal and treating a failed renewal as admission.
+The startup inventory now has 19 open anchors.

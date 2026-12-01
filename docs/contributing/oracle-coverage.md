@@ -5956,6 +5956,9 @@ entry. The real Chromium OPFS FIFO receiver still checks scheduled startup.
 The on-demand startup stream property delivers a delayed notice after
 metadata-only startup. The source keeps the cleared metadata absent. The
 neighboring history applies a new notice at the next stream position.
+The managed startup property expires a claim during a held metadata
+snapshot. It checks the source's cursor and the claim used to request
+the startup index. A live-claim control uses the original cursor.
 
 The eager reset recovery property starts scoped recovery from a Collection
 change callback or after the reset read. It observes whether the source
