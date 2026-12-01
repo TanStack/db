@@ -126,3 +126,25 @@ This record does not claim a general audit of failure-label precision. A
 two-cut reduction experiment belongs with
 `packages/db/tests/oracle-assertion-adapter.ts` and the pinned oracle framework;
 the prospective investigation is separate from the confirmed cleanup gap.
+
+## Replay registration follow-up
+
+The first PR head, `53ff1a41e95a4872300c5e9312a6379789d881b3`, omitted the new
+property from `oracle-replay-manifest.ts`. CI correctly rejected that head:
+`names an owner for every registered property` reported
+`electric.retry-renewed-hold` as ownerless. The same focused check reproduced
+the failure locally before this follow-up.
+
+The existing manifest contract requires every registered property to name its
+actual replay owner. Adding the suffix to the existing Electric owner group
+supplies that route and its random-campaign selector. It changes no model,
+history, observation, run budget, or production code. The exhaustive manifest
+comparison rejects removal of the entry, as the original RED demonstrates.
+
+Guarded replays with seed `42731`, path `0`, and each of
+`random seed: generated` and `random seed: renewed optimistic hold:full-log`
+pass. Both report the Electric oracle file as owner and a completed one-run
+witness with `executions: 1`.
+
+The complete `oracle-replay.test.ts` suite passes all 125 tests after this
+registration. Targeted ESLint, oracle lint, formatting, and diff checks pass.
