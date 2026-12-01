@@ -415,6 +415,7 @@ const staticOracleProperties = [
   `electric.queued-presence-order`,
   `electric.resume-metadata-merge`,
   `electric.retry-decision`,
+  `electric.retry-renewed-hold`,
   `electric.subset-request-row-validity`,
   `electric.synthetic-batch-partition`,
   `electric.valid-batch-partition`,

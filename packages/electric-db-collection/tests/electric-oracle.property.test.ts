@@ -16,7 +16,12 @@ import {
 import { queryCollectionOptions } from '../../query-db-collection/src/query'
 import { electricCollectionOptions } from '../src/electric'
 import { oracleReplayRequested } from '../../db/tests/oracle-config'
-import { oracleProperty } from '../../db/tests/oracle-property'
+import { oracleProperty, violation } from '../../db/tests/oracle-property'
+import {
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
 import {
   checkMutationConfirmation,
   mutationConfirmationHistories,
@@ -37,6 +42,7 @@ import {
 } from './electric-property-oracle'
 import {
   atCheckpoint,
+  ignorePreloadWarning,
   startUnmetWaits,
   withElectricCleanup,
 } from './electric-oracle-lifecycle'
@@ -3690,6 +3696,10 @@ describe(`Electric adapter laws`, () => {
    * truncate at once, with every commit before it, so it is never held. A
    * progressive history starts with a must-refetch, so its first up-to-date
    * commits a truncate and applies while a transaction persists.
+   * Each hold starts a distinct optimistic transaction. Releasing an earlier
+   * transaction cannot settle a later one. Constructed histories guarantee a
+   * new hold after one to three releases in every source mode, then compare the
+   * snapshot before and after that hold settles.
    *
    * The independent model keeps six facts: whether the first up-to-date was
    * delivered, whether its rows are visible, whether a transaction holds
@@ -3799,9 +3809,10 @@ describe(`Electric adapter laws`, () => {
   const retryHistoriesByState = new Map(
     retryStates.map((state) => [state, new Set<number>()]),
   )
+  let checkedRetryDecisions = false
   // Only the retry-decision campaigns owe this reach.
   afterAll(() => {
-    if (retryHistoryRun === 0) return
+    if (!checkedRetryDecisions) return
     if (!oracleReplayRequested())
       expect(
         [...retryHistoriesByState].filter(
@@ -3848,6 +3859,7 @@ describe(`Electric adapter laws`, () => {
   async function runRetryHistory(
     history: RetryHistory,
     id: string,
+    recordState?: (state: string) => void,
   ): Promise<void> {
     // A reset resume marker selects the full log for an on-demand source;
     // without it the source reads the changes-only log.
@@ -3958,8 +3970,9 @@ describe(`Electric adapter laws`, () => {
           : undefined,
     })
     const decisions: Array<Promise<unknown>> = []
-    const persistence = createDeferred<void>()
+    let persistence: ReturnType<typeof createDeferred<void>> | undefined
     let transaction: ReturnType<typeof createTransaction> | undefined
+    let holds = 0
 
     await withElectricCleanup(async () => {
       if (history.wait === `progressive`) {
@@ -4021,9 +4034,14 @@ describe(`Electric adapter laws`, () => {
           case `abort`:
             controller.abort()
             break
-          case `hold`:
+          case `hold`: {
+            holds++
+            // Each optimistic transaction owns its persistence completion.
+            // A prior release must not turn the next hold into a settled wait.
+            const held = createDeferred<void>()
+            persistence = held
             transaction = createTransaction({
-              mutationFn: () => persistence.promise,
+              mutationFn: () => held.promise,
             })
             transaction.mutate(() =>
               trace.collection.insert({
@@ -4033,8 +4051,9 @@ describe(`Electric adapter laws`, () => {
               }),
             )
             break
+          }
           case `release`:
-            persistence.resolve()
+            persistence!.resolve()
             await transaction!.when(`settled`)
             break
           case `hold-acceptance`:
@@ -4062,9 +4081,16 @@ describe(`Electric adapter laws`, () => {
           observe(),
           `after ${JSON.stringify(history.steps.slice(0, index + 1))}`,
         ).toEqual(expectedRetryObservation(model, false))
+        if (
+          step.kind === `up-to-date` &&
+          holds > 1 &&
+          transaction?.state === `persisting`
+        ) {
+          recordState?.(`renewed optimistic hold:${history.wait}`)
+        }
       }
       await trace.collection.cleanup()
-      persistence.resolve()
+      persistence?.resolve()
       heldAcceptance.resolve()
       void heldAcceptance.promise.catch(() => undefined)
       // A decision still pending at cleanup cannot change the stopped run.
@@ -4074,16 +4100,27 @@ describe(`Electric adapter laws`, () => {
       expect(observe(), `after cleanup`).toEqual(
         expectedRetryObservation(model, true),
       )
-    }, [() => persistence.resolve(), () => trace.collection.cleanup()])
+    }, [() => persistence?.resolve(), () => trace.collection.cleanup()])
   }
 
   let retryHistoryRun = 0
-  const checkRetryHistory = async (history: RetryHistory) => {
+  const checkRetryHistory = async (
+    history: RetryHistory,
+    recordState?: (state: string) => void,
+  ) => {
+    // The focused hold property supplies its own reach recorder. It does not
+    // owe the original retry campaign's give-up and abort census.
+    if (recordState === undefined) checkedRetryDecisions = true
     const consoleError = vi.spyOn(console, `error`).mockImplementation(() => {})
-    const consoleWarn = vi.spyOn(console, `warn`).mockImplementation(() => {})
+    const warn = ignorePreloadWarning(console.warn)
+    const consoleWarn = vi.spyOn(console, `warn`).mockImplementation(warn)
     try {
       resetElectricOracleMocks()
-      await runRetryHistory(history, `retry-decision-${++retryHistoryRun}`)
+      await runRetryHistory(
+        history,
+        `retry-decision-${++retryHistoryRun}`,
+        recordState,
+      )
     } finally {
       consoleError.mockRestore()
       consoleWarn.mockRestore()
@@ -4330,6 +4367,20 @@ describe(`Electric adapter laws`, () => {
         ],
       },
     ]),
+    // A prior release must not settle the next optimistic hold.
+    [
+      {
+        wait: `full-log`,
+        hasOnError: false,
+        steps: [
+          { kind: `demand` },
+          { kind: `hold` },
+          { kind: `release` },
+          { kind: `hold` },
+          { kind: `up-to-date` },
+        ],
+      },
+    ],
   ] satisfies Array<[RetryHistory]> as Array<[RetryHistory]>
   // The former fast-check examples include authored retry schedules outside
   // the mapped arbitrary's shrink domain. Keep the same shared comparison and
@@ -4383,6 +4434,101 @@ describe(`Electric adapter laws`, () => {
       fixedSeeds: [42_731],
     },
     check: checkExistingElectricComparison,
+  })
+
+  // A structural input grammar keeps every repeated hold shrinkable without
+  // changing the original retry campaign's generator or replay coordinates.
+  type RetryHoldHistory = {
+    wait: RetryWait
+    releasedHolds: number
+  }
+  const retryHoldModes = [
+    `full-log`,
+    `progressive`,
+    `eager`,
+    `changes-only`,
+  ] as const
+  const retryHoldState = (wait: RetryWait) => `renewed optimistic hold:${wait}`
+  oracleProperty<
+    RetryHoldHistory,
+    ReturnType<typeof recordedAssertionJudgment>,
+    { history: RetryHistory }
+  >({
+    model: recordedAssertionJudgment,
+    id: `electric.retry-renewed-hold`,
+    law: {
+      statement: `Releasing an optimistic transaction does not settle a later transaction; snapshot visibility and subset settlement follow the current hold.`,
+      authority: `The accepted sync transaction and applied settlement contracts in docs/contributing/glossary.md, and this file's retry-decision model.`,
+      limits: `One to three released optimistic holds before a new hold and the first snapshot, in all four controlled ShapeStream source modes; no real-provider or native-persistence claim.`,
+    },
+    owns: [`src/electric.ts#electricCollectionOptions`],
+    histories: {
+      arbitrary: fc.record({
+        wait: fc.constantFrom(...retryHoldModes),
+        releasedHolds: fc.integer({ min: 1, max: 3 }),
+      }),
+      runs: 30,
+      fixedSeeds: [42_731],
+      states: retryHoldModes.map(retryHoldState),
+      constructed: retryHoldModes.map((wait) => ({
+        name: retryHoldState(wait),
+        enters: [retryHoldState(wait)],
+        build: (generated) => ({ ...generated, wait }),
+      })),
+    },
+    resolve: ({ wait, releasedHolds }) => ({
+      history: {
+        wait,
+        hasOnError: false,
+        steps: [
+          ...([`full-log`, `progressive`].includes(wait)
+            ? [{ kind: `demand` as const }]
+            : []),
+          ...Array.from({ length: releasedHolds }).flatMap(
+            (): Array<RetryStep> => [{ kind: `hold` }, { kind: `release` }],
+          ),
+          { kind: `hold` },
+          { kind: `up-to-date` },
+          { kind: `release` },
+        ],
+      },
+    }),
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `electric.retry-renewed-hold`,
+        plan,
+        observe,
+        () =>
+          oracleAssertion(`electric.retry-renewed-hold`, () =>
+            checkRetryHistory(plan.history, (state) => observe(`reach`, state)),
+          ),
+      ),
+    // Every generated input owes this reach, including fresh constructions.
+    // Preserve a product mismatch before checking for a missing state.
+    check: (plan, trace, judgment) => {
+      if (judgment.kind !== `pass`) return judgment
+      const required = retryHoldState(plan.history.wait)
+      return trace.some(
+        ({ checkpoint, value }) => checkpoint === `reach` && value === required,
+      )
+        ? judgment
+        : violation(
+            `constructed states`,
+            `missing ${required}`,
+            `constructed reach`,
+          )
+    },
+    calibrations: retryHoldModes.map((wait) => ({
+      name: `omits ${retryHoldState(wait)}`,
+      history: { constructed: retryHoldState(wait) },
+      law: `constructed reach`,
+      corrupt: (trace) =>
+        trace.filter(
+          ({ checkpoint, value }) =>
+            checkpoint !== `reach` || value !== retryHoldState(wait),
+        ),
+    })),
+    timeout: 60_000,
   })
 
   // The authored witnesses keep their own collection ids, and the second
