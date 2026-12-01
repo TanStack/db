@@ -557,3 +557,30 @@ witnesses passed in addition to the 31 earlier Chromium tests.
 Chromium OPFS witnesses exercise the receiving path and its scheduling.
 The check makes no claim about elapsed time or work inside third-party
 providers.
+
+## Follow-up after the first push
+
+- Reconciliation with equal durable rows preserves live rowless metadata and
+  emits no row batch. A separate cleanup history holds collection metadata
+  or the first of two subset reads. Once the old callback returns, it starts
+  no further reads, and the replacement run loads its own row.
+- Filtered validation reads a full snapshot only when a previously accepted
+  row needs validation outside the active filter. An active filter covering
+  every accepted row needs only its subset rows and a stream position.
+- Replay of a complete deletion clears the triggering key's metadata even
+  if the row was never present and a previous notice already supplied
+  metadata. The native later-write histories independently reject ignoring
+  newer sets and clears or dropping replay-confirmed metadata on an insert.
+- A targeted notice with no order for a delete and a creation uses the
+  durable row. An equal payload for a cached row also reads the durable row
+  when a later write has changed it.
+- A repeated notice after failed replay and storage fallback starts no new
+  pull. The checkpoint counts coordinator requests and failure diagnostics.
+
+At seed 2220047, a 74-candidate run kept all 56 previous focused kills and
+rejected another 14. Four candidates in that selection remain open.
+The five targeted notice routing mutants failed in a separate run with
+the new notice histories, and a final run also rejected dropping the
+fallback watermark. The combined reports close 20 of the 112 earlier
+results and leave 92 unresolved. All 1,045 tests in the four affected
+SQLite suites passed.

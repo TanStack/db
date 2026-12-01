@@ -754,7 +754,10 @@ oracleProperty({
 
 const reconciliationCuts = [
   `cleanup during row comparison`,
+  `cleanup while reading collection metadata`,
+  `cleanup while reading the first subset`,
   `ordinary comparison`,
+  `unchanged rows with rowless metadata`,
   `provider failure in the current run`,
   `provider failure after cleanup`,
   `provider failure during cache rotation`,
@@ -764,13 +767,15 @@ type ReconciliationHistory = {
   value: number
 }
 const reconciliationLaw = `only the current provider read can fail the Collection`
+const reconciliationPublicationLaw = `an unchanged reconciliation preserves live metadata without publishing a new row batch`
+const reconciliationAdmissionLaw = `retirement stops the old reconciliation from starting another provider read`
 
 oracleProperty({
   id: `persistence.reconciliation-scope-cleanup-settlement`,
   law: {
-    statement: `A reconciliation read failure for a live run and claim crashes the Collection. Cleanup or cache rotation can retire the read before it fails. Its provider scope then settles successfully and the current source serves its own rows.`,
-    authority: `Project glossary, crash, cleanup, sync run, and persisted cache claim. PersistenceAdapter.runInHydrationScope exposes the supplied hydration callback's settlement to the provider.`,
-    limits: `A controlled eager receiver, or a managed on-demand receiver for cache rotation. A reconciliation notice reaches the provider read. The provider can fail that read or request cleanup in a row comparison.`,
+    statement: `A reconciliation read failure for a live run and claim crashes the Collection. Cleanup or cache rotation can retire the read. Its provider scope then settles successfully, starts no further reads, and the current source serves its own rows. An unchanged reconciliation publishes no row batch and preserves rowless metadata.`,
+    authority: `Project glossary, reconciliation reload, crash, cleanup, sync run, and persisted cache claim. Sync metadata session decision D16. PersistenceAdapter.runInHydrationScope exposes the supplied hydration callback's settlement to the provider.`,
+    limits: `A controlled receiver with eager or on-demand demand. Cache rotation uses a managed claim. Cleanup may retire the read during collection metadata, the first of two retained subsets, or row comparison. The unchanged case observes the Collection subscription and its source getter.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.replaceCollectionSnapshot`,
@@ -800,10 +805,20 @@ oracleProperty({
       cut === `provider failure during cache rotation`
         ? `fulfilled`
         : undefined,
+    publication:
+      cut === `unchanged rows with rowless metadata`
+        ? { changedKeys: [], rowlessMetadata: { live: value } }
+        : undefined,
+    retiredSubsetReads:
+      cut === `cleanup while reading collection metadata` ||
+      cut === `cleanup while reading the first subset`
+        ? 0
+        : undefined,
     rows: [
       cut === `ordinary comparison`
         ? { id: `old`, title: `Peer ${value}` }
-        : cut === `provider failure in the current run`
+        : cut === `provider failure in the current run` ||
+            cut === `unchanged rows with rowless metadata`
           ? { id: `old`, title: `Old ${value}` }
           : { id: `fresh`, title: `Fresh ${value}` },
     ],
@@ -820,6 +835,11 @@ oracleProperty({
     const finishRead = createEventGate()
     const settled = createEventGate()
     const rotates = cut === `provider failure during cache rotation`
+    const retiresDuringMetadata =
+      cut === `cleanup while reading collection metadata`
+    const retiresDuringSubset = cut === `cleanup while reading the first subset`
+    const retiresDuringRead = retiresDuringMetadata || retiresDuringSubset
+    const unchanged = cut === `unchanged rows with rowless metadata`
     const fails =
       rotates ||
       cut === `provider failure in the current run` ||
@@ -827,6 +847,10 @@ oracleProperty({
     const fresh = { id: `fresh`, title: `Fresh ${value}` }
     let settlement: string | undefined
     let cleanup: Promise<void> | undefined
+    let unsubscribe: (() => void) | undefined
+    const changedKeys: Array<string> = []
+    let retiredSubsetReads = 0
+    let retired = false
     let source!: TodoSyncParams
     adapter.runInHydrationScope = async (task) => {
       if (!noticeContext.getStore()) return task(adapter)
@@ -841,13 +865,13 @@ oracleProperty({
         settled.resolve()
       }
     }
-    if (fails) {
-      const blockProviderRead = async () => {
-        if (!noticeContext.getStore()) return
-        readStarted.resolve()
-        await finishRead.promise
-        throw new Error(`durable reconciliation read failed`)
-      }
+    const blockProviderRead = async () => {
+      if (!noticeContext.getStore()) return
+      readStarted.resolve()
+      await finishRead.promise
+      if (fails) throw new Error(`durable reconciliation read failed`)
+    }
+    if (fails || retiresDuringMetadata) {
       const loadResumeSnapshot = adapter.loadResumeSnapshot.bind(adapter)
       adapter.loadResumeSnapshot = async (...args) => {
         await blockProviderRead()
@@ -858,6 +882,16 @@ oracleProperty({
       adapter.loadCollectionMetadata = async (...args) => {
         await blockProviderRead()
         return loadCollectionMetadata(...args)
+      }
+    }
+    if (retiresDuringRead) {
+      const readSubset = adapter.loadSubset
+      adapter.loadSubset = async (...args) => {
+        if (noticeContext.getStore()) {
+          if (retired) retiredSubsetReads++
+          else if (retiresDuringSubset) await blockProviderRead()
+        }
+        return readSubset(...args)
       }
     }
     if (rotates) {
@@ -876,7 +910,7 @@ oracleProperty({
     const collection = createCollection(
       persistedCollectionOptions<Todo, string>({
         id: collectionId,
-        syncMode: rotates ? `on-demand` : `eager`,
+        syncMode: rotates || retiresDuringSubset ? `on-demand` : `eager`,
         getKey: (row) => row.id,
         sync: {
           sync: (controls) => {
@@ -893,14 +927,27 @@ oracleProperty({
       }),
     )
     try {
-      if (rotates) {
+      if (rotates || retiresDuringSubset) {
         collection.startSyncImmediate()
         await atPersistedOracleCheckpoint(sourceStarted.promise, `source ready`)
+        if (retiresDuringSubset) {
+          await collection._sync.loadSubset({ limit: 1 })
+          await collection._sync.loadSubset({ limit: 2 })
+        }
       } else {
         await collection.preload()
         if (!collection.has(`old`)) throw new Error(`Old row was not preloaded`)
       }
-      if (!fails) {
+      if (unchanged) {
+        source.begin()
+        source.metadata?.row.set(`rowless`, { live: value })
+        await whenSyncAccepted(source.commit())
+        const subscription = collection.subscribeChanges((changes) => {
+          changedKeys.push(...changes.map(({ key }) => key))
+        })
+        unsubscribe = () => subscription.unsubscribe()
+      }
+      if (!fails && !unchanged && !retiresDuringRead) {
         adapter.rows.set(`old`, {
           id: `old`,
           get title() {
@@ -926,12 +973,15 @@ oracleProperty({
         ),
       )
       let rotating: Promise<string> | undefined
-      if (fails) {
+      if (fails || retiresDuringRead) {
         await atPersistedOracleCheckpoint(
           readStarted.promise,
           `provider read entered`,
         )
-        if (cut === `provider failure after cleanup`) await collection.cleanup()
+        if (cut === `provider failure after cleanup` || retiresDuringRead) {
+          await collection.cleanup()
+          retired = true
+        }
         if (rotates) {
           rotating = source.metadata!.persistence!.startScopedRecovery!().then(
             () => `fulfilled`,
@@ -965,11 +1015,23 @@ oracleProperty({
       }
       if (
         cut === `cleanup during row comparison` ||
-        cut === `provider failure after cleanup`
+        cut === `provider failure after cleanup` ||
+        retiresDuringRead
       ) {
         adapter.rows.clear()
         adapter.rows.set(fresh.id, fresh)
-        await atPersistedOracleCheckpoint(collection.preload(), `fresh preload`)
+        if (retiresDuringSubset) {
+          collection.startSyncImmediate()
+          await atPersistedOracleCheckpoint(
+            Promise.resolve(collection._sync.loadSubset({})),
+            `fresh subset`,
+          )
+        } else {
+          await atPersistedOracleCheckpoint(
+            collection.preload(),
+            `fresh preload`,
+          )
+        }
       }
       // The notice continuation can report a current failure after the
       // provider has observed its scope settle.
@@ -983,19 +1045,48 @@ oracleProperty({
           title,
         })),
       })
+      if (unchanged)
+        observe(`reconciliation publication`, {
+          changedKeys,
+          rowlessMetadata: source.metadata?.row.get(`rowless`),
+        })
+      if (retiresDuringRead)
+        observe(`subset reads after retirement`, retiredSubsetReads)
       observe(`reached`, cut)
     } finally {
+      unsubscribe?.()
       finishRead.resolve()
       await collection.cleanup()
     }
   },
   check: (_plan, trace, expected) =>
     differs(
+      `reconciliation publication`,
+      reconciliationPublicationLaw,
+      trace.find((entry) => entry.checkpoint === `reconciliation publication`)
+        ?.value,
+      expected.publication,
+    ) ??
+    differs(
+      `subset reads after retirement`,
+      reconciliationAdmissionLaw,
+      trace.find(
+        (entry) => entry.checkpoint === `subset reads after retirement`,
+      )?.value,
+      expected.retiredSubsetReads,
+    ) ??
+    differs(
       `scope settlement`,
       reconciliationLaw,
       trace.find((entry) => entry.checkpoint === `scope settlement`)?.value,
-      expected,
-    ) ?? pass,
+      {
+        settlement: expected.settlement,
+        status: expected.status,
+        recovery: expected.recovery,
+        rows: expected.rows,
+      },
+    ) ??
+    pass,
   reached: (_history, trace) =>
     trace.flatMap(({ checkpoint, value }) =>
       checkpoint === `reached` ? [value as string] : [],

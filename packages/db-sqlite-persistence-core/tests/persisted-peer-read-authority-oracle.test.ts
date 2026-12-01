@@ -462,6 +462,8 @@ oracleProperty<number, unknown>({
 const peerReplayRoutes = [
   `full notice`,
   `targeted notice with a reservation`,
+  `targeted delete followed by creation`,
+  `targeted equal hint before a later durable row`,
   `gap arrives during a reservation`,
   `provider has no replay`,
   `provider rejects replay`,
@@ -486,9 +488,12 @@ const peerReplayRow = (value: number): Todo => ({
   title: `peer ${value}`,
 })
 const peerReadIsContiguous = (route: PeerReplay[`route`]) =>
-  route === `full notice` || route === `targeted notice with a reservation`
+  route === `full notice` ||
+  route === `targeted notice with a reservation` ||
+  route === `targeted delete followed by creation` ||
+  route === `targeted equal hint before a later durable row`
 const peerPullCount = (route: PeerReplay[`route`]) =>
-  route === `full notice` || route === `provider has no replay` ? 0 : 1
+  peerReadIsContiguous(route) || route === `provider has no replay` ? 0 : 1
 const peerOwesLiveNotice = (route: PeerReplay[`route`]) =>
   route === `provider has no replay` ||
   route === `provider rejects replay` ||
@@ -506,9 +511,9 @@ oracleProperty<
 >({
   id: `persistence.peer-replay-publishes-row-outcome`,
   law: {
-    statement: `After a notice or a gap reply drains, the receiving Collection shows the changed peer row or its deletion. A targeted read that enters after a source reservation waits before publishing. If the reservation is already open when a gap arrives, the receiver waits before requesting replay. When replay cannot cover a live notice, the receiver restores durable rows and still applies the notice's named metadata. A failed request is reported. After detailed replay covers a gap, the next contiguous notice needs no replay.`,
+    statement: `After a notice or a gap reply drains, the receiving Collection shows the changed peer row or its deletion. A targeted read that enters after a source reservation waits before publishing. If the reservation is already open when a gap arrives, the receiver waits before requesting replay. When replay cannot cover a live notice, the receiver restores durable rows and still applies the notice's named metadata. A failed request is reported. An already applied notice does not start another replay, and the next contiguous notice after detailed replay needs no new replay.`,
     authority: `Sync metadata session decisions D11 and D15, and the persisted-read reservation law under RFC #1659.`,
-    limits: `One eager Collection, controlled coordinator and storage, one cached row. The full and targeted notices are contiguous; the keys-only and detailed replies recover a two-position gap.`,
+    limits: `One eager Collection, controlled coordinator and storage, at most one cached row. The full and targeted notices are contiguous; the keys-only and detailed replies recover a two-position gap. A targeted notice can list a delete and a creation without their order, or an equal value whose durable row has since changed.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`,
@@ -547,8 +552,10 @@ oracleProperty<
     noticeMetadata: peerOwesLiveNotice(route) ? { value } : undefined,
   }),
   driver: async ({ route, value }, observe) => {
+    const createsAfterDelete = route === `targeted delete followed by creation`
+    const equalHint = route === `targeted equal hint before a later durable row`
     const initial = peerReplayRow(0)
-    const adapter = createRecordingAdapter([initial])
+    const adapter = createRecordingAdapter(createsAfterDelete ? [] : [initial])
     const coordinator = createCoordinatorHarness()
     const full = route === `full notice`
     const reserved = route === `targeted notice with a reservation`
@@ -558,9 +565,9 @@ oracleProperty<
     const hasLiveMetadata = peerOwesLiveNotice(route)
     if (route === `provider has no replay`) delete coordinator.pullSince
     if (route === `provider rejects replay`) {
-      coordinator.pullSince = async () => {
+      coordinator.pullSince = () => {
         coordinator.pullSinceCalls++
-        throw new Error(`peer replay unavailable`)
+        return Promise.reject(new Error(`peer replay unavailable`))
       }
     }
     let version = 0
@@ -568,8 +575,8 @@ oracleProperty<
     adapter.loadResumeSnapshot = async (...args) => ({
       ...(await resume(...args)),
       latestTerm: 1,
-      latestSeq: version,
-      latestRowVersion: version,
+      latestSeq: version > 0 && equalHint ? version + 1 : version,
+      latestRowVersion: version > 0 && equalHint ? version + 1 : version,
     })
     let source!: TodoSyncParams
     const collection = createCollection(
@@ -588,8 +595,8 @@ oracleProperty<
     const warn = vi.spyOn(console, `warn`).mockImplementation(() => {})
     try {
       await collection.preload()
-      if (!collection.base.has(initial.id))
-        throw new Error(`the peer recovery fixture has no cached row`)
+      if (collection.base.has(initial.id) === createsAfterDelete)
+        throw new Error(`the peer recovery fixture has the wrong initial row`)
       const updated = peerReplayRow(value)
       if (deletion) adapter.rows.delete(initial.id)
       else adapter.rows.set(updated.id, updated)
@@ -608,8 +615,10 @@ oracleProperty<
         }
       }
       version = peerReadIsContiguous(route) ? 1 : 2
-      const changedRows = deletion ? [] : [{ key: updated.id, value: updated }]
-      const deletedKeys = deletion ? [initial.id] : []
+      const changedRows = deletion
+        ? []
+        : [{ key: updated.id, value: equalHint ? initial : updated }]
+      const deletedKeys = deletion || createsAfterDelete ? [initial.id] : []
       if (!peerReadIsContiguous(route)) {
         const certified =
           route === `reply certifies an earlier prefix` ? version - 1 : version
@@ -652,27 +661,29 @@ oracleProperty<
         source.begin()
         source.metadata!.persistence!.reserveCommitTurn()
       }
-      coordinator.emit(
-        {
-          type: `tx:committed`,
-          term: 1,
-          seq: version,
-          latestRowVersion: version,
-          txId: `peer-edit`,
-          ...(full
-            ? { requiresFullReload: true }
-            : {
-                requiresFullReload: false,
-                changedRows,
-                deletedKeys,
-                rowMetadataMutations: hasLiveMetadata
-                  ? [{ type: `set`, key: `ghost`, value: { value } }]
-                  : undefined,
-              }),
-        },
-        undefined,
-        collection.id,
-      )
+      const emitNotice = () =>
+        coordinator.emit(
+          {
+            type: `tx:committed`,
+            term: 1,
+            seq: version,
+            latestRowVersion: version,
+            txId: `peer-edit`,
+            ...(full
+              ? { requiresFullReload: true }
+              : {
+                  requiresFullReload: false,
+                  changedRows,
+                  deletedKeys,
+                  rowMetadataMutations: hasLiveMetadata
+                    ? [{ type: `set`, key: `ghost`, value: { value } }]
+                    : undefined,
+                }),
+          },
+          undefined,
+          collection.id,
+        )
+      emitNotice()
       let receipt = `accepted`
       try {
         if (reserved) {
@@ -696,6 +707,10 @@ oracleProperty<
         }
         await whenSyncAccepted(source.commit())
         if (reserved || reservedGap) await flushAsyncWork()
+        if (route === `provider rejects replay`) {
+          emitNotice()
+          await flushAsyncWork()
+        }
         if (detailed) {
           version++
           coordinator.emit(
@@ -2016,10 +2031,12 @@ oracleProperty<BaselineHandoff, unknown>({
 const positionProviders = [`stream position`, `resume snapshot`] as const
 const positionDemands = [
   `active filter`,
+  `all accepted rows match the filter`,
   `retired row`,
   `retired empty`,
 ] as const
 const positionReplay = [
+  `complete rowless deletion`,
   `beyond the read`,
   `short prefix`,
   `keys only`,
@@ -2144,7 +2161,8 @@ oracleProperty<PositionHistory, PositionOutcome>({
         ? `stream position`
         : `snapshot without rows`
     const reads: Array<PositionRead> = []
-    if (demand !== `retired empty`) reads.push(`snapshot with rows`)
+    if (demand === `active filter` || demand === `retired row`)
+      reads.push(`snapshot with rows`)
     if (demand !== `retired row`) reads.push(position)
     if (advanced && replay) reads.push(`replay suffix`)
     return {
@@ -2153,7 +2171,9 @@ oracleProperty<PositionHistory, PositionOutcome>({
         receipt: `applied`,
         row: demand === `retired empty` ? undefined : `missed row ${value}`,
         outside:
-          demand === `retired empty` || outsideChange === `deleted`
+          demand === `retired empty` ||
+          demand === `all accepted rows match the filter` ||
+          outsideChange === `deleted`
             ? undefined
             : {
                 title:
@@ -2177,6 +2197,13 @@ oracleProperty<PositionHistory, PositionOutcome>({
       outsideChange,
       value,
     } = history
+    const hasFilter =
+      demand === `active filter` ||
+      demand === `all accepted rows match the filter`
+    const hadEarlierMetadata = replay === `complete rowless deletion`
+    const triggerVersion = hadEarlierMetadata ? 3 : 2
+    const deleteVersion = triggerVersion + 1
+    const futureVersion = deleteVersion + 1
     const id = `gap-position-${value}`
     const signal = { id: `signal`, title: `missed row ${value}` }
     const ghost = { id: `ghost`, title: `absent` }
@@ -2241,7 +2268,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
           ...adapter,
           pullSince: async (actual, fromRowVersion, context) => {
             validateTarget(actual, context?.cacheGenerationClaimId)
-            if (fromRowVersion !== 2 || version !== 3)
+            if (fromRowVersion !== triggerVersion || version !== deleteVersion)
               throw new Error(
                 `Expected replay from the named write after reading the delete`,
               )
@@ -2263,10 +2290,24 @@ oracleProperty<PositionHistory, PositionOutcome>({
                 latestRowVersion: fromRowVersion,
                 deltas: [],
               }
+            const deletion = {
+              txId: `later delete`,
+              latestRowVersion: deleteVersion,
+              changedRows: [],
+              deletedKeys: [ghost.id],
+              rowMetadataMutations: [],
+              collectionMetadataMutations: [],
+            }
+            if (hadEarlierMetadata)
+              return {
+                ...changes,
+                latestRowVersion: version,
+                deltas: [deletion],
+              }
             const rowMetadataMutations = [
               { type: `set` as const, key: ghost.id, value: { future: value } },
             ]
-            version = 4
+            version = futureVersion
             await adapter.applyCommittedTx(target, {
               txId: `future set`,
               term: 1,
@@ -2279,17 +2320,10 @@ oracleProperty<PositionHistory, PositionOutcome>({
               ...changes,
               latestRowVersion: version,
               deltas: [
-                {
-                  txId: `later delete`,
-                  latestRowVersion: 3,
-                  changedRows: [],
-                  deletedKeys: [ghost.id],
-                  rowMetadataMutations: [],
-                  collectionMetadataMutations: [],
-                },
+                deletion,
                 {
                   txId: `future set`,
-                  latestRowVersion: 4,
+                  latestRowVersion: futureVersion,
                   changedRows: [],
                   deletedKeys: [],
                   rowMetadataMutations,
@@ -2301,8 +2335,8 @@ oracleProperty<PositionHistory, PositionOutcome>({
         })
     }
     const laterDelete = async () => {
-      if (!advanced || version !== 2) return
-      version = 3
+      if (!advanced || version !== triggerVersion) return
+      version = deleteVersion
       await adapter.applyCommittedTx(target, {
         txId: `later delete`,
         term: 1,
@@ -2339,7 +2373,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
       const response = await pull(...args)
       // With retired demand the later write precedes the validation read.
       // With active demand it follows validation and precedes subset rows.
-      if (demand !== `active filter`) await laterDelete()
+      if (!hasFilter) await laterDelete()
       return response
     }
     let source!: TodoSyncParams
@@ -2361,11 +2395,11 @@ oracleProperty<PositionHistory, PositionOutcome>({
     try {
       collection.startSyncImmediate()
       const complete = {}
-      if (demand !== `retired empty`) {
+      if (demand === `active filter` || demand === `retired row`) {
         await collection._sync.loadSubset(complete)
         collection._sync.unloadSubset(complete)
-      } else await collection.preload()
-      if (demand === `active filter`) {
+      } else if (!hasFilter) await collection.preload()
+      if (hasFilter) {
         await collection._sync.loadSubset({
           where: new IR.Func(`or`, [
             new IR.Func(`eq`, [
@@ -2378,12 +2412,47 @@ oracleProperty<PositionHistory, PositionOutcome>({
             ]),
           ]),
         })
-        if (!collection.base.has(`outside`))
+        if (collection.base.has(`outside`) !== (demand === `active filter`))
           throw new Error(
-            `The prior accepted row must be outside the active filter`,
+            `Only the first unfiltered demand can have accepted the outside row`,
           )
       }
-      version = 1
+      if (hadEarlierMetadata) {
+        version = 1
+        const earlier = { earlier: value }
+        const rowMetadataMutations = [
+          { type: `set` as const, key: ghost.id, value: earlier },
+        ]
+        await adapter.applyCommittedTx(target, {
+          txId: `earlier rowless metadata`,
+          term: 1,
+          seq: version,
+          rowVersion: version,
+          mutations: [],
+          rowMetadataMutations,
+        })
+        coordinator.emit(
+          {
+            type: `tx:committed`,
+            txId: `earlier rowless metadata`,
+            term: 1,
+            seq: version,
+            latestRowVersion: version,
+            requiresFullReload: false,
+            changedRows: [],
+            deletedKeys: [],
+            rowMetadataMutations,
+          },
+          undefined,
+          id,
+        )
+        await flushAsyncWork()
+        const accepted = source.metadata?.row.get(ghost.id) as
+          { earlier?: number } | undefined
+        if (accepted?.earlier !== value)
+          throw new Error(`the earlier metadata must be visible before the gap`)
+      }
+      version = triggerVersion - 1
       await adapter.applyCommittedTx(target, {
         txId: `missed row`,
         term: 1,
@@ -2396,7 +2465,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
             : []),
         ],
       })
-      version = 2
+      version = triggerVersion
       await adapter.applyCommittedTx(target, {
         txId: `named metadata`,
         term: 1,
@@ -2409,8 +2478,8 @@ oracleProperty<PositionHistory, PositionOutcome>({
         rpcId: `gap`,
         ok: true,
         latestTerm: 1,
-        latestSeq: 2,
-        latestRowVersion: 2,
+        latestSeq: triggerVersion,
+        latestRowVersion: triggerVersion,
         requiresFullReload: false,
         changedKeys: [signal.id],
         deletedKeys: outsideChange === `deleted` ? [outside.id] : [],
@@ -2420,8 +2489,8 @@ oracleProperty<PositionHistory, PositionOutcome>({
           type: `tx:committed`,
           txId: `named metadata`,
           term: 1,
-          seq: 2,
-          latestRowVersion: 2,
+          seq: triggerVersion,
+          latestRowVersion: triggerVersion,
           requiresFullReload: false,
           changedRows: [],
           deletedKeys: [],
@@ -2443,7 +2512,12 @@ oracleProperty<PositionHistory, PositionOutcome>({
       if (
         providerReads.gap &&
         (!replay || providerReads.replay) &&
-        version === (replay === `beyond the read` ? 4 : advanced ? 3 : 2)
+        version ===
+          (replay === `beyond the read`
+            ? futureVersion
+            : advanced
+              ? deleteVersion
+              : triggerVersion)
       )
         observe(`gap read position`, positionState(history))
       const acceptedOutside = collection.base.get(outside.id)

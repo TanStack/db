@@ -5898,6 +5898,12 @@ same follow-up checks that a scoped notice refreshes the retained demand
 without applying its metadata, and that a targeted read leaves the public
 row alone while the source owns the next commit. The Chromium OPFS
 witnesses continue to exercise the real receiving path.
+The [follow-up after the first push](oracle-reviews/2026-11-30-p6-public-mutation-audit.md#follow-up-after-the-first-push)
+also judges the provider reads that may begin after cleanup, the
+subscription and source metadata after unchanged reconciliation, and
+the durable row when a targeted notice loses mutation order or contains
+an equal value from an earlier write. Its complete replay history
+observes removal of already visible rowless metadata.
 
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces
