@@ -754,3 +754,17 @@ At `f11ab6619`, the seed-2220047 run rejected M3366, M3504, and
 M3506 at acquisition, M3370 and M3371 at the provider's read context,
 and M3435 at the unrelated metadata comparison. All 449 tests in the
 four affected authority suites passed. Twenty anchors remain open.
+
+### Overlapping baseline reads
+
+An unscheduled reader can begin a baseline before an older peer read
+returns. An older callback cannot unblock a source commit while the
+current baseline is still reading. The new histories hold the current
+baseline both during initial startup and across a reload. A commit
+during the baseline waits for its read, and a later commit completes
+without another notice.
+
+Both campaigns reach five constructed histories per overlap. At
+`059e10b26`, the focused run at seed 2220047 rejected M3492, M3494,
+M3497, and M3499 at the receipt comparison. Eleven focused tests
+passed. Sixteen anchors remain open on this inventory.

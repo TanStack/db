@@ -61,6 +61,7 @@ export const properties: ReadonlyArray<string> = [
   `persistence.gap-fallback-retains-demand`,
   `persistence.targeted-notice-for-held-row`,
   `persistence.peer-reload-claim-admission`,
+  `persistence.peer-reload-overlaps-replacement-baseline`,
   `persistence.scoped-notice-refreshes-demand`,
   `persistence.failed-read-recovery-during-reload`,
   `persistence.gap-snapshot-validates-held-row`,

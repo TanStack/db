@@ -1322,6 +1322,225 @@ oracleProperty<PageNotice, unknown>({
     ) ?? pass,
 })
 
+// An unscheduled adapter can start a baseline before an older peer read
+// returns. Check a source receipt on either side of the new read.
+const baselineOverlapCuts = [
+  `retired peer read returns during replacement baseline`,
+  `peer read returns during the same sync run's initial baseline`,
+] as const
+type BaselineOverlap = {
+  cut: (typeof baselineOverlapCuts)[number]
+  rank: number
+}
+const replacementBaselineLaw = `an older peer read cannot release a pending baseline`
+oracleProperty<BaselineOverlap, unknown>({
+  id: `persistence.peer-reload-overlaps-replacement-baseline`,
+  law: {
+    statement: `Completing an older peer read cannot release a source commit from a newer baseline that is still reading. This holds within the same sync run and across a reload. After the newer baseline finishes, a fresh source commit applies without another read or notice.`,
+    authority: `Project glossary on reload and the sync-run lifetime. Sync metadata decision D12 binds source commits to the current storage read.`,
+    limits: `An eager Collection with unscheduled storage. One peer read ends while an initial or replacement baseline is held. The source commits once during and once after its baseline.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      cut: fc.constantFrom(...baselineOverlapCuts),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_077],
+    runs: 8,
+    states: baselineOverlapCuts,
+    constructed: baselineOverlapCuts.map((cut) => ({
+      name: cut,
+      enters: [cut],
+      build: (history) => ({ ...history, cut }),
+    })),
+  },
+  model: ({ rank }) => ({
+    whileHeld: { receipt: `pending`, title: undefined },
+    afterBaseline: { receipt: `applied`, title: `During ${rank}` },
+    nextCommit: { receipt: `applied`, title: `After ${rank}` },
+    baseline: `Replacement ${rank}`,
+  }),
+  driver: async ({ cut, rank }, observe) => {
+    const restarts =
+      cut === `retired peer read returns during replacement baseline`
+    const id = `replacement-peer-baseline-${rank}`
+    const stored = { id: `stored`, title: `Old ${rank}` }
+    const adapter = createRecordingAdapter([stored])
+    const coordinator = createCoordinatorHarness()
+    const oldEntered = createEventGate()
+    const releaseOld = createEventGate()
+    const newEntered = createEventGate()
+    const releaseNew = createEventGate()
+    const newSource = createEventGate()
+    const startupEntered = createEventGate()
+    const releaseStartup = createEventGate()
+    let holdStartup = !restarts
+    let source!: TodoSyncParams
+    let starts = 0
+    let holdPeer = false
+    let holdBaseline = false
+
+    const holdOlderRead = async () => {
+      if (!holdPeer) return
+      holdPeer = false
+      oldEntered.resolve()
+      await releaseOld.promise
+    }
+    if (restarts) {
+      adapter.runInHydrationScope = (task) => task(adapter)
+      adapter.isHydrationScopeScheduled = () => false
+      const subset = adapter.loadSubset
+      adapter.loadSubset = async (...args) => {
+        const result = await subset(...args)
+        await holdOlderRead()
+        return result
+      }
+    } else {
+      const metadata = adapter.loadCollectionMetadata
+      if (!metadata)
+        throw new Error(`The fixture needs a collection metadata read`)
+      adapter.loadCollectionMetadata = async (...args) => {
+        const result = await metadata(...args)
+        await holdOlderRead()
+        return result
+      }
+    }
+    const snapshot = adapter.loadResumeSnapshot
+    adapter.loadResumeSnapshot = async (target, context) => {
+      const result = await snapshot(target, context)
+      if (holdStartup && context?.includeRows === false) {
+        holdStartup = false
+        startupEntered.resolve()
+        await releaseStartup.promise
+      }
+      if (holdBaseline && context?.includeRows === true) {
+        holdBaseline = false
+        newEntered.resolve()
+        await releaseNew.promise
+      }
+      return result
+    }
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id,
+        getKey: (row) => row.id,
+        persistence: { adapter, coordinator },
+        sync: {
+          sync: (controls) => {
+            source = controls
+            source.markReady()
+            if (++starts === (restarts ? 2 : 1)) newSource.resolve()
+          },
+        },
+      }),
+    )
+    const commit = (id: string, title: string) => {
+      source.begin()
+      source.write({ type: `insert`, value: { id, title } })
+      const observed = { receipt: `pending` }
+      void Promise.resolve(source.commit()).then(
+        () => {
+          observed.receipt = `applied`
+        },
+        () => {
+          observed.receipt = `rejected`
+        },
+      )
+      return () => ({
+        receipt: observed.receipt,
+        title: collection.base.get(id)?.title,
+      })
+    }
+    let replacement: Promise<void> | undefined
+    try {
+      if (restarts) await collection.preload()
+      else {
+        replacement = collection.preload()
+        void replacement.catch(() => {})
+        await atPersistedOracleCheckpoint(
+          startupEntered.promise,
+          `startup metadata read starts`,
+        )
+      }
+      holdPeer = true
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          term: 1,
+          seq: 1,
+          latestRowVersion: 1,
+          txId: `retiring-peer`,
+          requiresFullReload: true,
+        },
+        undefined,
+        id,
+      )
+      await atPersistedOracleCheckpoint(oldEntered.promise, `peer read starts`)
+      adapter.rows.set(stored.id, { ...stored, title: `Replacement ${rank}` })
+      holdBaseline = true
+      if (restarts) {
+        replacement = collection.reload()
+        void replacement.catch(() => {})
+      } else releaseStartup.resolve()
+      await atPersistedOracleCheckpoint(
+        newEntered.promise,
+        `replacement baseline starts`,
+      )
+      await atPersistedOracleCheckpoint(
+        newSource.promise,
+        `replacement source starts`,
+      )
+      releaseOld.resolve()
+      await flushAsyncWork()
+
+      const during = commit(`during`, `During ${rank}`)
+      await flushAsyncWork()
+      const whileHeld = during()
+      releaseNew.resolve()
+      await atPersistedOracleCheckpoint(
+        replacement!,
+        `replacement baseline finishes`,
+      )
+      await flushAsyncWork()
+      const afterBaseline = during()
+      const next = commit(`next`, `After ${rank}`)
+      await flushAsyncWork()
+      observe(`replacement baseline and source receipts`, {
+        whileHeld,
+        afterBaseline,
+        nextCommit: next(),
+        baseline: collection.base.get(stored.id)?.title,
+      })
+      observe(`baseline overlap`, cut)
+    } finally {
+      releaseOld.resolve()
+      releaseNew.resolve()
+      releaseStartup.resolve()
+      await replacement?.catch(() => {})
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `baseline overlap`
+        ? [value as BaselineOverlap[`cut`]]
+        : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `replacement baseline and source receipts`,
+      replacementBaselineLaw,
+      trace.find(
+        ({ checkpoint }) =>
+          checkpoint === `replacement baseline and source receipts`,
+      )?.value,
+      expected,
+    ) ?? pass,
+})
+
 // An unmounted receiver does not see the database reset. The next run
 // starts on the replacement epoch, where row versions start over. Delayed
 // replay of the earlier epoch cannot hide a current commit from this run.
