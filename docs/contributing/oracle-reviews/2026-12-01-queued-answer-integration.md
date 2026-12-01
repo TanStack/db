@@ -837,3 +837,113 @@ unit. Restoring the held-source guard omission still fails the named
 `applied answer report` comparison in both held units; the unheld control
 passes. Receiving and gap checks of these corrected bytes remain separate gates;
 an earlier source run is not relabeled as verification of the corrected oracle.
+
+## Mangle-cache compatibility with newer main
+
+The minified public API job checks head `a3826c153` combined with main
+`8b9d36e75218bddddc017a68fec2f6d2ba9313b3`. That exact combined tree is
+`d00820272a37598716ca74ddd62d344745a4cabf`. Its cache check fails before
+building: main adds the word `editable` in a Supabase oracle comment, which
+the conservative scanner recognizes beside an existing non-private declaration.
+The branch's `editable` to `S` assignment is therefore unsafe for that tree.
+
+The correction removes that one assignment. All other 759 ordered assignments
+and their bytes remain unchanged. The property-name tests and cache checker
+pass on both the exact branch and the exact combined tree. On the combined
+tree, the canonical generator produces the corrected cache byte for byte.
+The corrected cache has SHA-256
+`b2a891d3b665b427443c8fa05b1a2bcf6a908cde904c7e5018687fbe589d05e0`.
+No scanner rule or upstream prose changes. TypeScript production logic is
+unchanged. Local rebuilds of DB, IVM and React DB pass with the corrected
+cache. The minified consumer checks all 113 exported error names, index
+metadata, query rows and live updates. CommonJS loading with require(ESM)
+disabled, client-only query bundle checks, and React's published client
+directives also pass. The production error-text check confirms all 270
+registered literals are erased in production and retained in development,
+in ESM and CommonJS builds.
+
+These are local build/consumer results. They do not reinterpret the six
+earlier remote package-build failures, whose logs remain uninspected, or
+supply the final official size comparison. The cache changes build inputs,
+so that size comparison must use the corrected cache.
+
+## Retirement invariant and recorded findings
+
+The facade rollback owner now generates four retirement cases: a pre-resolved
+or active facade, with the graph's retraction present or deliberately omitted.
+The omission is an explicit malformed collaborator signal. It is not described
+as ordinary legal graph output. Nested materialization requires that signal to
+throw, restore every written facade, and publish no changes or layout revision.
+The earlier 230-test owner passed the exact existing-entry lookup omission;
+its histories did not reach the pre-resolved, transiently active fault.
+
+The independent row ledger checks retained rows, bases and indexes, every
+written mapping, and callback snapshots. Successful membership removal permits
+zero or one layout revision in the same row-bearing publication. It does not
+permit a forced secondary publication. Exception wording remains diagnostic.
+The comparison preserves the synchronous return cut, then observes one
+MessageChannel task before cleanup while subscriptions remain attached. Both
+cuts must fit the same model result. Finite microtask descendants of a failed
+flush cannot publish between them. Cleanup-started work cannot rewrite either
+recorded cut.
+
+Two independent reviewers exercised the repaired instrument. Their findings
+covered lost cleanup evidence, skipped releases, missing host-error channels,
+mutable observations, unsupported diagnostic and layout constraints, omitted
+healthy mappings, late failed-flush notifications, and lost earlier findings
+when later recording failed. Each has a retained distinguishing control.
+Incomplete recording keeps an actually recorded earlier finding and separate
+execution diagnostics. Missing observations create no product verdict. A
+recorded failed premise remains a labeled reach diagnostic, with no product
+proof or mutation credit. An incomplete diagnostic-string ordering proposal
+was rejected because ORC-010 promises distinguishable content, not that format.
+
+The frozen twelve-file oracle patch has SHA-256
+`4ad99d52a506e2a6f69452ce8bb1e22b27963d9beb80e14f38f86606cfa8645c`;
+its manifest is
+`3efe6773de11e3a8afb75595811d7fa48bad8b03427d7df4f994421b99f39175`.
+Both final reviews verified every file. Integration preserves those bodies
+except one registry metadata correction: the property also needs its suffix
+in the existing named-owner group. Its first guarded replay refused
+`no-named-owner`. After that correction, seed `20261201`, path
+`0:0:0:0:0`, and unit
+`random seed: pre-resolved facade with omitted retirement retraction` run the
+actual owner and produce a nonzero successful replay witness.
+
+- **Law:** existing Nested materialization and Coherent publication, plus
+  ORC-010 failure fidelity. No production law or TypeScript production code
+  changes in this extension.
+- **Reach:** all four declared retirement states are reached. Eight
+  constructions each run five bases in both normal campaigns; generated
+  exploration keeps 100 runs, fixed seed `20261201`, and a random campaign.
+  Every output also checks its actual premise. Existing budgets remain.
+- **RED:** the old owner accepts the lookup omission. The extended comparison
+  rejects it at `retirement flush returns`. Recorder controls separately show
+  the earlier false judgments on Node and Chromium before their repairs.
+- **GREEN:** actual-worktree owner and mechanics checks pass 420 tests. The
+  complete DB test type program, scoped ESLint, oracle lint and formatting
+  pass. ESLint retains fifteen existing no-shadow warnings. All 49 integrated
+  Chromium tests pass with zero skipped, unexpected or flaky cases. An initial
+  sandboxed run failed before Chromium startup; it supplies no product result.
+- **Mutant:** the exact `existing` initializer replaced with `undefined`
+  produces nine named Node comparisons and two native return-cut rejections.
+  Eighteen unclean calibration baselines are refusals, not kills. No gap CLI
+  classification is claimed for this extension yet.
+- **Limits:** one compiler/adapter edge, one retiring facade, one to three
+  healthy writes, and the named return/reaction cuts. This supplies no arbitrary
+  later-timer, provider, DSL, framework, root-commit or retry claim. Partial
+  campaign gaps in MapDraft, index preparation and Query full-source sharing
+  remain under investigation; this checkpoint is not whole-PR closure.
+
+## Corrected receiving environment
+
+The six earlier package-consumer commands failed before packing: their private
+dependency tree lacked the declared `cross-spawn` root link. The original
+SQLite core run had 44 explicit unsupported `sqlite3 -json` failures and two
+lifecycle timeouts. An exact-source experiment reproduced all four failures
+in the lifecycle receiver by changing only that CLI capability. Every trace
+stopped at its first schema query; the same four tests pass with SQLite
+3.51.0. The two timeouts therefore do not establish a restart-order violation.
+The raw outcomes remain preserved. Corrected-environment complete core and
+package-consumer runs, and a size run bound to the corrected cache, remain
+required verification.

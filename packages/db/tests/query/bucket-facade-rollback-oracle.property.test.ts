@@ -13,6 +13,17 @@ import { withOracleCleanup } from '../oracle-cleanup.js'
 import { oracleProperty } from '../oracle-config.js'
 import { pass, violation, withinTurns } from '../oracle-property.js'
 import { registerFailedFacadeIntervals } from './bucket-facade-failed-interval-oracle.js'
+import {
+  checkRetirementInvariant,
+  driveRetirementInvariant,
+  modelRetirementInvariant,
+  reachedRetirementInvariant,
+  retirementFixed,
+  retirementInvariantArbitrary,
+  retirementInvariantLaw,
+  retirementMappingPlans,
+  retirementPlans,
+} from './bucket-facade-retirement-invariant-oracle.js'
 import { registerFacadePreparation } from './bucket-facade-preparation-oracle.js'
 import { registerFacadePrivateOffers } from './bucket-facade-offer-oracle.js'
 import {
@@ -24,6 +35,7 @@ import {
   withCleanup,
 } from './bucket-facade-rollback-support.js'
 import type { Observation } from '../oracle-property.js'
+import type { RetirementHistory as RetirementInvariantHistory } from './bucket-facade-retirement-invariant-oracle.js'
 import type {
   BucketKey,
   Model,
@@ -145,6 +157,13 @@ import type {
  *   settling them and comparing all rows again. A row the graph sent and
  *   never retracted is a contradictory graph
  *   signal, so retiring its bucket throws and the flush restores the facade.
+ *   The retirement-invariant companion also generates a pre-resolved facade
+ *   whose activation and retirement net to zero in its first flush. Four
+ *   origin/retraction cells pair this explicit omitted-retraction fault with
+ *   complete-retraction controls and already-active facades. Every draw must
+ *   show its actual retirement premise before the shared row-ledger check
+ *   compares the flush outcome, retained base, real index, mapping, and events.
+ *   A native Chromium receiving witness runs that same driver and judgment.
  *   The `contradict` outcome generates it for a shown facade with rows; every
  *   other retirement follows the graph's retractions, including under a
  *   hold, and must not throw. Held
@@ -2979,6 +2998,226 @@ describe(`bucket facade rollback`, () => {
     })
   })
 
+  // A fault may retire a pre-resolved facade in the same flush as activation.
+  // Its activity nets to zero, but an omitted row retraction is still a
+  // contradictory graph signal. The companion shares the complete judgment
+  // with the native Chromium receiving witness.
+  oracleProperty({
+    id: `bucket-facade.retirement-invariant`,
+    law: {
+      statement: retirementInvariantLaw,
+      authority: `ARCHITECTURE.md, Nested materialization: a projected row left at retirement throws, and the flush restores every facade it wrote.`,
+      limits: `One edge, one retiring facade, and one to three earlier healthy writes. Explicit collaborator faults omit a required retraction; paired controls supply it. Observations cover flush return/throw, one source-reaction turn before cleanup, and public callbacks, with retained base reads, real indexes, and every written mapping. Both cuts require one publication explanation. No DSL, provider, framework, or retry claim.`,
+    },
+    owns: [`src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.flush`],
+    work: { ratio: 1 },
+    histories: {
+      arbitrary: retirementInvariantArbitrary(),
+      runs: 100,
+      fixedSeeds: [20261201],
+      bases: 5,
+      fixed: [
+        {
+          name: `reported transient retirement`,
+          history: retirementFixed,
+          enters: [retirementPlans[0]!.name],
+        },
+      ],
+      states: retirementPlans.map(({ name }) => name),
+      constructed: [
+        ...retirementPlans.map(({ name, origin, retraction }) => ({
+          name,
+          enters: [name],
+          build: (sample: RetirementInvariantHistory) => ({
+            ...sample,
+            origin,
+            retraction,
+            healthy: 3,
+          }),
+        })),
+        ...retirementMappingPlans.map(({ name, state, origin, healthy }) => ({
+          name,
+          enters: [state],
+          build: (
+            sample: RetirementInvariantHistory,
+          ): RetirementInvariantHistory => ({
+            ...sample,
+            origin,
+            retraction: `omitted`,
+            healthy,
+          }),
+        })),
+      ],
+    },
+    model: modelRetirementInvariant,
+    driver: driveRetirementInvariant,
+    reached: reachedRetirementInvariant,
+    check: checkRetirementInvariant,
+    calibrations: [
+      {
+        name: `retains an initial mismatch before an interrupted later premise`,
+        law: retirementInvariantLaw,
+        difference: `initial facade snapshot`,
+        history: { constructed: retirementPlans[0]!.name },
+        corrupt: (trace) =>
+          trace
+            .filter(({ checkpoint }) => checkpoint === `before retirement`)
+            .map((entry) => {
+              const value = structuredClone(entry.value) as ReturnType<
+                typeof modelRetirementInvariant
+              >[`before`]
+              value.healthy[0]!.rows[0]![1] = value.healthy[0]!.rows[0]![1]! + 1
+              return { ...entry, value }
+            }),
+      },
+      {
+        name: `requires the post-reaction cut before cleanup`,
+        law: retirementInvariantLaw,
+        history: { constructed: retirementPlans[0]!.name },
+        corrupt: (trace) =>
+          trace.filter(
+            ({ checkpoint }) => checkpoint !== `retirement reactions settled`,
+          ),
+      },
+      {
+        name: `rejects a flush-started late failed-publication callback`,
+        law: retirementInvariantLaw,
+        history: { constructed: retirementPlans[0]!.name },
+        corrupt: (trace) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `retirement reactions settled`)
+              return entry
+            const value = structuredClone(entry.value) as ReturnType<
+              typeof modelRetirementInvariant
+            >[`results`][number]
+            value.after.healthy[0]!.layout++
+            value.events.push({
+              bucket: `healthy-0`,
+              changes: [],
+              at: value.after,
+            })
+            return { ...entry, value }
+          }),
+      },
+      {
+        name: `requires one publication explanation across both cuts`,
+        law: retirementInvariantLaw,
+        history: {
+          constructed: `active facade with complete retirement retraction`,
+        },
+        corrupt: (trace, sample) => {
+          const returned = trace.find(
+            ({ checkpoint }) => checkpoint === `retirement flush returns`,
+          )!.value as ReturnType<
+            typeof modelRetirementInvariant
+          >[`results`][number]
+          const alternative = modelRetirementInvariant(sample).results.find(
+            (result) =>
+              result.after.target.layout !== returned.after.target.layout,
+          )!
+          return trace.map((entry) =>
+            entry.checkpoint === `retirement reactions settled`
+              ? { ...entry, value: alternative }
+              : entry,
+          )
+        },
+      },
+      ...([`pre-resolved`, `active`] as const).flatMap((origin) =>
+        [1, 2, 3].flatMap((healthy) => {
+          const name =
+            healthy === 3
+              ? `${origin} facade with omitted retirement retraction`
+              : `${origin} rollback with ${healthy} healthy facades`
+          return [...new Set([0, Math.floor(healthy / 2), healthy - 1])].map(
+            (index) => ({
+              name: `requires ${origin} healthy mapping ${index} of ${healthy}`,
+              law: retirementInvariantLaw,
+              history: { constructed: name },
+              corrupt: (trace: ReadonlyArray<Observation>) =>
+                trace.map((entry) => {
+                  if (entry.checkpoint !== `retirement flush returns`)
+                    return entry
+                  const value = structuredClone(entry.value) as ReturnType<
+                    typeof modelRetirementInvariant
+                  >[`results`][number]
+                  value.after.healthy[index]!.sameFacade = false
+                  return { ...entry, value }
+                }),
+            }),
+          )
+        }),
+      ),
+      ...retirementPlans.map(({ name, retraction }) => ({
+        name:
+          retraction === `omitted`
+            ? `requires invariant throw: ${name}`
+            : `rejects unconditional throw: ${name}`,
+        law: retirementInvariantLaw,
+        history: { constructed: name },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retirement flush returns`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as object),
+                    outcome: {
+                      kind: retraction === `omitted` ? `returned` : `threw`,
+                      diagnostic: `diagnostic wording is unconstrained`,
+                    },
+                  },
+                }
+              : entry,
+          ),
+      })),
+      ...retirementPlans.map(({ name }) => ({
+        name: `requires state: ${name}`,
+        law: retirementInvariantLaw,
+        history: { constructed: name },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.filter(({ checkpoint }) => checkpoint !== `retirement premise`),
+      })),
+      ...[`layout revision`, `layout callback`, `empty change callback`].map(
+        (channel) => ({
+          name: `rejects failed-retirement ${channel}`,
+          law: retirementInvariantLaw,
+          history: { constructed: retirementPlans[0]!.name },
+          corrupt: (trace: ReadonlyArray<Observation>) =>
+            trace.map((entry) => {
+              if (entry.checkpoint !== `retirement flush returns`) return entry
+              const value = structuredClone(entry.value) as ReturnType<
+                typeof modelRetirementInvariant
+              >[`results`][number]
+              if (channel === `layout revision`)
+                value.after.healthy[0]!.layout++
+              if (channel === `layout callback`)
+                value.layouts.push({ bucket: `healthy-0`, at: value.after })
+              if (channel === `empty change callback`)
+                value.events.push({
+                  bucket: `healthy-0`,
+                  changes: [],
+                  at: value.after,
+                })
+              return { ...entry, value }
+            }),
+        }),
+      ),
+      ...[`outcome`, `after`, `events`, `sameFacade`].map((field) => ({
+        name: `rejects an incorrect retirement ${field}`,
+        law: retirementInvariantLaw,
+        history: { constructed: retirementPlans[0]!.name },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retirement flush returns`
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as object), [field]: null },
+                }
+              : entry,
+          ),
+      })),
+    ],
+  })
   // Keep the complete independent model and its comparisons at each flush.
   // The shared adapter transports only authored assertion judgments; it does
   // not classify production, setup, or cleanup exceptions as law violations.

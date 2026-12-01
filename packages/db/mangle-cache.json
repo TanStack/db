@@ -645,7 +645,6 @@
   "sendChangesToD2": "jJ",
   "sourcesPermitInitialReadiness": "jK",
   "pausedGraph": "m",
-  "editable": "S",
   "groupState": "aN",
   "prepareApplication": "aW",
   "queuedFacadeWrites": "eT",

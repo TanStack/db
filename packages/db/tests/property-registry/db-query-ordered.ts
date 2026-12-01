@@ -105,7 +105,7 @@ const lifecycleOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/bucket-facade-rollback-oracle.property.test.ts`,
     `bucket-facade`,
-    `rollback-fixed held-activity-retirement invalid-public-key cleanup-during-preparation`,
+    `rollback-fixed held-activity-retirement retirement-invariant invalid-public-key cleanup-during-preparation`,
   ],
   [
     `db/tests/query/cold-join-reconciliation-oracle.test.ts`,
@@ -374,6 +374,7 @@ export const properties: ReadonlyArray<string> = [
 export const generatedProperties = [
   `replay.indexed-source-replacement`,
   `bucket-facade.held-activity-retirement`,
+  `bucket-facade.retirement-invariant`,
   `bucket-facade.invalid-public-key`,
   `bucket-facade.cleanup-during-preparation`,
   `bucket-facade.publication-lifecycle`,
