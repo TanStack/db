@@ -959,3 +959,57 @@ The seed-2220047 sweep c0d67efd2f62 rejected all seven
 variants in the whole-row merge decision. Run 1c99b7bbd26e rejected
 an authored mutant that restored the old insert classification. The
 surrounding sync write callback has a separate mutation inventory.
+
+### One acceptance step for peer reads
+
+Active replacement and retired-demand validation reach one acceptance
+step. An unchanged active read still skips publication. A retired read
+still uses only complete validation to prove row absence. This removes
+the separate active replacement receipt path from the original inventory.
+
+The seed-2220047 sweep 4c5139efcfc5 rejected all 16 variants around the
+shared step. The three targeted SQLite suites passed 1,035 tests. All
+30 registered Chromium OPFS reload cases passed. Three original peer
+anchors remain open. They cover two detached-Collection accesses and the
+lifetime fence before the post-read queue drains.
+
+### A reentrant source commit still reaches storage
+
+An upstream source can submit a write from a key callback while SQLite
+applies a peer replacement. The source receipt owes durable storage
+under the same contract as a later commit. Under the old classification,
+the reentrant source receipt resolved and the row became visible while
+durable storage had no row.
+
+Both campaigns construct the during-replacement and after-replacement
+cuts five times each. The parent code failed both generated campaigns
+and the fixed replay, for five failures. Removing the internal flag
+from upstream transactions passes all 26 checks for source and hydration
+reentry. The seed-2220047 authored mutant run 46769da9683c recreates the
+missing durable write by skipping persistence for a read-bound source
+commit. The new comparison rejects it at the provider's settled row.
+
+### Source write admission in Collection core
+
+The Collection oracle crosses retired controls, invalidated transactions,
+invalid keys, conflicting inserts, equal inserts, an explicit metadata
+set followed by an unnamed update, and row reuse in development and
+production. Both campaigns construct each cut five times. Its public
+observations include key extraction, write errors, sync receipts, row
+metadata during the transaction, and committed rows.
+
+The admission run f89d8f0a2312 rejected 11 of the 14 variants left by the
+companion composition sweep. One development-mode check suffices at the write callback. The five changed variants all failed the oracle in run
+795a4a6cf3d4. Across the matched inventories the checks reject 35 of the
+36 current write variants through the Collection runner.
+
+The remaining variant loses seed authority in the pending projection.
+The SQLite receiving property accepts a stored seed in the first peer
+replacement. A second peer read starts before the source re-inserts
+the same row. Both campaigns construct visible and held first reads
+five times each. The exact core mutant leaves the seed metadata visible
+to the source and in the provider on the held path. It fails four
+checks, including the constructed and generated histories in both
+campaigns. The two reentry properties and the held-seed property pass
+all 37 checks on production. Together these observations reject all
+36 current Collection write variants.

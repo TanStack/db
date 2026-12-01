@@ -69,6 +69,8 @@ export const properties: ReadonlyArray<string> = [
   `persistence.targeted-deletes-at-capacity`,
   `persistence.row-metadata-transport`,
   `persistence.peer-replacement-with-reentrant-seed`,
+  `persistence.peer-replacement-with-reentrant-source`,
+  `persistence.reinsert-over-held-storage-seed`,
   `persistence.peer-reload-claim-admission`,
   `persistence.peer-reload-overlaps-replacement-baseline`,
   `persistence.scoped-notice-refreshes-demand`,
@@ -172,7 +174,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db-sqlite-persistence-core/tests/persisted-peer-read-authority-oracle.test.ts`,
     `persistence`,
-    `bounded-read-source-authority-during-hold covered-metadata-from-newer-read failed-read-recovery-during-reload gap-reply-during-cache-rotation gap-snapshot-validates-held-row known-reload-after-held-delete reset-after-reload-with-held-delete restarted-receiver-accepts-current-notice peer-replay-publishes-row-outcome gap-trigger-across-provider-positions paged-peer-notice-window peer-reload-overlaps-replacement-baseline scoped-notice-refreshes-demand peer-replacement-with-reentrant-seed`,
+    `bounded-read-source-authority-during-hold covered-metadata-from-newer-read failed-read-recovery-during-reload gap-reply-during-cache-rotation gap-snapshot-validates-held-row known-reload-after-held-delete reset-after-reload-with-held-delete restarted-receiver-accepts-current-notice peer-replay-publishes-row-outcome gap-trigger-across-provider-positions paged-peer-notice-window peer-reload-overlaps-replacement-baseline scoped-notice-refreshes-demand peer-replacement-with-reentrant-seed peer-replacement-with-reentrant-source reinsert-over-held-storage-seed`,
   ],
   [
     `db-sqlite-persistence-core/tests/persisted-peer-claim-admission-oracle.test.ts`,

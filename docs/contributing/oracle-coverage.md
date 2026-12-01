@@ -5979,6 +5979,13 @@ replaced rows, and both seeds. The Collection open-write-intent oracle
 checks that the same rebase preserves a partial update's omitted field
 and still rejects a real source insert overtaken by a nested source write.
 
+The same peer replacement driver submits an upstream commit from the row
+key callback and after replacement. Both receipts owe the same visible and
+durable row. The Collection admission oracle checks key extraction, row
+metadata inside an open transaction, and settled rows and receipts. It
+covers retired controls, invalidated transactions, invalid keys, duplicate
+and equal inserts, and the development diagnostic for a reused row.
+
 The reload-class witness now also registers each of its 30 fixed histories
 as a Vitest case on real Chromium OPFS. Both entry points use the same
 browser driver, model, and reload comparison.

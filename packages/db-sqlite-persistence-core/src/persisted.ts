@@ -1302,7 +1302,6 @@ type BufferedSyncTransaction<T extends object, TKey extends string | number> = {
   collectionMetadataWrites: Map<string, MetadataWrite>
   hydrationSequence?: number
   truncate: boolean
-  internal: boolean
   /**
    * For each key whose row a DbClient seed held when the transaction reached
    * the Collection, that row. Storage lacks it (decision 17).
@@ -2320,10 +2319,6 @@ class PersistedCollectionRuntime<
     this.rejectQueuedHydrationTransactions(error)
     this.reportSyncError(error)
     return error
-  }
-
-  isApplyingInternally(): boolean {
-    return this.internalApplyDepth > 0
   }
 
   isScopedRecoveryPending(): boolean {
@@ -4576,11 +4571,11 @@ class PersistedCollectionRuntime<
   ): boolean {
     this.throwIfTerminal()
     this.throwIfLifecycleReplaced(transaction.lifecycleGeneration)
-    const expired = !transaction.internal && this.hasExpiredCacheClaim()
+    const expired = this.hasExpiredCacheClaim()
     if (
       (transaction.admittedStorageCollectionId !== undefined &&
         transaction.admittedStorageCollectionId !== this.storageCollectionId) ||
-      (!transaction.internal && this.scopedRecoveryPending) ||
+      this.scopedRecoveryPending ||
       expired
     )
       return this.rejectBufferedSyncTransaction(transaction, expired)
@@ -4593,7 +4588,6 @@ class PersistedCollectionRuntime<
   ): Promise<boolean> {
     if (!this.isBufferedSyncTransactionCurrent(transaction)) return false
     if (
-      !transaction.internal &&
       this.cacheGenerationClaim &&
       (scopedAdapter ?? this.persistence.adapter).renewCacheGenerationClaim &&
       !(await this.renewCacheClaim(scopedAdapter ?? this.persistence.adapter))
@@ -4625,18 +4619,12 @@ class PersistedCollectionRuntime<
     let applicationReturned = false
 
     try {
-      const applied = transaction.internal
-        ? this.withInternalApply(transaction.applyToCollection)
-        : transaction.applyToCollection()
+      const applied = transaction.applyToCollection()
       applicationReturned = true
       abortedDuringApplication = transaction.signal?.aborted === true
-      // Inside the apply mutex, internal work waits only for acceptance: a
-      // local mutation's handler may need this mutex, and the rows publish
-      // when that mutation settles. A source transaction is stored once it is
-      // visible, except one held by a persisting optimistic transaction,
-      // which is stored now so a handler can await its acceptance.
-      if (transaction.internal) await whenSyncAccepted(applied)
-      else if (applied !== true) {
+      // Persist once the source transaction is visible. An optimistic
+      // handler can await its acceptance before releasing its publication.
+      if (applied !== true) {
         const receipt = this.collection?._state.hasPersistingTransaction()
           ? whenSyncAccepted(applied)
           : applied
@@ -4644,12 +4632,10 @@ class PersistedCollectionRuntime<
       }
       this.throwIfLifecycleReplaced(transaction.lifecycleGeneration)
 
-      if (!transaction.internal) {
-        await this.persistAndBroadcastExternalSyncTransactionUnsafe(
-          transaction,
-          scopedAdapter,
-        )
-      }
+      await this.persistAndBroadcastExternalSyncTransactionUnsafe(
+        transaction,
+        scopedAdapter,
+      )
       transaction.resolveApplied?.()
       return { applied: true }
     } catch (error) {
@@ -4699,10 +4685,6 @@ class PersistedCollectionRuntime<
     transaction: BufferedSyncTransaction<T, TKey>,
     scopedAdapter?: HydrationPersistenceAdapter,
   ): Promise<void> {
-    if (transaction.internal) {
-      return
-    }
-
     this.throwIfLifecycleReplaced(transaction.lifecycleGeneration)
     if (
       !transaction.truncate &&
@@ -6162,35 +6144,33 @@ class PersistedCollectionRuntime<
             }),
           )
         : undefined
-      if (activeSubsetOptions.length === 0) {
-        // Retired demand does not hide already public rows. Validate only
-        // those keys; do not publish unrelated durable rows without demand.
-        // Only a complete row snapshot can establish row absence.
-        await whenSyncAccepted(
-          this.applyRowsToCollection(
-            [],
-            validationSnapshot?.rows as Array<StoredRow<T, TKey>> | undefined,
-            collectionMetadata,
-            unreadPeerMetadata,
-          ),
-        )
-      } else if (
-        // Equal public rows do not republish.
+      // Equal public rows do not republish. Without demand, validate only
+      // accepted keys. Only a complete row snapshot establishes absence.
+      if (
+        !hasActiveDemand ||
         !skipUnchangedReplace ||
         !this.matchesCollectionSnapshot(mergedRows, collectionMetadata)
       ) {
-        const rows = Array.from(mergedRows, ([key, row]) => ({
-          key,
-          value: row.value,
-          metadata: row.metadata,
-        }))
-        const applied = this.replaceCollectionSnapshot(
-          rows,
-          collectionMetadata,
-          replayDemand,
-          unreadPeerMetadata,
+        await whenSyncAccepted(
+          hasActiveDemand
+            ? this.replaceCollectionSnapshot(
+                Array.from(mergedRows, ([key, row]) => ({
+                  key,
+                  value: row.value,
+                  metadata: row.metadata,
+                })),
+                collectionMetadata,
+                replayDemand,
+                unreadPeerMetadata,
+              )
+            : this.applyRowsToCollection(
+                [],
+                validationSnapshot?.rows as
+                  Array<StoredRow<T, TKey>> | undefined,
+                collectionMetadata,
+                unreadPeerMetadata,
+              ),
         )
-        await whenSyncAccepted(applied)
       }
     } finally {
       if (
@@ -6495,7 +6475,7 @@ function createWrappedSyncConfig<
         transaction: OpenSyncTransaction<T, TKey>,
       ) => {
         // A transaction binds to a storage read when it commits (decision 12).
-        if (transaction.internal || !runtime.isHydratingNow()) return
+        if (!runtime.isHydratingNow()) return
         // A commit cannot replay inside a read ahead of an older source
         // commit already waiting for its ordinary mutex turn. Keep the read
         // binding so a diverted partial update still receives its baseline.
@@ -6521,7 +6501,7 @@ function createWrappedSyncConfig<
         transaction: OpenSyncTransaction<T, TKey>,
       ) => {
         const openTransaction = getOpenTransaction()
-        if (openTransaction && !openTransaction.internal) {
+        if (openTransaction) {
           transaction.hasDependentSuccessor = true
         }
       }
@@ -6889,7 +6869,6 @@ function createWrappedSyncConfig<
           // A row key or publication callback can reload during application.
           // Authority from the old transaction belongs to its original run.
           if (
-            !transaction.internal &&
             transaction.handedToCollection &&
             transaction.lifecycleGeneration === runtime.getLifecycleGeneration()
           )
@@ -6969,11 +6948,7 @@ function createWrappedSyncConfig<
         reserveCommitTurn: () => {
           const openTransaction = getOpenTransaction()
           // A transaction a reset abandoned cannot reserve again.
-          if (
-            openTransaction &&
-            !openTransaction.internal &&
-            !openTransaction.terminalFailure
-          )
+          if (openTransaction && !openTransaction.terminalFailure)
             openTransaction.reservesCommitTurn = true
         },
         hydrateBaseline: async () => {
@@ -7104,7 +7079,6 @@ function createWrappedSyncConfig<
           // truncate at its start does.
           if (options?.snapshot) runtime.noteSourceTruncate()
           const terminalFailure = getTerminalFailure()
-          const internal = runtime.isApplyingInternally()
           const transaction: OpenSyncTransaction<T, TKey> = {
             operations: [],
             partialUpdateOperationIndexes: new Set(),
@@ -7115,7 +7089,6 @@ function createWrappedSyncConfig<
             collectionMetadataWrites: new Map(),
             truncate: options?.snapshot === true,
             beginOptions: options,
-            internal,
             lifecycleGeneration: runtime.getLifecycleGeneration(),
             operationKeys: new Set(),
             hasDependentSuccessor: false,
@@ -7149,11 +7122,9 @@ function createWrappedSyncConfig<
             message.type === `update` &&
             sourceSyncConfig.rowUpdateMode !== `full`
           ) {
-            if (!openTransaction.internal) {
-              openTransaction.partialUpdateOperationIndexes.add(
-                openTransaction.operations.length,
-              )
-            }
+            openTransaction.partialUpdateOperationIndexes.add(
+              openTransaction.operations.length,
+            )
             for (const pending of pendingPublicationTransactions) {
               if (
                 pending.truncate ||
@@ -7164,7 +7135,7 @@ function createWrappedSyncConfig<
             }
           }
 
-          if (message.type === `insert` && !openTransaction.internal)
+          if (message.type === `insert`)
             openTransaction.insertOperations.add(normalization.operation)
           openTransaction.operations.push(normalization.operation)
           openTransaction.operationKeys.add(normalization.operation.key)
@@ -7365,10 +7336,8 @@ function createWrappedSyncConfig<
             throw new NoPendingSyncTransactionCommitError()
           }
 
-          if (openTransaction.internal) {
-            return applyTransactionToCollection(openTransaction, signal)
-          }
-
+          // These controls belong to the source. A source callback can run
+          // during an internal read or publication and still owes storage.
           if (signal?.aborted) {
             const error = new SyncTransactionAbortedError()
             return abortPublicationTransaction(openTransaction, error)
@@ -7387,7 +7356,6 @@ function createWrappedSyncConfig<
             collectionMetadataWrites: openTransaction.collectionMetadataWrites,
             hydrationSequence: openTransaction.hydrationSequence,
             truncate: openTransaction.truncate,
-            internal: false,
             // The handoff fills it; the durable step reads it.
             seedBases: (openTransaction.seedBases = new Map()),
             lifecycleGeneration: openTransaction.lifecycleGeneration,

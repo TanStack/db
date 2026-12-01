@@ -835,6 +835,7 @@ const staticOracleProperties = [
   `db-client-hydration.held-metadata-authority`,
   `db-client-hydration.queued-truncate-authority`,
   `db-client-hydration.open-write-intent`,
+  `db-client-hydration.sync-write-admission`,
   `sync-metadata-session.flat`,
   `sync-metadata-session.nested`,
   `sync-metadata-session.seeds`,

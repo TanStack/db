@@ -337,11 +337,7 @@ export class CollectionSyncManager<
               messageType = disposition
             }
 
-            if (
-              `value` in messageWithOptionalKey &&
-              devBuild() &&
-              process.env.NODE_ENV !== `production`
-            ) {
+            if (`value` in messageWithOptionalKey && devBuild()) {
               this.checkReusedRow(key, messageType, messageWithOptionalKey)
             }
 

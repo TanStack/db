@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
-import { describe, expect } from 'vitest'
+import { describe, expect, vi } from 'vitest'
 import {
   DbClient,
   DuplicateKeySyncError,
+  InvalidKeyError,
+  SyncRowReusedWithoutPreviousValueError,
   collectionOptions,
   syncWriteNamesWholeRow,
 } from '../src'
@@ -988,6 +990,227 @@ oracleProperty<OpenWriteIntent, unknown>({
       `rebased write`,
       intentRebaseLaw,
       trace.find(({ checkpoint }) => checkpoint === `rebased write`)?.value,
+      expected,
+    ) ?? pass,
+})
+
+// Sync controls reject an invalid write before they stage it. A retired
+// control or an invalidated transaction cannot read the row's key or capture
+// a write for the active transaction.
+const writeAdmissionCuts = [
+  `duplicate source key`,
+  `invalid key from the source`,
+  `write after source retirement`,
+  `write after transaction invalidation`,
+  `equal source re-insert`,
+  `update after explicit metadata`,
+  `reuse a changed row in development`,
+  `reuse a changed row in production`,
+] as const
+type WriteAdmission = {
+  cut: (typeof writeAdmissionCuts)[number]
+  rank: number
+}
+
+const syncWriteAdmissionLaw = `only the active valid sync transaction admits the row`
+
+oracleProperty<WriteAdmission, unknown>({
+  id: `db-client-hydration.sync-write-admission`,
+  law: {
+    statement: `Retired controls and invalidated transactions ignore writes. An active source rejects an invalid key or a conflicting insert, but an equal re-insert retains the row metadata. A metadata-free update preserves an explicit set in the same transaction. Only development diagnoses a changed row object reused without a previous value. The next valid source write can still commit.`,
+    authority: `The Collection sync API, the documented string or number key type, and sync metadata decisions D5 and D18.`,
+    limits: `One eager Collection, one attempted source write, and a valid sibling write. The retired case starts a new source and the invalidated case uses one nested source update.`,
+  },
+  owns: [`src/collection/sync.ts#write`],
+  histories: {
+    arbitrary: fc.record({
+      cut: fc.constantFrom(...writeAdmissionCuts),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_087],
+    runs: 8,
+    states: writeAdmissionCuts,
+    constructed: writeAdmissionCuts.map((cut) => ({
+      name: cut,
+      enters: [cut],
+      build: (history) => ({ ...history, cut }),
+    })),
+  },
+  model: ({ cut, rank }) => {
+    const invalidated = cut === `write after transaction invalidation`
+    const retired = cut === `write after source retirement`
+    const writesMetadata = cut === `update after explicit metadata`
+    const metadata = writesMetadata ? `pending` : `first open`
+    return {
+      attemptedKeyReads: invalidated || retired ? 0 : 1,
+      attemptedWrite:
+        cut === `duplicate source key`
+          ? `duplicate key`
+          : cut === `invalid key from the source`
+            ? `invalid key`
+            : cut === `reuse a changed row in development`
+              ? `undeclared reuse`
+              : `returned`,
+      openReceipt: invalidated ? `duplicate key` : `applied`,
+      rows: [
+        { id: `sibling`, rank },
+        ...(invalidated ? [{ id: `taken`, rank: rank + 1 }] : []),
+        {
+          id: `target`,
+          rank:
+            writesMetadata || cut === `reuse a changed row in production`
+              ? rank
+              : 0,
+        },
+      ],
+      openMetadata: metadata,
+      metadata,
+    }
+  },
+  driver: async ({ cut, rank }, observe) => {
+    const usesSameRow =
+      cut === `reuse a changed row in development` ||
+      cut === `reuse a changed row in production`
+    const writesMetadata = cut === `update after explicit metadata`
+    const client = new DbClient()
+    const baseline: IntentRow = { id: `target`, rank: 0 }
+    let source!: Parameters<SyncConfig<IntentRow, string>[`sync`]>[0]
+    let attemptedKeyReads = 0
+    let attemptedRow: IntentRow | undefined
+    const collection = client.collection(
+      collectionOptions({
+        id: `sync-write-admission-${rank}`,
+        getKey: (row: IntentRow) => {
+          if (row === attemptedRow) attemptedKeyReads++
+          return row.id
+        },
+        sync: {
+          rowUpdateMode: `full`,
+          sync: (controls) => {
+            source = controls
+            controls.markReady()
+          },
+        },
+      }),
+    )
+    const outcome = (error: unknown) =>
+      error instanceof DuplicateKeySyncError
+        ? `duplicate key`
+        : error instanceof InvalidKeyError
+          ? `invalid key`
+          : error instanceof SyncRowReusedWithoutPreviousValueError
+            ? `undeclared reuse`
+            : String(error)
+    try {
+      if (usesSameRow) {
+        vi.stubEnv(
+          `NODE_ENV`,
+          cut === `reuse a changed row in development`
+            ? `development`
+            : `production`,
+        )
+      }
+      await collection.preload()
+      const retired = source
+      if (cut === `write after source retirement`) {
+        await collection.cleanup()
+        await collection.preload()
+      }
+      source.begin()
+      source.write({
+        type: `insert`,
+        key: `target`,
+        value: baseline,
+        metadata: `first open`,
+      })
+      await source.commit()
+
+      source.begin()
+      if (cut === `write after transaction invalidation`) {
+        source.write({
+          type: `insert`,
+          key: `taken`,
+          value: { id: `taken`, rank },
+        })
+        source.begin()
+        source.write({
+          type: `update`,
+          key: `taken`,
+          value: { id: `taken`, rank: rank + 1 },
+        })
+        await source.commit()
+      }
+      attemptedRow = {
+        id:
+          cut === `duplicate source key` ||
+          cut === `equal source re-insert` ||
+          writesMetadata
+            ? `target`
+            : cut === `invalid key from the source`
+              ? (null as unknown as string)
+              : `discarded`,
+        rank: cut === `equal source re-insert` ? 0 : rank,
+      }
+      if (usesSameRow) {
+        baseline.rank = rank
+        attemptedRow = baseline
+      }
+      if (writesMetadata) source.metadata?.row.set(`target`, `pending`)
+      const controls =
+        cut === `write after source retirement` ? retired : source
+      let attemptedWrite = `returned`
+      try {
+        controls.write({
+          type: usesSameRow || writesMetadata ? `update` : `insert`,
+          value: attemptedRow,
+        })
+      } catch (error) {
+        attemptedWrite = outcome(error)
+        if (usesSameRow) baseline.rank = 0
+      }
+      const openMetadata = source.metadata?.row.get(`target`)
+      let openReceipt = `applied`
+      try {
+        await source.commit()
+      } catch (error) {
+        openReceipt = outcome(error)
+      }
+      source.begin()
+      source.write({
+        type: `insert`,
+        key: `sibling`,
+        value: { id: `sibling`, rank },
+      })
+      await source.commit()
+      observe(`sync write attempt reached`, cut)
+      observe(`settled sync write attempt`, {
+        attemptedKeyReads,
+        attemptedWrite,
+        openReceipt,
+        openMetadata,
+        rows: [...collection.base.values()].sort((a, b) =>
+          String(a.id).localeCompare(String(b.id)),
+        ),
+        metadata: source.metadata?.row.get(`target`),
+      })
+    } catch (error) {
+      observe(`settled sync write attempt`, { failure: outcome(error) })
+    } finally {
+      if (usesSameRow) vi.unstubAllEnvs()
+      await client.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `sync write attempt reached` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `settled sync write attempt`,
+      syncWriteAdmissionLaw,
+      trace.find(
+        ({ checkpoint }) => checkpoint === `settled sync write attempt`,
+      )?.value,
       expected,
     ) ?? pass,
 })
