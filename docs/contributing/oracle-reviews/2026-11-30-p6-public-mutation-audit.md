@@ -654,3 +654,15 @@ M3074 through M3077 at the source metadata comparison. An echoed notice
 covered by a keys-only gap reply cannot restore rowless metadata from a
 prior run. This cell already existed and was absent from the earlier
 narrow selection. The combined audit leaves 58 open anchors.
+
+### Targeted notices for held and unseen rows
+
+The fixed and random campaigns each reach five histories in four states.
+A differing hint for an accepted row behind a core hold reads the durable
+row. An equal hint keeps the accepted row and starts no read. Active
+demand receives the complete durable row when an unseen key arrives as a
+sparse hint. An unseen key after retirement causes no read or publication.
+
+All 17 tests passed. At seed 2220047 the focused check rejected seven of
+nine variants at the public row or provider-read comparison. The combined
+record leaves 51 anchors open.
