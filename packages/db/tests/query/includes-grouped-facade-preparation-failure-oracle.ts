@@ -21,7 +21,11 @@ import type { Observation } from '../oracle-property.js'
  * the earlier child-only output and its failure. An immediate root offer
  * can fail before returning a receipt, but a later accepted root whose
  * output still needs the crashed facade must reject application with the
- * same cause. See ARCHITECTURE.md,
+ * same cause. Retained index handles keep the prior membership at rejection,
+ * in both crash callbacks, and while a later root awaits or rejects application.
+ * A thrown value can be an Error, null, or undefined. Failure presence is
+ * separate from that value: a healthy root has no matching cause.
+ * See ARCHITECTURE.md,
  * Coherent publication and applied sync receipts.
  */
 const facadeCrashesBeforeRootAcceptance =
@@ -37,7 +41,26 @@ export const failedGroupedPreparationCases = [
 ] as const
 
 type Scenario = (typeof failedGroupedPreparationCases)[number]
-type History = { keyOffset: number; value: number; scenario: Scenario }
+export const failedGroupedPreparationCauseKinds = [
+  'error',
+  'null',
+  'undefined',
+] as const
+export type FailedGroupedPreparationCauseKind =
+  (typeof failedGroupedPreparationCauseKinds)[number]
+type History = {
+  keyOffset: number
+  value: number
+  scenario: Scenario
+  causeKind?: FailedGroupedPreparationCauseKind
+}
+
+export function failedGroupedPreparationCauseState(
+  scenario: Scenario,
+  causeKind: FailedGroupedPreparationCauseKind,
+) {
+  return `${scenario}: thrown ${causeKind}` as const
+}
 type Row = { id: number; value: number }
 type SourceRow = Row & { group: number; kind: 'parent' | 'child' }
 
@@ -48,14 +71,38 @@ const failureReached = 'failed grouped preparation reached both facades'
 const retryGroup = 'a second child-only group uses the failed facade'
 const firstHold = 'the original child-only group waits for its own facade'
 
+type RetainedIndexReads = Array<{
+  priorKeys: Array<string | number>
+  proposedKeys: Array<string | number>
+  repeatedGroupKeys: Array<string | number>
+}>
+type CrashIndexReads = Array<{
+  callback: 'health' | 'status'
+  indexes: RetainedIndexReads
+}>
+
 // Three independently routed parents give the failed group two participants
 // and leave a third facade outside its causal scope. Expected row values come
 // from the authored source and the publication's own readiness and verdict.
-export function modelFailedGroupedPreparation({ value, scenario }: History) {
+export function modelFailedGroupedPreparation({
+  keyOffset,
+  value,
+  scenario,
+}: History) {
   const failedBeforeAcceptance = scenario === facadeCrashesBeforeRootAcceptance
   const depends =
     failedBeforeAcceptance || scenario === failedGroupedPreparationCases[2]
   const held = scenario === failedGroupedPreparationCases[1] || depends
+  // Neither failed group may replace either child's installed index membership.
+  // Keys come from the authored children, independently of the BTree drafts.
+  const retainedIndexes: RetainedIndexReads = [4, 5].map((offset) => ({
+    priorKeys: [keyOffset + offset],
+    proposedKeys: [],
+    repeatedGroupKeys: [],
+  }))
+  const crashIndexReads: CrashIndexReads = (['health', 'status'] as const).map(
+    (callback) => ({ callback, indexes: retainedIndexes }),
+  )
   return [
     ...(scenario === failedGroupedPreparationCases[3]
       ? [
@@ -65,6 +112,7 @@ export function modelFailedGroupedPreparation({ value, scenario }: History) {
               error: null,
               persisting: true,
               currentValues: [0, 0, 0],
+              retainedIndexes,
               preparationCalls: 0,
             },
           },
@@ -83,6 +131,8 @@ export function modelFailedGroupedPreparation({ value, scenario }: History) {
             }
           : {}),
         facadeValues: [0, 0, 0],
+        retainedIndexes,
+        facadeCrashIndexReads: crashIndexReads,
         valuesAtCrash: [[0, 0, 0]],
         events: [],
       },
@@ -95,6 +145,7 @@ export function modelFailedGroupedPreparation({ value, scenario }: History) {
               error: 'original cause',
               rootStatus: 'ready',
               facadeValues: [0, 0, 0],
+              retainedIndexes,
               events: [],
               reenteredFailedPreparation: false,
             },
@@ -110,6 +161,7 @@ export function modelFailedGroupedPreparation({ value, scenario }: History) {
         acceptance: depends ? 'fulfilled' : 'missing',
         application: depends ? 'pending' : 'missing',
         independentFacade: held ? 0 : value + 10,
+        retainedIndexes,
       },
     },
     {
@@ -119,6 +171,8 @@ export function modelFailedGroupedPreparation({ value, scenario }: History) {
         rootHasOriginalCause: depends,
         rootValue: 0,
         facadeValues: [0, 0, depends ? 0 : value + 10],
+        retainedIndexes,
+        rootCrashIndexReads: depends ? crashIndexReads : [],
         acceptance: depends ? 'fulfilled' : 'missing',
         application: depends ? 'original cause' : 'missing',
         events: depends ? [] : [[2, value + 10]],
@@ -135,24 +189,158 @@ export function modelFailedGroupedPreparation({ value, scenario }: History) {
   ]
 }
 
+// Each calibration corrupts only one promised observation cut. Keeping the
+// other reads intact distinguishes a callback-time leak from a settled leak.
+export const failedGroupedIndexFaults = [
+  {
+    name: 'facade crash health reads rejected index membership',
+    scenario: failedGroupedPreparationCases[0],
+    checkpoint: failedGroup,
+    field: 'facadeCrashIndexReads',
+    callback: 'health',
+  },
+  {
+    name: 'facade crash status reads rejected index membership',
+    scenario: failedGroupedPreparationCases[0],
+    checkpoint: failedGroup,
+    field: 'facadeCrashIndexReads',
+    callback: 'status',
+  },
+  {
+    name: 'group rejection retains rejected index membership',
+    scenario: failedGroupedPreparationCases[0],
+    checkpoint: failedGroup,
+    field: 'retainedIndexes',
+  },
+  {
+    name: 'pre-acceptance rejection retains rejected index membership',
+    scenario: facadeCrashesBeforeRootAcceptance,
+    checkpoint: failedGroup,
+    field: 'retainedIndexes',
+  },
+  {
+    name: 'an accepted dependent root exposes rejected index membership',
+    scenario: failedGroupedPreparationCases[2],
+    checkpoint: laterOffer,
+    field: 'retainedIndexes',
+  },
+  {
+    name: 'root crash health reads rejected index membership',
+    scenario: failedGroupedPreparationCases[2],
+    checkpoint: laterSettlement,
+    field: 'rootCrashIndexReads',
+    callback: 'health',
+  },
+  {
+    name: 'root crash status reads rejected index membership',
+    scenario: failedGroupedPreparationCases[2],
+    checkpoint: laterSettlement,
+    field: 'rootCrashIndexReads',
+    callback: 'status',
+  },
+  {
+    name: 'dependent root rejection retains rejected index membership',
+    scenario: facadeCrashesBeforeRootAcceptance,
+    checkpoint: laterSettlement,
+    field: 'retainedIndexes',
+  },
+] as const
+
+export function corruptFailedGroupedIndex(
+  trace: ReadonlyArray<Observation>,
+  { keyOffset }: Pick<History, 'keyOffset'>,
+  fault: (typeof failedGroupedIndexFaults)[number],
+): Array<Observation> {
+  const leak = (indexes: RetainedIndexReads): RetainedIndexReads =>
+    indexes.map((index, position) =>
+      position === 0
+        ? { ...index, priorKeys: [], proposedKeys: [keyOffset + 4] }
+        : index,
+    )
+  return trace.map((entry) => {
+    if (entry.checkpoint !== fault.checkpoint) return entry
+    const snapshot = entry.value as Record<string, unknown>
+    const field =
+      'callback' in fault
+        ? (snapshot[fault.field] as CrashIndexReads).map((read) =>
+            read.callback === fault.callback
+              ? { ...read, indexes: leak(read.indexes) }
+              : read,
+          )
+        : leak(snapshot[fault.field] as RetainedIndexReads)
+    return { ...entry, value: { ...snapshot, [fault.field]: field } }
+  })
+}
+
+export const failedGroupedCauseFaults = [
+  {
+    name: 'an absent healthy-root problem matches the thrown undefined value',
+    scenario: failedGroupedPreparationCases[0],
+    causeKind: 'undefined',
+    field: 'rootHasOriginalCause',
+    value: true,
+  },
+  {
+    name: 'accepted dependent application loses the original null cause',
+    scenario: failedGroupedPreparationCases[2],
+    causeKind: 'null',
+    field: 'application',
+    value: 'unexpected rejection',
+  },
+  {
+    name: 'accepted application loses the pre-acceptance undefined cause',
+    scenario: facadeCrashesBeforeRootAcceptance,
+    causeKind: 'undefined',
+    field: 'application',
+    value: 'unexpected rejection',
+  },
+] as const
+
+// Cause fidelity includes an absent problem as a different observation. These
+// corruptions preserve all rows, indexes, and receipt acceptance observations.
+export function corruptFailedGroupedCause(
+  trace: ReadonlyArray<Observation>,
+  fault: (typeof failedGroupedCauseFaults)[number],
+) {
+  return trace.map((entry) =>
+    entry.checkpoint === laterSettlement
+      ? {
+          ...entry,
+          value: { ...(entry.value as object), [fault.field]: fault.value },
+        }
+      : entry,
+  )
+}
+
 export function reachedFailedGroupedPreparation(
-  { scenario }: History,
+  { scenario, causeKind = 'error' }: History,
   trace: ReadonlyArray<Observation>,
 ) {
   const reach = trace.find(({ checkpoint }) => checkpoint === failureReached)
     ?.value as
-    { attempts: ReadonlyArray<number>; sourceApplied: boolean } | undefined
+    | {
+        attempts: ReadonlyArray<number>
+        sourceApplied: boolean
+        thrownCauseKind: FailedGroupedPreparationCauseKind | 'missing'
+      }
+    | undefined
   return reach?.sourceApplied &&
+    reach.thrownCauseKind === causeKind &&
     reach.attempts.includes(0) &&
     reach.attempts.includes(1)
-    ? [scenario]
+    ? [
+        scenario,
+        ...(causeKind === 'error'
+          ? []
+          : [failedGroupedPreparationCauseState(scenario, causeKind)]),
+      ]
     : []
 }
 
 // The same public sync entry writes two children, then only the independent
 // child or its parent. Both prepared indexes are real BTree subclasses.
 export async function driveFailedGroupedPreparation(
-  { keyOffset, value, scenario }: History,
+  { keyOffset, value, scenario, causeKind = 'error' }: History,
   observe: (checkpoint: string, value: unknown) => void,
 ) {
   const parents = [1, 2, 3].map((group): SourceRow => ({
@@ -203,7 +391,14 @@ export async function driveFailedGroupedPreparation(
           ),
         })),
   })
-  const fault = new Error('required grouped facade preparation failed')
+  const fault =
+    causeKind === 'error'
+      ? new Error('required grouped facade preparation failed')
+      : causeKind === 'null'
+        ? null
+        : undefined
+  const hasOriginalCause = ({ error }: Collection<Row>['health']) =>
+    error != null && Object.is(error.cause, fault)
   const rejection = (error: unknown) =>
     error === fault ? 'original cause' : 'unexpected rejection'
   const failedBeforeAcceptance = scenario === facadeCrashesBeforeRootAcceptance
@@ -304,6 +499,16 @@ export async function driveFailedGroupedPreparation(
       facades.map(
         (facade, index) => facade.base.get(children[index]!.id)?.value,
       )
+    const retainedIndexes: Array<ReturnType<Collection<Row>['createIndex']>> =
+      []
+    const readRetainedIndexes = (): RetainedIndexReads =>
+      retainedIndexes.map((index) => ({
+        priorKeys: [...index.equalityLookup(0)],
+        proposedKeys: [...index.equalityLookup(value)],
+        repeatedGroupKeys: [...index.equalityLookup(value + 5)],
+      }))
+    const facadeCrashIndexReads: CrashIndexReads = []
+    const rootCrashIndexReads: CrashIndexReads = []
     const events: Array<[number, number]> = []
     const valuesAtCrash: Array<ReturnType<typeof facadeValues>> = []
     const valuesAtRootCrash: Array<{
@@ -312,6 +517,8 @@ export async function driveFailedGroupedPreparation(
     }> = []
     const attempts: Array<number> = []
     let indexThrew = false
+    let thrownCauseKind: FailedGroupedPreparationCauseKind | 'missing' =
+      'missing'
     const rootSubscription = root.subscribeChanges(
       (changes) => {
         for (const { value: row } of changes) events.push([-1, row.value])
@@ -333,6 +540,22 @@ export async function driveFailedGroupedPreparation(
       valuesAtCrash.push(facadeValues())
     })
     subscriptions.push(stop)
+    // Crash status and health are separate public observation cuts. A correct
+    // base alone cannot reveal a prepared index that escaped isolated storage.
+    for (const [collection, reads] of [
+      [facades[1]!, facadeCrashIndexReads],
+      [root, rootCrashIndexReads],
+    ] as const) {
+      subscriptions.push(
+        collection.on('status:crashed', () => {
+          reads.push({ callback: 'status', indexes: readRetainedIndexes() })
+        }),
+        collection.on('health:change', () => {
+          if (hasOriginalCause(collection.health))
+            reads.push({ callback: 'health', indexes: readRetainedIndexes() })
+        }),
+      )
+    }
     for (const [index, facade] of facades.entries()) {
       const subscription = facade.subscribeChanges(
         (changes) => {
@@ -348,13 +571,21 @@ export async function driveFailedGroupedPreparation(
             attempts.push(index)
             if (index === 1 && (!failedBeforeAcceptance || !indexThrew)) {
               indexThrew = true
+              thrownCauseKind =
+                fault === undefined
+                  ? 'undefined'
+                  : fault === null
+                    ? 'null'
+                    : 'error'
               throw fault
             }
           }
           super.update(id, previous, next)
         }
       }
-      facade.createIndex((row) => row.value, { indexType: PreparingIndex })
+      retainedIndexes.push(
+        facade.createIndex((row) => row.value, { indexType: PreparingIndex }),
+      )
     }
     const heldFirst = scenario === failedGroupedPreparationCases[3]
     const first = heldFirst
@@ -372,6 +603,7 @@ export async function driveFailedGroupedPreparation(
         error: groupError,
         persisting: first?.local.state === 'persisting',
         currentValues: facadeValues(),
+        retainedIndexes: readRetainedIndexes(),
         preparationCalls: attempts.length,
       })
       firstGate.resolve()
@@ -382,11 +614,15 @@ export async function driveFailedGroupedPreparation(
     observe(failedGroup, {
       error: groupError,
       rootStatus: root.status,
-      failedFacadeHasOriginalCause: facades[1]!.health.error?.cause === fault,
+      failedFacadeHasOriginalCause: hasOriginalCause(facades[1]!.health),
       ...(failedBeforeAcceptance
         ? { rootOffer, rootValues: rootValues() }
         : {}),
       facadeValues: facadeValues(),
+      retainedIndexes: readRetainedIndexes(),
+      facadeCrashIndexReads: facadeCrashIndexReads.sort((left, right) =>
+        left.callback.localeCompare(right.callback),
+      ),
       valuesAtCrash,
       events: [...events],
     })
@@ -401,6 +637,7 @@ export async function driveFailedGroupedPreparation(
         error: retryError,
         rootStatus: root.status,
         facadeValues: facadeValues(),
+        retainedIndexes: readRetainedIndexes(),
         events: [...events],
         reenteredFailedPreparation: attempts.length !== originalAttempts,
       })
@@ -433,15 +670,20 @@ export async function driveFailedGroupedPreparation(
       acceptance,
       application,
       independentFacade: facadeValues()[2],
+      retainedIndexes: readRetainedIndexes(),
     })
     gate.resolve()
     await settle
     await new Promise<void>((resolve) => setTimeout(resolve, 0))
     observe(laterSettlement, {
       rootStatus: root.status,
-      rootHasOriginalCause: root.health.error?.cause === fault,
+      rootHasOriginalCause: hasOriginalCause(root.health),
       rootValue: root.base.get(parents[2]!.id)?.value,
       facadeValues: facadeValues(),
+      retainedIndexes: readRetainedIndexes(),
+      rootCrashIndexReads: rootCrashIndexReads.sort((left, right) =>
+        left.callback.localeCompare(right.callback),
+      ),
       acceptance,
       application,
       events: [...events],
@@ -451,7 +693,11 @@ export async function driveFailedGroupedPreparation(
       reenteredFailedPreparation: attempts.length !== originalAttempts,
       scheduledFailures,
     })
-    observe(failureReached, { attempts: firstAttempts, sourceApplied })
+    observe(failureReached, {
+      attempts: firstAttempts,
+      sourceApplied,
+      thrownCauseKind,
+    })
   }, [
     () => firstGate.resolve(),
     () => firstSettlement,

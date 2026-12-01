@@ -24,15 +24,19 @@ import {
 import {
   driveFailedGroupedPreparation,
   failedGroupedPreparationCases,
+  failedGroupedPreparationCauseKinds,
+  failedGroupedPreparationCauseState,
   modelFailedGroupedPreparation,
   reachedFailedGroupedPreparation,
 } from './includes-grouped-facade-preparation-failure-oracle.js'
 import {
   driveReentrantRootOffer,
   modelReentrantRootOffer,
+  preservesReentrantRootOfferEvents,
   reachedReentrantRootOffer,
   reentrantRootOfferCases,
 } from './includes-reentrant-root-offer-oracle.js'
+import type { FailedGroupedPreparationCauseKind } from './includes-grouped-facade-preparation-failure-oracle.js'
 import type { SyncAppliedReceipt, SyncConfig } from '../../src/types.js'
 import type { Observation, Verdict } from '../oracle-property.js'
 
@@ -51,6 +55,12 @@ import type { Observation, Verdict } from '../oracle-property.js'
  * The accepted root keeps the older dependency. A facade's later local
  * mutation can crash it after its earlier write has already applied.
  * An unrelated result can still publish because the earlier write succeeded.
+ * The later mutation keeps its original failure directly or, when restoring
+ * its failed callback also throws, as the cause of an
+ * AggregateError with separate restoration diagnostics. This follows
+ * Transaction.mutate's established aggregation contract (error 174 and
+ * optimistic-transaction.test.ts); it does not relax an applied receipt's
+ * exact rejection cause or promise recovery of crashed custom index storage.
  * A subsequent child-only result for a different facade can apply even when
  * an earlier standalone write or child-only group failed preparation. The
  * failed facade keeps its prior rows.
@@ -304,6 +314,37 @@ export const facadeQueuePublicationCases = [
   ...reentrantRootOfferCases,
 ] as const
 
+// Existing scenario constructions keep Error faults as controls. The added
+// constructions cross each grouped schedule with both non-Error thrown values.
+// Node campaigns and the browser receiver use these same plans.
+export const facadeQueuePublicationPlans = [
+  ...facadeQueuePublicationCases.map((scenario) => ({
+    name: scenario,
+    scenario,
+    causeKind: 'error' as const,
+    indexFailurePlacement: undefined,
+  })),
+  ...failedGroupedPreparationCases.flatMap((scenario) =>
+    (['null', 'undefined'] as const).map((causeKind) => ({
+      name: failedGroupedPreparationCauseState(scenario, causeKind),
+      scenario,
+      causeKind,
+      indexFailurePlacement: undefined,
+    })),
+  ),
+  ...(
+    [
+      facadeCrashesAfterSuccessfulPredecessor,
+      facadeCrashesAfterInterveningRoot,
+    ] as const
+  ).map((scenario) => ({
+    name: `${scenario} after the index wrote`,
+    scenario,
+    causeKind: 'error' as const,
+    indexFailurePlacement: 'after index write' as const,
+  })),
+]
+
 function reentrantRootOffer(
   scenario: (typeof facadeQueuePublicationCases)[number],
 ) {
@@ -325,18 +366,83 @@ function failedFacadeRetirement(
 }
 
 export function facadeQueuePublicationArbitrary() {
-  return fc.record({
+  const input = {
     keyOffset: fc.nat({ max: 12 }),
     value: fc.integer({ min: 1, max: 40 }),
-    scenario: fc.constantFrom(...facadeQueuePublicationCases),
-  })
+  }
+  const otherScenarios = facadeQueuePublicationCases.filter(
+    (scenario) =>
+      !failedGroupedPreparation(scenario) && !independentFacadeCrash(scenario),
+  )
+  return fc.oneof(
+    {
+      weight: otherScenarios.length,
+      arbitrary: fc.record({
+        ...input,
+        scenario: fc.constantFrom(...otherScenarios),
+        causeKind: fc.constant('error' as const),
+        indexFailurePlacement: fc.constant(undefined),
+      }),
+    },
+    {
+      weight: failedGroupedPreparationCases.length,
+      arbitrary: fc.record({
+        ...input,
+        scenario: fc.constantFrom(...failedGroupedPreparationCases),
+        causeKind: fc.constantFrom(...failedGroupedPreparationCauseKinds),
+        indexFailurePlacement: fc.constant(undefined),
+      }),
+    },
+    {
+      weight: 2,
+      arbitrary: fc.record({
+        ...input,
+        scenario: fc.constantFrom(
+          facadeCrashesAfterSuccessfulPredecessor,
+          facadeCrashesAfterInterveningRoot,
+        ),
+        causeKind: fc.constant('error' as const),
+        indexFailurePlacement: fc.constantFrom(
+          undefined,
+          'after index write' as const,
+        ),
+      }),
+    },
+  )
 }
 
 export type FacadeQueuePublicationHistory = {
   keyOffset: number
   value: number
   scenario: (typeof facadeQueuePublicationCases)[number]
+  causeKind?: FailedGroupedPreparationCauseKind
+  indexFailurePlacement?: 'after index write'
 }
+
+// Retain the two native-browser histories through the same judgment as the
+// generated before/after-write family, without a separate expected answer.
+export const independentMutationFailureRegressions = [
+  {
+    name: `${facadeCrashesAfterSuccessfulPredecessor}: reported history`,
+    history: {
+      keyOffset: 0,
+      value: 38,
+      scenario: facadeCrashesAfterSuccessfulPredecessor,
+      causeKind: 'error',
+      indexFailurePlacement: undefined,
+    },
+  },
+  {
+    name: `${facadeCrashesAfterInterveningRoot}: reported history`,
+    history: {
+      keyOffset: 10,
+      value: 21,
+      scenario: facadeCrashesAfterInterveningRoot,
+      causeKind: 'error',
+      indexFailurePlacement: undefined,
+    },
+  },
+] satisfies Array<{ name: string; history: FacadeQueuePublicationHistory }>
 
 type VisibleValues = readonly [number, number, number]
 type Subscriber = 'root' | 'first facade' | 'second facade'
@@ -508,6 +614,7 @@ export function modelFacadeQueuePublication({
   keyOffset,
   value,
   scenario,
+  causeKind,
 }: FacadeQueuePublicationHistory): Array<PublicationObservation> {
   const reentrantOffer = reentrantRootOffer(scenario)
   if (reentrantOffer)
@@ -531,6 +638,7 @@ export function modelFacadeQueuePublication({
       keyOffset,
       value,
       scenario: failedGroup,
+      causeKind,
     })
   const installation = groupedFacadeInstall(scenario)
   if (installation) {
@@ -925,6 +1033,9 @@ export function modelFacadeQueuePublication({
     // The predecessor verdict belongs to its write. A later failure of the
     // same Collection cannot change that verdict or affect a different
     // graph result whose writes leave this facade alone.
+    // `mutation` names its primary cause. The comparison permits the documented
+    // restoration AggregateError only with that exact cause,
+    // retaining the separate restoration diagnostics in the observation.
     const intervening = scenario === facadeCrashesAfterInterveningRoot
     const firstValue = value + 1
     const settledReceipt = { acceptance: 'fulfilled', application: 'fulfilled' }
@@ -1191,17 +1302,138 @@ export function modelFacadeQueuePublication({
   ]
 }
 
+/**
+ * Only the independent optimistic mutation admits Transaction.mutate's error
+ * wrapper. Its primary failure stays exact, and an aggregate must retain both
+ * its cause plus a separately recorded restoration diagnostic. The error
+ * array's order and inclusion of the primary error are not public promises.
+ * Every receipt, crash cause and remaining public snapshot stays exact.
+ */
+export const independentMutationFailureFaults = [
+  {
+    name: 'independent mutation aggregate replaces its cause',
+    mutation: {
+      kind: 'aggregate',
+      causeOriginal: false,
+      errors: [
+        { original: false, name: 'Error', message: 'wrong primary' },
+        { original: false, name: 'Error', message: 'restoration failed' },
+      ],
+    },
+  },
+  {
+    name: 'independent mutation aggregate loses its cause',
+    mutation: {
+      kind: 'aggregate',
+      errors: [
+        { original: true, name: 'Error', message: 'original mutation failed' },
+        { original: false, name: 'Error', message: 'restoration failed' },
+      ],
+    },
+  },
+  {
+    name: 'independent mutation aggregate erases restoration diagnostics',
+    mutation: {
+      kind: 'aggregate',
+      causeOriginal: true,
+      errors: [
+        { original: true, name: 'Error', message: 'original mutation failed' },
+      ],
+    },
+  },
+  {
+    name: 'independent mutation returns an unrelated aggregate',
+    mutation: {
+      kind: 'aggregate',
+      causeOriginal: false,
+      errors: [
+        { original: false, name: 'Error', message: 'unrelated primary' },
+        { original: false, name: 'Error', message: 'unrelated secondary' },
+      ],
+    },
+  },
+] as const
+
+// Aggregation promises the primary cause and secondary diagnostics, not the
+// diagnostic array's order or a duplicate of the primary inside that array.
+export const independentMutationFailureAllowedForms = [
+  {
+    name: 'restoration diagnostics precede the primary error',
+    mutation: {
+      kind: 'aggregate',
+      causeOriginal: true,
+      errors: [
+        { original: false, name: 'Error', message: 'restoration failed' },
+        { original: true, name: 'Error', message: 'original mutation failed' },
+      ],
+    },
+  },
+  {
+    name: 'restoration diagnostics omit a duplicate primary entry',
+    mutation: {
+      kind: 'aggregate',
+      causeOriginal: true,
+      errors: [
+        { original: false, name: 'Error', message: 'restoration failed' },
+      ],
+    },
+  },
+] as const
+
+export function corruptIndependentMutationFailure(
+  trace: ReadonlyArray<Observation>,
+  fault: (typeof independentMutationFailureFaults)[number],
+): ReadonlyArray<Observation> {
+  return trace.map((entry) =>
+    entry.checkpoint === facadeCrashesLocally
+      ? {
+          ...entry,
+          value: { ...(entry.value as object), mutation: fault.mutation },
+        }
+      : entry,
+  )
+}
+
+function keepsMutationPrimary(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false
+  const outcome = value as {
+    kind?: string
+    original?: boolean
+    causeOriginal?: boolean
+    errors?: Array<{ original?: boolean; name?: string; message?: string }>
+  }
+  if (outcome.kind === 'direct') return outcome.original === true
+  return (
+    outcome.kind === 'aggregate' &&
+    outcome.causeOriginal === true &&
+    Array.isArray(outcome.errors) &&
+    outcome.errors.some(
+      (error) =>
+        error.original === false &&
+        typeof error.name === 'string' &&
+        typeof error.message === 'string',
+    )
+  )
+}
+
 export function checkFacadeQueuePublication(
-  _history: FacadeQueuePublicationHistory,
+  history: FacadeQueuePublicationHistory,
   trace: ReadonlyArray<Observation>,
   model: ReturnType<typeof modelFacadeQueuePublication>,
 ): Verdict {
   for (const [index, expected] of model.entries()) {
     const actual = trace[index]
+    const observed = actual?.value as { mutation?: unknown } | undefined
+    const value =
+      expected.checkpoint === facadeCrashesLocally &&
+      keepsMutationPrimary(observed?.mutation)
+        ? { ...observed, mutation: 'original cause' }
+        : actual?.value
     if (
       actual?.checkpoint !== expected.checkpoint ||
       ![expected.value, ...(expected.alternatives ?? [])].some(
-        (value) => JSON.stringify(actual.value) === JSON.stringify(value),
+        (expectedValue) =>
+          JSON.stringify(value) === JSON.stringify(expectedValue),
       )
     ) {
       return {
@@ -1213,6 +1445,16 @@ export function checkFacadeQueuePublication(
       }
     }
   }
+  if (
+    reentrantRootOffer(history.scenario) &&
+    !preservesReentrantRootOfferEvents(trace)
+  )
+    return {
+      kind: 'violation',
+      checkpoint: 'the accepted root offer settles',
+      law: facadeQueuePublicationLaw,
+      difference: 'a previously delivered callback changed across checkpoints',
+    }
   return { kind: 'pass' }
 }
 
@@ -1386,10 +1628,19 @@ export function reachedFacadeQueuePublication(
     const localCrash = trace.find(
       ({ checkpoint }) => checkpoint === facadeCrashesLocally,
     )?.value as { facadeHasOriginalCause?: boolean } | undefined
+    const placement = trace.find(
+      ({ checkpoint }) =>
+        checkpoint === 'the ordinary index fails after its write',
+    )?.value
     return held?.firstPending &&
       held.facadeReceipt?.acceptance === 'fulfilled' &&
-      localCrash?.facadeHasOriginalCause
-      ? [history.scenario]
+      localCrash?.facadeHasOriginalCause &&
+      placement === Boolean(history.indexFailurePlacement)
+      ? [
+          history.indexFailurePlacement
+            ? `${history.scenario} after the index wrote`
+            : history.scenario,
+        ]
       : []
   }
   const witness = trace.find(
@@ -1457,7 +1708,13 @@ type SourceRow = {
 // directly to each facade as well as the root so a child-only split is public
 // even when the root holds no row changes to announce.
 export async function driveFacadeQueuePublication(
-  { keyOffset, value, scenario }: FacadeQueuePublicationHistory,
+  {
+    keyOffset,
+    value,
+    scenario,
+    causeKind,
+    indexFailurePlacement,
+  }: FacadeQueuePublicationHistory,
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
   const reentrantOffer = reentrantRootOffer(scenario)
@@ -1478,7 +1735,7 @@ export async function driveFacadeQueuePublication(
   const failedGroup = failedGroupedPreparation(scenario)
   if (failedGroup)
     return driveFailedGroupedPreparation(
-      { keyOffset, value, scenario: failedGroup },
+      { keyOffset, value, scenario: failedGroup, causeKind },
       observe,
     )
   const firstParent: SourceRow = {
@@ -1615,6 +1872,7 @@ export async function driveFacadeQueuePublication(
   let trackNextRoot = false
   let indexUpdateEntered = false
   let earlierIndexAttempts = 0
+  let localIndexWrote = false
   let delayNext = false
   let forwardRoot: (() => void) | undefined
   let offeredAccepted = false
@@ -1785,7 +2043,13 @@ export async function driveFacadeQueuePublication(
           previous: FacadeRow,
           next: FacadeRow,
         ) {
-          if (crashesIndependently && next.value === -3) throw fault
+          if (crashesIndependently && next.value === -3) {
+            if (indexFailurePlacement) {
+              super.update(key, previous, next)
+              localIndexWrote = true
+            }
+            throw fault
+          }
           if (next.value === value + 1) {
             indexUpdateEntered = true
             earlierIndexAttempts++
@@ -2512,7 +2776,17 @@ export async function driveFacadeQueuePublication(
         autoCommit: false,
         mutationFn: async () => {},
       })
-      let mutation = 'fulfilled'
+      let mutation:
+        | { kind: 'fulfilled' }
+        | { kind: 'direct'; original: boolean }
+        | {
+            kind: 'aggregate'
+            causeOriginal: boolean
+            errors: Array<{ original: boolean; name: string; message: string }>
+          }
+        | { kind: 'other rejection'; name: string; message: string } = {
+        kind: 'fulfilled',
+      }
       try {
         localFailure.mutate(() =>
           first.update(
@@ -2524,7 +2798,21 @@ export async function driveFacadeQueuePublication(
           ),
         )
       } catch (error) {
-        mutation = classifyRejection(error)
+        const describe = (part: unknown) => ({
+          original: Object.is(part, fault),
+          name: part instanceof Error ? part.name : typeof part,
+          message: part instanceof Error ? part.message : String(part),
+        })
+        mutation =
+          error === fault
+            ? { kind: 'direct', original: true }
+            : error instanceof AggregateError
+              ? {
+                  kind: 'aggregate',
+                  causeOriginal: Object.is(error.cause, fault),
+                  errors: error.errors.map(describe),
+                }
+              : { kind: 'other rejection', ...describe(error) }
       }
       observe(facadeCrashesLocally, {
         mutation,
@@ -2556,6 +2844,7 @@ export async function driveFacadeQueuePublication(
         receipt: { ...receipt },
         publication: snapshot(),
       })
+      observe('the ordinary index fails after its write', localIndexWrote)
       return
     }
     if (laterRoot) {

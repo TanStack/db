@@ -6,9 +6,7 @@ import {
   checkReplayVerdict,
   modelReplayVerdict,
   reachedReplayVerdict,
-  replayVerdictCases,
   replayVerdictHistories,
-  replayVerdictState,
 } from '../../../query-db-collection/tests/queued-answer-replay-verdict-receiving-oracle.js'
 import type { ReplayVerdictHistory } from '../../../query-db-collection/tests/queued-answer-replay-verdict-receiving-oracle.js'
 import type { Observation } from '../../tests/oracle-property.js'
@@ -38,14 +36,16 @@ const script = build({
   define: { 'process.env.NODE_ENV': JSON.stringify('test') },
 }).then(({ outputFiles }) => outputFiles[0]!.text)
 
-const [base] = fc.sample(replayVerdictHistories.arbitrary, {
-  seed: 20261124,
-  numRuns: 1,
-})
-
-for (const priorSibling of replayVerdictCases) {
-  const history = { ...base!, priorSibling }
-  test(replayVerdictState(priorSibling), async ({ page }) => {
+for (const [
+  index,
+  construction,
+] of replayVerdictHistories.constructed.entries()) {
+  const [base] = fc.sample(replayVerdictHistories.arbitrary, {
+    seed: 20261124 + index,
+    numRuns: 1,
+  })
+  const history = construction.build(base!)
+  test(construction.name, async ({ page }) => {
     await page.addScriptTag({ content: await script })
     const trace = await page.evaluate((input) => {
       const host = globalThis as typeof globalThis & {
@@ -59,9 +59,8 @@ for (const priorSibling of replayVerdictCases) {
       body: JSON.stringify({ history, trace }),
       contentType: 'application/json',
     })
-    expect(reachedReplayVerdict(history, trace)).toContain(
-      replayVerdictState(priorSibling),
-    )
+    const states = reachedReplayVerdict(history, trace)
+    for (const state of construction.enters) expect(states).toContain(state)
     const verdict = checkReplayVerdict(
       history,
       trace,

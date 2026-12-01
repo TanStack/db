@@ -4,6 +4,8 @@ import { expect } from 'vitest'
 import { z } from 'zod'
 import { createCollection } from '../src/collection/index.js'
 import { createDeferred } from '../src/deferred.js'
+import { BasicIndex } from '../src/indexes/basic-index.js'
+import { BTreeIndex } from '../src/indexes/btree-index.js'
 import { createLiveQueryCollection } from '../src/query/index.js'
 import { whenSyncAccepted } from '../src/sync-receipt.js'
 import { createTransaction } from '../src/transactions.js'
@@ -26,7 +28,9 @@ import type { CollectionConfig, SyncConfig } from '../src/types.js'
  * `commit()` returns (or a wrapping sync finishes its durable step), and
  * visible, when it applies and publishes. Handler-facing writes wait for
  * acceptance, so a mutation handler may write, and await, its own server row.
- * Commit receipts, subset loads, and readiness wait for visibility. A handler
+ * Commit receipts and subset loads wait for visibility; subscription and
+ * initial-query readiness follow those loads. Collection readiness waits for
+ * acceptance. A handler
  * that awaits a visibility receipt held by its own transaction, such as an
  * on-demand load of its own Collection, waits for itself and never returns.
  * Queued sync transactions apply when no optimistic transaction is
@@ -55,7 +59,8 @@ import type { CollectionConfig, SyncConfig } from '../src/types.js'
  * that key in the same drain is remote without another local owner.
  *
  * The reference model has three small parts: the applied synced rows, an
- * ordered list of optimistic transactions with one mutation each, and a queue
+ * ordered list of optimistic transactions with one mutation for this Collection
+ * (another Collection's same-key mutation is deliberately projected away), and a queue
  * of accepted sync transactions. `visible()` folds held completed
  * transactions, then pending and persisting ones, over the applied rows.
  * It does not reuse production caches, pending-mutation mergers, or
@@ -133,9 +138,11 @@ import type { CollectionConfig, SyncConfig } from '../src/types.js'
  * metadata, immutable handler payloads, promise outcomes, the rows visible
  * when the settlement waiter fulfills, downstream query state, and complete
  * publication cuts. A second subscriber starts without initial state, so no
- * sent-key filter can hide an invalid message. Each of its batches must be
- * valid for its replica: an insert names an absent key, and an update or
- * delete names a present one. Wrong-answer mutants prove these observations
+ * sent-key filter can hide a missing final row. Ordinary histories check its
+ * batches against that replica. In callback-roundtrip histories a nested
+ * publication can supersede an older suffix for a later listener: before-images
+ * name authored global transitions, while the listener's keyed fold and real
+ * downstream query must still converge. Wrong-answer mutants prove these observations
  * reject wrong keys, partial batches, stale previous values, and transient
  * fields.
  */
@@ -208,7 +215,12 @@ export type OptimisticStep =
   // The trigger publishes first; its subscriber commits all later batches
   // while core is still draining. A truncate in the suffix releases them as
   // one subsequent drain, preserving their source order.
-  | { type: `reentrant`; trigger: SourceBatch; batches: Array<SourceBatch> }
+  | {
+      type: `reentrant`
+      trigger: SourceBatch
+      batches: Array<SourceBatch>
+      rollbackSlot?: number
+    }
   // Durable writes run one at a time. `hold-store` holds the next one until
   // `release-store`; every later durable write waits behind it.
   | { type: `hold-store` }
@@ -822,13 +834,32 @@ export const optimisticStep: fc.Arbitrary<OptimisticStep> = fc.oneof(
     }),
   },
 )
-export const optimisticHistory = fc.record({
-  initial: fc.uniqueArray(historyRow, {
-    selector: (row) => row.id,
-    maxLength: 3,
-  }),
-  steps: fc.array(optimisticStep, { minLength: 2, maxLength: 24 }),
+const rollbackDuringTruncate = fc.record({
+  type: fc.constant('reentrant' as const),
+  trigger: sourceBatch.filter((batch) => batch.truncate),
+  batches: fc.array(sourceBatch, { maxLength: 0 }),
+  rollbackSlot: fc.nat(5),
 })
+// Both production drivers accept this shared grammar, including cross-Collection
+// holds and rollback from a raw truncate callback.
+export const optimisticHistory = fc.record(
+  {
+    initial: fc.uniqueArray(historyRow, {
+      selector: (row) => row.id,
+      maxLength: 3,
+    }),
+    steps: fc.array(
+      fc.oneof(
+        { weight: 8, arbitrary: optimisticStep },
+        { weight: 1, arbitrary: rollbackDuringTruncate },
+      ),
+      { minLength: 2, maxLength: 24 },
+    ),
+    foreignCollection: fc.boolean(),
+    callbackRollback: fc.boolean(),
+  },
+  { requiredKeys: ['initial', 'steps'] },
+)
 // The core grammar plus store steps. While a hold is outstanding, an
 // in-handler batch does not await acceptance. Every mapped piece has an
 // unmapper, and no step is an object constant (fast-check compares those by
@@ -1732,6 +1763,50 @@ export async function runOptimisticHistory(
           controllers.get(aborted)!.abort()
           counts.abortedDeferred++
         } else if (step.type === `reentrant`) {
+          if (step.rollbackSlot !== undefined) {
+            if (wrapping)
+              throw new Error('The wrapping path has no raw-truncate rollback')
+            if (open) continue
+            const replacementKeys = new Set(
+              sourceOperations(step.trigger).flatMap((operation) =>
+                operation.type === 'row' ? [operation.row.id] : [],
+              ),
+            )
+            const active = model.transactions.flatMap((entry, index) =>
+              (entry.state === 'pending' || entry.state === 'persisting') &&
+              !replacementKeys.has(entry.key)
+                ? [index]
+                : [],
+            )
+            if (!active.length) continue
+            const index = active[step.rollbackSlot % active.length]!
+            const operation = operations[index]!
+            const trigger = resolveSourceBatch(step.trigger)
+            model.sync(trigger)
+            cuts = [before, sorted(model.visible().values())]
+            model.settle(index, false, false)
+            cuts.push(sorted(model.visible().values()))
+            operation.expected = { status: 'rejected' }
+            const stop = collection.on('truncate', () => {
+              if (
+                operation.tx.state === 'pending' ||
+                operation.tx.state === 'persisting'
+              ) {
+                operation.tx.rollback({ isSecondaryRollback: true })
+                operation.done.resolve()
+              }
+            })
+            try {
+              writeSourceBatch(trigger)
+            } finally {
+              stop()
+            }
+            await withinTurns(operation.outcome.settled, 10)
+            counts.settlements++
+            counts.failures++
+            check(`${position}: raw-truncate rollback`)
+            continue
+          }
           if (wrapping)
             throw new Error(
               `The wrapping-sync production path has no reentrant drain`,
@@ -1896,7 +1971,158 @@ export type OptimisticHistory = {
   partialUpdates?: boolean
   /** A schema default for `c` on an insert that omits it. */
   insertDefault?: number
+  /** The same transaction also changes a different Collection's same key. */
+  foreignCollection?: boolean
+  /** A publication callback makes and rolls back one temporary manual edit. */
+  callbackRollback?: boolean
 }
+
+export const optimisticForeignHeldState =
+  'a completed shared transaction holds only this Collection row'
+export const optimisticForeignHeldConstructions = [
+  {
+    name: optimisticForeignHeldState,
+    build: (base: OptimisticHistory): OptimisticHistory => {
+      const first = { ...(base.initial[0] ?? { a: 0, b: 0, c: 0 }), id: 1 }
+      const second = { ...(base.initial[1] ?? { a: 0, b: 0, c: 0 }), id: 2 }
+      const edited = first.a === 2 ? -2 : first.a + 1
+      const confirmed = edited === 2 ? -2 : edited + 1
+      return {
+        initial: [first, second],
+        foreignCollection: true,
+        steps: [
+          {
+            type: 'edit',
+            key: 1,
+            fields: { a: edited },
+            optimistic: true,
+            inHandler: undefined,
+          },
+          {
+            type: 'edit',
+            key: 2,
+            fields: { b: second.b === 2 ? -2 : second.b + 1 },
+            optimistic: true,
+            inHandler: undefined,
+          },
+          {
+            type: 'sync',
+            rows: [{ ...first, a: confirmed }],
+            deletes: [],
+            truncate: false,
+            copies: 1,
+          },
+          { type: 'settle', slot: 0, success: true, cascade: false },
+        ],
+      }
+    },
+  },
+]
+export const optimisticTruncateRollbackState =
+  'a raw truncate callback rolls back an optimistic row before publication'
+export const optimisticTruncateRollbackConstructions = [
+  {
+    name: optimisticTruncateRollbackState,
+    build: (base: OptimisticHistory): OptimisticHistory => {
+      const row = { ...(base.initial[0] ?? { a: 0, b: 0, c: 0 }), id: 1 }
+      return {
+        initial: [row],
+        steps: [
+          {
+            type: 'edit',
+            key: 1,
+            fields: { a: row.a === 2 ? -2 : row.a + 1 },
+            optimistic: true,
+            inHandler: undefined,
+          },
+          {
+            type: 'reentrant',
+            trigger: {
+              type: 'sync',
+              rows: [{ ...row, id: 2 }],
+              deletes: [],
+              truncate: true,
+              copies: 1,
+            },
+            batches: [],
+            rollbackSlot: 0,
+          },
+          {
+            type: 'sync',
+            rows: [row],
+            deletes: [],
+            truncate: false,
+            copies: 1,
+          },
+        ],
+      }
+    },
+  },
+]
+export const optimisticCallbackRollbackState =
+  'a source publication callback rolls back its temporary manual edit'
+export const optimisticQueuedRollbackIndexState =
+  'an indexed rollback publishes directly to its queued source row'
+export const optimisticQueuedRollbackIndexConstructions = [
+  {
+    name: optimisticQueuedRollbackIndexState,
+    build: (base: OptimisticHistory): OptimisticHistory => {
+      const row = { ...(base.initial[0] ?? { a: 0, b: 0, c: 0 }), id: 1 }
+      const edited = row.a === 2 ? -2 : row.a + 1
+      const confirmed = edited === 2 ? -2 : edited + 1
+      return {
+        initial: [row],
+        steps: [
+          {
+            type: 'edit',
+            key: 1,
+            fields: { a: edited },
+            optimistic: true,
+            inHandler: undefined,
+          },
+          {
+            type: 'sync',
+            rows: [{ ...row, a: confirmed }],
+            deletes: [],
+            truncate: false,
+            copies: 1,
+          },
+          { type: 'settle', slot: 0, success: false, cascade: false },
+        ],
+      }
+    },
+  },
+]
+export const optimisticCallbackRollbackConstructions = [
+  {
+    name: optimisticCallbackRollbackState,
+    build: (base: OptimisticHistory): OptimisticHistory => {
+      const first = { ...(base.initial[0] ?? { a: 0, b: 0, c: 0 }), id: 1 }
+      const second = { ...(base.initial[1] ?? { a: 0, b: 0, c: 0 }), id: 2 }
+      return {
+        initial: [first, second],
+        callbackRollback: true,
+        steps: [
+          {
+            type: 'edit',
+            key: 2,
+            fields: { b: second.b === 2 ? -2 : second.b + 1 },
+            optimistic: true,
+            inHandler: undefined,
+          },
+          {
+            type: 'sync',
+            rows: [{ ...first, a: first.a === 2 ? -2 : first.a + 1 }],
+            deletes: [],
+            truncate: false,
+            copies: 1,
+          },
+          { type: 'settle', slot: 0, success: true, cascade: false },
+        ],
+      }
+    },
+  },
+]
 
 /** A source transaction and the message kind of each of its operations. */
 type PlannedBatch = {
@@ -1939,6 +2165,7 @@ type PlanAction =
       position: number
       trigger: PlannedBatch
       batches: Array<PlannedBatch>
+      rollbackIndex?: number
     }
   | { type: `open`; position: number; batch: PlannedBatch }
   | { type: `close`; position: number; commit: boolean }
@@ -2030,6 +2257,28 @@ function replayOptimisticHistory(history: OptimisticHistory) {
   const visible = () => sorted(model.visible().values())
   let cuts = [visible()]
   const owe = (checkpoint: string, extra: Partial<OwedCheckpoint> = {}) => {
+    let allowedCuts = cuts
+    if (
+      history.callbackRollback &&
+      checkpoint !== 'initial' &&
+      !checkpoint.endsWith('(edit)')
+    ) {
+      // The callback's child edit and rollback are real visible actions, even
+      // though their lasting request/row effect is identity. Keep both cuts.
+      allowedCuts = cuts.flatMap((cut) => {
+        if (!cut.length) return [cut]
+        const first = cut[0]!
+        const temporary = {
+          ...first,
+          a: first.a === 2 ? -2 : first.a + 1,
+          $origin: 'local' as const,
+          $hasPendingWrites: true,
+        }
+        return [cut, [temporary, ...cut.slice(1)], cut]
+      })
+      if (allowedCuts.length > cuts.length)
+        states.add(optimisticCallbackRollbackState)
+    }
     // The model keeps two accounts of each request, its owed outcome and its
     // transaction state; they must agree, or the model itself is wrong.
     for (const [index, entry] of model.transactions.entries()) {
@@ -2045,7 +2294,7 @@ function replayOptimisticHistory(history: OptimisticHistory) {
         )
     }
     owed.set(checkpoint, {
-      cuts,
+      cuts: allowedCuts,
       visible: visible(),
       outcomes: outcomes.map((outcome) => ({ ...outcome })),
       requests: model.transactions.map((entry, index) => ({
@@ -2163,6 +2412,15 @@ function replayOptimisticHistory(history: OptimisticHistory) {
       )
       if (!active.length) continue
       const index = active[step.slot % active.length]!
+      const queuedRollback =
+        !step.success &&
+        model.queue.some((batch) =>
+          sourceOperations(batch).some(
+            (operation) =>
+              operation.type === 'row' &&
+              operation.row.id === model.transactions[index]!.key,
+          ),
+        )
       const canceled = model.settle(
         index,
         step.success,
@@ -2175,6 +2433,14 @@ function replayOptimisticHistory(history: OptimisticHistory) {
           ? { status: `rejected`, reason: `handler error` }
           : { status: `rejected` }
       states.add(step.success ? `settlement` : `failure`)
+      if (queuedRollback) states.add(optimisticQueuedRollbackIndexState)
+      if (
+        history.foreignCollection &&
+        model.transactions.some(
+          (entry) => entry.state === 'completed' && entry.held,
+        )
+      )
+        states.add(optimisticForeignHeldState)
       // The drop and the queued sync transactions publish together.
       cuts = [visible()]
       const action: PlanAction = {
@@ -2190,7 +2456,8 @@ function replayOptimisticHistory(history: OptimisticHistory) {
         settledRows: cuts[0],
         // A settlement that changes no visible row publishes nothing. Strict
         // equality, so a row whose zero changed sign counts as changed.
-        quiet: isDeepStrictEqual(before, visible()),
+        quiet:
+          !history.callbackRollback && isDeepStrictEqual(before, visible()),
       })
       continue
     }
@@ -2226,6 +2493,41 @@ function replayOptimisticHistory(history: OptimisticHistory) {
       if (open) continue
       if (!step.trigger.truncate)
         throw new Error(`Reentrant trigger must publish a truncate`)
+      if (step.rollbackSlot !== undefined) {
+        // This dimension isolates publication from attribution: replacement
+        // rows have different keys from the transaction rolled back inside
+        // the raw callback. It selects no same-key nested attribution policy.
+        const replacementKeys = new Set(
+          sourceOperations(step.trigger)
+            .filter((operation) => operation.type === 'row')
+            .map((operation) => operation.row.id),
+        )
+        const active = model.transactions.flatMap((entry, index) =>
+          (entry.state === 'persisting' || entry.state === 'pending') &&
+          !replacementKeys.has(entry.key)
+            ? [index]
+            : [],
+        )
+        if (!active.length) continue
+        const index = active[step.rollbackSlot % active.length]!
+        const trigger = plan(step.trigger)
+        model.sync(step.trigger)
+        cuts = [before, visible()]
+        model.settle(index, false, false)
+        outcomes[index] = { status: 'rejected' }
+        cuts.push(visible())
+        states.add(optimisticTruncateRollbackState)
+        const action: PlanAction = {
+          type: 'reentrant',
+          position,
+          trigger,
+          batches: [],
+          rollbackIndex: index,
+        }
+        actions.push(action)
+        owe(checkpointOf(action), { settledRows: visible() })
+        continue
+      }
       const trigger = plan(step.trigger)
       const batches = step.batches.map(plan)
       if (!batches.some(({ batch }) => batch.truncate))
@@ -2357,13 +2659,54 @@ export function optimisticHistoryModel(plan: OptimisticPlan) {
 /** The states a history entered, which the model names. */
 export function optimisticHistoryReach(
   _plan: OptimisticPlan,
-  _trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
   expected: ReturnType<typeof optimisticHistoryModel>,
 ): Iterable<string> {
-  return expected.states
+  return [...expected.states].filter((state) => {
+    if (state === optimisticTruncateRollbackState)
+      return trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint !== 'cleanup' &&
+          (value as OptimisticObservation).settledDuringTruncate === true,
+      )
+    if (state === optimisticCallbackRollbackState)
+      return trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint !== 'cleanup' &&
+          (value as OptimisticObservation).callbackRoundTrips > 0,
+      )
+    if (state === optimisticQueuedRollbackIndexState)
+      return trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint !== 'cleanup' &&
+          (value as OptimisticObservation).requests.some(
+            (request) => request.state === 'failed',
+          ) &&
+          (value as OptimisticObservation).indexes.length === 6,
+      )
+    return (
+      state !== optimisticForeignHeldState ||
+      trace.some(({ checkpoint, value }) => {
+        if (checkpoint === 'cleanup') return false
+        const seen = value as OptimisticObservation
+        return (
+          seen.requests.some(
+            (request) =>
+              request.state === 'completed' && request.foreignMutations > 0,
+          ) &&
+          seen.receipts.some(([, status]) => status === 'pending') &&
+          seen.rows.some((row) => row.$hasPendingWrites)
+        )
+      })
+    )
+  })
 }
 
 export const optimisticHistoryStates = [
+  optimisticForeignHeldState,
+  optimisticTruncateRollbackState,
+  optimisticCallbackRollbackState,
+  optimisticQueuedRollbackIndexState,
   `edit`,
   `delete`,
   `manual`,
@@ -2421,6 +2764,34 @@ type RecordedPublication = {
   replica: Array<ObservedRow>
   /** The Collection's rows when the callback ran. */
   source: Array<ObservedRow>
+  sourceSize: number
+  indexes: Array<IndexObservation>
+}
+type IndexObservation = {
+  type: string
+  field: (typeof fieldNames)[number]
+  ordered: Array<string | number>
+  exact: Array<Array<string | number>>
+}
+const indexProbes = [-2, -1, 0, 1, 2]
+function expectedIndexes(
+  rows: ReadonlyArray<ObservedRow>,
+): Array<IndexObservation> {
+  return ['BasicIndex', 'BTreeIndex'].flatMap((type) =>
+    fieldNames.map((field) => ({
+      type,
+      field,
+      ordered: [...rows]
+        .sort((left, right) => left[field] - right[field] || left.id - right.id)
+        .map((row) => row.id),
+      exact: indexProbes.map((probe) =>
+        rows
+          .filter((row) => row[field] === probe)
+          .map((row) => row.id)
+          .sort((left, right) => left - right),
+      ),
+    })),
+  )
 }
 /** A publication to the subscriber that started from the visible rows. */
 type RawPublication = {
@@ -2443,10 +2814,13 @@ export type OptimisticObservation = {
     state: string
     modified: HistoryRow
     changes: object
+    foreignMutations: number
   }>
   /** Receipt status of each source transaction that returned one, by id. */
   receipts: Array<[number, `pending` | `fulfilled` | `rejected`]>
   rows: Array<ObservedRow>
+  size: number
+  indexes: Array<IndexObservation>
   replica: Array<ObservedRow>
   rawReplica: Array<ObservedRow>
   downstream: Array<HistoryRow>
@@ -2464,6 +2838,9 @@ export type OptimisticObservation = {
   suffixCommitted?: boolean
   /** An aborted open transaction: its receipt and its acceptance reject. */
   abortedOpen?: { receiptRejected: boolean; acceptanceRejected: boolean }
+  settledDuringTruncate?: boolean
+  reentryError?: string
+  callbackRoundTrips: number
 }
 export type OptimisticCleanup = {
   outcomes: Array<RecordedOutcome>
@@ -2530,6 +2907,8 @@ export function optimisticHistoryDriver(
     }
     const config: CollectionConfig<HistoryRow> = {
       getKey: (row) => row.id,
+      // Histories own cleanup explicitly; wall-clock GC is not an action.
+      gcTime: Infinity,
       onInsert: handler,
       onUpdate: handler,
       onDelete: handler,
@@ -2563,7 +2942,34 @@ export function optimisticHistoryDriver(
     const collection =
       schemaCollection ??
       db.createCollection<HistoryRow>(wrapping ? wrapping.wrap(config) : config)
+    // A Collection projects only its own mutations, even when a public
+    // transaction also writes the same key in another Collection. The model
+    // abstracts those foreign rows away; their deliberately different values
+    // distinguish key overlap from Collection ownership.
+    const foreign = history.foreignCollection
+      ? db.createCollection<HistoryRow>({
+          getKey: (row) => row.id,
+          gcTime: Infinity,
+          sync: {
+            sync: (actions) => {
+              actions.begin()
+              for (const id of new Set(
+                plan.actions.flatMap((action) =>
+                  action.type === 'edit' ? [action.step.key] : [],
+                ),
+              ))
+                actions.write({
+                  type: 'insert',
+                  value: { id, a: -10000, b: -10000, c: -10000 },
+                })
+              actions.commit()
+              actions.markReady()
+            },
+          },
+        })
+      : undefined
     const downstream = db.createLiveQueryCollection({
+      gcTime: Infinity,
       query: (q) => q.from({ row: collection }),
     })
     let sub: ReturnType<typeof collection.subscribeChanges> | undefined
@@ -2584,6 +2990,25 @@ export function optimisticHistoryDriver(
       outcome: ReturnType<typeof observeHistoryPromise<void>>
     }> = []
     const sourceRows = new Map(history.initial.map((row) => [row.id, row]))
+    const retainedIndexes: Array<{
+      type: string
+      field: (typeof fieldNames)[number]
+      index: ReturnType<typeof collection.createIndex>
+    }> = []
+    const readIndexes = (): Array<IndexObservation> =>
+      retainedIndexes.map(({ type, field, index }) => ({
+        type,
+        field,
+        ordered: index.takeFromStart(100),
+        exact: indexProbes.map((probe) =>
+          [...index.equalityLookup(probe)].sort(
+            (left, right) => Number(left) - Number(right),
+          ),
+        ),
+      }))
+    let sourceAction = false
+    let roundTripDone = false
+    let callbackRoundTrips = 0
     // An open source transaction and the source's rows before it began.
     let opened:
       { batch: PlannedBatch; rows: Map<number, HistoryRow> } | undefined
@@ -2652,8 +3077,18 @@ export function optimisticHistoryDriver(
     }
     return withHistoryCleanup(
       async () => {
+        await foreign?.preload()
         await downstream.preload()
         await wrapping?.settle()
+        for (const IndexType of [BasicIndex, BTreeIndex])
+          for (const field of fieldNames)
+            retainedIndexes.push({
+              type: IndexType.name,
+              field,
+              index: collection.createIndex((row) => row[field], {
+                indexType: IndexType,
+              }),
+            })
         const replica = new Map<number, ObservedRow>()
         let deliveries = 0
         let publications: Array<RecordedPublication> = []
@@ -2692,7 +3127,28 @@ export function optimisticHistoryDriver(
               batch: captured,
               replica: sorted(replica.values()),
               source: sorted([...collection.values()].map(observed)),
+              sourceSize: collection.size,
+              indexes: readIndexes(),
             })
+            if (history.callbackRollback && sourceAction && !roundTripDone) {
+              const row = [...collection.values()].sort(
+                (left, right) => left.id - right.id,
+              )[0]
+              if (row) {
+                roundTripDone = true
+                const child = db.createTransaction({
+                  autoCommit: false,
+                  mutationFn: async () => {},
+                })
+                child.mutate(() =>
+                  collection.update(row.id, (draft) => {
+                    draft.a = row.a === 2 ? -2 : row.a + 1
+                  }),
+                )
+                child.rollback({ isSecondaryRollback: true })
+                callbackRoundTrips++
+              }
+            }
             if (reentrant.batches) {
               const batches = reentrant.batches
               reentrant.batches = undefined
@@ -2734,12 +3190,18 @@ export function optimisticHistoryDriver(
               state: request.tx.state,
               modified: plain(request.tx.mutations[0]!.modified as HistoryRow),
               changes: request.tx.mutations[0]!.changes,
+              foreignMutations: request.tx.mutations.filter(
+                (mutation) => mutation.collection !== collection,
+              ).length,
             })),
             receipts: receipts.map(({ id, outcome }) => [
               id,
               outcome.read().status,
             ]),
             rows: sorted([...collection.values()].map(observed)),
+            size: collection.size,
+            indexes: readIndexes(),
+            callbackRoundTrips,
             replica: sorted(replica.values()),
             rawReplica: sorted(rawReplica.values()),
             downstream: sorted([...downstream.values()].map(plain)),
@@ -2755,6 +3217,11 @@ export function optimisticHistoryDriver(
         }
         record(`initial`)
         for (const action of plan.actions) {
+          sourceAction =
+            action.type === 'sync' ||
+            action.type === 'settle' ||
+            action.type === 'reentrant'
+          roundTripDone = false
           const checkpoint = checkpointOf(action)
           if (action.type === `edit`) {
             const { step } = action
@@ -2782,14 +3249,25 @@ export function optimisticHistoryDriver(
                       { optimistic: step.optimistic },
                       (draft) => Object.assign(draft, step.fields),
                     )
-            const tx = action.manual
-              ? db.createTransaction<HistoryRow>({
-                  autoCommit: false,
-                  // A manual commit can run after later edits replace `starting`.
-                  mutationFn: () => done.promise,
-                })
-              : performEdit()
-            if (action.manual) tx.mutate(() => void performEdit())
+            const tx =
+              action.manual || foreign
+                ? db.createTransaction<HistoryRow>({
+                    autoCommit: !action.manual,
+                    // A manual commit can run after later edits replace `starting`.
+                    mutationFn: action.manual ? () => done.promise : handler,
+                  })
+                : performEdit()
+            if (action.manual || foreign)
+              tx.mutate(() => {
+                performEdit()
+                foreign?.update(
+                  step.key,
+                  { optimistic: step.optimistic },
+                  (draft) => {
+                    draft.a = 10000 + action.index
+                  },
+                )
+              })
             // An optimistic mutation is visible in the tick that makes it.
             const current = collection.get(step.key)
             const live = step.optimistic
@@ -2863,6 +3341,31 @@ export function optimisticHistoryDriver(
           else if (action.type === `abort-deferred`)
             controllers.get(action.batch)!.abort()
           else if (action.type === `reentrant`) {
+            if (action.rollbackIndex !== undefined) {
+              const request = requests[action.rollbackIndex]!
+              let settledDuringTruncate = false
+              let reentryError: string | undefined
+              const stop = collection.on('truncate', () => {
+                if (settledDuringTruncate) return
+                settledDuringTruncate = true
+                request.tx.rollback({ isSecondaryRollback: true })
+                request.done.resolve()
+              })
+              try {
+                writeSourceBatch(action.trigger)
+              } catch (error) {
+                reentryError = String(error)
+              } finally {
+                stop()
+              }
+              await withinTurns(request.outcome.settled, 10)
+              record(checkpoint, {
+                settledDuringTruncate,
+                reentryError,
+                settledRows: request.settledRows,
+              })
+              continue
+            }
             reentrant.batches = action.batches
             writeSourceBatch(action.trigger)
             const suffixCommitted = pendingSuffix() === undefined
@@ -2923,6 +3426,7 @@ export function optimisticHistoryDriver(
         () => rawSub?.unsubscribe(),
         () => downstream.cleanup(),
         () => collection.cleanup(),
+        () => foreign?.cleanup(),
         async () => {
           for (const { outcome } of receipts)
             await withinTurns(outcome.settled, 10)
@@ -2962,7 +3466,8 @@ function outcomeMatches(seen: RecordedOutcome, owed: OwedOutcome): boolean {
  *   commits its suffix during the trigger, and an aborted open transaction's
  *   receipt and acceptance both reject.
  * - `callback-shape`: a callback key is the row's numeric id.
- * - `event-semantics`: every batch is valid for its subscriber's replica.
+ * - `event-semantics`: ordinary batches refine the subscriber's replica;
+ *   superseding callback batches preserve authored global transition facts.
  * - `forward-cuts`: each publication shows an allowed state at or after the
  *   previous one, and the Collection shows the same state when it runs.
  * - `outcomes`, `transaction-state`, `authored-changes`: each request's
@@ -2985,6 +3490,7 @@ export function checkOptimisticHistory(
 ) {
   const ids = batchIds(plan)
   let deliveries = 0
+  let priorCut = expected.owed.get('initial')!.visible
   for (const { checkpoint, value } of trace) {
     if (checkpoint === `cleanup`) {
       const cleanup = value as OptimisticCleanup
@@ -3021,6 +3527,30 @@ export function checkOptimisticHistory(
         `trace`,
       )
     const seen = value as OptimisticObservation
+    if (seen.settledDuringTruncate === false || seen.reentryError !== undefined)
+      return violation(
+        checkpoint,
+        'the raw-truncate rollback did not finish its legal publication',
+        'reentrant-settlement',
+        {
+          actual: seen.reentryError ?? seen.settledDuringTruncate,
+          expected: true,
+        },
+      )
+    if (seen.size !== owed.visible.length)
+      return violation(
+        checkpoint,
+        `Collection.size differs from visible row cardinality`,
+        `cardinality`,
+        { actual: seen.size, expected: owed.visible.length },
+      )
+    if (!same(seen.indexes, expectedIndexes(owed.visible)))
+      return violation(
+        checkpoint,
+        'retained built-in indexes differ from the public row table',
+        'indexes',
+        { actual: seen.indexes, expected: expectedIndexes(owed.visible) },
+      )
     if (owed.live !== undefined && !same(seen.live, owed.live))
       return violation(
         checkpoint,
@@ -3077,10 +3607,19 @@ export function checkOptimisticHistory(
         },
       )
     for (const publication of seen.raw) {
-      const difference = eventSemanticsDifference(
-        new Map(publication.before),
-        publication.batch,
-      )
+      // A nested publication can supersede an older suffix for this listener.
+      // Its previousValue names the authored global transition, even when
+      // this listener did not receive that older cut (PUB-04 parent decision).
+      // The final raw replica is still required to converge below.
+      const difference = plan.history.callbackRollback
+        ? authoredEventSemanticsDifference(publication.batch, [
+            priorCut,
+            ...owed.cuts,
+          ])
+        : eventSemanticsDifference(
+            new Map(publication.before),
+            publication.batch,
+          )
       if (difference)
         return violation(
           checkpoint,
@@ -3119,6 +3658,23 @@ export function checkOptimisticHistory(
           `the Collection showed ${JSON.stringify(publication.source)} while publishing ${JSON.stringify(owed.cuts[next])}`,
           `forward-cuts`,
           { actual: publication.source, expected: owed.cuts[next] },
+        )
+      if (publication.sourceSize !== owed.cuts[next]!.length)
+        return violation(
+          checkpoint,
+          `Collection.size in a callback differs from its published rows`,
+          `cardinality`,
+          { actual: publication.sourceSize, expected: owed.cuts[next]!.length },
+        )
+      if (!same(publication.indexes, expectedIndexes(owed.cuts[next]!)))
+        return violation(
+          checkpoint,
+          'retained indexes in a callback differ from its published row cut',
+          'indexes',
+          {
+            actual: publication.indexes,
+            expected: expectedIndexes(owed.cuts[next]!),
+          },
         )
       cut = next
     }
@@ -3203,6 +3759,7 @@ export function checkOptimisticHistory(
         { actual: seen.deliveries, expected: deliveries },
       )
     deliveries = seen.deliveries
+    priorCut = owed.visible
   }
   const recorded = new Set(trace.map(({ checkpoint }) => checkpoint))
   for (const checkpoint of [...expected.owed.keys(), `cleanup`])
@@ -3213,6 +3770,37 @@ export function checkOptimisticHistory(
         `trace`,
       )
   return pass
+}
+
+function authoredEventSemanticsDifference(
+  batch: ReadonlyArray<Change>,
+  cuts: ReadonlyArray<ReadonlyArray<ObservedRow>>,
+): string | undefined {
+  const sameAuthored = (left: unknown, right: unknown) =>
+    isDeepStrictEqual(left, right)
+  for (const change of batch) {
+    const valid = cuts.some((cut, index) => {
+      const before = cut.find((row) => row.id === change.key)
+      const after = cuts[index + 1]?.find((row) => row.id === change.key)
+      if (change.type === 'update')
+        return (
+          before &&
+          after &&
+          sameAuthored(change.previousValue, before) &&
+          sameAuthored(change.value, after)
+        )
+      // A replacement can delete and reinsert inside one atomic batch; it
+      // need not expose the intermediate empty row cut to observers.
+      if (change.type === 'delete')
+        return before && sameAuthored(change.value, before)
+      // A listener that missed the older insertion can receive a later
+      // authored value as its insertion. The record's fields remain exact.
+      return change.type === 'insert' && sameAuthored(change.value, before)
+    })
+    if (!valid)
+      return `${change.type} ${String(change.key)} does not match an authored publication transition`
+  }
+  return undefined
 }
 
 // -- Calibrations --------------------------------------------------------------
@@ -3272,6 +3860,8 @@ function injectBefore(
         batch,
         replica: sorted(appliedTo(real.before, batch).map(([, row]) => row)),
         source: real.source,
+        sourceSize: real.sourceSize,
+        indexes: real.indexes,
       }
       const publications = [...seen.publications]
       publications.splice(at, 1, fake, {

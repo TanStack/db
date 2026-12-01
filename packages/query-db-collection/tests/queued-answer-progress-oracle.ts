@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import fc from 'fast-check'
+import { checkLifecycleCallbacks } from './queued-answer-publication-oracle.js'
 import {
   activeWindowBeforeReload,
   pivotOf,
@@ -1618,6 +1619,8 @@ export function check(
 ) {
   const result = checkProgress(history, trace, expected)
   if (result.kind !== 'pass') return result
+  const callbacks = checkLifecycleCallbacks(history, trace, expected)
+  if (callbacks.kind !== 'pass') return callbacks
   // The pinned runner checks enters in each dedicated construction unit.
   // Check the same obligations for constructed values sampled by generated units.
   const owed = constructionStates.get(history)

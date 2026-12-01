@@ -534,6 +534,15 @@ function indexPreparationRequired(): CollectionConfigurationError {
   )
 }
 
+/** The supplied old value contradicts an established keyed membership. */
+export function indexOldValueMismatch(key: string | number): Error {
+  return new Error(
+    devBuild() && process.env.NODE_ENV !== `production`
+      ? `Index old value for key ${key} does not match its current membership`
+      : codedMessage(265, { key }),
+  )
+}
+
 /** A row being removed whose expression throws: warn, and skip the row. */
 export function warnRemovalFailure(key: unknown, error: unknown): void {
   console.warn(

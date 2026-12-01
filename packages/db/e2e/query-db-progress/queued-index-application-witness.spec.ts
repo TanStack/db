@@ -16,6 +16,7 @@ import {
 } from '../../tests/index-queued-application-oracle.js'
 import {
   checkPreparedIndex,
+  checkPreparedPointStorage,
   modelPreparedComparator,
   modelPreparedOrder,
   preparedComparatorArbitrary,
@@ -24,8 +25,25 @@ import {
   preparedOrderArbitrary,
   preparedOrderCases,
   preparedOrderLaw,
+  preparedPointArbitrary,
+  preparedPointCases,
   reachedPreparedIndex,
 } from '../../tests/prepared-index-oracle.js'
+import {
+  checkIndexReentry,
+  indexReentryArbitrary,
+  indexReentryConstructed,
+  modelIndexReentry,
+  reachedIndexReentry,
+} from '../../tests/index-reentry-oracle.js'
+import {
+  checkSetDraft,
+  modelSetDraft,
+  reachedSetDraft,
+  setDraftArbitrary,
+  setDraftStates,
+} from '../../tests/set-draft-oracle.js'
+import type { SetDraftHistory } from '../../tests/set-draft-oracle.js'
 import type {
   QueuedApplicationHistory,
   QueuedRegistrationHistory,
@@ -33,7 +51,9 @@ import type {
 import type {
   PreparedComparatorHistory,
   PreparedOrderHistory,
+  PreparedPointHistory,
 } from '../../tests/prepared-index-oracle.js'
+import type { IndexReentryHistory } from '../../tests/index-reentry-oracle.js'
 import type { Observation } from '../../tests/oracle-config.js'
 import type { Page } from '@playwright/test'
 
@@ -41,8 +61,13 @@ const script = build({
   stdin: {
     contents: `
       import { driveQueuedApplication, driveQueuedRegistration } from './index-queued-application-oracle.ts'
-      import { drivePreparedComparator, drivePreparedOrder } from './prepared-index-oracle.ts'
+      import { drivePreparedComparator, drivePreparedOrder, drivePreparedPointStorage } from './prepared-index-oracle.ts'
+      import { driveIndexReentry } from './index-reentry-oracle.ts'
+      import { driveSetDraft } from './set-draft-oracle.ts'
       const drivers = {
+        setDraft: driveSetDraft,
+        indexReentry: driveIndexReentry,
+        preparedStorage: drivePreparedPointStorage,
         queuedApplication: driveQueuedApplication,
         queuedRegistration: driveQueuedRegistration,
         preparedOrder: drivePreparedOrder,
@@ -69,6 +94,9 @@ const script = build({
 }).then(({ outputFiles }) => outputFiles[0]!.text)
 
 type IndexedHistory =
+  | { driver: 'setDraft'; history: SetDraftHistory }
+  | { driver: 'preparedStorage'; history: PreparedPointHistory }
+  | { driver: 'indexReentry'; history: IndexReentryHistory }
   | { driver: 'queuedApplication'; history: QueuedApplicationHistory }
   | { driver: 'queuedRegistration'; history: QueuedRegistrationHistory }
   | { driver: 'preparedOrder'; history: PreparedOrderHistory }
@@ -169,6 +197,101 @@ for (const [index, scenario] of preparedComparatorCases.entries()) {
       trace,
       modelPreparedComparator(history),
     )
+    expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
+  })
+}
+
+// Each randomized construction receives the same model and comparison in a
+// real browser. First and last comparisons are separate receiving paths.
+for (const [index, construction] of indexReentryConstructed.entries()) {
+  test(`direct comparator reentry: ${construction.name}`, async ({ page }) => {
+    const [base] = fc.sample(indexReentryArbitrary, {
+      seed: 20261130 + index,
+      numRuns: 1,
+    })
+    const history = construction.build(base!)
+    const trace = await receive(page, { driver: 'indexReentry', history })
+    expect(reachedIndexReentry(history, trace)).toContain(construction.name)
+    const verdict = checkIndexReentry(
+      history,
+      trace,
+      modelIndexReentry(history),
+    )
+    expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
+  })
+}
+
+// Private draft and retained handles share the numeric row-table comparison.
+for (const [index, entry] of preparedPointCases
+  .flatMap((scenario) =>
+    [false, true].flatMap((singleExact) =>
+      (['point', 'representative', 'drained', 'complete'] as const).map(
+        (installation) => ({ scenario, singleExact, installation }),
+      ),
+    ),
+  )
+  .entries()) {
+  const { scenario, singleExact, installation } = entry
+  test(`private prepared group: ${scenario.name}: ${singleExact ? 'single' : 'mixed'} exact: install ${installation}`, async ({
+    page,
+  }) => {
+    const [base] = fc.sample(preparedPointArbitrary, {
+      seed: 20261130 + index,
+      numRuns: 1,
+    })
+    const history = {
+      ...base!,
+      scenario,
+      singleExact,
+      installation,
+      prepareContinuation: true,
+    }
+    const trace = await receive(page, { driver: 'preparedStorage', history })
+    const verdict = checkPreparedPointStorage(history, trace)
+    expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
+  })
+}
+
+for (const [index, state] of setDraftStates.entries()) {
+  test(`staged native Set: ${state}`, async ({ page }) => {
+    const [history] = fc.sample(setDraftArbitrary, {
+      seed: 20261130 + index,
+      numRuns: 1,
+    })
+    const trace = await receive(page, { driver: 'setDraft', history: history! })
+    expect(reachedSetDraft(history!, trace)).toContain(state)
+    const verdict = checkSetDraft(history!, trace, modelSetDraft(history!))
+    expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
+  })
+}
+
+for (const [position, index] of (
+  ['BasicIndex', 'BTreeIndex'] as const
+).entries()) {
+  test(`private prepared group: ${index} NaN representative key`, async ({
+    page,
+  }) => {
+    const [base] = fc.sample(preparedPointArbitrary, {
+      seed: 20261130 + position,
+      numRuns: 1,
+    })
+    const history: PreparedPointHistory = {
+      ...base!,
+      scenario: preparedPointCases.find(
+        (entry) =>
+          entry.index === index &&
+          entry.position === 'representative' &&
+          entry.change === 'same exact value',
+      )!,
+      width: base!.width - (base!.width % 2),
+      laterOffset: 0,
+      singleExact: false,
+      keyKind: 'NaN',
+      installation: 'representative',
+      prepareContinuation: true,
+    }
+    const trace = await receive(page, { driver: 'preparedStorage', history })
+    const verdict = checkPreparedPointStorage(history, trace)
     expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
   })
 }

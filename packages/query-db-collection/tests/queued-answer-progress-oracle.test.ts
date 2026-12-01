@@ -19,6 +19,8 @@ import {
   replayVerdictHistories,
   replayVerdictLaw,
 } from './queued-answer-replay-verdict-receiving-oracle.js'
+import { lifecycleCallbackCalibrations } from './queued-answer-publication-oracle.js'
+import type { Observation } from '../../db/tests/oracle-property.js'
 
 const driver = nodeQueuedAnswerReceiver()
 oracleProperty({
@@ -31,6 +33,7 @@ oracleProperty({
   driver,
   check,
   calibrations: [
+    ...lifecycleCallbackCalibrations(model),
     {
       name: 'a generated terminal construction loses its replay-wait observation',
       law: 'generated constructions reach their declared states',
@@ -175,6 +178,20 @@ oracleProperty({
   driver: nodeQueuedAnswerReplayVerdictReceiver(),
   check: checkReplayVerdict,
   calibrations: [
+    ...replayVerdictHistories.constructed.map(({ name }) => ({
+      name: `${name}: the failed alias observation is missing`,
+      law: 'active window demand failure',
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'demand enters paused graph'
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), failedAlias: undefined },
+              }
+            : entry,
+        ),
+    })),
     {
       name: 'the supposed completed sibling never acquired',
       law: 'active window demand failure',

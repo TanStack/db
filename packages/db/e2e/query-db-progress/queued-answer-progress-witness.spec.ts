@@ -10,6 +10,7 @@ import {
   bundleQueuedAnswerReceiver,
   observeQueuedAnswer,
 } from '../../../query-db-collection/tests/queued-answer-progress-receiver.js'
+import { lifecycleCallbackCalibrations } from '../../../query-db-collection/tests/queued-answer-publication-oracle.js'
 import type { Receipt } from '../../../query-db-collection/tests/queued-answer-progress-receiver.js'
 
 const bundle = bundleQueuedAnswerReceiver()
@@ -80,5 +81,28 @@ for (const [index, construction] of histories.constructed.entries()) {
     for (const state of construction.enters) expect(states).toContain(state)
     const verdict = check(history, trace, model(history))
     expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
+    // Calibrate the same comparison against observations from this real
+    // browser history. A Node-only baseline cannot establish this receiving cut.
+    const calibrations = lifecycleCallbackCalibrations(model)
+      .filter(({ history: bound }) => bound.constructed === construction.name)
+      .map((calibration) => ({
+        name: calibration.name,
+        law: calibration.law,
+        verdict: check(
+          history,
+          calibration.corrupt(trace, history),
+          model(history),
+        ),
+      }))
+    await test.info().attach('shared-callback-calibrations', {
+      body: JSON.stringify(calibrations),
+      contentType: 'application/json',
+    })
+    for (const calibration of calibrations) {
+      expect(calibration.verdict, calibration.name).toMatchObject({
+        kind: 'violation',
+        law: calibration.law,
+      })
+    }
   })
 }

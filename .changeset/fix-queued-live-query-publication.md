@@ -4,3 +4,5 @@
 ---
 
 Let queued backend answers settle during live-query reloads. Keep the root and affected Collection facades on the previous snapshot until their rows and indexes can publish together, then settle the applied receipt.
+
+Keep filtered subscribers, rollback metadata, and built-in indexes consistent when callbacks write or change a sync run.

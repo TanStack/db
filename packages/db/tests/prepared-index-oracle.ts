@@ -4,12 +4,15 @@ import { BasicIndex } from '../src/indexes/basic-index.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
 import { PropRef } from '../src/query/ir.js'
 import { withCollectionCleanup } from './index-update-support.js'
-import type { IndexComparisonOptions } from '../src/indexes/base-index.js'
+import type {
+  BaseIndex,
+  IndexComparisonOptions,
+} from '../src/indexes/base-index.js'
 import type { SyncConfig } from '../src/types.js'
 import type { Observation, Verdict } from './oracle-config.js'
 
 export const preparedOrderLaw =
-  'A prepared index write can finish its comparisons if an independent retained write changes order. The stale plan cannot install.'
+  'A prepared index write can finish its comparisons if an independent retained write changes order. The caller detects a stale plan and prepares again before installation.'
 
 export const preparedOrderCases = [
   'insert after retained removals',
@@ -284,5 +287,423 @@ export function checkPreparedIndex(
         difference:
           'The index order or membership disagrees with the rows and resolved order',
         values: { actual, expected },
+      }
+}
+
+// The point-write owner also reads its private receiver. Exact ownership is a
+// flat row table; comparator-equal values 10 and 11 share order position one.
+// The sequence retires that group's first owner, then every owner, and reuses
+// its values. Identical membership adds/removes repeat without changing the
+// row table; different-value duplicate owners and stale old values stay excluded.
+export const preparedPointCases = (
+  ['BasicIndex', 'BTreeIndex'] as const
+).flatMap((index) =>
+  (['representative', 'other member'] as const).flatMap((position) =>
+    (['same exact value', 'same group', 'other group'] as const).map(
+      (change) => ({
+        name: `${index}: ${position} replacement with ${change}`,
+        index,
+        position,
+        change,
+      }),
+    ),
+  ),
+)
+export type PreparedPointHistory = {
+  scenario: (typeof preparedPointCases)[number]
+  width: number
+  laterOffset: number
+  singleExact: boolean
+  installation?: 'point' | 'representative' | 'drained' | 'complete'
+  prepareContinuation?: boolean
+  keyKind?: 'number' | 'NaN'
+}
+export const preparedPointArbitrary = fc.record({
+  scenario: fc.constantFrom(...preparedPointCases),
+  width: fc.integer({ min: 16, max: 96 }),
+  laterOffset: fc.nat({ max: 95 }),
+  singleExact: fc.boolean(),
+  installation: fc.constantFrom(
+    'point',
+    'representative',
+    'drained',
+    'complete',
+  ),
+  prepareContinuation: fc.boolean(),
+  keyKind: fc.constantFrom('number', 'NaN'),
+})
+export function preparedPointRows({
+  scenario,
+  width,
+  laterOffset,
+}: PreparedPointHistory) {
+  const rows = [
+    { key: 1, value: 0 },
+    ...Array.from({ length: width }, (_, offset) => ({
+      key: 1000 + offset,
+      value: 10 + (offset % 2),
+    })),
+    { key: 2, value: 30 },
+  ]
+  const target =
+    rows[
+      scenario.position === 'representative'
+        ? 1
+        : 2 + (laterOffset % (width - 1))
+    ]!
+  const nextValue =
+    scenario.change === 'same exact value'
+      ? target.value
+      : scenario.change === 'same group'
+        ? 21 - target.value
+        : 30
+  return { rows, target, nextValue }
+}
+const preparedPointProbeValues = [0, 10, 11, 30]
+
+// The grammar uses role1000 for its first group member. Translating that role
+// to NaN varies key identity without copying production group machinery or
+// using NaN in the grammar's role arithmetic. Numeric key order places NaN
+// after finite numbers (the public compareKeys law). Wire labels preserve it
+// through JSON rather than collapsing NaN, null and undefined into one value.
+function preparedKey(history: PreparedPointHistory, key: number): number {
+  return history.keyKind === 'NaN' && key === 1000 ? NaN : key
+}
+function keyOrder(a: number, b: number): number {
+  if (Number.isNaN(a)) return Number.isNaN(b) ? 0 : 1
+  if (Number.isNaN(b)) return -1
+  return a - b
+}
+function keyObservation(key: number): number | 'NaN' {
+  return Number.isNaN(key) ? 'NaN' : key
+}
+export function modelPreparedPointRows(
+  rows: ReadonlyArray<{ key: number; value: number }>,
+) {
+  const order = [...rows]
+    .sort(
+      (a, b) =>
+        Math.floor(a.value / 10) - Math.floor(b.value / 10) ||
+        keyOrder(a.key, b.key),
+    )
+    .map(({ key }) => keyObservation(key))
+  return {
+    count: rows.length,
+    byExact: preparedPointProbeValues.map((value) =>
+      rows
+        .filter((row) => row.value === value)
+        .map(({ key }) => key)
+        .sort(keyOrder)
+        .map(keyObservation),
+    ),
+    order,
+    reverse: [...order].reverse(),
+  }
+}
+export function readPreparedPoint(index: BaseIndex<number>, width: number) {
+  return {
+    count: index.keyCount,
+    byExact: preparedPointProbeValues.map((value) =>
+      [...index.equalityLookup(value)].sort(keyOrder).map(keyObservation),
+    ),
+    order: index.takeFromStart(width + 4).map(keyObservation),
+    reverse: index.takeReversedFromEnd(width + 4).map(keyObservation),
+  }
+}
+type PreparedPointAction =
+  | { type: 'add'; key: number; value: number }
+  | { type: 'update'; key: number; oldValue: number; value: number }
+  | { type: 'remove'; key: number; oldValue: number }
+  | { type: 'clear' }
+
+function preparedPointStorage(history: PreparedPointHistory) {
+  const { rows, target, nextValue } = preparedPointRows(history)
+  const initial = rows.map((row) =>
+    history.singleExact && row.key >= 1000
+      ? { ...row, value: 10 }
+      : row.key === target.key
+        ? { ...row, value: nextValue }
+        : row,
+  )
+  const table = new Map(initial.map(({ key, value }) => [key, value]))
+  const actions: Array<PreparedPointAction> = []
+  const states: Array<ReturnType<typeof modelPreparedPointRows>> = []
+  const record = (action: PreparedPointAction) => {
+    actions.push(action)
+    if (action.type === 'clear') table.clear()
+    else if (action.type === 'remove') table.delete(action.key)
+    else table.set(action.key, action.value)
+    states.push(
+      modelPreparedPointRows(
+        [...table].map(([key, value]) => ({
+          key: preparedKey(history, key),
+          value,
+        })),
+      ),
+    )
+  }
+  const update = (key: number, value: number) =>
+    record({ type: 'update', key, oldValue: table.get(key)!, value })
+  const remove = (key: number) =>
+    record({ type: 'remove', key, oldValue: table.get(key)! })
+  update(target.key, 10)
+  record({ type: 'add', key: target.key, value: 10 })
+  const peer = 1000 + ((target.key - 1000 + 1) % history.width)
+  remove(peer)
+  record({ type: 'add', key: peer, value: 10 })
+  update(peer, 11)
+  remove(peer)
+  record({ ...actions.at(-1)! })
+  record({ type: 'add', key: peer, value: 11 })
+  record({ type: 'add', key: peer, value: 11 })
+  remove(1000)
+  const representativeCut = actions.length
+  const other = Array.from(
+    { length: history.width - 1 },
+    (_, key) => 1001 + key,
+  )
+  const cut = history.laterOffset % other.length
+  for (const key of [...other.slice(cut), ...other.slice(0, cut)]) remove(key)
+  const drainedCut = actions.length
+  record({ type: 'add', key: 1000, value: 10 })
+  record({ type: 'add', key: 1001, value: 11 })
+  update(1000, 11)
+  remove(1000)
+  update(1001, 10)
+  remove(1001)
+  record({ type: 'add', key: 1000, value: 10 })
+  remove(2)
+  record({ type: 'add', key: 2, value: 11 })
+  // Clear an edited receiver, then reuse its keys. The row table is restored
+  // before continuation, but every intervening empty/repopulation cut is read.
+  record({ type: 'clear' })
+  record({ type: 'add', key: 1, value: 0 })
+  record({ type: 'add', key: 1000, value: 10 })
+  record({ type: 'add', key: 2, value: 11 })
+  const privateCount =
+    history.installation === 'point'
+      ? 1
+      : history.installation === 'representative'
+        ? representativeCut
+        : history.installation === 'drained'
+          ? drainedCut
+          : actions.length
+  const installed = states[privateCount - 1]!
+  remove(1000)
+  update(2, 10)
+  record({ type: 'add', key: 1000, value: 11 })
+  remove(2)
+  update(1000, 30)
+  record({ type: 'add', key: 2000 + history.width, value: 30 })
+  return { initial, actions, states, installed, privateCount }
+}
+export function modelPreparedPointStorage(history: PreparedPointHistory) {
+  const { initial, states, installed, privateCount } =
+    preparedPointStorage(history)
+  return {
+    retained: modelPreparedPointRows(
+      initial.map((row) => ({ ...row, key: preparedKey(history, row.key) })),
+    ),
+    private: states.slice(0, privateCount),
+    installed,
+    continued: states.slice(privateCount),
+    outcome: 'returned',
+  }
+}
+
+// This driver is shared with Chromium. The private receiver is read after
+// each authored action, while the retained receiver must keep the old table.
+// These exhaustive reads occur outside the point-write work counters.
+export function drivePreparedPointStorage(
+  history: PreparedPointHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const { initial, actions, privateCount } = preparedPointStorage(history)
+  const Index =
+    history.scenario.index === 'BasicIndex' ? BasicIndex : BTreeIndex
+  let readArguments: Array<number> | undefined
+  let onComparison: (() => void) | undefined
+  const retained = new Index<number>(1, new PropRef(['value']), undefined, {
+    compareFn: (a: number, b: number) => {
+      if (onComparison) {
+        const record = onComparison
+        onComparison = undefined
+        try {
+          record()
+        } finally {
+          onComparison = record
+        }
+      }
+      readArguments?.push(a, b)
+      return Math.floor(a / 10) - Math.floor(b / 10)
+    },
+  })
+  const retainedArguments: Array<Array<number>> = []
+  const readInstalled = () => {
+    const operands: Array<number> = []
+    readArguments = operands
+    try {
+      const snapshot = readPreparedPoint(retained, history.width)
+      retainedArguments.push(operands)
+      return snapshot
+    } finally {
+      readArguments = undefined
+    }
+  }
+  let stage = 'build installed rows'
+  try {
+    retained.build(initial.map((row) => [preparedKey(history, row.key), row]))
+    const prior = readInstalled()
+    const reads: Array<ReturnType<typeof readPreparedPoint>> = []
+    const retainedReads: Array<ReturnType<typeof readPreparedPoint>> = []
+    const callbackReads: Array<{
+      before: number
+      snapshot: ReturnType<typeof readPreparedPoint>
+    }> = []
+    const continuingPrivate: Array<ReturnType<typeof readPreparedPoint>> = []
+    const continuingRetained: Array<ReturnType<typeof readPreparedPoint>> = []
+    const apply = (index: BaseIndex<number>, action: PreparedPointAction) => {
+      if (action.type === 'clear') index.clear()
+      else if (action.type === 'remove')
+        index.remove(preparedKey(history, action.key), {
+          value: action.oldValue,
+        })
+      else if (action.type === 'update')
+        index.update(
+          preparedKey(history, action.key),
+          { value: action.oldValue },
+          { value: action.value },
+        )
+      else index.add(preparedKey(history, action.key), { value: action.value })
+    }
+    stage = 'private group writes and reads'
+    const preparation = retained.preparePublication((draft) => {
+      for (const action of actions.slice(0, privateCount)) {
+        onComparison = () =>
+          callbackReads.push({
+            before: -1,
+            snapshot: readPreparedPoint(retained, history.width),
+          })
+        try {
+          apply(draft, action)
+        } finally {
+          onComparison = undefined
+        }
+        reads.push(readPreparedPoint(draft, history.width))
+        retainedReads.push(readInstalled())
+      }
+    })
+    stage = 'install private group writes'
+    preparation.install()
+    const installed = readInstalled()
+    stage = 'continue after group installation'
+    const continued = actions.slice(privateCount).map((action, offset) => {
+      if (history.prepareContinuation) {
+        const next = retained.preparePublication((draft) => {
+          onComparison = () =>
+            callbackReads.push({
+              before: privateCount + offset - 1,
+              snapshot: readPreparedPoint(retained, history.width),
+            })
+          try {
+            apply(draft, action)
+          } finally {
+            onComparison = undefined
+          }
+          continuingPrivate.push(readPreparedPoint(draft, history.width))
+          continuingRetained.push(readPreparedPoint(retained, history.width))
+        })
+        next.install()
+      } else apply(retained, action)
+      return readInstalled()
+    })
+    observe('private group ownership and installation', {
+      retained: prior,
+      private: reads,
+      retainedReads,
+      installed,
+      continued,
+      outcome: 'returned',
+      readArguments: retainedArguments,
+      callbackReads,
+      continuingPrivate,
+      continuingRetained,
+    })
+  } catch (error) {
+    observe('private group ownership and installation', {
+      outcome: 'threw',
+      stage,
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
+}
+export function checkPreparedPointStorage(
+  history: PreparedPointHistory,
+  trace: ReadonlyArray<Observation>,
+): Verdict {
+  const checkpoint = 'private group ownership and installation'
+  const recorded = trace.find((entry) => entry.checkpoint === checkpoint)
+    ?.value as
+    | (Record<string, unknown> & {
+        readArguments?: Array<Array<number>>
+        callbackReads?: Array<{
+          before: number
+          snapshot: ReturnType<typeof modelPreparedPointRows>
+        }>
+      })
+    | undefined
+  const { readArguments, callbackReads, ...actual } = recorded ?? {}
+  const expected = modelPreparedPointStorage(history)
+  const want = {
+    retained: expected.retained,
+    private: expected.private,
+    retainedReads: expected.private.map(() => expected.retained),
+    installed: expected.installed,
+    continued: expected.continued,
+    outcome: expected.outcome,
+    continuingPrivate: history.prepareContinuation ? expected.continued : [],
+    continuingRetained: history.prepareContinuation
+      ? [expected.installed, ...expected.continued.slice(0, -1)]
+      : [],
+  }
+  // A published group's comparator may use any still-live exact value.
+  // Callback count and the chosen owner remain free. Retired operands are
+  // observable through the caller-supplied comparator, not a private marker.
+  const argumentStates = [
+    expected.retained,
+    ...expected.private.map(() => expected.retained),
+    expected.installed,
+    ...expected.continued,
+  ]
+  const argumentsAreLive =
+    readArguments?.length === argumentStates.length &&
+    readArguments.every((operands, index) => {
+      const state = argumentStates[index]!
+      const live = new Set(
+        preparedPointProbeValues.filter(
+          (_value, at) => state.byExact[at]!.length > 0,
+        ),
+      )
+      return operands.every((value) => live.has(value))
+    })
+  const allStates = [...expected.private, ...expected.continued]
+  const callbacksAreIsolated =
+    callbackReads &&
+    callbackReads.every(
+      ({ before, snapshot }) =>
+        JSON.stringify(snapshot) ===
+        JSON.stringify(before < 0 ? expected.retained : allStates[before]),
+    )
+  return argumentsAreLive &&
+    callbacksAreIsolated &&
+    JSON.stringify(actual) === JSON.stringify(want)
+    ? { kind: 'pass' }
+    : {
+        kind: 'violation',
+        law: 'Private prepared index rows refine their authored row Map while retained rows stay installed',
+        checkpoint,
+        difference:
+          'private group ownership, retained isolation or installed continuation differs from the row table',
+        values: { actual, expected: want },
       }
 }

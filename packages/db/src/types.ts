@@ -474,8 +474,13 @@ export interface SyncConfig<
     begin: (options?: SyncBeginOptions) => void
     write: (message: ChangeMessageOrDeleteKeyMessage<T, TKey>) => void
     /**
-     * Commit the active sync transaction in FIFO order. Core accepts it at
-     * once. If preparation of required related state or index installation
+     * Commit the active sync transaction in FIFO order. Core normally accepts
+     * it at once. During a raw truncate callback, an answer that forwards a
+     * signal from an acquisition predating the replacement stays unaccepted
+     * until the replacement's index verdict. Successful replacement rejects
+     * that answer with `AbortError`; index failure rejects it with the original
+     * cause. Independent writes follow their own admission.
+     * If preparation of required related state or index installation
      * fails, the Collection crashes. A synchronous commit throws the original
      * cause and a deferred applied receipt rejects with it. Returns `true`
      * when its writes are visible, or a receipt that resolves when they

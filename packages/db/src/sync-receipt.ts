@@ -21,11 +21,15 @@ export function withAcceptedReceipt(
 
 /**
  * The moment a receipt's sync transaction was accepted. Handler-facing writes
- * and Collection readiness wait for this, not for visibility: a transaction held by a persisting
- * optimistic transaction becomes visible only when that transaction settles,
- * so a handler awaiting visibility would wait for itself. Core accepts at
- * `commit()`. A receipt that carries no acceptance moment is treated as
- * accepted only when it resolves.
+ * and Collection readiness wait for this, not for visibility: a transaction
+ * held by a persisting optimistic transaction becomes visible only when that
+ * transaction settles, so a handler awaiting visibility would wait for itself.
+ * Core normally accepts at `commit()`. An answer submitted during a raw
+ * truncate callback with an acquisition signal predating the replacement
+ * stays unaccepted and follows that replacement's index verdict: success
+ * rejects the answer with `AbortError`, and failure rejects it with the
+ * original cause. A receipt that carries no acceptance moment is treated as
+ * accepted only when it resolves; a rejection establishes no acceptance.
  *
  * @internal Adapter infrastructure, not an application API.
  */

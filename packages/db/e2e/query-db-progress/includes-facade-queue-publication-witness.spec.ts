@@ -5,12 +5,14 @@ import fc from 'fast-check'
 import {
   checkFacadeQueuePublication,
   facadeQueuePublicationArbitrary,
-  facadeQueuePublicationCases,
+  facadeQueuePublicationPlans,
+  independentMutationFailureRegressions,
   modelFacadeQueuePublication,
   reachedFacadeQueuePublication,
 } from '../../tests/query/includes-facade-queue-publication-oracle.js'
 import type { Observation } from '../../tests/oracle-property.js'
 import type { FacadeQueuePublicationHistory } from '../../tests/query/includes-facade-queue-publication-oracle.js'
+import type { Page } from '@playwright/test'
 
 const script = build({
   stdin: {
@@ -36,32 +38,51 @@ const script = build({
   define: { 'process.env.NODE_ENV': JSON.stringify('test') },
 }).then(({ outputFiles }) => outputFiles[0]!.text)
 
-for (const [index, scenario] of facadeQueuePublicationCases.entries()) {
-  test(scenario, async ({ page }) => {
+async function receiveAndCheck(
+  page: Page,
+  history: FacadeQueuePublicationHistory,
+  name: string,
+) {
+  await page.addScriptTag({ content: await script })
+  const trace = await page.evaluate(async (input) => {
+    const host = globalThis as typeof globalThis & {
+      receiveFacadeQueuePublication: (
+        input: FacadeQueuePublicationHistory,
+      ) => Promise<Array<Observation>>
+    }
+    return host.receiveFacadeQueuePublication(input)
+  }, history)
+  await test.info().attach('facade-queue-publication', {
+    body: JSON.stringify({ history, trace }),
+    contentType: 'application/json',
+  })
+  expect(reachedFacadeQueuePublication(history, trace)).toContain(name)
+  const verdict = checkFacadeQueuePublication(
+    history,
+    trace,
+    modelFacadeQueuePublication(history),
+  )
+  expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
+}
+
+for (const [index, plan] of facadeQueuePublicationPlans.entries()) {
+  test(plan.name, async ({ page }) => {
     const [base] = fc.sample(facadeQueuePublicationArbitrary(), {
       seed: 20261124 + index,
       numRuns: 1,
     })
-    const history = { ...base!, scenario }
-    await page.addScriptTag({ content: await script })
-    const trace = await page.evaluate(async (input) => {
-      const host = globalThis as typeof globalThis & {
-        receiveFacadeQueuePublication: (
-          input: FacadeQueuePublicationHistory,
-        ) => Promise<Array<Observation>>
-      }
-      return host.receiveFacadeQueuePublication(input)
-    }, history)
-    await test.info().attach('facade-queue-publication', {
-      body: JSON.stringify({ history, trace }),
-      contentType: 'application/json',
-    })
-    expect(reachedFacadeQueuePublication(history, trace)).toContain(scenario)
-    const verdict = checkFacadeQueuePublication(
-      history,
-      trace,
-      modelFacadeQueuePublication(history),
-    )
-    expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
+    const history = {
+      ...base!,
+      scenario: plan.scenario,
+      causeKind: plan.causeKind,
+      indexFailurePlacement: plan.indexFailurePlacement,
+    }
+    await receiveAndCheck(page, history, plan.name)
+  })
+}
+
+for (const { name, history } of independentMutationFailureRegressions) {
+  test(name, async ({ page }) => {
+    await receiveAndCheck(page, history, history.scenario)
   })
 }

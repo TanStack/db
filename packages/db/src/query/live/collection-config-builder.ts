@@ -1091,6 +1091,9 @@ export class CollectionConfigBuilder<
       throw error
     } finally {
       this.isGraphRunning = false
+      // Cleanup can restart this builder from a publication callback. Its new
+      // graph's first job waited for the old graph to leave this running cut.
+      if (syncRunGeneration !== this.syncRunGeneration) this.maybeRunGraphFn?.()
     }
   }
 

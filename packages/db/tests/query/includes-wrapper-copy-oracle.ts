@@ -10,6 +10,7 @@ import {
   whenSyncAccepted,
   withAcceptedReceipt,
 } from '../../src/sync-receipt.js'
+import { createTransaction } from '../../src/transactions.js'
 import { withOracleCleanup } from '../oracle-cleanup.js'
 import type { Collection } from '../../src/collection/index.js'
 import type { SyncAppliedReceipt, SyncConfig } from '../../src/types.js'
@@ -26,6 +27,8 @@ export type FacadeWrapperCopyPlan = {
   reuseSignal?: boolean
   abortBeforeAcceptance?: boolean
   abortDuringPreparation?: boolean
+  facadeIndexForward?: 'inside index' | 'after index'
+  facadeEditCallbackThrows?: boolean
 }
 
 export const wrapperIndependentCommitCut = 'at independent core commit return'
@@ -82,6 +85,27 @@ export const wrapperPreparationAbortCases = [false, true].map((delayed) => ({
   } satisfies FacadeWrapperCopyPlan,
 }))
 
+// Ordinary optimistic index callbacks can be the receiver of a delayed graph
+// offer. Returning from that callback removes the temporary application hold;
+// a pending, nonpersisting mutation does not itself hold graph application.
+export const wrapperFacadeIndexForwardCases = (
+  ['inside index', 'after index'] as const
+).flatMap((facadeIndexForward) =>
+  [false, true].map((facadeEditCallbackThrows) => ({
+    name: `a delayed root offer forwards ${facadeIndexForward} of a pending facade edit${facadeEditCallbackThrows ? ' whose subscriber throws' : ''}`,
+    hold: false,
+    wrapperCopy: {
+      delayed: true,
+      copyOptions: true,
+      copyRows: true,
+      normalizeSignal: true,
+      preservePublication: true,
+      facadeIndexForward,
+      facadeEditCallbackThrows,
+    } satisfies FacadeWrapperCopyPlan,
+  })),
+)
+
 const abortInIndex = 'facade index aborts the actual core commit signal'
 
 // Coherent publication (ARCHITECTURE.md) binds facade writes to the accepted
@@ -90,6 +114,14 @@ const abortInIndex = 'facade index aborts the actual core commit signal'
 // Signal reuse preserves only cancellation. An independent transaction
 // publishes its own root write whether it uses the signal before or after
 // core takes the graph transaction's publication identity.
+// A pending optimistic facade edit still owns its complete row snapshot when
+// the graph applies. Its index callback can forward the already-offered graph;
+// returning from that callback must make application progress without waiting
+// for this nonpersisting edit to settle. The after-index schedule is a control.
+// If its subscriber throws, Transaction.mutate removes this callback's edits
+// before rethrowing the original failure (reference/interfaces/Transaction.md,
+// mutate). That restoration is another independent visible row transition;
+// the graph still owes its accepted application afterward.
 // This model derives each public cut from the authored relation, without
 // using the builder's offer metadata or the core queue projection.
 export function modelFacadeWrapperCopy(
@@ -100,6 +132,47 @@ export function modelFacadeWrapperCopy(
   const independentPrefix = [value, 0]
   const after = [value, value + 1]
   const suffix = [value, value + 2]
+  if (plan.facadeIndexForward) {
+    const authored = -value
+    const discarded = plan.facadeEditCallbackThrows === true
+    const event = (owner: string, previous: number, next: number) => ({
+      owner,
+      previous,
+      value: next,
+    })
+    const snapshot = (rolledBack: boolean) => ({
+      base: after,
+      rows: rolledBack || discarded ? after : [value, authored],
+      acceptance: 'fulfilled',
+      application: 'fulfilled',
+      mutationFailure: plan.facadeEditCallbackThrows ? 'original' : 'none',
+      events: [
+        event('child', 0, authored),
+        ...(discarded
+          ? [event('child', authored, 0), event('child', 0, value + 1)]
+          : rolledBack
+            ? [event('child', authored, value + 1)]
+            : []),
+        event('root', 0, value),
+      ],
+      rootCallbacks: [
+        { base: after, rows: discarded ? after : [value, authored] },
+      ],
+    })
+    return {
+      'offered source rows': after,
+      'before wrapper delivery': {
+        base: before,
+        rows: before,
+        sameFacade: true,
+        events: [],
+        acceptance: 'pending',
+        application: 'pending',
+      },
+      'after ordinary facade index returns': snapshot(false),
+      'after pending facade edit rolls back': snapshot(true),
+    }
+  }
   const event = (
     owner: string,
     previous: number,
@@ -518,6 +591,105 @@ export async function driveFacadeWrapperCopy(
     })
     await turn()
     observe('before wrapper delivery', cut())
+    if (plan.facadeIndexForward) {
+      const callbackFault = new Error('pending facade edit subscriber failure')
+      if (plan.facadeEditCallbackThrows) {
+        const subscription = facade.subscribeChanges(
+          (changes) => {
+            if (changes.some((change) => change.value.value === -value))
+              throw callbackFault
+          },
+          { includeInitialState: false },
+        )
+        stops.push(() => subscription.unsubscribe())
+      }
+      const pending = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      let entered = false
+      let forwarded = false
+      let mutationFailure = 'none'
+      const forward = () => {
+        const callback = deliver
+        forwarded = callback !== undefined
+        callback?.()
+      }
+      class ForwardOfferedRoot extends BTreeIndex {
+        override update(
+          key: string | number,
+          previous: { value: number },
+          next: { value: number },
+        ) {
+          super.update(key, previous, next)
+          if (entered || next.value !== -value) return
+          entered = true
+          if (plan.facadeIndexForward === 'inside index') forward()
+          observe('ordinary facade index receives offered root', {
+            mode: plan.facadeIndexForward,
+            entered,
+            forwarded,
+          })
+        }
+      }
+      facade.createIndex((row) => row.value, { indexType: ForwardOfferedRoot })
+      const snapshot = () => ({
+        base: base(),
+        rows: rows(),
+        ...graphReceipt(),
+        mutationFailure,
+        // Row payloads are compared independently of callback order. The root
+        // callbacks additionally owe complete graph bases while the pending
+        // optimistic edit continues to own its authored facade row snapshot.
+        events: events
+          .map((entry) => {
+            const event = entry as {
+              owner: string
+              previous: number
+              value: number
+            }
+            return {
+              owner: event.owner,
+              previous: event.previous,
+              value: event.value,
+            }
+          })
+          .sort((left, right) => left.owner.localeCompare(right.owner)),
+        rootCallbacks: events
+          .filter((entry) => (entry as { owner: string }).owner === 'root')
+          .map((entry) => {
+            const event = entry as { base: Array<number>; rows: Array<number> }
+            return { base: event.base, rows: event.rows }
+          }),
+      })
+      try {
+        try {
+          pending.mutate(() =>
+            facade.update(2, (draft) => {
+              draft.value = -value
+            }),
+          )
+        } catch (error) {
+          mutationFailure = Object.is(error, callbackFault)
+            ? 'original'
+            : 'other'
+        }
+        if (plan.facadeIndexForward === 'after index') forward()
+        observe('delayed offer forwarded around ordinary facade index', {
+          mode: plan.facadeIndexForward,
+          entered,
+          forwarded,
+        })
+        await turn()
+        observe('after ordinary facade index returns', snapshot())
+        pending.rollback()
+        await turn()
+        observe('after pending facade edit rolls back', snapshot())
+      } finally {
+        if (pending.state === 'pending') pending.rollback()
+      }
+      return
+    }
     deliver?.()
     await turn()
     observe('after wrapper delivery', cut())
@@ -562,6 +734,18 @@ export function reachedFacadeWrapperCopy(
 ): boolean {
   const at = (cut: string) =>
     trace.find(({ checkpoint }) => checkpoint === cut)?.value
+  if (plan.facadeIndexForward) {
+    const forwarded = at(
+      'delayed offer forwarded around ordinary facade index',
+    ) as { mode: string; entered: boolean; forwarded: boolean } | undefined
+    return (
+      at('wrapper received a root offer') === true &&
+      at('at core commit return') !== undefined &&
+      forwarded?.mode === plan.facadeIndexForward &&
+      forwarded.entered &&
+      forwarded.forwarded
+    )
+  }
   const copies = at('wrapper transformations ran') as
     | {
         copiedOptions: boolean

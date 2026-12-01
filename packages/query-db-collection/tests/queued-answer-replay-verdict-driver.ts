@@ -242,6 +242,9 @@ export async function driveReplayVerdict(
       priorFailed:
         Boolean(oldOwner?.failedTruncateReplacement) &&
         live.health.error?.cause === priorError,
+      failedAlias: (['left', 'right'] as const).find(
+        (alias) => owners.get(first[alias])?.failedTruncateReplacement,
+      ),
       siblingHeld:
         Boolean(newOwner?.pendingTruncateReplacement) &&
         Boolean(sibling && !sibling.signal?.aborted),

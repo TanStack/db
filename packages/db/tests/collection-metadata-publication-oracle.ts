@@ -401,9 +401,6 @@ async function applyRound(
   oracleAssertion('applyRound', () =>
     expect(harness.rows._state.preSyncVirtualState.size).toBe(0),
   )
-  oracleAssertion('applyRound', () =>
-    expect(harness.rows._state.recentlySyncedKeys.size).toBe(0),
-  )
 }
 
 async function runPublicationHistory(

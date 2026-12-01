@@ -1153,3 +1153,199 @@ Both full Node 22 benchmark comparisons with the eligibility check passed.
 The recent-comments write geomeans were +1.5% and +19.4% against main.
 One unoptimized control in the same experiment reproduced the CI gate
 failure at +31.1%.
+
+## Independent follow-up review after `f09b43c37`
+
+The [forty-item evaluation](2026-11-30-queued-answer-review-evaluation.json)
+keeps technical validity, action, and lasting value separate. It accounts for
+27 repairs, seven existing-contract resolutions, three duplicates, and three
+nonblocking investigation ideas. Those counts describe the original review;
+they do not include the later counterexamples below or establish PR readiness.
+
+The follow-up keeps the accepted publication, membership, settlement and
+cleanup laws. In particular, it adds no admission rule for a direct index
+`update()` whose key is absent. Its conditional comparison accepts unchanged
+rejection, unchanged no-op, or coherent insertion. Every choice must preserve
+unaffected rows and agree on key count, exact membership and relational domains.
+The old implementation returned an insertion while incorrectly removing another
+row's domain support. Both hosts reject that result and accept each coherent
+alternative.
+
+### What the original green instruments missed
+
+The index owner previously made its reentrant outer write an update. The
+expanded grammar also makes it an add, remove or build, varies comparison
+cuts, and continues through retired values. Identical same-key nested adds and
+removes distinguish necessary late membership guards from redundant code.
+Equal Date, binary and Temporal values and signed zero distinguish a logical
+no-op from a version change that repeatedly invalidates an outer comparison.
+Numeric `NaN` keys distinguish Map ownership from strict representative-key
+equality. Prepared histories read retained handles inside comparisons and at
+early installation, drain and reuse cuts; a transient change restored before
+return cannot disappear from the comparison.
+
+Read histories compare complete range membership and later cursor positions.
+A concurrent read need not choose one invented snapshot policy: keys matching
+throughout the authored change cannot disappear. The shared checker rejects an
+empty range that its earlier admission-only comparison accepted. Work checks
+instrument the receiving Map draft and subscription paths when their work is
+material; counting only the caller missed the extra work.
+
+The callback owners previously lacked filtered consumers and conflated reload
+with cleanup. A nested change can leave the final rows correct while a later
+filtered subscriber misses a departure or receives a duplicate arrival. The
+repair uses the subscription's existing published rows for filter classification
+and deletion payloads. It preserves the raw update's authored before-image.
+Within a deferred batch, only the first change for a key needs that subscription
+hint; later changes follow the batch's causal sequence. Cleanup invalidates the
+unfinished publication, while a reload that keeps the applied rows does not.
+
+The optimistic owner now observes both built-in indexes after every action and
+at callback cuts. It also crosses transactions touching multiple Collections,
+raw truncate rollback, ordinary index callbacks that commit source rows, and a
+fresh persistence hold. These histories exposed stale local attribution,
+suppressed rollback delivery, partial source before-images, publication before
+an ordinary optimistic index finished, and a stale before-image after a rollback
+had already published. Completing before-images per key and retaining the existing
+drain guard through index maintenance enforces the same row-table law. Advancing
+waiting before-images follows actual publication, including rollback.
+
+A receiving Includes history forwards an already offered root write from a
+manual facade edit's index callback. Releasing the index guard must wake related
+application waiters even when the facade has no local source queue. Otherwise
+acceptance fulfills but the coherent root application remains pending. The
+successful, delayed-forward and throwing-callback controls distinguish waiting
+from lost work and preserve the transaction's documented rollback behavior.
+
+Cleanup and restart histories also reach a new sync run started from the final
+`cleaned-up` status callback while the old graph is still unwinding. The old
+running flag cannot consume that new run's scheduled work. The builder hands
+work to the current generation after clearing the old running flag. Held adapter
+cleanup and nested cleanup controls check the distinct cleanup boundaries.
+
+### Bounded evidence before final integration
+
+Each production repair first failed the extended shared comparison in Node and
+Chromium. Restoring the corresponding old behavior then rejected the same family
+while passing its neighboring controls. Setup failures, provisional runs and
+model corrections are retained separately; they are not defect rejections.
+
+- The index selection passed 2,743 Node checks and 619 checked-in Chromium
+  witnesses. Its absence family additionally accepts synthetic coherent no-op,
+  rejection and insertion observations, and actual no-op/rejection alternatives
+  pass on both hosts.
+- The publication selection passed 3,402 neighboring Node checks. The shared
+  receivers passed 476 callback histories and 12 deferred-causal histories per
+  host. Six independent changes were rejected in both hosts: filtered membership,
+  reload fencing, cleanup invalidation, stale parent restoration, graph restart
+  handoff and repeated same-key filter hints.
+- The state/source selection passed 2,992 neighboring Node checks, 145 tracked
+  Chromium witnesses and 22 persisted optimistic receivers. All 38 source-boundary
+  constructions passed in both hosts. The original implementation and four
+  incomplete repairs are rejected separately by those same comparisons.
+- The facade notification receiver passed 14 registered Node checks and four
+  Chromium witnesses. Twelve direct shared histories per host cover forwarding
+  timing, callback return or throw, and values. Restoring the local-queue-only
+  resumption condition rejects three inside-index histories per host and passes
+  nine controls.
+- The real Query DB applied-subset receiver passed its 49-check Node owner and
+  four Chromium constructions. An early load settlement is rejected while an
+  unrelated real mutation still holds source application, for empty and nonempty
+  answers and direct loads and ordered windows. Each construction reaches its
+  state five times in both Node campaigns. Its guarded seed/path replay passes
+  with the repair and rejects the early-settlement change.
+
+These selections overlap; their counts are not summed. The exact final source
+manifest, broader gap results, final host checks and code weight are recorded
+with the integration result. The preceding numbers establish their named
+histories and checkpoints, not all possible JavaScript callbacks, providers or
+scheduling choices.
+
+### Follow-up finding reconciliation
+
+The original forty-item denominator remains unchanged. The later findings below
+have separate identities; related observations do not count as additional
+repairs of an original item.
+
+| Finding | Disposition and distinguishing evidence |
+| --- | --- |
+| RAW-T03 | Repaired stale source before-images after a comparator publishes an optimistic peer. Pre-edit Node had eight violations and ten controls; Chromium had four violations and 64 controls. Restoring the old before-image rule rejects the callback-time index comparison. |
+| PUB02/PUB03 and PR-PUB-F01..F07 | Repaired observer restart and consumer convergence. Their five cleanup/restart and two nested-optimism inputs remain distinct histories under shared laws. |
+| PUB-04 | Refuted the reported unfiltered downstream-loss case. Its stronger downstream observation and bound corruption remain; this was an oracle improvement without a production repair. Raw before-images need not equal each listener's last delivered row. |
+| STATE-ATTR01 | Repaired stale local attribution after a failed optimistic mutation. This is separate from the earlier M273 event-suppression defect. |
+| ST01/ST04 | Repaired filtered membership after nested writes and eager delivery across a reload that keeps applied rows. The filtered and reload omissions are rejected separately. |
+| ST02 | Repaired sparse source before-images and source application during unfinished ordinary optimistic index maintenance. Separate incomplete repairs reject eight and 20 of the 38 shared histories per host. |
+| ST03 | Repaired an already-published rollback's before-image surviving a fresh persistence hold. Omitting the refresh rejects four of the 38 shared histories per host; the no-new-hold neighbor still permits coalescence. |
+| ST05 | Removed a regression introduced by an interim publication repair. It is not a defect attributed to the reviewed parent. The existing 62-check optimistic raw-history selection passes. |
+| ST06-A/ST06-B | A was a duplicate-cleanup fixture error, corrected before product evaluation. B was lost graph work in a restarted sync run; its corrected shared pre-edit comparison fails eight histories and passes 468 controls per host. |
+| ST07 | Repaired filtered same-key causal transitions in a deferred batch. Pre-edit comparison rejects five of 12 shared histories per host; the repaired comparison passes all 12. |
+| ST08 | Repaired missing notification of a related root after ordinary facade index work. This is distinct from ST02's index-resumption variant and has its own accepted-root receiving history. |
+| IDX-G01/G02 | Repaired recorder fidelity: corrupted index-build results previously threw outside the comparison. Each now produces 12 named valid-operation violations rather than comparison kill credit for a raw exception. |
+| IDX-07 and equivalent-value updates | Repaired comparator progress for repeated unchanged membership operations, then for equal Date/binary/Temporal/signed-zero updates. Their separate pre-edit results are 68 Node/32 Chromium and 128 Node/64 Chromium violations. Date-to-number still changes the relational domain. |
+| BTree NaN representative | Repaired retirement by SameValueZero key equality. Returned keys and count had been correct while the comparator received a retired exact value. Restoring strict equality rejects 16 shared histories per host. |
+| Range completeness and later prefix comparisons | Strengthened the existing comparisons and reached later tree traversal. Empty or missing-common-key results now reject; the callback-changed row retains its scheduling freedom. Neither change establishes a new production defect or a whole-read snapshot policy. |
+| Old membership, absent update and removal expression | Keep these separate: contradictory existing old membership rejects, absent-update admission retains its three coherent alternatives, and an expression failure during removal preserves installed membership. |
+
+The original review archive contains 40 unique items, with all 40 recorded raw
+hashes matching. The three unresolved ideas are conditional cleanup failure,
+longer failure sequences, and broader retired-callback metadata schedules. None
+is recorded as an established product defect. The recorded generated domains
+remain bounded; those ideas do not supply unmeasured coverage.
+
+Integration is a separate gate. The older full browser run recorded 1,657 passes
+and two later-mutation cause mismatches. Independent review traced the latter to
+the pre-existing `Transaction.mutate` aggregation contract: when callback and
+restoration both fail, its `AggregateError` preserves the original cause and a
+separate restoration diagnostic. Exact top-level identity at that later mutation
+is therefore not the earlier applied receipt's original-cause law. The narrow
+recorder repair and its wrong-cause controls require fresh receiving results;
+the older run is not a green browser gate.
+
+The historical adapter inventory still has ten unclosed variants and four
+synchronous-loop timeouts after 55 additional comparison kills. The state
+comparison `M259` remains an unapproved equivalence candidate. Historical index
+inventories also retain their original outcomes until stable function, operator
+and anchor keys match the final campaign. Neither a framework case packet nor a
+coverage-map entry closes a gap. Final integration must report these separately
+from semantic kills and from the bounded repair selections above.
+
+### Direct update compatibility found by broader verification
+
+The ordinary index compatibility suite found two real regressions in the
+follow-up. A direct update whose new-row expression throws must remove its old
+membership before reporting the error. The compatibility expectations in
+`8ee783d7ae` and the existing non-atomic direct-update contract already require
+that behavior. Private graph preparation has a different boundary: a failed
+draft must leave the installed index unchanged.
+
+The earlier diagnostic oracle did generate new-expression failures, but its
+reference rule incorrectly inferred direct-update atomicity. Its focused command
+also omitted the ordinary compatibility suite. This was a wrong authority claim,
+not merely a missing generated history. The corrected owner retains the existing
+property ID and 40-history run budget, distinguishes direct writes from private
+preparation, and varies successful/failing extraction, peer count, and shared or
+distinct exact values. Every path compares exact membership, count, traversal,
+relational-domain admission, and a legal continuation.
+
+Before the production correction, Node recorded 39 failures and 365 passes;
+Chromium recorded 18 direct-new-expression violations and 90 controls. The
+repair catches only new-row evaluation, removes valid prior membership, then
+reports the existing error and cause. Old-row extraction remains outside that
+catch. Both original compatibility assertions remain unchanged. A separate
+failed-removal assertion expected count zero while retaining the same key in
+equality lookup. Its count now follows the existing warn-and-skip contract and
+the keyed-count law, with an independent wrong-count calibration.
+
+The full index and ordinary short-circuit selection passes 3,047 Node checks.
+The shared read/domain/diagnostic Chromium selection passes 404. A separate
+108-history comparison passes in each host; omitting new-expression retirement
+rejects 18 and passes 90 controls, while restoring the broad old-expression
+fallback rejects 36 and passes 72 controls. These are separate wrong designs:
+the compatibility repair does not introduce generic direct-update atomicity or
+change absent-key admission.
+
+The replay inventory also incorrectly named the applied-subset helper as the
+literal property registrar. Its optional source override is removed, preserving
+the actual `ownership-settlement.oracle.test.ts` registrar, property ID, histories
+and receiving path. The registry check must run again on the final integration
+snapshot.

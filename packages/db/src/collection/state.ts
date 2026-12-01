@@ -352,7 +352,6 @@ export class CollectionStateManager<
   // the baseline for a sync commit that must publish that key's change.
   public preSyncVisibleState = new Map<TKey, TOutput | undefined>()
   public preSyncVirtualState = new Map<TKey, VirtualRowProps<TKey>>()
-  public recentlySyncedKeys = new Set<TKey>()
   public hasReceivedFirstCommit = false
   public isCommittingSyncTransactions = false
   private isDrainingSyncTransactions = false
@@ -718,9 +717,7 @@ export class CollectionStateManager<
   /**
    * Recompute optimistic state from active transactions
    */
-  public recomputeOptimisticState(
-    triggeredByUserAction: boolean = false,
-  ): void {
+  public recomputeOptimisticState(triggeredByUserAction?: boolean): void {
     // Skip redundant recalculations when we're in the middle of committing sync transactions
     // While the sync pipeline is replaying a large batch we still want to honour
     // fresh optimistic mutations from the UI. Only skip recompute for the
@@ -788,20 +785,41 @@ export class CollectionStateManager<
       events,
     )
 
-    // A user action publishes all its events. Otherwise the sync drain
-    // already published the recently synced keys.
-    const filteredEvents = triggeredByUserAction
-      ? events
-      : events.filter((event) => !this.recentlySyncedKeys.has(event.key))
-    if (filteredEvents.length > 0) {
+    // A queued source publication owns its captured keys until that batch
+    // applies. Reentrant rollback after publication has started must publish
+    // normally; an earlier source key is not a later suppression window.
+    const eventsToPublish =
+      !triggeredByUserAction && this.changes.shouldBatchEvents
+        ? events.filter((event) => !this.preSyncVisibleState.has(event.key))
+        : events
+
+    // Every published change advances a waiting source write's before-image,
+    // including rollback while an index comparator establishes a fresh hold.
+    for (const event of eventsToPublish) {
+      if (!this.preSyncVisibleState.has(event.key)) continue
+      this.preSyncVisibleState.set(event.key, this.get(event.key))
+      this.preSyncVirtualState.set(
+        event.key,
+        this.getVirtualPropsSnapshotForState(event.key),
+      )
+    }
+    const wasDrainingSync = this.isDrainingSyncTransactions
+    if (eventsToPublish.length > 0) {
+      // An index callback can accept more source work. Finish every ordinary
+      // index write before that work prepares or publishes its source batch.
+      this.isDrainingSyncTransactions = true
       try {
-        this.indexes.updateIndexes(filteredEvents)
+        this.indexes.updateIndexes(eventsToPublish)
       } catch (error) {
         this.lifecycle.crash(error)
         throw error
+      } finally {
+        this.isDrainingSyncTransactions = wasDrainingSync
       }
     }
-    this.changes.emitEvents(filteredEvents, triggeredByUserAction)
+    this.changes.emitEvents(eventsToPublish, triggeredByUserAction)
+    // Its finally also wakes related roots when this facade has no own queue.
+    if (!wasDrainingSync) this.commitPendingTransactions()
   }
 
   /**
@@ -1390,7 +1408,6 @@ export class CollectionStateManager<
       this.virtualPropsCache.clear()
       this.preSyncVisibleState.clear()
       this.preSyncVirtualState.clear()
-      this.recentlySyncedKeys.clear()
       this.refreshPendingSyncedProjection()
       this.size = this.calculateSize()
     }
@@ -1648,19 +1665,12 @@ export class CollectionStateManager<
     const previousOptimisticUpserts = new Map(this.optimisticUpserts)
     const previousOptimisticDeletes = new Set(this.optimisticDeletes)
 
-    // Use pre-captured state if available (from optimistic scenarios),
-    // otherwise capture current state (for pure sync scenarios)
-    let currentVisibleState = this.preSyncVisibleState
-    if (currentVisibleState.size === 0) {
-      // No pre-captured state, capture it now for pure sync operations
-      currentVisibleState = new Map<TKey, TOutput | undefined>()
-      for (const key of changedKeys) {
-        const currentValue = this.get(key)
-        if (currentValue !== undefined) {
-          currentVisibleState.set(key, currentValue)
-        }
-      }
-    }
+    // A reentrant commit can add a key after another key was captured.
+    // Preserve those captured rows and complete the batch's before-image.
+    const currentVisibleState = new Map(this.preSyncVisibleState)
+    for (const key of changedKeys)
+      if (!currentVisibleState.has(key))
+        currentVisibleState.set(key, this.get(key))
 
     const events: Array<ChangeMessage<TOutput, TKey>> = []
     let reappliedKeys: ReadonlySet<TKey> | undefined
@@ -1780,6 +1790,7 @@ export class CollectionStateManager<
     // Any still-active user transactions will be re-applied below in recompute.
     this.optimisticUpserts.clear()
     this.optimisticDeletes.clear()
+    this.pendingLocalChanges.clear()
 
     // Reset flag and recompute optimistic state for any remaining active transactions
     this.isCommittingSyncTransactions = false
@@ -2139,7 +2150,6 @@ export class CollectionStateManager<
           this.refreshPendingSyncedProjection()
           this.preSyncVisibleState.clear()
           this.preSyncVirtualState.clear()
-          this.recentlySyncedKeys.clear()
           return this.failSyncBatch(committedSyncedTransactions, error)
         }
       }
@@ -2284,11 +2294,6 @@ export class CollectionStateManager<
       if (this.syncRunGeneration === syncRunGeneration) {
         this.preSyncVisibleState.clear()
         this.preSyncVirtualState.clear()
-        Promise.resolve().then(() => {
-          if (this.syncRunGeneration === syncRunGeneration) {
-            this.recentlySyncedKeys.clear()
-          }
-        })
         this.hasReceivedFirstCommit = true
       }
 
@@ -2343,7 +2348,6 @@ export class CollectionStateManager<
     }
     for (const key of canceledKeys) {
       if (!remainingPendingKeys.has(key)) {
-        this.recentlySyncedKeys.delete(key)
         this.preSyncVisibleState.delete(key)
         this.preSyncVirtualState.delete(key)
       }
@@ -2352,7 +2356,6 @@ export class CollectionStateManager<
     if (this.pendingSyncedTransactions.length === 0) {
       this.preSyncVisibleState.clear()
       this.preSyncVirtualState.clear()
-      this.recentlySyncedKeys.clear()
       this.changes.emitEvents([], true)
     } else {
       // Recompute after removing the canceled keys so optimistic cleanup is
@@ -2393,11 +2396,6 @@ export class CollectionStateManager<
       for (const key of transaction.rowMetadataWrites.keys()) {
         syncedKeys.add(key)
       }
-    }
-
-    // Mark keys as about to be synced to suppress intermediate events from recomputeOptimisticState
-    for (const key of syncedKeys) {
-      this.recentlySyncedKeys.add(key)
     }
 
     // Only capture current visible state for keys that will be affected by sync operations
@@ -2479,7 +2477,6 @@ export class CollectionStateManager<
     this.refreshPendingSyncedProjection()
     this.preSyncVisibleState.clear()
     this.preSyncVirtualState.clear()
-    this.recentlySyncedKeys.clear()
     this.hasReceivedFirstCommit = false
   }
 }

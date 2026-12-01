@@ -37,6 +37,7 @@ import {
   modelFacadeWrapperCopy,
   reachedFacadeWrapperCopy,
   wrapperAbortedPublicationCase,
+  wrapperFacadeIndexForwardCases,
   wrapperPreparationAbortCases,
   wrapperPublicationCases,
   wrapperSharedSignalCases,
@@ -187,6 +188,7 @@ type FacadeCase = {
     | `registers index`
     | `accepts root write`
     | `persists on root`
+  independentRootWrite?: `same key` | `snapshot`
   cleanup?:
     | `held application`
     | `root callback`
@@ -251,6 +253,15 @@ export const heldRootFacadeCases: ReadonlyArray<FacadeCase> = [
     sibling: `normal`,
     preparedFacadeMutation: `accepts root write`,
   },
+  ...([`same key`, `snapshot`] as const).map(
+    (independentRootWrite): FacadeCase => ({
+      name: `an independent ${independentRootWrite} accepted from a facade index applies after the graph`,
+      hold: true,
+      sibling: `normal`,
+      preparedFacadeMutation: `accepts root write`,
+      independentRootWrite,
+    }),
+  ),
   ...privatePreparationCases,
   ...graphPreparationCases.map((graphPreparation) => ({
     name: graphPreparation,
@@ -543,6 +554,7 @@ export const heldRootFacadeCases: ReadonlyArray<FacadeCase> = [
   ...wrapperSharedSignalCases,
   wrapperAbortedPublicationCase,
   ...wrapperPreparationAbortCases,
+  ...wrapperFacadeIndexForwardCases,
   ...(['direct', 'immediate wrapper', 'delayed wrapper'] as const).map(
     (delivery) => ({
       name: `root layout notification through ${delivery} delivery`,
@@ -725,6 +737,44 @@ export function expectedHeldRootFacade({
     value,
     rows: allApplied,
   }))
+  const laterWrite = scenario.independentRootWrite
+  const laterValue = value + 1
+  const laterRows =
+    laterWrite === `same key`
+      ? [laterValue, ...allApplied.slice(1)]
+      : laterWrite === `snapshot`
+        ? [null, null, null, value, value, value]
+        : allApplied
+  const laterEvents =
+    laterWrite === `same key`
+      ? [
+          {
+            type: `update`,
+            key: 1,
+            previous: value,
+            value: laterValue,
+            rows: laterRows,
+          },
+        ]
+      : [
+          ...(laterWrite === `snapshot`
+            ? [1, 3, 5].map((key) => ({
+                type: `delete`,
+                key,
+                previous: null,
+                value,
+                rows: laterRows,
+              }))
+            : []),
+          {
+            type: `insert`,
+            key: 7,
+            previous: null,
+            value: laterValue,
+            rows: laterRows,
+            newRoot: laterValue,
+          },
+        ]
   const reentrantRootWrite =
     preparedFacadeMutation === `accepts root write`
       ? {
@@ -736,37 +786,38 @@ export function expectedHeldRootFacade({
             newRoot: null,
           },
           [reentrantRootWriteCut]: {
-            base: allApplied,
-            newRoot: value + 1,
+            base: laterRows,
+            newRoot: laterWrite === `same key` ? null : laterValue,
             receipts: [
               preparedReceipt(`fulfilled`),
               preparedReceipt(`fulfilled`),
             ],
             events: [
               { type: `update`, key: 1, previous: 0, value, rows: allApplied },
-              {
-                type: `insert`,
-                key: 7,
-                previous: null,
-                value: value + 1,
-                rows: allApplied,
-                newRoot: value + 1,
-              },
+              ...laterEvents,
             ],
             facadeEvents: reentrantFacadeEvents,
-            applicationReads: [
-              {
-                rows: allApplied,
-                rootEventSeen: true,
-                facadeEvents: reentrantFacadeEvents,
-              },
-              {
-                rows: allApplied,
-                rootEventSeen: true,
-                facadeEvents: reentrantFacadeEvents,
-                newRoot: value + 1,
-              },
-            ],
+            // A later independent publication may already be visible when
+            // the older receipt's Promise reaction runs. Its own event is
+            // the evidence that the earlier graph actually published.
+            applicationReads: laterWrite
+              ? [
+                  { rootEventSeen: true, facadeEvents: reentrantFacadeEvents },
+                  { rootEventSeen: true, facadeEvents: reentrantFacadeEvents },
+                ]
+              : [
+                  {
+                    rows: allApplied,
+                    rootEventSeen: true,
+                    facadeEvents: reentrantFacadeEvents,
+                  },
+                  {
+                    rows: allApplied,
+                    rootEventSeen: true,
+                    facadeEvents: reentrantFacadeEvents,
+                    newRoot: value + 1,
+                  },
+                ],
           },
         }
       : undefined
@@ -1578,10 +1629,17 @@ export async function driveHeldRootFacade(
             if (!rootSync) throw new Error(`root sync was not started`)
             const prior = snapshotReceipts()
             const root = [1, 3, 5].map((id) => live.base.get(id)?.value ?? null)
-            rootSync.begin()
+            const laterWrite = scenario.independentRootWrite
+            rootSync.begin(
+              laterWrite === `snapshot` ? { snapshot: true } : undefined,
+            )
             rootSync.write({
-              type: `insert`,
-              value: { id: 7, value: value + 1, children: facade },
+              type: laterWrite === `same key` ? `update` : `insert`,
+              value: {
+                id: laterWrite === `same key` ? 1 : 7,
+                value: value + 1,
+                children: facade,
+              },
             })
             const receipt = rootSync.commit()
             recordRootReceipt(receipt)
@@ -1993,10 +2051,22 @@ export async function driveHeldRootFacade(
       )
     const reentrantApplicationReads: Array<unknown> = []
     if (preparedFacadeMutation === `accepts root write`) {
+      const laterWrite = scenario.independentRootWrite
       const subscription = live.subscribeChanges(
         (changes) => {
-          for (const change of changes) {
-            if (change.key !== 1 && change.key !== 7) continue
+          const observedChanges =
+            laterWrite === `snapshot`
+              ? [...changes].sort(
+                  (left, right) => Number(left.key) - Number(right.key),
+                )
+              : changes
+          for (const change of observedChanges) {
+            if (
+              change.key !== 1 &&
+              change.key !== 7 &&
+              !(laterWrite === `snapshot` && change.type === `delete`)
+            )
+              continue
             reentrantRootEvents.push({
               type: change.type,
               key: change.key,
@@ -2028,13 +2098,18 @@ export async function driveHeldRootFacade(
         stopSiblings.push(() => subscription.unsubscribe())
       }
       observeRootApplication = (index) => {
+        const eventKey = index === 0 || laterWrite === `same key` ? 1 : 7
         reentrantApplicationReads[index] = {
-          rows: pairedSnapshot(),
+          ...(!laterWrite && { rows: pairedSnapshot() }),
           rootEventSeen: reentrantRootEvents.some(
-            ({ key }) => key === (index === 0 ? 1 : 7),
+            (event) =>
+              event.key === eventKey &&
+              event.type !== `delete` &&
+              event.value === value + index,
           ),
           facadeEvents: facadeEventsByKey(),
-          ...(index === 1 && { newRoot: live.get(7)?.value ?? null }),
+          ...(!laterWrite &&
+            index === 1 && { newRoot: live.get(7)?.value ?? null }),
         }
       }
     }

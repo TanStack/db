@@ -21,6 +21,9 @@ import type { Observation, Verdict } from '../oracle-property.js'
  * A failed application does not advance the settled window. The neighboring
  * successful application advances it normally. A widening move also waits
  * for older child-only output that changes a facade already in its window.
+ * The failed window's reaction reads the last publication, including an
+ * optimistic root edit whose accepted replacement never became visible.
+ * A forwarded signal that aborts after acceptance leaves application owed.
  * See ARCHITECTURE.md, Atomic window publication and Coherent publication.
  */
 export const acceptedApplicationWindowLaw = `Windows settle only after coherent root and facade application, and a required facade failure terminates the pending and next window with its original cause.`
@@ -30,6 +33,7 @@ export const acceptedApplicationWindowCases = [
   `accepted application succeeds while an ordered window is waiting`,
   `a widened window waits for a facade update`,
   `a widened window proceeds while an unaffected facade persists`,
+  `an accepted graph write applies after its forwarded signal aborts`,
 ] as const
 
 type WindowCase = (typeof acceptedApplicationWindowCases)[number]
@@ -49,6 +53,8 @@ export type AcceptedApplicationWindowHistory = {
 
 const initialWindow = { offset: 0, limit: 1 }
 const expandedWindow = { offset: 0, limit: 2 }
+export const failedWindowPublication = `publication when the waiting window rejects`
+const acceptedSignalAborts = `the forwarded signal aborts after acceptance`
 
 type ExpectedObservation = Observation & {
   alternatives?: ReadonlyArray<unknown>
@@ -145,14 +151,36 @@ export function modelAcceptedApplicationWindow({
   if (usesFacadePersistence(scenario))
     return modelWindowDuringFacadePersistence({ key, replacement, scenario })
   const failed = scenario === acceptedApplicationWindowCases[0]
+  const aborts = scenario === acceptedApplicationWindowCases[4]
+  const heldRows = [[key, -replacement, 0]]
   const appliedRow = [key, replacement, replacement]
   const widenedRows = [appliedRow, [key + 2, 0, 0]]
   return [
     { checkpoint: `held applied receipt`, value: true },
     {
       checkpoint: `window held by accepted application`,
-      value: { verdict: `pending`, window: initialWindow, eventCount: 0 },
+      value: {
+        verdict: `pending`,
+        window: initialWindow,
+        eventCount: 0,
+        rows: heldRows,
+      },
     },
+    ...(aborts
+      ? [
+          {
+            checkpoint: acceptedSignalAborts,
+            value: {
+              forwarded: true,
+              wasLive: true,
+              aborted: true,
+              acceptance: `fulfilled`,
+              application: `pending`,
+              rows: heldRows,
+            },
+          },
+        ]
+      : []),
     {
       checkpoint: `application outcome`,
       value: failed
@@ -190,6 +218,17 @@ export function modelAcceptedApplicationWindow({
     },
     ...(failed
       ? [
+          {
+            checkpoint: failedWindowPublication,
+            value: {
+              base: [[key, 0]],
+              rows: heldRows,
+              facadeBase: [[key + 1, 0]],
+              facadeRows: [[key + 1, 0]],
+              rootCallbacks: [],
+              facadeCallbacks: 0,
+            },
+          },
           {
             checkpoint: `unchanged window verdict`,
             value: {
@@ -290,6 +329,12 @@ export async function driveAcceptedApplicationWindow(
   })
   let receipt: SyncAppliedReceipt = true
   let rootOffers = 0
+  const cancellation =
+    scenario === acceptedApplicationWindowCases[4]
+      ? new AbortController()
+      : undefined
+  let nextSignal: AbortSignal | undefined
+  let offeredSignal: AbortSignal | undefined
   const live = createCollection<
     Parameters<typeof options.getKey>[0],
     string | number,
@@ -304,7 +349,10 @@ export async function driveAcceptedApplicationWindow(
           ...params,
           commit: (signal) => {
             rootOffers++
-            return (receipt = params.commit(signal))
+            const forwarded = nextSignal ?? signal
+            if (nextSignal) offeredSignal = forwarded
+            nextSignal = undefined
+            return (receipt = params.commit(forwarded))
           },
         }),
     },
@@ -318,10 +366,12 @@ export async function driveAcceptedApplicationWindow(
   const track = (
     start: () => SyncAppliedReceipt | Promise<unknown>,
     onFulfilled?: () => void,
+    onRejected?: () => void,
   ) => {
     let verdict = `pending`
     const record = (error: unknown) => {
       verdict = error === fault ? `original failure` : `unexpected failure`
+      onRejected?.()
     }
     let done: Promise<void>
     try {
@@ -491,6 +541,17 @@ export async function driveAcceptedApplicationWindow(
       },
     )
     stopRoot = () => subscription.unsubscribe()
+    let facadeCallbacks = 0
+    if (scenario === acceptedApplicationWindowCases[0]) {
+      const facadeSubscription = facade.subscribeChanges(
+        () => {
+          facadeCallbacks++
+        },
+        { includeInitialState: false },
+      )
+      stopFacade = () => facadeSubscription.unsubscribe()
+    }
+    nextSignal = cancellation?.signal
     writer.begin()
     writer.write({ type: `update`, value: { ...parent, value: replacement } })
     writer.write({ type: `update`, value: { ...child, value: replacement } })
@@ -506,14 +567,43 @@ export async function driveAcceptedApplicationWindow(
         applied.verdict() === `pending` &&
         facade.get(key + 1)?.value === 0,
     )
-    const waiting = track(() => live.utils.setWindow({ limit: 2 }))
+    const waiting = track(
+      () => live.utils.setWindow({ limit: 2 }),
+      undefined,
+      () =>
+        observe(failedWindowPublication, {
+          base: [...live.base.values()].map(({ id, value }) => [id, value]),
+          rows: rows(),
+          facadeBase: [...facade.base.values()].map(({ id, value }) => [
+            id,
+            value,
+          ]),
+          facadeRows: facade.toArray.map(({ id, value }) => [id, value]),
+          rootCallbacks: [...callbackRows],
+          facadeCallbacks,
+        }),
+    )
     activeWindow = waiting.done
     await turn()
     observe(`window held by accepted application`, {
       verdict: waiting.verdict(),
       window: live.utils.getWindow(),
       eventCount: callbackRows.length,
+      rows: rows(),
     })
+    if (cancellation) {
+      const wasLive = offeredSignal?.aborted === false
+      cancellation.abort()
+      await Promise.resolve()
+      observe(acceptedSignalAborts, {
+        forwarded: offeredSignal === cancellation.signal,
+        wasLive,
+        aborted: offeredSignal?.aborted,
+        acceptance: accepted.verdict(),
+        application: applied.verdict(),
+        rows: rows(),
+      })
+    }
     gate.resolve()
     await persisted.done
     await turn()
@@ -583,13 +673,21 @@ export function reachedAcceptedApplicationWindow(
   }
   const waiting = at(trace, `window held by accepted application`) as
     { verdict: string } | undefined
+  if (
+    at(trace, `held applied receipt`) !== true ||
+    waiting?.verdict !== `pending`
+  )
+    return []
   const applied = at(trace, `application outcome`) as
     { sawIndexUpdate: boolean } | undefined
-  return at(trace, `held applied receipt`) === true &&
-    waiting?.verdict === `pending` &&
-    applied?.sawIndexUpdate
-    ? [history.scenario]
-    : []
+  if (history.scenario === acceptedApplicationWindowCases[4]) {
+    const aborted = at(trace, acceptedSignalAborts) as
+      { forwarded: boolean; wasLive: boolean; aborted: boolean } | undefined
+    return aborted?.forwarded && aborted.wasLive && aborted.aborted
+      ? [history.scenario]
+      : []
+  }
+  return applied?.sawIndexUpdate ? [history.scenario] : []
 }
 
 export function checkAcceptedApplicationWindow(

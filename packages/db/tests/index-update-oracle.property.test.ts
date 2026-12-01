@@ -9,6 +9,75 @@ import { eq } from '../src/query/builder/functions.js'
 import { PropRef } from '../src/query/ir.js'
 import { mockSyncCollectionOptions } from './utils'
 import { oracleProperty } from './oracle-config'
+import {
+  absentUpdateArbitrary,
+  absentUpdateConstructions,
+  absentUpdateLaw,
+  checkAbsentUpdate,
+  driveAbsentUpdate,
+  modelAbsentUpdate,
+  reachedAbsentUpdate,
+} from './index-absent-update-oracle.js'
+import {
+  checkOldMembership,
+  driveOldMembership,
+  modelOldMembership,
+  oldMembershipArbitrary,
+  oldMembershipConstructions,
+  oldMembershipLaw,
+  reachedOldMembership,
+} from './index-old-membership-oracle.js'
+import {
+  checkSetDraft,
+  driveSetDraft,
+  modelSetDraft,
+  reachedSetDraft,
+  setDraftArbitrary,
+  setDraftLaw,
+  setDraftStates,
+} from './set-draft-oracle.js'
+import {
+  checkExclusiveReentry,
+  checkIndexReadDomain,
+  checkPrefixReentry,
+  checkRangeReentry,
+  driveExclusiveReentry,
+  driveIndexDiagnostics,
+  driveOrderedReads,
+  drivePrefixReentry,
+  driveRangeAdmission,
+  driveRangeReentry,
+  exclusiveReentryArbitrary,
+  exclusiveReentryConstructions,
+  exclusiveReentryLaw,
+  indexDiagnosticArbitrary,
+  indexDiagnosticConstructions,
+  indexDiagnosticLaw,
+  modelExclusiveReentry,
+  modelIndexDiagnostics,
+  modelOrderedReads,
+  modelPrefixReentry,
+  modelRangeAdmission,
+  modelRangeReentry,
+  orderedReadArbitrary,
+  orderedReadConstructions,
+  orderedReadLaw,
+  prefixReentryArbitrary,
+  prefixReentryConstructions,
+  prefixReentryLaw,
+  rangeAdmissionArbitrary,
+  rangeAdmissionConstructions,
+  rangeAdmissionLaw,
+  rangeReentryArbitrary,
+  rangeReentryConstructions,
+  rangeReentryLaw,
+  reachedExclusiveReentry,
+  reachedIndexDiagnostics,
+  reachedOrderedReads,
+  reachedPrefixReentry,
+  reachedRangeAdmission,
+  reachedRangeReentry,
+} from './index-read-domain-oracle'
 import { expectExactIdentities } from './index-identity-oracle'
 import {
   forwardAssertionJudgment,
@@ -36,10 +105,16 @@ import {
 } from './index-queued-application-oracle'
 import {
   checkPreparedIndex,
+  checkPreparedPointStorage,
   drivePreparedComparator,
   drivePreparedOrder,
+  drivePreparedPointStorage,
   modelPreparedComparator,
   modelPreparedOrder,
+  modelPreparedPointRows,
+  preparedPointArbitrary as pointWriteArbitrary,
+  preparedPointCases as pointWriteCases,
+  preparedPointRows as pointWriteRows,
   preparedComparatorArbitrary,
   preparedComparatorCases,
   preparedComparatorLaw,
@@ -47,22 +122,39 @@ import {
   preparedOrderCases,
   preparedOrderLaw,
   reachedPreparedIndex,
+  readPreparedPoint,
 } from './prepared-index-oracle'
 import {
   checkSourceComparatorPublication,
   driveSourceComparatorPublication,
   modelSourceComparatorPublication,
   reachedSourceComparatorPublication,
+  sourceBoundaryCalibrations,
   sourceComparatorArbitrary,
   sourceComparatorCases,
+  sourceComparatorConstructions,
+  sourceComparatorPayloadCalibrations,
   sourceComparatorPublicationLaw,
 } from './index-source-comparator-publication-oracle'
-import type { SourceComparatorHistory } from './index-source-comparator-publication-oracle'
+import {
+  checkIndexReentry,
+  driveIndexReentry,
+  indexReentryArbitrary,
+  indexReentryConstructed,
+  indexReentryFixed,
+  indexReentryLaw,
+  indexReentryStates,
+  modelIndexReentry,
+  reachedIndexReentry,
+} from './index-reentry-oracle'
 import type {
+  PreparedPointHistory as PointWriteHistory,
   PreparedComparatorHistory,
   PreparedOrderHistory,
 } from './prepared-index-oracle'
 import type { BaseIndex } from '../src/indexes/base-index.js'
+import type { Observation } from './oracle-config'
+import type { SourceComparatorHistory } from './index-source-comparator-publication-oracle'
 import type {
   QueuedApplicationHistory,
   QueuedRegistrationHistory,
@@ -102,6 +194,10 @@ import type {
  * key once, even when unlike values have no declared relative sort order.
  * A separate two-value callback grammar checks legacy scalar input kinds for
  * immutable Date, Temporal.Instant, and byte values across both index types.
+ * Under gap instrumentation, the cost law compares production site counts for
+ * the same history against the unmodified implementation. Speed-only branches
+ * must retain their saving (oracleProperty work contract, 2026-11-12 decision).
+ * This comparison sets no elapsed-time bound or fixed cost across refactors.
  */
 
 type IndexValue = number
@@ -345,6 +441,7 @@ describe.each(indexTypes)(`%s update properties`, (_indexName, IndexType) => {
 
   oracleProperty({
     id: `index-update.reference-model`,
+    work: { ratio: 1 },
     law: {
       statement: `Each direct index action refines an independent source Map across lookups, traversal and rebuild.`,
       authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -963,6 +1060,7 @@ describe.each(indexTypes)(
 
     oracleProperty({
       id: `index-update.nullish-membership`,
+      work: { ratio: 1 },
       law: {
         statement: `Null and undefined preserve exact membership and ordered-read semantics after each direct index action.`,
         authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -1872,6 +1970,7 @@ describe.each(indexTypes)(
           }
           oracleProperty({
             id: `index-update.invalid-comparator`,
+            work: { ratio: 1 },
             law: {
               statement: `An index operation throws a comparator TypeError exactly when its comparator returned an invalid result, and an atomic rejected write leaves the numeric model intact.`,
               authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -2100,6 +2199,7 @@ describe.each([
 
 oracleProperty({
   id: 'index-update.prepared-order-branch',
+  work: { ratio: 1 },
   law: {
     statement: preparedOrderLaw,
     authority:
@@ -2170,194 +2270,44 @@ oracleProperty({
     ),
 })
 
-// A comparator can write another key while determining the replacement's
-// position. A changed peer survives and an unchanged peer does not prevent
-// the replacement from completing.
-const reentrantIndexTypes = [`BasicIndex`, `BTreeIndex`] as const
-const reentrantIndexActions = [
-  `inserts a peer`,
-  `keeps a peer`,
-  `changes a peer's value domain`,
-] as const
-type ReentrantIndexHistory = {
-  type: (typeof reentrantIndexTypes)[number]
-  action: (typeof reentrantIndexActions)[number]
-  stride: number
-}
-const reentrantIndexState = (
-  type: ReentrantIndexHistory[`type`],
-  action: ReentrantIndexHistory[`action`],
-) => `${type}: ${action}`
-const reentrantIndexControls = reentrantIndexTypes.flatMap((type) =>
-  reentrantIndexActions.map((action) => ({
-    name: reentrantIndexState(type, action),
-    enters: [reentrantIndexState(type, action)],
-    build: (history: ReentrantIndexHistory) => ({ ...history, type, action }),
-  })),
-)
-const reentrantIndexLaw = `An index replacement completes under repeatable comparison when a nested update leaves its peer unchanged. A nested independent write keeps its own effect.`
+// Independent comparator writes share one row-table law across add, update,
+// remove and build. First and last cuts preserve the earlier update controls
+// and force the later search cut that an insertion-only first cut misses.
 oracleProperty({
   id: `index-update.reentrant-comparator`,
+  work: { ratio: 1 },
   law: {
-    statement: reentrantIndexLaw,
-    authority: `IndexInterface ordered lookup and coherent publication's independent-write rule.`,
-    limits: `Two ordinary index types, one comparator with stable numeric order. It either inserts a disjoint peer once, changes the same exact peer from Date to number once, or updates an unchanged numeric peer on every comparison that reaches the proposed value.`,
+    statement: indexReentryLaw,
+    authority: `IndexInterface derived-multimap and ordered-read contracts, and coherent publication's independent-write rule.`,
+    limits: `Both built-ins, 2 to 8 authored rows, stable authored numeric comparison, disjoint finite nested add/remove/update, repeated same-domain equivalent Date/signed-zero/Binary/Temporal.Instant updates and Date-to-number controls. Every cut precedes a comparison actually made by a nonreentrant run. Complete forward/reverse reads, exact membership and count are compared after the outer operation and a continuation write.`,
   },
   owns: [`src/indexes/basic-index.ts`, `src/indexes/btree-index.ts`],
   histories: {
-    arbitrary: fc.record({
-      type: fc.constantFrom(...reentrantIndexTypes),
-      action: fc.constantFrom(...reentrantIndexActions),
-      stride: fc.integer({ min: 1, max: 32 }),
-    }),
+    arbitrary: indexReentryArbitrary,
     fixedSeeds: [20261125],
     runs: 16,
-    states: reentrantIndexControls.map(({ name }) => name),
-    constructed: reentrantIndexControls,
+    states: indexReentryStates,
+    constructed: indexReentryConstructed,
+    fixed: indexReentryFixed,
   },
-  model: ({ action }) => ({
-    outcome: `returned`,
-    order:
-      action === `inserts a peer`
-        ? [`independent`, `peer`, `replaced`]
-        : [`peer`, `replaced`],
-    exact: [
-      action === `inserts a peer` ? [`independent`] : [],
-      [`peer`],
-      [`replaced`],
-    ],
-    numericRangeDomain: true,
-  }),
-  driver: ({ type, action, stride }, observe) => {
-    const IndexType = type === `BasicIndex` ? BasicIndex : BTreeIndex
-    const next = stride * 3
-    const peer = stride * 2
-    const prior = {
-      value: action === `changes a peer's value domain` ? new Date(peer) : peer,
-    }
-    const guard = new Error(`comparison did not progress`)
-    let calls = 0
-    const index: BaseIndex<string> = new IndexType(
-      1,
-      new PropRef([`value`]),
-      undefined,
-      {
-        compareFn: (left: number, right: number) => {
-          if (left === next || right === next) {
-            calls++
-            if (calls === 1)
-              observe(`nested index write`, reentrantIndexState(type, action))
-            // A bounded comparator keeps a nonterminating replacement
-            // observable without waiting for the JavaScript turn to end.
-            if (calls > 24) throw guard
-            if (action === `keeps a peer`) index.update(`peer`, prior, prior)
-            else if (calls === 1)
-              if (action === `inserts a peer`)
-                index.add(`independent`, { value: stride })
-              else index.update(`peer`, prior, { value: peer })
-          }
-          return left - right
-        },
-      },
-    )
-    index.add(`replaced`, { value: 0 })
-    index.add(`peer`, prior)
-    let outcome = `returned`
-    try {
-      index.update(`replaced`, { value: 0 }, { value: next })
-    } catch (error) {
-      if (error !== guard) throw error
-      outcome = `comparison did not progress`
-    }
-    observe(`both writes applied`, {
-      outcome,
-      order: index.takeFromStart(3),
-      exact: [stride, peer, next].map((value) => [
-        ...index.equalityLookup(value),
-      ]),
-      numericRangeDomain: index.canOptimizeRangeFor(next),
-    })
-  },
-  reached: ({ type, action }, trace) =>
-    trace.some(
-      ({ checkpoint, value }) =>
-        checkpoint === `nested index write` &&
-        value === reentrantIndexState(type, action),
-    )
-      ? [reentrantIndexState(type, action)]
-      : [],
-  check: (_history, trace, expected) => {
-    const checkpoint = `both writes applied`
-    const actual = trace.find(
-      (observation) => observation.checkpoint === checkpoint,
-    )?.value
-    return JSON.stringify(actual) === JSON.stringify(expected)
-      ? { kind: `pass` }
-      : {
-          kind: `violation`,
-          law: reentrantIndexLaw,
-          checkpoint,
-          difference: `a nested write blocked the replacement or produced a different index result`,
-          values: { actual, expected },
-        }
-  },
+  model: modelIndexReentry,
+  driver: driveIndexReentry,
+  reached: reachedIndexReentry,
+  check: checkIndexReentry,
+  calibrations: [
+    {
+      name: `rejects a generated construction missing its named comparison cut`,
+      law: indexReentryLaw,
+      history: { constructed: indexReentryConstructed[0]!.name },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== 'nested index write'),
+    },
+  ],
 })
 
 // Prepare one point write in a retained comparator group with at least two
 // exact buckets. Both built-in indexes owe the same retained reads and bounded
 // membership work when the write leaves the ordered groups in place.
-const pointWriteIndexes = [`BasicIndex`, `BTreeIndex`] as const
-const pointWritePositions = [`representative`, `other member`] as const
-const pointWriteChanges = [
-  `same exact value`,
-  `same group`,
-  `other group`,
-] as const
-const pointWriteCases = pointWriteIndexes.flatMap((index) =>
-  pointWritePositions.flatMap((position) =>
-    pointWriteChanges.map((change) => ({
-      name: `${index}: ${position} replacement with ${change}`,
-      index,
-      position,
-      change,
-    })),
-  ),
-)
-const pointWriteArbitrary = fc.record({
-  scenario: fc.constantFrom(...pointWriteCases),
-  width: fc.integer({ min: 16, max: 96 }),
-  laterOffset: fc.nat({ max: 95 }),
-})
-type PointWriteHistory = {
-  scenario: (typeof pointWriteCases)[number]
-  width: number
-  laterOffset: number
-}
-
-function pointWriteRows({ scenario, width, laterOffset }: PointWriteHistory) {
-  const rows = [
-    { key: 1, value: 0 },
-    ...Array.from({ length: width }, (_, offset) => ({
-      key: 1000 + offset,
-      value: 10 + (offset % 2),
-    })),
-    { key: 2, value: 30 },
-  ]
-  const target =
-    rows[
-      scenario.position === `representative`
-        ? 1
-        : 2 + (laterOffset % (width - 1))
-    ]!
-  const nextValue =
-    scenario.change === `same exact value`
-      ? target.value
-      : scenario.change === `same group`
-        ? 21 - target.value
-        : 30
-  return { rows, target, nextValue }
-}
-
 // Count yielded keys only during the write. These native iterator hooks see
 // copies of either a group map or an exact-membership set. Input construction
 // and the deliberately exhaustive order and membership reads stay outside.
@@ -2426,48 +2376,121 @@ function observePointWrite<T>(
   }
 }
 
-const pointWriteProbeValues = [0, 10, 11, 30]
-const pointWriteLaw = `A prepared point write preserves the prior index until installation and does not scan the retained memberships.`
+const pointWriteLaw = `A prepared index refines its authored rows and preserves the installed rows until installation. Point-write membership work stays bounded by the native write control.`
 
 oracleProperty({
   id: `index-update.prepared-point-write`,
+  work: { ratio: 1 },
   law: {
     statement: pointWriteLaw,
     authority: `ARCHITECTURE.md, Coherent publication, governs retained reads. The BasicIndex and BTreeIndex point-write paths for existing groups establish the control for membership work.`,
-    limits: `One BasicIndex or BTreeIndex point write with 16 to 96 members in one comparator-equal group and two other groups. Counts yielded unrelated keys from observed native iterators during preparation and installation. This structural check does not bound elapsed time or arbitrary custom-index work.`,
+    limits: `One measured BasicIndex or BTreeIndex point write with 16 to 96 members in one comparator-equal group and two other groups, plus unmeasured private group retirement/reuse histories. Private and retained handles are read after each private action, retained snapshots are read in preparation comparators, and installation may occur after the first point action, representative retirement, complete group drain or the complete sequence. Continuation is direct or separately prepared. Counts yielded unrelated keys from observed native iterators during measured preparation and installation. This structural check does not bound elapsed time or arbitrary custom-index work.`,
   },
-  owns: [`src/indexes/basic-index.ts`, `src/indexes/btree-index.ts`],
+  owns: [
+    `src/indexes/basic-index.ts`,
+    `src/indexes/btree-index.ts`,
+    `src/utils/set-draft.ts`,
+  ],
   histories: {
     arbitrary: pointWriteArbitrary,
     fixedSeeds: [20261125],
     runs: 12,
-    states: pointWriteCases.map(({ name }) => name),
-    constructed: pointWriteCases.map((scenario) => ({
-      name: scenario.name,
-      enters: [scenario.name],
-      build: (history: PointWriteHistory) => ({ ...history, scenario }),
-    })),
+    states: [
+      ...pointWriteCases.map(({ name }) => name),
+      ...['BasicIndex', 'BTreeIndex'].flatMap((index) =>
+        ['single', 'mixed'].map(
+          (shape) => `${index}: private ${shape} exact group`,
+        ),
+      ),
+      ...['BasicIndex', 'BTreeIndex'].flatMap((index) =>
+        ['point', 'representative', 'drained'].map(
+          (cut) => `${index}: publish after ${cut} with prepared continuation`,
+        ),
+      ),
+      ...['BasicIndex', 'BTreeIndex'].map(
+        (index) => `${index}: retained snapshot in preparation comparator`,
+      ),
+      ...['BasicIndex', 'BTreeIndex'].map(
+        (index) => `${index}: NaN representative key`,
+      ),
+    ],
+    constructed: [
+      ...pointWriteCases.flatMap((scenario) =>
+        [false, true].map((singleExact) => ({
+          name: `${scenario.name}: ${singleExact ? 'single' : 'mixed'} exact group`,
+          enters: [
+            scenario.name,
+            `${scenario.index}: private ${singleExact ? 'single' : 'mixed'} exact group`,
+          ],
+          build: (history: PointWriteHistory) => ({
+            ...history,
+            scenario,
+            singleExact,
+          }),
+        })),
+      ),
+      ...(['BasicIndex', 'BTreeIndex'] as const).flatMap((index) =>
+        (['point', 'representative', 'drained'] as const).map(
+          (installation) => ({
+            name: `${index}: publish after ${installation} with prepared continuation`,
+            enters: [
+              `${index}: publish after ${installation} with prepared continuation`,
+            ],
+            build: (history: PointWriteHistory): PointWriteHistory => ({
+              ...history,
+              scenario: pointWriteCases.find(
+                (candidate) =>
+                  candidate.index === index &&
+                  candidate.position === 'representative' &&
+                  candidate.change === 'same group',
+              )!,
+              installation,
+              prepareContinuation: true,
+            }),
+          }),
+        ),
+      ),
+      ...(['BasicIndex', 'BTreeIndex'] as const).map((index) => ({
+        name: `${index}: retained snapshot in preparation comparator`,
+        enters: [`${index}: retained snapshot in preparation comparator`],
+        build: (history: PointWriteHistory): PointWriteHistory => ({
+          ...history,
+          scenario: pointWriteCases.find(
+            (candidate) =>
+              candidate.index === index &&
+              candidate.position === 'representative' &&
+              candidate.change === 'same group',
+          )!,
+          installation: 'complete',
+          prepareContinuation: false,
+        }),
+      })),
+      ...(['BasicIndex', 'BTreeIndex'] as const).map((index) => ({
+        name: `${index}: NaN representative key`,
+        enters: [`${index}: NaN representative key`],
+        build: (history: PointWriteHistory): PointWriteHistory => ({
+          ...history,
+          scenario: pointWriteCases.find(
+            (candidate) =>
+              candidate.index === index &&
+              candidate.position === 'representative' &&
+              candidate.change === 'same exact value',
+          )!,
+          width: history.width - (history.width % 2),
+          laterOffset: 0,
+          singleExact: false,
+          keyKind: 'NaN',
+          installation: 'representative',
+          prepareContinuation: true,
+        }),
+      })),
+    ],
   },
   model: (history) => {
     const { rows, target, nextValue } = pointWriteRows(history)
     // A flat row table computes the exact buckets and sorts by the declared
     // comparator position then key, independent of either index's storage.
-    const snapshot = (entries: typeof rows) => ({
-      byExact: pointWriteProbeValues.map((value) =>
-        entries
-          .filter((entry) => entry.value === value)
-          .map(({ key }) => key)
-          .sort((left, right) => left - right),
-      ),
-      order: entries
-        .slice()
-        .sort(
-          (left, right) =>
-            Math.floor(left.value / 10) - Math.floor(right.value / 10) ||
-            left.key - right.key,
-        )
-        .map(({ key }) => key),
-    })
+    const snapshot = modelPreparedPointRows
     return {
       before: snapshot(rows),
       after: snapshot(
@@ -2478,59 +2501,129 @@ oracleProperty({
     }
   },
   driver: (history, observe) => {
-    const { rows, target, nextValue } = pointWriteRows(history)
-    const createIndex = () => {
-      const Index =
-        history.scenario.index === `BasicIndex` ? BasicIndex : BTreeIndex
-      const index = new Index<number>(1, new PropRef([`value`]), undefined, {
-        compareFn: (left: number, right: number) =>
-          Math.floor(left / 10) - Math.floor(right / 10),
+    try {
+      const { rows, target, nextValue } = pointWriteRows(history)
+      const createIndex = () => {
+        const Index =
+          history.scenario.index === `BasicIndex` ? BasicIndex : BTreeIndex
+        const index = new Index<number>(1, new PropRef([`value`]), undefined, {
+          compareFn: (left: number, right: number) =>
+            Math.floor(left / 10) - Math.floor(right / 10),
+        })
+        index.build(rows.map((row) => [row.key, row]))
+        return index
+      }
+      const retained = createIndex()
+      const native = createIndex()
+      const snapshot = (index: BaseIndex<number>) =>
+        readPreparedPoint(index, history.width)
+      const update = (index: BaseIndex<number>) =>
+        index.update(target.key, target, { value: nextValue, revised: true })
+      const count = <T>(write: () => T) =>
+        observePointWrite(target.key, history.width, write)
+      const direct = count(() => update(native))
+      let privateIndex: BaseIndex<number> | undefined
+      const prepared = count(() =>
+        retained.preparePublication((draft) => {
+          update(draft)
+          privateIndex = draft
+        }),
+      )
+      observe(
+        `private point write before installation`,
+        snapshot(privateIndex!),
+      )
+      observe(`published index before installation`, snapshot(retained))
+      const installed = count(prepared.result.install)
+      observe(`published index after installation`, snapshot(retained))
+      observe(`native point write`, snapshot(native))
+      observe(`retained membership work`, {
+        scenario: history.scenario.name,
+        width: history.width,
+        preparing: prepared.unrelatedReads,
+        installing: installed.unrelatedReads,
+        native: direct.unrelatedReads,
       })
-      index.build(rows.map((row) => [row.key, row]))
-      return index
+      drivePreparedPointStorage(history, observe)
+      observe(`prepared point outcome`, { outcome: 'returned' })
+    } catch (error) {
+      observe(`prepared point outcome`, {
+        outcome: 'threw',
+        error: error instanceof Error ? error.message : String(error),
+      })
     }
-    const retained = createIndex()
-    const native = createIndex()
-    const snapshot = (index: BaseIndex<number>) => ({
-      byExact: pointWriteProbeValues.map((value) =>
-        [...index.equalityLookup(value)].sort((left, right) => left - right),
-      ),
-      order: index.takeFromStart(rows.length + 1),
-    })
-    const update = (index: BaseIndex<number>) =>
-      index.update(target.key, target, { value: nextValue, revised: true })
-    const count = <T>(write: () => T) =>
-      observePointWrite(target.key, history.width, write)
-    const direct = count(() => update(native))
-    const prepared = count(() => retained.preparePublication(update))
-    observe(`published index before installation`, snapshot(retained))
-    const installed = count(prepared.result.install)
-    observe(`published index after installation`, snapshot(retained))
-    observe(`native point write`, snapshot(native))
-    observe(`retained membership work`, {
-      scenario: history.scenario.name,
-      width: history.width,
-      preparing: prepared.unrelatedReads,
-      installing: installed.unrelatedReads,
-      native: direct.unrelatedReads,
-    })
   },
-  reached: ({ scenario, width }, trace) =>
-    trace.some(({ checkpoint, value }) => {
-      const work = value as { scenario?: string; width?: number }
+  reached: (
+    {
+      scenario,
+      width,
+      singleExact,
+      installation,
+      prepareContinuation,
+      keyKind,
+    },
+    trace,
+  ) => {
+    const work = trace.some(({ checkpoint, value }) => {
+      const measured = value as { scenario?: string; width?: number }
       return (
         checkpoint === `retained membership work` &&
-        work.scenario === scenario.name &&
-        work.width === width
+        measured.scenario === scenario.name &&
+        measured.width === width
       )
     })
-      ? [scenario.name]
-      : [],
-  check: (_history, trace, expected) => {
+    const storage = trace.find(
+      ({ checkpoint }) =>
+        checkpoint === 'private group ownership and installation',
+    )?.value as
+      | {
+          outcome?: string
+          retained?: {
+            byExact: Array<Array<number>>
+            order?: Array<number | 'NaN'>
+          }
+          callbackReads?: Array<unknown>
+        }
+      | undefined
+    return work &&
+      storage?.outcome === 'returned' &&
+      Boolean(storage.retained?.byExact[2]?.length) === !singleExact
+      ? [
+          scenario.name,
+          `${scenario.index}: private ${singleExact ? 'single' : 'mixed'} exact group`,
+          ...(prepareContinuation && installation && installation !== 'complete'
+            ? [
+                `${scenario.index}: publish after ${installation} with prepared continuation`,
+              ]
+            : []),
+          ...(storage.callbackReads?.length
+            ? [`${scenario.index}: retained snapshot in preparation comparator`]
+            : []),
+          ...(keyKind === 'NaN' && storage.retained?.order?.includes('NaN')
+            ? [`${scenario.index}: NaN representative key`]
+            : []),
+        ]
+      : []
+  },
+  check: (history, trace, expected) => {
+    const outcome = trace.find(
+      ({ checkpoint }) => checkpoint === `prepared point outcome`,
+    )?.value as { outcome?: string } | undefined
+    if (outcome?.outcome !== 'returned')
+      return {
+        kind: 'violation',
+        law: pointWriteLaw,
+        checkpoint: `prepared point outcome`,
+        difference: `a valid private preparation or its public reads threw`,
+        values: { actual: outcome, expected: 'returned' },
+      }
+    const storage = checkPreparedPointStorage(history, trace)
+    if (storage.kind === 'violation') return storage
     const observe = (checkpoint: string) =>
       trace.find((entry) => entry.checkpoint === checkpoint)?.value
     for (const [checkpoint, snapshot] of [
       [`published index before installation`, expected.before],
+      [`private point write before installation`, expected.after],
       [`published index after installation`, expected.after],
       [`native point write`, expected.after],
     ] as const) {
@@ -2681,7 +2774,7 @@ oracleProperty({
   law: {
     statement: sourceComparatorPublicationLaw,
     authority: `Collection.base, the glossary's exposed authoritative base, public snapshot and applied receipt, the ordinary truncate law, and the 2026-11-30 maintainer decision on built-in index registration in the raw truncate callback.`,
-    limits: `Numeric indexes on an ordinary source Collection. Immediate, already-held and truncate writes, both built-in index types before the write or first registered in the raw truncate callback, disjoint update and delete or same-key update, and returning or throwing comparisons. The raw callback can first register indexes with an optimistic edit, deletion and insertion still visible while their transaction persists. The comparator starts persistence through the direct Collection mutation handler. Raw listeners can also run cleanup or reload before the first index registers.`,
+    limits: `Numeric indexes on an ordinary source Collection. Immediate, already-held and truncate writes, both built-in index types before the write or first registered in the raw truncate callback, disjoint update and delete or same-key update, and returning or throwing comparisons. Metadata writes set strings or null and delete entries; raw, source publication, crash and post-verdict cuts distinguish null from absence. First-registration replacements can omit a prior row. The raw callback can first register indexes with an optimistic edit, deletion and insertion still visible while their transaction persists. The comparator starts persistence through the direct Collection mutation handler. Raw listeners can also run cleanup or reload before the first index registers. Multi-key rollback histories commit source work before or after an ordinary index storage update or after rollback returns; native comparator histories can create a fresh hold and publish a sibling rollback before the later source application. Both have retained-index, change-message and downstream-query observations. No persistence-provider timing claim.`,
   },
   owns: [
     `src/collection/state.ts`,
@@ -2694,18 +2787,154 @@ oracleProperty({
     arbitrary: sourceComparatorArbitrary,
     fixedSeeds: [20261130],
     runs: 36,
-    states: sourceComparatorCases.map(({ name }) => name),
-    constructed: sourceComparatorCases.map((scenario) => ({
-      name: scenario.name,
-      enters: [scenario.name],
-      build: (history: SourceComparatorHistory) => ({ ...history, scenario }),
-    })),
+    states: sourceComparatorConstructions.map(({ name }) => name),
+    constructed: sourceComparatorConstructions.map(
+      ({ name, scenario, metadataMode }) => ({
+        name,
+        enters: [name],
+        build: (history: SourceComparatorHistory) => ({
+          ...history,
+          scenario,
+          metadataMode,
+        }),
+      }),
+    ),
   },
   model: modelSourceComparatorPublication,
   driver: driveSourceComparatorPublication,
   reached: reachedSourceComparatorPublication,
   check: checkSourceComparatorPublication,
   calibrations: [
+    ...sourceBoundaryCalibrations,
+    ...sourceComparatorPayloadCalibrations,
+    ...(
+      [
+        [
+          `source publication retains null metadata and deleted entries stay absent`,
+          `metadata and rows in the source publication callback`,
+        ],
+        [
+          `source crash retains prior row and Collection metadata`,
+          `metadata and rows in the source crash callback`,
+        ],
+        [
+          `raw truncate clears row metadata before proposed metadata applies`,
+          `raw truncate callback`,
+        ],
+      ] as const
+    ).map(([constructed, checkpoint]) => ({
+      name: `rejects a missing ${checkpoint}`,
+      law: sourceComparatorPublicationLaw,
+      history: { constructed },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter((observation) => observation.checkpoint !== checkpoint),
+    })),
+    {
+      name: `rejects a registered index retaining a row omitted from replacement`,
+      law: sourceComparatorPublicationLaw,
+      history: {
+        constructed: `BasicIndex omits a prior row after raw registration when comparison returns`,
+      },
+      corrupt: (trace, { key, width }) =>
+        trace.map((observation) => {
+          if (
+            observation.checkpoint !==
+            `metadata and rows in the source publication callback`
+          )
+            return observation
+          const value = observation.value as { byId: Array<number> }
+          return {
+            ...observation,
+            value: {
+              ...value,
+              byId: [...value.byId, key + width - 1].sort((a, b) => a - b),
+            },
+          }
+        }),
+    },
+    {
+      name: `rejects an optimistic callback carrying its new row as previousValue`,
+      law: sourceComparatorPublicationLaw,
+      history: {
+        constructed: `BasicIndex can update a peer during held application when comparison returns`,
+      },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (
+            observation.checkpoint !==
+            `optimistic mutation publishes from comparator`
+          )
+            return observation
+          const value = observation.value as {
+            messages: Array<{ value: unknown }>
+          }
+          return {
+            ...observation,
+            value: {
+              ...value,
+              messages: value.messages.map((message) => ({
+                ...message,
+                previousValue: message.value,
+              })),
+            },
+          }
+        }),
+    },
+    ...([`row`, `collection`] as const).map((table) => ({
+      name: `rejects ${table} metadata from a failed raw replacement`,
+      law: sourceComparatorPublicationLaw,
+      history: {
+        constructed: `source crash retains prior row and Collection metadata`,
+      },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((observation) => {
+          if (
+            observation.checkpoint !==
+            `metadata and rows in the source crash callback`
+          )
+            return observation
+          const value = observation.value as { metadata: object }
+          return {
+            ...observation,
+            value: { ...value, metadata: { ...value.metadata, [table]: [] } },
+          }
+        }),
+    })),
+    {
+      name: `rejects a null metadata value reported as absent`,
+      law: sourceComparatorPublicationLaw,
+      history: {
+        constructed: `source publication retains null metadata and deleted entries stay absent`,
+      },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (
+            observation.checkpoint !==
+            `metadata and rows in the source publication callback`
+          )
+            return observation
+          const value = observation.value as {
+            metadata: {
+              collection: Array<[string, { present: boolean; value?: unknown }]>
+            }
+          }
+          return {
+            ...observation,
+            value: {
+              ...value,
+              metadata: {
+                ...value.metadata,
+                collection: value.metadata.collection.map(([key, entry]) => [
+                  key,
+                  entry.present && entry.value === null
+                    ? { present: false }
+                    : entry,
+                ]),
+              },
+            },
+          }
+        }),
+    },
     {
       name: `rejects a newly registered companion index missing the prior rows`,
       law: sourceComparatorPublicationLaw,
@@ -2998,6 +3227,7 @@ describe.each(indexTypes)(`%s comparator groups`, (_indexName, IndexType) => {
 
   oracleProperty({
     id: `index-update.exact-identity`,
+    work: { ratio: 1 },
     law: {
       statement: `Comparator-equal values retain exact identity lookup membership through retirement, update and rebuild.`,
       authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -3718,3 +3948,530 @@ describe.each(indexTypes)(
     })
   },
 )
+
+// These are additional paths of the primary derived-multimap judgment. Domain
+// labels are authored inputs; read expectations freshly sort the same row table.
+oracleProperty({
+  id: 'index-update.range-admission',
+  law: {
+    statement: rangeAdmissionLaw,
+    authority:
+      'IndexInterface.canOptimizeRangeFor; existing index-update range-domain witnesses; the keyed derived-multimap law, including identical membership repeats.',
+    limits:
+      'Both built-in indexes; five native relational domains, an array competing domain, and add/build/clear/repeated identical add-remove histories. Different-value duplicate adds and stale oldItem values are excluded.',
+  },
+  owns: [
+    'src/indexes/basic-index.ts#BasicIndex.add',
+    'src/indexes/basic-index.ts#BasicIndex.build',
+    'src/indexes/basic-index.ts#BasicIndex.clear',
+    'src/indexes/basic-index.ts#BasicIndex.remove',
+    'src/indexes/btree-index.ts#BTreeIndex.add',
+    'src/indexes/btree-index.ts#BTreeIndex.build',
+    'src/indexes/btree-index.ts#BTreeIndex.clear',
+    'src/indexes/btree-index.ts#BTreeIndex.remove',
+  ],
+  histories: {
+    arbitrary: rangeAdmissionArbitrary,
+    fixedSeeds: [20261130],
+    runs: 40,
+    states: rangeAdmissionConstructions.map(({ name }) => name),
+    constructed: rangeAdmissionConstructions.map(({ name, build }) => ({
+      name,
+      enters: [name],
+      build,
+    })),
+  },
+  model: modelRangeAdmission,
+  driver: driveRangeAdmission,
+  reached: reachedRangeAdmission,
+  check: (history, trace, expected) =>
+    checkIndexReadDomain(history, trace, expected, rangeAdmissionLaw),
+  calibrations: [
+    {
+      name: 'rejects numeric admission while a competing domain is live',
+      law: rangeAdmissionLaw,
+      history: { constructed: 'BasicIndex add tracks number membership' },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (!entry.checkpoint.endsWith(':add')) return entry
+          const value = entry.value as { domains: Array<[string, unknown]> }
+          return {
+            ...entry,
+            value: {
+              ...value,
+              domains: value.domains.map(([domain, result]) => [
+                domain,
+                domain === 'number'
+                  ? { kind: 'returned', value: true }
+                  : result,
+              ]),
+            },
+          }
+        }),
+    },
+  ],
+})
+
+oracleProperty({
+  id: 'index-update.ordered-reads',
+  law: {
+    statement: orderedReadLaw,
+    authority:
+      'IndexInterface ordered/exact/range reads and the primary index-update derived-multimap and comparator-group order contract.',
+    limits:
+      'Finite numeric rows, numeric row keys, default order or authored groups of four, absent equality operands, exclusive cursors, and public key filters before nonnegative limits. Comparator side effects and opaque ordering are not modeled.',
+  },
+  owns: [
+    'src/indexes/basic-index.ts#BasicIndex.equalityLookup',
+    'src/indexes/basic-index.ts#BasicIndex.rangeQuery',
+    'src/indexes/basic-index.ts#BasicIndex.take',
+    'src/indexes/basic-index.ts#BasicIndex.takeReversed',
+    'src/indexes/basic-index.ts#BasicIndex.takeFromStart',
+    'src/indexes/basic-index.ts#BasicIndex.takeReversedFromEnd',
+    'src/indexes/btree-index.ts#BTreeIndex.equalityLookup',
+    'src/indexes/btree-index.ts#BTreeIndex.rangeQuery',
+    'src/indexes/btree-index.ts#BTreeIndex.take',
+    'src/indexes/btree-index.ts#BTreeIndex.takeReversed',
+    'src/indexes/btree-index.ts#BTreeIndex.takeFromStart',
+    'src/indexes/btree-index.ts#BTreeIndex.takeReversedFromEnd',
+  ],
+  histories: {
+    arbitrary: orderedReadArbitrary,
+    fixedSeeds: [20261130],
+    runs: 60,
+    states: orderedReadConstructions.map(({ name }) => name),
+    constructed: orderedReadConstructions.map(({ name, build }) => ({
+      name,
+      enters: [name],
+      build,
+    })),
+  },
+  model: modelOrderedReads,
+  driver: driveOrderedReads,
+  reached: reachedOrderedReads,
+  check: (history, trace, expected) =>
+    checkIndexReadDomain(history, trace, expected, orderedReadLaw),
+  calibrations: [
+    {
+      name: 'rejects a key delivered beyond a zero limit',
+      law: orderedReadLaw,
+      history: {
+        constructed:
+          'BasicIndex filters every key before applying a zero limit',
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'forward prefix 0'
+            ? { ...entry, value: { kind: 'returned', value: [1] } }
+            : entry,
+        ),
+    },
+  ],
+})
+
+oracleProperty({
+  id: 'index-update.exclusive-read-reentry',
+  work: { ratio: 1 },
+  law: {
+    statement: exclusiveReentryLaw,
+    authority:
+      'IndexInterface.takeReversed exclusive cursor; stable numeric comparison and existing independent nested-removal law.',
+    limits:
+      'BasicIndex; one disjoint lower-row removal from a stable numeric comparator. Judges unique admitted keys and limit under both membership cuts, without choosing read snapshot timing or claiming completeness.',
+  },
+  owns: ['src/indexes/basic-index.ts#BasicIndex.takeReversed'],
+  histories: {
+    arbitrary: exclusiveReentryArbitrary,
+    fixedSeeds: [20261130],
+    runs: 40,
+    states: exclusiveReentryConstructions.map(({ name }) => name),
+    constructed: exclusiveReentryConstructions.map(({ name, build }) => ({
+      name,
+      enters: [name],
+      build,
+    })),
+  },
+  model: modelExclusiveReentry,
+  driver: driveExclusiveReentry,
+  reached: reachedExclusiveReentry,
+  check: checkExclusiveReentry,
+  calibrations: [
+    {
+      name: 'rejects the upper row admitted by a stale position',
+      law: exclusiveReentryLaw,
+      history: {
+        constructed:
+          'reverse exclusive cursor at upper edge after nested removal',
+      },
+      corrupt: (trace) =>
+        trace.map((entry) => ({
+          ...entry,
+          value: {
+            reentered: true,
+            read: { kind: 'returned', value: [Number.MAX_VALUE] },
+          },
+        })),
+    },
+  ],
+})
+
+oracleProperty({
+  id: 'index-update.boundary-diagnostics',
+  law: {
+    statement: indexDiagnosticLaw,
+    authority:
+      'Published error sites 99/100/101 and warning site 216; production-error-messages maintainer decisions 2026-10-07/08 and frozen error-site fixtures; BaseIndex.warnRemovalFailure documents warn and skip the row; index-update-short-circuit.test.ts explicit compatibility from8ee783d7ae retires the old target on direct new-expression failure; BaseIndex private preparation isolates failed writes; AGENTS old-value contradiction checks precede established-state release.',
+    limits:
+      'Typed like/ilike requests and removal-getter faults on present and absent rows; update old/new expression failures and successful controls, direct/private preparation paths,0–4 shared-exact or distinct numeric peers. Complete exact/count/forward/reverse and legal continuation check target retirement and unchanged peers, in development/production/process-free hosts. No generic direct-update failure atomicity, old-expression message or absent-update admission policy is prescribed.',
+  },
+  owns: [
+    'src/indexes/basic-index.ts#BasicIndex.lookup',
+    'src/indexes/basic-index.ts#BasicIndex.remove',
+    'src/indexes/basic-index.ts#BasicIndex.update',
+    'src/indexes/btree-index.ts#BTreeIndex.lookup',
+    'src/indexes/btree-index.ts#BTreeIndex.remove',
+    'src/indexes/btree-index.ts#BTreeIndex.update',
+  ],
+  histories: {
+    arbitrary: indexDiagnosticArbitrary,
+    fixedSeeds: [20261130],
+    runs: 40,
+    states: indexDiagnosticConstructions.map(({ name }) => name),
+    constructed: indexDiagnosticConstructions.map(({ name, build }) => ({
+      name,
+      enters: [name],
+      build,
+    })),
+  },
+  model: modelIndexDiagnostics,
+  driver: driveIndexDiagnostics,
+  reached: reachedIndexDiagnostics,
+  check: (history, trace, expected) =>
+    checkIndexReadDomain(history, trace, expected, indexDiagnosticLaw),
+  calibrations: [
+    {
+      name: 'rejects an uncounted retained row after skipped removal',
+      law: indexDiagnosticLaw,
+      history: {
+        constructed: 'BasicIndex development removal fault present diagnostic',
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint ===
+          'removal fault leaves the row available for valid removal'
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as Record<string, unknown>),
+                  retained: {
+                    ...(entry.value as { retained: Record<string, unknown> })
+                      .retained,
+                    keys: { kind: 'returned', value: 0 },
+                  },
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: 'rejects failed update bookkeeping that drops a peer',
+      law: indexDiagnosticLaw,
+      history: {
+        constructed:
+          'BTreeIndex development update new fault diagnostic with shared peers',
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint ===
+          'update expression outcome and legal continuation'
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as Record<string, unknown>),
+                  retained: {
+                    ...(entry.value as { retained: Record<string, unknown> })
+                      .retained,
+                    exact: [],
+                  },
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: 'rejects a missing removal warning',
+      law: indexDiagnosticLaw,
+      history: {
+        constructed: 'BasicIndex production removal fault diagnostic',
+      },
+      corrupt: (trace) =>
+        trace.map((entry) => ({
+          ...entry,
+          value: {
+            ...(entry.value as Record<string, unknown>),
+            warnings: [],
+          },
+        })),
+    },
+  ],
+})
+
+oracleProperty({
+  id: 'index-update.range-read-reentry',
+  law: {
+    statement: rangeReentryLaw,
+    authority:
+      'IndexInterface.rangeQuery authored bounds and existing independent nested-write law; stable numeric comparisons.',
+    limits:
+      'Both built-in indexes; one disjoint lower-row insert/removal during boundary discovery. The read contains their common eligible keys and only keys in their eligible union, preserving range completeness without choosing snapshot timing.',
+  },
+  owns: [
+    'src/indexes/basic-index.ts#BasicIndex.rangeQuery',
+    'src/indexes/btree-index.ts#BTreeIndex.rangeQuery',
+  ],
+  histories: {
+    arbitrary: rangeReentryArbitrary,
+    fixedSeeds: [20261130],
+    runs: 40,
+    states: rangeReentryConstructions.map(({ name }) => name),
+    constructed: rangeReentryConstructions.map(({ name, build }) => ({
+      name,
+      enters: [name],
+      build,
+    })),
+  },
+  model: modelRangeReentry,
+  driver: driveRangeReentry,
+  reached: reachedRangeReentry,
+  check: checkRangeReentry,
+  calibrations: [
+    ...(['empty result', 'missing common key'] as const).map((fault) => ({
+      name: `rejects a range ${fault} after the real callback`,
+      law: rangeReentryLaw,
+      history: {
+        constructed:
+          'BasicIndex lower range between edge inclusive after comparison reentry',
+      },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((entry) => {
+          const actual = entry.value as {
+            reentered: boolean
+            read: { value: Array<number> }
+          }
+          return {
+            ...entry,
+            value: {
+              ...actual,
+              read: {
+                kind: 'returned',
+                value:
+                  fault === 'empty result' ? [] : actual.read.value.slice(1),
+              },
+            },
+          }
+        }),
+    })),
+    {
+      name: 'rejects a range key beyond every authored bound',
+      law: rangeReentryLaw,
+      history: {
+        constructed:
+          'BasicIndex upper range outside edge inclusive after comparison reentry',
+      },
+      corrupt: (trace) =>
+        trace.map((entry) => ({
+          ...entry,
+          value: {
+            reentered: true,
+            read: { kind: 'returned', value: [Number.MAX_VALUE] },
+          },
+        })),
+    },
+  ],
+})
+
+oracleProperty({
+  id: 'index-update.prefix-read-reentry',
+  law: {
+    statement: prefixReentryLaw,
+    authority:
+      'IndexInterface.take/takeReversed exact first-n exclusive prefixes and existing independent nested-write law.',
+    limits:
+      'Both built-in indexes; stable numeric order, one disjoint insert/remove strictly outside the eligible side. Those histories leave eligible rows identical under both membership cuts; no snapshot timing policy is selected.',
+  },
+  owns: [
+    'src/indexes/basic-index.ts#BasicIndex.take',
+    'src/indexes/basic-index.ts#BasicIndex.takeReversed',
+    'src/indexes/btree-index.ts#BTreeIndex.take',
+    'src/indexes/btree-index.ts#BTreeIndex.takeReversed',
+  ],
+  histories: {
+    arbitrary: prefixReentryArbitrary,
+    fixedSeeds: [20261130],
+    runs: 40,
+    states: prefixReentryConstructions.map(({ name }) => name),
+    constructed: prefixReentryConstructions.map(({ name, build }) => ({
+      name,
+      enters: [name],
+      build,
+    })),
+  },
+  model: modelPrefixReentry,
+  driver: drivePrefixReentry,
+  reached: reachedPrefixReentry,
+  check: checkPrefixReentry,
+  calibrations: [
+    {
+      name: 'rejects a prefix that skipped its first eligible row',
+      law: prefixReentryLaw,
+      history: {
+        constructed:
+          'BasicIndex forward exact prefix after irrelevant remove during cursor',
+      },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          const value = entry.value as { read: { value: Array<number> } }
+          return {
+            ...entry,
+            value: {
+              reentered: true,
+              read: { kind: 'returned', value: value.read.value.slice(1) },
+            },
+          }
+        }),
+    },
+  ],
+})
+
+// MutableSet has insertion-order semantics before indexes impose their own key
+// order. The native Set reference owns this separate substitution boundary.
+oracleProperty({
+  id: 'index-update.set-draft',
+  law: {
+    statement: setDraftLaw,
+    authority:
+      'MutableSet native Set substitution surface and SetDraft staging/installation contract; ECMAScript Set SameValueZero membership and insertion order.',
+    limits:
+      'String and numeric values including NaN and signed zero; at most three nested retained drafts, finite add/delete/clear/fork/install histories, snapshots after each action. No private representation or index representative policy is prescribed.',
+  },
+  owns: ['src/utils/set-draft.ts'],
+  histories: {
+    arbitrary: setDraftArbitrary,
+    fixedSeeds: [20261130],
+    runs: 24,
+    states: [...setDraftStates],
+    constructed: setDraftStates.map((name) => ({
+      name,
+      enters: [name],
+      build: (history) => history,
+    })),
+  },
+  model: modelSetDraft,
+  driver: driveSetDraft,
+  reached: reachedSetDraft,
+  check: checkSetDraft,
+  calibrations: [
+    {
+      name: 'rejects an incorrect staged membership count',
+      law: setDraftLaw,
+      history: { constructed: setDraftStates[0] },
+      corrupt: (trace) =>
+        trace.map((entry, at) =>
+          at === 0 ? { ...entry, value: { levels: [], result: false } } : entry,
+        ),
+    },
+  ],
+})
+
+oracleProperty({
+  id: 'index-update.old-membership',
+  law: {
+    statement: oldMembershipLaw,
+    authority:
+      'AGENTS fail-fast-before-established-state rule; keyed derived-multimap ownership; valid absent and identical membership removal rules; published diagnostic site265.',
+    limits:
+      'Owned-key remove/update, numeric keys and values, comparator-equal exact-different old values, another existing comparator group and missing exact values, with two to six peers. Update candidates may differ, equal the current value or equal the claimed old value. Development, production and process-free hosts. No absent-update or competing-write outcome policy.',
+  },
+  owns: [
+    'src/indexes/basic-index.ts#BasicIndex.remove',
+    'src/indexes/basic-index.ts#BasicIndex.update',
+    'src/indexes/btree-index.ts#BTreeIndex.remove',
+    'src/indexes/btree-index.ts#BTreeIndex.update',
+    'src/indexes/base-index.ts#indexOldValueMismatch',
+  ],
+  histories: {
+    arbitrary: oldMembershipArbitrary,
+    fixedSeeds: [20261130],
+    runs: 16,
+    states: oldMembershipConstructions.map(({ name }) => name),
+    constructed: oldMembershipConstructions.map(({ name, build }) => ({
+      name,
+      enters: [name],
+      build,
+    })),
+  },
+  model: modelOldMembership,
+  driver: driveOldMembership,
+  reached: reachedOldMembership,
+  check: checkOldMembership,
+  calibrations: [
+    {
+      name: 'rejects releasing old membership before rejection',
+      law: oldMembershipLaw,
+      history: {
+        constructed: 'BTreeIndex development old membership wrong exact',
+      },
+      corrupt: (trace) =>
+        trace.map((entry, at) =>
+          at === 0 ? { ...entry, value: { rows: { count: 0 } } } : entry,
+        ),
+    },
+  ],
+})
+
+// Absence leaves admission open; the existing keyed-row law still governs each outcome.
+oracleProperty({
+  id: 'index-update.absent-update-coherence',
+  law: {
+    statement: absentUpdateLaw,
+    authority:
+      'IndexInterface keyed-row exact/count/complete traversal and relational-domain admission contracts; AGENTS rejection before established-state release.',
+    limits:
+      'Both built-ins, absent keys, number/Date rows, same-domain and cross-domain candidates, one to five original rows. Allows coherent no-op, rejection and insertion; no absent-update admission policy or competing-write outcome is selected. All three allowed traces calibrate the shared comparison.',
+  },
+  owns: [
+    'src/indexes/basic-index.ts#BasicIndex.update',
+    'src/indexes/btree-index.ts#BTreeIndex.update',
+  ],
+  histories: {
+    arbitrary: absentUpdateArbitrary,
+    fixedSeeds: [20261130],
+    runs: 24,
+    states: absentUpdateConstructions.map(({ name }) => name),
+    constructed: absentUpdateConstructions.map(({ name, build }) => ({
+      name,
+      enters: [name],
+      build,
+    })),
+  },
+  model: modelAbsentUpdate,
+  driver: driveAbsentUpdate,
+  reached: reachedAbsentUpdate,
+  check: checkAbsentUpdate,
+  calibrations: [
+    {
+      name: 'rejects a returned count inconsistent with exact membership',
+      law: absentUpdateLaw,
+      history: {
+        constructed:
+          'BasicIndex absent update coherence number to other domain',
+      },
+      corrupt: (trace) =>
+        trace.map((entry, at) =>
+          at === 0
+            ? { ...entry, value: { result: 'returned', rows: { count: -1 } } }
+            : entry,
+        ),
+    },
+  ],
+})

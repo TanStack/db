@@ -1011,5 +1011,13 @@
     "file": "query/live/collection-config-builder.ts",
     "template": "Live query Collection crashed",
     "literals": ["Live query Collection crashed"]
+  },
+  "265": {
+    "file": "indexes/base-index.ts",
+    "template": "Index old value for key ${key} does not match its current membership",
+    "literals": [
+      "Index old value for key ",
+      " does not match its current membership"
+    ]
   }
 }

@@ -370,6 +370,7 @@ export async function driveQueuedAnswer(
             sameRootError:
               windowError !== undefined && windowError === rootReceiptError,
           })
+          emit('replacement answers released')
           holding = false
           for (const request of pending) request.release()
           emit('answer-callback-returned', { kind })
@@ -472,6 +473,7 @@ export async function driveQueuedAnswer(
         holding = false
         if (retiresPause) {
           pausedHost?.retire()
+          if (cleanupPaused) emit('live cleanup starts')
           retirement = cleanupPaused
             ? live.cleanup({ dependents: true })
             : markers.reload()
@@ -1127,6 +1129,7 @@ export async function driveQueuedAnswer(
     const accepted = pendingRootReceipts().length
     const realPause = pauseCheckpoints > 0 && graphCompletion === 'pending'
     const retiredRun = live._sync.getSyncRunGeneration()
+    emit('live cleanup starts')
     await live.cleanup({ dependents: true })
     await windowMove
     releaseOutput()
@@ -1145,6 +1148,7 @@ export async function driveQueuedAnswer(
     version = 0
     marked.add(pivot)
     holding = false
+    emit('prior result restart starts')
     await live.preload()
     await downstream.preload()
     observe('replacement before its replay', {
@@ -1165,6 +1169,7 @@ export async function driveQueuedAnswer(
     const answer = new Promise<void>((resolve) => {
       finishAnswer = resolve
     })
+    emit('replacement replay starts')
     const reload = markers.reload()
     void reload.catch(() => {})
     await hostTurn()
@@ -1358,6 +1363,7 @@ export async function driveQueuedAnswer(
       holding = false
       for (const request of pending) request.release()
       if (terminalActive) {
+        emit('terminal accepted output released')
         releaseOutput()
         await outputMutation
       }
@@ -1447,6 +1453,7 @@ export async function driveQueuedAnswer(
           )
             return
         }
+        emit('live restart starts')
         await live.preload()
         await downstream.preload()
       }
@@ -1490,8 +1497,10 @@ export async function driveQueuedAnswer(
         let stopRootRetirement: (() => void) | undefined
         if (rootReceipt === 'cleanup from root publication') {
           const subscription = live.subscribeChanges((changes) => {
-            if (!cleanupFromRoot && changes.length)
+            if (!cleanupFromRoot && changes.length) {
+              emit('root publication cleanup starts')
               cleanupFromRoot = live.cleanup({ dependents: true })
+            }
           })
           stopRootRetirement = () => subscription.unsubscribe()
         }
@@ -1509,6 +1518,7 @@ export async function driveQueuedAnswer(
             receiptVerdict = 'rejected'
           },
         )
+        emit('root application released')
         releaseOutput()
         await outputMutation
         await cleanupFromRoot
@@ -1534,6 +1544,7 @@ export async function driveQueuedAnswer(
         return
       }
       if (history.cleanupHeldOutput) {
+        emit('live cleanup starts')
         await live.cleanup({ dependents: true })
         await windowMove
       }
@@ -1567,6 +1578,7 @@ export async function driveQueuedAnswer(
           live: payload(live.toArray),
           status: live.status,
         })
+        emit('live restart starts')
         await live.preload()
         await downstream.preload()
       }
@@ -1688,6 +1700,7 @@ export async function driveQueuedAnswer(
     releaseSibling()
     holding = false
     for (const request of pending) request.release()
+    emit('receiver cleanup starts')
     childSub.unsubscribe()
     sub.unsubscribe()
     await downstream.cleanup()

@@ -58,7 +58,7 @@ import type { Deferred } from '../deferred'
 export const syncWriteNamesWholeRow: unique symbol = Symbol()
 
 type SyncApplication = {
-  layoutChanged: boolean
+  layoutChanged?: boolean
   stage?: StageSyncApplication
 }
 

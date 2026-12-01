@@ -1,0 +1,1115 @@
+{
+  "reviewed_parent": "f09b43c379d1a846ba224af94dc918f2fdb613e2",
+  "scope": "Summary of the original forty review items; raw task-local reports are preserved separately. Later confirmed publication findings and final integration evidence are recorded in the companion Markdown review.",
+  "counts": {
+    "fixed-now": 27,
+    "confirmed-open": 3,
+    "accepted-design": 7,
+    "duplicate": 3
+  },
+  "count_meaning": "These are dispositions of all forty original review items, including testing ideas. The three confirmed-open items (U-FACADE-03, U-FACADE-04, RAW-I04) each have confirmed_defect=false: their investigation remains open, but no product or oracle violation was established. Later confirmed findings and integration results are recorded separately in the companion Markdown review.",
+  "items": [
+    {
+      "id": "F-FACADE-01",
+      "title": "Grouped failure retained-index recorder omission",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed oracle enforcement gap; no initial production defect claimed.",
+      "pr_action": "Retain index handles and compare prior/proposed membership at all declared failure cuts.",
+      "durable_value": "Permanent index-cut observations and eight bound calibrations.",
+      "confirmed_defect": true,
+      "defect_kind": "oracle enforcement",
+      "law": "Private grouped facade preparation must leave prior published rows and retained index storage visible; failure is discarded before crash callbacks and preserves original cause.",
+      "authority": [
+        "packages/db/src/query/live/ARCHITECTURE.md, isolated retained index storage and grouped preparation failure publication",
+        "ORC-005 / ORC-006"
+      ],
+      "histories": "Six grouped schedules; two participants; healthy independent root and accepted dependent-root neighbors; comparator failure followed by retained-handle reads.",
+      "production_path": "Actual BTree grouped preparation into live root and owned facades; shared Node and Chromium receivers.",
+      "checkpoint": "During hold, crash status/health, rejected receipt, repeated group, and dependent-root application.",
+      "grammar_expresses": "Retained handles are kept; prior/proposed membership is compared at each named cut; eight bound index calibrations.",
+      "remaining_scope": "Bounded grouped schedules; wrong-driver corruption proves enforcement, not that unchanged production emitted a corrupt index.",
+      "evidence_status": {
+        "RED": "Original six-case wrong-index driver survived. Refreshed wrong driver now rejects on both hosts.",
+        "GREEN": "Per host: 18 baseline/reach pass after cause expansion.",
+        "mutant": "Per host: six actual wrong-index driver rejections and 24 bound index-cut corruption rejections."
+      },
+      "raw_sha256": "d4e09dd2c203d3cf353dda630ed73b5df6e6d994c411c886882af33d1176dd00"
+    },
+    {
+      "id": "U-FACADE-01",
+      "title": "Failed bucket reactivation after published retirement",
+      "disposition": "fixed-now",
+      "technical_validity": "Originally unexecuted; promoted to confirmed production FAC-02 by same-bucket retirement witness.",
+      "pr_action": "Discard pending facade retirement using existing failed-write record; extend shared next-use grammar.",
+      "durable_value": "Failed-bucket lifetime dimension with healthy/private neighbors.",
+      "confirmed_defect": true,
+      "defect_kind": "production",
+      "law": "A failed owned facade retired through a published inactive interval must not be reused as the new facade when its bucket is reactivated.",
+      "authority": [
+        "ARCHITECTURE, owned facade retirement/entry lifetime and fresh demand",
+        "FAC-02 addendum: accepted existing law, not in-place recovery of crashed facade"
+      ],
+      "histories": "Seven retirement schedules including healthy public/private, failed public/private and grouped-origin histories; reactivate the exact bucket.",
+      "production_path": "BucketFacadeAdapter.discardPendingFacade pending retirement on existing failed-write record; live root/child-only output.",
+      "checkpoint": "Published inactive interval, then next active bucket and fresh facade ready/empty observation.",
+      "grammar_expresses": "Shared retirement histories exercise failed-bucket next-use, alongside healthy/private controls.",
+      "remaining_scope": "Does not promise recovery of the old crashed handle in place or arbitrary multiple-failure sequences.",
+      "evidence_status": {
+        "RED": "Node and Chromium before runtime repair observed stale crashed facade/row on exact bucket reactivation.",
+        "GREEN": "Per host: 21 baseline/reach histories pass.",
+        "mutant": "Original adapter mutant: nine intended failures and 12 healthy/private controls per host."
+      },
+      "raw_sha256": "3654723af9e84a9358fb490428f43c81d93c4a907c3b4285bc622dd2d5b5411b"
+    },
+    {
+      "id": "U-FACADE-02",
+      "title": "Terminal null/undefined causes",
+      "disposition": "fixed-now",
+      "technical_validity": "Permanent enforcement gap now addressed; no production null/undefined failure demonstrated.",
+      "pr_action": "Cross grouped schedules with Error/null/undefined; require health-problem presence and actual throw-kind reach.",
+      "durable_value": "Cause presence/identity calibrations and receiving controls.",
+      "confirmed_defect": false,
+      "defect_kind": "oracle enforcement",
+      "law": "Terminal failure presence and cause identity must be preserved for legal thrown unknown values, including null and undefined.",
+      "authority": [
+        "ARCHITECTURE original-cause and failure-presence law",
+        "ORC-005 / ORC-006"
+      ],
+      "histories": "Six grouped schedules crossed with Error/null/undefined; 12 added non-Error constructions, five fixed plus five random histories each.",
+      "production_path": "Actual receiving BTree throw; healthy and accepted-dependent root paths; shared Node and Chromium.",
+      "checkpoint": "Actual throw-kind reach, root/facade status and health presence, acceptance and application cause observations.",
+      "grammar_expresses": "Permanent cause axis plus actual throw-kind reach; hasOriginalCause requires a real health problem before Object.is.",
+      "remaining_scope": "Error/null/undefined only; no arbitrary thrown-value theorem. Initial fc.chain registration failure was setup failure, not product RED.",
+      "evidence_status": {
+        "RED": "Original review identified no non-Error production defect; enforcement calibration makes absent healthy problem and lost null/undefined causes distinguishable.",
+        "GREEN": "Registered Node 305 passed; standard Chromium 18 passed. Additional host controls: 54 baseline/reach pass on each host.",
+        "mutant": "Each host rejects nine bound cause corruptions. Existing retained-index wrong-driver controls still reject."
+      },
+      "raw_sha256": "363e904ebde66d500b667b22115eda0f5184b75bed76743ad748bd0f6b48b1d3"
+    },
+    {
+      "id": "U-FACADE-03",
+      "title": "Sequential cleanup can mask primary driver error",
+      "disposition": "confirmed-open",
+      "technical_validity": "Source-only conditional robustness concern; no legal throwing-cleanup fixture or in-grammar counterexample.",
+      "pr_action": "No cleanup machinery added. Preserve probe until a failing cleanup resource is an intended fixture input.",
+      "durable_value": "ORC-010 probe: primary mismatch plus distinct throwing cleanup must preserve identity and finish teardown.",
+      "confirmed_defect": false,
+      "law": "Primary oracle failure identity and independent cleanup must survive fixture teardown failures.",
+      "authority": [
+        "ORC-010"
+      ],
+      "histories": "Intentional comparison mismatch followed by throwing unsubscribe/root cleanup.",
+      "production_path": "Main facade queue driver finally block; grouped/retirement companion drivers already use withOracleCleanup.",
+      "checkpoint": "Original error propagation and source cleanup completion.",
+      "grammar_expresses": false,
+      "remaining_scope": "Current fixtures do not construct a failing cleanup resource. No library-production defect or readiness blocker is established.",
+      "evidence_status": {
+        "RED": "No additional experiment executed by loss auditor; see original item and exact evidence references.",
+        "GREEN": "No new test run by this read-only audit.",
+        "mutant": "Do not infer a missing mutation kill from code inspection."
+      },
+      "raw_sha256": "c3a6deaf3161b314528b124ea24e60e3cb3b0753f9a6b02b11c9b8b19bb6c0a4"
+    },
+    {
+      "id": "U-FACADE-04",
+      "title": "Longer multiple-failure and next-use suffixes",
+      "disposition": "confirmed-open",
+      "technical_validity": "Unconfirmed exploration idea; no explicit closure claim requires arbitrary sequences.",
+      "pr_action": "FAC-02 adds meaningful same-bucket neighbors; do not call arbitrary sequence coverage complete.",
+      "durable_value": "Potential process-grammar extension if a concrete failure sequence distinguishes designs.",
+      "confirmed_defect": false,
+      "law": "Existing retirement/cause/next-use laws across longer legal histories.",
+      "authority": [
+        "ARCHITECTURE facade lifetime/cause contracts"
+      ],
+      "histories": "Multiple distinct failures, nonempty healthy retirement after prior grouped failure, repeated healthy use.",
+      "production_path": "Owned facade retirement and next-use paths.",
+      "checkpoint": "Each public retirement/failure and subsequent demand.",
+      "grammar_expresses": false,
+      "remaining_scope": "Finite scenario constructions, not arbitrary failure sequences; no current counterexample.",
+      "evidence_status": {
+        "RED": "No additional experiment executed by loss auditor; see original item and exact evidence references.",
+        "GREEN": "No new test run by this read-only audit.",
+        "mutant": "Do not infer a missing mutation kill from code inspection."
+      },
+      "raw_sha256": "22ebb6221af8c36304275d1064c98b883a79399d1d8dc17caf3b4d5c05ea208c"
+    },
+    {
+      "id": "U-FACADE-05",
+      "title": "Prefix trace permits trailing reach instrumentation",
+      "disposition": "accepted-design",
+      "technical_validity": "No present escape: all contractual callbacks live inside compared arrays; trailing entries are declared reach-only instrumentation.",
+      "pr_action": "Keep bounded trace protocol; update model if a future contractual trailing field is introduced.",
+      "durable_value": "Explicit boundary between contractual observations and trailing reach records.",
+      "confirmed_defect": false,
+      "law": "Compare all promised observations, while permitting noncontractual reach instrumentation.",
+      "authority": [
+        "ORC-005",
+        "Shared facade oracle model/recorder trace protocol stated in original review"
+      ],
+      "histories": "Existing grouped/queue histories.",
+      "production_path": "Shared trace checker.",
+      "checkpoint": "Each modeled trace entry and nested callback array.",
+      "grammar_expresses": true,
+      "remaining_scope": "Does not authorize unmodeled trailing public callbacks; no stronger arbitrary-suffix acceptance claim.",
+      "evidence_status": {
+        "RED": "No additional experiment executed by loss auditor; see original item and exact evidence references.",
+        "GREEN": "No new test run by this read-only audit.",
+        "mutant": "Do not infer a missing mutation kill from code inspection."
+      },
+      "raw_sha256": "364570257a4318554c6d845200ba0600ab939869c45ec712f0e758a3dfebacb6"
+    },
+    {
+      "id": "RAW-T01",
+      "title": "Post-verdict metadata enforcement gap",
+      "disposition": "fixed-now",
+      "technical_validity": "Two precise restoration omission mutants survived old owner and were rejected by independent diagnostic.",
+      "pr_action": "Model row/Collection metadata and compare at raw clear, source publication/crash and post-verdict.",
+      "durable_value": "Independent metadata tables, null/absence distinction and restoration mutants.",
+      "confirmed_defect": true,
+      "defect_kind": "oracle enforcement",
+      "law": "Rows, retained indexes and row/Collection metadata publish coherently; failed replacement restores prior metadata before crash callbacks; tagged null is distinct from absence.",
+      "authority": [
+        "Collection.base/applied-publication contract",
+        "metadata transaction publication and rollback contracts",
+        "ARCHITECTURE ordinary raw truncate/old acquisition exception",
+        "ORC-005 / ORC-006"
+      ],
+      "histories": "107 constructions: original row-only controls, held/returning/throwing/retired histories, omitted authoritative row, explicit string/null/delete metadata states; each reaches five fixed plus five random histories.",
+      "production_path": "Ordinary source raw-first-registration replacement with both built-in indexes; optimistic comparator peers and indexed replacement receiver; Node/Chromium.",
+      "checkpoint": "Raw clear, source publication, source crash, post-verdict, retained handles and optimistic callback payload.",
+      "grammar_expresses": "Independent row/metadata Maps and tagged presence; row-only histories preserved; omitted row disjoint from comparator target.",
+      "remaining_scope": "Modeled row fields id/value/marker and strings/null/deletes metadata. Bounded ordinary source row/previousValue/virtual payload is covered by RAW-I03 and the later shared source histories; no real remote-provider or arbitrary metadata proof.",
+      "evidence_status": {
+        "RED": "Each metadata restoration omission survived all 253 old focused tests while a separate diagnostic rejected wrong metadata.",
+        "GREEN": "Final focused Node 390 passed; Chromium 107 passed.",
+        "mutant": "Node row metadata omission 63 law violations/327 controls; Collection metadata 23/367; stale before-image 18/372. Chromium 29, nine and eight violations respectively; zero driver errors."
+      },
+      "raw_sha256": "db860eb4c4b4c32cf223d6f922711038a9acec0d2b05862178fe16b3ad6f4119"
+    },
+    {
+      "id": "RAW-T02",
+      "title": "Public immediate-acceptance documentation contradiction",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed public documentation contradiction with adopted raw admission law.",
+      "pr_action": "Update public source comments and affected generated reference pages.",
+      "durable_value": "Accurate acceptance/rejection semantics for old acquisition answers.",
+      "confirmed_defect": true,
+      "defect_kind": "contract documentation",
+      "law": "Public SyncConfig.commit/whenSyncAccepted documentation must state the adopted raw old-acquisition admission exception.",
+      "authority": [
+        "ARCHITECTURE raw truncate old-acquisition exception",
+        "Exported SyncConfig.commit and whenSyncAccepted public contract"
+      ],
+      "histories": "Old still-live acquisition signal forwarded by callback during raw clear; successful replacement or original index failure verdict.",
+      "production_path": "Public SyncConfig.commit and whenSyncAccepted source comments plus generated references.",
+      "checkpoint": "Acceptance stays pending until replacement verdict; success rejects old answer with AbortError; failure uses original cause.",
+      "grammar_expresses": "Existing receiving owner already states the adopted exception; documentation corrected, no behavior changed by this item.",
+      "remaining_scope": "Documentation correction does not strengthen callback-event payload coverage.",
+      "evidence_status": {
+        "RED": "Original public comments said core accepts at commit return, contradicting adopted receiving law.",
+        "GREEN": "Source comments and affected rendered prose/definition links updated through normal generateReferenceDocs mechanism.",
+        "mutant": "Not applicable to documentation-only correction; behavioral rejection is owned by indexed replacement receiving oracle."
+      },
+      "raw_sha256": "540ac62a8cb037a5606d7594298a5c4f15293244355b914c571653842557cae5"
+    },
+    {
+      "id": "RAW-I01",
+      "title": "Replacement omits a prior authoritative row",
+      "disposition": "fixed-now",
+      "technical_validity": "Originally targeted idea; permanent omitted-row dimension and calibration now present.",
+      "pr_action": "Vary retained replacement subset with omitted key disjoint from comparator target.",
+      "durable_value": "Replacement-versus-additive registration distinction.",
+      "confirmed_defect": false,
+      "law": "Rows, retained indexes and row/Collection metadata publish coherently; failed replacement restores prior metadata before crash callbacks; tagged null is distinct from absence.",
+      "authority": [
+        "Collection.base/applied-publication contract",
+        "metadata transaction publication and rollback contracts",
+        "ARCHITECTURE ordinary raw truncate/old acquisition exception",
+        "ORC-005 / ORC-006"
+      ],
+      "histories": "107 constructions: original row-only controls, held/returning/throwing/retired histories, omitted authoritative row, explicit string/null/delete metadata states; each reaches five fixed plus five random histories.",
+      "production_path": "Ordinary source raw-first-registration replacement with both built-in indexes; optimistic comparator peers and indexed replacement receiver; Node/Chromium.",
+      "checkpoint": "Raw clear, source publication, source crash, post-verdict, retained handles and optimistic callback payload.",
+      "grammar_expresses": "Independent row/metadata Maps and tagged presence; row-only histories preserved; omitted row disjoint from comparator target.",
+      "remaining_scope": "Modeled row fields id/value/marker and strings/null/deletes metadata. Bounded ordinary source row/previousValue/virtual payload is covered by RAW-I03 and the later shared source histories; no real remote-provider or arbitrary metadata proof.",
+      "evidence_status": {
+        "RED": "The original grammar omitted authoritative-row removal. The expanded replacement grammar and its bound retained-omitted-row corruption test that distinction; metadata-restoration mutants are separate RAW-T01 evidence.",
+        "GREEN": "The registered omitted-row constructions and bound calibration pass in the recorded 390-check source selection; the shared 107-history Chromium selection passes.",
+        "mutant": "The bound calibration named rejects a registered index retaining a row omitted from replacement alters only the omitted key membership and is rejected by the shared check."
+      },
+      "raw_sha256": "255c98cceea1fde9cefa7d24bd1efa8ac91256063516310b03ced16feae70489"
+    },
+    {
+      "id": "RAW-I02",
+      "title": "Null metadata versus absence",
+      "disposition": "fixed-now",
+      "technical_validity": "Recorder conflation is real; strings-only history did not distinguish it.",
+      "pr_action": "Tagged presence; null/delete histories and bound wrong-null/absence calibration.",
+      "durable_value": "Legal stored null remains distinct from cleared undefined.",
+      "confirmed_defect": false,
+      "law": "Rows, retained indexes and row/Collection metadata publish coherently; failed replacement restores prior metadata before crash callbacks; tagged null is distinct from absence.",
+      "authority": [
+        "Collection.base/applied-publication contract",
+        "metadata transaction publication and rollback contracts",
+        "ARCHITECTURE ordinary raw truncate/old acquisition exception",
+        "ORC-005 / ORC-006"
+      ],
+      "histories": "107 constructions: original row-only controls, held/returning/throwing/retired histories, omitted authoritative row, explicit string/null/delete metadata states; each reaches five fixed plus five random histories.",
+      "production_path": "Ordinary source raw-first-registration replacement with both built-in indexes; optimistic comparator peers and indexed replacement receiver; Node/Chromium.",
+      "checkpoint": "Raw clear, source publication, source crash, post-verdict, retained handles and optimistic callback payload.",
+      "grammar_expresses": "Independent row/metadata Maps and tagged presence; row-only histories preserved; omitted row disjoint from comparator target.",
+      "remaining_scope": "Modeled row fields id/value/marker and strings/null/deletes metadata. Bounded ordinary source row/previousValue/virtual payload is covered by RAW-I03 and the later shared source histories; no real remote-provider or arbitrary metadata proof.",
+      "evidence_status": {
+        "RED": "The earlier strings-only metadata grammar could not distinguish null from absence. Tagged observations and explicit null/delete histories supply that distinction; no null-specific production failure is claimed.",
+        "GREEN": "The registered null/delete constructions and bound calibration pass in the recorded 390-check source selection; the shared 107-history Chromium selection passes.",
+        "mutant": "The bound calibration named rejects a null metadata value reported as absent preserves the history and changes only tagged metadata presence; the shared check rejects it."
+      },
+      "raw_sha256": "c6a342ddebce12914e2dc5afdad89a4686a75299be21932a676dd44a4ca57d6b"
+    },
+    {
+      "id": "RAW-I03",
+      "title": "Full event payload and crash-cut observations",
+      "disposition": "fixed-now",
+      "technical_validity": "Originally a partial recorder suggestion; full ordinary source/virtual payload is now permanently represented and discriminates actual before-image variants. No unqualified subscriber-relative previousValue policy is inferred.",
+      "pr_action": "Keep complete row/previousValue/virtual payload replay in existing source owner, bound raw-first-registration corruptions and final source-specific variant evidence.",
+      "durable_value": "Exact ordinary callback payload correctness is checked independently of eventual rows/indexes/metadata.",
+      "confirmed_defect": false,
+      "law": "Every recorded optimistic and ordinary source change carries the complete modeled row, previousValue and contractual virtual fields; source payloads replay independently authored prior published rows into next published rows.",
+      "authority": [
+        "VirtualOrigin and optimistic-history authored owner attribution contract",
+        "Collection global row publication/previous-value law, distinct from arbitrary subscriber-relative last delivered row",
+        "Existing source comparator publication owner"
+      ],
+      "histories": "Existing107 source constructions, including raw first registration, optimistic same-key/peer edits/deletes and held metadata; two added bound corruptions alter ordinary source value.row[1] or value.pending in a raw-first-registration history.",
+      "production_path": "Actual ordinary source callback and optimistic comparator callback in existing source comparator driver; tracked real Chromium witness.",
+      "checkpoint": "metadata and rows in the source publication callback; full source payload replay from independent authored before/after row+ownership tables.",
+      "grammar_expresses": "Yes: complete optimistic and ordinary source modeled payloads and global authored transition replay.",
+      "remaining_scope": "Authored bounded numeric rows and one callback relation. Before-images describe actual global publications, not an arbitrary later subscriber last-delivered row. No universal virtual payload/value-domain or provider-transport claim.",
+      "evidence_status": {
+        "RED": "Original source recorder did not represent full ordinary event/virtual payload. Final source-specific wrong payload and before-image variants now reject at intended callback. Earlier unrelated registration failures and transient survivors are explicitly superseded, not counted as kills.",
+        "GREEN": "Earlier scoped source337 plus core59=396 Node and source Chromium107 passed. The final shared source boundary passes38 histories per host; final six-file neighboring selection2992 Node, tracked Chromium145 and persisted-wrapper22 pass. Counts overlap and are not summed.",
+        "mutant": "Final retained M282:26 OracleViolation failures/428 controls; M283:10/444. Both name stale previousValue or virtual before-image at source publication callback. Two bound raw-first-registration corruptions independently reject row value and pending attribution."
+      },
+      "raw_sha256": "662cc3622c4ac023c4f81245be2d89455968a30bf446987f0b1b651acb5d84c6"
+    },
+    {
+      "id": "RAW-I04",
+      "title": "Retired callback row/metadata write authority",
+      "disposition": "confirmed-open",
+      "technical_validity": "Valid ownership question; no stale-write product failure or path-specific survivor found. Existing lifecycle owners cover important cuts.",
+      "pr_action": "Keep primary lifecycle ownership; no new invalidation production change. Preserve wider restarted metadata schedule as unproven.",
+      "durable_value": "Receiving allocation: stale-run writes/commit after restart and stale metadata API ignored.",
+      "confirmed_defect": false,
+      "law": "Retired sync callbacks cannot write into a later run.",
+      "authority": [
+        "Collection lifecycle and sync metadata session contracts"
+      ],
+      "histories": "Old run writes/commit after restart, including while new transaction open; stale metadata reads/writes after cleanup.",
+      "production_path": "writeFromEndedRun lifecycle receiver and sync-metadata-session API; raw owner registration closure.",
+      "checkpoint": "New-run rows plus stale API read/write result; retired cleanup/reload raw registration cuts.",
+      "grammar_expresses": "Lifecycle old-row writes yes; arbitrary restarted open-transaction metadata writes not shown.",
+      "remaining_scope": "No full cross-product of stale metadata writes with restarted open transactions. Neighbor green is not universal proof.",
+      "evidence_status": {
+        "RED": "No additional experiment executed by loss auditor; see original item and exact evidence references.",
+        "GREEN": "No new test run by this read-only audit.",
+        "mutant": "Do not infer a missing mutation kill from code inspection."
+      },
+      "raw_sha256": "dbcb69488a686b814ba565f5c42a0346c9fbeec0d0738622528492ab117f7167"
+    },
+    {
+      "id": "FPM-001",
+      "title": "Terminal-source callbacks bypass shared audit",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed checker bypass: wrong callback trace accepted despite unchanged final state/receipt.",
+      "pr_action": "Run shared complete-publication judgment after successful branch checks; preserve original branch failures.",
+      "durable_value": "Independent external-action phase model with legal coalescence/cleanup/restart and shared 22 controls.",
+      "confirmed_defect": true,
+      "defect_kind": "oracle enforcement",
+      "law": "Every observed root/downstream callback after establishing the initial boundary is a complete legal published result; terminal graphs retire, accepted application remains owed, cleanup/restart preserve their distinct lifetimes.",
+      "authority": [
+        "ARCHITECTURE laws 6/7/9/14/16, coherent publication and Atomic window publication",
+        "ORC-005 / ORC-006"
+      ],
+      "histories": "Terminal crash/first-load failure; held FIFO receipts/cancel/stale rejection; paused cleanup/reload/unawaited cleanup; held receipt, backward FIFO and cleanup-from-publication neighbors.",
+      "production_path": "Real Query conflict/provider feedback and live-root/downstream receiving driver; common judgment now runs after each branch succeeds.",
+      "checkpoint": "External action phases: persistence release, cleanup start, restart start, provider release; every callback within phase; receiver premise initial boundary.",
+      "grammar_expresses": "Independent authored complete rows preserve FIFO/coalescence freedom; terminal accepted root can apply while downstream remains retired; legal empty cleanup then restart accepted.",
+      "remaining_scope": "Finite authored provider schedules; no early marker-source application settlement theorem; final initial-boundary guard was Node-refreshed after earlier browser run (all browser traces already contained boundary).",
+      "evidence_status": {
+        "RED": "Side-by-side original comparison loaded by git show accepts all 22 bound wrong callback traces over clean real Node receivers; neighboring failed-replay control rejects.",
+        "GREEN": "Node normal 198 passed; final focused 53 passed; final direct receivers 47 progress plus four directed replay histories; Chromium 51 histories.",
+        "mutant": "All 22 wrong callbacks reject complete graph publication in repaired comparison; four direction corruptions reject; missing initial boundary rejects all five terminal-crash schedules in final Node replay."
+      },
+      "raw_sha256": "e0a1ad8afc099af9b7a2a331da6b3135a51d538ecf2c8a5702f8809fd936d7db"
+    },
+    {
+      "id": "FPM-002",
+      "title": "Root receipt callbacks bypass shared audit",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed checker bypass: wrong callback trace accepted despite unchanged final state/receipt.",
+      "pr_action": "Run shared complete-publication judgment after successful branch checks; preserve original branch failures.",
+      "durable_value": "Independent external-action phase model with legal coalescence/cleanup/restart and shared 22 controls.",
+      "confirmed_defect": true,
+      "defect_kind": "oracle enforcement",
+      "law": "Every observed root/downstream callback after establishing the initial boundary is a complete legal published result; terminal graphs retire, accepted application remains owed, cleanup/restart preserve their distinct lifetimes.",
+      "authority": [
+        "ARCHITECTURE laws 6/7/9/14/16, coherent publication and Atomic window publication",
+        "ORC-005 / ORC-006"
+      ],
+      "histories": "Terminal crash/first-load failure; held FIFO receipts/cancel/stale rejection; paused cleanup/reload/unawaited cleanup; held receipt, backward FIFO and cleanup-from-publication neighbors.",
+      "production_path": "Real Query conflict/provider feedback and live-root/downstream receiving driver; common judgment now runs after each branch succeeds.",
+      "checkpoint": "External action phases: persistence release, cleanup start, restart start, provider release; every callback within phase; receiver premise initial boundary.",
+      "grammar_expresses": "Independent authored complete rows preserve FIFO/coalescence freedom; terminal accepted root can apply while downstream remains retired; legal empty cleanup then restart accepted.",
+      "remaining_scope": "Finite authored provider schedules; no early marker-source application settlement theorem; final initial-boundary guard was Node-refreshed after earlier browser run (all browser traces already contained boundary).",
+      "evidence_status": {
+        "RED": "Side-by-side original comparison loaded by git show accepts all 22 bound wrong callback traces over clean real Node receivers; neighboring failed-replay control rejects.",
+        "GREEN": "Node normal 198 passed; final focused 53 passed; final direct receivers 47 progress plus four directed replay histories; Chromium 51 histories.",
+        "mutant": "All 22 wrong callbacks reject complete graph publication in repaired comparison; four direction corruptions reject; missing initial boundary rejects all five terminal-crash schedules in final Node replay."
+      },
+      "raw_sha256": "335317f7c84a85dc776eb44b682247a5694675f8e9b6af8847908f1c688ec63f"
+    },
+    {
+      "id": "FPM-003",
+      "title": "Paused cleanup/reload callbacks bypass shared audit",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed checker bypass: wrong callback trace accepted despite unchanged final state/receipt.",
+      "pr_action": "Run shared complete-publication judgment after successful branch checks; preserve original branch failures.",
+      "durable_value": "Independent external-action phase model with legal coalescence/cleanup/restart and shared 22 controls.",
+      "confirmed_defect": true,
+      "defect_kind": "oracle enforcement",
+      "law": "Every observed root/downstream callback after establishing the initial boundary is a complete legal published result; terminal graphs retire, accepted application remains owed, cleanup/restart preserve their distinct lifetimes.",
+      "authority": [
+        "ARCHITECTURE laws 6/7/9/14/16, coherent publication and Atomic window publication",
+        "ORC-005 / ORC-006"
+      ],
+      "histories": "Terminal crash/first-load failure; held FIFO receipts/cancel/stale rejection; paused cleanup/reload/unawaited cleanup; held receipt, backward FIFO and cleanup-from-publication neighbors.",
+      "production_path": "Real Query conflict/provider feedback and live-root/downstream receiving driver; common judgment now runs after each branch succeeds.",
+      "checkpoint": "External action phases: persistence release, cleanup start, restart start, provider release; every callback within phase; receiver premise initial boundary.",
+      "grammar_expresses": "Independent authored complete rows preserve FIFO/coalescence freedom; terminal accepted root can apply while downstream remains retired; legal empty cleanup then restart accepted.",
+      "remaining_scope": "Finite authored provider schedules; no early marker-source application settlement theorem; final initial-boundary guard was Node-refreshed after earlier browser run (all browser traces already contained boundary).",
+      "evidence_status": {
+        "RED": "Side-by-side original comparison loaded by git show accepts all 22 bound wrong callback traces over clean real Node receivers; neighboring failed-replay control rejects.",
+        "GREEN": "Node normal 198 passed; final focused 53 passed; final direct receivers 47 progress plus four directed replay histories; Chromium 51 histories.",
+        "mutant": "All 22 wrong callbacks reject complete graph publication in repaired comparison; four direction corruptions reject; missing initial boundary rejects all five terminal-crash schedules in final Node replay."
+      },
+      "raw_sha256": "893e8c1ac9bd40c361d1c61c7110778f16710044032e89b1d574623e9b010f12"
+    },
+    {
+      "id": "FPM-C01",
+      "title": "No pause-request original-defect control",
+      "disposition": "accepted-design",
+      "technical_validity": "Valid named-law rejection at measured host-callback progress checkpoint.",
+      "pr_action": "Retain executed mutant evidence; no additional code repair required by control.",
+      "durable_value": "Distinguishes real queued-answer starvation from generic timeout.",
+      "confirmed_defect": false,
+      "law": "Finite queued answer must progress under measured conflict feedback.",
+      "authority": [
+        "ARCHITECTURE finite answer progress law"
+      ],
+      "histories": "Conflict/timer/inline/nonempty window move.",
+      "production_path": "Generated real receiver bundle, lazy-demand pause request disabled only.",
+      "checkpoint": "External host callback with actual queue/reacquisition feedback.",
+      "grammar_expresses": true,
+      "remaining_scope": "One receiving schedule; not an arbitrary liveness theorem.",
+      "evidence_status": {
+        "RED": "No additional experiment executed by loss auditor; see original item and exact evidence references.",
+        "GREEN": "No new test run by this read-only audit.",
+        "mutant": "Do not infer a missing mutation kill from code inspection."
+      },
+      "raw_sha256": "0c35ce71d91bc289eb3047cc00a0bd7cea60c6195cebff590fc40a47a585be4e"
+    },
+    {
+      "id": "FPM-C02",
+      "title": "D2-only no-pause local survivor",
+      "disposition": "accepted-design",
+      "technical_validity": "Original local survivor remains accurate; executing the existing dedicated owner proves this is receiving redundancy, not an established portfolio enforcement gap.",
+      "pr_action": "No D2 or oracle repair. Cite existing dedicated graph-pause kills and retain original receiving survivor with scope.",
+      "durable_value": "Separates builder-level receiving progress from dedicated D2 operator-pause enforcement.",
+      "confirmed_defect": false,
+      "law": "Dedicated graph-pause model judges pending work and no before-output progress, distinct from end-to-end receiving liveness.",
+      "authority": [
+        "ivm.graph-pause owner contract"
+      ],
+      "histories": "Two-map/one-output linear graph; forward/reverse registration, nonempty numeric rows, optional pause after each operator.",
+      "production_path": "Actual D2.run via existing dedicated oracle, jsdom Node test host; D2-only in-memory changed-code variant.",
+      "checkpoint": "first run pending/output and full graph checkpoints after resumed run.",
+      "grammar_expresses": "Existing dedicated forward/reverse generated graph grammar already expresses and rejects the changed-code variant.",
+      "remaining_scope": "One bounded dedicated graph grammar. Does not say all ignored-pause variants are equivalent or every end-to-end history must need D2 pause.",
+      "evidence_status": {
+        "RED": "Ignored-D2-pause variant survives original one Query receiving history because builder pause suffices there; no general equivalence implied.",
+        "GREEN": "Dedicated existing owner13PASS/5skip. No D2 or dedicated oracle edits.",
+        "mutant": "Six actual campaign-law rejections, two calibration clean-run refusals (not additional kills), five passing controls and five unrelated skips."
+      },
+      "raw_sha256": "f9658cb513c5819b15910c8d2cef4e5881398b3e82b3245c45aa7abe7afed248"
+    },
+    {
+      "id": "FPM-C03",
+      "title": "Neighbor failed-replay branch rejects same callback",
+      "disposition": "accepted-design",
+      "technical_validity": "Valid positive control: pre-existing failed-replay/recovery comparison rejects corrupt callback.",
+      "pr_action": "Keep control and its original scope; no additional repair required.",
+      "durable_value": "Shows new findings are particular branch bypasses, not imported always-pass checker.",
+      "confirmed_defect": false,
+      "law": "Failed replay preserves complete published callbacks.",
+      "authority": [
+        "ARCHITECTURE coherent publication",
+        "ORC-006"
+      ],
+      "histories": "interruptPause failure with siblingReplay recovers.",
+      "production_path": "Same real Node driver and shared old comparison.",
+      "checkpoint": "Failed replay root/downstream callback.",
+      "grammar_expresses": true,
+      "remaining_scope": "Neighboring rejection alone did not close the three early-return branches.",
+      "evidence_status": {
+        "RED": "No additional experiment executed by loss auditor; see original item and exact evidence references.",
+        "GREEN": "No new test run by this read-only audit.",
+        "mutant": "Do not infer a missing mutation kill from code inspection."
+      },
+      "raw_sha256": "44c0f49887add269f4b229b71f5be373502d349ffa58b3c08d2ac1227850e89b"
+    },
+    {
+      "id": "FPM-C04",
+      "title": "Window event-order diagnostic",
+      "disposition": "duplicate",
+      "technical_validity": "Valid diagnostic, not a realistic early-settlement production counterexample.",
+      "pr_action": "Cross-reference held-source question FPM-U02; preserve deletion/relocation experiment.",
+      "durable_value": "A correct future payload moved earlier cannot by itself prove actual callback-time reads are accepted.",
+      "confirmed_defect": false,
+      "law": "Adapter load/window must not fulfill an application obligation before the exact establishing source transaction applies.",
+      "authority": [
+        "ARCHITECTURE law 7 / applied settlement glossary"
+      ],
+      "histories": "Direct subset/window by empty/one-row answer, keyOffset0..40; actual unrelated persisting optimistic source transaction and real QueryClient provider answer; each cell has shared constructed/generated histories.",
+      "production_path": "Real Query-backed on-demand source and actual accepted sync receipt behind persistence; direct load and indexed ordered anti-join widening window; Node and real Chromium.",
+      "checkpoint": "while source application held: provider answered, acceptance fulfilled, exact source application pending, load/window pending and prior public rows; after release applied receipt/load/window and authored result.",
+      "grammar_expresses": "Four declared actual receiving states; each reaches5 per fixed/random campaign. Independent authored source/root row model; reached excludes correctness of load/window so wrong timing still reaches target state. Three bound timing/premise controls.",
+      "remaining_scope": "Real controlled Query source; no remote transport, cancellation/rejected receipt, persistence wrapper, full cache-conflict pause cross-product, mounted framework or handler-refetch law. Empty fixture measures actual pending receipt and does not require unnecessary transactions. No runtime edits.",
+      "evidence_status": {
+        "RED": "No additional experiment executed by loss auditor; see original item and exact evidence references.",
+        "GREEN": "No new test run by this read-only audit.",
+        "mutant": "Do not infer a missing mutation kill from code inspection.",
+        "scope_note": "Unique duplicate experiment is retained; canonical repair/evidence is not silently attributed to this distinct experiment."
+      },
+      "raw_sha256": "3b087b0bec7599057ba0c66b34552a1d6ba76574513e905d09a244dd47634306"
+    },
+    {
+      "id": "FPM-U01",
+      "title": "Missing right-first browser replay direction",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed bounded receiving construction omission, no directional product defect shown.",
+      "pr_action": "Construct completed/held by left/right and require actual alias reach on both hosts.",
+      "durable_value": "Four shared directional witnesses and missing-alias controls.",
+      "confirmed_defect": false,
+      "law": "First failing alias direction cannot choose a different active-window replay-error contract.",
+      "authority": [
+        "ARCHITECTURE atomic window/error contract",
+        "ORC-014 receiving premise transfer"
+      ],
+      "histories": "Completed/held prior sibling crossed with left/right first failure, shared construction builders.",
+      "production_path": "Real Query replay-verdict receiver on Node and Chromium.",
+      "checkpoint": "Actual failed subscription alias, prior sibling state, window demand failure and final verdict.",
+      "grammar_expresses": "Four explicitly constructed directional cells; actual failed-alias reach; old undirected cells retained.",
+      "remaining_scope": "Constructed bounded alias states; no universal framework/backend receiving proof.",
+      "evidence_status": {
+        "RED": "Original fixed browser sample selected only left-first failure; no demonstrated directional production defect.",
+        "GREEN": "Each directional Node construction reaches five histories per fixed/random campaign; browser executes each cell once, within 51 shared cases.",
+        "mutant": "Four missing-alias premise calibrations reject the same shared law."
+      },
+      "raw_sha256": "48d15e939778ac3451a3ddab63353e6ab2cd1e027552d7b0fd2fb68ba9d02f6b"
+    },
+    {
+      "id": "FPM-U02",
+      "title": "Marker-source exact applied/window settlement",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed bounded enforcement gap after real held-source discrimination: early-load variant survives61 selected prior checks, then fails shared direct/window observations. No current runtime defect.",
+      "pr_action": "Extend existing Query settlement owner with generated shared source applied-receipt receiving property and real Chromium witness; retain existing models/budgets.",
+      "durable_value": "Source application is now actually held and exact load/window timing is judged, including unchanged empty results.",
+      "confirmed_defect": false,
+      "law": "Adapter load/window must not fulfill an application obligation before the exact establishing source transaction applies.",
+      "authority": [
+        "ARCHITECTURE law 7 / applied settlement glossary"
+      ],
+      "histories": "Direct subset/window by empty/one-row answer, keyOffset0..40; actual unrelated persisting optimistic source transaction and real QueryClient provider answer; each cell has shared constructed/generated histories.",
+      "production_path": "Real Query-backed on-demand source and actual accepted sync receipt behind persistence; direct load and indexed ordered anti-join widening window; Node and real Chromium.",
+      "checkpoint": "while source application held: provider answered, acceptance fulfilled, exact source application pending, load/window pending and prior public rows; after release applied receipt/load/window and authored result.",
+      "grammar_expresses": "Four declared actual receiving states; each reaches5 per fixed/random campaign. Independent authored source/root row model; reached excludes correctness of load/window so wrong timing still reaches target state. Three bound timing/premise controls.",
+      "remaining_scope": "Real controlled Query source; no remote transport, cancellation/rejected receipt, persistence wrapper, full cache-conflict pause cross-product, mounted framework or handler-refetch law. Empty fixture measures actual pending receipt and does not require unnecessary transactions. No runtime edits.",
+      "evidence_status": {
+        "RED": "Early-load Query variant survives61 selected nearest existing lifecycle/ownership checks (baseline also61PASS). Shared new comparison rejects all4 pre-extension probe cells. Current production has no demonstrated violation.",
+        "GREEN": "New generated property20PASS; full settlement owner49PASS; tracked Chromium4PASS plus three bound calibrations; scoped tsc/ESLint/lint:changed and replay manifest pass.",
+        "mutant": "Registered Node variant10 campaign OracleViolation rejections plus3 calibration clean-run refusals (not extra kills),7 passing controls; same shared browser comparison rejects4/4 with0page errors. Direct replay seed20261201,path0:0:0 GREEN and variantRED."
+      },
+      "raw_sha256": "fe011c6f52c23f9be8c15a6336cb4685f85df3fcf7771b85a0da7376c8790f0c"
+    },
+    {
+      "id": "FPM-U03",
+      "title": "Sequential progress-driver cleanup masking",
+      "disposition": "duplicate",
+      "technical_validity": "Same conditional ORC-010 concern as facade cleanup, at a distinct driver site; no failing cleanup fixture.",
+      "pr_action": "Keep both locations and a single canonical experiment; no production recovery added.",
+      "durable_value": "Preserves progress driver finally block as second receiver site.",
+      "confirmed_defect": false,
+      "law": "Primary oracle failure identity and independent cleanup must survive fixture teardown failures.",
+      "authority": [
+        "ORC-010"
+      ],
+      "histories": "Intentional comparison mismatch followed by throwing unsubscribe/root cleanup.",
+      "production_path": "Main facade queue driver finally block; grouped/retirement companion drivers already use withOracleCleanup.",
+      "checkpoint": "Original error propagation and source cleanup completion.",
+      "grammar_expresses": false,
+      "remaining_scope": "Current fixtures do not construct a failing cleanup resource. No library-production defect or readiness blocker is established.",
+      "evidence_status": {
+        "RED": "No additional experiment executed by loss auditor; see original item and exact evidence references.",
+        "GREEN": "No new test run by this read-only audit.",
+        "mutant": "Do not infer a missing mutation kill from code inspection.",
+        "scope_note": "Unique duplicate experiment is retained; canonical repair/evidence is not silently attributed to this distinct experiment."
+      },
+      "raw_sha256": "cadd4a753f3c76005b297bbfe5d23e8a5aec4a9327922d07314604f780bdc107"
+    },
+    {
+      "id": "FPM-U04",
+      "title": "Failed active window waits for accepted application",
+      "disposition": "accepted-design",
+      "technical_validity": "Resolved by explicit architecture sentence; no law revision needed.",
+      "pr_action": "Retain existing pending/application/error expectations.",
+      "durable_value": "Authority clarification; avoid treating every unrelated write as window obligation.",
+      "confirmed_defect": false,
+      "law": "A new move joins every accepted root write that still owes application, including when move produces no root changes.",
+      "authority": [
+        "ARCHITECTURE Atomic window publication, quoted verbatim in group D evidence"
+      ],
+      "histories": "Driver accepts root write before setWindow.",
+      "production_path": "Replay-verdict active window with already accepted root application.",
+      "checkpoint": "Before root application and exact window failure receipt.",
+      "grammar_expresses": true,
+      "remaining_scope": "Does not authorize unrelated future writes delaying arbitrary errors.",
+      "evidence_status": {
+        "RED": "No additional experiment executed by loss auditor; see original item and exact evidence references.",
+        "GREEN": "No new test run by this read-only audit.",
+        "mutant": "Do not infer a missing mutation kill from code inspection."
+      },
+      "raw_sha256": "6119ec23704154cec9244a319c48db3a1aa22748059a0dea449bb97a3370a078"
+    },
+    {
+      "id": "PR-PUB-01",
+      "title": "Same-emission callback cleanup/stale suffix",
+      "disposition": "fixed-now",
+      "technical_validity": "Original raw same-emission iteration-policy claim remains qualified. Follow-up PUB02/PUB03 demonstrated explicit observer fresh-start and granular-convergence defects.",
+      "pr_action": "Use accepted observer laws for linked publication frames, per-key suppression and run fence; preserve direct-policy caveat.",
+      "durable_value": "Restart/convergence grammar, unrelated-key controls and real downstream receiving path.",
+      "confirmed_defect": true,
+      "defect_kind": "production consequences under narrower explicit law",
+      "law": "Observer fresh start must reproduce the current result even after equal-row restart; granular delta consumers converge under nested same-key changes, while unrelated outer keys remain delivered.",
+      "authority": [
+        "packages/db/src/query/live/ARCHITECTURE.md:949–951, observer subscription retains no rows across cleanup and equal next-run rows arrive as new",
+        "packages/db/src/live-query-observer.ts:752–755, granular consumers converge from deltas alone",
+        "Existing live-query-observer hydration/history owner laws and architecture coherent publication law9",
+        "Original direct-listener same-emission iteration policy remains qualified"
+      ],
+      "histories": "Source/live root/owned facade; cleanup/restart and nested optimistic same-key updates/deletes plus unrelated outer-key controls; downstream query receiver.",
+      "production_path": "CollectionChangesManager.publishEvents linked synchronous publication frames, per-key supersession and sync-run fence; Node and Chromium observers.",
+      "checkpoint": "Observer restart, callback-visible keyed consumer result, after reentry and rollback; receiving downstream complete rows.",
+      "grammar_expresses": "Existing row model used for two real observers and actual downstream; cleanup and supersession are separate legal histories.",
+      "remaining_scope": "Do not rewrite broad raw callback iteration ambiguity as an explicit approved law. Active layout/gap followups are separate.",
+      "evidence_status": {
+        "RED": "Before runtime repair: Node 29 failures/307 controls; Chromium 12 failures/108 controls for explicit fresh-start/convergence consequences.",
+        "GREEN": "Final row/downstream property 337 Node passed; Chromium 108/108, zero page/setup errors.",
+        "mutant": "Each host: removing cleanup fence kills six; key suppression removal kills 24; whole-batch suppression kills 48. These are comparison kills, not runtime setup errors."
+      },
+      "raw_sha256": "9ee4bfef67b55c16367a3e0fde5b7506a68b309cc650866277ac370880ec12dd"
+    },
+    {
+      "id": "PR-PUB-I01",
+      "title": "Same-key independent write during older preparation",
+      "disposition": "fixed-now",
+      "technical_validity": "Originally unexecuted preparation idea; now permanently represented by different-valued same-key update and complete omitting snapshot histories. Both hosts pass; no runtime defect found.",
+      "pr_action": "Extend existing held-root owner with two later independent write forms, receipt/event order and callback-time graph/facade views; retain disjoint insert control.",
+      "durable_value": "Confirms differing same-key and omission writes during older preparation without inventing immutable receipt-continuation reads.",
+      "confirmed_defect": false,
+      "law": "Prepared publication is private and accepted writes obey their own receipt/order obligations.",
+      "authority": [
+        "ARCHITECTURE accepted application and private preparation"
+      ],
+      "histories": "Two constructions: different-value update of same key; complete independent snapshot omitting earlier graph roots. Each5 fixed+5 random; disjoint insert remains control.",
+      "production_path": "Includes older facade/root preparation reentry; existing paths use disjoint insert or equal-valued identity.",
+      "checkpoint": "Core acceptance while older graph pending; graph then independent keyed events, both receipts and synchronous root/facade views.",
+      "grammar_expresses": "Yes: laterWrite same-key and snapshot axes in existing held-root grammar; separate event order from distinct-key ordering within a snapshot.",
+      "remaining_scope": "Controlled core sync/facade indexes; later Promise continuation may see a later snapshot, as contract permits.",
+      "evidence_status": {
+        "RED": "No runtime defect found. Bound wrong-observation calibrations isolate missing later same-key event, rewritten earlier callback, failed facade exposure/callback and revoked accepted application. The initial I04 v6 baseline error was wrong visible/base projection, not production RED.",
+        "GREEN": "Focused Node43 tests pass; real Chromium11 cases pass, including new same-key/snapshot and signal-abort histories plus neighboring controls.",
+        "mutant": "Focused Node calibrations reject all new wrong observations through shared named-law comparison; no claim that these corruptions were production variants or that calibration execution itself ran in Chromium."
+      },
+      "raw_sha256": "068ea4c01322bfb8c3c6ac4815c97e27ef33621059aed7177897a8d18050513a"
+    },
+    {
+      "id": "PR-PUB-I02",
+      "title": "Receipt continuation is not immutable snapshot",
+      "disposition": "accepted-design",
+      "technical_validity": "Correct formulation caution; existing disjoint insertion case legitimately preserves judged rows.",
+      "pr_action": "No expectation changed; state receipt as prior publication acknowledgement, not frozen read through later Promise callbacks.",
+      "durable_value": "Prevents an overstrong oracle expectation when extending same-key reentry.",
+      "confirmed_defect": false,
+      "law": "Applied receipt confirms completed prior application; later accepted publications may already be visible by a Promise continuation.",
+      "authority": [
+        "Applied settlement glossary",
+        "ARCHITECTURE accepted application/receipt contract"
+      ],
+      "histories": "Existing disjoint independent insert leaves compared root rows unchanged.",
+      "production_path": "Receipt continuation reads.",
+      "checkpoint": "After application, continuation may run after later write.",
+      "grammar_expresses": true,
+      "remaining_scope": "No arbitrary later same-key write snapshot guarantee.",
+      "evidence_status": {
+        "RED": "No additional experiment executed by loss auditor; see original item and exact evidence references.",
+        "GREEN": "No new test run by this read-only audit.",
+        "mutant": "Do not infer a missing mutation kill from code inspection."
+      },
+      "raw_sha256": "8b03705edaeeeac7d117be8bb9d7d857cde566c4db9d64b3630dca70232fd7f8"
+    },
+    {
+      "id": "PR-PUB-I03",
+      "title": "Alternative checkpoints may allow incompatible prefixes",
+      "disposition": "fixed-now",
+      "technical_validity": "Original synthetic compatibility concern now has an explicit cumulative event-history judgment and rejecting calibration. No real mutable-recorder or production defect found.",
+      "pr_action": "Require each earlier child callback/read to remain unchanged in later cumulative recording; retain cross-Collection delivery-order freedom.",
+      "durable_value": "Past callback observations cannot be replaced by another individually legal alternative at a later cut.",
+      "confirmed_defect": false,
+      "law": "A history must admit one globally compatible legal schedule, not a different past for each observation.",
+      "authority": [
+        "ORC-005 shared history refinement / immutable event recording"
+      ],
+      "histories": "Forwarded root accepted from facade comparator; earlier child-only callback versus later co-publication alternatives, at most one event per recipient.",
+      "production_path": "Shared model/checker alternatives; actual recorder snapshots are fresh arrays.",
+      "checkpoint": "the second facade releases the older group; then the accepted root offer settles.",
+      "grammar_expresses": "Yes within existing bounded reentrant-offer schedules: shared preservesReentrantRootOfferEvents correlates recipient+captured rows.",
+      "remaining_scope": "Preserves named cumulative events for at most one per recipient; not arbitrary multi-event global schedule solver.",
+      "evidence_status": {
+        "RED": "No runtime defect found. Bound wrong-observation calibrations isolate missing later same-key event, rewritten earlier callback, failed facade exposure/callback and revoked accepted application. The initial I04 v6 baseline error was wrong visible/base projection, not production RED.",
+        "GREEN": "Focused Node43 tests pass; real Chromium11 cases pass, including new same-key/snapshot and signal-abort histories plus neighboring controls.",
+        "mutant": "Focused Node calibrations reject all new wrong observations through shared named-law comparison; no claim that these corruptions were production variants or that calibration execution itself ran in Chromium."
+      },
+      "raw_sha256": "498acd72899094663fcec8875f56f33b5008a12d29b123844cd328f05391d84c"
+    },
+    {
+      "id": "PR-PUB-I04",
+      "title": "Accepted-window failed-facade cuts",
+      "disposition": "fixed-now",
+      "technical_validity": "Original missing same-operation facade failure observation is now recorded at exact window rejection. Wrong row/callback controls reject; no current runtime defect found.",
+      "pr_action": "Read authoritative root, visible root, retained facade base/rows and both callback logs in original window rejection reaction.",
+      "durable_value": "Failed accepted window cannot hide partial facade exposure behind correct root/window error verdict.",
+      "confirmed_defect": false,
+      "law": "Failed required facade never publishes private proposed rows; prior rows remain visible at failure before retry.",
+      "authority": [
+        "ARCHITECTURE coherent/atomic window publication and facade preparation failure"
+      ],
+      "histories": "Accepted application fails while ordered window waits; prior visible root contains authored optimistic row, authoritative base remains prior0.",
+      "production_path": "Integrated includes accepted-application window.",
+      "checkpoint": "publication when the waiting window rejects, before next request/retry.",
+      "grammar_expresses": "Yes: exact original rejection reaction includes visible/base root projections and retained facade rows/base/callbacks.",
+      "remaining_scope": "Initial v6 model wrongly compared visible optimistic root with authoritative base; corrected from authored history, both projections preserved. This was not production RED.",
+      "evidence_status": {
+        "RED": "No runtime defect found. Bound wrong-observation calibrations isolate missing later same-key event, rewritten earlier callback, failed facade exposure/callback and revoked accepted application. The initial I04 v6 baseline error was wrong visible/base projection, not production RED.",
+        "GREEN": "Focused Node43 tests pass; real Chromium11 cases pass, including new same-key/snapshot and signal-abort histories plus neighboring controls.",
+        "mutant": "Focused Node calibrations reject all new wrong observations through shared named-law comparison; no claim that these corruptions were production variants or that calibration execution itself ran in Chromium."
+      },
+      "raw_sha256": "98166cd017769128fb8fd2340bfa15433a96939108f975931a3c99aa2815da5e"
+    },
+    {
+      "id": "PR-PUB-I05",
+      "title": "Wrapper abort after acceptance",
+      "disposition": "fixed-now",
+      "technical_validity": "Wrapper postacceptance abort axis is now exercised directly under existing accepted-application law; no distinct runtime defect found.",
+      "pr_action": "Conforming wrapper forwards exact live graph signal, aborts it after acceptance while window/application held; compare pending then fulfilled receipts/window.",
+      "durable_value": "Crosses exact signal wrapper boundary without allowing later cancellation to revoke accepted graph rows.",
+      "confirmed_defect": false,
+      "law": "Signal cancellation before acceptance may abort; after acceptance it cannot withdraw accepted rows or applied receipt.",
+      "authority": [
+        "Existing load-subset transaction-refinement acceptance/abort contract"
+      ],
+      "histories": "an accepted graph write applies after its forwarded signal aborts; exact live signal; accepted while application/window held, abort, release.",
+      "production_path": "Includes wrapper receiving path; core samples cancellation before acceptance.",
+      "checkpoint": "the forwarded signal aborts after acceptance; then applied receipt and coherent expanded window after release.",
+      "grammar_expresses": "Yes: new shared constructed wrapper signal-abort history reaches5 fixed+5 random and runs in real Chromium.",
+      "remaining_scope": "Does not add a separate durable persistence wrapper or provider/acquisition settlement claim; ordinary transaction-refinement owner retains adapter boundary.",
+      "evidence_status": {
+        "RED": "No runtime defect found. Bound wrong-observation calibrations isolate missing later same-key event, rewritten earlier callback, failed facade exposure/callback and revoked accepted application. The initial I04 v6 baseline error was wrong visible/base projection, not production RED.",
+        "GREEN": "Focused Node43 tests pass; real Chromium11 cases pass, including new same-key/snapshot and signal-abort histories plus neighboring controls.",
+        "mutant": "Focused Node calibrations reject all new wrong observations through shared named-law comparison; no claim that these corruptions were production variants or that calibration execution itself ran in Chromium."
+      },
+      "raw_sha256": "af685cee820018e87e26d2b47453c45b59fa47af94a49ee64499bdb4937d9ecd"
+    },
+    {
+      "id": "IDX-01",
+      "title": "Basic add stale insertion after comparator adds peer",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed executed production mismatch against independent source table.",
+      "pr_action": "Generalize shared outer/nested operation and comparator-cut grammar; repair version-bound writes and build path.",
+      "durable_value": "Full membership/order/count and continuation law; first/late-cut successful controls.",
+      "confirmed_defect": true,
+      "defect_kind": "production",
+      "law": "After every completed legal index write, full ordered traversal/count/exact membership refines the authored source table, including independent comparator reentry and later continuation.",
+      "authority": [
+        "Built-in index public membership/order contract",
+        "Prepared index caller currentness/isolation protocol",
+        "Independent Map row model; existing legal comparator reentry law"
+      ],
+      "histories": "Basic/BTree; outer add/update/remove/build by nested add/remove/update; first/late/reachable ordinal comparisons; full forward/reverse traversal, exact membership/count and continued writes.",
+      "production_path": "Direct native built-in writes and build receiving paths; Basic version-bound plans/retry, BTree fork/version-bound insertion/deletion; shared Chromium.",
+      "checkpoint": "After outer operation and essential remove/reinsert continuation; before/after prepared installation and subsequent use.",
+      "grammar_expresses": "Generated operation/cut crossing replaces old update-only/first-cut limitation. Current widths 2..8, not literal reconstruction of exploratory 1/2/4/8/40/70 sweep.",
+      "remaining_scope": "Finite widths/cuts; does not establish all transient comparator-time private storage reads or final unsampled mutation closure over new SetDraft source.",
+      "evidence_status": {
+        "RED": "Unchanged production had six minimized executed counterexamples. Expanded shared owner Node RED 48, Chromium RED 17 before runtime repair.",
+        "GREEN": "Initial full owner 1235 passed; latest SetDraft snapshot full Node index suite 1718 passed, shared Chromium 160 passed; full DB test TypeScript exit 0.",
+        "mutant": "Original source variant produces 50 shared-comparison failures. Later completion RED and gap classifications are separate sibling findings."
+      },
+      "raw_sha256": "7703c2e2e879d9cdcb73937968f99d3d56c89dd75c81e2fe1f1d16142fd69c0e"
+    },
+    {
+      "id": "IDX-02",
+      "title": "BTree add later-comparison traversal corruption",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed executed production mismatch against independent source table.",
+      "pr_action": "Generalize shared outer/nested operation and comparator-cut grammar; repair version-bound writes and build path.",
+      "durable_value": "Full membership/order/count and continuation law; first/late-cut successful controls.",
+      "confirmed_defect": true,
+      "defect_kind": "production",
+      "law": "After every completed legal index write, full ordered traversal/count/exact membership refines the authored source table, including independent comparator reentry and later continuation.",
+      "authority": [
+        "Built-in index public membership/order contract",
+        "Prepared index caller currentness/isolation protocol",
+        "Independent Map row model; existing legal comparator reentry law"
+      ],
+      "histories": "Basic/BTree; outer add/update/remove/build by nested add/remove/update; first/late/reachable ordinal comparisons; full forward/reverse traversal, exact membership/count and continued writes.",
+      "production_path": "Direct native built-in writes and build receiving paths; Basic version-bound plans/retry, BTree fork/version-bound insertion/deletion; shared Chromium.",
+      "checkpoint": "After outer operation and essential remove/reinsert continuation; before/after prepared installation and subsequent use.",
+      "grammar_expresses": "Generated operation/cut crossing replaces old update-only/first-cut limitation. Current widths 2..8, not literal reconstruction of exploratory 1/2/4/8/40/70 sweep.",
+      "remaining_scope": "Finite widths/cuts; does not establish all transient comparator-time private storage reads or final unsampled mutation closure over new SetDraft source.",
+      "evidence_status": {
+        "RED": "Unchanged production had six minimized executed counterexamples. Expanded shared owner Node RED 48, Chromium RED 17 before runtime repair.",
+        "GREEN": "Initial full owner 1235 passed; latest SetDraft snapshot full Node index suite 1718 passed, shared Chromium 160 passed; full DB test TypeScript exit 0.",
+        "mutant": "Original source variant produces 50 shared-comparison failures. Later completion RED and gap classifications are separate sibling findings."
+      },
+      "raw_sha256": "f8b284fa3bb074bf16a65e8f6e1990ef74858cd4a9556ec88351519f8ea8985a"
+    },
+    {
+      "id": "IDX-03",
+      "title": "Basic remove dead ordered slot duplicates reinsertion",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed executed production mismatch against independent source table.",
+      "pr_action": "Generalize shared outer/nested operation and comparator-cut grammar; repair version-bound writes and build path.",
+      "durable_value": "Full membership/order/count and continuation law; first/late-cut successful controls.",
+      "confirmed_defect": true,
+      "defect_kind": "production",
+      "law": "After every completed legal index write, full ordered traversal/count/exact membership refines the authored source table, including independent comparator reentry and later continuation.",
+      "authority": [
+        "Built-in index public membership/order contract",
+        "Prepared index caller currentness/isolation protocol",
+        "Independent Map row model; existing legal comparator reentry law"
+      ],
+      "histories": "Basic/BTree; outer add/update/remove/build by nested add/remove/update; first/late/reachable ordinal comparisons; full forward/reverse traversal, exact membership/count and continued writes.",
+      "production_path": "Direct native built-in writes and build receiving paths; Basic version-bound plans/retry, BTree fork/version-bound insertion/deletion; shared Chromium.",
+      "checkpoint": "After outer operation and essential remove/reinsert continuation; before/after prepared installation and subsequent use.",
+      "grammar_expresses": "Generated operation/cut crossing replaces old update-only/first-cut limitation. Current widths 2..8, not literal reconstruction of exploratory 1/2/4/8/40/70 sweep.",
+      "remaining_scope": "Finite widths/cuts; does not establish all transient comparator-time private storage reads or final unsampled mutation closure over new SetDraft source.",
+      "evidence_status": {
+        "RED": "Unchanged production had six minimized executed counterexamples. Expanded shared owner Node RED 48, Chromium RED 17 before runtime repair.",
+        "GREEN": "Initial full owner 1235 passed; latest SetDraft snapshot full Node index suite 1718 passed, shared Chromium 160 passed; full DB test TypeScript exit 0.",
+        "mutant": "Original source variant produces 50 shared-comparison failures. Later completion RED and gap classifications are separate sibling findings."
+      },
+      "raw_sha256": "4261ebb57948684741c12b8db1dd4e3909b31ca04a3c0d579b3462ce09a2b6a9"
+    },
+    {
+      "id": "IDX-04",
+      "title": "BTree remove loses surviving ordered key",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed executed production mismatch against independent source table.",
+      "pr_action": "Generalize shared outer/nested operation and comparator-cut grammar; repair version-bound writes and build path.",
+      "durable_value": "Full membership/order/count and continuation law; first/late-cut successful controls.",
+      "confirmed_defect": true,
+      "defect_kind": "production",
+      "law": "After every completed legal index write, full ordered traversal/count/exact membership refines the authored source table, including independent comparator reentry and later continuation.",
+      "authority": [
+        "Built-in index public membership/order contract",
+        "Prepared index caller currentness/isolation protocol",
+        "Independent Map row model; existing legal comparator reentry law"
+      ],
+      "histories": "Basic/BTree; outer add/update/remove/build by nested add/remove/update; first/late/reachable ordinal comparisons; full forward/reverse traversal, exact membership/count and continued writes.",
+      "production_path": "Direct native built-in writes and build receiving paths; Basic version-bound plans/retry, BTree fork/version-bound insertion/deletion; shared Chromium.",
+      "checkpoint": "After outer operation and essential remove/reinsert continuation; before/after prepared installation and subsequent use.",
+      "grammar_expresses": "Generated operation/cut crossing replaces old update-only/first-cut limitation. Current widths 2..8, not literal reconstruction of exploratory 1/2/4/8/40/70 sweep.",
+      "remaining_scope": "Finite widths/cuts; does not establish all transient comparator-time private storage reads or final unsampled mutation closure over new SetDraft source.",
+      "evidence_status": {
+        "RED": "Unchanged production had six minimized executed counterexamples. Expanded shared owner Node RED 48, Chromium RED 17 before runtime repair.",
+        "GREEN": "Initial full owner 1235 passed; latest SetDraft snapshot full Node index suite 1718 passed, shared Chromium 160 passed; full DB test TypeScript exit 0.",
+        "mutant": "Original source variant produces 50 shared-comparison failures. Later completion RED and gap classifications are separate sibling findings."
+      },
+      "raw_sha256": "76a6abe21f163a63fc365669e106203dc9db718b3ab014952b379eee6ca5f0b6"
+    },
+    {
+      "id": "IDX-05",
+      "title": "Basic build overwrites independent order contribution",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed executed production mismatch against independent source table.",
+      "pr_action": "Generalize shared outer/nested operation and comparator-cut grammar; repair version-bound writes and build path.",
+      "durable_value": "Full membership/order/count and continuation law; first/late-cut successful controls.",
+      "confirmed_defect": true,
+      "defect_kind": "production",
+      "law": "After every completed legal index write, full ordered traversal/count/exact membership refines the authored source table, including independent comparator reentry and later continuation.",
+      "authority": [
+        "Built-in index public membership/order contract",
+        "Prepared index caller currentness/isolation protocol",
+        "Independent Map row model; existing legal comparator reentry law"
+      ],
+      "histories": "Basic/BTree; outer add/update/remove/build by nested add/remove/update; first/late/reachable ordinal comparisons; full forward/reverse traversal, exact membership/count and continued writes.",
+      "production_path": "Direct native built-in writes and build receiving paths; Basic version-bound plans/retry, BTree fork/version-bound insertion/deletion; shared Chromium.",
+      "checkpoint": "After outer operation and essential remove/reinsert continuation; before/after prepared installation and subsequent use.",
+      "grammar_expresses": "Generated operation/cut crossing replaces old update-only/first-cut limitation. Current widths 2..8, not literal reconstruction of exploratory 1/2/4/8/40/70 sweep.",
+      "remaining_scope": "Finite widths/cuts; does not establish all transient comparator-time private storage reads or final unsampled mutation closure over new SetDraft source.",
+      "evidence_status": {
+        "RED": "Unchanged production had six minimized executed counterexamples. Expanded shared owner Node RED 48, Chromium RED 17 before runtime repair.",
+        "GREEN": "Initial full owner 1235 passed; latest SetDraft snapshot full Node index suite 1718 passed, shared Chromium 160 passed; full DB test TypeScript exit 0.",
+        "mutant": "Original source variant produces 50 shared-comparison failures. Later completion RED and gap classifications are separate sibling findings."
+      },
+      "raw_sha256": "e576b72aecfe2aac442644fc747e0242490e1e276e7b4ec47f8472a2d9145315"
+    },
+    {
+      "id": "IDX-06",
+      "title": "BTree build receives later-comparison add corruption",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed executed production mismatch against independent source table.",
+      "pr_action": "Generalize shared outer/nested operation and comparator-cut grammar; repair version-bound writes and build path.",
+      "durable_value": "Full membership/order/count and continuation law; first/late-cut successful controls.",
+      "confirmed_defect": true,
+      "defect_kind": "production",
+      "law": "After every completed legal index write, full ordered traversal/count/exact membership refines the authored source table, including independent comparator reentry and later continuation.",
+      "authority": [
+        "Built-in index public membership/order contract",
+        "Prepared index caller currentness/isolation protocol",
+        "Independent Map row model; existing legal comparator reentry law"
+      ],
+      "histories": "Basic/BTree; outer add/update/remove/build by nested add/remove/update; first/late/reachable ordinal comparisons; full forward/reverse traversal, exact membership/count and continued writes.",
+      "production_path": "Direct native built-in writes and build receiving paths; Basic version-bound plans/retry, BTree fork/version-bound insertion/deletion; shared Chromium.",
+      "checkpoint": "After outer operation and essential remove/reinsert continuation; before/after prepared installation and subsequent use.",
+      "grammar_expresses": "Generated operation/cut crossing replaces old update-only/first-cut limitation. Current widths 2..8, not literal reconstruction of exploratory 1/2/4/8/40/70 sweep.",
+      "remaining_scope": "Finite widths/cuts; does not establish all transient comparator-time private storage reads or final unsampled mutation closure over new SetDraft source.",
+      "evidence_status": {
+        "RED": "Unchanged production had six minimized executed counterexamples. Expanded shared owner Node RED 48, Chromium RED 17 before runtime repair.",
+        "GREEN": "Initial full owner 1235 passed; latest SetDraft snapshot full Node index suite 1718 passed, shared Chromium 160 passed; full DB test TypeScript exit 0.",
+        "mutant": "Original source variant produces 50 shared-comparison failures. Later completion RED and gap classifications are separate sibling findings."
+      },
+      "raw_sha256": "cf023ab90a259bf8a6ffba53951b7f476f7862b03250d0948d9cc891e131edb0"
+    },
+    {
+      "id": "IDX-U01",
+      "title": "Queued phantom membership outside traversal prefix",
+      "disposition": "fixed-now",
+      "technical_validity": "Initially source-only; sentinel install variant confirmed false green and repaired sensitivity.",
+      "pr_action": "Record keyCount and complete expected-population-plus-one traversal at every cut.",
+      "durable_value": "High-valued phantom calibration across queued and registration recorders.",
+      "confirmed_defect": true,
+      "defect_kind": "oracle enforcement",
+      "law": "Published retained index membership must equal the Collection table; high-valued phantom keys cannot hide beyond a prefix-only traversal.",
+      "authority": [
+        "Index exact membership/order/count contract",
+        "ORC-005 / ORC-006"
+      ],
+      "histories": "Queued application and registration histories with an installed sentinel above every generated value.",
+      "production_path": "Existing shared queued and registration recorders/checkers, not a new production policy.",
+      "checkpoint": "Every modeled callback/held/installed observation; keyCount and complete traversal with extra slot.",
+      "grammar_expresses": "Widened full traversal bound and keyCount preserve existing exact probes; bound phantom observation.",
+      "remaining_scope": "Does not claim production originally generated phantom key; separate from transient prepare-time observation.",
+      "evidence_status": {
+        "RED": "Old 120 tests accepted installed sentinel key 999999.",
+        "GREEN": "Widened shared recorders check population+one and counts; included in later full index/Chromium green.",
+        "mutant": "Same wrong-install sentinel variant: 30 law failures, 90 controls."
+      },
+      "raw_sha256": "37136b107ceb891d9fd480859817b0736f8d4056b87c2efb914fd54073166b45"
+    },
+    {
+      "id": "IDX-U02",
+      "title": "Transient preparation mutation before return",
+      "disposition": "fixed-now",
+      "technical_validity": "Originally source-only observation idea; same-path comparator-time retained reads and restore-before-return variants now permanently distinguish the gap. No production defect claimed.",
+      "pr_action": "Extend existing prepared-point storage driver/check with actual comparator-time retained snapshots and independent installed-stage expectation; preserve bounded host sensitivity evidence.",
+      "durable_value": "Transient private storage mutation cannot hide behind correct after-return snapshots.",
+      "confirmed_defect": false,
+      "law": "Retained installed handle stays on prior public table throughout private preparation, including reentrant comparator reads.",
+      "authority": [
+        "ARCHITECTURE isolated index preparation",
+        "Prepared-index public retained storage law"
+      ],
+      "histories": "Multi-write private preparation temporarily changes retained storage, later comparator reads retained handle, restore before return.",
+      "production_path": "Actual prepared built-in receiver; neighboring source/registration/facade comparator cuts do not prove all private multi-write cuts.",
+      "checkpoint": "Inside later comparator before prepare returns.",
+      "grammar_expresses": "Yes: actual per-comparison callbackReads, independently modeled installed-stage snapshots and explicit reach.",
+      "remaining_scope": "Comparator-time retained reads are covered for both built-in indexes in the final frozen owner and Chromium selection; the standalone direct proof baseline was BTree-only. No arbitrary comparator program is claimed.",
+      "evidence_status": {
+        "RED": "Source-only original after-return hole is now challenged by in-memory variants that add retained indexedKeys sentinel999999 immediately before comparator and delete it in finally after callback returns.",
+        "GREEN": "Final frozen index selection: 2743 Node and 619 Chromium checks, including both built-ins and comparator-time retained reads. The earlier standalone direct proof baseline was 12 BTree histories.",
+        "mutant": "Basic variant12/12 named-law rejections in Node and Chromium; BTree variant12/12 on each. Rejection is private group ownership and installation under the same shared model/check, not setup failure."
+      },
+      "raw_sha256": "808d5780748c117ea17f0515bd37c811a10c7f78b534f9dd6df1a4e441af34f9"
+    },
+    {
+      "id": "IDX-U03",
+      "title": "Relative work allows common native inflation",
+      "disposition": "accepted-design",
+      "technical_validity": "Correct limit of declared relative comparison; no accepted absolute complexity bound violated or elapsed-time defect established.",
+      "pr_action": "Keep law explicitly relative to native baseline; no unapproved absolute bound or defensive machinery.",
+      "durable_value": "Prevents overstating native+two iterator relation as no-scan or latency theorem.",
+      "confirmed_defect": false,
+      "law": "Preparing/installing point write is structurally bounded relative to native control, as stated by property.",
+      "authority": [
+        "prepared-point-write explicitly relative law; no approved absolute no-scan bound"
+      ],
+      "histories": "Prepared/native same point work with retained irrelevant memberships.",
+      "production_path": "Shared common write path could inflate both sides.",
+      "checkpoint": "Iterator work comparison, not elapsed time.",
+      "grammar_expresses": true,
+      "remaining_scope": "Common-inflation mutant unexecuted; no absolute scan guarantee claimed.",
+      "evidence_status": {
+        "RED": "No additional experiment executed by loss auditor; see original item and exact evidence references.",
+        "GREEN": "No new test run by this read-only audit.",
+        "mutant": "Do not infer a missing mutation kill from code inspection."
+      },
+      "raw_sha256": "1ec2360dd3ef1d16d9778d97935818db8a63c4320bc628ae0f6a5a16880f6fb8"
+    },
+    {
+      "id": "IDX-U04",
+      "title": "Stale installer wording exceeds caller protocol",
+      "disposition": "fixed-now",
+      "technical_validity": "Confirmed wording mismatch; no installer guard/new policy warranted.",
+      "pr_action": "preparedOrderLaw now states caller detects stale plan and prepares again before installation.",
+      "durable_value": "Accurate public precondition/currentness protocol.",
+      "confirmed_defect": true,
+      "defect_kind": "oracle contract wording",
+      "law": "After every completed legal index write, full ordered traversal/count/exact membership refines the authored source table, including independent comparator reentry and later continuation.",
+      "authority": [
+        "Built-in index public membership/order contract",
+        "Prepared index caller currentness/isolation protocol",
+        "Independent Map row model; existing legal comparator reentry law"
+      ],
+      "histories": "Basic/BTree; outer add/update/remove/build by nested add/remove/update; first/late/reachable ordinal comparisons; full forward/reverse traversal, exact membership/count and continued writes.",
+      "production_path": "Direct native built-in writes and build receiving paths; Basic version-bound plans/retry, BTree fork/version-bound insertion/deletion; shared Chromium.",
+      "checkpoint": "After outer operation and essential remove/reinsert continuation; before/after prepared installation and subsequent use.",
+      "grammar_expresses": "Generated operation/cut crossing replaces old update-only/first-cut limitation. Current widths 2..8, not literal reconstruction of exploratory 1/2/4/8/40/70 sweep.",
+      "remaining_scope": "Does not promise invoking stale install throws/refuses; no production installer guard added.",
+      "evidence_status": {
+        "RED": "Unchanged production had six minimized executed counterexamples. Expanded shared owner Node RED 48, Chromium RED 17 before runtime repair.",
+        "GREEN": "Initial full owner 1235 passed; latest SetDraft snapshot full Node index suite 1718 passed, shared Chromium 160 passed; full DB test TypeScript exit 0.",
+        "mutant": "Original source variant produces 50 shared-comparison failures. Later completion RED and gap classifications are separate sibling findings."
+      },
+      "raw_sha256": "65830effee9a97cdc32923ac8c107954adfcce78dfc182b01da122a5e5ddba9d"
+    },
+    {
+      "id": "IDX-U05",
+      "title": "Broad exploratory 84 mismatches",
+      "disposition": "duplicate",
+      "technical_validity": "Exploratory broad console result; no independent retained model artifact for all 84 and no 84-defect closure claim.",
+      "pr_action": "Map minimized shared mechanisms to IDX-01..06; preserve sweep breadth limit and candidate invalid-operand case.",
+      "durable_value": "Motivates wider operation/cut testing without inflating confirmed finding count.",
+      "confirmed_defect": false,
+      "law": "After every completed legal index write, full ordered traversal/count/exact membership refines the authored source table, including independent comparator reentry and later continuation.",
+      "authority": [
+        "Built-in index public membership/order contract",
+        "Prepared index caller currentness/isolation protocol",
+        "Independent Map row model; existing legal comparator reentry law"
+      ],
+      "histories": "Basic/BTree; outer add/update/remove/build by nested add/remove/update; first/late/reachable ordinal comparisons; full forward/reverse traversal, exact membership/count and continued writes.",
+      "production_path": "Direct native built-in writes and build receiving paths; Basic version-bound plans/retry, BTree fork/version-bound insertion/deletion; shared Chromium.",
+      "checkpoint": "After outer operation and essential remove/reinsert continuation; before/after prepared installation and subsequent use.",
+      "grammar_expresses": "Generated operation/cut crossing replaces old update-only/first-cut limitation. Current widths 2..8, not literal reconstruction of exploratory 1/2/4/8/40/70 sweep.",
+      "remaining_scope": "Finite widths/cuts; does not establish all transient comparator-time private storage reads or final unsampled mutation closure over new SetDraft source.",
+      "evidence_status": {
+        "RED": "No additional experiment executed by loss auditor; see original item and exact evidence references.",
+        "GREEN": "No new test run by this read-only audit.",
+        "mutant": "Do not infer a missing mutation kill from code inspection.",
+        "scope_note": "Unique duplicate experiment is retained; canonical repair/evidence is not silently attributed to this distinct experiment."
+      },
+      "raw_sha256": "3968b5886ba4a7a58e892407c7975dbdad8f2cb9c04a51d8c423cfe11b148666"
+    }
+  ],
+  "reviewer_assessments": [
+    {
+      "reviewer": "index-draft",
+      "accuracy": "High: six minimized executed order/membership defects with successful nearby controls; separates production failure from recorder holes and exploratory breadth.",
+      "depth": "Very high: later comparator position, exact bucket versus traversal disagreement, remove/reinsert continuation, and build receiving path. Later completion gaps show finite review was not exhaustive.",
+      "signal_to_noise": "High. Broad 84-console outcome is explicitly not independent closure evidence. Source-only suggestions were labeled.",
+      "prioritization": "Strong: six P2 product defects first, recorder/currentness/work observations separate.",
+      "proposed_fixes": "Strong shared outer-operation × nested-operation × comparator-cut grammar and independent Map comparison; no unnecessary stale-installer guard. Versioning/fork retry pays for reentry semantics.",
+      "distinctions": "Explicit product, enforcement, wording and relative-work limits.",
+      "hire_recommendation": "Strong hire",
+      "basis": [
+        "IDX-01..06 exact traces",
+        "IDX-U01 later sentinel false-green confirmation",
+        "IDX-U04 protocol wording repair"
+      ]
+    },
+    {
+      "reviewer": "facade-failure",
+      "accuracy": "High: retained-index wrong-driver survivor was proved without calling it a current production defect. U01 later found FAC-02 and U02 became permanent cause enforcement.",
+      "depth": "High: crash status/health, retained handles, acceptance/application, sibling group and next-use identity cuts.",
+      "signal_to_noise": "High: unexecuted cleanup/longer history ideas kept conditional; prefix checker caveat correctly states no current contractual escape.",
+      "prioritization": "Strong: executed test-integrity gap separated from exploratory suggestions.",
+      "proposed_fixes": "Focused retained-handle observations, real throw-kind reach and fresh bucket lifetime witnesses; runtime repair reuses existing failed-write state.",
+      "distinctions": "No claim scratch storage corruption is a source defect; throwing unknown values separate presence from identity.",
+      "hire_recommendation": "Strong hire",
+      "basis": [
+        "F-FACADE-01 actual wrong-driver survival/rejection",
+        "FAC-02 promoted from U01",
+        "U02 non-Error calibration and healthy undefined control"
+      ]
+    },
+    {
+      "reviewer": "raw-truncate",
+      "accuracy": "High: exact two restoration omissions survive old tests while independent diagnostic rejects; public documentation contradiction is concrete.",
+      "depth": "High: row/Collection metadata boundaries, tagged null/absence, omitted-row replacement and callback observations; expansion exposed RAW-T03.",
+      "signal_to_noise": "High: remaining event/virtual payload and stale callback ideas did not become unsupported portfolio claims.",
+      "prioritization": "Strong: two confirmed P2 findings before unexecuted marginal histories.",
+      "proposed_fixes": "Independent metadata tables and callback cuts are small and general; no duplicate lifecycle oracle. Full/virtual ordinary-source payload receiving observations now have bounded calibration and variant evidence.",
+      "distinctions": "Enforcement mutant versus production before-image bug versus API comment contradiction remain separate.",
+      "hire_recommendation": "Strong hire",
+      "basis": [
+        "RAW-T01 exact metadata mutants",
+        "RAW-T02 public comments",
+        "RAW-T03 discovery under strengthened owner"
+      ]
+    },
+    {
+      "reviewer": "publication-receipt",
+      "accuracy": "High with appropriate original policy qualification: reproduced stale suffix did not alone settle raw iteration law; follow-ups established PUB02/PUB03 under explicit observer laws.",
+      "depth": "Very high: equal restart, granular consumer, multiple keys, rollback, actual downstream receiving reconciliation; rejects tempting whole-batch suppression fix.",
+      "signal_to_noise": "Good: several suggestions remain unexecuted and were labeled. PUB-04 downstream hypothesis was concretely refuted rather than turned into defensive production machinery.",
+      "prioritization": "Strong after explicit-law follow-ups; original ambiguous direct policy was not overpromoted.",
+      "proposed_fixes": "Per-key synchronous frame suppression and run fence preserve unrelated deliveries; shared observer/downstream model appropriate. Preparation/window suggestions remain separate from row-delivery repair.",
+      "distinctions": "Clear separation among direct callback policy ambiguity, observer fresh-start defect, convergence defect and raw previousValue relation.",
+      "hire_recommendation": "Strong hire",
+      "basis": [
+        "PUB02/PUB03 RED on both hosts",
+        "whole-batch suppression mutant rejection",
+        "PUB-04 real D2 receiving result"
+      ]
+    },
+    {
+      "reviewer": "progress-model",
+      "accuracy": "High for three executed branch bypasses; parent independently confirmed. U04 uncertainty was avoidable because architecture explicitly states joined accepted-write obligation.",
+      "depth": "High: real queue feedback, wrong callback with unchanged final state, neighboring positive control, independent phases preserving cleanup/coalescence freedom.",
+      "signal_to_noise": "Good, below other four: several useful diagnostics do not prove product defects; D2-only survivor is local and held-source timing remains open.",
+      "prioritization": "Strong on enforcement findings; controls and unconfirmed timing/cleanup concerns are separate.",
+      "proposed_fixes": "One shared callback judgment is preferable to per-branch pinned assertions. Directed browser witness fixes a specific receiving premise.",
+      "distinctions": "Correctly separates checker corruption from production bug and local survivor from portfolio omission.",
+      "hire_recommendation": "Provisional hire; parent should independently assess reviewer quality",
+      "basis": [
+        "FPM-001..003 parent-confirmed survivors",
+        "22 same-trace original/repaired calibration results",
+        "FPM-U04 avoidable authority question"
+      ],
+      "assessment_independence": "Self-assessment: this loss auditor authored the progress review and group D repair. Parent independently validated technical findings; this is not independent hiring validation."
+    }
+  ],
+  "status": "Integration verification and exact framework cases remain open; these item counts do not establish pull-request readiness."
+}

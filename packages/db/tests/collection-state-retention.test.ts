@@ -68,13 +68,11 @@ it(`starts a new sync run without retained publication state`, async () => {
     collection._state.pendingSyncedTransactions.at(-1)!.committed = true
     collection._state.capturePreSyncVisibleState()
     expect(collection._state.preSyncVisibleState.size).toBe(1)
-    expect(collection._state.recentlySyncedKeys).toEqual(new Set([1]))
 
     const cleanup = collection.cleanup()
     const retainedAfterCleanup = {
       visibleRows: collection._state.preSyncVisibleState.size,
       virtualRows: collection._state.preSyncVirtualState.size,
-      recentKeys: collection._state.recentlySyncedKeys.size,
     }
     await cleanup
 
@@ -85,7 +83,7 @@ it(`starts a new sync run without retained publication state`, async () => {
     expect(sync.commit()).toBe(true)
 
     expect({ retainedAfterCleanup, events }).toEqual({
-      retainedAfterCleanup: { visibleRows: 0, virtualRows: 0, recentKeys: 0 },
+      retainedAfterCleanup: { visibleRows: 0, virtualRows: 0 },
       events: [{ type: `insert`, key: 1 }],
     })
   } finally {
@@ -116,7 +114,6 @@ it(`keeps a restarted sync run's publication state after the old listener return
       cleanup = collection.cleanup()
       collection.startSyncImmediate()
       collection._state.preSyncVisibleState.set(2, { id: 2, value: 2 })
-      collection._state.recentlySyncedKeys.add(2)
     },
     { includeInitialState: false },
   )
@@ -130,7 +127,9 @@ it(`keeps a restarted sync run's publication state after the old listener return
     expect(collection._state.preSyncVisibleState).toEqual(
       new Map([[2, { id: 2, value: 2 }]]),
     )
-    expect(collection._state.recentlySyncedKeys).toEqual(new Set([2]))
+    expect(new Set(collection._state.preSyncVisibleState.keys())).toEqual(
+      new Set([2]),
+    )
     expect(collection._state.hasReceivedFirstCommit).toBe(false)
 
     sync.begin()
@@ -140,7 +139,6 @@ it(`keeps a restarted sync run's publication state after the old listener return
     expect(collection._state.preSyncVirtualState.size).toBe(0)
     expect(collection._state.hasReceivedFirstCommit).toBe(true)
     await Promise.resolve()
-    expect(collection._state.recentlySyncedKeys.size).toBe(0)
     await cleanup
   } finally {
     subscription.unsubscribe()
@@ -148,7 +146,7 @@ it(`keeps a restarted sync run's publication state after the old listener return
   }
 })
 
-it(`does not let an old publication microtask clear restarted sync state`, async () => {
+it(`keeps restarted before-images across a retired publication turn`, async () => {
   let sync!: SyncActions
   const collection = createCollection<RetainedRow, number>({
     getKey: (row) => row.id,
@@ -174,11 +172,15 @@ it(`does not let an old publication microtask clear restarted sync state`, async
     // Stand in for an accepted transaction held behind a mutation.
     collection._state.pendingSyncedTransactions.at(-1)!.committed = true
     collection._state.capturePreSyncVisibleState()
-    expect(collection._state.recentlySyncedKeys).toEqual(new Set([2]))
+    expect(new Set(collection._state.preSyncVisibleState.keys())).toEqual(
+      new Set([2]),
+    )
 
     await Promise.resolve()
 
-    expect(collection._state.recentlySyncedKeys).toEqual(new Set([2]))
+    expect(new Set(collection._state.preSyncVisibleState.keys())).toEqual(
+      new Set([2]),
+    )
 
     collection._state.pendingSyncedTransactions.at(-1)!.committed = false
     expect(sync.commit()).toBe(true)
@@ -186,7 +188,6 @@ it(`does not let an old publication microtask clear restarted sync state`, async
     await Promise.resolve()
     expect(collection._state.preSyncVisibleState.size).toBe(0)
     expect(collection._state.preSyncVirtualState.size).toBe(0)
-    expect(collection._state.recentlySyncedKeys.size).toBe(0)
     await cleanup
   } finally {
     await collection.cleanup()

@@ -19,10 +19,19 @@ import type { Observation } from '../oracle-property.js'
  * When a standalone child-only result needs a terminally failed facade, it
  * reports the original cause and publishes nothing. It leaves independent
  * facade deltas pending for later publication. See Coherent publication.
+ * Once an independent result publishes that failed bucket's last route
+ * departure, its next active interval also receives a fresh facade. The old
+ * crashed Collection keeps its own lifetime; its stale rows cannot return
+ * through a new route.
  */
 export const failedFacadeRetirementCases = [
   'an empty facade gets a fresh identity after retirement beside a failure',
   'an empty facade keeps its identity when its route returns before retirement',
+  'a failed facade gets a fresh active interval after separate retirement',
+  'a failed facade gets a fresh active interval after a healthy route returns privately',
+  'a failed facade keeps its active interval when its route returns privately',
+  'a grouped failure gives its failed facade a fresh active interval after separate retirement',
+  'a grouped failure keeps its failed facade active when its route returns privately',
 ] as const
 
 type History = {
@@ -47,6 +56,41 @@ const rejectedRetirement =
   'retiring both nested routes reports the facade failure'
 const publishedRetirement = 'the healthy empty facade has no published route'
 const reactivatedRoute = 'the healthy empty route returns'
+const reactivatedFailedRoute =
+  'the failed route returns after its retirement published'
+const privatelyReactivatedFailedRoute =
+  'the failed route returns before its retirement publishes'
+const groupedPeerRetires = 'the grouped failure peer retracts its private row'
+
+function groupedFailure({ scenario }: History) {
+  return (
+    scenario === failedFacadeRetirementCases[5] ||
+    scenario === failedFacadeRetirementCases[6]
+  )
+}
+
+function failedRouteReturnsPrivately({ scenario }: History) {
+  return (
+    scenario === failedFacadeRetirementCases[4] ||
+    scenario === failedFacadeRetirementCases[6]
+  )
+}
+
+function publishesRetirementBeforeHealthyReturn({ scenario }: History) {
+  return (
+    scenario === failedFacadeRetirementCases[0] ||
+    scenario === failedFacadeRetirementCases[2] ||
+    scenario === failedFacadeRetirementCases[5]
+  )
+}
+
+function reactivatesFailedFacade({ scenario }: History) {
+  return (
+    scenario === failedFacadeRetirementCases[2] ||
+    scenario === failedFacadeRetirementCases[3] ||
+    scenario === failedFacadeRetirementCases[5]
+  )
+}
 
 function input({ keyOffset, value }: History) {
   const root: SourceRow = { id: keyOffset + 1, parent: 0, kind: 'root', value }
@@ -65,7 +109,8 @@ function input({ keyOffset, value }: History) {
     kind: 'leaf',
     value,
   }
-  return { root, first, healthy, later, leaf }
+  const peerLeaf: SourceRow = { ...leaf, id: keyOffset + 6, parent: healthy.id }
+  return { root, first, healthy, later, leaf, peerLeaf }
 }
 
 // The first transaction removes the sole leaf of the failed facade. The
@@ -76,9 +121,8 @@ function input({ keyOffset, value }: History) {
 export function modelFailedFacadeRetirement(
   history: History,
 ): Array<Observation> {
-  const { root, first, healthy, later, leaf } = input(history)
-  const publishesRetirement =
-    history.scenario === failedFacadeRetirementCases[0]
+  const { root, first, healthy, later, leaf, peerLeaf } = input(history)
+  const publishesRetirement = publishesRetirementBeforeHealthyReturn(history)
   const priorOuter = [first.id, healthy.id]
   const unchanged = {
     rootStatus: 'ready',
@@ -89,12 +133,20 @@ export function modelFailedFacadeRetirement(
     healthyBase: [],
     otherEvents: 0,
   }
-  const failure = (sourceIds: Array<number>) => ({
+  const failure = (
+    sourceIds: Array<number>,
+    sourceCommit = 'original cause',
+  ) => ({
     ...unchanged,
-    sourceCommit: 'original cause',
+    sourceCommit,
     sourceIds,
     outerIds: priorOuter,
     healthyFacade: 'retained',
+    failedRouteFacade: {
+      identity: 'retained',
+      status: 'crashed',
+      rows: [{ id: leaf.id, value: leaf.value }],
+    },
     outerEvents: [],
   })
   const published = (
@@ -102,27 +154,66 @@ export function modelFailedFacadeRetirement(
     outerIds: Array<number>,
     healthyFacade: 'absent' | 'fresh' | 'retained',
     changes: Array<Change>,
-  ) => ({
-    checkpoint,
-    value: {
-      ...unchanged,
-      sourceCommit: 'fulfilled',
-      sourceIds: [root.id, ...outerIds],
-      outerIds,
-      healthyFacade,
-      outerEvents: [{ changes, outerIds, healthyFacade }],
-    },
-  })
+    failedIdentity: 'fresh' | 'retained' = 'fresh',
+  ) => {
+    // A newly active bucket has the source's current empty relation, not the
+    // rejected leaf that only an external holder's old crashed facade retains.
+    const failedRouteFacade = outerIds.includes(first.id)
+      ? {
+          identity: failedIdentity,
+          status: failedIdentity === 'fresh' ? 'ready' : 'crashed',
+          rows:
+            failedIdentity === 'fresh'
+              ? []
+              : [{ id: leaf.id, value: leaf.value }],
+        }
+      : null
+    return {
+      checkpoint,
+      value: {
+        ...unchanged,
+        sourceCommit: 'fulfilled',
+        sourceIds: [root.id, ...outerIds],
+        outerIds,
+        healthyFacade,
+        failedRouteFacade,
+        outerEvents: [{ changes, outerIds, healthyFacade, failedRouteFacade }],
+      },
+    }
+  }
   const nextOuter = publishesRetirement ? [healthy.id, later.id] : [healthy.id]
-  return [
+  const prefix = [
     {
       checkpoint: failedLeaf,
-      value: failure([root.id, ...priorOuter]),
+      value: failure([
+        root.id,
+        ...priorOuter,
+        ...(groupedFailure(history) ? [peerLeaf.id] : []),
+      ]),
     },
-    {
-      checkpoint: rejectedRetirement,
-      value: failure([root.id]),
-    },
+    ...(groupedFailure(history)
+      ? [
+          {
+            checkpoint: groupedPeerRetires,
+            value: failure([root.id, ...priorOuter], 'fulfilled'),
+          },
+        ]
+      : []),
+    { checkpoint: rejectedRetirement, value: failure([root.id]) },
+  ]
+  if (failedRouteReturnsPrivately(history))
+    return [
+      ...prefix,
+      published(
+        privatelyReactivatedFailedRoute,
+        [first.id],
+        'absent',
+        [['delete', healthy.id]],
+        'retained',
+      ),
+    ]
+  return [
+    ...prefix,
     ...(publishesRetirement
       ? [
           published(publishedRetirement, [later.id], 'absent', [
@@ -138,6 +229,16 @@ export function modelFailedFacadeRetirement(
       publishesRetirement ? 'fresh' : 'retained',
       [publishesRetirement ? ['insert', healthy.id] : ['delete', first.id]],
     ),
+    ...(reactivatesFailedFacade(history)
+      ? [
+          published(
+            reactivatedFailedRoute,
+            [first.id, ...nextOuter],
+            publishesRetirement ? 'fresh' : 'retained',
+            [['insert', first.id]],
+          ),
+        ]
+      : []),
   ]
 }
 
@@ -147,7 +248,7 @@ export function reachedFailedFacadeRetirement(
   history: History,
   trace: ReadonlyArray<Observation>,
 ) {
-  const { root, first, healthy, later } = input(history)
+  const { root, first, healthy, later, peerLeaf } = input(history)
   const read = (checkpoint: string) =>
     trace.find((entry) => entry.checkpoint === checkpoint)?.value as
       | {
@@ -160,11 +261,28 @@ export function reachedFailedFacadeRetirement(
   const retire = read(rejectedRetirement)
   const published = read(publishedRetirement)
   const reactivated = read(reactivatedRoute)
-  const publishesRetirement =
-    history.scenario === failedFacadeRetirementCases[0]
+  const failedReturns = read(reactivatedFailedRoute)
+  const publishesRetirement = publishesRetirementBeforeHealthyReturn(history)
+  const reachedGroup =
+    !groupedFailure(history) ||
+    (failure?.sourceIds.includes(peerLeaf.id) &&
+      read(groupedPeerRetires)?.sourceIds.length === 3)
+  if (failedRouteReturnsPrivately(history)) {
+    const returned = read(privatelyReactivatedFailedRoute)
+    return (
+      reachedGroup &&
+      failure?.failedRemovalAttempts === 1 &&
+      retire?.sourceIds.length === 1 &&
+      returned?.sourceIds.includes(first.id) &&
+      !returned.sourceIds.includes(healthy.id) &&
+      returned.outerIds.includes(first.id) &&
+      !returned.outerIds.includes(healthy.id)
+    )
+  }
   return (
+    reachedGroup &&
     failure?.failedRemovalAttempts === 1 &&
-    failure.sourceIds.length === 3 &&
+    failure.sourceIds.length === (groupedFailure(history) ? 4 : 3) &&
     failure.sourceIds.includes(first.id) &&
     failure.sourceIds.includes(healthy.id) &&
     retire?.sourceIds.length === 1 &&
@@ -174,7 +292,11 @@ export function reachedFailedFacadeRetirement(
         !published.outerIds.includes(healthy.id)
       : published === undefined) &&
     reactivated?.sourceIds.includes(healthy.id) &&
-    reactivated.outerIds.includes(healthy.id)
+    reactivated.outerIds.includes(healthy.id) &&
+    (!reactivatesFailedFacade(history) ||
+      (!reactivated.outerIds.includes(first.id) &&
+        failedReturns?.sourceIds.includes(first.id) &&
+        failedReturns.outerIds.includes(first.id)))
   )
 }
 
@@ -185,7 +307,14 @@ export async function driveFailedFacadeRetirement(
   history: History,
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
-  const { root: rootRow, first, healthy, later, leaf } = input(history)
+  const {
+    root: rootRow,
+    first,
+    healthy,
+    later,
+    leaf,
+    peerLeaf,
+  } = input(history)
   let writer!: Parameters<SyncConfig<SourceRow, number>['sync']>[0]
   const source = createCollection<SourceRow, number>({
     getKey: ({ id }) => id,
@@ -257,6 +386,7 @@ export async function driveFailedFacadeRetirement(
     const readOuter = () => {
       const current = currentOuter()
       const facade = current?.get(healthy.id)?.nested
+      const failedRoute = current?.get(first.id)?.nested
       return {
         outerIds: current?.toArray.map(({ id }) => id).sort((a, b) => a - b),
         healthyFacade:
@@ -265,6 +395,16 @@ export async function driveFailedFacadeRetirement(
             : facade === retained
               ? 'retained'
               : 'fresh',
+        failedRouteFacade: failedRoute
+          ? {
+              identity: failedRoute === failed ? 'retained' : 'fresh',
+              status: failedRoute.status,
+              rows: [...failedRoute.base.values()].map(({ id, value }) => ({
+                id,
+                value,
+              })),
+            }
+          : null,
       }
     }
     const outerEvents: Array<
@@ -325,15 +465,32 @@ export async function driveFailedFacadeRetirement(
       otherEvents = 0
     }
 
-    await record(failedLeaf, { type: 'delete', key: leaf.id })
+    await record(
+      failedLeaf,
+      ...(groupedFailure(history)
+        ? [{ type: 'insert' as const, value: peerLeaf }]
+        : []),
+      { type: 'delete', key: leaf.id },
+    )
+    if (groupedFailure(history))
+      await record(groupedPeerRetires, { type: 'delete', key: peerLeaf.id })
     await record(
       rejectedRetirement,
       { type: 'delete', key: first.id },
       { type: 'delete', key: healthy.id },
     )
-    if (history.scenario === failedFacadeRetirementCases[0])
+    if (failedRouteReturnsPrivately(history)) {
+      await record(privatelyReactivatedFailedRoute, {
+        type: 'insert',
+        value: first,
+      })
+      return
+    }
+    if (publishesRetirementBeforeHealthyReturn(history))
       await record(publishedRetirement, { type: 'insert', value: later })
     await record(reactivatedRoute, { type: 'insert', value: healthy })
+    if (reactivatesFailedFacade(history))
+      await record(reactivatedFailedRoute, { type: 'insert', value: first })
   }, [
     () => {
       for (const subscription of subscriptions) subscription.unsubscribe()

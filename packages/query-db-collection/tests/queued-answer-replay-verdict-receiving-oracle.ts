@@ -30,22 +30,46 @@ export const replayVerdictState = (
 ) =>
   `a new demand fails after a retained replay failure with a ${priorSibling} sibling replay`
 
+const replayVerdictDirections = ['left', 'right'] as const
+const directedReplayVerdictState = (
+  history: Pick<ReplayVerdictHistory, 'priorSibling' | 'firstFailure'>,
+) =>
+  `${replayVerdictState(history.priorSibling)} (${history.firstFailure} fails first)`
+const replayVerdictCells = replayVerdictCases.flatMap((priorSibling) =>
+  replayVerdictDirections.map((firstFailure) => ({
+    priorSibling,
+    firstFailure,
+  })),
+)
+
 export const replayVerdictHistories = {
   arbitrary: fc.record({
     priorSibling: fc.constantFrom(...replayVerdictCases),
-    firstFailure: fc.constantFrom('left' as const, 'right' as const),
+    firstFailure: fc.constantFrom(...replayVerdictDirections),
     shift: fc.integer({ min: 0, max: 20 }),
     rank: fc.integer({ min: 1, max: 20 }),
   }),
   fixedSeeds: [20261124],
   runs: 8,
-  states: replayVerdictCases.map(replayVerdictState),
-  constructed: replayVerdictCases.map((priorSibling) => ({
-    name: replayVerdictState(priorSibling),
-    enters: [replayVerdictState(priorSibling)],
+  states: [
+    ...replayVerdictCases.map(replayVerdictState),
+    ...replayVerdictCells.map(directedReplayVerdictState),
+  ],
+  // Alias order is a receiving-path dimension: the failed and fresh aliases
+  // exchange roles. Both hosts construct every cell with random keys/ranks.
+  constructed: replayVerdictCells.map(({ priorSibling, firstFailure }) => ({
+    name:
+      firstFailure === 'left'
+        ? replayVerdictState(priorSibling)
+        : `${replayVerdictState(priorSibling)} (right fails first)`,
+    enters: [
+      replayVerdictState(priorSibling),
+      directedReplayVerdictState({ priorSibling, firstFailure }),
+    ],
     build: (base: ReplayVerdictHistory): ReplayVerdictHistory => ({
       ...base,
       priorSibling,
+      firstFailure,
     }),
   })),
 }
@@ -82,6 +106,7 @@ export function reachedReplayVerdict(
   )?.value as
     | {
         priorFailed: boolean
+        failedAlias: 'left' | 'right' | undefined
         siblingHeld: boolean
         siblingAcquired: boolean
         siblingReplayVerdict: ReceiptVerdict | 'missing'
@@ -93,6 +118,7 @@ export function reachedReplayVerdict(
       }
     | undefined
   return cut?.priorFailed &&
+    cut.failedAlias === history.firstFailure &&
     cut.siblingHeld === (history.priorSibling === 'held') &&
     cut.siblingAcquired &&
     cut.siblingReplayVerdict ===
@@ -102,7 +128,10 @@ export function reachedReplayVerdict(
     cut.paused &&
     cut.acceptedRootHeld &&
     cut.windowPending
-    ? [replayVerdictState(history.priorSibling)]
+    ? [
+        replayVerdictState(history.priorSibling),
+        directedReplayVerdictState(history),
+      ]
     : []
 }
 

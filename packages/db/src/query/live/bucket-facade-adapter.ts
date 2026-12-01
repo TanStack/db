@@ -57,6 +57,7 @@ type QueuedFacadeWrite = {
   edgeId: string
   bucketKey: string
   failure?: { error: unknown }
+  retirementPending?: boolean
 }
 
 type FacadeSnapshot = {
@@ -188,7 +189,10 @@ export class BucketFacadeAdapter {
   }
 
   /** A terminal failure must not carry the failed bucket into another flush. */
-  private discardPendingFacade({ edgeId, bucketKey }: QueuedFacadeWrite): void {
+  private discardPendingFacade(write: QueuedFacadeWrite): void {
+    const { edgeId, bucketKey } = write
+    const activity = this.pending.activity.get(edgeId)?.get(bucketKey)
+    if (activity !== undefined) write.retirementPending = activity < 0
     for (const changes of [this.pending.rows, this.pending.activity]) {
       const buckets = changes.get(edgeId)
       if (!buckets) continue
@@ -617,7 +621,6 @@ export class BucketFacadeAdapter {
           const publication = atomic
             ? undefined
             : entry.collection._sync.createPublicationIdentity({
-                layoutChanged: false,
                 // A standalone facade's comparator reads its internal order
                 // keys. Use ordinary sync application for immediate writes
                 // that still have no indexes when core applies them.
@@ -727,6 +730,20 @@ export class BucketFacadeAdapter {
       publish: () => {
         if (closed) return
         closed = true
+        // Failed row writes cannot apply, but their route departure can join
+        // the next independent publication. A private return keeps the interval.
+        for (const write of this.queuedFacadeWrites) {
+          if (!write.retirementPending) continue
+          write.retirementPending = false
+          const { edgeId, bucketKey, entry } = write
+          if (
+            (pending.activity.get(edgeId)?.get(bucketKey) ?? 0) > 0 ||
+            this.entries.get(edgeId)?.get(bucketKey) !== entry
+          )
+            continue
+          this.activeBuckets.get(edgeId)!.delete(bucketKey)
+          this.retireEntry(edgeId, bucketKey)
+        }
         // Once installed, finish readiness and delivery even if a peer throws.
         try {
           runAllCallbacks([
@@ -931,7 +948,12 @@ export class BucketFacadeAdapter {
     // the projected synced rows include that retraction even while a
     // persisting transaction holds it. A row left there is a contradictory
     // graph signal.
-    if (!entry.collection._state.acceptedSyncedEntries().next().done) {
+    // A crashed facade can retain the row whose retraction failed. Its next
+    // public interval must still retire rather than reuse that stale Collection.
+    if (
+      entry.collection.status !== `crashed` &&
+      !entry.collection._state.acceptedSyncedEntries().next().done
+    ) {
       throw new Error(
         devBuild() && process.env.NODE_ENV !== `production`
           ? `Bucket facade retired with rows the graph did not retract`

@@ -806,10 +806,12 @@ async function expectCanceledReceiptReleasesOnlyItsSuppression() {
     write({ type: `update`, value: { id: `second`, projectId: `new` } })
     expect(source._state.pendingSyncedTransactions).toHaveLength(2)
 
-    // Only the accepted transaction publishes in a drain, so only its key is
-    // suppressed; the open one holds no suppression to release.
+    // Only the accepted transaction publishes in a drain, so only its key
+    // has a captured before-image; the open one owns no published before-image.
     source._state.capturePreSyncVisibleState()
-    expect(source._state.recentlySyncedKeys).toEqual(new Set([`first`]))
+    expect(new Set(source._state.preSyncVisibleState.keys())).toEqual(
+      new Set([`first`]),
+    )
 
     // Only the open last transaction can be canceled.
     expect(() =>
@@ -819,7 +821,9 @@ async function expectCanceledReceiptReleasesOnlyItsSuppression() {
     controller.abort()
     const canceled = commit(controller.signal)
     expect(source._state.pendingSyncedTransactions).toHaveLength(1)
-    expect(source._state.recentlySyncedKeys).toEqual(new Set([`first`]))
+    expect(new Set(source._state.preSyncVisibleState.keys())).toEqual(
+      new Set([`first`]),
+    )
     expect(source._state.preSyncVisibleState.has(`second`)).toBe(false)
     expect(source._state.preSyncVisibleState.has(`first`)).toBe(true)
     await expect(canceled).rejects.toMatchObject({ name: `AbortError` })

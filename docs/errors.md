@@ -2669,3 +2669,13 @@ Development builds show this message, with `${...}` replaced by values:
 ```text
 Live query Collection crashed
 ```
+
+<a id="error-265"></a>
+
+## Error 265: `indexes/base-index.ts`
+
+Development builds show this message, with `${...}` replaced by values:
+
+```text
+Index old value for key ${key} does not match its current membership
+```

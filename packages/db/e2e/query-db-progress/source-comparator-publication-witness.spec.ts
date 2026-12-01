@@ -7,7 +7,7 @@ import {
   modelSourceComparatorPublication,
   reachedSourceComparatorPublication,
   sourceComparatorArbitrary,
-  sourceComparatorCases,
+  sourceComparatorConstructions,
 } from '../../tests/index-source-comparator-publication-oracle.js'
 import type { SourceComparatorHistory } from '../../tests/index-source-comparator-publication-oracle.js'
 import type { Observation } from '../../tests/oracle-config.js'
@@ -38,13 +38,14 @@ const script = build({
   define: { 'process.env.NODE_ENV': JSON.stringify('test') },
 }).then(({ outputFiles }) => outputFiles[0]!.text)
 
-for (const [index, scenario] of sourceComparatorCases.entries()) {
-  test(scenario.name, async ({ page }) => {
+for (const [index, construction] of sourceComparatorConstructions.entries()) {
+  const { name, scenario, metadataMode } = construction
+  test(name, async ({ page }) => {
     const [base] = fc.sample(sourceComparatorArbitrary, {
       seed: 20261130 + index,
       numRuns: 1,
     })
-    const history = { ...base!, scenario }
+    const history = { ...base!, scenario, metadataMode }
     await page.addScriptTag({ content: await script })
     const trace = await page.evaluate(async (input) => {
       const host = globalThis as typeof globalThis & {
@@ -58,9 +59,7 @@ for (const [index, scenario] of sourceComparatorCases.entries()) {
       body: JSON.stringify({ history, trace }),
       contentType: 'application/json',
     })
-    expect(reachedSourceComparatorPublication(history, trace)).toContain(
-      scenario.name,
-    )
+    expect(reachedSourceComparatorPublication(history, trace)).toContain(name)
     const verdict = checkSourceComparatorPublication(
       history,
       trace,

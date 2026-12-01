@@ -296,7 +296,9 @@ export class CollectionSubscription
 
     // Create a filtered callback if where clause is provided
     this.filteredCallback = options.whereExpression
-      ? createFilteredCallback(this.callback, options)
+      ? createFilteredCallback(this.callback, options, (key) =>
+          this.publishedRows.get(key),
+        )
       : (changes) => {
           this.callback(changes)
           return true

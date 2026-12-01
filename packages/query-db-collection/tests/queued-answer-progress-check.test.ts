@@ -39,3 +39,28 @@ it('accepts either callback order for an installed root and facade result', asyn
     expect(check(history, reordered, expected)).toEqual({ kind: 'pass' })
   }
 })
+
+it('accepts an empty cleanup callback before complete restart publication', async () => {
+  const construction = histories.constructed.find(
+    ({ name }) =>
+      name === 'a waiting window rejects when cleanup retires paused work',
+  )!
+  const [base] = fc.sample(histories.arbitrary, { seed: 20261130, numRuns: 1 })
+  const history = construction.build(base!)
+  const trace: Array<Observation> = []
+  await nodeQueuedAnswerReceiver()(history, (checkpoint, value) => {
+    trace.push({ checkpoint, value })
+  })
+  const withEmptyCallbacks = trace.flatMap((entry) =>
+    entry.checkpoint === 'live cleanup starts'
+      ? [
+          entry,
+          { checkpoint: 'live-callback', value: { live: [] } },
+          { checkpoint: 'downstream-callback', value: { downstream: [] } },
+        ]
+      : [entry],
+  )
+  expect(check(history, withEmptyCallbacks, model(history))).toEqual({
+    kind: 'pass',
+  })
+})

@@ -1046,7 +1046,7 @@ describe(`named oracle replay manifest`, () => {
     // Generated matrix and index histories replay a seed and path. Fixed
     // index-update histories replay their enumerated cases.
     const seeded = direct.filter(({ status }) => status === `assertion`)
-    expect(seeded).toHaveLength(27)
+    expect(seeded).toHaveLength(36)
     for (const property of [
       `index-update.queued-application`,
       `index-update.reentrant-registration`,
@@ -1055,6 +1055,15 @@ describe(`named oracle replay manifest`, () => {
       `index-update.prepared-point-write`,
       `index-update.prepared-order-branch`,
       `index-update.prepared-comparator`,
+      `index-update.range-admission`,
+      `index-update.ordered-reads`,
+      `index-update.exclusive-read-reentry`,
+      `index-update.boundary-diagnostics`,
+      `index-update.range-read-reentry`,
+      `index-update.prefix-read-reentry`,
+      `index-update.set-draft`,
+      `index-update.old-membership`,
+      `index-update.absent-update-coherence`,
     ])
       expect(seeded).toContainEqual(expect.objectContaining({ property }))
     for (const entry of direct) {
@@ -1076,6 +1085,12 @@ describe(`named oracle replay manifest`, () => {
       `includes-collection.accepted-application-window`,
       `includes-collection.facade-queue-publication`,
       `bucket-facade.held-activity-retirement`,
+      `bucket-facade.publication-lifecycle`,
+      `bucket-facade.standalone-crash-cuts`,
+      `bucket-facade.failed-active-intervals`,
+      `live-query-observer.collection-optimistic-reentry`,
+      `live-query-observer.collection-layout-reentry`,
+      `live-query-observer.collection-cleanup-reentry`,
       `ordered-source-loader.synchronous-truncate`,
       `ordered-source-loader.held-widening`,
       `replay.active-window-verdict`,

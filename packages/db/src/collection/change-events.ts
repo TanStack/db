@@ -266,13 +266,23 @@ export function createFilteredCallback<
 >(
   originalCallback: (changes: Array<ChangeMessage<T>>) => void,
   options: SubscribeChangesOptions<T, TKey>,
+  // A nested publication may supersede an undelivered transition. Classify
+  // membership from this subscription's set without rebasing raw updates.
+  previouslyPublished?: (key: string | number) => T | undefined,
 ): (changes: Array<ChangeMessage<T>>) => boolean {
   const filterFn = createFilterFunctionFromExpression(options.whereExpression!)
 
   return (changes: Array<ChangeMessage<T>>) => {
     const filteredChanges: Array<ChangeMessage<T>> = []
+    const changedKeys = new Set<string | number>()
 
     for (const change of changes) {
+      // Later transitions of the same deferred key already follow this batch's
+      // authored predecessor, rather than the subscription's entry snapshot.
+      const publishedValue = changedKeys.has(change.key)
+        ? undefined
+        : previouslyPublished?.(change.key)
+      changedKeys.add(change.key)
       if (change.type === `insert`) {
         // For inserts, check if the new value matches the filter
         if (filterFn(change.value)) {
@@ -281,9 +291,8 @@ export function createFilteredCallback<
       } else if (change.type === `update`) {
         // For updates, we need to check both old and new values
         const newValueMatches = filterFn(change.value)
-        const oldValueMatches = change.previousValue
-          ? filterFn(change.previousValue)
-          : false
+        const previousValue = publishedValue ?? change.previousValue
+        const oldValueMatches = previousValue ? filterFn(previousValue) : false
 
         if (newValueMatches && oldValueMatches) {
           // Both old and new match: emit update
@@ -299,15 +308,16 @@ export function createFilteredCallback<
           filteredChanges.push({
             ...change,
             type: `delete`,
-            value: change.previousValue!, // Use the previous value for the delete
+            value: previousValue!, // Delete the row this filtered set held
           })
         }
         // If neither matches, don't emit anything
       } else {
         // For deletes, include if the previous value would have matched
         // (so subscribers know something they were tracking was deleted)
-        if (filterFn(change.value)) {
-          filteredChanges.push(change)
+        const previousValue = publishedValue ?? change.value
+        if (filterFn(previousValue)) {
+          filteredChanges.push({ ...change, value: previousValue })
         }
       }
     }

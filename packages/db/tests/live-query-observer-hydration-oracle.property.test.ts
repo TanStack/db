@@ -2,8 +2,19 @@ import fc from 'fast-check'
 import { DbClient } from '../src/client.js'
 import { createCollection } from '../src/collection/index.js'
 import { createLiveQueryObserver } from '../src/live-query-observer.js'
+import {
+  checkCollectionReentry,
+  cleanupReentryCases,
+  collectionReentryArbitrary,
+  collectionReentryLaw,
+  collectionReentryName,
+  driveCollectionReentry,
+  modelCollectionReentry,
+  reachedCollectionReentry,
+} from './live-query-observer-collection-reentry-oracle.js'
 import { differs, oracleProperty, pass, violation } from './oracle-property.js'
 import { ScenarioLifetime } from './conformance/scenario-lifetime.js'
+import type { CollectionReentryHistory } from './live-query-observer-collection-reentry-oracle.js'
 import type {
   ChangeMessage,
   CollectionStatus,
@@ -1255,3 +1266,47 @@ for (const [mode, id] of [
       },
     ],
   })
+
+// The existing fresh-start law also crosses a preceding Collection subscriber.
+// The shared receiver supplies equal/changed restart and root/facade controls.
+oracleProperty({
+  id: 'live-query-observer.collection-cleanup-reentry',
+  law: {
+    statement: collectionReentryLaw,
+    authority:
+      'ARCHITECTURE.md, Cleanup, restart, and detached waiters: an observer retains no rows across cleanup and every restarted row reaches it as new; this owner laws 3 and 4.',
+    limits:
+      'Controlled eager source, live-query root and owned facade; one to four changed rows plus an untouched anchor, cleanup including held adapter release and nested optimistic publication, and restart after settlement or in final status. No hydration seed or remote provider.',
+  },
+  owns: [
+    'src/collection/changes.ts#CollectionChangesManager.publishEvents',
+    'src/collection/changes.ts#CollectionChangesManager.cleanup',
+    'src/collection/subscription.ts#CollectionSubscription.emitEvents',
+    'src/live-query-observer.ts',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.maybeRunGraph',
+  ],
+  histories: {
+    arbitrary: collectionReentryArbitrary(cleanupReentryCases),
+    fixedSeeds: [20261130],
+    runs: 12,
+    states: cleanupReentryCases.map(collectionReentryName),
+    constructed: cleanupReentryCases.map((scenario) => ({
+      name: collectionReentryName(scenario),
+      enters: [collectionReentryName(scenario)],
+      build: (base: CollectionReentryHistory) => ({ ...base, scenario }),
+    })),
+  },
+  model: modelCollectionReentry,
+  driver: driveCollectionReentry,
+  reached: reachedCollectionReentry,
+  check: checkCollectionReentry,
+  calibrations: [
+    {
+      name: 'rejects a construction whose callback never ran',
+      law: collectionReentryLaw,
+      history: { constructed: collectionReentryName(cleanupReentryCases[0]!) },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== 'reentry premise'),
+    },
+  ],
+})

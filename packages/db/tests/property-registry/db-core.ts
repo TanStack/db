@@ -122,6 +122,15 @@ export const properties: ReadonlyArray<string> = [
 ]
 
 export const generatedProperties = [
+  `index-update.absent-update-coherence`,
+  `index-update.old-membership`,
+  `index-update.set-draft`,
+  `index-update.range-admission`,
+  `index-update.ordered-reads`,
+  `index-update.exclusive-read-reentry`,
+  `index-update.boundary-diagnostics`,
+  `index-update.range-read-reentry`,
+  `index-update.prefix-read-reentry`,
   `btree-map.fork`,
   `index-update.queued-application`,
   `index-update.reentrant-registration`,
@@ -162,7 +171,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/index-update-oracle.property.test.ts`,
     `index-update`,
-    `reference-model-fixed nullish-fixed nullish-string-owners invalid-comparator rejected-comparator-writes collection-boundary queued-application reentrant-registration source-comparator-publication reentrant-comparator prepared-point-write prepared-order-branch prepared-comparator comparator-equal-update mixed-key-deletion mixed-key-history temporal-key-owners mixed-public-snapshot binary-ownership month-day-equality`,
+    `reference-model-fixed nullish-fixed nullish-string-owners invalid-comparator rejected-comparator-writes collection-boundary queued-application reentrant-registration source-comparator-publication reentrant-comparator prepared-point-write prepared-order-branch prepared-comparator comparator-equal-update mixed-key-deletion mixed-key-history temporal-key-owners mixed-public-snapshot binary-ownership month-day-equality range-admission ordered-reads exclusive-read-reentry boundary-diagnostics range-read-reentry prefix-read-reentry set-draft old-membership absent-update-coherence`,
   ],
   // transactions and mutations
   [

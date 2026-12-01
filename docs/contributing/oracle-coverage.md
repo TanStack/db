@@ -10033,3 +10033,52 @@ behavior claim. The original next-receipt guard fails the generated instrument;
 a targeted mutant accepting an unrelated receipt and a mutant losing the final
 observation both fail. This targeted evidence is not a complete mutation audit of
 the lifecycle driver. See [issue #2484 evidence](oracle-reviews/issue-2484-event-checkpoint.md).
+
+### Queued-answer follow-up: reentrant publication and index boundaries
+
+The [queued-answer review](oracle-reviews/2026-11-24-queued-answer-progress.md#independent-follow-up-review-after-f09b43c37)
+and [forty-item evaluation](oracle-reviews/2026-11-30-queued-answer-review-evaluation.json)
+record the follow-up to the finite backend-answer cluster. Final integration
+results are separate from the bounded repair selections.
+
+The primary index owner remains `db/tests/index-update-oracle.property.test.ts`.
+Its reentry, read-domain, old-membership, absent-update and prepared-storage
+companions share independent keyed row-table judgments with the Chromium
+receivers. The grammar reaches outer add/remove/update/build, identical nested
+same-key membership operations, equal-value no-ops, early and drained draft
+installation, `NaN` representative keys, later cursor comparisons and complete
+range results. Contradictory supplied old membership rejects before releasing
+established rows. An absent-key update has no new admission promise: the checker
+accepts unchanged rejection, unchanged no-op, or coherent insertion, and checks
+count, exact membership and relational domains through subsequent removal.
+`index-update.set-draft` separately compares the internal mutable-set helper with
+native Set behavior, including nested installation, insertion order and
+SameValueZero keys. It does not assert private Map marker values.
+
+The existing live-query observer owners now compare direct filtered consumers,
+filtered downstream queries, both observer modes, callback order, nested writes,
+cleanup, reload, held adapter cleanup and restart from final cleanup status.
+The deferred causal-message owner checks same-key filter transitions in one
+batch. Filter classification uses known subscription membership; raw update
+before-images retain the authored publication transition. The real Query DB
+applied-subset receiver additionally holds source application behind an unrelated
+persisting mutation while checking empty/nonempty direct loads and ordered
+windows. Its source receipt, returned load and window remain pending together.
+
+The optimistic and source-comparator owners compare both built-in indexes at
+action and callback cuts, transactions spanning Collections, raw rollback,
+source commits from ordinary optimistic index callbacks, per-key source
+before-images, and a fresh persistence hold after rollback publication. The
+Includes held-root receiver checks that releasing an ordinary facade index
+operation wakes a waiting coherent root publication even with no facade-local
+source queue. Persisted optimistic histories receive the shared row and index
+judgment through the existing persistence path.
+
+The adapter's existing rollback owner also covers private failed intervals,
+re-resolution, registration chains during refresh, blocked preparation, private
+preload disposal, cleanup/restart, and actual nested error unwinding. Public
+rows, retained indexes, readiness, receipts and resource lifetime provide the
+observations; an exact empty-container representation is not a product law.
+Full mutation inventories and concrete framework cases remain explicit in the
+review. No passing selection establishes arbitrary callback programs, every
+provider, or universal scheduling coverage.

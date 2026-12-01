@@ -173,6 +173,23 @@ export function reachedReentrantRootOffer(
   )
 }
 
+// A cumulative callback recording keeps the same event and read after
+// the next publication. The model leaves callback order among Collections
+// open, so correlate the observations by recipient and captured rows.
+export function preservesReentrantRootOfferEvents(
+  trace: ReadonlyArray<Observation>,
+): boolean {
+  const eventsAt = (checkpoint: string) => {
+    const observation = trace.find((entry) => entry.checkpoint === checkpoint)
+      ?.value as { events: Array<Event> }
+    return observation.events
+  }
+  const settled = eventsAt(releasedRoot)
+  return eventsAt(releasedFacade).every((before) =>
+    settled.some((after) => JSON.stringify(before) === JSON.stringify(after)),
+  )
+}
+
 export async function driveReentrantRootOffer(
   { keyOffset, value, scenario }: History,
   observe: (checkpoint: string, value: unknown) => void,

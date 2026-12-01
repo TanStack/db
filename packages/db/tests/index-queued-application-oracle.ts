@@ -59,10 +59,11 @@ export function modelQueuedApplication({
   const hasEarlierEvent = scenario.includes(`batch`)
   const priorBase = [0, 2]
   const nextBase = [next, hasEarlierEvent ? 1 : 2]
-  const priorIndex = { byValue: [[0], [1], [], []], order: [0, 1] }
+  const priorIndex = { byValue: [[0], [1], [], []], order: [0, 1], count: 2 }
   const nextIndex = {
     byValue: [[], hasEarlierEvent ? [] : [1], hasEarlierEvent ? [1] : [], [0]],
     order: [1, 0],
+    count: 2,
   }
   const priorIndependent = hasIndependentWrite
     ? { base: null, indexKeys: [] }
@@ -70,6 +71,12 @@ export function modelQueuedApplication({
   const appliedIndependent = { base: next + 1, indexKeys: [2] }
   const priorIndexes = hasCompanion ? [priorIndex, priorIndex] : [priorIndex]
   const nextIndexes = hasCompanion ? [nextIndex, nextIndex] : [nextIndex]
+  const independentIndexes = [{ ...priorIndex, order: [0, 1, 2], count: 3 }]
+  const finalIndexes = hasIndependentWrite
+    ? independentIndexes
+    : fails
+      ? priorIndexes
+      : nextIndexes
   return {
     held: {
       base: priorBase,
@@ -81,7 +88,7 @@ export function modelQueuedApplication({
     },
     finished: {
       base: fails ? priorBase : nextBase,
-      indexes: fails ? priorIndexes : nextIndexes,
+      indexes: finalIndexes,
       indexUpdateEntered: true,
       status: fails ? `crashed` : `ready`,
       hasOriginalCause: fails,
@@ -104,7 +111,7 @@ export function modelQueuedApplication({
                   [
                     `rows`,
                     priorBase,
-                    priorIndexes,
+                    independentIndexes,
                     appliedIndependent,
                     next + 1,
                   ],
@@ -203,7 +210,8 @@ export async function driveQueuedApplication(
         byValue: [0, 2, 1, next].map((value) =>
           [...retainedIndex.equalityLookup(value)].map((id) => id - key),
         ),
-        order: retainedIndex.takeFromStart(2).map((id) => id - key),
+        order: retainedIndex.takeFromStart(4).map((id) => id - key),
+        count: retainedIndex.keyCount,
       }))
     const independentRowsAndIndex = () =>
       hasIndependentWrite
@@ -437,6 +445,7 @@ export function modelQueuedRegistration({
     order: [...rows]
       .sort((left, right) => left[1]! - right[1]!)
       .map((row) => row[0]),
+    count: rows.length,
   })
   const snapshot = (rows: ReadonlyArray<ReadonlyArray<number>>) => ({
     rows,
@@ -527,7 +536,8 @@ export async function driveQueuedRegistration(
             .map((id) => id - key)
             .sort((a, b) => a - b),
         ),
-        order: retained.takeFromStart(2).map((id) => id - key),
+        order: retained.takeFromStart(3).map((id) => id - key),
+        count: retained.keyCount,
       }
     const rows = () =>
       [...collection.base.entries()].map(([id, row]) => [id - key, row.value])
