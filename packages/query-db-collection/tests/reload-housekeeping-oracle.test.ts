@@ -8,7 +8,8 @@ import {
   inArray,
 } from '@tanstack/db'
 import { expect, vi } from 'vitest'
-import { QueryClient } from '@tanstack/query-core'
+import { QueryClient, hashKey } from '@tanstack/query-core'
+import { createDeferred } from '../../db/src/deferred.js'
 import {
   differs,
   oracleProperty,
@@ -17,6 +18,8 @@ import {
 } from '../../db/tests/oracle-property'
 import { queryCollectionOptions } from '../src/query'
 import { createInMemorySyncMetadataApi } from './query-persistence-harness'
+import { createStorage } from './persisted-direct-write-support'
+import type { SyncConfigRes, SyncMetadataApi } from '@tanstack/db'
 import type { Observation, Verdict } from '../../db/tests/oracle-property'
 
 /**
@@ -615,4 +618,539 @@ oracleProperty({
   model: modelHousekeeping,
   driver: recordHousekeeping,
   check: checkHousekeeping,
+})
+
+// Retention expiry has authority over its old claims. An eager result
+// committed after the expiry read began establishes a new owner even for a
+// key in that read. A peer's retention retains only its own authority.
+const expiryRaces = (['fake', 'sqlite'] as const).flatMap((storage) =>
+  (['same query', 'peer query'] as const).map((owner) => ({
+    storage,
+    owner,
+    reach: `${storage} ${owner}`,
+  })),
+)
+oracleProperty({
+  id: 'query-db.retention.startup-expiry-race',
+  law: {
+    statement:
+      'An expiry read in flight cannot retire an eager Query result committed after that read began.',
+    authority:
+      'Live-query materialization architecture norm 11, explicit Query ownership, and the persisted retention contract.',
+    limits:
+      'A held startup module and held retention scan, one reused key, same and peer Query ownership, in-memory metadata and Node SQLite persistence.',
+  },
+  owns: ['src/query-extensions.ts'],
+  histories: {
+    enumerated: expiryRaces,
+    states: expiryRaces.map(({ reach }) => reach),
+  },
+  model: ({ storage }) => ({
+    applied: { rows: ['fresh'], fetches: 1 },
+    afterExpiry: { rows: ['fresh'], retained: false, owners: ['current'] },
+    ...(storage === 'sqlite' && {
+      durable: { rows: ['fresh'], retained: false, owners: ['current'] },
+    }),
+  }),
+  async driver({ owner, storage: kind, reach }, observe) {
+    vi.resetModules()
+    const { queryCollectionOptions: optionsFor } = await import('../src/query')
+    const { createCollection: makeCollection } = await import('@tanstack/db')
+    const { persistedCollectionOptions } =
+      await import('../../db-sqlite-persistence-core/src/index.js')
+    const id = 'startup-expiry-race'
+    const storage = kind === 'sqlite' ? createStorage(kind, [], id) : undefined
+    const target = { kind: 'eager', collectionId: id } as const
+    const deliverRuntime = createDeferred<void>()
+    const retentionScanStarted = createDeferred<void>()
+    const finishRetentionScan = createDeferred<void>()
+    const reply = createDeferred<Array<Row>>()
+    vi.doMock('../src/query-sync', async (original) => {
+      await deliverRuntime.promise
+      return original()
+    })
+    const queryKey = ['startup-expiry-race']
+    const current = hashKey(queryKey)
+    const old = owner === 'same query' ? current : hashKey(['old-peer'])
+    const retentionKey = `queryCollection:gc:${old}`
+    const originalNow = Date.now()
+    const expiryAt = originalNow + 100_000
+    let now = originalNow
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const persistedRow = { id: 1, v: 'old' }
+    const retainedMetadata = { queryCollection: { owners: { [old]: true } } }
+    const retentionEntry = { mode: 'ttl', queryHash: old, expiresAt: expiryAt }
+    const harness = createInMemorySyncMetadataApi<number, Row>({
+      rowMetadata: new Map([[1, retainedMetadata]]),
+      persistedRows: new Map([[1, persistedRow]]),
+      collectionMetadata: new Map([[retentionKey, retentionEntry]]),
+    })
+    let retentionReads = 0
+    let scans = 0
+    const holdExpiryRead = (
+      api: SyncMetadataApi<number>,
+    ): SyncMetadataApi<number> => {
+      const persistence = api.persistence!
+      return {
+        ...api,
+        collection: {
+          ...api.collection,
+          list(prefix) {
+            if (++retentionReads === 2) now = expiryAt
+            return api.collection.list(prefix)
+          },
+        },
+        persistence: {
+          ...persistence,
+          async scanPersistedRows() {
+            const rows = await persistence.scanPersistedRows()
+            if (++scans === 1) {
+              retentionScanStarted.resolve()
+              await finishRetentionScan.promise
+            }
+            return rows
+          },
+        },
+      }
+    }
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const queryFn = vi.fn(() => reply.promise)
+    const base = optionsFor({
+      id,
+      queryKey,
+      queryClient,
+      queryFn,
+      getKey: (item: Row) => item.id,
+    })
+    const options = {
+      ...base,
+      sync: {
+        ...base.sync,
+        sync: (params: Parameters<typeof base.sync.sync>[0]) =>
+          base.sync.sync({
+            ...params,
+            metadata: holdExpiryRead(storage ? params.metadata! : harness.api),
+          }),
+      },
+    }
+    const collection = makeCollection(
+      storage
+        ? persistedCollectionOptions({
+            ...options,
+            persistence: storage.persistence,
+          })
+        : options,
+    )
+    const rows = () => collection.toArray.map(({ v }) => v)
+    const ownerNames = (metadata: unknown) =>
+      Object.keys(
+        (metadata as Partial<typeof retainedMetadata> | undefined)
+          ?.queryCollection?.owners ?? {},
+      ).map((hash) => (hash === current ? 'current' : 'peer'))
+    try {
+      await storage?.persistence.adapter.applyCommittedTx(target, {
+        txId: 'seed',
+        term: 1,
+        seq: 1,
+        rowVersion: 1,
+        mutations: [
+          {
+            type: 'insert',
+            key: 1,
+            value: persistedRow,
+            metadata: retainedMetadata,
+            metadataChanged: true,
+          },
+        ],
+        collectionMetadataMutations: [
+          { type: 'set', key: retentionKey, value: retentionEntry },
+        ],
+      })
+      const preload = collection.preload()
+      deliverRuntime.resolve()
+      await retentionScanStarted.promise
+      observe('reach', reach)
+      reply.resolve([{ id: 1, v: 'fresh' }])
+      await preload
+      observe('applied', { rows: rows(), fetches: queryFn.mock.calls.length })
+      finishRetentionScan.resolve()
+      await flushPromises()
+      const durable =
+        await storage?.persistence.adapter.loadResumeSnapshot(target)
+      observe('afterExpiry', {
+        rows: rows(),
+        retained: durable
+          ? durable.collectionMetadata.some(({ key }) => key === retentionKey)
+          : harness.collectionMetadata.has(retentionKey),
+        owners: ownerNames(
+          durable ? durable.rows[0]?.metadata : harness.rowMetadata.get(1),
+        ),
+      })
+      if (durable)
+        observe('durable', {
+          rows: durable.rows.map(({ value }) => value.v),
+          retained: durable.collectionMetadata.some(
+            ({ key }) => key === retentionKey,
+          ),
+          owners: ownerNames(durable.rows[0]?.metadata),
+        })
+    } finally {
+      deliverRuntime.resolve()
+      reply.resolve([])
+      finishRetentionScan.resolve()
+      clock.mockRestore()
+      vi.doUnmock('../src/query-sync')
+      try {
+        await collection.cleanup()
+      } finally {
+        queryClient.clear()
+        await storage?.close()
+      }
+    }
+  },
+  check(_history, trace, expected) {
+    for (const [checkpoint, value] of Object.entries(expected)) {
+      const mismatch = differs(
+        checkpoint,
+        'startup retention authority',
+        trace.find((entry) => entry.checkpoint === checkpoint)?.value,
+        value,
+      )
+      if (mismatch) return mismatch
+    }
+    return pass
+  },
+})
+
+/**
+ * A rejected startup retention scan leaves the run without a usable baseline.
+ * An active run reports that failure before readiness or a provider request.
+ * If cleanup already retired the run, the late rejection changes nothing.
+ * An aborted acquisition keeps its abort result even when maintenance fails.
+ * After successful maintenance, refused eager observer admission reports its
+ * original cause and rejects a waiting refetch before any provider result.
+ */
+// The source continuation and persisted wrapper have different settlement
+// boundaries. Both use the actual persistence host; only the source path
+// exposes the adapter's load error without the wrapper's fallback policy.
+const startupScanRefusals = (['fake', 'sqlite'] as const)
+  .flatMap((storage) =>
+    (['eager', 'on-demand'] as const).flatMap((mode) =>
+      [false, true].flatMap((retired) => [
+        ...(mode === 'on-demand' ? [false, true] : [false]).flatMap(
+          (cancelled) =>
+            (mode === 'on-demand'
+              ? (['source', 'persisted'] as const)
+              : (['persisted'] as const)
+            ).map((path) => ({
+              storage,
+              mode,
+              retired,
+              cancelled,
+              path,
+              failure: 'scan' as const,
+            })),
+        ),
+        ...(mode === 'eager'
+          ? (
+              [
+                'key admission',
+                'constructor admission',
+                'subscribe admission',
+              ] as const
+            ).map((failure) => ({
+              storage,
+              mode,
+              retired,
+              cancelled: false,
+              path: 'persisted' as const,
+              failure,
+            }))
+          : []),
+      ]),
+    ),
+  )
+  .flatMap(
+    (
+      history,
+    ): Array<typeof history & { cache: 'empty' | 'cached' | 'shared' }> =>
+      history.mode === 'eager' &&
+      !history.retired &&
+      (history.failure === 'constructor admission' ||
+        history.failure === 'subscribe admission')
+        ? (['empty', 'cached', 'shared'] as const).map((cache) => ({
+            ...history,
+            cache,
+          }))
+        : [{ ...history, cache: 'empty' as const }],
+  )
+
+const startupScanRefusalState = (
+  history: Omit<(typeof startupScanRefusals)[number], 'mode'> & {
+    mode: 'eager' | 'on-demand'
+  },
+) =>
+  `${history.storage} ${history.mode} ${history.retired ? 'retired' : 'active'} ${history.mode === 'eager' ? 'no acquisition' : history.cancelled ? 'cancelled acquisition' : 'live acquisition'} ${history.failure} ${history.path} ${history.cache}`
+
+oracleProperty({
+  id: 'query-db.retention.startup-scan-refusal',
+  law: {
+    statement:
+      'Startup maintenance or eager admission refusal fails the active run with its original cause. Cancelled acquisitions retain their abort result, and late refusal cannot affect a retired run.',
+    authority:
+      'Collection initial readiness and sync-run ownership in the live-query architecture.',
+    limits:
+      'One expired entry and source. Memory and Node SQLite scans, with scan, key factory, constructor, and subscription refusals. Cache controls include existing data and a surviving peer. Source continuation load outcomes are compared directly; persisted-wrapper controls check run reporting and provider work.',
+  },
+  owns: ['src/query-sync.ts#startQuerySync'],
+  histories: {
+    enumerated: startupScanRefusals,
+    states: startupScanRefusals.map(startupScanRefusalState),
+  },
+  model: ({ retired, mode, cancelled, failure, path, cache }) => ({
+    status: retired ? 'cleaned-up' : 'error',
+    reports: retired ? [] : ['original'],
+    calls: 0,
+    observers: cache === 'shared' ? 1 : 0,
+    cacheExists: cache !== 'empty',
+    cacheRows:
+      cache === 'shared' ? ['peer'] : cache === 'cached' ? ['cached'] : [],
+    refusal: failure === 'scan' || !retired ? failure : undefined,
+    ...(mode === 'on-demand' &&
+      path === 'source' && {
+        load: retired || cancelled ? 'AbortError' : 'original',
+      }),
+    ...(mode === 'eager' &&
+      failure !== 'scan' &&
+      !retired && { refetch: 'original', listeners: 0 }),
+  }),
+  async driver(history, observe) {
+    const {
+      storage: kind,
+      mode,
+      retired,
+      cancelled,
+      failure,
+      path,
+      cache,
+    } = history
+    const { persistedCollectionOptions } =
+      await import('../../db-sqlite-persistence-core/src/index.js')
+    const id = 'startup-scan-refusal'
+    const storage = createStorage(kind, [], id)
+    const scanStarted = createDeferred<void>()
+    const releaseScan = createDeferred<void>()
+    const refusal = new Error('retention scan refused')
+    const queryClient = new QueryClient()
+    const queryFn = vi.fn(async () => [{ id: 'row', value: 1 }])
+    const queryKey = [id]
+    const queryHash = hashKey(queryKey)
+    const peer =
+      cache === 'shared'
+        ? createCollection(
+            queryCollectionOptions({
+              queryClient,
+              queryKey,
+              queryFn: async () => [{ id: 'peer', value: 0 }],
+              getKey: (row) => row.id,
+            }),
+          )
+        : undefined
+    let refusalObserved: string | undefined
+    let scanReleased = false
+    let observerAttached = false
+    const stopRecording = queryClient.getQueryCache().subscribe((event) => {
+      if (
+        scanReleased &&
+        event.type === 'observerAdded' &&
+        event.query.queryKey[0] === id
+      )
+        observerAttached = true
+    })
+    // The source receives the same retained metadata in eager and scoped
+    // storage. The scan still reads through the actual persistence host.
+    const retained = createInMemorySyncMetadataApi({
+      collectionMetadata: new Map([
+        [
+          `queryCollection:gc:${queryHash}`,
+          { queryHash, mode: 'ttl', expiresAt: Date.now() - 60_000 },
+        ],
+      ]),
+    })
+    const options = queryCollectionOptions({
+      id,
+      queryClient,
+      queryFn,
+      queryKey: () => {
+        if (scanReleased && failure === 'key admission') {
+          refusalObserved = failure
+          throw refusal
+        }
+        return queryKey
+      },
+      enabled: () => {
+        if (
+          scanReleased &&
+          (failure === 'constructor admission' ||
+            (failure === 'subscribe admission' && observerAttached))
+        ) {
+          refusalObserved = failure
+          throw refusal
+        }
+        return true
+      },
+      syncMode: mode,
+      getKey: ({ id: key }) => key,
+    })
+    let sourceSync: SyncConfigRes | undefined
+    const reports: Array<string> = []
+    const collection = createCollection(
+      persistedCollectionOptions({
+        ...options,
+        persistence: storage.persistence,
+        sync: {
+          ...options.sync,
+          sync(params) {
+            const metadata = params.metadata!
+            const persistence = metadata.persistence!
+            const sync = options.sync.sync({
+              ...params,
+              fail(error) {
+                reports.push(error === refusal ? 'original' : 'different')
+                params.fail(error)
+              },
+              metadata: {
+                ...metadata,
+                collection: retained.api.collection,
+                persistence: {
+                  ...persistence,
+                  async scanPersistedRows() {
+                    await persistence.scanPersistedRows()
+                    scanStarted.resolve()
+                    await releaseScan.promise
+                    if (failure === 'scan') {
+                      refusalObserved = failure
+                      throw refusal
+                    }
+                    return []
+                  },
+                },
+              },
+            })
+            if (!sync || typeof sync !== 'object')
+              throw new Error('Query sync did not return its load interface')
+            sourceSync = sync
+            return sync
+          },
+        },
+      }),
+    )
+    const listeners = new Set<() => void>()
+    const on = collection.on.bind(collection)
+    vi.spyOn(collection, 'on').mockImplementation(
+      (...args: Parameters<typeof collection.on>) => {
+        const off = on(...args)
+        if (args[0] !== 'subscribers:change') return off
+        listeners.add(off)
+        return () => {
+          listeners.delete(off)
+          off()
+        }
+      },
+    )
+    try {
+      await peer?.preload()
+      if (cache === 'cached')
+        queryClient.setQueryData(queryKey, [{ id: 'cached', value: 0 }])
+      collection.startSyncImmediate()
+      await scanStarted.promise
+      const controller = new AbortController()
+      const request = { signal: controller.signal }
+      const load =
+        mode === 'on-demand'
+          ? Promise.resolve(
+              path === 'source'
+                ? sourceSync!.loadSubset!(request)
+                : collection._sync.loadSubset(request),
+            ).then(
+              () => 'fulfilled',
+              (error: unknown) =>
+                error === refusal ? 'original' : (error as Error).name,
+            )
+          : undefined
+      let refetch = 'pending'
+      if (mode === 'eager' && failure !== 'scan' && !retired) {
+        void collection.utils.refetch({ throwOnError: true }).then(
+          () => {
+            refetch = 'fulfilled'
+          },
+          (error: unknown) => {
+            refetch = error === refusal ? 'original' : String(error)
+          },
+        )
+      }
+      if (cancelled) controller.abort()
+      const cleanup = retired ? collection.cleanup() : undefined
+      scanReleased = true
+      releaseScan.resolve()
+      await cleanup
+      await flushPromises()
+      const loadResult = await load
+      // Reach uses the actual source interface, retired status and the signal
+      // that was passed to this acquisition, rather than a controller label.
+      observe(
+        'reach',
+        startupScanRefusalState({
+          ...history,
+          mode: sourceSync?.loadSubset ? 'on-demand' : 'eager',
+          retired: collection.status === 'cleaned-up',
+          cancelled: load !== undefined && controller.signal.aborted,
+        }),
+      )
+      observe('outcome', {
+        status: collection.status,
+        reports,
+        calls: queryFn.mock.calls.length,
+        observers:
+          queryClient
+            .getQueryCache()
+            .find({ queryKey, exact: true })
+            ?.getObserversCount() ?? 0,
+        cacheExists:
+          queryClient.getQueryCache().find({ queryKey, exact: true }) !==
+          undefined,
+        cacheRows:
+          queryClient
+            .getQueryData<Array<{ id: string }>>(queryKey)
+            ?.map((row) => row.id) ?? [],
+        refusal: refusalObserved,
+        ...(path === 'source' && load && { load: loadResult }),
+        ...(mode === 'eager' &&
+          failure !== 'scan' &&
+          !retired && { refetch, listeners: listeners.size }),
+      })
+    } finally {
+      scanReleased = false
+      stopRecording()
+      releaseScan.resolve()
+      try {
+        await Promise.all([collection.cleanup(), peer?.cleanup()])
+      } finally {
+        queryClient.clear()
+        await storage.close()
+      }
+    }
+  },
+  check(_history, trace, expected) {
+    return (
+      differs(
+        'outcome',
+        'startup retention scan refusal',
+        trace.find(({ checkpoint }) => checkpoint === 'outcome')?.value,
+        expected,
+      ) ?? pass
+    )
+  },
 })

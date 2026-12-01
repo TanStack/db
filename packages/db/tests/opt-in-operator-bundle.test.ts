@@ -104,6 +104,7 @@ const adapterValues = [
   `createLiveQuerySourceIdClaims`,
   `createPacedMutations`,
   `deepEquals`,
+  `devBuild`,
   `fetchNextLiveQueryWindowPage`,
   `getLiveQueryHash`,
   `getLiveQueryKey`,

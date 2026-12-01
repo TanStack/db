@@ -1397,9 +1397,6 @@ importers:
 
   packages/db-ivm:
     dependencies:
-      fractional-indexing:
-        specifier: ^3.4.0
-        version: 3.4.0
       typescript:
         specifier: '>=4.7'
         version: 5.9.3
@@ -1407,6 +1404,9 @@ importers:
       '@vitest/coverage-istanbul':
         specifier: ^5.1.0
         version: 5.1.0(vitest@5.1.0)
+      fractional-indexing:
+        specifier: ^3.4.0
+        version: 3.4.0
       temporal-polyfill:
         specifier: ^0.3.2
         version: 0.3.2
