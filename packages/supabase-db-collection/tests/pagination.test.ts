@@ -444,15 +444,23 @@ describe('db-max-rows paging loop (supabaseQueryFn)', () => {
   })
 
   test('threads the abort signal to every request', async () => {
-    const mockFetch = makePaginatingFetch(ROWS, { cap: 2 })
+    const paginating = makePaginatingFetch(ROWS, { cap: 2 })
     const controller = new AbortController()
-    await run(mockFetch, { orderBy: ORDER_BY }, controller.signal)
-
-    // Aborting the caller's signal aborts every request's signal with the
-    // caller's reason, whether the request carries that signal or one derived
-    // from it.
     const reason = new Error('caller aborted')
-    controller.abort(reason)
+    // The caller aborts while the second page is in flight. Every request's
+    // signal, the caller's own or one derived from it, must then be aborted
+    // with the caller's reason; once the load has settled, the derived
+    // signal is released from the caller's.
+    const mockFetch = vi
+      .fn<typeof fetch>()
+      .mockImplementation((input, init) => {
+        if (mockFetch.mock.calls.length === 2) controller.abort(reason)
+        return paginating(input, init)
+      })
+    await run(mockFetch, { orderBy: ORDER_BY }, controller.signal).catch(
+      () => undefined,
+    )
+
     expect(mockFetch.mock.calls.length).toBeGreaterThan(1)
     for (const call of mockFetch.mock.calls) {
       const signal = (call[1] as RequestInit).signal
