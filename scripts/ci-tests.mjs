@@ -240,10 +240,16 @@ const packageJobs = {
 }
 
 const root = fileURLToPath(new URL(`../`, import.meta.url))
+// A function, not patterns: the E2E workflow's Node 22 `globSync` accepts
+// only a function here.
+const outsideBuilds = (entry) =>
+  /(^|\/)(node_modules|dist)(\/|$)/.test(
+    typeof entry === `string` ? entry : entry.name,
+  )
 const manifests = new Map(
   globSync(`packages/**/package.json`, {
     cwd: root,
-    exclude: [`**/node_modules/**`, `**/dist/**`],
+    exclude: outsideBuilds,
   }).map((file) => {
     const manifest = JSON.parse(readFileSync(join(root, file), `utf8`))
     return [manifest.name, { manifest, directory: dirname(file) }]
@@ -295,7 +301,7 @@ const entryDirectory = (entry) =>
 for (const entry of entries.filter((candidate) => candidate.file)) {
   const named = globSync(`**/${basename(entry.file)}`, {
     cwd: join(root, entryDirectory(entry)),
-    exclude: [`**/node_modules/**`, `**/dist/**`],
+    exclude: outsideBuilds,
   })
   if (
     named.length !== 1 ||
