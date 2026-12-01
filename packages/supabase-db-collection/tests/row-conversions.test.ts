@@ -309,23 +309,31 @@ describe('parse and serialize', () => {
   })
 
   test('a conversion for a column the row does not own is not applied', async () => {
+    const requests: Array<{ method: string; body: unknown }> = []
+    const row = { id: 1, label: 'a', toString: '2024-01-01T00:00:00.000Z' }
     const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
       global: {
-        fetch: async (_input, init) =>
-          new Response(
-            init?.method === 'PATCH'
-              ? JSON.stringify({ id: 1, toString: '2024-01-01T00:00:00.000Z' })
-              : JSON.stringify([
-                  { id: 1, toString: '2024-01-01T00:00:00.000Z' },
-                ]),
-            {
-              status: 200,
-              headers: {
-                'content-type': 'application/json',
-                'content-range': '0-0/1',
+        fetch: (_input, init) => {
+          if (init?.method === 'PATCH')
+            requests.push({
+              method: init.method,
+              body: JSON.parse(String(init.body)),
+            })
+          return Promise.resolve(
+            new Response(
+              JSON.stringify(
+                init?.method === 'PATCH' ? { ...row, label: 'b' } : [row],
+              ),
+              {
+                status: 200,
+                headers: {
+                  'content-type': 'application/json',
+                  'content-range': '0-0/1',
+                },
               },
-            },
-          ),
+            ),
+          )
+        },
       },
     })
     // A column named like an inherited method: a PATCH that omits it must not
@@ -334,7 +342,11 @@ describe('parse and serialize', () => {
       supabaseCollectionOptions({
         tableName: 'odd',
         keys: ['id'],
-        schema: z.object({ id: z.number(), toString: z.date() }),
+        schema: z.object({
+          id: z.number(),
+          label: z.string(),
+          toString: z.date(),
+        }),
         supabase,
         queryClient: new QueryClient(),
         syncMode: 'eager',
@@ -344,9 +356,10 @@ describe('parse and serialize', () => {
     )
     await collection.preload()
     const tx = collection.update('1', (draft) => {
-      draft.id = 1
+      draft.label = 'b'
     })
     await expect(tx.when('settled')).resolves.toBeDefined()
+    expect(requests).toEqual([{ method: 'PATCH', body: { label: 'b' } }])
     await collection.cleanup()
   })
 })

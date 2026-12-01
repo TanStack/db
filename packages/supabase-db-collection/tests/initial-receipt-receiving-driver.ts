@@ -60,7 +60,10 @@ export async function observeSupabaseInitialReceipt(
     },
   }
   const collection = createCollection(options)
+  // Teardown failures join the observation after both teardown steps ran, so
+  // they sit beside a completed observation instead of replacing it.
   const cleanupErrors: Array<string> = []
+  let observation: InitialReceiptObservation | undefined
   try {
     await provider.deliver(startupRows(history.rows, 2))
     let preloadSettled: string | undefined
@@ -76,7 +79,7 @@ export async function observeSupabaseInitialReceipt(
     // commit reports why the receipt is missing instead of waiting forever.
     await Promise.race([reached.promise, preload])
     if (apply === undefined) {
-      return {
+      return (observation = {
         receiptCreated: false,
         receiptPendingAtCleanup: false,
         receiptAppliedBeforeCleanup: false,
@@ -87,7 +90,7 @@ export async function observeSupabaseInitialReceipt(
           value,
         })),
         detachedErrors: [...detachedErrors, `preload ${preloadSettled}`],
-      }
+      })
     }
     if (history.cleanupAt === `after-application`) {
       await apply()
@@ -98,7 +101,7 @@ export async function observeSupabaseInitialReceipt(
     await collection.cleanup()
     for (let turn = 0; turn < 4; turn++)
       await new Promise<void>((resolve) => setTimeout(resolve, 0))
-    return {
+    return (observation = {
       receiptCreated: true,
       receiptPendingAtCleanup,
       receiptAppliedBeforeCleanup,
@@ -109,15 +112,15 @@ export async function observeSupabaseInitialReceipt(
         value,
       })),
       detachedErrors,
-      ...(cleanupErrors.length > 0 ? { cleanupErrors } : {}),
-    }
+    })
   } finally {
-    // Both teardown steps run; their failures stay beside the observation.
     for (const result of await Promise.allSettled([
       collection.cleanup(),
       provider.dispose(),
     ]))
       if (result.status === `rejected`)
         cleanupErrors.push(String(result.reason))
+    if (observation && cleanupErrors.length > 0)
+      observation.cleanupErrors = cleanupErrors
   }
 }

@@ -56,7 +56,7 @@ Add the table to the `supabase_realtime` publication first:
 alter publication supabase_realtime add table "public"."todos";
 ```
 
-Then set `realtime: true`. RLS applies to Realtime. Without RLS every change is broadcast to every client. Realtime can consume more messages than expected; test with a spend cap.
+Then set `realtime: true`. RLS applies to Realtime INSERT and UPDATE events, but not to DELETE: a client receives the key columns of every deleted row, including rows it could not select. Without RLS every change is broadcast to every client. Realtime can consume more messages than expected; test with a spend cap.
 
 ## Persistence Handlers
 
