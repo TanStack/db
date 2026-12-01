@@ -8,6 +8,7 @@ import {
   reachedSourceComparatorPublication,
   sourceComparatorArbitrary,
   sourceComparatorConstructions,
+  sourceIndexIdentityCalibrations,
 } from '../../tests/index-source-comparator-publication-oracle.js'
 import type { SourceComparatorHistory } from '../../tests/index-source-comparator-publication-oracle.js'
 import type { Observation } from '../../tests/oracle-config.js'
@@ -66,5 +67,22 @@ for (const [index, construction] of sourceComparatorConstructions.entries()) {
       modelSourceComparatorPublication(history),
     )
     expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
+    for (const calibration of sourceIndexIdentityCalibrations) {
+      if (calibration.history.constructed !== name) continue
+      const corrupted = calibration.corrupt(trace)
+      const rejected = checkSourceComparatorPublication(
+        history,
+        corrupted,
+        modelSourceComparatorPublication(history),
+      )
+      await test.info().attach(calibration.name, {
+        body: JSON.stringify(rejected),
+        contentType: 'application/json',
+      })
+      expect(rejected, calibration.name).toMatchObject({
+        kind: 'violation',
+        law: calibration.law,
+      })
+    }
   })
 }

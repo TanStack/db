@@ -357,7 +357,7 @@ oracleProperty({
     'src/collection/subscription.ts#CollectionSubscription.createReplayCompletion',
     'src/query/live/collection-subscriber.ts#CollectionSubscriber.setDemand',
     'src/query/live/collection-subscriber.ts#CollectionSubscriber.truncateReplayPublicationControl',
-    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
+    'src/query/live/collection-config-builder.ts',
     'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.pendingSourceRecovery',
     'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.waitForSourceRecovery',
     'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.observeSourceRecovery',

@@ -3,8 +3,14 @@
  * The storage method's real result/event is separate from its return to the
  * adapter handler. Faults occur before that write or after its real event.
  * This module records production facts; the shared owner predicts every cut.
+ * Each cut reads the Collection's size and retained indexes alongside rows.
  */
-import { createCollection, createLiveQueryCollection } from '@tanstack/db'
+import {
+  BTreeIndex,
+  BasicIndex,
+  createCollection,
+  createLiveQueryCollection,
+} from '@tanstack/db'
 import { createRxDatabase } from 'rxdb/plugins/core'
 import { getRxStorageMemory } from 'rxdb/plugins/storage-memory'
 import { Observable } from 'rxjs'
@@ -64,6 +70,18 @@ const observed = (row: Document): Observed => ({
 })
 const sorted = <T extends { id: number }>(rows: Iterable<T>) =>
   [...rows].sort((a, b) => a.id - b.id)
+
+const indexFields = [`a`, `b`, `c`] as const
+const indexProbes = [-2, -1, 0, 1, 2]
+const indexTypes = [
+  [`BasicIndex`, BasicIndex],
+  [`BTreeIndex`, BTreeIndex],
+] as const
+
+// Only the keys authored by this RxDB fixture become numeric model IDs.
+// Leave other keys distinguishable from every numeric ID in the comparison.
+const modelIndexKey = (key: string | number) =>
+  key === `1` || key === `2` ? Number(key) : String(key)
 
 let sequence = 0
 export async function observeRxdbMutation(
@@ -189,6 +207,26 @@ export async function observeRxdbMutation(
       },
     })
   const collection = createCollection(options)
+  const retainedIndexes = indexTypes.flatMap(([type, indexType]) =>
+    indexFields.map((field) => ({
+      type,
+      field,
+      index: collection.createIndex((row) => row[field], { indexType }),
+    })),
+  )
+  // Normalize the real RxDB string keys to the shared model's numeric IDs.
+  // Preserve the order returned by each index. Exact lookup is a set.
+  const readIndexes = (): OptimisticObservation['indexes'] =>
+    retainedIndexes.map(({ type, field, index }) => ({
+      type,
+      field,
+      ordered: index.takeFromStart(100).map(modelIndexKey),
+      exact: indexProbes.map((value) =>
+        [...index.equalityLookup(value)]
+          .map(modelIndexKey)
+          .sort((a, b) => Number(a) - Number(b)),
+      ),
+    }))
   const query = createLiveQueryCollection((q) => q.from({ row: collection }))
   const trace: RxdbMutationResult['trace'] = []
   let transaction: ReturnType<typeof collection.insert> | undefined
@@ -226,11 +264,18 @@ export async function observeRxdbMutation(
                   state: transaction.state,
                   modified: plain(mutation.modified as Document),
                   changes,
+                  foreignMutations: transaction.mutations.filter(
+                    (entry) => !Object.is(entry.collection, collection),
+                  ).length,
                 },
               ]
             : [],
         receipts: receipts.map((receipt, index) => [index, receipt.status]),
         rows: snapshot(),
+        size: collection.size,
+        indexes: readIndexes(),
+        // This receiving grammar has no subscriber-authored round trip.
+        callbackRoundTrips: 0,
         replica: sorted(replica.values()),
         rawReplica: sorted(rawReplica.values()),
         downstream: sorted(
@@ -278,6 +323,8 @@ export async function observeRxdbMutation(
           batch: captured,
           replica: sorted(replica.values()),
           source: snapshot(),
+          sourceSize: collection.size,
+          indexes: readIndexes(),
         })
       },
       { includeInitialState: true },

@@ -10366,6 +10366,13 @@ validated revision. It preserves the earlier startup-refusal evidence above.
   histories compare immediate and settled rows/status independently of the
   production module-cache getter. Two corrupt traces fail its comparison.
   The 2026-11-28 maintainer decision remains unchanged.
+  The immediate comparison now runs before awaiting preload, so a missing
+  synchronous publication cannot prevent its own judgment. Flipping the
+  builder's initial `isGraphRunning` value rejects the warm/literal history
+  at `immediate`, with expected `[1, 2]/ready` and observed `[]/loading`.
+  The lifecycle owner's existing early comparison also preserves its named
+  verdict through cleanup. These checks add no progress deadline for cold
+  imports or Promise acquisitions.
 - **Fractional bounds.** `ivm.fractional-key-bounds` is owned by
   [fractional-index-oracle.test.ts](../../packages/db-ivm/tests/operators/fractional-index-oracle.test.ts).
   It checks all 169 pairs of thirteen valid/open bounds. The former library

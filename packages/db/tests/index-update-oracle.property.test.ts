@@ -2390,6 +2390,7 @@ oracleProperty({
     `src/indexes/basic-index.ts`,
     `src/indexes/btree-index.ts`,
     `src/utils/set-draft.ts`,
+    `src/utils/map-draft.ts`,
   ],
   histories: {
     arbitrary: pointWriteArbitrary,

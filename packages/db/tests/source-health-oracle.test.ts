@@ -5584,6 +5584,7 @@ describe(`on-demand demand grammar`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/query/live/collection-config-builder.ts`,
     ],
     histories: {
       arbitrary: demandArbitrary,

@@ -8,7 +8,7 @@ import { whenSyncAccepted } from '../src/sync-receipt.js'
 import { createTransaction } from '../src/transactions.js'
 import { withCollectionCleanup } from './index-update-support'
 import type { Collection } from '../src/collection/index.js'
-import type { BaseIndex } from '../src/indexes/base-index.js'
+import type { BaseIndex, IndexConstructor } from '../src/indexes/base-index.js'
 import type { Observation, Verdict } from './oracle-config.js'
 import type { SyncConfig } from '../src/types.js'
 import type { VirtualRowProps } from '../src/virtual-props.js'
@@ -54,6 +54,12 @@ import type { VirtualRowProps } from '../src/virtual-props.js'
  * while the new hold waits, it becomes the later source before-image. These
  * schedules use controlled index subclasses or supported native comparators;
  * they make no persistence-provider timing claim.
+ *
+ * Retained readers use authored IndexOptions.name values, not Function.name.
+ * The public index name, exact constructor and registered handle remain the
+ * same at every cut. The driver varies the built-in constructor spelling
+ * during registration, then restores it. This fixture dimension changes no
+ * constructor identity or expected row. Bundlers may change that spelling.
  */
 export const sourceComparatorPublicationLaw = `An optimistic mutation started by an index comparator takes its original from the public snapshot and publishes against that snapshot. Proposed source rows remain private until their indexes and rows can publish together. A raw truncate callback sees the exposed authoritative base and row metadata cleared, with Collection metadata intact. A built-in index registered there starts with the last published rows while that sync run remains active. Metadata follows its transaction's application verdict: successful publication exposes the proposal, failure retains prior metadata, and a source can read its accepted metadata while application waits. Null is a stored metadata value, distinct from absence. A multi-key optimistic rollback and accepted source writes publish coherent rows, change messages and retained indexes even when an ordinary index update commits more source work. A rollback published while a native comparator's fresh hold waits supplies the later source before-image, including its virtual properties.`
 
@@ -284,6 +290,8 @@ export const sourceComparatorArbitrary = fc.record({
     `row only` as const,
     `row and Collection` as const,
   ),
+  // Shorter than either built-in spelling, so every generated value renames it.
+  constructorSpelling: fc.string({ minLength: 1, maxLength: 8 }),
 })
 
 export interface SourceComparatorHistory {
@@ -292,6 +300,7 @@ export interface SourceComparatorHistory {
   width: number
   next: number
   metadataMode: `row only` | `row and Collection`
+  constructorSpelling?: string
 }
 
 type Row = { id: number; value: number; marker: number }
@@ -486,7 +495,9 @@ const rollbackSourceEnd = `the rollback and reentrant source transactions settle
 const pendingIndexStart = `a manual optimistic edit can admit a source write from its index`
 const pendingIndexEnd = `the manual edit returns with the index-admitted source write applied`
 type RollbackIndexView = {
-  name: string
+  name: string | undefined
+  sameConstructor: boolean
+  retainedHandle: boolean
   byValue: Array<number>
   exact: Array<Array<number>>
 }
@@ -509,6 +520,8 @@ function modelPublicationView(
     replica: sortedRows(rows.values()),
     indexes: [`callback`, `BasicIndex`, `BTreeIndex`].map((name) => ({
       name,
+      sameConstructor: true,
+      retainedHandle: true,
       byValue: [...rows.values()]
         .sort((left, right) => left.value - right.value)
         .map((row) => row.id),
@@ -661,9 +674,41 @@ function modelPendingIndexPublication(
 // Production-only observation mechanics. The independent row model never
 // calls these readers or folds. Each take preserves the captured phase and
 // starts an empty recording array without resetting either delta consumer.
+function createRetainedSourceIndexes(
+  collection: Collection<Row, number>,
+  constructorSpelling = `fixture_renamed_constructor`,
+) {
+  return (
+    [
+      [`BasicIndex`, BasicIndex],
+      [`BTreeIndex`, BTreeIndex],
+    ] as const
+  ).map(([name, indexType]) => {
+    const descriptor = Object.getOwnPropertyDescriptor(indexType, `name`)
+    if (!descriptor) throw new Error(`The fixture requires a constructor name`)
+    try {
+      Object.defineProperty(indexType, `name`, {
+        ...descriptor,
+        value: constructorSpelling,
+      })
+      if (indexType.name !== constructorSpelling)
+        throw new Error(`The fixture did not change the constructor spelling`)
+      return {
+        indexType,
+        index: collection.createIndex((row) => row.value, { name, indexType }),
+      }
+    } finally {
+      Object.defineProperty(indexType, `name`, descriptor)
+    }
+  })
+}
+
 function recordSourcePublications(
   collection: Collection<Row, number>,
-  indexes: ReadonlyArray<{ name: string; index: BaseIndex<number> }>,
+  indexes: ReadonlyArray<{
+    indexType: IndexConstructor<number>
+    index: BaseIndex<number>
+  }>,
   probes: ReadonlyArray<number>,
   width: number,
 ) {
@@ -675,8 +720,10 @@ function recordSourcePublications(
     base: sortedRows(collection.base.values()),
     rows: sortedRows(collection.values()),
     replica: sortedRows(replica.values()),
-    indexes: indexes.map(({ name, index }) => ({
-      name,
+    indexes: indexes.map(({ indexType, index }) => ({
+      name: index.name,
+      sameConstructor: index.constructor === indexType,
+      retainedHandle: collection.indexes.get(index.id) === index,
       byValue: index.takeFromStart(width + 5),
       exact: probes.map((value) => [...index.lookup(`eq`, value)]),
     })),
@@ -827,20 +874,19 @@ async function driveRollbackSourcePublication(
         update(id, value, () => super.update(id, previous, value))
       }
     }
+    const CallbackIndex =
+      scenario.index === `BasicIndex`
+        ? SourceCommitBasicIndex
+        : SourceCommitBTreeIndex
     const indexes = [
       {
-        name: `callback`,
+        indexType: CallbackIndex,
         index: collection.createIndex((row) => row.value, {
-          indexType:
-            scenario.index === `BasicIndex`
-              ? SourceCommitBasicIndex
-              : SourceCommitBTreeIndex,
+          name: `callback`,
+          indexType: CallbackIndex,
         }),
       },
-      ...([BasicIndex, BTreeIndex] as const).map((indexType) => ({
-        name: indexType.name,
-        index: collection.createIndex((row) => row.value, { indexType }),
-      })),
+      ...createRetainedSourceIndexes(collection, history.constructorSpelling),
     ]
     const probes = [...queriedValues(history), earlierOptimisticValue, next + 1]
     const recorder = recordSourcePublications(
@@ -1203,8 +1249,9 @@ async function driveCaptureLifetime(
     const IndexType = scenario.index === `BasicIndex` ? BasicIndex : BTreeIndex
     const indexes = [
       {
-        name: `callback`,
+        indexType: IndexType,
         index: collection.createIndex((row) => row.value, {
+          name: `callback`,
           indexType: IndexType,
           options: {
             compareFn(left: number, right: number) {
@@ -1230,10 +1277,7 @@ async function driveCaptureLifetime(
           },
         }),
       },
-      ...([BasicIndex, BTreeIndex] as const).map((indexType) => ({
-        name: indexType.name,
-        index: collection.createIndex((row) => row.value, { indexType }),
-      })),
+      ...createRetainedSourceIndexes(collection, history.constructorSpelling),
     ]
     const recorder = recordSourcePublications(
       collection,
@@ -2284,7 +2328,39 @@ export const sourceComparatorPayloadCalibrations = (
 
 // Each new comparison branch rejects a wrong observation on a nearby control
 // that is valid even before the repair. Their final row reads stay intact.
+export const sourceIndexIdentityCalibrations = (
+  [`name`, `sameConstructor`, `retainedHandle`] as const
+).map((field) => ({
+  name: `rejects a retained index with a wrong ${field}`,
+  law: sourceComparatorPublicationLaw,
+  history: {
+    constructed: `BTreeIndex commits to an existing peer after rollback with the source key first`,
+  },
+  corrupt: (trace: ReadonlyArray<Observation>) =>
+    trace.map((entry) => {
+      if (entry.checkpoint !== rollbackSourceStart) return entry
+      const value = entry.value as RollbackSourceView
+      return {
+        ...entry,
+        value: {
+          ...value,
+          indexes: value.indexes.map((reader, position) =>
+            position === 2
+              ? {
+                  ...reader,
+                  ...(field === `name`
+                    ? { name: `wrong authored index` }
+                    : { [field]: false }),
+                }
+              : reader,
+          ),
+        },
+      }
+    }),
+}))
+
 export const sourceBoundaryCalibrations = [
+  ...sourceIndexIdentityCalibrations,
   {
     name: `rejects a retained index torn during an ordinary rollback publication`,
     law: sourceComparatorPublicationLaw,

@@ -928,9 +928,15 @@ async function observeInitialSettlement(
   try {
     const preload = live.preload()
     const immediate = observeCurrent()
-    assertInitialSettlementObservation(immediate, settlement, {
-      allowColdLoaderAsync: loaderCold,
-    })
+    try {
+      assertInitialSettlementObservation(immediate, settlement, {
+        allowColdLoaderAsync: loaderCold,
+      })
+    } catch (error) {
+      if (error instanceof Error)
+        rejectAt(`initial ordered window at the synchronous checkpoint`, error)
+      throw error
+    }
     await preload
     const settled = observeCurrent()
     expect(settled).toEqual({ rows: [1, 2], status: `ready` })
