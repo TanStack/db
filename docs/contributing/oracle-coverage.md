@@ -8655,7 +8655,24 @@ failed HEALTH-1; the adapter now reports every failed attempt after the
 join, with an error of its own for a timeout, and the receiver's channel
 surfaces a callback that throws as a detached rejection, so a health report
 that throws fails HEALTH-5 instead of crashing the driver. Both hosts pass
-with 110 Node and 271 Chromium units. The earlier
+with 110 Node and 271 Chromium units.
+
+Closing census (2026-11-30): a seed-2413 sweep of `db.ts`, `query-once.ts`,
+`realtime.ts`, and `functions.ts` together ran 537 mutants on Node: 493
+killed, 0 crashed, 44 gaps. Of the gaps, 32 are in `functions.ts` and are the
+groups described above: the subset query key's cursor and offset terms (a
+Query Collection ownership question), the key-order and page-boundary
+details of offset paging (indistinguishable in rows under a two-row cap and
+total orders), the defaulted request methods and signal arguments, the
+widest-page URL estimate, the pre-aborted-signal branch, and the listener
+housekeeping. The six in `query-once.ts` are the `{ expression, residual }`
+where form the builder never emits here and the defaulted method. The four
+in `realtime.ts` are the undefined change filter that JSON omits, the
+release of a pending channel when the last observer leaves while a
+replacement is still joining, and two optional chains on a required hook.
+The two in `db.ts` are the equivalent dropped cleanup value and the
+readiness guard on clearing a report, which nothing in the grammar can reach
+because no rejoin precedes the first ready. The earlier
 `transport-reconnect` declaration is withdrawn: for Supabase a socket loss
 and a retried attempt are the same `CHANNEL_ERROR`, and RECON-1 would have
 required the outage to stay out of health. Changes committed while the
