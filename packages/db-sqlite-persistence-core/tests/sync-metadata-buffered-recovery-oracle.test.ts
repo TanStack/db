@@ -25,7 +25,7 @@ import type { SessionObservation } from '../../db/tests/sync-metadata-session-or
 import type { PersistedTx } from '../src'
 
 const edits = [`set`, `clear`] as const
-const endings = [`apply`, `abandon`] as const
+const endings = [`apply`, `abandon`, `abandon during application`] as const
 type History = {
   edit: (typeof edits)[number]
   ending: (typeof endings)[number]
@@ -54,6 +54,10 @@ const heldRowLaw = `a buffered sync transaction cannot publish before handoff`
 const receiptLaw = `an applied receipt settles when its sync transaction applies or is abandoned`
 const recoveryLaw = `recovery publishes the row with its durable metadata`
 const reachLaw = `the durable peer edit and failed SQLite read both ran`
+const lateSeedLaw = `an unaccepted source write cannot claim a later storage seed`
+
+const lateRow = (rank: number) => ({ id: 1, v: { late: rank } })
+const lateMetadata = (rank: number) => ({ late: rank })
 
 // Keep what a subscriber read at the time of the callback.
 const publishedRow = (observation: SessionObservation): PublishedRow =>
@@ -65,13 +69,14 @@ const publishedRow = (observation: SessionObservation): PublishedRow =>
 oracleProperty<History, Expected>({
   id: `sync-metadata-session.sqlite-buffered-source-after-silent-peer`,
   law: {
-    statement: `The applied receipt and public row wait for the buffered partial update. After a failed read, recovery publishes the row with its durable metadata or abandons the update without undoing the peer edit.`,
+    statement: `The applied receipt and public row wait for the buffered partial update. After a failed read, recovery publishes the row with its durable metadata or abandons the update without undoing the peer edit. A canceled source write cannot prevent a later seed from replacing a stored seed.`,
     authority: `SyncConfig.commit and sync metadata session decisions D4, D9, D18 and D21.`,
     limits: `One Node SQLite database, two coordinators and one cached row. The peer commits before the held read and its notice is dropped at the receiver.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.seedBaselineMetadata`,
     `src/persisted.ts#PersistedCollectionRuntime.applyBufferedTransactionsWithBaselineUnsafe`,
+    `src/persisted.ts#applyTransactionToCollection`,
   ],
   histories: {
     arbitrary: fc.record({
@@ -105,9 +110,14 @@ oracleProperty<History, Expected>({
     model.writeRow(1, { id: 1, v: { source: sourceValue } }, `update`)
     model.commit()
     const held = model.observe()
-    if (ending === `abandon`) model.abandon()
+    if (ending !== `apply`) model.abandon()
     model.release()
     const after = model.observe()
+    model.seed(1, lateRow(sourceValue), {
+      present: true,
+      value: lateMetadata(peerValue),
+    })
+    const afterSeed = publishedRow(model.observe())
     return {
       publication: ending === `apply` ? publishedRow(after) : undefined,
       cuts: [
@@ -136,7 +146,7 @@ oracleProperty<History, Expected>({
         [
           `receipt rejection`,
           receiptLaw,
-          ending === `abandon` ? `AbortError` : undefined,
+          ending === `apply` ? undefined : `AbortError`,
         ],
         [
           `receiver and storage after release`,
@@ -147,11 +157,15 @@ oracleProperty<History, Expected>({
             durableMetadata: model.storedRowMetadata()[1],
           },
         ],
+        [`late seed after ordinary storage read`, lateSeedLaw, afterSeed],
       ],
     }
   },
   driver: async ({ edit, ending, peerValue, sourceValue }, observe) => {
     let failedReads = 0
+    let abortOnApplication = false
+    let abortedDuringApplication = false
+    const controller = new AbortController()
     const receiptSettled = (error?: unknown) => {
       observe(`receiver at receipt settlement`, publishedRow(driver.observe()))
       observe(`receipt rejection`, error instanceof Error ? error.name : error)
@@ -159,6 +173,17 @@ oracleProperty<History, Expected>({
     const driver = await createSQLiteDriver(persistedReadUnhydratedGrammar, {
       preloadDemand: false,
       recordRecoveryInputs: false,
+      sourceCommitController: () => controller,
+      beforeRowKeyLookup: (row) => {
+        if (
+          abortOnApplication &&
+          isDeepStrictEqual(row.v, { source: sourceValue })
+        ) {
+          abortOnApplication = false
+          abortedDuringApplication = true
+          controller.abort()
+        }
+      },
       onHeldSubsetReadFailure: () => {
         failedReads++
       },
@@ -198,7 +223,8 @@ oracleProperty<History, Expected>({
         publications: [...publications],
       })
       observe(heldReceiptCut, held.receipts)
-      if (ending === `abandon`) driver.abandon!()
+      if (ending === `abandon`) controller.abort()
+      abortOnApplication = ending === `abandon during application`
       await driver.release()
       await driver.settle()
       observe(failedReadCut, failedReads)
@@ -209,7 +235,15 @@ oracleProperty<History, Expected>({
         durableRow: driver.storedRows?.()[1],
         durableMetadata: driver.storedRowMetadata?.()[1],
       })
-      observe(publicationsCut, publications)
+      observe(publicationsCut, [...publications])
+      observe(`aborted during application`, abortedDuringApplication)
+      await driver.restoreDemand({ limit: 20 })
+      driver.seed!(1, lateRow(sourceValue), lateMetadata(peerValue))
+      await driver.flush()
+      observe(
+        `late seed after ordinary storage read`,
+        publishedRow(driver.observe()),
+      )
     } finally {
       unsubscribe()
       await driver.cleanup()
@@ -267,7 +301,15 @@ oracleProperty<History, Expected>({
       ]
     if (isDeepStrictEqual(receipt, [`rejected`]))
       return [
-        stateOf({ edit: edit === `set` ? `set` : `clear`, ending: `abandon` }),
+        stateOf({
+          edit: edit === `set` ? `set` : `clear`,
+          ending: trace.some(
+            ({ checkpoint, value }) =>
+              checkpoint === `aborted during application` && value === true,
+          )
+            ? `abandon during application`
+            : `abandon`,
+        }),
       ]
     return []
   },

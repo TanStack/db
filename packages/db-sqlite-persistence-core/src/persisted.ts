@@ -1295,9 +1295,6 @@ function toMetadataMutations<K>(
 type BufferedSyncTransaction<T extends object, TKey extends string | number> = {
   operations: Array<NormalizedSyncOperation<T, TKey>>
   partialUpdateOperationIndexes: Set<number>
-  // Operations written as inserts. An insert names the whole row, so it
-  // replaces the row it lands on, in the Collection and in storage.
-  insertOperations: Set<NormalizedSyncOperation<T, TKey>>
   rowMetadataWrites: Map<TKey, MetadataWrite>
   collectionMetadataWrites: Map<string, MetadataWrite>
   hydrationSequence?: number
@@ -1323,7 +1320,7 @@ type BufferedSyncTransaction<T extends object, TKey extends string | number> = {
     rows: Array<{ key: TKey; value: T; metadata?: unknown }>,
   ) => void
   applyToCollection: () => SyncAppliedReceipt
-  shouldFailStopOnAbort?: () => boolean
+  shouldFailStopOnAbort?: () => true | undefined
   resolveApplied?: () => void
   rejectApplied?: (error: unknown) => void
 }
@@ -1356,12 +1353,14 @@ type OpenSyncTransaction<T extends object, TKey extends string | number> = Omit<
   signal?: AbortSignal
   applicationReceipt?: SyncAppliedReceipt
   operationKeys: Set<TKey>
-  queuedBecauseHydrating: boolean
+  // An insert names the whole row even when it hands a judged update to core.
+  insertOperations: Set<NormalizedSyncOperation<T, TKey>>
+  queuedBecauseHydrating?: boolean
   // Set by `reserveCommitTurn`: every hydration waits for this commit.
   reservesCommitTurn?: boolean
   // Settles once the reservation ends; every wait shares it.
   reservationEnded?: Promise<void>
-  hasDependentSuccessor: boolean
+  hasDependentSuccessor?: true
   // Every outcome of the transaction releases its admission waiters.
   publicationAdmissionWaiters?: Set<() => void>
   terminalFailure?: { error: unknown }
@@ -4546,7 +4545,7 @@ class PersistedCollectionRuntime<
   private rejectBufferedSyncTransaction(
     transaction: BufferedSyncTransaction<T, TKey>,
     recover: boolean,
-  ): false {
+  ): void {
     if (recover) {
       // Recovery needs this apply mutex. Start it after the abandoned turn;
       // the old transaction must never replay into the new cache generation.
@@ -4561,38 +4560,41 @@ class PersistedCollectionRuntime<
     const error = new SyncTransactionAbortedError()
     if (!transaction.rejectApplied) throw error
     transaction.rejectApplied(error)
-    return false
   }
 
   // Check synchronously at the application boundary: renewal may return
   // before a paused run's continuation observes expiry or scoped recovery.
   private isBufferedSyncTransactionCurrent(
     transaction: BufferedSyncTransaction<T, TKey>,
-  ): boolean {
-    this.throwIfTerminal()
+  ): true | undefined {
+    // A replacement run owns its own failure. Retired work still aborts.
     this.throwIfLifecycleReplaced(transaction.lifecycleGeneration)
+    this.throwIfTerminal()
     const expired = this.hasExpiredCacheClaim()
     if (
-      (transaction.admittedStorageCollectionId !== undefined &&
-        transaction.admittedStorageCollectionId !== this.storageCollectionId) ||
+      transaction.admittedStorageCollectionId !== this.storageCollectionId ||
       this.scopedRecoveryPending ||
       expired
-    )
-      return this.rejectBufferedSyncTransaction(transaction, expired)
+    ) {
+      this.rejectBufferedSyncTransaction(transaction, expired)
+      return
+    }
     return true
   }
 
   private async admitBufferedSyncTransactionUnsafe(
     transaction: BufferedSyncTransaction<T, TKey>,
     scopedAdapter?: HydrationPersistenceAdapter,
-  ): Promise<boolean> {
-    if (!this.isBufferedSyncTransactionCurrent(transaction)) return false
+  ): Promise<true | undefined> {
+    if (!this.isBufferedSyncTransactionCurrent(transaction)) return
+    const adapter = scopedAdapter ?? this.persistence.adapter
     if (
-      this.cacheGenerationClaim &&
-      (scopedAdapter ?? this.persistence.adapter).renewCacheGenerationClaim &&
-      !(await this.renewCacheClaim(scopedAdapter ?? this.persistence.adapter))
-    )
-      return this.rejectBufferedSyncTransaction(transaction, true)
+      adapter.renewCacheGenerationClaim &&
+      !(await this.renewCacheClaim(adapter))
+    ) {
+      this.rejectBufferedSyncTransaction(transaction, true)
+      return
+    }
     return true
   }
 
@@ -6964,8 +6966,11 @@ function createWrappedSyncConfig<
         },
         reserveCommitTurn: () => {
           const openTransaction = getOpenTransaction()
-          // A transaction a reset abandoned cannot reserve again.
-          if (openTransaction && !openTransaction.terminalFailure)
+          // An abandoned transaction or a failed run cannot reserve again.
+          if (
+            openTransaction &&
+            !(openTransaction.terminalFailure ?? getTerminalFailure())
+          )
             openTransaction.reservesCommitTurn = true
         },
         hydrateBaseline: async () => {
@@ -7095,7 +7100,6 @@ function createWrappedSyncConfig<
           // A snapshot replaces every synced row, durable ones included, as a
           // truncate at its start does.
           if (options?.snapshot) runtime.noteSourceTruncate()
-          const terminalFailure = getTerminalFailure()
           const transaction: OpenSyncTransaction<T, TKey> = {
             operations: [],
             partialUpdateOperationIndexes: new Set(),
@@ -7108,11 +7112,6 @@ function createWrappedSyncConfig<
             beginOptions: options,
             lifecycleGeneration: runtime.getLifecycleGeneration(),
             operationKeys: new Set(),
-            hasDependentSuccessor: false,
-            // A transaction binds to a storage read when it commits
-            // (decision 12), so it may stay open across one.
-            queuedBecauseHydrating: false,
-            ...(terminalFailure === undefined ? {} : { terminalFailure }),
           }
           if (options?.snapshot) endDemandCoverage(transaction)
           transactionStack.push(transaction)
@@ -7370,7 +7369,6 @@ function createWrappedSyncConfig<
             operations: openTransaction.operations,
             partialUpdateOperationIndexes:
               openTransaction.partialUpdateOperationIndexes,
-            insertOperations: openTransaction.insertOperations,
             rowMetadataWrites: openTransaction.rowMetadataWrites,
             collectionMetadataWrites: openTransaction.collectionMetadataWrites,
             hydrationSequence: openTransaction.hydrationSequence,

@@ -99,6 +99,8 @@ export const properties: ReadonlyArray<string> = [
   `persistence.persisted-read-reservation`,
   `persistence.hydration-source-routing`,
   `persistence.buffered-receipt-causal-replay`,
+  `persistence.durable-resume-declarations`,
+  `persistence.subset-handoff-receipt`,
 ]
 
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
@@ -206,6 +208,6 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
     `persistence`,
-    `hydration-boundary-commit hydration-straddle-fifo hydration-straddle-abort buffered-abort-readiness queued-hydration-publication durable-row-shape accepted-row-validation retirement-during-metadata-read same-term-notice-after-reset eager-reset-during-startup-metadata startup-stream-fences-peer-metadata startup-metadata-claim-admission retired-startup-metadata-keeps-live-cursor targeted-partial-transition targeted-seed-replacement targeted-same-key-order rotated-reacquisition rotated-reacquisition-fixed on-demand-evidence-baseline on-demand-evidence-force-reload persisted-read-row-algebra persisted-read-re-reserve persisted-read-reservation hydration-source-routing buffered-receipt-causal-replay`,
+    `hydration-boundary-commit hydration-straddle-fifo hydration-straddle-abort buffered-abort-readiness queued-hydration-publication durable-row-shape accepted-row-validation retirement-during-metadata-read same-term-notice-after-reset eager-reset-during-startup-metadata startup-stream-fences-peer-metadata startup-metadata-claim-admission retired-startup-metadata-keeps-live-cursor targeted-partial-transition targeted-seed-replacement targeted-same-key-order rotated-reacquisition rotated-reacquisition-fixed on-demand-evidence-baseline on-demand-evidence-force-reload persisted-read-row-algebra persisted-read-re-reserve persisted-read-reservation hydration-source-routing buffered-receipt-causal-replay durable-resume-declarations subset-handoff-receipt`,
   ],
 ]

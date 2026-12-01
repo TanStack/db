@@ -1076,3 +1076,33 @@ refused-renewal history runs against the recording provider, native SQLite,
 and Chromium Worker OPFS. The driver has the provider refuse renewal while
 the wrapper's local clock still sees a live claim. It checks the rejected
 receipt and the next durable write in the replacement generation.
+
+### Separate source receipts from replacement startup errors
+
+The sync run lifetime assigns each receipt to its own run. The new
+history reloads a Collection while an ordinary source write is waiting
+for claim renewal. The replacement's cache claim fails before it enters
+the apply queue. The same comparison checks the caller of reload and the
+retired source receipt.
+
+Each campaign constructs the failed replacement at two cuts, five
+times per cut on each host. Before the repair, eight generated checks
+across the recording and native SQLite providers returned the replacement
+error for the retired receipt. The successful reload control still
+rejects the old receipt and admits a fresh durable write. Checking the
+lifetime before the current run's terminal state preserves both results.
+The source admission tests pass on both Node providers. Chromium OPFS
+passes all eight focused failed-replacement checks.
+
+The same audit checks source declarations at durability and the subset
+load's settlement after a buffered abort. Seed 2220047 run e39266d470e4
+rejected all five selected variants. They drop the reservation capability,
+the hydration sequence, the expected resume generation, the predecessor
+cursor, or the abort signal. The held-seed native oracle also rejected
+both variants that claim source authority after a canceled handoff.
+
+The retirement and first durability failure cases rejected both omitted
+run checks. The tests also rejected failing to settle an expired source
+receipt (a2d35c2a687b) and making the queued receipt wait for renewal of
+an expired claim (6587514f55ef). The latter holds the provider's renewal
+until the driver has observed which operation the source waits for.

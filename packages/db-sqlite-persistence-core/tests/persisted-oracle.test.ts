@@ -8010,3 +8010,297 @@ oracleProperty<MetadataReadRetirement, unknown>({
       expected,
     ) ?? pass,
 })
+
+// A durable commit can advance the source's expected resume generation. A
+// separate source progress claim travels to the provider with that write.
+const resumeCommitCuts = [
+  `owned with progress`,
+  `owned without progress`,
+  `unowned with progress`,
+  `unowned without progress`,
+] as const
+type ResumeCommit = { cut: (typeof resumeCommitCuts)[number]; rank: number }
+const resumeCommitLaw = `a source receipt preserves its resume declarations`
+
+oracleProperty<ResumeCommit, unknown>({
+  id: `persistence.durable-resume-declarations`,
+  law: {
+    statement: `An expected nonempty commit advances the generation that the source can certify. An unexpected write makes the previous generation incompatible. The source can reserve its expected commit. A declared predecessor reaches the provider with the durable transaction. Only an open live transaction can reserve the read.`,
+    authority: `The SyncPersistenceCapability resumeSnapshot contract, including expectCurrentCommit and expectSourceProgress.`,
+    limits: `One on-demand Collection, a successful source commit, then one storage failure, with a controlled provider that supports resume evidence. Native SQLite separately judges source-progress compatibility.`,
+  },
+  owns: [
+    `src/persisted.ts#commit`,
+    `src/persisted.ts#reserveCommitTurn`,
+    `src/persisted.ts#PersistedCollectionRuntime.recordDurableSourceCommit`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      cut: fc.constantFrom(...resumeCommitCuts),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_093],
+    runs: 8,
+    states: resumeCommitCuts,
+    constructed: resumeCommitCuts.map((cut) => ({
+      name: cut,
+      enters: [cut],
+      build: (history) => ({ ...history, cut }),
+    })),
+  },
+  model: ({ cut, rank }) => ({
+    initialEvidence: `consistent`,
+    evidence: cut.startsWith(`owned`) ? `consistent` : `incompatible`,
+    providerProgress: cut.endsWith(`with progress`)
+      ? { key: `cursor`, previous: `epoch-${rank}` }
+      : undefined,
+    durableRow: { id: `next`, title: `Source ${rank}` },
+    durableCursor: { epoch: rank + 1 },
+    readsOwnReservation: cut.startsWith(`owned`) ? `rejected` : undefined,
+    terminalReservationPreservesError: true,
+  }),
+  driver: async ({ cut, rank }, observe) => {
+    const adapter = {
+      ...createRecordingAdapter(),
+      supportsSourceProgress: true,
+    }
+    const coordinator = createCoordinatorHarness()
+    let source!: TodoSyncParams
+    let providerProgress: PersistedTx[`sourceProgress`]
+    let rejectWrites = false
+    const writeError = new Error(`resume provider is offline`)
+    const acknowledge = coordinator.requestApplyCommittedTx
+    coordinator.requestApplyCommittedTx = async (id, tx) => {
+      if (rejectWrites) throw writeError
+      await adapter.applyCommittedTx({ kind: `eager`, collectionId: id }, tx)
+      providerProgress = tx.sourceProgress
+      return acknowledge(id, tx)
+    }
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: `resume-declarations-${rank}`,
+        syncMode: `on-demand`,
+        getKey: (row) => row.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            controls.markReady()
+            return { loadSubset: () => true }
+          },
+        },
+        persistence: { adapter, coordinator },
+      }),
+    )
+    try {
+      collection.startSyncImmediate()
+      await collection.stateWhenReady()
+      const capability = source.metadata!.persistence!
+      const resume = capability.resumeSnapshot
+      const initialEvidence = resume.getKeySetEvidence()?.status
+      capability.reserveCommitTurn()
+      source.begin()
+      let readsOwnReservation: string | undefined
+      if (cut.startsWith(`owned`)) {
+        capability.reserveCommitTurn()
+        readsOwnReservation = await capability.hydrateBaseline().then(
+          () => `fulfilled`,
+          () => `rejected`,
+        )
+        resume.expectCurrentCommit()
+      }
+      if (cut.endsWith(`with progress`))
+        resume.expectSourceProgress!({
+          key: `cursor`,
+          previous: `epoch-${rank}`,
+        })
+      source.write({
+        type: `insert`,
+        value: { id: `next`, title: `Source ${rank}` },
+      })
+      source.metadata!.collection.set(`cursor`, { epoch: rank + 1 })
+      await source.commit()
+      await resume.certify()
+      const evidence = resume.getKeySetEvidence()?.status
+      // Fail after the modeled durable write. A follow-up reservation must
+      // leave the provider failure visible at the source's baseline request.
+      rejectWrites = true
+      source.begin()
+      source.write({
+        type: `insert`,
+        value: { id: `failed`, title: `Rejected at storage` },
+      })
+      const failure = await Promise.resolve(source.commit()).then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+      source.begin()
+      capability.reserveCommitTurn()
+      const baselineFailure = await capability.hydrateBaseline().then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+      await Promise.resolve(source.commit()).catch(() => undefined)
+      observe(`resume declaration reached`, cut)
+      observe(`certified source commit`, {
+        initialEvidence,
+        evidence,
+        providerProgress,
+        durableRow: adapter.rows.get(`next`),
+        durableCursor: adapter.collectionMetadata.get(`cursor`),
+        readsOwnReservation,
+        terminalReservationPreservesError:
+          failure !== undefined && failure === baselineFailure,
+      })
+    } catch (error) {
+      observe(`certified source commit`, {
+        sourceFailure: error instanceof Error ? error.name : String(error),
+      })
+    } finally {
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `resume declaration reached` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `certified source commit`,
+      resumeCommitLaw,
+      trace.find(({ checkpoint }) => checkpoint === `certified source commit`)
+        ?.value,
+      expected,
+    ) ?? pass,
+})
+
+// A subset read that completes successfully still owes the source receipt it
+// hands to core. An abort during that handoff rejects both promises.
+const handoffCuts = [`applied handoff`, `aborted handoff`] as const
+type Handoff = { cut: (typeof handoffCuts)[number]; rank: number }
+const handoffLaw = `subset and source observe the same handoff rejection`
+
+oracleProperty<Handoff, unknown>({
+  id: `persistence.subset-handoff-receipt`,
+  law: {
+    statement: `If a source commit aborts during the buffered handoff, the subset load and source receipt reject with the same error. The abandoned row reaches neither the Collection nor storage. A successful handoff fulfills both promises.`,
+    authority: `SyncConfig.commit, the subset load contract, and the operation-owned receipt rule for buffered hydration.`,
+    limits: `One controlled on-demand read, one queued insert, and an abort from the row-key callback during handoff.`,
+  },
+  owns: [
+    `src/persisted.ts#commit`,
+    `src/persisted.ts#PersistedCollectionRuntime.applyBufferedSyncTransactionUnsafe`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      cut: fc.constantFrom(...handoffCuts),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_094],
+    runs: 8,
+    states: handoffCuts,
+    constructed: handoffCuts.map((cut) => ({
+      name: cut,
+      enters: [cut],
+      build: (history) => ({ ...history, cut }),
+    })),
+  },
+  model: ({ cut, rank }) => {
+    const canceled = cut === `aborted handoff`
+    const status = canceled ? `rejected` : `fulfilled`
+    const row = canceled ? undefined : { id: `next`, title: `Row ${rank}` }
+    return {
+      load: status,
+      receipt: status,
+      sameError: canceled,
+      visible: row,
+      durable: row,
+    }
+  },
+  driver: async ({ cut, rank }, observe) => {
+    const adapter = createRecordingAdapter()
+    const loading = createEventGate()
+    const resumeLoad = createEventGate()
+    const abort = new AbortController()
+    let holdNextRead = true
+    let abortNextWrite = false
+    let source!: TodoSyncParams
+    const read = adapter.loadSubset.bind(adapter)
+    adapter.loadSubset = async (...args) => {
+      if (holdNextRead) {
+        holdNextRead = false
+        loading.resolve()
+        await resumeLoad.promise
+      }
+      return read(...args)
+    }
+    const value = { id: `next`, title: `Row ${rank}` }
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: `subset-handoff-${rank}`,
+        syncMode: `on-demand`,
+        getKey: (row) => {
+          if (abortNextWrite && row === value) {
+            abortNextWrite = false
+            abort.abort()
+          }
+          return row.id
+        },
+        sync: {
+          sync: (controls) => {
+            source = controls
+            controls.markReady()
+            return { loadSubset: () => true }
+          },
+        },
+        persistence: { adapter },
+      }),
+    )
+    const pending: Array<Promise<unknown>> = []
+    try {
+      collection.startSyncImmediate()
+      await collection.stateWhenReady()
+      const load = Promise.resolve(collection._sync.loadSubset({ limit: 1 }))
+      pending.push(load)
+      void load.catch(() => undefined)
+      await atPersistedOracleCheckpoint(loading.promise, `subset read held`)
+      source.begin()
+      source.write({ type: `insert`, value })
+      const receipt = Promise.resolve(source.commit(abort.signal))
+      pending.push(receipt)
+      void receipt.catch(() => undefined)
+      abortNextWrite = cut === `aborted handoff`
+      resumeLoad.resolve()
+      const [loadResult, sourceResult] = await Promise.allSettled([
+        load,
+        receipt,
+      ])
+      observe(`subset handoff reached`, cut)
+      observe(`subset handoff outcome`, {
+        load: loadResult.status,
+        receipt: sourceResult.status,
+        sameError:
+          loadResult.status === `rejected` &&
+          sourceResult.status === `rejected` &&
+          loadResult.reason === sourceResult.reason,
+        visible: collection.base.get(value.id),
+        durable: adapter.rows.get(value.id),
+      })
+    } finally {
+      resumeLoad.resolve()
+      await Promise.allSettled(pending)
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `subset handoff reached` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `subset handoff outcome`,
+      handoffLaw,
+      trace.find(({ checkpoint }) => checkpoint === `subset handoff outcome`)
+        ?.value,
+      expected,
+    ) ?? pass,
+})

@@ -18,10 +18,13 @@ export type SourceClaimCut =
   | `expired`
   | `expired-during-baseline`
   | `queued-expired-during-baseline`
+  | `queued-expired-after-baseline`
   | `queued-recovery-pending`
   | `recovery-pending`
   | `recovery-during-renewal`
   | `ordinary-recovery-during-renewal`
+  | `ordinary-reload-during-renewal`
+  | `ordinary-reload-fails-during-renewal`
   | `ordinary-recovery-after-renewal`
   | `ordinary-recovery-after-refused-renewal`
   | `ordinary-expired-after-renewal`
@@ -40,6 +43,7 @@ export type SourceClaimObservation = {
   cut: SourceClaimCut
   reached: boolean
   requestLocalReadFailed: boolean
+  waitsForRetiredRenewal: boolean
   baselineReads: number
   rotations: number
   outcomes: Array<{
@@ -90,6 +94,10 @@ export async function runSourceClaimHistory(
 ): Promise<SourceClaimObservation> {
   const queued = history.cut.startsWith(`queued-`)
   const ordinary = history.cut.startsWith(`ordinary-`)
+  const reloadFails = history.cut === `ordinary-reload-fails-during-renewal`
+  const reloadDuringRenewal =
+    reloadFails || history.cut === `ordinary-reload-during-renewal`
+  const reloadFailure = new Error(`replacement cache claim failed`)
   const ordinaryAtTurn =
     history.cut === `ordinary-expired-at-turn` ||
     history.cut === `ordinary-recovery-pending`
@@ -132,9 +140,11 @@ export async function runSourceClaimHistory(
   const { adapter } = store
   let currentStorage: string | undefined
   let nextStorage: string | undefined
+  let rejectReloadClaim = false
   if (adapter.claimCacheGeneration) {
     const claim = adapter.claimCacheGeneration.bind(adapter)
     adapter.claimCacheGeneration = async (...args) => {
+      if (rejectReloadClaim) throw reloadFailure
       const claimed = await claim(...args)
       currentStorage = claimed.storageCollectionId
       return claimed
@@ -149,6 +159,8 @@ export async function runSourceClaimHistory(
     recovered = gate()
   const renewalEntered = gate(),
     releaseRenewal = gate()
+  const retiredRenewalEntered = gate()
+  let waitsForRetiredRenewal = false
   let holdFirst = true,
     holdRead = true
   let baselineReads = 0,
@@ -158,14 +170,18 @@ export async function runSourceClaimHistory(
     requestLocalReadFailed: false,
     predecessorDurable: false,
     successorsSettled: false,
+    expiredAfterBaseline: false,
+    observedReloadFailure: false,
   }
   const readError = new Error(`live baseline read failed`)
   let source!: TodoSyncParams
   const receipts: Array<Promise<unknown>> = []
   let read: Promise<unknown> | undefined, recovery: Promise<unknown> | undefined
+  let reload: Promise<void> | undefined
   let result: SourceClaimObservation | undefined
   let primaryFailure: unknown
   let hasPrimaryFailure = false
+  let sentFirstCommit = false
   const cleanupFailures: Array<unknown> = []
   const decorate = (
     scope: HydrationPersistenceAdapter,
@@ -185,6 +201,11 @@ export async function runSourceClaimHistory(
     renewCacheGenerationClaim:
       scope.renewCacheGenerationClaim &&
       (async (...args) => {
+        if (premise.expiredAfterBaseline && !rotations) {
+          waitsForRetiredRenewal = !premise.successorsSettled
+          retiredRenewalEntered.resolve()
+          await releaseRenewal.promise
+        }
         if (
           measuring &&
           !refusedRenewal &&
@@ -196,7 +217,8 @@ export async function runSourceClaimHistory(
         const expiration = await scope.renewCacheGenerationClaim!(...args)
         if (
           measuring &&
-          (history.cut.endsWith(`recovery-during-renewal`) ||
+          (reloadDuringRenewal ||
+            history.cut.endsWith(`recovery-during-renewal`) ||
             history.cut === `ordinary-recovery-after-renewal` ||
             history.cut === `ordinary-expired-after-renewal`)
         ) {
@@ -234,7 +256,16 @@ export async function runSourceClaimHistory(
           now += ttl + history.elapsed
         if (history.cut === `live-read-error`) throw readError
       }
-      return scope.loadResumeSnapshot(...args)
+      const snapshot = await scope.loadResumeSnapshot(...args)
+      if (
+        measuring &&
+        args[1]?.includeRows !== false &&
+        history.cut === `queued-expired-after-baseline`
+      ) {
+        premise.expiredAfterBaseline = true
+        now += ttl + history.elapsed
+      }
+      return snapshot
     },
     applyCommittedTx: async (...args) => {
       const mutations = args[1].mutations
@@ -328,7 +359,18 @@ export async function runSourceClaimHistory(
     source.begin()
     source.write({ type: `insert`, value: { id: `gate`, title: `gate` } })
     const first = commit()
-    await bounded(firstEntered.promise, `gate write`)
+    sentFirstCommit = true
+    await bounded(
+      Promise.race([
+        firstEntered.promise,
+        first.then(() => {
+          throw new Error(
+            `A live source receipt fulfilled before it reached storage`,
+          )
+        }),
+      ]),
+      `gate write`,
+    )
     if (queued || ordinary) {
       // With no outstanding ordinary commit, source work admitted during the
       // held read belongs to its replay queue and carries receipt callbacks.
@@ -410,12 +452,31 @@ export async function runSourceClaimHistory(
     if (queued) releaseRead.resolve()
     releaseOlder.resolve()
     if (
+      reloadDuringRenewal ||
       history.cut.endsWith(`recovery-during-renewal`) ||
       history.cut === `ordinary-recovery-after-renewal` ||
       history.cut === `ordinary-expired-after-renewal`
     ) {
-      await bounded(renewalEntered.promise, `claim renewal held`)
-      if (
+      await bounded(
+        Promise.race([
+          renewalEntered.promise,
+          Promise.allSettled(successors).then(() => {
+            throw new Error(`Source receipts settled before the held renewal`)
+          }),
+        ]),
+        `claim renewal held`,
+      )
+      if (reloadDuringRenewal) {
+        rejectReloadClaim = reloadFails
+        reload = collection.reload().catch((error) => {
+          if (!reloadFails || error !== reloadFailure) throw error
+          premise.observedReloadFailure = true
+        })
+        void reload.catch(() => undefined)
+        // The replacement can fail its claim before it needs the apply mutex.
+        // The retired receipt must remain separate from that fresh error.
+        if (reloadFails) await bounded(reload, `replacement claim failed`)
+      } else if (
         history.cut !== `ordinary-recovery-after-renewal` &&
         history.cut !== `ordinary-expired-after-renewal`
       ) {
@@ -424,10 +485,17 @@ export async function runSourceClaimHistory(
       }
       releaseRenewal.resolve()
     }
-    const settled = await bounded(
-      Promise.allSettled(successors),
-      `successor receipt`,
-    )
+    const settlement = Promise.allSettled(successors)
+    if (history.cut === `queued-expired-after-baseline`) {
+      // An offline provider can stall renewal of a retired generation.
+      // The source receipt must settle without waiting for that operation.
+      await bounded(
+        Promise.race([settlement, retiredRenewalEntered.promise]),
+        `expired source or retired renewal`,
+      )
+      releaseRenewal.resolve()
+    }
+    const settled = await bounded(settlement, `successor receipt`)
     // Recovery is scheduled after rejecting the commit. Only wait for it if
     // production started it, so a terminal failure remains a recorded result.
     for (
@@ -438,6 +506,7 @@ export async function runSourceClaimHistory(
       await new Promise<void>((resolve) => setTimeout(resolve, 0))
     if (rotations) await bounded(recovered.promise, `scoped recovery`)
     if (recovery) await bounded(recovery, `requested recovery`)
+    if (reload) await bounded(reload, `fresh run ready`)
     if (queued && read)
       await bounded(
         read.catch(() => undefined),
@@ -451,6 +520,10 @@ export async function runSourceClaimHistory(
       reached:
         reached &&
         (!queued || premise.requestLocalReadFailed) &&
+        (history.cut !== `queued-expired-after-baseline` ||
+          premise.expiredAfterBaseline) &&
+        (!reloadDuringRenewal || reload !== undefined) &&
+        (!reloadFails || premise.observedReloadFailure) &&
         (history.cut !== `ordinary-recovery-after-renewal` ||
           continuation.recoveryBeforeApplication) &&
         (!history.cut.startsWith(`ordinary-expired-after-`) ||
@@ -458,6 +531,7 @@ export async function runSourceClaimHistory(
         (history.cut !== `ordinary-recovery-after-refused-renewal` ||
           refusedRenewal),
       requestLocalReadFailed: premise.requestLocalReadFailed,
+      waitsForRetiredRenewal,
       baselineReads,
       rotations,
       outcomes: settled.map((outcome) => ({
@@ -506,8 +580,29 @@ export async function runSourceClaimHistory(
     }
     result.nextStatus = collection.status
   } catch (error) {
-    hasPrimaryFailure = true
-    primaryFailure = error
+    if (sentFirstCommit && !result) {
+      // After public source entry, refusal or failure to settle a legal
+      // receipt is an observation. Setup errors still fail the driver.
+      result = {
+        cut: history.cut,
+        reached: false,
+        requestLocalReadFailed: premise.requestLocalReadFailed,
+        waitsForRetiredRenewal,
+        baselineReads,
+        rotations,
+        outcomes: [],
+        status: collection.status,
+        shared: null,
+        next: `not-admitted`,
+        nextStatus: collection.status,
+        nextRows: { public: null, durable: null, currentTarget: null },
+        executionErrors: [describeOracleCleanupError(error)],
+        cleanupErrors: [],
+      }
+    } else {
+      hasPrimaryFailure = true
+      primaryFailure = error
+    }
   } finally {
     releaseFirst.resolve()
     releaseRead.resolve()

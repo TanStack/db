@@ -5996,9 +5996,23 @@ queued sets and deletes, and an open set or delete that hides a queued
 write from get or list. It compares successor receipts and durable
 metadata after the predecessor aborts.
 
-The reload-class witness now also registers each of its 30 fixed histories
-as a Vitest case on real Chromium OPFS. Both entry points use the same
-browser driver, model, and reload comparison.
+The reload-class witness registers its 29 fixed histories and its
+determinism check as 30 Vitest cases on real Chromium OPFS. The Playwright
+cases use the same browser driver, model, and reload comparison.
+
+The source claim property pauses renewal while a reload replaces the
+run. The old receipt rejects with `AbortError` whether the replacement
+starts or its cache claim fails. The replacement owns its exact startup
+error. The generated replay also expires a queued claim after its
+baseline read and checks the rejected receipt and the next durable write.
+
+`persistence.durable-resume-declarations` crosses reserved and unreserved
+source writes with and without a predecessor cursor. It checks the
+certified key set and the provider's durable row and cursor.
+`persistence.subset-handoff-receipt` checks that a subset load and a
+buffered source receipt share the same error when the row-key callback
+aborts application. Its successful control checks both receipts and
+the durable row.
 
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces
