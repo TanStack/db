@@ -81,7 +81,7 @@ serial execution where a shared database requires it. The receiver groups,
 `adapter-browser-1` to `adapter-browser-6`, run the adapter oracle Chromium
 receivers of `packages/browser-db-sqlite-persistence` as `receiver` entries of
 `scripts/ci-tests.mjs`, one at a time, with the same remainder rule as the
-package jobs: a new receiver runs in `adapter-browser-1` without an edit. Each
+package jobs: a new receiver runs in `adapter-browser-5` without an edit. Each
 receiver group should finish in about 30 minutes, and none over 35. The final
 `Run E2E Tests` check requires all groups to succeed. Superseded runs are
 cancelled per PR. Existing Electric and mobile-runtime enablement conditions

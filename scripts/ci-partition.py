@@ -30,15 +30,18 @@ The measurements live in `scripts/ci-partition.json`:
       }
     }
 
-`seconds` is the entry's time on CI beside its neighbours. `typecheck` names
+`seconds` is the entry's time on CI beside its neighbours. `heavy` marks an
+entry that slows its neighbours (the native PowerSync processes), and the
+group's `maxHeavyPerJob` caps how many share a job. `typecheck` names
 the package whose Vitest typecheck the entry runs: two such entries of one
 package cannot share a job. `parts` gives the measured or estimated seconds of
 the entry's fixed, random and other parts; the solver may run the whole entry
 or all three parts, never both. `--no-split` forbids the parts.
 
-The solver balances each job's load, `sum / slots`. An entry longer than that
-load still bounds its job, and the exact `slots`-machine schedule can be longer
-than the load, so the list simulation below is the number to compare with CI.
+A job's time is approximated as `max(sum / slots, longest entry)`. The solver
+minimises the largest of these, then balances the other jobs' loads. The exact
+`slots`-machine schedule can be longer, so the list simulation below is the
+number to compare with CI.
 """
 
 from __future__ import annotations
@@ -63,6 +66,7 @@ def expand(entries: list[dict], split: bool) -> list[dict]:
                     {
                         "name": f"{entry['name']} {part}",
                         "seconds": seconds,
+                        "heavy": entry.get("heavy", False),
                         "group": index,
                         "part": part,
                     }
@@ -96,12 +100,26 @@ def solve(
         if not parts:
             model.Add(runs_whole == 1)
     horizon = sum(int(row["seconds"]) for row in rows)
+    # The makespan bounds every job's load per slot and its longest entry.
+    # One long entry can fix it, so the balance variable then spreads the
+    # remaining load evenly across the other jobs.
     makespan = model.NewIntVar(0, horizon, "makespan")
+    balance = model.NewIntVar(0, horizon, "balance")
     for k in range(max_jobs):
         load = sum(int(row["seconds"]) * assign[r][k] for r, row in enumerate(rows))
         model.Add(load <= makespan * slots)
+        model.Add(load <= balance * slots)
         for r, row in enumerate(rows):
             model.Add(assign[r][k] <= used[k])
+            model.Add(int(row["seconds"]) * assign[r][k] <= makespan)
+        # Heavy entries slow each other down when packed together: the native
+        # PowerSync processes ran up to twice as long in a job of four of
+        # them. A group may cap how many share a job.
+        if "maxHeavyPerJob" in spec:
+            model.Add(
+                sum(assign[r][k] for r, row in enumerate(rows) if row.get("heavy"))
+                <= spec["maxHeavyPerJob"]
+            )
         # Concurrent typecheck processes of one package overwrite one tsconfig.
         owners = {row["typecheck"] for row in rows if row.get("typecheck")}
         for owner in owners:
@@ -112,7 +130,7 @@ def solve(
         if k > 0:
             model.Add(used[k] <= used[k - 1])
     model.Add(sum(used) == jobs_count)
-    model.Minimize(makespan)
+    model.Minimize(makespan * 1000 + balance)
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = time_limit
     solver.parameters.num_workers = 8
@@ -125,8 +143,9 @@ def solve(
             jobs.append([rows[r] for r in range(len(rows)) if solver.Value(assign[r][k])])
     print(
         f"\n{group} with {jobs_count} jobs: {solver.StatusName(status)}, "
-        f"balanced load {solver.Value(makespan)}s of tests per job "
-        f"({(solver.Value(makespan) + spec['overhead']) / 60:.1f} min with overhead)"
+        f"makespan {solver.Value(makespan)}s of tests "
+        f"({(solver.Value(makespan) + spec['overhead']) / 60:.1f} min with overhead), "
+        f"other jobs balanced to {solver.Value(balance)}s"
     )
     return jobs
 
