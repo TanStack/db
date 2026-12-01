@@ -5969,6 +5969,9 @@ can commit and publish a rebuild after recovery.
 The targeted row owner also compares complete delete notices at 127 and
 128 keys with a full reload. The named deletions publish while the
 provider read is held. The full reload waits for durable row evidence.
+The row metadata transport oracle judges the last effective write for
+each typed key. The native SQLite owner also checks an inline metadata
+clear on a retained row, including the delete operation in its replay.
 
 The reload-class witness now also registers each of its 30 fixed histories
 as a Vitest case on real Chromium OPFS. Both entry points use the same

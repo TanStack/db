@@ -1511,6 +1511,7 @@ const orderedPeerMetadataCuts = [
   `local mutations set then delete`,
   `committed transaction set then delete`,
   `committed transaction delete then set`,
+  `committed transaction clears metadata on a retained row`,
   `local mutations keep the written row`,
   `local mutations recreate the deleted row`,
 ] as const
@@ -1527,6 +1528,7 @@ oracleProperty<OrderedPeerMetadata, unknown>({
   },
   owns: [
     `src/broadcast-coordinator.ts#BroadcastCollectionCoordinator.applyLocalMutationsOnce`,
+    `src/persisted.ts#deleteRowMetadataMutation`,
     `src/persisted.ts#getPersistedTxRowMetadataMutations`,
   ],
   histories: {
@@ -1544,26 +1546,32 @@ oracleProperty<OrderedPeerMetadata, unknown>({
     })),
   },
   model: ({ cut, value }) => {
+    const clearsMetadata =
+      cut === `committed transaction clears metadata on a retained row`
     const keepsRow =
       cut === `local mutations keep the written row` ||
-      cut === `local mutations recreate the deleted row`
+      cut === `local mutations recreate the deleted row` ||
+      clearsMetadata
     const local = cut.startsWith(`local mutations`)
     const hasMetadata =
-      keepsRow || cut === `committed transaction delete then set`
+      (keepsRow && !clearsMetadata) ||
+      cut === `committed transaction delete then set`
     // A retained row keeps the cached fields of a partial update. An
     // earlier delete removes those fields before a later update.
     const row =
-      cut === `local mutations keep the written row`
+      cut === `local mutations keep the written row` || clearsMetadata
         ? { ...cachedRow, v: { after: value } }
         : keepsRow
           ? { id: 1, v: { after: value } }
           : absentMarker
     const writtenMetadata = { written: value }
     const metadata = hasMetadata ? writtenMetadata : absentMarker
-    const durableMetadata = keepsRow ? writtenMetadata : absentMarker
-    const effectiveWrites = hasMetadata
-      ? [{ type: `set`, key: 1, value: writtenMetadata }]
-      : []
+    const durableMetadata = keepsRow ? metadata : absentMarker
+    const effectiveWrites = clearsMetadata
+      ? [{ type: `delete`, key: 1 }]
+      : hasMetadata
+        ? [{ type: `set`, key: 1, value: writtenMetadata }]
+        : []
     return {
       publication: [{ row, metadata }],
       live: { row, metadata },
@@ -1618,12 +1626,15 @@ oracleProperty<OrderedPeerMetadata, unknown>({
             replay: await driver.writeThroughPeerCoordinator(
               cut === `committed transaction set then delete`
                 ? { mutations: [update, remove] }
-                : {
-                    mutations: [remove],
-                    rowMetadataMutations: [
-                      { type: `set`, key: 1, value: update.metadata },
-                    ],
-                  },
+                : cut ===
+                    `committed transaction clears metadata on a retained row`
+                  ? { mutations: [{ ...update, metadata: undefined }] }
+                  : {
+                      mutations: [remove],
+                      rowMetadataMutations: [
+                        { type: `set`, key: 1, value: update.metadata },
+                      ],
+                    },
             ),
           }
       const live = read()

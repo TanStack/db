@@ -904,3 +904,20 @@ run `a411cef4a026` rejected 295. The companion `da990ec8f305` reran the
 15 previously rejected variants through the targeted, restart, and
 native replay comparisons and rejected all 15. Five peer variants are
 still open.
+
+### Replay carries an explicit metadata deletion
+
+SQLite replay and the receiving resolver use the same constructor for a
+metadata delete. The constructor serves an inline metadata clear on a
+retained row and a later row deletion that supersedes a named write.
+The native test reads the precise delete operation from replay while the
+row stays present. The transport model reads each typed key's last
+applicable command and compares the returned operations.
+
+At seed 2220047 the native comparison rejected dropping the delete tag
+or key before the refactor. The transport model constructs six shapes
+in both campaigns, including numeric and string keys with the same
+spelling and explicit writes that override inline writes. All 46
+transport and native receiving checks passed. Sweep `0c71a9d1e984`
+rejected all 33 candidates in the transport functions and the resolver
+call. Four peer anchors remain open from the original inventory.

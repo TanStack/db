@@ -6114,7 +6114,7 @@ class PersistedCollectionRuntime<
                 if (delta.latestRowVersion > position.latestRowVersion) continue
                 for (const key of delta.deletedKeys)
                   if (mutations.has(key))
-                    mutations.set(key, { type: `delete`, key })
+                    mutations.set(key, deleteRowMetadataMutation(key))
                 for (const edit of delta.rowMetadataMutations)
                   if (mutations.has(edit.key)) mutations.set(edit.key, edit)
               }
@@ -8286,6 +8286,12 @@ export function encodePersistedStorageKey(key: string | number): string {
  * Project row metadata for notices and replay. The adapter applies inline
  * metadata in row-mutation order, then applies the explicit list.
  */
+function deleteRowMetadataMutation(
+  key: string | number,
+): PersistedRowMetadataMutation {
+  return { type: `delete`, key }
+}
+
 export function getPersistedTxRowMetadataMutations(
   tx: Pick<PersistedTx, `mutations` | `rowMetadataMutations`>,
 ): Array<PersistedRowMetadataMutation> {
@@ -8298,7 +8304,7 @@ export function getPersistedTxRowMetadataMutations(
       inline.set(
         encodePersistedStorageKey(mutation.key),
         mutation.metadata === undefined
-          ? { type: `delete`, key: mutation.key }
+          ? deleteRowMetadataMutation(mutation.key)
           : { type: `set`, key: mutation.key, value: mutation.metadata },
       )
     }
