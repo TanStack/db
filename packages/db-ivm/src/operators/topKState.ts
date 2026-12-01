@@ -112,9 +112,11 @@ export class TopKState<K extends string | number, T> {
     // fresh array has no spare capacity, which keeps later splices fast.
     let sorted = this.#sorted
     let start = sorted.length
-    const tail = sorted[start - 1]
-    if (tail && insertions.every((entry) => compare(tail, entry) < 0)) {
-      for (const entry of insertions.sort(compare)) sorted.push(entry)
+    if (
+      start &&
+      binarySearch(sorted, insertions.sort(compare)[0]!, compare) === start
+    ) {
+      for (const entry of insertions) sorted.push(entry)
     } else {
       sorted = sorted.concat(insertions).sort(compare)
       start = 0
@@ -153,9 +155,8 @@ export class TopKState<K extends string | number, T> {
     }
   }
 
-  // Index the rows in [from, to) between their neighbours' indices. An open
-  // upper end takes successive keys. A bounded upper end bisects, so key length grows
-  // with log m, not m.
+  // Index the rows in [from, to) between their neighbours' indices. Bisecting
+  // every run keeps key length logarithmic for both open and bounded gaps.
   #index(
     from: number,
     to: number,
@@ -163,7 +164,7 @@ export class TopKState<K extends string | number, T> {
     upper = this.#sorted[to]?.[2] ?? null,
   ): void {
     while (from < to) {
-      const at = upper === null ? from : from + ((to - from) >>> 1)
+      const at = from + ((to - from) >>> 1)
       const index = (this.#sorted[at]![2] = generateKeyBetween(lower, upper))
       this.#index(from, at, lower, index)
       from = at + 1
@@ -192,7 +193,7 @@ export class TopKState<K extends string | number, T> {
     )
   }
 
-  /** Publish the installed ranks in [start, stop) outside [skipStart, skipEnd). */
+  /** Publish the portions before and after the excluded ranks without rewinding. */
   #difference(
     start: number,
     stop: number,
@@ -202,10 +203,14 @@ export class TopKState<K extends string | number, T> {
     result: TopKOutput<K, T>,
   ): void {
     stop = Math.min(stop, this.#sorted.length)
-    for (let rank = Math.max(0, start); rank < stop; rank++) {
-      if (rank >= skipStart && rank < skipEnd) rank = skipEnd - 1
-      else emit(this.#sorted[rank], result, weight)
+    let rank = Math.max(0, start)
+    // A reversed excluded interval has no gap: the second loop resumes here.
+    for (; rank < stop; rank++) {
+      if (rank >= Math.min(skipStart, skipEnd)) break
+      emit(this.#sorted[rank], result, weight)
     }
+    for (rank = Math.max(rank, skipEnd); rank < stop; rank++)
+      emit(this.#sorted[rank], result, weight)
   }
 
   // Insert or remove one row and publish the rows that cross a window bound.

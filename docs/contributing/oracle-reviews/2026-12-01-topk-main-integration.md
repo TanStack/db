@@ -406,3 +406,88 @@ This record judges implementation commit `1db00938cdc11f8d58f032d69c6b27926b877d
 and the same production source in the following documentation-only commit.
 The known collision and the anchored choices above remain open. CI success
 will not grant those decisions or establish merge readiness by itself.
+
+
+## Maintainer decisions and structural closure after b078fe075
+
+This addendum supersedes the pending-decision status above. Decision by Kyle
+Mathews (GitHub KyleAMathews), 2026-12-01: different-graph concat/join calls
+are programming errors and must throw. The reproduced structural Index hash
+collision is deferred to PR #2488. That deferral covers the named collision;
+it does not waive the six remaining TopK/default-order outcomes. Those require
+closure before merge.
+
+The existing factory owner now generates different-graph calls between valid
+same-graph calls and finalizes both graphs. Its independent model predicts
+admission from graph identity. All three original property IDs, seed 409034,
+100-history budgets and old grammar remain. New constructions require actual
+concat/join rejection and subsequent valid same-graph construction, including
+fresh constructions inside the generated campaigns. Each required construction
+reaches its state on all five bases in both campaigns. The fixed generated
+admission campaign observes 34 concat and 31 join rejections per 100 histories,
+with ten and five successful follow-ups. Permanent wrong-acceptance and
+missing-state calibrations reject the affected observation.
+
+Targeted run `81d64278e234`, seed 409034, kills all four selected unary factory
+mutants, including original M8 under `cross-graph factory rejection`. The
+80-test owner, IVM typecheck, lint and guarded seed/path replay pass. This
+strengthens an oracle over correct production; no production RED is expected.
+It does not prescribe registration counts, ID sequences or rollback after
+rejected construction.
+
+The TopK tail route now sorts its pending run and recognizes append through
+the existing rank search. New fractional indices always use midpoint allocation.
+The move helper traverses the before/after portions monotonically, preserving
+the earlier handling of reversed and non-finite bounds without rewinding its
+loop cursor. These are representation/control-flow refactors under unchanged
+window, support-lifetime index and crossed-rank work laws.
+
+Before integration, flush/index run `c5746b73255f`, seed 409033, kills every
+non-probe mutant in those two changed functions (35 and ten). All 119 shared
+previous TopKState assertion-kill keys remain killed; all seven new keys are
+killed. Move-helper run `ed533b7bd998` kills all 13 rewritten-helper mutants
+at the laws, without a timeout. The old three rewinding-loop keys disappear.
+A 38,025-case finite bound comparison finds no old/new output difference.
+Independent tail/index review additionally checks 228 public histories, 1,596
+graph checkpoints and 342 comparator-triggered moves on both versions. The
+move component of that review is explicitly self-review.
+
+The integrated root suite passes all 1,587 tests in 60 files, with no type
+errors. The combined full mutation, size and runtime gates are still pending;
+scratch component sizes and timings are not final evidence for this source.
+
+CodeRabbit review 6138146134, inline 4759468776, correctly identified stale
+coverage-map wording that excluded presence after describing its comparisons.
+The entry now states that enabled and disabled presence are covered, while
+compaction and structural payloads remain outside the Index refinement owner.
+This is a documentation repair; no oracle comparison or limit is weakened.
+
+### Existing sorting decisions and additional counterexamples
+
+The maintainer directed this work to follow previous sorting decisions rather
+than adopt a new global ordering rule. The #957 changelog promises row-key
+tie-breaking for equal ORDER BY values. The #2116 confirmed-fixes record
+promises source-key conservation across mixed number/string domains and
+explicitly declines a global mixed-kind precedence. Its later review records
+that public comparison is not transitive across all mixed JavaScript values.
+
+A default-order probe with inserted values `1`, `'1'`, and `0` shows a
+wrong-key deletion. Equal-time Date objects expose the same lookup defect.
+Changing only lookup is insufficient: after inserting `['2', 0, 2, '10']`,
+deleting the first two keys, and adding a 16-row mixed batch, sorting retained
+rows together with incoming rows can invert retained fractional-index bounds.
+These are open production findings, not an allowance or a mixed-order policy.
+The next oracle extension must reject both families before production repair.
+
+
+### Integrated structural mutation result
+
+Complete run `4741657b8ffb`, seed 409033, judges nine source files with 19
+oracle files and 503 mutants. It reports 489 semantic kills, zero production
+crashes, zero timeouts and eight gaps. Six probe-code outcomes are accounted
+for separately. Seven gaps remain in unchanged NO_PREFIX/getPrefix/concat-run
+units; the only changed-function gap is the default comparator's original M20.
+All 470 previously killed keys still present in the refactored source remain
+killed. Fifteen former keys disappear with the replaced code. The rewritten
+TopK functions introduce no unclosed production outcomes. This is intermediate
+evidence before the additional default-order membership repair.
