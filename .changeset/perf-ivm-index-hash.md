@@ -8,4 +8,4 @@ Avoid structural hashing on small `Index` buckets. A bucket of up to two values 
 
 Two separate `RegExp` values with a `NaN` `lastIndex` now stay distinct in an `Index`, as `equalHashValues` already defined them. They merged before because their hashes are equal.
 
-Operators no longer take or store an `id`: the `Operator`, `UnaryOperator`, and `BinaryOperator` constructors lose their first parameter, and `D2.getNextOperatorId` is no longer called by the package. The hash stream drops two internal markers, so digest values differ from earlier versions; D2 value identity is unchanged.
+Operators no longer take or store an `id`: the `Operator`, `UnaryOperator`, and `BinaryOperator` constructors lose their first parameter, and `D2.getNextOperatorId` is removed. Nothing read the id. The hash stream drops two internal markers, so digest values differ from earlier versions; D2 value identity is unchanged.
