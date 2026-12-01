@@ -881,3 +881,26 @@ times each. At seed 2220047 all three startup properties passed 33 tests.
 The claim property rejected five variants of the startup renewal check,
 including skipping renewal and treating a failed renewal as admission.
 The startup inventory now has 19 open anchors.
+
+### One admission check around startup metadata
+
+Startup now uses one admission test at the provider read and at claim
+renewal. The test binds the read to its sync run, cache claim, storage
+ID, and reset epoch. The storage target carries the claim. Core accepts
+the metadata-only commit synchronously, so startup can enter the source
+while publication is held.
+
+The lifetime property holds a metadata read across cleanup and starts
+the replacement run before it releases the old read. Both campaigns
+construct that cut and the current-read control five times each. The
+comparison rejects stale cursors at source entry and after readiness.
+
+The earlier startup implementation had 53 generated mutants. The
+refactor leaves 26. The seed-2220047 run `fbb4b8a15eb2` rejected all 26
+at the startup model's comparisons. There are no open startup anchors.
+
+The peer functions have 315 candidates at this checkpoint. The matched
+run `a411cef4a026` rejected 295. The companion `da990ec8f305` reran the
+15 previously rejected variants through the targeted, restart, and
+native replay comparisons and rejected all 15. Five peer variants are
+still open.

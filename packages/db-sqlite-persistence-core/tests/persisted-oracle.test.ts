@@ -3587,6 +3587,126 @@ describe(`persistedCollectionOptions`, () => {
       ) ?? pass,
   })
 
+  // A replacement run can start before an unscheduled metadata read finishes.
+  // The old cursor belongs to its retired run even after that read returns.
+  const startupLifetimeCuts = [
+    `current startup read`,
+    `retired startup read`,
+  ] as const
+  type StartupLifetime = {
+    cut: (typeof startupLifetimeCuts)[number]
+    rank: number
+  }
+  const startupLifetimeLaw = `startup metadata belongs to the reading sync run`
+
+  oracleProperty<StartupLifetime, unknown>({
+    id: `persistence.retired-startup-metadata-keeps-live-cursor`,
+    law: {
+      statement: `An unscheduled read from a retired startup cannot change the live source's metadata after the replacement run reaches readiness. A current startup receives its own snapshot.`,
+      authority: `Project glossary on the sync run and cleanup, and sync metadata decision D20.`,
+      limits: `One unmanaged on-demand Collection, one metadata-only read held across cleanup and restart, and a current-run control.`,
+    },
+    owns: [
+      `src/persisted.ts#PersistedCollectionRuntime.loadStartupMetadataInternal`,
+      `src/persisted.ts#snapshotIsCurrent`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        cut: fc.constantFrom(...startupLifetimeCuts),
+        rank: fc.integer({ min: 1, max: 100 }),
+      }),
+      fixedSeeds: [2_220_083],
+      runs: 8,
+      states: startupLifetimeCuts,
+      constructed: startupLifetimeCuts.map((cut) => ({
+        name: cut,
+        enters: [cut],
+        build: (history) => ({ ...history, cut }),
+      })),
+    },
+    model: ({ cut, rank }) => {
+      const cursor =
+        cut === `retired startup read` ? `Fresh ${rank}` : `First ${rank}`
+      return { atStart: [cursor], liveCursor: cursor }
+    },
+    driver: async ({ cut, rank }, observe) => {
+      const adapter = createRecordingAdapter()
+      const capturedRead = createEventGate()
+      const releaseRead = createEventGate()
+      const read = adapter.loadResumeSnapshot
+      let hold = true
+      adapter.collectionMetadata.set(`cursor`, `First ${rank}`)
+      adapter.loadResumeSnapshot = async (...args) => {
+        const snapshot = await read(...args)
+        if (hold) {
+          hold = false
+          capturedRead.resolve()
+          await releaseRead.promise
+        }
+        return snapshot
+      }
+      let source!: TodoSyncParams
+      const cursors: Array<unknown> = []
+      const collection = createCollection(
+        persistedCollectionOptions<Todo, string>({
+          id: `retired-startup-read-${rank}`,
+          syncMode: `on-demand`,
+          getKey: ({ id }) => id,
+          persistence: { adapter },
+          sync: {
+            sync: (controls) => {
+              source = controls
+              cursors.push(source.metadata?.collection.get(`cursor`))
+              source.markReady()
+            },
+          },
+        }),
+      )
+      try {
+        collection.startSyncImmediate()
+        const ready = collection.stateWhenReady()
+        void ready.catch(() => {})
+        await atPersistedOracleCheckpoint(
+          capturedRead.promise,
+          `startup captured cursor`,
+        )
+        if (cut === `retired startup read`) {
+          await collection.cleanup()
+          adapter.collectionMetadata.set(`cursor`, `Fresh ${rank}`)
+          collection.startSyncImmediate()
+          await atPersistedOracleCheckpoint(
+            collection.stateWhenReady(),
+            `replacement startup ready`,
+          )
+        }
+        releaseRead.resolve()
+        if (cut === `current startup read`)
+          await atPersistedOracleCheckpoint(ready, `startup ready`)
+        await flushAsyncWork()
+        observe(`startup lifetime reached`, cut)
+        observe(`live startup metadata`, {
+          atStart: cursors,
+          liveCursor: source.metadata?.collection.get(`cursor`),
+        })
+      } finally {
+        releaseRead.resolve()
+        await collection.cleanup()
+      }
+    },
+    reached: (_, trace) =>
+      trace.flatMap(({ checkpoint, value }) =>
+        checkpoint === `startup lifetime reached` ? [value as string] : [],
+      ),
+    check: (_, trace, expected) =>
+      differs(
+        `live startup metadata`,
+        startupLifetimeLaw,
+        trace.find(({ checkpoint }) => checkpoint === `live startup metadata`)
+          ?.value,
+        expected,
+      ) ?? pass,
+  })
+
   // Law: a small peer delta must lead to the same demand-scoped public rows as
   // the committed durable relation. The wire value is a partial source patch,
   // so its omitted predicate and payload fields are not evidence of absence.

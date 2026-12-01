@@ -2941,38 +2941,35 @@ class PersistedCollectionRuntime<
     const claimId = this.cacheGenerationClaim?.claimId
     const storageCollectionId = this.storageCollectionId
     const resetSequence = this.resetSequence
+    const snapshotIsCurrent = () =>
+      lifecycleGeneration === this.lifecycleGeneration &&
+      claimId === this.cacheGenerationClaim?.claimId &&
+      storageCollectionId === this.storageCollectionId &&
+      resetSequence === this.resetSequence
     const snapshot = await adapter.loadResumeSnapshot(
       this.storageTargetFor(storageCollectionId, claimId),
-      {
-        includeRows: false,
-        cacheGenerationClaimId: claimId,
-      },
+      { includeRows: false },
     )
-    if (lifecycleGeneration !== this.lifecycleGeneration) return false
-    if (claimId !== this.cacheGenerationClaim?.claimId) return false
-    if (storageCollectionId !== this.storageCollectionId) return false
-    if (claimId && !(await this.renewCacheClaim(adapter))) return false
-    if (lifecycleGeneration !== this.lifecycleGeneration) return false
-    if (claimId !== this.cacheGenerationClaim?.claimId) return false
-    // A reset can publish while an unscheduled provider still owes this read.
-    if (
-      storageCollectionId !== this.storageCollectionId ||
-      resetSequence !== this.resetSequence
-    )
-      return false
-    this.persistedResumeGeneration = this.getResumeSnapshotGeneration(snapshot)
-    this.persistedKeySetEvidence = snapshot.keySet
-    this.sourceProgressCompatible = snapshot.sourceProgressCompatible
-    this.observeStreamPosition(
-      snapshot.latestTerm,
-      snapshot.latestSeq,
-      snapshot.latestRowVersion,
-    )
-    const applied = this.replaceCollectionMetadataSnapshot(
-      snapshot.collectionMetadata,
-    )
-    await whenSyncAccepted(applied)
-    return true
+    // Both the read and the renewal can outlive this epoch.
+    const admitted =
+      snapshotIsCurrent() &&
+      (!claimId ||
+        ((await this.renewCacheClaim(adapter)) && snapshotIsCurrent()))
+    if (admitted) {
+      this.persistedResumeGeneration =
+        this.getResumeSnapshotGeneration(snapshot)
+      this.persistedKeySetEvidence = snapshot.keySet
+      this.sourceProgressCompatible = snapshot.sourceProgressCompatible
+      this.observeStreamPosition(
+        snapshot.latestTerm,
+        snapshot.latestSeq,
+        snapshot.latestRowVersion,
+      )
+      // Core accepts this metadata-only commit synchronously. The source
+      // can read the accepted metadata while publication is held.
+      void this.replaceCollectionMetadataSnapshot(snapshot.collectionMetadata)
+    }
+    return admitted
   }
 
   private async loadCollectionMetadataSnapshot(

@@ -5959,6 +5959,9 @@ neighboring history applies a new notice at the next stream position.
 The managed startup property expires a claim during a held metadata
 snapshot. It checks the source's cursor and the claim used to request
 the startup index. A live-claim control uses the original cursor.
+The startup lifetime property returns a retired metadata read after a new
+run becomes ready. It compares the cursor at source entry and after the
+retired read returns.
 
 The eager reset recovery property starts scoped recovery from a Collection
 change callback or after the reset read. It observes whether the source
