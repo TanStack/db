@@ -13,7 +13,11 @@ import { unaryOperator } from '../../src/unary-operator.js'
 import { groupedTopKWithFractionalIndex } from '../../src/operators/groupedTopKWithFractionalIndex.js'
 import { groupedOrderByWithFractionalIndex } from '../../src/operators/groupedOrderBy.js'
 import { orderByWithFractionalIndex } from '../../src/operators/orderBy.js'
-import { oracleProperty } from '../../../db/tests/oracle-property.js'
+import {
+  differs,
+  oracleProperty,
+  pass,
+} from '../../../db/tests/oracle-property.js'
 import { atOracleCheckpoint } from '../../../db/tests/oracle-failure-fidelity.js'
 import {
   checkTopKComparisons,
@@ -26,6 +30,11 @@ import {
   orderedKeys,
   selectedWindowKeys,
 } from './topk-window-model-oracle.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  Verdict,
+} from '../../../db/tests/oracle-property.js'
 import type { Key, RowTopKFactory, Window } from './topk-window-model-oracle.js'
 import type { TopKComparisonRecorder } from './topk-relation-oracle.js'
 import type { TopKWithFractionalIndexOptions } from '../../src/operators/topKWithFractionalIndex.js'
@@ -50,7 +59,15 @@ import type { TopKWithFractionalIndexOptions } from '../../src/operators/topKWit
  * negative net support and downstream lazy acquisition are
  * outside this owner. The numeric-window grammar does observe the empty output message
  * that lets a downstream graph respond to changed requested demand.
- * All three properties also bound mutation work at instrumented source sites
+ * The row-key tie rule is published in db-ivm's changelog for #957.
+ * Equal-time Dates receive the established natural Date value order from
+ * the shared comparison laws; their distinct objects do not break ties.
+ * A same-reference opaque value needs no ordering conversion to establish
+ * equality. The raw and grouped ordered receivers exercise these ties.
+ * A default-comparator receiving dimension checks full-window membership
+ * across mixed scalar, equal-time Date, boxed, nonfinite and nullish sort values,
+ * including occupied bulk updates. It defines no mixed-value relative order.
+ * All four properties also bound mutation work at instrumented source sites
  * against unmodified execution of the same history. This comparison promises
  * neither elapsed/JIT time nor complexity inside builtin calls.
  */
@@ -59,7 +76,92 @@ import type { TopKWithFractionalIndexOptions } from '../../src/operators/topKWit
 // topk-window-model-oracle.ts.
 type Row = { id: number; value: string }
 type Step = { slot: number; support: number; offset: number; limit: number }
+type SupportHistory = {
+  steps: Array<Step>
+  batch: { count: number; offset: number; moveDuringCompare: boolean } | null
+}
 
+const supportHistoryArbitrary = fc.record({
+  steps: fc.array(
+    fc.record({
+      slot: fc.integer({ min: 0, max: keys.length - 1 }),
+      support: fc.integer({ min: 0, max: 3 }),
+      offset: fc.integer({ min: 0, max: 6 }),
+      limit: fc.integer({ min: 0, max: 6 }),
+    }),
+    { minLength: 1, maxLength: 35 },
+  ),
+  batch: fc.option(
+    fc.record({
+      count: fc.integer({ min: 16, max: 24 }),
+      offset: fc.integer({ min: 0, max: 6 }),
+      moveDuringCompare: fc.boolean(),
+    }),
+  ),
+})
+
+// Construction obligations are test-only provenance. Keep them on every fresh
+// builder output, including generated and shrunk histories, so the same check
+// rejects a construction that misses a declared receiving state.
+const requiredSupportStates = new WeakMap<object, ReadonlyArray<string>>()
+function requireSupportReach(
+  builders: ReadonlyArray<ConstructedHistory<SupportHistory>>,
+) {
+  return {
+    constructed: builders.map((builder) => ({
+      ...builder,
+      build: (base: SupportHistory) => {
+        const history = builder.build(base)
+        // Native probe reach remains with the framework's independent predict
+        // agreement. Only explicit driver observations enter this trace check.
+        requiredSupportStates.set(
+          history,
+          builder.enters.filter(
+            (state) => state !== `mixed batch at or above cutoff`,
+          ),
+        )
+        return history
+      },
+    })),
+    calibrations: builders.flatMap((builder) =>
+      builder.enters
+        .filter((state) => state !== `mixed batch at or above cutoff`)
+        .map((state) => ({
+          name: `rejects ${builder.name} without ${state}`,
+          law: `constructed support receiving reach`,
+          history: { constructed: builder.name },
+          corrupt: (trace: ReadonlyArray<Observation>) =>
+            trace.filter(
+              (entry) => entry.checkpoint !== `reach` || entry.value !== state,
+            ),
+        })),
+    ),
+  }
+}
+
+function checkSupportComparisons(
+  history: SupportHistory,
+  trace: ReadonlyArray<Observation>,
+  references: Array<unknown>,
+): Verdict {
+  const result = checkTopKComparisons(history, trace, references)
+  if (result.kind !== `pass`) return result
+  const reached = new Set(
+    trace
+      .filter(({ checkpoint }) => checkpoint === `reach`)
+      .map(({ value }) => value),
+  )
+  for (const state of requiredSupportStates.get(history) ?? []) {
+    const mismatch = differs(
+      `constructed states`,
+      `constructed support receiving reach`,
+      reached.has(state),
+      true,
+    )
+    if (mismatch) return mismatch
+  }
+  return pass
+}
 // The raw and ordered factories accept omitted options. Together with the public
 // subclass hook, they receive the same support law through the original typed-key
 // histories and signed relation check; none supplies a separate expected answer.
@@ -70,6 +172,9 @@ function checkRawReceivers(
   for (const mode of [
     `omitted options`,
     `ordered omitted options`,
+    `default equal-time Date ties`,
+    `grouped default equal-time Date ties`,
+    `default same-reference ties`,
     `custom hook`,
     `grouped hook isolation`,
     `window move work`,
@@ -83,6 +188,14 @@ function checkRawReceivers(
       const counts = new Map<Key, number>()
       const calls: Array<[Key, number, number]> = []
       let delivered = 0
+      const time = (steps[0]!.offset - steps[0]!.limit) * 86_400_000
+      // Identity itself establishes this tie. Ordering conversion is neither
+      // needed nor valid for this otherwise opaque value.
+      const opaque = {
+        [Symbol.toPrimitive]() {
+          throw new Error(`same-reference tie was coerced`)
+        },
+      }
       let move!: (window: Partial<Window>) => void
       class ObservedTopK extends TopKWithFractionalIndexOperator<Key, Row> {
         override processElement(
@@ -107,17 +220,28 @@ function checkRawReceivers(
           ? topKWithFractionalIndex<Key, Row>(() => 0)
           : mode === `ordered omitted options`
             ? orderByWithFractionalIndex<[Key, Row], number>(() => 0)
-            : mode === `custom hook`
-              ? unaryOperator(ObservedTopK, () => 0, {})
-              : mode === `grouped hook isolation`
-                ? unaryOperator(IsolatedGroupedTopK, () => 0, {
-                    groupKeyFn: () => `one`,
-                  })
-                : topKWithFractionalIndex<Key, Row>(() => 0, {
-                    setWindowFn: (fn) => {
-                      move = fn
-                    },
-                  }),
+            : mode === `default equal-time Date ties`
+              ? orderByWithFractionalIndex<[Key, Row], Date>(
+                  () => new Date(time),
+                )
+              : mode === `grouped default equal-time Date ties`
+                ? groupedOrderByWithFractionalIndex<[Key, Row], Date>(
+                    () => new Date(time),
+                    { groupKeyFn: () => `one` },
+                  )
+                : mode === `default same-reference ties`
+                  ? orderByWithFractionalIndex<[Key, Row]>(() => opaque)
+                  : mode === `custom hook`
+                    ? unaryOperator(ObservedTopK, () => 0, {})
+                    : mode === `grouped hook isolation`
+                      ? unaryOperator(IsolatedGroupedTopK, () => 0, {
+                          groupKeyFn: () => `one`,
+                        })
+                      : topKWithFractionalIndex<Key, Row>(() => 0, {
+                          setWindowFn: (fn) => {
+                            move = fn
+                          },
+                        }),
         output((message) => {
           delivered += message.getInner().length
           relation.add(message.getInner())
@@ -195,6 +319,173 @@ function checkRawReceivers(
       observe(`reach`, mode)
     } catch (error) {
       recorder.record(`legal receiver completed`, String(error), `completed`)
+    }
+  }
+}
+
+// Default ordering receives values whose comparison domains overlap. The
+// full-window support law still owes every present key; it prescribes no
+// relative order for these unlike values. A numeric tag supplies each source
+// row's unchanged payload; rich sort values stay inside the extractor.
+const defaultMembershipKinds = [
+  `numeric string`,
+  `cyclic scalar`,
+  `equal date`,
+  `boxed number`,
+  `nonfinite number`,
+  `nullish scalar`,
+] as const
+
+function checkDefaultMembershipReceivers(
+  steps: Array<Step>,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const base = 1 + steps[steps.length - 1]!.offset
+  const scale = 10 ** steps[0]!.limit
+  const time = (base - steps[0]!.limit) * 86_400_000
+  const sortValues: Record<
+    (typeof defaultMembershipKinds)[number],
+    Array<unknown>
+  > = {
+    [`numeric string`]: [base, String(base), base - 1, base + 1, base + 2],
+    [`cyclic scalar`]: [
+      String(2 * scale),
+      0,
+      2 * scale,
+      String(10 * scale),
+      3 * scale,
+    ],
+    [`equal date`]: [
+      new Date(time),
+      new Date(time),
+      new Date(time - 1),
+      new Date(time + 1),
+      new Date(time + 2),
+    ],
+    [`boxed number`]: [
+      Object(base),
+      Object(base),
+      Object(base - 1),
+      Object(base + 1),
+      Object(base + 2),
+    ],
+    [`nonfinite number`]: [Number.NaN, base, base - 1, Number.NaN, Infinity],
+    [`nullish scalar`]: [undefined, null, 0, false, base],
+  }
+  for (const kind of [
+    defaultMembershipKinds[steps[0]!.offset % defaultMembershipKinds.length]!,
+  ]) {
+    for (const grouped of [false, true]) {
+      const mode = `default ${kind} ${grouped ? `grouped ` : ``}membership`
+      const recorder = topKRecorder(observe)
+      recorder.at(`${mode}: construction`)
+      try {
+        const graph = new D2()
+        const input = graph.newInput<[number, Row]>()
+        const relation = new TopKRelation<number>(recorder.record)
+        const counts = new Map<number, number>()
+        const row = (key: number): Row => ({
+          id: key,
+          value: `retained:${key}`,
+        })
+        const extract = (value: Row) => sortValues[kind][value.id % 5]
+        input.pipe(
+          grouped
+            ? groupedOrderByWithFractionalIndex<[number, Row]>(extract, {
+                groupKeyFn: () => `one`,
+              })
+            : orderByWithFractionalIndex<[number, Row]>(extract),
+          output((message) => relation.add(message.getInner())),
+        )
+        graph.finalize()
+        const check = () =>
+          relation.expectMembers(
+            [...counts]
+              .filter(([, support]) => support > 0)
+              .map(([key]) => [key, key, `retained:${key}`]),
+          )
+        const apply = (
+          changes: Array<[number, number]>,
+          checkpoint: string,
+        ) => {
+          recorder.at(`${mode}: ${checkpoint}`)
+          const anchors = relation.indicesByKey()
+          const supported = new Set(
+            [...counts]
+              .filter(([, support]) => support > 0)
+              .map(([key]) => key),
+          )
+          const data = changes.map(
+            ([key, support]): [[number, Row], number] => {
+              const weight = support - (counts.get(key) ?? 0)
+              counts.set(key, support)
+              return [[key, row(key)], weight]
+            },
+          )
+          input.sendData(new MultiSet(data))
+          graph.run()
+          check()
+          const after = relation.indicesByKey()
+          for (const key of supported) {
+            if ((counts.get(key) ?? 0) > 0) {
+              recorder.record(
+                `retained fractional index`,
+                after.get(key),
+                anchors.get(key),
+              )
+              expect(after.get(key)).toBe(anchors.get(key))
+            }
+          }
+        }
+        for (const [at, step] of steps.entries())
+          apply([[step.slot, step.support]], `input ${at}`)
+        // Reconstruct an occupied comparison domain, remove one retained row,
+        // then cross the bulk cutoff. The cyclic family includes the earlier
+        // ['2', 0, 2, '10'] prefix, scaled by a generated decimal power.
+        for (let key = 0; key < 5; key++) apply([[key, 0]], `retire ${key}`)
+        for (let key = 0; key < 4; key++) apply([[key, 1]], `retain ${key}`)
+        apply([[0, 0]], `delete before occupied bulk`)
+        const count = 16 + (steps.length % 9)
+        apply(
+          Array.from({ length: count }, (_, index) => [5 + index, 1]),
+          `occupied bulk after deletion`,
+        )
+        // A later turn removes both an original and an added row. Its next
+        // batch retracts retained rows and admits another 16..24 distinct keys.
+        // The same graph and signed output relation retain every old anchor.
+        apply(
+          [
+            [1, 0],
+            [5 + (steps[0]!.slot % count), 0],
+          ],
+          `delete before subsequent bulk`,
+        )
+        apply(
+          [
+            [2, 0],
+            [3, 0],
+            ...Array.from({ length: count }, (_, index): [number, number] => [
+              5 + count + index,
+              1,
+            ]),
+          ],
+          `mixed subsequent occupied bulk`,
+        )
+        observe(`reach`, mode)
+        for (const [at, step] of steps.entries())
+          apply(
+            [[5 + ((step.slot + at) % (2 * count)), step.support]],
+            `bulk input ${at}`,
+          )
+        for (let key = 0; key < 5 + 2 * count; key++)
+          apply([[key, 0]], `drain ${key}`)
+      } catch (error) {
+        recorder.record(
+          `legal default receiver completed`,
+          String(error),
+          `completed`,
+        )
+      }
     }
   }
 }
@@ -395,21 +686,76 @@ describe.each([
   beforeEach(() => {
     firstFailure = undefined
   })
-  oracleProperty<
+  const supportConstructions = requireSupportReach([
     {
-      steps: Array<Step>
-      batch: {
-        count: number
-        offset: number
-        moveDuringCompare: boolean
-      } | null
+      name: `load and interleave signed batches`,
+      enters: [
+        `load empty window`,
+        `raw grouped bound accessors`,
+        `raw ungrouped unrelated getter`,
+        `grouped accessor`,
+        `ordered accessor`,
+        `grouped ordered accessor`,
+        `multiple new rows in an occupied gap`,
+        `omitted options`,
+        `ordered omitted options`,
+        ...(name === `grouped` ? [`grouped size ignores predicates`] : []),
+        `custom hook`,
+        `grouped hook isolation`,
+        `window move work`,
+        `mixed batch below cutoff`,
+        `mixed batch at or above cutoff`,
+      ],
+      build: ({ steps }) => ({
+        steps,
+        batch: {
+          count: 16 + (steps.length % 9),
+          offset: steps[0]!.offset,
+          moveDuringCompare: false,
+        },
+      }),
     },
-    Array<unknown>
-  >({
+    {
+      name: `move during occupied comparison and return`,
+      enters: [
+        `comparator moved window`,
+        `retained rows reentered`,
+        `occupied tail batch`,
+      ],
+      build: ({ steps }) => ({
+        steps,
+        batch: {
+          count: 16 + (steps.length % 9),
+          offset: steps[0]!.offset,
+          moveDuringCompare: true,
+        },
+      }),
+    },
+    {
+      name: `default value ties use row-key order`,
+      enters: [
+        `default equal-time Date ties`,
+        `grouped default equal-time Date ties`,
+        `default same-reference ties`,
+      ],
+      build: ({ steps, batch }) => ({
+        steps: [
+          ...[0, 1, 2].map((slot) => ({
+            ...steps[0]!,
+            slot,
+            support: 1,
+          })),
+          ...steps.slice(0, 32),
+        ],
+        batch,
+      }),
+    },
+  ])
+  oracleProperty<SupportHistory, Array<unknown>>({
     id: `ivm.topk-support-window`,
     law: {
       statement: `Select positive typed-key support at every input and window-move cut, with unit indexed output and the reported selected size.`,
-      authority: `The existing top-K support/window contract documented above.`,
+      authority: `The existing top-K support/window contract; db-ivm CHANGELOG #957 row-key tie-breaking; the established same-type Date value-order law in comparison-laws-oracle.ts.`,
       limits: `Five typed keys for window moves and larger numeric-key batches. One payload per key, with two groups on the grouped batch path.`,
     },
     work: { ratio: 1 },
@@ -423,24 +769,7 @@ describe.each([
       `src/operators/orderBy.ts#orderByWithFractionalIndex`,
     ],
     histories: {
-      arbitrary: fc.record({
-        steps: fc.array(
-          fc.record({
-            slot: fc.integer({ min: 0, max: keys.length - 1 }),
-            support: fc.integer({ min: 0, max: 3 }),
-            offset: fc.integer({ min: 0, max: 6 }),
-            limit: fc.integer({ min: 0, max: 6 }),
-          }),
-          { minLength: 1, maxLength: 35 },
-        ),
-        batch: fc.option(
-          fc.record({
-            count: fc.integer({ min: 16, max: 24 }),
-            offset: fc.integer({ min: 0, max: 6 }),
-            moveDuringCompare: fc.boolean(),
-          }),
-        ),
-      }),
+      arbitrary: supportHistoryArbitrary,
       runs: 100,
       fixedSeeds: [409033],
       states: [
@@ -456,6 +785,9 @@ describe.each([
         `comparator moved window`,
         `omitted options`,
         `ordered omitted options`,
+        `default equal-time Date ties`,
+        `grouped default equal-time Date ties`,
+        `default same-reference ties`,
         ...(name === `grouped` ? [`grouped size ignores predicates`] : []),
         `custom hook`,
         `grouped hook isolation`,
@@ -466,52 +798,7 @@ describe.each([
         `ordered accessor`,
         `grouped ordered accessor`,
       ],
-      constructed: [
-        {
-          name: `load and interleave signed batches`,
-          enters: [
-            `load empty window`,
-            `raw grouped bound accessors`,
-            `raw ungrouped unrelated getter`,
-            `grouped accessor`,
-            `ordered accessor`,
-            `grouped ordered accessor`,
-            `multiple new rows in an occupied gap`,
-            `omitted options`,
-            `ordered omitted options`,
-            ...(name === `grouped` ? [`grouped size ignores predicates`] : []),
-            `custom hook`,
-            `grouped hook isolation`,
-            `window move work`,
-            `mixed batch below cutoff`,
-            `mixed batch at or above cutoff`,
-          ],
-          build: ({ steps }) => ({
-            steps,
-            batch: {
-              count: 16 + (steps.length % 9),
-              offset: steps[0]!.offset,
-              moveDuringCompare: false,
-            },
-          }),
-        },
-        {
-          name: `move during occupied comparison and return`,
-          enters: [
-            `comparator moved window`,
-            `retained rows reentered`,
-            `occupied tail batch`,
-          ],
-          build: ({ steps }) => ({
-            steps,
-            batch: {
-              count: 16 + (steps.length % 9),
-              offset: steps[0]!.offset,
-              moveDuringCompare: true,
-            },
-          }),
-        },
-      ],
+      constructed: supportConstructions.constructed,
       fixed: [
         {
           name: `support and boundary history`,
@@ -890,8 +1177,146 @@ describe.each([
         if (!check(`move`, index)) return
       }
     },
-    check: checkTopKComparisons,
+    check: checkSupportComparisons,
+    calibrations: [
+      ...supportConstructions.calibrations,
+      {
+        name: `rejects reversed equal-time Date ties`,
+        law: `selected rows at default equal-time Date ties: input 1`,
+        history: { constructed: `default value ties use row-key order` },
+        corrupt: (trace) =>
+          trace.map((entry) => {
+            const comparison = entry.value as {
+              law?: string
+              actual?: unknown
+            }
+            return comparison.law ===
+              `selected rows at default equal-time Date ties: input 1`
+              ? {
+                  ...entry,
+                  value: {
+                    ...comparison,
+                    actual: [
+                      ...(comparison.actual as Array<unknown>),
+                    ].reverse(),
+                  },
+                }
+              : entry
+          }),
+      },
+    ],
   })
+})
+
+// The default-comparator receiver shares the signed support model and the
+// unchanged history grammar. Its occupied batches are independent of the
+// original property's batch option and probe prediction, so they register a
+// separate receiving property in this same oracle owner.
+const defaultConstructions = requireSupportReach([
+  ...defaultMembershipKinds.map((kind, selected) => ({
+    name: `default ${kind} preserves support`,
+    enters: [
+      `default ${kind} membership`,
+      `default ${kind} grouped membership`,
+    ],
+    build: ({
+      steps,
+      batch,
+    }: {
+      steps: Array<Step>
+      batch: {
+        count: number
+        offset: number
+        moveDuringCompare: boolean
+      } | null
+    }) => ({
+      steps: [
+        ...[0, 1, 2, 0].map((slot, index) => ({
+          slot,
+          support: index === 3 ? 0 : 1,
+          offset: selected,
+          limit: steps[0]!.limit,
+        })),
+        ...steps.slice(0, 31),
+      ],
+      batch,
+    }),
+  })),
+])
+oracleProperty<SupportHistory, Array<unknown>>({
+  id: `ivm.topk-default-support`,
+  law: {
+    statement: `Every full-window default-order graph cut contains exactly the positive-support keyed rows with unit indexed output, and each continuously supported row retains its fractional index.`,
+    authority: `The existing top-K signed support/window contract and stable fractional-index law; db-ivm CHANGELOG #957; pr-2116-confirmed-fixes.md's key-conservation rule without a mixed-kind ordering policy.`,
+    limits: `Six bounded sort-value families, ungrouped and one-group orderBy factories, five starting keys, two occupied batches of 16..24 new keys, and generated support changes. No mixed-kind relative order is prescribed.`,
+  },
+  work: { ratio: 1 },
+  owns: [
+    `src/operators/topKState.ts`,
+    `src/operators/topKWithFractionalIndex.ts`,
+    `src/operators/orderBy.ts#orderByWithFractionalIndex`,
+    `src/operators/groupedOrderBy.ts`,
+  ],
+  histories: {
+    arbitrary: supportHistoryArbitrary,
+    runs: 100,
+    fixedSeeds: [409033],
+    states: defaultMembershipKinds.flatMap((kind) => [
+      `default ${kind} membership`,
+      `default ${kind} grouped membership`,
+    ]),
+    constructed: defaultConstructions.constructed,
+    fixed: [
+      {
+        name: `coercively equal values retain the other source key`,
+        history: {
+          steps: [
+            { slot: 0, support: 1, offset: 0, limit: 0 },
+            { slot: 1, support: 1, offset: 0, limit: 0 },
+            { slot: 2, support: 1, offset: 0, limit: 0 },
+            { slot: 0, support: 0, offset: 0, limit: 0 },
+          ],
+          batch: null,
+        },
+      },
+    ],
+  },
+  model: topKReferences,
+  driver: ({ steps }, observe) =>
+    checkDefaultMembershipReceivers(steps, observe),
+  check: checkSupportComparisons,
+  calibrations: [
+    ...defaultConstructions.calibrations,
+    {
+      name: `rejects a missing default-order supported row`,
+      law: `supported members at default numeric string membership: input 0`,
+      history: { constructed: `default numeric string preserves support` },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          const comparison = entry.value as {
+            law?: string
+            actual?: unknown
+          }
+          return comparison.law ===
+            `supported members at default numeric string membership: input 0`
+            ? { ...entry, value: { ...comparison, actual: [] } }
+            : entry
+        }),
+    },
+    {
+      name: `rejects churn of a continuously supported row index`,
+      law: `retained fractional index at default numeric string membership: input 1`,
+      history: { constructed: `default numeric string preserves support` },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          const comparison = entry.value as { law?: string; actual?: unknown }
+          return comparison.law ===
+            `retained fractional index at default numeric string membership: input 1`
+            ? { ...entry, value: { ...comparison, actual: `changed index` } }
+            : entry
+        }),
+    },
+  ],
 })
 
 /**

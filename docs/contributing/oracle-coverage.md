@@ -10841,3 +10841,24 @@ and suffix traversal for moved windows. The existing support-window oracles
 judge selection, surviving indices, and crossed-row work without requiring
 particular opaque index strings. Integration evidence is recorded with the
 [review record](oracle-reviews/2026-12-01-topk-main-integration.md).
+
+
+### Default-order key conservation and retained indices (2026-12-01)
+
+The existing [support-window owner](../../packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts)
+also checks default-comparator receiving paths through ungrouped and one-group
+ordered factories. Signed full-window membership, unit output and continuously
+supported fractional indices are checked after each input turn, deletion before
+bulk, a mixed retraction/admission batch and final drain. Six generated
+extraction families include coercive scalar ties, cyclic mixed scalars, equal
+Dates, boxed values, non-finite numbers and nullish scalars. Every family has
+a required randomized construction and both campaigns keep 100 generated
+histories. Existing typed-key and probe-bound histories remain unchanged.
+
+Equal-time Date order follows the existing #957 row-key tie rule and established
+Date value comparison. A same-reference extractor also observes identity ties
+without coercion. Key conservation follows the #2116 decision; no global
+mixed-kind type precedence or arbitrary in-place mutation guarantee is added.
+Three authored reverts reject the old comparator, retained-row re-sort and
+comparator-only deletion. The [integration record](oracle-reviews/2026-12-01-topk-main-integration.md)
+keeps exact RED/GREEN, reach, replay, mutation and size checkpoints.

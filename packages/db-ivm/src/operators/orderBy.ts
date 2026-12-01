@@ -48,7 +48,7 @@ export function orderByWithFractionalIndex<
       // Default to JS-like ordering.
       if (a === b) return 0
       if (a < b) return -1
-      return 1
+      return +(a > b)
     })
   // The grouped constructor is selected only with its required key function.
   const Operator = (

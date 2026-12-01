@@ -1048,6 +1048,7 @@ const staticOracleProperties = [
   `query.distinct-collisions-ordered`,
   `ivm.fractional-key-bounds`,
   `ivm.topk-support-window`,
+  `ivm.topk-default-support`,
   `ivm.topk-numeric-window`,
   `opfs.close`,
   `opfs.failure-cleanup`,

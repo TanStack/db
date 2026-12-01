@@ -56,6 +56,34 @@ export class TopKRelation<K extends string | number | null> {
     }
   }
 
+  // Full windows owe every supported row even where unlike sort values have
+  // no prescribed relative order. IDs are unique in this receiving grammar;
+  // sorting by them retains keys, payloads, multiplicity and index uniqueness.
+  expectMembers(expected: Expected<K>) {
+    const rows = [...this.entries.values()]
+    for (const row of rows) {
+      this.record?.(`unit live weight`, row.weight, 1)
+      expect(row.weight).toBe(1)
+    }
+    const actual = rows
+      .map(({ entry: [key, [row]] }): [K, number, string] => [
+        key,
+        row.id,
+        row.value,
+      ])
+      .sort((a, b) => a[1] - b[1])
+    const members = [...expected].sort((a, b) => a[1] - b[1])
+    this.record?.(`supported members`, actual, members, true)
+    expect(actual).toEqual(members)
+    const indices = rows.map(({ entry }) => entry[1][1])
+    this.record?.(`unique live indices`, new Set(indices).size, indices.length)
+    expect(new Set(indices).size).toBe(indices.length)
+    for (const index of indices) {
+      this.record?.(`string index`, typeof index, `string`)
+      expect(typeof index).toBe(`string`)
+    }
+  }
+
   indicesByKey(): Map<K, string> {
     return new Map(
       Array.from(this.entries.values(), ({ entry: [key, [, index]] }) => [

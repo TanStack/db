@@ -491,3 +491,75 @@ All 470 previously killed keys still present in the refactored source remain
 killed. Fifteen former keys disappear with the replaced code. The rewritten
 TopK functions introduce no unclosed production outcomes. This is intermediate
 evidence before the additional default-order membership repair.
+
+
+## Default-order repair under the existing sorting decisions
+
+Main advanced to `8b9d36e75218bddddc017a68fec2f6d2ba9313b3` (Supabase
+adapter); normal merge `c8f0f83944ce65b32db6a8817ee632a07f01e5c5` introduces
+no IVM or core production change. The oracle-only extension ran on that exact
+committed implementation before either default-order repair. Fixed seed
+409033 rejects keyed membership at input 3 and equal-time Date selected-row
+order in both existing wrapper variants: three named-law RED failures, no
+type errors. The previous scalar tie-policy proposal was not adopted.
+The tests follow #957's row-key tie rule, established same-type Date value
+order, and #2116's separate key-conservation promise without mixed precedence.
+
+The existing owner adds a separate default receiving property, sharing the
+unchanged signed-support grammar, model and comparisons. It covers six
+extraction families through ungrouped and one-group ordered factories: numeric
+strings, cyclic scalars, equal-time Dates, boxed numbers, non-finite numbers
+and nullish/scalar values. Each run includes deletion before an occupied bulk,
+a later bulk mixed with retractions, and final draining. Every continuously
+supported key retains its remembered index at each graph cut. Mixed-value
+relative order remains unconstrained. Existing typed-key histories, old
+probe prediction, budgets, fixed seeds, constructions and comparisons remain.
+A same-reference sort-key receiver also protects identity ties without coercion.
+
+The independent review found three enforcement gaps in the draft extension:
+missing lifetime anchors, an insufficient deleted-prefix/bulk grammar, and
+trace-only reach checks incorrectly applied to a probe-bound state. All three
+were repaired before the final checkpoint. The separate default property keeps
+the original probe and prediction intact. Its source-Map membership and
+metamorphic retained-index comparisons do not import the default comparator.
+
+Production sorts only incoming rows, merges through monotonically advancing
+old ranks, and preserves the installed rows' relative order. Binary search is
+still the normal deletion lookup; when comparison points to another key, exact
+key identity selects the requested row. The default comparator now returns
+zero for equal-time Date values instead of reporting both directions positive.
+The cold append route needs no empty-state exception: sorting incoming rows
+separately avoids the earlier push-and-sort capacity regression.
+
+GREEN: 1,673 tests in all 60 IVM files, and 2,450 tests in the five real DB
+ordered/pagination/includes receiving files; no type errors. Changed-file lint
+and the mangle-cache guard pass. The default owner reaches 130 histories per
+receiving path in each campaign, including six five-base constructions and
+100 generated histories. Per-family fixed/random counts for each path are
+34/30 numeric strings, 20/19 cyclic scalars, 23/19 equal Dates, 13/17 boxed
+numbers, 17/22 non-finite numbers, and 23/23 nullish/scalar values. Direct
+property/seed/path/unit replay passes.
+
+Complete native run `d6a61c3198c6`, seed 409033, reports 507 semantic kills
+of 521 mutants, zero production crashes and eight gaps. All 479 shared prior
+assertion-kill keys remain killed. Original default-comparator M20 now fails
+equal-time Date selected-row order at input 2. Seven gaps concern unchanged
+NO_PREFIX/getPrefix/concat-run units. The eighth deletes a merge-loop body
+that also advanced its cursor, causing a synchronous timeout. Cursor progress
+now lives in the for-loop update, independently of publication. Targeted run
+`27905c05e514` kills all 12 merge-route mutants, including that body deletion
+at `complete leading prefix at large mixed batch`, without a timeout. A final
+combined full report remains required.
+
+Authored regression run `c7321fe83974` kills all three original-defect reverts
+with no production crash or gap: old comparator fallback fails Date order;
+re-sorting retained rows fails legal completion after cyclic-prefix deletion;
+and deleting by comparator position fails cyclic-value membership. These are
+self-generated regression reverts, not independent held-out challenges. Their
+exact find text was refreshed for the final for-loop form for the combined run.
+
+The official size command against main 8b9d36e75 reports package -88 gzip/-55
+Brotli and complete app +22 gzip/-31 Brotli bytes at this intermediate source.
+This does not meet the final app gzip requirement. Scratch timing screens are
+promising, but final paired runtime and size gates remain open. No final merge
+readiness is claimed at this checkpoint.

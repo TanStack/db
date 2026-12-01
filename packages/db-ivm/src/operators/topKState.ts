@@ -1,5 +1,5 @@
 import { compareHashValues } from '../hashing/hash.js'
-import { binarySearch } from '../utils.js'
+import { binarySearch, compareKeys } from '../utils.js'
 import { generateKeyBetween } from './fractional-index.js'
 import type { MultiSet } from '../multiset.js'
 
@@ -98,7 +98,7 @@ export class TopKState<K extends string | number, T> {
     return this.#multiplicities.size
   }
 
-  /** Install the waiting rows: one at a time, or as one O(m log m + n) merge. */
+  /** Install waiting rows singly, or in O(m log(m + n) + n) for a batch. */
   flush(result: TopKOutput<K, T>): void {
     const insertions = this.#insertions
     if (insertions.length === 0) return
@@ -108,17 +108,24 @@ export class TopKState<K extends string | number, T> {
       return
     }
     const { compare } = this.#shared
-    // The installed rows are one sorted run, so the sort merges into it. The
-    // fresh array has no spare capacity, which keeps later splices fast.
+    // Only sort new rows: mixed JS-like values can compare nontransitively,
+    // so sorting installed rows again could reverse retained index bounds.
+    // The advancing cursor keeps their order; concat gives later splices a
+    // fresh array without excess capacity.
     let sorted = this.#sorted
     let start = sorted.length
-    if (
-      start &&
-      binarySearch(sorted, insertions.sort(compare)[0]!, compare) === start
-    ) {
+    insertions.sort(compare)
+    if (binarySearch(sorted, insertions[0]!, compare) === start) {
       for (const entry of insertions) sorted.push(entry)
     } else {
-      sorted = sorted.concat(insertions).sort(compare)
+      const merged: Array<Entry<K, T>> = []
+      let old = 0
+      for (const entry of insertions) {
+        const at = binarySearch(sorted, entry, compare)
+        for (; old < at; old++) merged.push(sorted[old]!)
+        merged.push(entry)
+      }
+      sorted = merged.concat(sorted.slice(old))
       start = 0
       const probing =
         typeof process === `undefined`
@@ -222,7 +229,14 @@ export class TopKState<K extends string | number, T> {
     result: TopKOutput<K, T>,
   ): void {
     const sorted = this.#sorted
-    const index = binarySearch(sorted, entry, this.#shared.compare)
+    let index = binarySearch(sorted, entry, this.#shared.compare)
+    // Ordering can become incoherent; keyed support still identifies one row.
+    if (
+      !inserting &&
+      (index === sorted.length ||
+        compareKeys(sorted[index]![0], entry[0]) !== 0)
+    )
+      index = sorted.findIndex(([key]) => compareKeys(key, entry[0]) === 0)
     const { offset: start, limit } = this.#shared
     const end = start + limit
     let removed: Entry<K, T> | undefined
