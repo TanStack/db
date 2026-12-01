@@ -28,6 +28,18 @@ const PAYLOAD_NAN = (() => {
 // Reference leaves are shared by both sides of a pair: equal ids are the same
 // object, and different ids are different objects with the same contents.
 const refs = new Map<string, object>()
+// Plain objects held as RegExp headers: one per id, so a pair that names the
+// same id holds the same object and compares equal by `===`.
+const objectHeaders = new Map<number, object>()
+export function objectHeader(id: number): object {
+  let value = objectHeaders.get(id)
+  if (value === undefined) {
+    value = {}
+    objectHeaders.set(id, value)
+  }
+  return value
+}
+
 function refObject(kind: RefKind, id: number): object {
   const name = `${kind}:${id}`
   let value = refs.get(name)
@@ -93,7 +105,10 @@ export function realize(spec: Spec, seed: number): unknown {
       }
       case `regex`: {
         const value = new RegExp(node.source, node.flags)
-        value.lastIndex = node.lastIndex
+        value.lastIndex =
+          typeof node.lastIndex === `number`
+            ? node.lastIndex
+            : (objectHeader(node.lastIndex.id) as never)
         return container(value, () => {
           if (node.p) Object.assign(value, { p: build(node.p) })
         })

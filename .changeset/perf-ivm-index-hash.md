@@ -11,6 +11,6 @@ Two separate `RegExp` values with a `NaN` `lastIndex` now stay distinct in an `I
 
 Operators no longer take or store an `id`: the `Operator`, `UnaryOperator`, and `BinaryOperator` constructors lose their first parameter, and `D2.getNextOperatorId` is removed. Nothing read the id.
 
-`structuralIdentity` gives a RegExp whose `lastIndex` is not a primitive no identity, so `groupBy` no longer merges two such RegExps that D2 compares as different. The hash stream no longer writes a marker for `null`, so digest values differ from earlier versions; D2 value identity is unchanged. `MultiSet.consolidate` keeps two records of different structure apart when their digests collide.
+`structuralIdentity` gives a RegExp whose `lastIndex` is not a primitive no identity, and `hash` refuses a RegExp whose `lastIndex` is a plain object with a TypeError, so `groupBy` no longer merges two such RegExps that D2 compares as different. The hash stream no longer writes a marker for `null`, so digest values differ from earlier versions; D2 value identity is unchanged. `MultiSet.consolidate` keeps two records of different structure apart when their digests collide.
 
 An Effect whose query graph step throws now reports the error once through `onSourceError` (or `console.error` without a handler) and disposes, as a live query does, instead of rerunning the graph over partly applied state.

@@ -67,9 +67,14 @@ function hashObject(input: object, context: HashContext): number {
     hasher.update(marker.hash)
     // Header values of a type with a body (array length, RegExp fields)
     // count toward the work cap; Date, binary, and Temporal headers do not.
+    // Equality compares headers with ===, so a plain object held as a RegExp
+    // lastIndex equals only itself, which no structural digest can mirror:
+    // refuse it rather than hash it as equal to another object.
     for (const value of header)
-      if (body) updateHasher(hasher, value, context)
-      else hasher.update(value as string | number)
+      if (!body) hasher.update(value as string | number)
+      else if (value !== null && typeof value === `object`)
+        throw new TypeError(`Cannot hash a RegExp whose lastIndex is an object`)
+      else updateHasher(hasher, value, context)
     if (body) {
       // String keys in UTF-16 code-unit order, then enumerable symbol keys by
       // identity. Code-unit order is total; locale collation can rank two

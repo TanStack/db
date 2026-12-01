@@ -12,6 +12,7 @@ import {
 import { MODULES, realize } from './hash-identity-values.js'
 import { colliding } from './hash-collision-support.js'
 import {
+  canon,
   identity,
   nodes,
   num,
@@ -45,7 +46,11 @@ import type {
  *    equals a `Uint8Array` with the same bytes.
  * 5. **Temporal values** compare by type tag and string form.
  * 6. **Regular expressions** compare by source, flags, `lastIndex`, and their
- *    enumerable own properties.
+ *    enumerable own properties. A `lastIndex` compares with `===`, so a plain
+ *    object held there equals only itself; `hash` refuses such a RegExp with
+ *    a TypeError (`header rejection`), because no structural digest can
+ *    mirror an identity comparison, and every consumer fails closed on it.
+ *    A function or other reference leaf held there hashes by identity.
  * 7. **Arrays** compare by length and enumerable own properties. A hole
  *    differs from `undefined`.
  * 8. **Maps and Sets** compare by their entries or values in insertion order.
@@ -204,6 +209,20 @@ const sharedConstructed: ReadonlyArray<ConstructedHistory<SharedHistory>> = [
 ]
 const hasShared = (spec: Spec): boolean =>
   nodes(spec).some(([node]) => node.k === `shared`)
+// A RegExp whose `lastIndex` is a plain object: `hash` must refuse it (rule 6).
+// Read from the canonical form, not the spec: a Map entry under a repeated key
+// is dropped by the realized Map, and the model drops it the same way.
+const hasObjectHeader = (spec: Spec): boolean =>
+  JSON.stringify(canon(spec)).includes(`["object-header",`)
+const HEADER_REJECTION = `Cannot hash a RegExp whose lastIndex is an object`
+function rejectsHeader(hashValue: () => number): boolean {
+  try {
+    hashValue()
+    return false
+  } catch (error) {
+    return error instanceof TypeError && error.message === HEADER_REJECTION
+  }
+}
 
 function expectedPair({ pair }: PairPlan): boolean {
   return identity(pair.left) === identity(pair.right)
@@ -232,7 +251,20 @@ function drivePair(
         kind: `equality`,
         actual: module.equalHashValues(right, left),
       })
-      if (expected)
+      const rejecting = [
+        hasObjectHeader(pair.left),
+        hasObjectHeader(pair.right),
+      ]
+      if (rejecting[0] || rejecting[1]) {
+        // Rule 6: a side that holds an object header is refused by `hash`;
+        // the digest laws below have no digest to compare.
+        for (const [side, value] of [left, right].entries())
+          if (rejecting[side])
+            observe(`header rejection ${side}, ${context}`, {
+              kind: `header rejection`,
+              actual: rejectsHeader(() => module.hash(value)),
+            })
+      } else if (expected)
         observe(`hash, ${context}`, {
           kind: `hash consequence`,
           actual: Object.is(module.hash(left), module.hash(right)),

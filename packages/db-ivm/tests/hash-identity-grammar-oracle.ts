@@ -26,7 +26,16 @@ export type Spec =
   | { k: `date`; t: number }
   | { k: `bin`; bytes: Array<number> }
   | { k: `temporal`; i: number }
-  | { k: `regex`; source: string; flags: string; lastIndex: number; p?: Spec }
+  // A `lastIndex` header is a number, or a plain object that D2 compares by
+  // identity (`===`) and that `hash` refuses: no structural digest can mirror
+  // an identity comparison. The object is shared by id across a pair.
+  | {
+      k: `regex`
+      source: string
+      flags: string
+      lastIndex: number | ObjectHeader
+      p?: Spec
+    }
   | { k: `array`; items: Array<Spec | null>; p?: Spec }
   | { k: `twice`; child: Spec }
   | { k: `shared`; id: number; child: Spec }
@@ -36,6 +45,8 @@ export type Spec =
   | { k: `back`; up: number }
 
 export type RefKind = `fn` | `handle` | `file` | `bigbin`
+/** A plain object held as a RegExp `lastIndex`, one object per id. */
+export type ObjectHeader = { k: `object-header`; id: number }
 
 export const TEMPORALS: ReadonlyArray<[keyof typeof Temporal, string]> = [
   [`PlainDate`, `2024-01-15`],
@@ -127,7 +138,15 @@ export function canon(spec: Spec): unknown {
     case `temporal`:
       return [`temporal`, TEMPORALS[spec.i]]
     case `regex`:
-      return [`regex`, spec.source, spec.flags, spec.lastIndex, props(spec.p)]
+      return [
+        `regex`,
+        spec.source,
+        spec.flags,
+        typeof spec.lastIndex === `number`
+          ? spec.lastIndex
+          : [`object-header`, spec.lastIndex.id],
+        props(spec.p),
+      ]
     case `array`:
       return [
         `array`,
@@ -203,7 +222,10 @@ const leafArb: fc.Arbitrary<Spec> = fc.oneof(
     k: fc.constant(`regex` as const),
     source: fc.constantFrom(`a`, `b`),
     flags: fc.constantFrom(``, `g`),
-    lastIndex: fc.nat(1),
+    lastIndex: fc.oneof(
+      { weight: 3, arbitrary: fc.nat(1) },
+      fc.record({ k: fc.constant(`object-header` as const), id: fc.nat(1) }),
+    ),
   }),
 )
 
@@ -357,7 +379,16 @@ function nearMiss(spec: Spec, choice: number): [Mutation, Spec] {
       return [`header`, { ...spec, i: (spec.i + 1) % TEMPORALS.length }]
     case `regex`:
       return choice % 3 === 0
-        ? [`header`, { ...spec, lastIndex: spec.lastIndex + 1 }]
+        ? [
+            `header`,
+            {
+              ...spec,
+              lastIndex:
+                typeof spec.lastIndex === `number`
+                  ? spec.lastIndex + 1
+                  : { k: `object-header`, id: 1 - spec.lastIndex.id },
+            },
+          ]
         : choice % 3 === 1
           ? [`header`, { ...spec, flags: spec.flags ? `` : `g` }]
           : [`property`, { ...spec, p: num(1) }]
