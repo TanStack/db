@@ -133,7 +133,7 @@
  * entry at its prior or fully applied multiplicity, and leaves `has` and
  * presence equal to the entries it holds. Which delta entries stay applied is
  * internal: the throw leaves the join step and `graph.run()`, core crashes the
- * live query (`crashQuery` in collection-config-builder.ts), and a crashed
+ * live query (the crash path of collection-config-builder.ts), and a crashed
  * query never runs its graph again, so no public read sees the Index after a
  * throwing `append`. The `measured` states count the outcomes that the current
  * code produces without judging them.
