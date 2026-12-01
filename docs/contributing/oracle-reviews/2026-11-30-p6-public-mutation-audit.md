@@ -634,3 +634,23 @@ The separate Chromium reload-class Playwright witness timed out waiting
 for the page's result in two runs, including an isolated retry. Those
 runs produced no law verdict. The registered Chromium peer tests and
 the cache-claim witnesses passed as recorded above.
+
+### Demand after a gap without replay
+
+A controlled coordinator drops replay support and delivers a notice after
+a sequence gap. The receiver must preserve any active demand when its
+owner changes. The new owner supplies a later durable row only when it
+receives that demand. The model checks both the public row and the
+coordinator's received demand. A locally retained or retired demand owes
+no remote acquisition in this fixture.
+
+The fixed and random campaigns reached five histories in each of the
+three constructed states. All 14 tests passed. At seed 2220047 the oracle
+rejected M3107, M3108, and M3110. Each suppresses reacquisition and leaves
+the receiver at the earlier row. The combined audit leaves 62 open anchors.
+
+The focused native SQLite restart-echo cell at seed 2220047 also rejected
+M3074 through M3077 at the source metadata comparison. An echoed notice
+covered by a keys-only gap reply cannot restore rowless metadata from a
+prior run. This cell already existed and was absent from the earlier
+narrow selection. The combined audit leaves 58 open anchors.

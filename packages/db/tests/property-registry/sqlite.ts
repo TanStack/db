@@ -58,6 +58,7 @@ export const properties: ReadonlyArray<string> = [
   `persistence.covered-metadata-from-newer-read`,
   `persistence.gap-trigger-across-provider-positions`,
   `persistence.paged-peer-notice-window`,
+  `persistence.gap-fallback-retains-demand`,
   `persistence.scoped-notice-refreshes-demand`,
   `persistence.failed-read-recovery-during-reload`,
   `persistence.gap-snapshot-validates-held-row`,
