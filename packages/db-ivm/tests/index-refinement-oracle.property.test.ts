@@ -64,9 +64,11 @@
  * otherwise. Under both, `Index`, `D2` `reduce`, and `D2` `join` must keep
  * distinct structural values separate on both sides of promotion, cancel
  * matching copies, and emit each reduce summary and join row at its signed
- * multiplicity. One more distinct value then hashes nothing below the
- * threshold, every value once at promotion, and only itself in a promoted
- * bucket.
+ * multiplicity. Each addition hashes nothing while the bucket holds at most
+ * two values, every value once at the promotion, and its own value once in a
+ * promoted bucket, which stays promoted until one value remains. A `shrink`
+ * history opens with four rows and two retractions, so generated steps often
+ * meet a promoted bucket of two values.
  *
  * Update, threshold, reversed-field, and demotion work law
  * (`ivm.index-update-work`): a two-entry prefixed join update delta, its
@@ -112,14 +114,16 @@
  * `NaN` `lastIndex` have an ordinary test in indexes.test.ts. Work counting,
  * memory use, and speed are laws of the Index
  * (maintainer decision, 2026-11-30): `ivm.index-update-work` and the work
- * bound of `ivm.index-bucket-promotion` enforce the work laws, and no owner
- * yet measures memory.
+ * bound of `ivm.index-bucket-promotion` enforce the work laws, and
+ * `ivm.index-bucket-promotion` counts the Maps a history allocates for the
+ * memory law.
  */
 import { describe, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { D2 } from '../src/d2.js'
 import { MultiSet } from '../src/multiset.js'
 import * as hashing from '../src/hashing/index.js'
+import * as hashModule from '../src/hashing/hash.js'
 import { join, output, reduce } from '../src/operators/index.js'
 import { Index } from '../src/indexes.js'
 import {
@@ -241,11 +245,57 @@ type ExpectedIndexCut = {
   presence: IndexPresence
 }
 
+// Memory use is a law of the Index (maintainer decision, 2026-11-30). The
+// deterministic instrument is the number of `Map`s a history allocates. An
+// Index allocates two when it is built, for its keys and its presence. A
+// bucket allocates one more only when a third distinct value promotes it: a
+// bucket of at most two values is a list, and a bucket that shrinks to one
+// value gives its Map up, so promoting it again allocates again. `PrefixMap`
+// extends the `Map` that was global when the module loaded, so the counting
+// replacement below does not see it; the law counts the Maps of keys,
+// presence, and promoted buckets. The hashing module allocates Maps of its own
+// while it hashes or compares, which the driver leaves out of the count.
+type IndexExpectation = ExpectedIndexCut | { mapAllocations: number }
+
+function expectedPromotions(
+  additions: ReadonlyArray<Addition>,
+  mode: Mode,
+): number {
+  // A bucket is the values of one key that share a prefix, or lack one. With
+  // `prefixIdentity`, values under one prefix are one value, so a prefixed
+  // bucket never holds a third distinct value.
+  const buckets = new Map<
+    string,
+    { values: Map<string, number>; promoted: boolean }
+  >()
+  let promotions = 0
+  for (const { key, value, multiplicity } of additions) {
+    if (multiplicity === 0) continue
+    const name = `${key} ${Array.isArray(value) ? scalarIdentity(value[0]) : `unprefixed`}`
+    const bucket = buckets.get(name) ?? { values: new Map(), promoted: false }
+    buckets.set(name, bucket)
+    const id = identity(value, mode)
+    const next = (bucket.values.get(id) ?? 0) + multiplicity
+    if (next === 0) bucket.values.delete(id)
+    else bucket.values.set(id, next)
+    if (bucket.values.size >= 3 && !bucket.promoted) {
+      promotions++
+      bucket.promoted = true
+    }
+    if (bucket.values.size <= 1) bucket.promoted = false
+  }
+  return promotions
+}
+
 function indexExpectations(
   additions: ReadonlyArray<Addition>,
   modes: ReadonlyArray<Mode>,
-): Map<string, ExpectedIndexCut> {
-  const expected = new Map<string, ExpectedIndexCut>()
+): Map<string, IndexExpectation> {
+  const expected = new Map<string, IndexExpectation>()
+  for (const mode of modes)
+    expected.set(`${mode}: map allocations`, {
+      mapAllocations: 2 + expectedPromotions(additions, mode),
+    })
   for (const mode of modes)
     for (const step of additions.keys()) {
       const model = expectedIndex(additions.slice(0, step + 1), mode)
@@ -280,64 +330,124 @@ function driveIndex(
 ) {
   let sawSmallBucket = false
   let sawPromotedBucket = false
-  for (const mode of modes) {
-    const index = new Index<string, Value>({
-      prefixIdentity: mode === `prefixIdentity`,
-    })
-    for (const [step, addition] of additions.entries()) {
-      index.addValue(addition.key, [addition.value, addition.multiplicity])
-      const presenceKeys = new Set(index.getPresenceKeys())
-      for (const key of [`k1`, `k2`]) {
-        const rawEntries = index.get(key)
-        const values = new Map<string, number>()
-        const duplicates: Array<string> = []
-        let zeroEntries = 0
-        for (const [value, multiplicity] of rawEntries) {
-          if (multiplicity === 0) zeroEntries++
-          const id = identity(value, mode)
-          if (values.has(id)) duplicates.push(id)
-          values.set(id, (values.get(id) ?? 0) + multiplicity)
-        }
-        if (trackReach && mode === `structural`) {
-          const perPrefix = new Map<string, number>()
-          for (const [entryValue] of rawEntries) {
-            const bucket = Array.isArray(entryValue)
-              ? scalarIdentity(entryValue[0])
-              : `unprefixed`
-            const count = (perPrefix.get(bucket) ?? 0) + 1
-            perPrefix.set(bucket, count)
-            if (count === 2) sawSmallBucket = true
-            if (count > 2) sawPromotedBucket = true
-          }
-        }
-        observe(`${mode}: after addition ${step} for ${key}`, {
-          values,
-          duplicates,
-          zeroEntries,
-          has: index.has(key),
-          presence: {
-            hasPresence: index.hasPresence(key),
-            consolidatedMultiplicity: index.getConsolidatedMultiplicity(key),
-            inPresenceKeys: presenceKeys.has(key),
-          },
-        } satisfies IndexSnapshot)
+  // The memory instrument of `IndexExpectation`: count the Maps the Index
+  // allocates while it is built and while it adds, and pause the count while
+  // the hashing module runs.
+  const RealMap = Map
+  let counting = false
+  let mapAllocations = 0
+  const paused =
+    <A extends Array<unknown>, R>(fn: (...args: A) => R) =>
+    (...args: A): R => {
+      const was = counting
+      counting = false
+      try {
+        return fn(...args)
+      } finally {
+        counting = was
       }
     }
+  const realHash = hashing.hash
+  const realEqual = hashModule.equalHashValues
+  vi.stubGlobal(
+    `Map`,
+    class CountingMap<K, V> extends RealMap<K, V> {
+      constructor(entries?: Iterable<readonly [K, V]> | null) {
+        super(entries)
+        if (counting) mapAllocations++
+      }
+    },
+  )
+  const hashSpy = vi.spyOn(hashing, `hash`).mockImplementation(paused(realHash))
+  const equalSpy = vi
+    .spyOn(hashModule, `equalHashValues`)
+    .mockImplementation(paused(realEqual))
+  try {
+    driveIndexModes()
+  } finally {
+    hashSpy.mockRestore()
+    equalSpy.mockRestore()
+    vi.unstubAllGlobals()
   }
-  if (trackReach) {
-    if (sawSmallBucket) observe(`reach`, `small-bucket`)
-    if (sawPromotedBucket) observe(`reach`, `hash-promoted-bucket`)
+
+  function driveIndexModes() {
+    for (const mode of modes) {
+      mapAllocations = 0
+      counting = true
+      const index = new Index<string, Value>({
+        prefixIdentity: mode === `prefixIdentity`,
+      })
+      counting = false
+      for (const [step, addition] of additions.entries()) {
+        counting = true
+        index.addValue(addition.key, [addition.value, addition.multiplicity])
+        counting = false
+        const presenceKeys = new Set(index.getPresenceKeys())
+        for (const key of [`k1`, `k2`]) {
+          const rawEntries = index.get(key)
+          // Observation data is built from the real Map: the counting
+          // replacement is for the Index alone.
+          const values = new RealMap<string, number>()
+          const duplicates: Array<string> = []
+          let zeroEntries = 0
+          for (const [value, multiplicity] of rawEntries) {
+            if (multiplicity === 0) zeroEntries++
+            const id = identity(value, mode)
+            if (values.has(id)) duplicates.push(id)
+            values.set(id, (values.get(id) ?? 0) + multiplicity)
+          }
+          if (trackReach && mode === `structural`) {
+            const perPrefix = new RealMap<string, number>()
+            for (const [entryValue] of rawEntries) {
+              const bucket = Array.isArray(entryValue)
+                ? scalarIdentity(entryValue[0])
+                : `unprefixed`
+              const count = (perPrefix.get(bucket) ?? 0) + 1
+              perPrefix.set(bucket, count)
+              if (count === 2) sawSmallBucket = true
+              if (count > 2) sawPromotedBucket = true
+            }
+          }
+          observe(`${mode}: after addition ${step} for ${key}`, {
+            values,
+            duplicates,
+            zeroEntries,
+            has: index.has(key),
+            presence: {
+              hasPresence: index.hasPresence(key),
+              consolidatedMultiplicity: index.getConsolidatedMultiplicity(key),
+              inPresenceKeys: presenceKeys.has(key),
+            },
+          } satisfies IndexSnapshot)
+        }
+      }
+      observe(`${mode}: map allocations`, mapAllocations)
+    }
+    if (trackReach) {
+      if (sawSmallBucket) observe(`reach`, `small-bucket`)
+      if (sawPromotedBucket) observe(`reach`, `hash-promoted-bucket`)
+    }
   }
 }
 
 function checkIndex(
   trace: ReadonlyArray<Observation>,
-  expected: Map<string, ExpectedIndexCut>,
+  expected: Map<string, IndexExpectation>,
 ): Verdict {
   for (const { checkpoint, value } of trace) {
     if (checkpoint === `reach`) continue
-    const actual = value as IndexSnapshot
     const model = expected.get(checkpoint)!
+    if (`mapAllocations` in model) {
+      const mismatch = differs(
+        checkpoint,
+        `bucket map allocations`,
+        value,
+        model.mapAllocations,
+      )
+      if (mismatch) return mismatch
+      continue
+    }
+    const actual = value as IndexSnapshot
     const mismatch =
       differs(
         checkpoint,
@@ -1342,15 +1452,40 @@ type CollisionStep = {
   multiplicity: number
 }
 
+// `shrink` opens the history with four distinct rows and two retractions, so a
+// promoted bucket that holds two values is a common starting point for the
+// generated steps; `free` starts empty.
+type CollisionShape = `free` | `shrink`
+
 type CollisionHistory = {
   prefixed: boolean
   digest: CollisionDigest
+  shape: CollisionShape
   steps: Array<CollisionStep>
+}
+
+const shrinkOpening: ReadonlyArray<CollisionStep> = [
+  { id: 0, multiplicity: 1 },
+  { id: 1, multiplicity: 1 },
+  { id: 2, multiplicity: 1 },
+  { id: 3, multiplicity: 1 },
+  { id: 0, multiplicity: -1 },
+  { id: 1, multiplicity: -1 },
+]
+
+// The additions of a history, as the model and the driver both read them.
+function collisionSteps(
+  history: CollisionHistory,
+): ReadonlyArray<CollisionStep> {
+  return history.shape === `shrink`
+    ? [...shrinkOpening, ...history.steps]
+    : history.steps
 }
 
 const collisionArbitrary: fc.Arbitrary<CollisionHistory> = fc.record({
   prefixed: fc.boolean(),
   digest: fc.constantFrom<CollisionDigest>(`forced`, `real`),
+  shape: fc.constantFrom<CollisionShape>(`free`, `free`, `shrink`),
   steps: fc.array(
     fc.record({
       id: fc.integer({ min: 0, max: 9 }),
@@ -1395,47 +1530,50 @@ function collisionRows(digest: CollisionDigest): ReadonlyArray<CollisionRow> {
 // The observation after a colliding history. `reduceEntries` and
 // `joinEntries` are the consolidated outputs of the two operators, each
 // summary or row with its signed multiplicity, so a dropped negative result or
-// a doubled emission fails. `probeHashCalls` counts the `hash` calls that one
-// more distinct value costs after the history: the work law of the bucket.
+// a doubled emission fails. `hashCalls` counts the `hash` calls of each
+// addition of the history, in order: the work law of the bucket.
 type CollisionExpected = {
   indexEntries: Array<[string, number]>
   has: boolean
   presence: IndexPresence
   reduceEntries: Array<[string, number]>
   joinEntries: Array<[string, number]>
-  probeHashCalls: number
+  hashCalls: Array<number>
 }
 
 type CollisionObserved = CollisionExpected
 
-// Hash work for one more distinct value (work counting is a law of the Index,
-// maintainer decision 2026-11-30). A bucket of at most two values hashes
-// nothing. The third distinct value promotes the bucket and hashes every value
-// once. A promoted bucket hashes only the new value, and it stays promoted
-// until one value remains, so a bucket that shrank to two or three still
-// hashes one. These are the counts that the storage strategy of `indexes.ts`
-// promises; the thresholds 3 and 1 are where it draws the lines.
-function hashCallsForOneMore(counts: Array<number>): number {
-  let promoted = false
-  for (const held of counts) {
-    if (held >= 3) promoted = true
-    if (held <= 1) promoted = false
-  }
-  const held = counts.at(-1) ?? 0
+// Hash work per addition (work counting is a law of the Index, maintainer
+// decision 2026-11-30). While a bucket holds at most two values, no addition
+// hashes: values compare directly. The third distinct value promotes the
+// bucket and hashes every value once. In a promoted bucket every addition
+// hashes its own value once, and the bucket stays promoted until one value
+// remains, so one that shrank to two still hashes once. These are the counts
+// the storage strategy of `indexes.ts` promises; the thresholds 3 and 1 are
+// where it draws the lines.
+function expectedHashCalls(
+  held: number,
+  promoted: boolean,
+  known: boolean,
+): number {
   if (promoted) return 1
-  return held === 2 ? 3 : 0
+  if (known || held < 2) return 0
+  return 3
 }
 
 function expectedCollision(history: CollisionHistory): CollisionExpected {
   const rows = collisionRows(history.digest)
   const counts = new Map<string, number>()
-  const heldCounts: Array<number> = []
-  for (const { id, multiplicity } of history.steps) {
+  const hashCalls: Array<number> = []
+  let promoted = false
+  for (const { id, multiplicity } of collisionSteps(history)) {
     const label = rows[id]!.id
+    hashCalls.push(expectedHashCalls(counts.size, promoted, counts.has(label)))
     const next = (counts.get(label) ?? 0) + multiplicity
     if (next === 0) counts.delete(label)
     else counts.set(label, next)
-    heldCounts.push(counts.size)
+    if (counts.size >= 3) promoted = true
+    if (counts.size <= 1) promoted = false
   }
   const indexEntries = [...counts.entries()].sort(byLabel)
   let consolidatedMultiplicity = 0
@@ -1455,7 +1593,7 @@ function expectedCollision(history: CollisionHistory): CollisionExpected {
     },
     reduceEntries: indexEntries.length > 0 ? [[summary.join(`,`), 1]] : [],
     joinEntries: indexEntries,
-    probeHashCalls: hashCallsForOneMore(heldCounts),
+    hashCalls,
   }
 }
 
@@ -1470,6 +1608,10 @@ function driveCollision(
   try {
     const index = new Index<string, CollisionValue>()
     let maxBucket = 0
+    let heldBefore = 0
+    let promotedNow = false
+    let shrunkToTwo = false
+    const hashCalls: Array<number> = []
     let drained = false
     let heldRealPair = false
 
@@ -1520,15 +1662,23 @@ function driveCollision(
 
     // Every step sends a fresh structural copy of its row, so a retraction
     // never cancels by reference.
-    for (const { id, multiplicity } of history.steps) {
+    for (const { id, multiplicity } of collisionSteps(history)) {
       const row: CollisionRow = { ...rows[id]! }
       const entry: CollisionValue = history.prefixed ? [`p`, row] : row
+      // A promoted bucket that holds two values is the state where demoting
+      // too early would show: the next addition must still hash once.
+      if (promotedNow && heldBefore === 2) shrunkToTwo = true
+      const hashCallsBefore = spy.mock.calls.length
       index.addValue(`k1`, [entry, multiplicity])
+      hashCalls.push(spy.mock.calls.length - hashCallsBefore)
       const held = index
         .get(`k1`)
         .map(([value]) => (Array.isArray(value) ? value[1].id : value.id))
       if (held.length > maxBucket) maxBucket = held.length
       if (maxBucket > 0 && held.length === 0) drained = true
+      if (held.length >= 3) promotedNow = true
+      if (held.length <= 1) promotedNow = false
+      heldBefore = held.length
       if (
         history.digest === `real` &&
         held.includes(rows[0]!.id) &&
@@ -1558,29 +1708,21 @@ function driveCollision(
       inPresenceKeys: new Set(index.getPresenceKeys()).has(`k1`),
     }
 
-    // One more distinct value, after every observation of the history: the
-    // `hash` calls it costs are the bucket's work law.
-    const probe: CollisionRow = { id: `probe`, value: 1000 }
-    spy.mockClear()
-    index.addValue(`k1`, [history.prefixed ? [`p`, probe] : probe, 1])
-    const probeHashCalls = spy.mock.calls.length
-
     observe(`after colliding history`, {
       indexEntries,
       has,
       presence,
       reduceEntries: [...reduceOut.entries()].sort(byLabel),
       joinEntries: [...joinOut.entries()].sort(byLabel),
-      probeHashCalls,
+      hashCalls,
     } satisfies CollisionObserved)
 
     if (maxBucket === 2) observe(`reach`, `colliding-small-bucket`)
     if (maxBucket >= 3) {
       observe(`reach`, `colliding-small-bucket`)
       observe(`reach`, `colliding-promoted-bucket`)
-      if (indexEntries.length === 2)
-        observe(`reach`, `colliding-promoted-shrunk-to-two`)
     }
+    if (shrunkToTwo) observe(`reach`, `colliding-promoted-shrunk-to-two`)
     if (drained) observe(`reach`, `colliding-drain`)
     if (heldRealPair) observe(`reach`, `real-digest-collision`)
   } finally {
@@ -1625,8 +1767,8 @@ function checkCollision(
       differs(
         checkpoint,
         `hash calls per addition`,
-        actual.probeHashCalls,
-        expected.probeHashCalls,
+        actual.hashCalls,
+        expected.hashCalls,
       )
     if (mismatch) return mismatch
   }
@@ -1928,9 +2070,9 @@ describe(`Index refinement oracle`, () => {
   oracleProperty({
     id: `ivm.index-bucket-promotion`,
     law: {
-      statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, across small linear buckets, hash-promoted buckets, and drains to empty.`,
-      authority: `Existing Index multiset and prefixIdentity contract documented above.`,
-      limits: `Up to twenty-four signed additions (including zero multiplicity) with sixteen distinct payloads per prefix or unprefixed key; hash collisions are covered by ivm.index-hash-collision, and a get result under later changes to the Index by ivm.index-get-snapshot.`,
+      statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, across small linear buckets, hash-promoted buckets, and drains to empty; an Index allocates two Maps when built and one more only when a third distinct value promotes a bucket.`,
+      authority: `Existing Index multiset and prefixIdentity contract documented above; memory use is a law of the Index (maintainer decision, 2026-11-30).`,
+      limits: `Up to twenty-four signed additions (including zero multiplicity) with sixteen distinct payloads per prefix or unprefixed key; hash collisions are covered by ivm.index-hash-collision, and a get result under later changes to the Index by ivm.index-get-snapshot. The memory law counts Map allocations of the Index alone and leaves out the Maps the hashing module allocates and the PrefixMap, which extends the Map that was global at module load.`,
     },
     owns: [
       `src/indexes.ts#Index.addValue`,
@@ -1952,6 +2094,19 @@ describe(`Index refinement oracle`, () => {
       driveIndex(additions, [`structural`, `prefixIdentity`], observe, true),
     check: (_additions, trace, expected) => checkIndex(trace, expected),
     calibrations: [
+      {
+        name: `rejects a bucket that allocates a map below the threshold`,
+        law: `bucket map allocations`,
+        history: {
+          constructed: `small linear buckets drained to empty without promotion`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `structural: map allocations`
+              ? { ...entry, value: (entry.value as number) + 1 }
+              : entry,
+          ),
+      },
       {
         name: `rejects duplicate unmerged entries in get`,
         law: `consolidated entries`,
@@ -1999,7 +2154,7 @@ describe(`Index refinement oracle`, () => {
     law: {
       statement: `Initial insert, a two-entry prefixed row update delta, and its append preserve multiset entries without reading untouched trailing fields; small buckets (<= 2) avoid trailing reads, buckets past 2 promote with 0 peer reads and O(N) reversed-field work, buckets shrinking to 1 demote so later 2-entry updates again read 0 trailing fields, and no plain row or tuple takes a kind test.`,
       authority: `Work counting, memory use, and speed are laws of the Index (maintainer decision, 2026-11-30); the incremental join delta update and ValueMap promotion/demotion work contract documented above.`,
-      limits: `Single-key prefixed update deltas whose rows differ in an early scalar field and share a reference on retraction, single-prefix buckets of 2..10 distinct rows, 8-row reversed-field buckets, and demotion from a peak of 3..8 rows to any one surviving row. The laws are the work counts; the bucket sizes at which storage promotes (3) and demotes (1) are where the implementation meets them, and the reversed-field bound of 16 reads for 8 rows runs at one bucket size. Memory use is a law this owner does not measure.`,
+      limits: `Single-key prefixed update deltas whose rows differ in an early scalar field and share a reference on retraction, single-prefix buckets of 2..10 distinct rows, 8-row reversed-field buckets, and demotion from a peak of 3..8 rows to any one surviving row. The laws are the work counts; the bucket sizes at which storage promotes (3) and demotes (1) are where the implementation meets them, and the reversed-field bound of 16 reads for 8 rows runs at one bucket size. Memory use is owned by ivm.index-bucket-promotion.`,
     },
     owns: [
       `src/indexes.ts#Index.addValue`,
@@ -2429,7 +2584,7 @@ describe(`Index refinement oracle`, () => {
   oracleProperty({
     id: `ivm.index-hash-collision`,
     law: {
-      statement: `Under 32-bit hash collisions, forced by a constant digest and real between a birthday-searched pair of rows, Index, D2 reduce, and D2 join keep distinct structural values separate on both sides of promotion, cancel equal values, and emit each reduce summary and join row at its signed multiplicity; one more distinct value then hashes nothing below the threshold, every value once at promotion, and only itself in a promoted bucket.`,
+      statement: `Under 32-bit hash collisions, forced by a constant digest and real between a birthday-searched pair of rows, Index, D2 reduce, and D2 join keep distinct structural values separate on both sides of promotion, cancel equal values, and emit each reduce summary and join row at its signed multiplicity; each addition hashes nothing while the bucket holds at most two values, every value once at the promotion, and its own value once in a promoted bucket, which stays promoted until one value remains.`,
       authority: `D2 value identity (glossary.md, hash-identity-oracle.property.test.ts), D2 Index storage collision defect (oracle-coverage.md), and work counting as a law of the Index (maintainer decision, 2026-11-30).`,
       limits: `Up to 16 signed additions of 10 distinct object payloads under a forced constant digest or under the unreplaced hash with one colliding pair. RegExp values with a NaN lastIndex, which collide by hash normalization, have an ordinary test in indexes.test.ts. A get result under later changes to the Index is covered by ivm.index-get-snapshot.`,
     },
@@ -2462,14 +2617,9 @@ describe(`Index refinement oracle`, () => {
           ],
           build: (history) => ({
             prefixed: history.prefixed,
-            digest: `forced`,
+            digest: history.digest,
+            shape: `shrink`,
             steps: [
-              { id: 0, multiplicity: 1 },
-              { id: 1, multiplicity: 1 },
-              { id: 2, multiplicity: 1 },
-              { id: 3, multiplicity: 1 },
-              { id: 0, multiplicity: -1 },
-              { id: 1, multiplicity: -1 },
               {
                 id: 2,
                 multiplicity:
@@ -2488,6 +2638,7 @@ describe(`Index refinement oracle`, () => {
           build: (history) => ({
             prefixed: false,
             digest: `forced`,
+            shape: `free`,
             steps: [
               { id: 0, multiplicity: 1 },
               { id: 1, multiplicity: 1 },
@@ -2508,6 +2659,7 @@ describe(`Index refinement oracle`, () => {
           build: (history) => ({
             prefixed: true,
             digest: `forced`,
+            shape: `free`,
             steps: [
               ...Array.from({ length: 9 }, (_, id) => ({
                 id,
@@ -2530,6 +2682,7 @@ describe(`Index refinement oracle`, () => {
           build: (history) => ({
             prefixed: history.prefixed,
             digest: `real`,
+            shape: `free`,
             steps: [
               { id: 0, multiplicity: 1 },
               { id: 1, multiplicity: 1 },
@@ -2622,7 +2775,9 @@ describe(`Index refinement oracle`, () => {
                   ...entry,
                   value: {
                     ...(entry.value as CollisionObserved),
-                    probeHashCalls: 3,
+                    hashCalls: (entry.value as CollisionObserved).hashCalls.map(
+                      (calls) => (calls === 1 ? 3 : calls),
+                    ),
                   },
                 }
               : entry,
