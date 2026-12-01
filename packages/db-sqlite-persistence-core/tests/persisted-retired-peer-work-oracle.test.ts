@@ -21,7 +21,7 @@ import type {
   HydrationPersistenceAdapter,
   PersistedStorageTarget,
 } from '../src'
-import type { ProtocolEnvelope } from '../src/persisted'
+import type { ProtocolEnvelope, TxCommitted } from '../src/persisted'
 import type { Todo, TodoSyncParams } from './persisted-support'
 
 const cuts = [`targeted scope admission`, `rejected replay reply`] as const
@@ -1155,7 +1155,7 @@ oracleProperty<DeliveryCut, unknown>({
       seq: version,
       latestRowVersion: version,
       requiresFullReload: true,
-    }
+    } satisfies TxCommitted
     const message: ProtocolEnvelope<unknown> = {
       v: 1,
       dbName: `test-db`,
