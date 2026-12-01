@@ -8,7 +8,10 @@ import {
   getStableValueHash,
 } from '@tanstack/db'
 import { DbProvider } from '../src/DbProvider'
-import { useLiveSuspenseQuery } from '../src/useLiveSuspenseQuery'
+import {
+  SuspenseBinding,
+  useLiveSuspenseQuery,
+} from '../src/useLiveSuspenseQuery'
 import type { ReactNode } from 'react'
 
 type Person = { id: string }
@@ -225,4 +228,98 @@ describe(`useLiveSuspenseQuery preload recovery`, () => {
       await fixture.cleanup()
     }
   })
+})
+
+describe(`SuspenseBinding synchronous terminal status during compile()`, () => {
+  it(`immediately releases a collection that is already cleaned-up when compile() returns`, async () => {
+    const source = createCollection<Person>({
+      id: `sync-cleaned-up-source`,
+      getKey: (row) => row.id,
+      sync: { sync: () => ({}) },
+    })
+    const stale = createLiveQueryCollection((q) => q.from({ person: source }))
+    await stale.cleanup()
+    expect(stale.status).toBe(`cleaned-up`)
+
+    const fresh = createLiveQueryCollection((q) => q.from({ person: source }))
+    const client = new DbClient()
+    const hash = getStableValueHash([`sync-cleaned-up`], `queryKey`)
+    const input = { query: (q: any) => q.from({ person: source }) }
+
+    const firstBinding = new SuspenseBinding()
+    const resolvedFirst = firstBinding.resolve(input, hash, client, () => stale)
+    expect(resolvedFirst).toBe(stale)
+
+    // Because stale was already cleaned-up, it must not stay pinned in the cache
+    const secondBinding = new SuspenseBinding()
+    const resolvedSecond = secondBinding.resolve(
+      input,
+      hash,
+      client,
+      () => fresh,
+    )
+    expect(resolvedSecond).toBe(fresh)
+
+    secondBinding.claim()?.()
+    await fresh.cleanup()
+    await source.cleanup()
+    await client.cleanup()
+  })
+
+  it.each([`error`, `crashed`] as const)(
+    `preserves a synchronous %s collection for same-turn retry and releases it after the turn`,
+    async (mode) => {
+      const source = createCollection<Person>({
+        id: `sync-${mode}-source`,
+        getKey: (row) => row.id,
+        syncMode: `eager`,
+        sync: {
+          sync: (params) => {
+            if (mode === `crashed`) throw new Error(`sync boom`)
+            params.fail(new Error(`sync fail`))
+            return {}
+          },
+        },
+      })
+      try {
+        source.startSyncImmediate()
+      } catch {
+        // Expected when mode === crashed
+      }
+      const failed = createLiveQueryCollection({
+        query: (q) => q.from({ person: source }),
+        startSync: true,
+      })
+      expect(failed.status).toBe(mode)
+
+      const fresh = createLiveQueryCollection((q) => q.from({ person: source }))
+      const client = new DbClient()
+      const hash = getStableValueHash([`sync-${mode}`], `queryKey`)
+      const input = { query: (q: any) => q.from({ person: source }) }
+
+      const firstBinding = new SuspenseBinding()
+      expect(firstBinding.resolve(input, hash, client, () => failed)).toBe(
+        failed,
+      )
+
+      // Same-turn immediate retry still sees the cached failed collection
+      const immediateRetry = new SuspenseBinding()
+      expect(immediateRetry.resolve(input, hash, client, () => fresh)).toBe(
+        failed,
+      )
+
+      // After the current turn, the failed entry is released and a retry compiles fresh
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      const nextTurnRetry = new SuspenseBinding()
+      expect(nextTurnRetry.resolve(input, hash, client, () => fresh)).toBe(
+        fresh,
+      )
+
+      nextTurnRetry.claim()?.()
+      await failed.cleanup()
+      await fresh.cleanup()
+      await source.cleanup()
+      await client.cleanup()
+    },
+  )
 })

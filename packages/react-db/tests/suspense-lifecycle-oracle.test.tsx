@@ -267,7 +267,13 @@ const retryArbitrary = fc.record({
   version: fc.integer({ min: 0, max: 3 }),
   rerenders: fc.integer({ min: 0, max: 2 }),
   cause: fc.constantFrom<CauseKind>(`Error`, `record`, `undefined`),
-  first: fc.constantFrom(`fail` as const, `crash` as const, `abandon` as const),
+  first: fc.constantFrom(
+    `fail` as const,
+    `sync-fail` as const,
+    `sync-crash` as const,
+    `crash` as const,
+    `abandon` as const,
+  ),
   remount: fc.boolean(),
 })
 type HistoryOf<T> = T extends fc.Arbitrary<infer History> ? History : never
@@ -295,6 +301,26 @@ const retryExamples: Array<[RetryHistory]> = [
   ],
   [
     {
+      count: 1,
+      version: 1,
+      rerenders: 0,
+      cause: `Error`,
+      first: `sync-fail` as const,
+      remount: false,
+    },
+  ],
+  [
+    {
+      count: 2,
+      version: 2,
+      rerenders: 0,
+      cause: `record`,
+      first: `sync-crash` as const,
+      remount: true,
+    },
+  ],
+  [
+    {
       count: 3,
       version: 2,
       rerenders: 1,
@@ -306,6 +332,8 @@ const retryExamples: Array<[RetryHistory]> = [
 ]
 const retryStates = [
   `fail`,
+  `sync-fail`,
+  `sync-crash`,
   `crash`,
   `abandon`,
   `root remount`,
@@ -357,7 +385,15 @@ async function checkRetry(
         sync: (params) => {
           const thisRun = ++run
           current = params
-          if (thisRun === 1 && history.first === `crash`) throw cause
+          if (
+            thisRun === 1 &&
+            (history.first === `crash` || history.first === `sync-crash`)
+          )
+            throw cause
+          if (thisRun === 1 && history.first === `sync-fail`) {
+            params.fail(cause)
+            return {}
+          }
           return {
             loadSubset: () =>
               new Promise<void>((resolve, reject) => {
@@ -368,6 +404,19 @@ async function checkRetry(
       },
     })
     lifetime.defer(() => source.cleanup({ dependents: true }))
+    const syncCompileTerminal =
+      history.first === `sync-fail` || history.first === `sync-crash`
+    // Start and fail/crash the source before mounting so compile() observes
+    // a synchronous terminal status (`error` / `crashed`) before resolve()
+    // attaches its status:change listener. Omit `gcTime: 0` on this path so
+    // GC cannot mask a pinned retry-cache entry.
+    if (syncCompileTerminal) {
+      try {
+        source.startSyncImmediate()
+      } catch {
+        // Expected on sync-crash
+      }
+    }
     function Consumer({ target }: { target: Recorded }) {
       const result = useLiveSuspenseQuery({
         query: (q) =>
@@ -376,7 +425,7 @@ async function checkRetry(
             .select(({ row }) => ({ id: row.id, version: row.version })),
         ...(scope === `explicit` ? { client } : {}),
         ...(keyed ? { queryKey: [`retry-source`] } : {}),
-        gcTime: 0,
+        ...(syncCompileTerminal ? {} : { gcTime: 0 }),
       })
       useLayoutEffect(() => {
         target.result = result
@@ -393,16 +442,25 @@ async function checkRetry(
     let model = initial()
     mounted = render(tree(0))
     await settle()
-    if (history.first === `crash`) {
+    if (history.first === `crash` || syncCompileTerminal) {
       model = advance(model, {
         type: `failure`,
         attempt: 0,
         cause,
         origin: `source`,
       })
-      compare(mounted.container, record, model, `initial crash`)
+      compare(
+        mounted.container,
+        record,
+        model,
+        history.first === `sync-fail`
+          ? `initial sync compile failure`
+          : history.first === `sync-crash`
+            ? `initial sync compile crash`
+            : `initial crash`,
+      )
       reach.reach(`first failure`)
-      reach.reach(`crash`)
+      reach.reach(history.first)
     } else {
       compare(mounted.container, record, model, `initial pending`)
       oracleAssertion(
@@ -437,7 +495,13 @@ async function checkRetry(
     }
     // Retire the failed/pending source run before resetting its boundary. Its
     // unresolved work may reject later; that event has no authority over run2.
-    await act(() => source.cleanup({ dependents: true }))
+    // On synchronous compile failure paths, clean up only the source so the
+    // derived Suspense collection must release its own retry-cache entry.
+    await act(() =>
+      syncCompileTerminal
+        ? source.cleanup()
+        : source.cleanup({ dependents: true }),
+    )
     if (history.remount) {
       mounted.unmount()
       mounted = render(tree(1))
@@ -934,7 +998,7 @@ describe(`Suspense lifecycle histories`, () => {
           law: {
             statement: `The current initial attempt determines fallback, rows and boundary errors; cleanup and retry retire stale failures and successful peers own independent outputs.`,
             authority: `docs/guides/error-handling.md Suspense and Error Boundaries, hook JSDoc and shared conformance contract, enacted by advance and compare.`,
-            limits: `The unchanged finite fail/crash/abandon, pending rerenders, reset/remount and post-ready source paths across none/provider/explicit and keyed/derived React hooks.`,
+            limits: `The finite fail/sync-fail/sync-crash/crash/abandon, source-only vs dependent cleanup, pending rerenders, reset/remount and post-ready source paths across none/provider/explicit and keyed/derived React hooks.`,
           },
           owns: [
             `src/DbProvider.tsx#DbProvider`,
@@ -982,6 +1046,40 @@ describe(`Suspense lifecycle histories`, () => {
                 build: (history) => ({
                   ...history,
                   first: `crash` as const,
+                  remount: true,
+                }),
+              },
+              {
+                name: `sync-failed boundary reset`,
+                enters: [
+                  `sync-fail`,
+                  `boundary reset`,
+                  `first failure`,
+                  `new attempt pending`,
+                  `retry progress`,
+                  `independent peer`,
+                  `post-ready failure`,
+                ],
+                build: (history) => ({
+                  ...history,
+                  first: `sync-fail` as const,
+                  remount: false,
+                }),
+              },
+              {
+                name: `sync-crashed root remount`,
+                enters: [
+                  `sync-crash`,
+                  `root remount`,
+                  `first failure`,
+                  `new attempt pending`,
+                  `retry progress`,
+                  `independent peer`,
+                  `post-ready failure`,
+                ],
+                build: (history) => ({
+                  ...history,
+                  first: `sync-crash` as const,
                   remount: true,
                 }),
               },

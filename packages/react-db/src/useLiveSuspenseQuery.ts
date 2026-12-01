@@ -112,9 +112,23 @@ export class SuspenseBinding {
     this.seed = undefined
     if (collection && this.entry?.collection !== collection) {
       const entryKey = key ?? getSourceQualifiedSuspenseKey(input, hash, client)
+      let releaseTimer: ReturnType<typeof setTimeout> | undefined
       const release = () => {
+        if (releaseTimer !== undefined) {
+          clearTimeout(releaseTimer)
+          releaseTimer = undefined
+        }
         if (cache.get(entryKey) === entry) cache.delete(entryKey)
         removeStatusListener()
+      }
+      const scheduleRelease = (status: string) => {
+        if (status === `cleaned-up`) release()
+        // Preserve failures through React's immediate retry.
+        else if (
+          (status === `error` || status === `crashed`) &&
+          releaseTimer === undefined
+        )
+          releaseTimer = setTimeout(release, 0)
       }
       const entry = { collection, windowOwner, release }
       this.entry = entry
@@ -122,12 +136,12 @@ export class SuspenseBinding {
       const removeStatusListener = collection.on(
         `status:change`,
         ({ status }) => {
-          if (status === `cleaned-up`) release()
-          // Preserve failures through React's immediate retry.
-          else if (status === `error` || status === `crashed`)
-            setTimeout(release, 0)
+          scheduleRelease(status)
         },
       )
+      // compile() can synchronously transition the collection to a terminal
+      // status before the listener above is attached.
+      scheduleRelease(collection.status)
     }
     return collection
   }
