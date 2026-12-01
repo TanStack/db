@@ -1813,6 +1813,9 @@ importers:
         specifier: '>=4.7'
         version: 5.9.3
     devDependencies:
+      '@playwright/test':
+        specifier: ^1.65.0
+        version: 1.65.0
       '@supabase/supabase-js':
         specifier: ^2.107.0
         version: 2.119.0
