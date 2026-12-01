@@ -209,6 +209,99 @@ change is included. A separate reviewer checked the exact frozen patch,
 all four before/after controls and the Node/browser/type receipts and found
 no remaining issue in this receiving scope.
 
+## Closing two historical gap candidates
+
+These four oracle/support files retain production `56bafafbb` unchanged. Each
+extension was reviewed independently, run against stock production, and then
+checked through the same private CLI used by the full campaign. The separate
+reports preserve their complete baselines and raw mutation results before
+evaluation. Neither result substitutes for the unfinished full matrix.
+
+### Equal creation order after separate client adoption
+
+Historical M259 resolves to current M258 at
+`CollectionStateManager.recomputeOptimisticState`: changing the held-owner
+comparison from `>` to `>=`. The former history grammar did not combine
+separate client scopes with one unscoped Collection. Each scope can assign its
+first ordinal to a different transaction in the same Date tick. The resulting
+creation-order equality is legal and needs no internal field mutation.
+
+The existing optimistic-history owner now generates those scope adoptions,
+shared/disjoint keys, whole-row values and settlement order. A third persisting
+request holds an accepted source confirmation. When the two same-key requests
+settle in authored order, the second row remains held while that confirmation
+waits. The existing independent authored-row fold predicts this result without
+reading production timestamps or the comparator.
+
+Each of three constructions reaches its named state in five histories per
+campaign. The fixed generated campaign reaches equal-order, shared-scope
+reverse and disjoint states 1/4/7 times; the recorded random campaign reaches
+them 3/2/5 times. Every generated history with one of these premises checks
+its actual reach. Three bound omissions and three real setup ablations reject
+a missing premise under `scope-adoption-reach`.
+
+Stock passes 75 core, 22 SQLite and 107 RxDB checks. The guarded generated
+replay uses property `optimistic-history.core`, seed `86103`, path
+`70:0:0:2` and unit `random seed: generated`: stock passes and the exact
+mutation rejects at `step 5 (settle)` under `indexes`. The independent
+stock-CLI supplement also records a reproducible fixed-seed construction kill,
+with `provisional: false`. It reads visible rows, retained indexes, both
+subscriber replicas, downstream rows and receipts. Reverse settlement of
+equal-order same-key requests and authoritative base reads remain outside
+this integrated witness. No new tie policy or production repair is introduced.
+
+### Retirement followed by independent declined preparation
+
+Historical M665 resolves to current M663, which omits the adapter's empty-edge
+cleanup. Existing successful snapshot histories did not distinguish this
+mutation under the installed work counter: native Map copying has no counted
+site per entry. The retirement owner now retires edge A, then performs two to
+six actual graph updates on independent edge B. Its histories cross immediate
+application with a real persisting mutation started after private preparation.
+That mutation makes refresh decline; rollback restores private work, and a
+valid retry publishes after persistence settles. Each retained empty edge
+adds counted restore operations on this path.
+
+The independent row/event model compares the retired facade, B's graph row,
+change messages and callback-time reads. Both newly constructed schedules
+reach five histories per campaign. Their per-history reach check shares its
+predicate with reach accounting. Two bound omissions and two guarded driver
+ablations reject a missing final update. A third bound control rejects an
+exposed proposal before rollback.
+
+Review found that the first draft observed a declined refresh only after
+rollback. A production fault that exposed the proposal and restored it on
+rollback passed both late-only controls. The repaired driver records before
+and after rollback: both early controls reject the leaked proposal with no
+events, while the restored post-rollback read remains correct. This repairs
+observation enforcement under the existing private-preparation law.
+
+All 230 owner tests pass with unchanged production, as do TypeScript, oracle
+lint, formatting and whitespace checks. The exact stock-CLI M663 supplement
+rejects under the existing `work bound` law at ratio 1, including the fixed-seed
+`independent preparation is declined after another edge retires` construction
+and generated fixed campaign. Its report is nonprovisional with zero gaps and
+unowned sites for that one-site selection. It adds no exact empty-container
+representation promise or production change.
+
+## Full-matrix resource failure
+
+The complete 5,135-site DB campaign passed its first 89 oracle-owner file
+baselines. Its real captured-row partition audit checked 32,408 rows, and its
+reach-index audit checked 71,118,079 hits across 9,802 sites. The controller
+then exhausted its 12 GB JavaScript heap during the second/prefix-selection
+baseline phase. It produced no mutation journal or full-matrix verdict. The
+failed run, manifests and audits are preserved; there is no full-run kill
+credit or zero-gap claim.
+
+A larger-heap retry remains necessary. The two successful one-site supplements
+above use separate immutable checkouts and do not repair the failed run's
+missing results. Four separate synchronous-loop candidates also retain their
+CLI timeout classification. A recorder-only experiment preserves finite
+source-work counts for one of them, but its operational guard interrupted the
+execution. No post-guard semantic failure or unexecuted work adjudicator is
+counted as a kill.
+
 ## Review accounting
 
 All four prior CodeRabbit reviews match their previously evaluated raw bodies,

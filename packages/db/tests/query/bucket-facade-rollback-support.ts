@@ -25,6 +25,7 @@ import type { BucketRow } from '../../src/query/live/materialized-pipeline.js'
 export const BUCKETS = [`b0`, `b1`, `b2`, `b3`] as const
 
 export type BucketKey = string
+type EdgeId = `children` | `independent`
 export type Row = { id: number; v: number }
 export type ModelRow = { value: Row; order: string }
 export type Model = Map<BucketKey, Map<number, ModelRow>>
@@ -124,14 +125,13 @@ export function injectFailure(
 
 export class Driver {
   private readonly graph = new D2()
-  private readonly rows = this.graph.newInput<[string, BucketRow]>()
-  private readonly activity = this.graph.newInput<[string, true]>()
+  private readonly children = this.createEdge(`children`)
+  private readonly independent?: ReturnType<Driver[`createEdge`]>
   readonly adapter: BucketFacadeAdapter
   private readonly events = new Map<object, number>()
   private changes = new Map<object, Array<ChangeMessage<Row, number>>>()
   private readonly wrapped = new WeakSet<object>()
   private reads = new Map<object, number>()
-  private readonly sent = new Map<BucketKey, Map<number, BucketRow>>()
   // Rows a user transaction inserted into a facade. They are optimistic, so
   // the graph never sent them and the model's synced rows do not hold them.
   /** Optimistic row ids per facade, and whether the row is visible. */
@@ -143,35 +143,39 @@ export class Driver {
   readonly heldIds = new Set<number>()
   private nextHeldId = 1000
 
-  constructor() {
+  constructor(withIndependentEdge = false) {
+    if (withIndependentEdge) this.independent = this.createEdge(`independent`)
     this.adapter = new BucketFacadeAdapter(
       `rollback-oracle-${Math.random()}`,
-      [
-        {
-          edgeId: `children`,
-          rows: this.rows,
-          activeBuckets: this.activity,
-          hasOrderBy: true,
-        },
-      ],
+      this.independent ? [this.children, this.independent] : [this.children],
       () => {},
       resolvePublicValue,
     )
     this.graph.finalize()
   }
 
-  private entries(): Map<string, FacadeEntry> {
+  private createEdge(edgeId: EdgeId) {
+    return {
+      edgeId,
+      rows: this.graph.newInput<[string, BucketRow]>(),
+      activeBuckets: this.graph.newInput<[string, true]>(),
+      hasOrderBy: true,
+      sent: new Map<BucketKey, Map<number, BucketRow>>(),
+    }
+  }
+
+  private entries(edgeId: EdgeId = `children`): Map<string, FacadeEntry> {
     return (
       (
         this.adapter as unknown as {
           entries: Map<string, Map<string, FacadeEntry>>
         }
-      ).entries.get(`children`) ?? new Map()
+      ).entries.get(edgeId) ?? new Map()
     )
   }
 
-  entry(bucket: BucketKey): FacadeEntry | undefined {
-    return this.entries().get(bucket)
+  entry(bucket: BucketKey, edgeId?: EdgeId): FacadeEntry | undefined {
+    return this.entries(edgeId).get(bucket)
   }
 
   resolvePrivateFacade(bucketKey: BucketKey): Collection<Row, number> {
@@ -205,32 +209,35 @@ export class Driver {
   }
 
   /** Send operations to the graph as the materialization graph would. */
-  send(ops: ReadonlyArray<Op>): void {
+  send(ops: ReadonlyArray<Op>, edgeId: EdgeId = `children`): void {
+    const edge = edgeId === `children` ? this.children : this.independent
+    if (!edge) throw new Error(`The driver has no ${edgeId} edge`)
+    const { rows, activeBuckets, sent: sentRows } = edge
     for (const op of ops) {
-      const sent = this.sent.get(op.bucket)
+      const sent = sentRows.get(op.bucket)
       if (op.type === `activate`) {
-        this.activity.sendData(new MultiSet([[[op.bucket, true], 1]]))
-        this.sent.set(op.bucket, new Map())
+        activeBuckets.sendData(new MultiSet([[[op.bucket, true], 1]]))
+        sentRows.set(op.bucket, new Map())
       } else if (op.type === `retire`) {
         for (const row of sent?.values() ?? []) {
-          this.rows.sendData(new MultiSet([[[op.bucket, row], -1]]))
+          rows.sendData(new MultiSet([[[op.bucket, row], -1]]))
         }
-        this.activity.sendData(new MultiSet([[[op.bucket, true], -1]]))
-        this.sent.delete(op.bucket)
+        activeBuckets.sendData(new MultiSet([[[op.bucket, true], -1]]))
+        sentRows.delete(op.bucket)
       } else if (op.type === `delete`) {
-        this.rows.sendData(new MultiSet([[[op.bucket, sent!.get(op.id)!], -1]]))
+        rows.sendData(new MultiSet([[[op.bucket, sent!.get(op.id)!], -1]]))
         sent!.delete(op.id)
       } else {
         const previous = sent!.get(op.id)
         if (previous) {
-          this.rows.sendData(new MultiSet([[[op.bucket, previous], -1]]))
+          rows.sendData(new MultiSet([[[op.bucket, previous], -1]]))
         }
         const row: BucketRow = [
           op.id,
           { id: op.id, v: op.v },
           orderOf(op.rank, op.id),
         ]
-        this.rows.sendData(new MultiSet([[[op.bucket, row], 1]]))
+        rows.sendData(new MultiSet([[[op.bucket, row], 1]]))
         sent!.set(op.id, row)
       }
     }
@@ -239,20 +246,20 @@ export class Driver {
 
   /** Retire a bucket without retracting its rows, which a legal graph never does. */
   retireWithoutRetractions(bucket: BucketKey): void {
-    this.activity.sendData(new MultiSet([[[bucket, true], -1]]))
+    this.children.activeBuckets.sendData(new MultiSet([[[bucket, true], -1]]))
     this.graph.run()
   }
 
   /** Inject a contradictory canonical row at the graph output boundary. */
   sendInvalidPublicKey(bucket: BucketKey, key: unknown): void {
     const row: BucketRow = [key, { id: 99, v: 0 }, orderOf(0, 99)]
-    this.rows.sendData(new MultiSet([[[bucket, row], 1]]))
+    this.children.rows.sendData(new MultiSet([[[bucket, row], 1]]))
     this.graph.run()
   }
 
   /** Cancel a contradictory retirement that a failed flush kept pending. */
   cancelRetirement(bucket: BucketKey): void {
-    this.activity.sendData(new MultiSet([[[bucket, true], 1]]))
+    this.children.activeBuckets.sendData(new MultiSet([[[bucket, true], 1]]))
     this.graph.run()
   }
 
@@ -298,8 +305,8 @@ export class Driver {
    * the facade holds every sync commit, including the adapter's flush and
    * rollback writes. Returns a function that settles it.
    */
-  hold(bucket: BucketKey): (() => Promise<void>) | undefined {
-    const facade = this.entry(bucket)?.collection
+  hold(bucket: BucketKey, edgeId?: EdgeId): (() => Promise<void>) | undefined {
+    const facade = this.entry(bucket, edgeId)?.collection
     if (!facade) return undefined
     const id = this.nextHeldId++
     this.heldIds.add(id)

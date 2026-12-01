@@ -9,6 +9,7 @@ import {
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
+import { withOracleCleanup } from '../oracle-cleanup.js'
 import { oracleProperty } from '../oracle-config.js'
 import { pass, violation, withinTurns } from '../oracle-property.js'
 import { registerFailedFacadeIntervals } from './bucket-facade-failed-interval-oracle.js'
@@ -22,6 +23,7 @@ import {
   orderOf,
   withCleanup,
 } from './bucket-facade-rollback-support.js'
+import type { Observation } from '../oracle-property.js'
 import type {
   BucketKey,
   Model,
@@ -1633,19 +1635,162 @@ describe(`bucket facade rollback`, () => {
     const emptyRetirementState = `empty graph turns follow published retirement`
     const privatePreludeState = `a resolved private interval retires with zero net activity`
     const privatePreloadState = `discarded private facades have unfinished preloads`
+    const independentTailCut = `independent publications after retirement`
+    const independentTailState = (declines: boolean) =>
+      declines
+        ? `independent preparation is declined after another edge retires`
+        : `independent output publishes immediately after another edge retires`
+    const independentTailReachLaw = `Every generated independent tail reaches its declared publication schedule.`
+    type RetirementTail = { declines: boolean; updates: number; value: number }
     type RetirementHistory = {
       intervals: number
       transient: number
       mode: (typeof retirementModes)[number]
       emptyTurns: number
       zeroPrelude: boolean
+      tail?: RetirementTail
     }
+
+    // The retired edge stays absent from the public result. Only the second
+    // edge has graph writes. Its independent user mutation can hold a prepared
+    // update, which leaves the last graph row and subscriber's snapshot intact
+    // until the retry applies. Compare the actual row and keyed update at every
+    // publication. The work bound measures the adapter across this history.
+    function modelTail(tail?: RetirementTail) {
+      if (!tail) return []
+      return Array.from({ length: tail.updates }, (_, index) => {
+        const value = tail.value + index
+        const previous = index === 0 ? 0 : value - 1
+        const prior = { row: previous, events: [] }
+        return {
+          appliedFirst: !tail.declines,
+          held: tail.declines
+            ? { beforeRollback: prior, afterRollback: prior }
+            : null,
+          retired: [],
+          published: {
+            row: value,
+            events: [{ type: `update`, previous, value, read: value }],
+          },
+        }
+      })
+    }
+
+    async function driveTail(
+      driver: Driver,
+      bucket: BucketKey,
+      retired: NonNullable<ReturnType<Driver[`entry`]>>[`collection`],
+      tail: RetirementTail,
+    ) {
+      const independent = driver.entry(bucket, `independent`)!.collection
+      const events: Array<{
+        type: string
+        previous: number | undefined
+        value: number
+        read: number | undefined
+      }> = []
+      const subscription = independent.subscribeChanges(
+        (changes) => {
+          // The user's independent optimistic row has a different key. This
+          // comparison tracks the graph-owned row and its change messages.
+          for (const change of changes)
+            if (change.key === 1)
+              events.push({
+                type: change.type,
+                previous: change.previousValue?.v,
+                value: change.value.v,
+                read: independent.get(1)?.v,
+              })
+        },
+        { includeInitialState: false },
+      )
+      const read = () => ({ row: independent.get(1)?.v, events: [...events] })
+      type Snapshot = ReturnType<typeof read>
+      type Declined = { beforeRollback: Snapshot; afterRollback: Snapshot }
+      const prepare = () => driver.adapter.flush(true, `root`)
+      const publish = (
+        publication: NonNullable<ReturnType<typeof prepare>>,
+      ) => {
+        publication.install()
+        publication.ready()
+        publication.publish()
+      }
+
+      return withOracleCleanup(async () => {
+        const cuts: Array<{
+          appliedFirst: boolean
+          held: Declined | null
+          retired: Array<number>
+          published: Snapshot
+        }> = []
+        for (let index = 0; index < tail.updates; index++) {
+          events.length = 0
+          driver.send(
+            [{ type: `update`, bucket, id: 1, v: tail.value + index, rank: 0 }],
+            `independent`,
+          )
+          const attempt = prepare()
+          if (!attempt) return cuts
+          // A real mutation enters persistence after graph preparation, as
+          // it can from root index preparation before core rechecks the group.
+          const settle = tail.declines
+            ? driver.hold(bucket, `independent`)
+            : undefined
+          let appliedFirst: boolean
+          let held: Declined | null = null
+          try {
+            appliedFirst = attempt.refresh()
+            if (appliedFirst) publish(attempt)
+            else {
+              // A successful rollback can hide rows exposed by a declined
+              // preparation. Read at the return from refresh and after undo.
+              const beforeRollback = read()
+              attempt.rollback()
+              held = { beforeRollback, afterRollback: read() }
+            }
+          } finally {
+            await settle?.()
+          }
+          if (!appliedFirst) {
+            const retry = prepare()
+            if (!retry) return cuts
+            publish(retry)
+          }
+          cuts.push({
+            appliedFirst,
+            held,
+            retired: [...retired.keys()],
+            published: read(),
+          })
+        }
+        return cuts
+      }, [() => subscription.unsubscribe()])
+    }
+
+    function reachedIndependentTail(
+      tail: RetirementTail,
+      trace: ReadonlyArray<Observation>,
+    ): boolean {
+      const cuts = trace.find(
+        ({ checkpoint }) => checkpoint === independentTailCut,
+      )?.value as Awaited<ReturnType<typeof driveTail>> | undefined
+      return (
+        cuts?.length === tail.updates &&
+        cuts.every(
+          ({ appliedFirst, retired, published }) =>
+            appliedFirst === !tail.declines &&
+            retired.length === 0 &&
+            published.events.length === 1,
+        )
+      )
+    }
+
     oracleProperty({
       id: `bucket-facade.held-activity-retirement`,
       law: {
         statement: heldRetirementLaw,
         authority: `ARCHITECTURE.md, Nested materialization, Coherent publication, law 13 (Space), and Cleanup, restart, and detached waiters (unfinished initial preload rejects with AbortError).`,
-        limits: `One published D2 bucket, one accepted retirement, up to fifteen standalone or held private intervals, and zero to twelve empty turns after retirement. A private root reference may start preload before its route retracts. Retained facades are measured at the adapter boundary; preload outcomes are read after owner cleanup.`,
+        limits: `One published D2 bucket, one accepted retirement, up to fifteen standalone or held private intervals, and zero to twelve empty turns after retirement. An optional second edge publishes two to six independent updates after retirement. Those updates can apply immediately or first decline application for a persisting mutation. A private root reference may start preload before its route retracts. Retained facades are measured at the adapter boundary; preload outcomes are read after owner cleanup.`,
       },
       owns: [`src/query/live/bucket-facade-adapter.ts`],
       work: { ratio: 1 },
@@ -1656,6 +1801,14 @@ describe(`bucket facade rollback`, () => {
           mode: fc.constantFrom(...retirementModes),
           emptyTurns: fc.integer({ min: 0, max: 12 }),
           zeroPrelude: fc.boolean(),
+          tail: fc.option(
+            fc.record({
+              declines: fc.boolean(),
+              updates: fc.integer({ min: 2, max: 6 }),
+              value: fc.integer({ min: 1, max: 12 }),
+            }),
+            { nil: undefined },
+          ),
         }),
         fixedSeeds: [20261124],
         runs: 12,
@@ -1664,23 +1817,43 @@ describe(`bucket facade rollback`, () => {
           emptyRetirementState,
           privatePreludeState,
           privatePreloadState,
+          independentTailState(false),
+          independentTailState(true),
         ],
-        constructed: retirementModes.map((mode) => ({
-          name: mode,
-          enters: [
-            mode,
-            emptyRetirementState,
-            ...(mode === `referenced`
-              ? [privatePreludeState, privatePreloadState]
-              : []),
-          ],
-          build: (history: RetirementHistory) => ({
-            ...history,
-            mode,
-            emptyTurns: 12,
-            zeroPrelude: true,
-          }),
-        })),
+        constructed: [
+          ...retirementModes.map((mode) => ({
+            name: mode,
+            enters: [
+              mode,
+              emptyRetirementState,
+              ...(mode === `referenced`
+                ? [privatePreludeState, privatePreloadState]
+                : []),
+            ],
+            build: (history: RetirementHistory) => ({
+              ...history,
+              mode,
+              emptyTurns: 12,
+              zeroPrelude: true,
+              tail: undefined,
+            }),
+          })),
+          ...[false, true].map((declines) => ({
+            name: independentTailState(declines),
+            enters: [`retirement`, independentTailState(declines)],
+            build: (history: RetirementHistory): RetirementHistory => ({
+              ...history,
+              mode: `retirement`,
+              emptyTurns: 0,
+              zeroPrelude: false,
+              tail: {
+                declines,
+                updates: history.tail?.updates ?? history.intervals + 2,
+                value: history.tail?.value ?? Math.min(history.transient, 12),
+              },
+            }),
+          })),
+        ],
         fixed: [0, 1, 2].map((intervals) => ({
           name: `retires a facade after ${intervals} private active intervals`,
           history: {
@@ -1689,10 +1862,11 @@ describe(`bucket facade rollback`, () => {
             mode: `retirement` as const,
             emptyTurns: 3,
             zeroPrelude: true,
+            tail: undefined,
           },
         })),
       },
-      model: ({ mode, transient }) => ({
+      model: ({ mode, transient, tail }) => ({
         preludeFailure: null,
         retainedPreludeFacades: [],
         admitted: mode === `retirement` ? 0 : transient,
@@ -1701,6 +1875,7 @@ describe(`bucket facade rollback`, () => {
         retainedPrivateFacades: [],
         retained: [1],
         retired: [],
+        [independentTailCut]: modelTail(tail),
         newIdentity: true,
         fresh: [1],
         privatePreloads:
@@ -1709,10 +1884,10 @@ describe(`bucket facade rollback`, () => {
             : [],
       }),
       driver: (
-        { intervals, transient, mode, emptyTurns, zeroPrelude },
+        { intervals, transient, mode, emptyTurns, zeroPrelude, tail },
         observe,
       ) => {
-        const driver = new Driver()
+        const driver = new Driver(tail !== undefined)
         return withCleanup(
           async () => {
             const bucket = BUCKETS[0]
@@ -1765,6 +1940,16 @@ describe(`bucket facade rollback`, () => {
               { type: `insert`, bucket, id: 1, v: 2, rank: 0 },
             ]
             const retire: Op = { type: `retire`, bucket }
+            if (tail) {
+              driver.send(
+                [
+                  { type: `activate`, bucket },
+                  { type: `insert`, bucket, id: 1, v: 0, rank: 0 },
+                ],
+                `independent`,
+              )
+              driver.adapter.flush().publish()
+            }
             driver.send(activate)
             driver.adapter.flush().publish()
             const prior = driver.entry(bucket)!.collection
@@ -1861,6 +2046,10 @@ describe(`bucket facade rollback`, () => {
               driver.adapter.flush().publish()
             }
             observe(emptyRetirementState, emptyTurns)
+            observe(
+              independentTailCut,
+              tail ? await driveTail(driver, bucket, prior, tail) : [],
+            )
             driver.send(activate)
             driver.adapter.flush().publish()
             const next = driver.entry(bucket)!.collection
@@ -1876,7 +2065,7 @@ describe(`bucket facade rollback`, () => {
           () => driver.cleanup(),
         )
       },
-      reached: ({ mode, transient }, trace) => {
+      reached: ({ mode, transient, tail }, trace) => {
         const admitted = trace.find(
           ({ checkpoint }) => checkpoint === `admitted`,
         )?.value
@@ -1906,9 +2095,27 @@ describe(`bucket facade rollback`, () => {
           )
         )
           states.push(privatePreloadState)
+        if (tail && reachedIndependentTail(tail, trace))
+          states.push(independentTailState(tail.declines))
         return states
       },
-      check: (_history, trace, expected) => {
+      check: ({ tail }, trace, expected) => {
+        // Generated runs can invoke a constructed builder without tracking its
+        // enters list. Require the authored state for each such history too.
+        if (tail && !reachedIndependentTail(tail, trace)) {
+          const state = independentTailState(tail.declines)
+          return violation(
+            independentTailCut,
+            `did not enter ${state}`,
+            independentTailReachLaw,
+            {
+              actual: trace.find(
+                ({ checkpoint }) => checkpoint === independentTailCut,
+              )?.value,
+              expected: state,
+            },
+          )
+        }
         for (const [cut, value] of Object.entries(expected)) {
           const actual = trace.find(
             ({ checkpoint }) => checkpoint === cut,
@@ -1924,6 +2131,40 @@ describe(`bucket facade rollback`, () => {
         return pass
       },
       calibrations: [
+        {
+          name: `a declined preparation exposes its row until rollback`,
+          law: heldRetirementLaw,
+          history: { constructed: independentTailState(true) },
+          corrupt: (trace) =>
+            trace.map((entry) => {
+              if (entry.checkpoint !== independentTailCut) return entry
+              const [first, ...rest] = entry.value as Awaited<
+                ReturnType<typeof driveTail>
+              >
+              if (!first?.held) return entry
+              const held = {
+                ...first.held,
+                beforeRollback: {
+                  ...first.held.beforeRollback,
+                  row: first.published.row,
+                },
+              }
+              return { ...entry, value: [{ ...first, held }, ...rest] }
+            }),
+        },
+        ...[false, true].map((declines) => {
+          const state = independentTailState(declines)
+          return {
+            name: `requires state: ${state}`,
+            law: independentTailReachLaw,
+            difference: state,
+            history: { constructed: state },
+            corrupt: (trace: ReadonlyArray<Observation>) =>
+              trace.filter(
+                ({ checkpoint }) => checkpoint !== independentTailCut,
+              ),
+          }
+        }),
         {
           name: `an unfinished private preload outlives owner cleanup`,
           law: heldRetirementLaw,

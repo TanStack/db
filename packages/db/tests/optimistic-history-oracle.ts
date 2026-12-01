@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
 import { expect } from 'vitest'
 import { z } from 'zod'
+import { DbClient, collectionOptions } from '../src/client.js'
 import { createCollection } from '../src/collection/index.js'
 import { createDeferred } from '../src/deferred.js'
 import { BasicIndex } from '../src/indexes/basic-index.js'
@@ -37,7 +38,12 @@ import type { CollectionConfig, SyncConfig } from '../src/types.js'
  * persisting, in the same publication that drops the settling transaction's
  * optimistic state. A successful transaction's optimistic row is held only
  * while a committed sync transaction that has not applied touches its key, so
- * that drop and that sync transaction publish together. Such a transaction is
+ * that drop and that sync transaction publish together. When two same-key
+ * requests settle in authored order and the confirmation remains queued, the
+ * second request's visible snapshot supersedes the earlier held snapshot.
+ * This includes ambient requests
+ * on an unscoped Collection that adopted separate client scopes in one tick.
+ * Such a sync transaction is
  * queued in the Collection, or deferred: a wrapping sync, such as
  * persistence, has not handed it to the Collection because an earlier durable
  * step is still running. A deferred transaction keeps the row held through
@@ -842,7 +848,7 @@ const rollbackDuringTruncate = fc.record({
 })
 // Both production drivers accept this shared grammar, including cross-Collection
 // holds and rollback from a raw truncate callback.
-export const optimisticHistory = fc.record(
+const ordinaryOptimisticHistory = fc.record(
   {
     initial: fc.uniqueArray(historyRow, {
       selector: (row) => row.id,
@@ -1975,7 +1981,154 @@ export type OptimisticHistory = {
   foreignCollection?: boolean
   /** A publication callback makes and rolls back one temporary manual edit. */
   callbackRollback?: boolean
+  /** The first two transactions each adopt a client scope, then edit here. */
+  scopeAdoption?: ScopeAdoption
 }
+
+type ScopeAdoption = {
+  separate: boolean
+  sameKey: boolean
+  reverse: boolean
+}
+
+export const optimisticEqualOrderHoldState =
+  'a queued confirmation holds the visible row after equal-order requests settle'
+export const optimisticOrderedHoldState =
+  'a queued confirmation holds a shared-scope row through reverse settlement'
+export const optimisticDisjointScopeHoldState =
+  'queued confirmations hold disjoint rows from separate client scopes'
+
+function scopeHoldState(scope: ScopeAdoption | undefined): string | undefined {
+  if (scope?.separate)
+    return scope.sameKey
+      ? optimisticEqualOrderHoldState
+      : optimisticDisjointScopeHoldState
+  if (scope?.sameKey && scope.reverse) return optimisticOrderedHoldState
+  return undefined
+}
+
+function scopedHistory(
+  initial: Array<HistoryRow>,
+  scopeAdoption: ScopeAdoption,
+): OptimisticHistory {
+  const first = initial.find((row) => row.id === 1)!
+  const second = scopeAdoption.sameKey
+    ? first
+    : initial.find((row) => row.id === 2)!
+  const blocker = initial.find((row) => row.id === 3)!
+  const bump = (value: number) => (value === 2 ? -2 : value + 1)
+  const edit = (key: number, a: number, optimistic = true): OptimisticStep => ({
+    type: 'edit',
+    key,
+    fields: { a },
+    optimistic,
+    inHandler: undefined,
+  })
+  const settle = (slot: number): OptimisticStep => ({
+    type: 'settle',
+    slot,
+    success: true,
+    cascade: false,
+  })
+  const older = bump(first.a)
+  const newer = bump(scopeAdoption.sameKey ? older : second.a)
+  const confirmations = scopeAdoption.sameKey
+    ? [{ ...first, a: bump(newer) }]
+    : [
+        { ...first, a: bump(older) },
+        { ...second, a: bump(newer) },
+      ]
+  return {
+    initial,
+    scopeAdoption,
+    steps: [
+      edit(first.id, older),
+      edit(second.id, newer),
+      // One disjoint persisting request keeps both accepted confirmations
+      // unapplied through the first two settlements.
+      edit(blocker.id, bump(blocker.a), false),
+      {
+        type: 'sync',
+        rows: confirmations,
+        deletes: [],
+        truncate: false,
+        copies: 1,
+      },
+      settle(scopeAdoption.reverse ? 1 : 0),
+      settle(0),
+      settle(0),
+    ],
+  }
+}
+
+// At equal order on a shared key, the law judges preservation of the row
+// already visible when that request settles last. Reverse settlement at equal
+// order makes a different tie-resolution claim, so this grammar omits it.
+const scopedOptimisticHistory = fc
+  .record({
+    initial: fc.uniqueArray(historyRow, {
+      selector: (row) => row.id,
+      minLength: 3,
+      maxLength: 3,
+    }),
+    scopeAdoption: fc
+      .record({
+        separate: fc.boolean(),
+        sameKey: fc.boolean(),
+        reverse: fc.boolean(),
+      })
+      .filter(
+        ({ separate, sameKey, reverse }) => !(separate && sameKey && reverse),
+      ),
+  })
+  .map(
+    ({ initial, scopeAdoption }) => scopedHistory(initial, scopeAdoption),
+    (value) => {
+      const { initial, scopeAdoption } = value as OptimisticHistory
+      if (
+        scopeAdoption &&
+        isDeepStrictEqual(value, scopedHistory(initial, scopeAdoption))
+      )
+        return { initial, scopeAdoption }
+      throw new Error(`not a scope-adoption history`)
+    },
+  )
+
+export const optimisticHistory: fc.Arbitrary<OptimisticHistory> = fc.oneof(
+  { weight: 4, arbitrary: ordinaryOptimisticHistory },
+  { weight: 1, arbitrary: scopedOptimisticHistory },
+)
+
+export const optimisticScopeAdoptionConstructions = [
+  {
+    name: optimisticEqualOrderHoldState,
+    separate: true,
+    sameKey: true,
+    reverse: false,
+  },
+  {
+    name: optimisticOrderedHoldState,
+    separate: false,
+    sameKey: true,
+    reverse: true,
+  },
+  {
+    name: optimisticDisjointScopeHoldState,
+    separate: true,
+    sameKey: false,
+    reverse: true,
+  },
+].map(({ name, ...scopeAdoption }) => ({
+  name,
+  build: (base: OptimisticHistory) =>
+    scopedHistory(
+      [1, 2, 3].map((id, index) => ({
+        ...(base.initial[index] ?? { a: 0, b: 0, c: 0 }),
+        id,
+      })),
+      scopeAdoption,
+    ),
+}))
 
 export const optimisticForeignHeldState =
   'a completed shared transaction holds only this Collection row'
@@ -2193,6 +2346,7 @@ function replayOptimisticHistory(history: OptimisticHistory) {
   const actions: Array<PlanAction> = []
   const owed = new Map<string, OwedCheckpoint>()
   const states = new Set<string>()
+  const heldScope = scopeHoldState(history.scopeAdoption)
   // The source admits each message against its own rows, including queued
   // ones: an insert names an absent key, an update a present one; it may
   // delete a key it does not hold.
@@ -2441,6 +2595,14 @@ function replayOptimisticHistory(history: OptimisticHistory) {
         )
       )
         states.add(optimisticForeignHeldState)
+      if (
+        heldScope &&
+        model.transactions[0]?.state === 'completed' &&
+        model.transactions[1]?.state === 'completed' &&
+        model.transactions[2]?.state === 'persisting' &&
+        model.queue.length > 0
+      )
+        states.add(heldScope)
       // The drop and the queued sync transactions publish together.
       cuts = [visible()]
       const action: PlanAction = {
@@ -2661,8 +2823,27 @@ export function optimisticHistoryReach(
   _plan: OptimisticPlan,
   trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
   expected: ReturnType<typeof optimisticHistoryModel>,
-): Iterable<string> {
+): Array<string> {
   return [...expected.states].filter((state) => {
+    if (
+      state === optimisticEqualOrderHoldState ||
+      state === optimisticOrderedHoldState ||
+      state === optimisticDisjointScopeHoldState
+    )
+      return trace.some(({ checkpoint, value }) => {
+        if (checkpoint === 'cleanup') return false
+        const seen = value as OptimisticObservation
+        if (!heldScopedPair(seen)) return false
+        const [older, newer] = seen.requests
+        const sameKey = older!.modified.id === newer!.modified.id
+        if (!seen.scopeOrder?.sameTick) return false
+        if (state === optimisticOrderedHoldState)
+          return seen.scopeOrder.sequenceDelta > 0 && sameKey
+        return (
+          seen.scopeOrder.sequenceDelta === 0 &&
+          sameKey === (state === optimisticEqualOrderHoldState)
+        )
+      })
     if (state === optimisticTruncateRollbackState)
       return trace.some(
         ({ checkpoint, value }) =>
@@ -2818,6 +2999,9 @@ export type OptimisticObservation = {
   }>
   /** Receipt status of each source transaction that returned one, by id. */
   receipts: Array<[number, `pending` | `fulfilled` | `rejected`]>
+  /** Relative timestamp and client-scope sequence order of the first two requests. */
+  scopeOrder?: { sameTick: boolean; sequenceDelta: number }
+  scopedAcceptance?: HistoryOutcome<unknown>['status']
   rows: Array<ObservedRow>
   size: number
   indexes: Array<IndexObservation>
@@ -2841,6 +3025,19 @@ export type OptimisticObservation = {
   settledDuringTruncate?: boolean
   reentryError?: string
   callbackRoundTrips: number
+}
+
+function heldScopedPair(seen: OptimisticObservation): boolean {
+  const [first, second, blocker] = seen.requests
+  return (
+    first?.state === 'completed' &&
+    first.foreignMutations === 1 &&
+    second?.state === 'completed' &&
+    second.foreignMutations === 1 &&
+    blocker?.state === 'persisting' &&
+    seen.scopedAcceptance === 'fulfilled' &&
+    seen.receipts[0]?.[1] === 'pending'
+  )
 }
 export type OptimisticCleanup = {
   outcomes: Array<RecordedOutcome>
@@ -2871,6 +3068,8 @@ export function optimisticHistoryDriver(
     }
     if (wrapping && history.insertDefault !== undefined)
       throw new Error(`The wrapping-sync production path has no schema grammar`)
+    if (wrapping && history.scopeAdoption)
+      throw new Error(`Scope-adoption histories drive the unscoped core path`)
     if (
       !wrapping &&
       plan.actions.some(
@@ -2968,6 +3167,22 @@ export function optimisticHistoryDriver(
           },
         })
       : undefined
+    // The companion mutation gives an ambient transaction its client scope.
+    // The following mutation still enters the shared unscoped Collection.
+    const scopedPeers = history.scopeAdoption
+      ? Array.from({ length: history.scopeAdoption.separate ? 2 : 1 }, () => {
+          const client = new DbClient()
+          const peer = client.collection(
+            collectionOptions<HistoryRow>({
+              id: 'optimistic-history-companion',
+              getKey: (row) => row.id,
+              gcTime: Infinity,
+              sync: { sync: ({ markReady }) => markReady() },
+            }),
+          )
+          return { client, peer }
+        })
+      : []
     const downstream = db.createLiveQueryCollection({
       gcTime: Infinity,
       query: (q) => q.from({ row: collection }),
@@ -2989,6 +3204,10 @@ export function optimisticHistoryDriver(
       id: number
       outcome: ReturnType<typeof observeHistoryPromise<void>>
     }> = []
+    let scopedAcceptance:
+      ReturnType<typeof observeHistoryPromise<true | void>> | undefined
+    const primaryMutation = (tx: (typeof requests)[number]['tx']) =>
+      tx.mutations.find((mutation) => mutation.collection === collection)!
     const sourceRows = new Map(history.initial.map((row) => [row.id, row]))
     const retainedIndexes: Array<{
       type: string
@@ -3048,6 +3267,10 @@ export function optimisticHistoryDriver(
         signal = controller.signal
       }
       const receipt = sync.commit(signal)
+      if (history.scopeAdoption)
+        scopedAcceptance = observeHistoryPromise(
+          Promise.resolve(db.whenSyncAccepted(receipt)),
+        )
       if (receipt !== true)
         receipts.push({
           id: ids.get(batch)!,
@@ -3078,6 +3301,7 @@ export function optimisticHistoryDriver(
     return withHistoryCleanup(
       async () => {
         await foreign?.preload()
+        for (const { peer } of scopedPeers) await peer.preload()
         await downstream.preload()
         await wrapping?.settle()
         for (const IndexType of [BasicIndex, BTreeIndex])
@@ -3182,22 +3406,37 @@ export function optimisticHistoryDriver(
           checkpoint: string,
           extra: Partial<OptimisticObservation> = {},
         ) => {
+          const [older, newer] = requests
           const observation: OptimisticObservation = {
             publications,
             raw,
-            requests: requests.map((request) => ({
-              outcome: outcomeOf(request),
-              state: request.tx.state,
-              modified: plain(request.tx.mutations[0]!.modified as HistoryRow),
-              changes: request.tx.mutations[0]!.changes,
-              foreignMutations: request.tx.mutations.filter(
-                (mutation) => mutation.collection !== collection,
-              ).length,
-            })),
+            requests: requests.map((request) => {
+              const mutation = primaryMutation(request.tx)
+              return {
+                outcome: outcomeOf(request),
+                state: request.tx.state,
+                modified: plain(mutation.modified as HistoryRow),
+                changes: mutation.changes,
+                foreignMutations: request.tx.mutations.filter(
+                  (other) => other.collection !== collection,
+                ).length,
+              }
+            }),
             receipts: receipts.map(({ id, outcome }) => [
               id,
               outcome.read().status,
             ]),
+            scopeOrder:
+              history.scopeAdoption && older && newer
+                ? {
+                    sameTick:
+                      older.tx.createdAt.getTime() ===
+                      newer.tx.createdAt.getTime(),
+                    sequenceDelta:
+                      newer.tx.sequenceNumber - older.tx.sequenceNumber,
+                  }
+                : undefined,
+            scopedAcceptance: scopedAcceptance?.read().status,
             rows: sorted([...collection.values()].map(observed)),
             size: collection.size,
             indexes: readIndexes(),
@@ -3249,17 +3488,44 @@ export function optimisticHistoryDriver(
                       { optimistic: step.optimistic },
                       (draft) => Object.assign(draft, step.fields),
                     )
+            const companion =
+              action.index < 2
+                ? (scopedPeers[action.index] ?? scopedPeers[0])
+                : undefined
             const tx =
-              action.manual || foreign
+              action.manual || foreign || companion
                 ? db.createTransaction<HistoryRow>({
+                    // The equal comparator cut uses the driver's authored order.
+                    id: companion
+                      ? `scope-adoption-${action.index}`
+                      : undefined,
                     autoCommit: !action.manual,
                     // A manual commit can run after later edits replace `starting`.
                     mutationFn: action.manual ? () => done.promise : handler,
                   })
                 : performEdit()
-            if (action.manual || foreign)
+            if (action.manual || foreign || companion)
               tx.mutate(() => {
-                performEdit()
+                if (companion) {
+                  const peerTx = companion.peer.insert({
+                    id: action.index,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                  })
+                  if (
+                    peerTx !== tx ||
+                    companion.client.activeTransaction !== tx
+                  )
+                    throw new Error(
+                      `The ambient request did not adopt its client scope`,
+                    )
+                }
+                const primaryTx = performEdit()
+                if (companion && primaryTx !== tx)
+                  throw new Error(
+                    `The unscoped Collection did not join the ambient request`,
+                  )
                 foreign?.update(
                   step.key,
                   { optimistic: step.optimistic },
@@ -3288,7 +3554,7 @@ export function optimisticHistoryDriver(
               ),
             }
             requests.push(request)
-            const captured = plain(tx.mutations[0]!.modified as HistoryRow)
+            const captured = plain(primaryMutation(tx).modified as HistoryRow)
             const handlerWrote = handlerBatch === undefined
             await wrapping?.settle()
             record(checkpoint, { live, captured, handlerWrote })
@@ -3427,6 +3693,11 @@ export function optimisticHistoryDriver(
         () => downstream.cleanup(),
         () => collection.cleanup(),
         () => foreign?.cleanup(),
+        ...scopedPeers.map(
+          ({ client }) =>
+            () =>
+              client.cleanup(),
+        ),
         async () => {
           for (const { outcome } of receipts)
             await withinTurns(outcome.settled, 10)
@@ -3481,7 +3752,8 @@ function outcomeMatches(seen: RecordedOutcome, owed: OwedOutcome): boolean {
  * - `quiet-settlement`: a settlement that changes no visible row publishes
  *   nothing.
  * - `cleanup`: at the end every request and receipt settles as owed.
- * The trace must cover every checkpoint (`trace`); that is judged last.
+ * - `trace` and `scope-adoption-reach`: all checkpoints are recorded, and a
+ *   scoped history exercises the hold that distinguishes its case.
  */
 export function checkOptimisticHistory(
   plan: OptimisticPlan,
@@ -3716,6 +3988,29 @@ export function checkOptimisticHistory(
         )
     }
     const waiting = new Set(owed.waiting.map((batch) => ids.get(batch)))
+    if (
+      plan.history.scopeAdoption &&
+      waiting.size > 0 &&
+      (seen.scopedAcceptance !== 'fulfilled' ||
+        !seen.receipts.some(
+          ([id, status]) => waiting.has(id) && status === 'pending',
+        ))
+    )
+      return violation(
+        checkpoint,
+        `a queued confirmation must be accepted while its application receipt waits`,
+        `receipts`,
+        {
+          actual: {
+            acceptance: seen.scopedAcceptance,
+            application: seen.receipts,
+          },
+          expected: {
+            acceptance: 'fulfilled',
+            application: [...waiting].map((id) => [id, 'pending']),
+          },
+        },
+      )
     for (const [id, status] of seen.receipts)
       if (waiting.has(id) && status !== `pending`)
         return violation(
@@ -3769,6 +4064,18 @@ export function checkOptimisticHistory(
         `the driver recorded no "${checkpoint}" checkpoint`,
         `trace`,
       )
+  // Every draw of the scoped grammar must exercise its premise, including
+  // draws outside the independently registered construction units.
+  const heldScope = scopeHoldState(plan.history.scopeAdoption)
+  if (
+    heldScope &&
+    !optimisticHistoryReach(plan, trace, expected).includes(heldScope)
+  )
+    return violation(
+      `reach`,
+      `history did not enter "${heldScope}"`,
+      `scope-adoption-reach`,
+    )
   return pass
 }
 
@@ -3890,6 +4197,39 @@ function alterPublication(
       return undefined
     })
 }
+
+const supersededHeldRowCalibration = {
+  name: `superseded equal-order held row`,
+  history: { constructed: optimisticEqualOrderHoldState },
+  law: `rows`,
+  difference: `Collection shows`,
+  corrupt: (trace: ReadonlyArray<Entry>) =>
+    corruptFirst(trace, (seen) => {
+      if (!heldScopedPair(seen) || seen.scopeOrder?.sequenceDelta !== 0)
+        return undefined
+      const older = seen.requests[0]!.modified
+      return {
+        ...seen,
+        rows: seen.rows.map((row) =>
+          row.id === older.id ? { ...row, ...older } : row,
+        ),
+      }
+    }),
+}
+
+export const optimisticScopeAdoptionCalibrations = [
+  supersededHeldRowCalibration,
+  ...optimisticScopeAdoptionConstructions.map(({ name }) => ({
+    name: `missing reach: ${name}`,
+    history: { constructed: name },
+    law: `scope-adoption-reach`,
+    difference: name,
+    corrupt: (trace: ReadonlyArray<Entry>) =>
+      corruptFirst(trace, (seen) =>
+        heldScopedPair(seen) ? { ...seen, scopeOrder: undefined } : undefined,
+      ),
+  })),
+]
 
 export const optimisticHistoryCalibrations = [
   {
