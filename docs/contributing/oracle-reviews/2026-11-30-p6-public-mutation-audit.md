@@ -666,3 +666,18 @@ sparse hint. An unseen key after retirement causes no read or publication.
 All 17 tests passed. At seed 2220047 the focused check rejected seven of
 nine variants at the public row or provider-read comparison. The combined
 record leaves 51 anchors open.
+
+### Reloads across cache-claim expiry and rotation
+
+An expired peer read has lost authority over the Collection. Returned
+rows cannot publish. A read error after expiry triggers claim recovery.
+An equivalent error from a live managed or unmanaged read crashes the
+Collection. A rotation started while renewal is held also withdraws the
+read's authority. The subscriber comparison rejects even a temporary
+publication of the retired row. The replacement source admits a new
+commit.
+
+Both campaigns reached five histories in each of five constructed
+states. All 20 tests passed. At seed 2220047 the oracle rejected 11
+of 13 variants, including M3474 through the rotation-during-renewal
+case. The combined audit leaves 40 anchors open.

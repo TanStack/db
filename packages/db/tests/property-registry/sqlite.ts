@@ -60,6 +60,7 @@ export const properties: ReadonlyArray<string> = [
   `persistence.paged-peer-notice-window`,
   `persistence.gap-fallback-retains-demand`,
   `persistence.targeted-notice-for-held-row`,
+  `persistence.peer-reload-claim-admission`,
   `persistence.scoped-notice-refreshes-demand`,
   `persistence.failed-read-recovery-during-reload`,
   `persistence.gap-snapshot-validates-held-row`,
