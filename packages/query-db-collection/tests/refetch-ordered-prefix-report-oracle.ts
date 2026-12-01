@@ -295,15 +295,15 @@ export async function driveHeldReportGuard(
   const previous = first + 3
   const replacement = first + 4
   let measuringAnswer = false
-  let appliedDeletion = false
+  const deletion = { applied: false }
   const controls: RefetchReportControls = {
     observeCommit: (deletedKeys, applied) => {
       if (!measuringAnswer || !deletedKeys.includes(previous)) return
-      if (applied === true) appliedDeletion = true
+      if (applied === true) deletion.applied = true
       else
         void applied.then(
           () => {
-            appliedDeletion = true
+            deletion.applied = true
           },
           () => {},
         )
@@ -340,7 +340,7 @@ export async function driveHeldReportGuard(
     await settle()
     const beforeReport = run.acquisitions.length
     const appliedAnswer =
-      appliedDeletion &&
+      deletion.applied &&
       run.exposedBaseHas(replacement) &&
       !run.exposedBaseHas(previous) &&
       run.windowIds().join() === String(replacement)

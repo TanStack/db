@@ -3,8 +3,8 @@ import { heldExhaustionState } from './refetch-ordered-prefix-driver-oracle'
 import {
   callbackThrewAfterReportApplicationState,
   heldReportGuardState,
-  rejectedReportApplicationState,
   orderedReportApplicationState,
+  rejectedReportApplicationState,
   unheldReportGuardState,
 } from './refetch-ordered-prefix-report-oracle'
 import type {

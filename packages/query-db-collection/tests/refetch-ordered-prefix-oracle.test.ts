@@ -13,16 +13,16 @@ import { settle } from './refetch-ordered-prefix-support'
 import {
   caseArbitrary,
   flip,
-  holdExhaustionBuilders,
-  orderedRefetchFailedHistory,
   heldReportGuardArbitrary,
   heldReportGuardBuilders,
-  reportApplicationBuilders,
-  resolveReportApplicationCase,
+  holdExhaustionBuilders,
   ids,
+  orderedRefetchFailedHistory,
   pageEndStructuralHistories,
   pageEndStructuralStates,
+  reportApplicationBuilders,
   resolveRefetchCase,
+  resolveReportApplicationCase,
 } from './refetch-ordered-prefix-grammar-oracle'
 import {
   checkCase,
@@ -43,9 +43,9 @@ import {
   modelOrderedReportApplication,
   orderedReportApplicationLaw,
   orderedReportApplicationState,
-  rejectedReportApplicationState,
   reachedHeldReportGuard,
   reachedOrderedReportApplication,
+  rejectedReportApplicationState,
   unheldReportGuardState,
 } from './refetch-ordered-prefix-report-oracle'
 import type {
@@ -1541,14 +1541,14 @@ describe(`query-db on-demand refetch keeps served ordered prefixes whole`, () =>
         ),
       driver: async (history, observe) =>
         observeComparison(history, observe, async () => {
-          let reachedHeldExhaustion = false
+          const heldExhaustion = { reached: false }
           const observation = await withDeadline(
             checkCase(history, (state) => {
-              reachedHeldExhaustion = true
+              heldExhaustion.reached = true
               observe(`reach`, state)
             }),
           )
-          if (history.constructedHeldExhaustion && !reachedHeldExhaustion)
+          if (history.constructedHeldExhaustion && !heldExhaustion.reached)
             throw new Error(
               `constructed history missed the held-deletion refetch checkpoint`,
             )

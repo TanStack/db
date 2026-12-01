@@ -797,3 +797,43 @@ Its source-code judgment remains the original mutation/window law. The
 quiescent cut is bounded to synchronous controlled provider answers with
 retry, polling and GC disabled; it supplies no arbitrary-host latency bound.
 This is an observation repair over correct production, not a new product law.
+
+## Review reconciliation at the final merged source
+
+The append-only reconciliation names
+`4c41566f2975a07d2c0f389afb99717bb7258af3`. It preserves all 158 original
+items, 25 context records and 81 raw-source revisions, then appends the final
+Query, exact V2 hydration and settled-cut review events. Every original ledger
+record and source hash validates. The ten earlier open review dispositions now
+resolve within their recorded bounds: nine repaired and one explicitly partial
+report-relevance judgment. The two confirmed product defects have their RED,
+GREEN and mutant evidence above. This does not classify an unexecuted proposal
+as a defect or turn the partial relevance judgment into per-answer attribution.
+
+The original 72 applicable dispositions now comprise 37 fixed, 15 accepted
+designs, 11 stale items, eight duplicates and one refutation. The remaining 86
+original items retain their separate request, proposal, verification or tool
+status. The reconciliation does not freshly verify every older judgment.
+The exact standalone hydration review and the merged owner retain their
+different source identities. Final committed-source verification and mutation
+adjudication remain separate obligations. The earlier 68-item CodeRabbit audit
+also remains separate; CodeRabbit has not reviewed this semantic head.
+
+## Mechanical lint follow-up
+
+CI's package lint check fails on the merged source. An independent complete
+package run reproduces five errors, all in the ordered-refetch oracle: three
+import-order errors and two callback-updated scalar booleans that TypeScript
+control-flow analysis treats as unchanged. All other package lint commands
+pass. The follow-up sorts the imports and records those two callback facts in
+mutable observation objects. It retains the constructed-history reach guard,
+the applied-answer premise, every model rule and every run budget. No production
+file changes. The three-file patch has SHA-256
+`9e25d0868d825aa84054055012bf6c72b7ec88d7b2b479d143f740ebe94888a0`.
+Full ESLint on the three corrected files, focused Query types, normal worktree
+oracle lint and formatting pass. The complete affected Query selection passes
+182 checks across three files, including both campaigns and every constructed
+unit. Restoring the held-source guard omission still fails the named
+`applied answer report` comparison in both held units; the unheld control
+passes. Receiving and gap checks of these corrected bytes remain separate gates;
+an earlier source run is not relabeled as verification of the corrected oracle.
