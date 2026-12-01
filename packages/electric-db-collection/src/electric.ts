@@ -9,6 +9,7 @@ import DebugModule from 'debug'
 import {
   DeduplicatedLoadSubset,
   LoadSubsetOperationAbortedError,
+  SYNC_SOURCE_POSITION_CHANGED,
   SyncTransactionAbortedError,
   and,
   validateSyncPersistenceCapability,
@@ -1798,6 +1799,24 @@ function createElectricSync<T extends Row<unknown>>(
     const expectCurrentCommit = resumeSnapshot?.expectCurrentCommit
     const expectSourceProgress =
       syncMode === `eager` ? resumeSnapshot?.expectSourceProgress : undefined
+    // An SSE-enabled subscription can switch transports, and the SDK's
+    // callback supplies no transport or response position of its own. Eager
+    // HTTP-only streams can use the response position to admit a batch.
+    const hasHttpDeliveryPositions = !(
+      shapeOptions.liveSse ?? shapeOptions.experimentalLiveSse
+    )
+    const readSourceProgress =
+      syncMode === `eager` &&
+      hasHttpDeliveryPositions &&
+      shapeOptions.handle === undefined &&
+      (shapeOptions.offset === undefined || shapeOptions.offset === `-1`)
+        ? resumeSnapshot?.readSourceProgress
+        : undefined
+    const sourcePositionChanged = (error: unknown) =>
+      typeof error === `object` &&
+      error !== null &&
+      `code` in error &&
+      error.code === SYNC_SOURCE_POSITION_CHANGED
     const persistedKeySetEvidence = getKeySetEvidence?.()
 
     const storedResumeRecord = freshScopedGeneration
@@ -2034,117 +2053,137 @@ function createElectricSync<T extends Row<unknown>>(
       if (shapeOptions.signal.aborted) forwardExternalAbort()
     }
 
+    let providerController = readSourceProgress
+      ? new AbortController()
+      : undefined
+    if (abortController.signal.aborted) providerController?.abort()
     abortController.signal.addEventListener(`abort`, () => {
+      providerController?.abort()
       rejectFullSnapshot(new StreamAbortedError(collectionId))
       lifecycle.retire(lifecycleEpoch)
     })
+    const isCurrentProvider = (owner?: AbortController) =>
+      isActiveLifecycle() &&
+      !abortController.signal.aborted &&
+      !owner?.signal.aborted
+    const makeStream = (
+      owner?: AbortController,
+      replacement?: { offset: Offset; handle?: string },
+    ) =>
+      new ShapeStream({
+        ...shapeOptions,
+        // Uncertified on-demand cache rows are quarantined and loaded only
+        // through fresh subset snapshots.
+        log: usesChangesOnlyLog ? `changes_only` : undefined,
+        // In on-demand mode, we only need the changes from the point of time the collection was created
+        // so we default to `now` when there is no saved offset.
+        offset: replacement
+          ? replacement.offset
+          : (requestedPosition.offset ??
+            (canUsePersistedResume
+              ? (persistedResumeState.offset as Offset)
+              : usesChangesOnlyLog
+                ? `now`
+                : undefined)),
+        handle: replacement
+          ? replacement.handle
+          : (requestedPosition.handle ??
+            (canUsePersistedResume ? persistedResumeState.handle : undefined)),
+        signal: owner?.signal ?? abortController.signal,
+        // The client retries a failed network attempt, 429, or 5xx itself, and
+        // onError decides another 4xx; each is a failed attempt. A subset
+        // snapshot request carries no abort signal: its attempts belong to its
+        // demand, not to the source (glossary, request error). The client's
+        // catch-up prefetches carry one, and count (maintainer decision
+        // 2026-11-02).
+        fetchClient: async (input, init) => {
+          const attempt = init?.signal
+          const countsRequest = () =>
+            attempt && !attempt.aborted && isCurrentProvider(owner)
+          try {
+            // A fetch that throws before it returns is a failed attempt too.
+            const response = await (shapeOptions.fetchClient ?? fetch)(
+              input,
+              init,
+            )
+            if (!countsRequest()) return response
+            if (response.ok || response.status === 409) failedAttempts = 0
+            else {
+              // Not `Object.fromEntries`: a DOM lib without iterable Headers
+              // also type-checks this source.
+              const headers: Record<string, string> = {}
+              response.headers.forEach((value, name) => (headers[name] = value))
+              // The client still reads the body, so the message names no text.
+              const url = String(input)
+              reportRetry(
+                new FetchError(
+                  response.status,
+                  undefined,
+                  undefined,
+                  headers,
+                  url,
+                  `HTTP Error ${response.status} at ${url}`,
+                ),
+              )
+            }
+            return response
+          } catch (error) {
+            if (countsRequest()) reportRetry(error)
+            throw error
+          }
+        },
+        onError: async (errorParams) => {
+          if (!isCurrentProvider(owner)) return
+          streamErrorVersion++
+          // Note that Electric sends a 409 error on a `must-refetch` message, but the
+          // ShapeStream handled this and it will not reach this handler, therefor
+          // this handler will not run for a `must-refetch`.
+          // A stream error fails waiting loads and the initial sync only when no
+          // retry follows. A retry that succeeds is a success: waiting loads
+          // settle on the snapshot it establishes.
+          // Waiting loads and readiness waits reject with the same cause.
+          const failWaits = (cause: unknown) => {
+            rejectFullSnapshot(cause)
+            if (!ready) failInitialSync(cause)
+            // No retry follows, so the open transaction can never commit. A
+            // source that stops must end its reserved transaction.
+            abandonOpenTransaction()
+          }
 
-    const stream = new ShapeStream({
-      ...shapeOptions,
-      // Uncertified on-demand cache rows are quarantined and loaded only
-      // through fresh subset snapshots.
-      log: usesChangesOnlyLog ? `changes_only` : undefined,
-      // In on-demand mode, we only need the changes from the point of time the collection was created
-      // so we default to `now` when there is no saved offset.
-      offset:
-        requestedPosition.offset ??
-        (canUsePersistedResume
-          ? (persistedResumeState.offset as Offset)
-          : usesChangesOnlyLog
-            ? `now`
-            : undefined),
-      handle:
-        requestedPosition.handle ??
-        (canUsePersistedResume ? persistedResumeState.handle : undefined),
-      signal: abortController.signal,
-      // The client retries a failed network attempt, 429, or 5xx itself, and
-      // onError decides another 4xx; each is a failed attempt. A subset
-      // snapshot request carries no abort signal: its attempts belong to its
-      // demand, not to the source (glossary, request error). The client's
-      // catch-up prefetches carry one, and count (maintainer decision
-      // 2026-11-02).
-      fetchClient: async (input, init) => {
-        const attempt = init?.signal
-        try {
-          // A fetch that throws before it returns is a failed attempt too.
-          const response = await (shapeOptions.fetchClient ?? fetch)(
-            input,
-            init,
-          )
-          if (!attempt) return response
-          if (response.ok || response.status === 409) failedAttempts = 0
-          else {
-            // Not `Object.fromEntries`: a DOM lib without iterable Headers
-            // also type-checks this source.
-            const headers: Record<string, string> = {}
-            response.headers.forEach((value, name) => (headers[name] = value))
-            // The client still reads the body, so the message names no text.
-            const url = String(input)
-            reportRetry(
-              new FetchError(
-                response.status,
-                undefined,
-                undefined,
-                headers,
-                url,
-                `HTTP Error ${response.status} at ${url}`,
-              ),
+          if (shapeOptions.onError) {
+            let retry: Awaited<ReturnType<typeof shapeOptions.onError>>
+            try {
+              retry = await shapeOptions.onError(errorParams)
+            } catch (error) {
+              if (!isCurrentProvider(owner)) return
+              // A throwing handler gives up with its error. Rethrown, it would
+              // reject the client's own start unobserved, so the run fails
+              // here and returning nothing stops the stream.
+              failWaits(error)
+              if (ready) giveUp(error)
+              return
+            }
+            if (!isCurrentProvider(owner)) return
+            if (!retry || typeof retry !== `object`) failWaits(errorParams)
+            return retry
+          } else {
+            const initialSyncFailed = !ready
+            failWaits(errorParams)
+            console.error(
+              `An error occurred while syncing collection: ${collection.id}, \n` +
+                (initialSyncFailed
+                  ? `the initial sync has been marked as failed. \n`
+                  : `the last ready snapshot has been preserved. \n`) +
+                `You can provide an 'onError' handler on the shapeOptions to handle this error, and this message will not be logged.`,
+              errorParams,
             )
           }
-          return response
-        } catch (error) {
-          if (attempt && !attempt.aborted) reportRetry(error)
-          throw error
-        }
-      },
-      onError: async (errorParams) => {
-        if (!isActiveLifecycle() || abortController.signal.aborted) return
-        streamErrorVersion++
-        // Note that Electric sends a 409 error on a `must-refetch` message, but the
-        // ShapeStream handled this and it will not reach this handler, therefor
-        // this handler will not run for a `must-refetch`.
-        // A stream error fails waiting loads and the initial sync only when no
-        // retry follows. A retry that succeeds is a success: waiting loads
-        // settle on the snapshot it establishes.
-        // Waiting loads and readiness waits reject with the same cause.
-        const failWaits = (cause: unknown) => {
-          rejectFullSnapshot(cause)
-          if (!ready) failInitialSync(cause)
-          // No retry follows, so the open transaction can never commit. A
-          // source that stops must end its reserved transaction.
-          abandonOpenTransaction()
-        }
 
-        if (shapeOptions.onError) {
-          let retry: Awaited<ReturnType<typeof shapeOptions.onError>>
-          try {
-            retry = await shapeOptions.onError(errorParams)
-          } catch (error) {
-            // A throwing handler gives up with its error. Rethrown, it would
-            // reject the client's own start unobserved, so the run fails
-            // here and returning nothing stops the stream.
-            failWaits(error)
-            if (ready) giveUp(error)
-            return
-          }
-          if (!retry || typeof retry !== `object`) failWaits(errorParams)
-          return retry
-        } else {
-          const initialSyncFailed = !ready
-          failWaits(errorParams)
-          console.error(
-            `An error occurred while syncing collection: ${collection.id}, \n` +
-              (initialSyncFailed
-                ? `the initial sync has been marked as failed. \n`
-                : `the last ready snapshot has been preserved. \n`) +
-              `You can provide an 'onError' handler on the shapeOptions to handle this error, and this message will not be logged.`,
-            errorParams,
-          )
-        }
-
-        return
-      },
-    })
+          return
+        },
+      })
+    let stream = makeStream(providerController)
+    let reanchoredResume = false
     const newTxids = new Set<Txid>()
     const newSnapshots: Array<PostgresSnapshot> = []
     // Track if we've completed initial sync in progressive mode. A persisted
@@ -2230,7 +2269,13 @@ function createElectricSync<T extends Row<unknown>>(
     )
     let resumeInvalid = false
 
-    const currentResumeState = (): ElectricResumeState | undefined => {
+    const streamPosition = () => ({
+      handle: stream.shapeHandle,
+      offset: stream.lastOffset,
+    })
+    const currentResumeState = (
+      { handle, offset } = streamPosition(),
+    ): ElectricResumeState | undefined => {
       if (
         !isActiveLifecycle() ||
         resumeInvalid ||
@@ -2239,25 +2284,30 @@ function createElectricSync<T extends Row<unknown>>(
       ) {
         return
       }
-      const shapeHandle = stream.shapeHandle
-      const lastOffset = stream.lastOffset
-      if (!shapeHandle || lastOffset === `-1`) {
+      if (!handle || offset === `-1`) {
         return
       }
 
       return {
         kind: `resume`,
-        offset: lastOffset,
-        handle: shapeHandle,
+        offset,
+        handle,
         shapeId: shapeIdentity,
         updatedAt: Date.now(),
         requiresTagState: tagState.hasTags(),
       }
     }
-    const stageResumeMetadata = (resumeState = currentResumeState()) => {
+    const stageResumeMetadata = (
+      resumeState: ElectricResumeState | undefined,
+      guard = false,
+    ) => {
       if (!resumeState) return
       if (expectSourceProgress) {
-        expectSourceProgress({ key: progressKey, previous: sourceProgress })
+        expectSourceProgress({
+          key: progressKey,
+          previous: sourceProgress,
+          ...(guard ? { guard: true } : {}),
+        })
         sourceProgress = progressToken(resumeState)
         metadata?.collection.set(progressKey, sourceProgress)
       }
@@ -2449,33 +2499,41 @@ function createElectricSync<T extends Row<unknown>>(
             })()
           : undefined)
     let areResumeKeysReady = !resumeKeysPromise
-    const pendingResumeBatches: Array<Array<Message<T>>> = []
+    type SourceBatch = {
+      messages: Array<Message<T>>
+      position: ReturnType<typeof streamPosition>
+    }
+    const pendingResumeBatches: Array<SourceBatch> = []
 
     const invalidateResume = () => {
       resumeInvalid = true
+      pendingResumeBatches.length = 0
       abandonOpenTransaction()
       syncedKeys.clear()
       newTxids.clear()
       newSnapshots.length = 0
       commitResetResumeMetadataImmediately()
       streamErrorVersion++
+      const error = new Error(
+        `Electric resume state referenced an unseen row; a full snapshot is required`,
+      )
+      lifecycle.fail(lifecycleEpoch, error)
       stream.unsubscribeAll()
       abortController.abort()
-      fail(
-        new Error(
-          `Electric resume state referenced an unseen row; a full snapshot is required`,
-        ),
-      )
+      params.fail(error)
     }
 
-    const processMessages = (messages: Array<Message<T>>): void => {
+    const processMessages = (
+      { messages, position }: SourceBatch,
+      admission: `ordinary` | `guarded` | `covered` = `ordinary`,
+    ): SyncAppliedReceipt | undefined => {
       if (!isActiveLifecycle() || resumeInvalid) {
         return
       }
 
       if (freshSnapshotPending) {
         freshSnapshotPending = false
-        beginSourceTransaction()
+        if (!transactionStarted) beginSourceTransaction()
         truncate()
         recordPendingTruncate()
         syncedKeys.clear()
@@ -2513,6 +2571,8 @@ function createElectricSync<T extends Row<unknown>>(
 
       // Track commit point type - up-to-date takes precedence as it also triggers progressive mode atomic swap
       let commitPoint: `up-to-date` | `subset-end` | null = null
+      const alreadyApplied = admission === `covered`
+      const guard = admission === `guarded`
 
       lifecycle.beginMatchGeneration(messages)
 
@@ -2534,34 +2594,34 @@ function createElectricSync<T extends Row<unknown>>(
         }
 
         if (isChangeMessage(message)) {
-          const rowId = collection.getKeyFromItem(message.value)
-          const operation = message.headers.operation
-          const hasKnownRow =
-            pendingPresence.get(rowId) ??
-            (usesBaseline && collection._state.syncedData.has(rowId))
-          if (operation === `update` && !hasKnownRow) {
-            // Validate after all earlier events, including tag move-outs.
-            // Cancel staged writes before publishing any part of an invalid
-            // resumed callback; the next lifecycle must take a full snapshot.
-            if (requiresCompleteResume && !isResettingSnapshot) {
-              invalidateResume()
-              return
+          const { operation, schema } = message.headers
+          if (!alreadyApplied) {
+            const rowId = collection.getKeyFromItem(message.value)
+            const hasKnownRow =
+              pendingPresence.get(rowId) ??
+              (usesBaseline && collection._state.syncedData.has(rowId))
+            if (operation === `update` && !hasKnownRow) {
+              // Validate after all earlier events, including tag move-outs.
+              // Cancel staged writes before publishing any part of an invalid
+              // resumed callback; the next lifecycle must take a full snapshot.
+              if (
+                (requiresCompleteResume ||
+                  reanchoredResume ||
+                  (readSourceProgress && hasReceivedUpToDate)) &&
+                !isResettingSnapshot
+              ) {
+                invalidateResume()
+                return
+              }
+              if (!receivesCompleteRows) continue
             }
-            if (!receivesCompleteRows) continue
+            recordPendingPresence(rowId, operation !== `delete`)
+            if (operation !== `update`) progressiveSnapshotRows.delete(rowId)
           }
-          recordPendingPresence(rowId, operation !== `delete`)
-          if (operation !== `update`) {
-            progressiveSnapshotRows.delete(rowId)
-          }
-        }
 
-        if (isChangeMessage(message)) {
-          // Check if the message contains schema information
-          const schema = message.headers.schema
-          if (schema && typeof schema === `string`) {
-            // Store the schema for future use if it's a valid string
-            relationSchema = schema
-          }
+          // Covered changes still carry relation metadata for later mutations.
+          if (schema && typeof schema === `string`) relationSchema = schema
+          if (alreadyApplied) continue
 
           // In buffered initial sync of progressive mode, buffer messages instead of writing
           // EXCEPTION: If a transaction is already started (e.g., from must-refetch), write
@@ -2734,7 +2794,7 @@ function createElectricSync<T extends Row<unknown>>(
           }
 
           // Commit the atomic swap
-          stageResumeMetadata()
+          stageResumeMetadata(currentResumeState(position), guard)
           applied = commitSourceTransaction()
 
           // Exit buffering phase by marking that we've received up-to-date
@@ -2749,13 +2809,17 @@ function createElectricSync<T extends Row<unknown>>(
           // Normal mode or on-demand: commit transaction if one was started
           // Both up-to-date and subset-end trigger a commit
           if (transactionStarted) {
-            if (!isResettingSnapshot || finishesReset) {
-              stageResumeMetadata()
+            if (!alreadyApplied && (!isResettingSnapshot || finishesReset)) {
+              stageResumeMetadata(currentResumeState(position), guard)
             }
             applied = commitSourceTransaction()
-          } else if (commitPoint === `up-to-date` && metadata) {
+          } else if (
+            commitPoint === `up-to-date` &&
+            metadata &&
+            !alreadyApplied
+          ) {
             beginSourceTransaction()
-            stageResumeMetadata()
+            stageResumeMetadata(currentResumeState(position), guard)
             applied = commitSourceTransaction()
           }
         }
@@ -2771,7 +2835,9 @@ function createElectricSync<T extends Row<unknown>>(
           void accepted.then(
             () => settleFirstSnapshot(wasBufferingInitialSync),
             (error: unknown) =>
-              settleFirstSnapshot(wasBufferingInitialSync, error),
+              sourcePositionChanged(error)
+                ? (firstSnapshotCommitted = false)
+                : settleFirstSnapshot(wasBufferingInitialSync, error),
           )
         } else {
           void accepted.then(
@@ -2787,6 +2853,7 @@ function createElectricSync<T extends Row<unknown>>(
           void applied.then(
             () => recover?.(),
             (error: unknown) => {
+              if (sourcePositionChanged(error)) return
               if (!isActiveLifecycle() || abortController.signal.aborted) {
                 return
               }
@@ -2835,30 +2902,296 @@ function createElectricSync<T extends Row<unknown>>(
         newTxids.clear()
         newSnapshots.length = 0
         lifecycle.commitMatches()
+        return applied
       }
+      return undefined
     }
 
-    stream.subscribe(
-      (messages: Array<Message<T>>) => {
-        if (!areResumeKeysReady) {
-          pendingResumeBatches.push([...messages])
+    const checkAppliedSourcePrefix =
+      syncMode === `eager` &&
+      hasHttpDeliveryPositions &&
+      (canUsePersistedResume || readSourceProgress)
+        ? resumeSnapshot?.hasAppliedSourcePrefix
+        : undefined
+    const missingPartialKeys = (messages: Array<Message<T>>) => {
+      const missingKeys = new Set<string | number>()
+      const presence = new Map<string | number, boolean>()
+      for (const message of messages) {
+        if (isUpToDateMessage(message) || isSnapshotEndMessage(message))
+          continue
+        if (
+          !isChangeMessage(message) ||
+          message.headers.tags ||
+          message.headers.removed_tags
+        )
+          return
+        const key = collection.getKeyFromItem(message.value)
+        const operation = message.headers.operation
+        if (
+          operation === `update` &&
+          !(
+            presence.get(key) ??
+            pendingPresence.get(key) ??
+            (usesBaseline && collection._state.syncedData.has(key))
+          )
+        )
+          missingKeys.add(key)
+        if (operation !== `update`) presence.set(key, operation === `insert`)
+      }
+      return missingKeys
+    }
+    const proveAppliedBatch = (batch: SourceBatch, reservedPage = false) => {
+      const position = checkAppliedSourcePrefix
+        ? currentResumeState(batch.position)
+        : undefined
+      if (
+        !checkAppliedSourcePrefix ||
+        !sourceProgress ||
+        !position ||
+        position.kind !== `resume` ||
+        position.requiresTagState ||
+        (transactionStarted && !reservedPage) ||
+        freshSnapshotPending ||
+        isResettingSnapshot ||
+        !batch.messages.some(isUpToDateMessage)
+      )
+        return
+      const missingKeys = missingPartialKeys(batch.messages)
+      if (!missingKeys) return
+      if (missingKeys.size === 0 && !readSourceProgress) return
+      const through = progressToken(position)!
+      return checkAppliedSourcePrefix({
+        metadataKey: progressKey,
+        from: sourceProgress,
+        through,
+        missingKeys: [...missingKeys],
+      }).then(
+        (covered) => {
+          if (
+            covered &&
+            isActiveLifecycle() &&
+            !abortController.signal.aborted &&
+            !gaveUp
+          )
+            sourceProgress = through
+          return covered
+        },
+        () => false,
+      )
+    }
+    let checkingSourcePrefix = false
+    let pendingPages: Array<Message<T>> = []
+    const current = () =>
+      isActiveLifecycle() && !abortController.signal.aborted && !gaveUp
+    const providerPosition = (token: string | undefined) => {
+      if (token === undefined) return
+      try {
+        const [shape, handle, offset] = JSON.parse(token) as Array<unknown>
+        if (
+          shape === shapeIdentity &&
+          typeof handle === `string` &&
+          typeof offset === `string`
+        )
+          return { handle, offset: offset as Offset }
+      } catch {
+        // A legacy token cannot establish a provider position.
+      }
+      return undefined
+    }
+    const restoreSourceBaseline = async () => {
+      // The held page has reserved a turn without staging any rows. End it
+      // before recovery reads, and surface an intervening reset's rejection.
+      if (transactionStarted) await whenSyncAccepted(commitSourceTransaction())
+      if (!current()) return
+      pendingPresence.clear()
+      usesBaseline = true
+      const durable = await readSourceProgress!(progressKey, true)
+      if (!current()) return
+      syncedKeys.clear()
+      for (const [key] of collection._state.acceptedSyncedEntries())
+        syncedKeys.add(key)
+      return durable
+    }
+    const replaceProvider = async (
+      restored?: NonNullable<Awaited<ReturnType<typeof restoreSourceBaseline>>>,
+    ) => {
+      stream.unsubscribeAll()
+      providerController?.abort()
+      pendingResumeBatches.length = 0
+      pendingPages = []
+      const durable = restored ?? (await restoreSourceBaseline())
+      if (!durable || !current()) return
+      const position = durable.compatible
+        ? providerPosition(durable.token)
+        : undefined
+      sourceProgress = durable.token
+      reanchoredResume = position !== undefined
+      freshSnapshotPending = position === undefined
+      isResettingSnapshot = false
+      providerController = new AbortController()
+      stream = makeStream(providerController, position ?? { offset: `-1` })
+      subscribeProvider(stream)
+    }
+    const applyGuardedBatch = async (
+      batch: SourceBatch,
+      reservedPage: boolean,
+    ) => {
+      const position = currentResumeState(batch.position)
+      const through = progressToken(position)
+      if (!through) {
+        processMessages(batch)
+        return
+      }
+      let durable = await readSourceProgress!(progressKey)
+      if (!current()) return
+      let restored: Awaited<ReturnType<typeof restoreSourceBaseline>>
+      if (
+        !freshSnapshotPending &&
+        !isResettingSnapshot &&
+        (missingPartialKeys(batch.messages)?.size ||
+          (durable.compatible &&
+            durable.token !== sourceProgress &&
+            providerPosition(durable.token)?.handle === batch.position.handle))
+      ) {
+        // A covered batch may be the first evidence of a peer write. Its
+        // successor needs the rows at that position, including omitted fields.
+        // An unseen partial row can also come from a position read overtaken
+        // by a peer. Judge it after reading the rows and position together.
+        restored = await restoreSourceBaseline()
+        if (!restored) return
+        durable = restored
+      }
+      if (
+        durable.compatible &&
+        (durable.token !== sourceProgress || durable.token === through)
+      ) {
+        const covered = await proveAppliedBatch(batch, reservedPage)
+        if (!current()) return
+        if (covered) {
+          processMessages(batch, `covered`)
           return
         }
-        processMessages(messages)
-      },
-      (error) => {
-        // The SDK gave up: it rejected the retry decision or exhausted its
-        // retry loop. No provider batch will settle the gate.
-        rejectFullSnapshot(error)
-        if (isActiveLifecycle() && !abortController.signal.aborted) {
-          if (!ready) failInitialSync(error)
-          else giveUp(error)
+        if (
+          providerPosition(durable.token)?.handle === batch.position.handle &&
+          durable.token !== through
+        ) {
+          await replaceProvider(restored)
+          return
         }
-        // A source that stops must end its reserved transaction. The initial
-        // failure decides first: abandoning commits.
-        abandonOpenTransaction()
-      },
-    )
+        // An exact endpoint without applied-key evidence still follows the
+        // unknown-row contract. A foreign handle keeps its own reset path.
+        if (!freshSnapshotPending && durable.token !== sourceProgress) {
+          processMessages(batch)
+          return
+        }
+      }
+      if (freshSnapshotPending) sourceProgress = durable.token
+      try {
+        const receipt = processMessages(batch, `guarded`)
+        if (receipt !== undefined) await whenSyncAccepted(receipt)
+      } catch (error) {
+        if (!sourcePositionChanged(error)) throw error
+        if (current()) await replaceProvider()
+      }
+    }
+    const finishGuardedBatch = () => {
+      checkingSourcePrefix = false
+      drainBatches()
+    }
+    const drainBatches = () => {
+      while (
+        areResumeKeysReady &&
+        !checkingSourcePrefix &&
+        pendingResumeBatches.length > 0 &&
+        isActiveLifecycle() &&
+        !abortController.signal.aborted &&
+        !gaveUp
+      ) {
+        const batch = pendingResumeBatches.shift()!
+        const reservedPage = pendingPages.length > 0 && transactionStarted
+        if (
+          readSourceProgress &&
+          (!transactionStarted || reservedPage) &&
+          !tagState.hasTags() &&
+          batch.messages.every(
+            (message) =>
+              isUpToDateMessage(message) ||
+              isSnapshotEndMessage(message) ||
+              (isChangeMessage(message) &&
+                !message.headers.tags &&
+                !message.headers.removed_tags),
+          )
+        ) {
+          pendingPages.push(...batch.messages)
+          if (!batch.messages.some(isUpToDateMessage)) {
+            // The source batch has begun even while its rows are held for
+            // admission. A peer reset can still abandon this reservation.
+            if (
+              !transactionStarted &&
+              (freshSnapshotPending || batch.messages.some(isChangeMessage))
+            )
+              beginSourceTransaction()
+            continue
+          }
+          const complete = { ...batch, messages: pendingPages }
+          pendingPages = []
+          checkingSourcePrefix = true
+          void applyGuardedBatch(complete, reservedPage).then(
+            finishGuardedBatch,
+            (error: unknown) => {
+              if (!current()) return
+              lifecycle.fail(lifecycleEpoch, error)
+              stream.unsubscribeAll()
+              abortController.abort()
+              abandonOpenTransaction()
+              params.fail(error)
+            },
+          )
+          continue
+        }
+        if (pendingPages.length > 0) {
+          batch.messages = pendingPages.concat(batch.messages)
+          pendingPages = []
+        }
+        const proof = proveAppliedBatch(batch)
+        if (!proof) {
+          processMessages(batch)
+          continue
+        }
+        checkingSourcePrefix = true
+        void proof.then((covered) => {
+          if (isActiveLifecycle() && !abortController.signal.aborted && !gaveUp)
+            processMessages(batch, covered ? `covered` : `ordinary`)
+          checkingSourcePrefix = false
+          drainBatches()
+        })
+      }
+    }
+    const subscribeProvider = (provider: typeof stream) =>
+      provider.subscribe(
+        (messages: Array<Message<T>>) => {
+          if (provider !== stream) return
+          pendingResumeBatches.push({
+            messages: [...messages],
+            position: streamPosition(),
+          })
+          drainBatches()
+        },
+        (error) => {
+          if (provider !== stream) return
+          // The SDK gave up: it rejected the retry decision or exhausted its
+          // retry loop. No provider batch will settle the gate.
+          rejectFullSnapshot(error)
+          if (isActiveLifecycle() && !abortController.signal.aborted) {
+            if (!ready) failInitialSync(error)
+            else giveUp(error)
+          }
+          // A source that stops must end its reserved transaction. The initial
+          // failure decides first: abandoning commits.
+          abandonOpenTransaction()
+        },
+      )
+    subscribeProvider(stream)
 
     if (!areResumeKeysReady && resumeKeysPromise) {
       void resumeKeysPromise.then(
@@ -2867,8 +3200,7 @@ function createElectricSync<T extends Row<unknown>>(
 
           areResumeKeysReady = true
 
-          const queuedBatches = pendingResumeBatches.splice(0)
-          queuedBatches.forEach(processMessages)
+          drainBatches()
         },
         (error: unknown) => {
           if (abortController.signal.aborted) return

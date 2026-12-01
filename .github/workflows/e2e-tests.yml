@@ -180,6 +180,7 @@ jobs:
         run: |
           cd packages/browser-db-sqlite-persistence
           pnpm test:opfs-electric
+          pnpm test:oracles:electric-browser
         env:
           ELECTRIC_URL: http://localhost:3000
 

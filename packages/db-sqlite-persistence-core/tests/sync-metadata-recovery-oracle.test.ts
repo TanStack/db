@@ -76,8 +76,11 @@ oracleProperty<number, Array<string>, Array<RecoverySchedule>>({
     for (const schedule of batch) {
       let run: ScheduleRun
       try {
+        // Any changed row exceeds this configured journal limit. SQLite
+        // returns an unnamed recovery response, so the model's D15 premise
+        // still holds when production can skip an exact local journal echo.
         const outcome = await runRecoverySchedule(schedule, () =>
-          createSQLiteDriver(persistedPeerOnDemandGrammar),
+          createSQLiteDriver(persistedPeerOnDemandGrammar, undefined, 0),
         )
         run = {
           schedule: stateOf(schedule),

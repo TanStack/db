@@ -1,5 +1,5 @@
 import { fc } from '@fast-check/vitest'
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { createDeferred } from '../src/deferred.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
@@ -8,7 +8,9 @@ import { DeduplicatedLoadSubset } from '../src/query/subset-dedupe.js'
 import { createTransaction } from '../src/transactions.js'
 import { valueOrderBy } from './collection-subscription-ordered-fixture.js'
 import {
+  isGeneratedOracleCampaign,
   oracleFixedSeed,
+  oracleReplayRequested,
   oracleRoute,
   readOracleRunConfig,
 } from './oracle-config.js'
@@ -48,37 +50,30 @@ import type {
 import type { Scheduler } from 'fast-check'
 
 /**
- * # Does replay replace a source atomically under hostile timing?
+ * # Do raw subscriptions follow applied transactions during replay?
  *
- * Replay rebuilds a subscription while old acquisitions, source writes,
- * optimistic state, callbacks, and cleanup may still be in flight. The public
- * snapshot must change only when the newest complete replay earns authority.
- * Older, failed, aborted, or released work may settle and release resources,
- * but it must not leak rows or overwrite a newer snapshot. A newer replay
- * aborts the older attempts' loads, and an abort ends a load (maintainer
- * decision): the newest replay does not wait for them. An `unloadSubset`
- * that throws is an adapter bug: the subscription reports it uncaught once,
- * and it is not a replay failure, so the replay continues as if the release
- * had succeeded.
- * A direct snapshot can select source rows while replay keeps publication
- * private. A later ordered local snapshot must continue after those selected
- * rows, including during subscriber callback reentry.
+ * The maintainer decision in
+ * `docs/contributing/oracle-reviews/2026-10-30-raw-collection-publication-decision.md`
+ * gives raw Collection subscribers each applied transaction. A truncate
+ * publishes its deletes; each accepted partial replacement publishes its rows.
+ * A later load failure does not retract those writes. Complete graph-result
+ * retention belongs to live queries, which this direct-subscription driver
+ * does not judge.
  *
- * Small scenario records describe source rows, logical demands, replay
- * attempts, settlement order, release points, and later source actions; their
- * grammar lives in collection-subscription-replay-grammar-oracle.ts. Plain
- * Map-based reducers compute the expected snapshot and event batches. The
- * production driver uses real Collection subscriptions, indexes, transactions,
- * and callback reentry. It compares every intermediate publication, not only
- * the final rows.
+ * Before this revision, the model retained the old callback rows until replay
+ * success, including after accepted writes and failures. The distinguishing
+ * new prediction is empty callback rows after an applied truncate, followed
+ * by the applied partial rows while sibling loads remain pending or fail.
+ * Historical stronger-law RED evidence remains in the linked decision record.
  *
- * `collection-subscription-lifecycle-publication-oracle.property.test.ts`
- * owns the general public-row and exact-batch law. This file applies it to
- * replay-specific schedules, including same-key source changes after a failed
- * replay. The Collection `subscribeChanges` contract supplies the public
- * observation. General owner/attempt status is modeled in the lifecycle
- * grammar, and optimistic transaction semantics in the optimistic-history
- * oracle.
+ * Scenario records retain competing attempts, settlement order, releases,
+ * source writes, optimistic transactions, cleanup, and callback reentry.
+ * Independent keyed maps compute each applied transaction's exact batch.
+ * Real subscriptions, indexes and transactions supply observations. Load status,
+ * original errors, stale signals and exact acquisition releases remain checked.
+ * The primary lifecycle publication owner owns the broader public-read law;
+ * this driver covers its direct-subscription replay schedules and selected-key
+ * continuation. It does not establish real-provider or live-query behavior.
  */
 
 type SourceWriteOrigin =
@@ -231,7 +226,41 @@ function publicationDiff(
   return changes
 }
 
-async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
+const replayPublicationStates = [
+  `applied truncate while replay loads are held`,
+  `applied partial rows while replay loads are held`,
+] as const
+type ReplayPublicationState = (typeof replayPublicationStates)[number]
+
+const replayCompletionProperty = `subscription-replay.completion`
+const replayPublicationCounts = new Map<ReplayPublicationState, number>()
+let countingReplayPublication = false
+beforeEach(({ task }) => {
+  countingReplayPublication =
+    task.suite?.name === replayCompletionProperty &&
+    isGeneratedOracleCampaign(task.name) &&
+    !oracleReplayRequested()
+  replayPublicationCounts.clear()
+})
+afterEach(({ task }) => {
+  if (!countingReplayPublication || task.result?.errors?.length) return
+  expect(
+    replayPublicationStates.filter(
+      (state) => !replayPublicationCounts.get(state),
+    ),
+    `missing replay publication reach: ${task.name}`,
+  ).toEqual([])
+  console.info(
+    replayCompletionProperty,
+    task.name,
+    Object.fromEntries(replayPublicationCounts),
+  )
+})
+
+async function runReplayScenario(
+  scenario: ReplayScenario,
+  reached?: (state: ReplayPublicationState) => void,
+): Promise<void> {
   let begin!: () => void
   let write!: (
     message: ChangeMessageOrDeleteKeyMessage<ReplayRow, string>,
@@ -248,6 +277,8 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
   const queuedReacquisitions = new Set<ReplayDemandId>()
   const pendingReplays: Array<PendingReplay> = []
   const sourceRows = new Map<string | number, ReplayRow>()
+  let rawPublicationStart: number | undefined
+  const expectedRawBatches: Array<Array<ReplayChange>> = []
   const sourceWrites: Array<SourceWrite> = []
   const expectedSourceWrites: Array<SourceWrite> = []
   const demandWheres = new Map(
@@ -276,7 +307,7 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
   }
 
   const assertSourceWrites = () => {
-    oracleAssertion('existing comparison at 401', () =>
+    oracleAssertion(`exact source writes`, () =>
       expect(sourceWrites).toEqual(expectedSourceWrites),
     )
   }
@@ -293,6 +324,7 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
       rows: rows.map((row) => ({ ...row })),
     })
     if (!installed || rows.length === 0) return installed
+    const before = new Map(sourceRows)
     begin()
     for (const row of rows) {
       write({
@@ -302,6 +334,7 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
     }
     commit()
     for (const row of rows) sourceRows.set(row.id, { ...row })
+    if (rawPublicationStart !== undefined) recordRawTransaction(before)
     return true
   }
 
@@ -399,16 +432,34 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
   const assertPublished = (
     expected: ReadonlyMap<string | number, ReplayRow>,
   ) => {
-    oracleAssertion('existing comparison at 522', () =>
+    oracleAssertion(`initial subscriber rows`, () =>
       expect(sortedRows(visible)).toEqual(sortedRows(expected)),
     )
+  }
+
+  // Compute the batch from the authored transaction's effect on rows. Load
+  // settlement and release can change readiness but add no row batch.
+  const recordRawTransaction = (
+    before: ReadonlyMap<string | number, ReplayRow>,
+  ) => {
+    const batch = publicationDiff(before, sourceRows)
+    if (batch.length > 0) expectedRawBatches.push(batch)
+  }
+
+  const assertRawPublication = (checkpoint: string) => {
+    oracleAssertion(checkpoint, () => {
+      expect(sortedRows(visible)).toEqual(sortedRows(sourceRows))
+      expect(
+        publicationBatches.slice(rawPublicationStart).map(sortedChanges),
+      ).toEqual(expectedRawBatches.map(sortedChanges))
+    })
   }
 
   const assertSource = () => {
     const actual = rowsById(
       collection.toArray.map(({ id, value }) => ({ id, value })),
     )
-    oracleAssertion('existing comparison at 529', () =>
+    oracleAssertion(`direct Collection rows`, () =>
       expect(sortedRows(actual)).toEqual(sortedRows(sourceRows)),
     )
   }
@@ -422,11 +473,13 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
       write({ type: `delete`, key: action.id })
       commit()
       sourceRows.delete(action.id)
+      expectedRawBatches.push([
+        { type: `delete`, key: action.id, value: { ...previous } },
+      ])
       return true
     }
 
     const previous = sourceRows.get(action.row.id)
-    // A put of the value the source holds writes nothing; -0 is not 0.
     if (previous !== undefined && Object.is(previous.value, action.row.value))
       return false
     applyRows([action.row], { type: `ordinary` })
@@ -451,16 +504,12 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
     )
     assertPublished(expectedPublished)
     assertSource()
-    let expectedPublicationCount = publicationCount
+    rawPublicationStart = publicationCount
     let lastReportedError: Error | undefined
     let modelReplayState:
       | {
-          baseline: Map<string | number, ReplayRow>
           pending: Set<number>
           currentAttemptIndex: number
-          publicationCount: number
-          // The current attempt failed, even if its demand was released since.
-          failed: boolean
         }
       | undefined
 
@@ -472,7 +521,6 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
       attemptIndex: number,
     ): void => {
       state.currentAttemptIndex = attemptIndex
-      state.failed = false
       state.pending.clear()
     }
 
@@ -501,7 +549,7 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
         pending.signal,
       )
       pending.wroteRows = true
-      oracleAssertion('existing comparison at 620', () =>
+      oracleAssertion(`obsolete acquisition cannot write`, () =>
         expect(installed).toBe(isCurrent),
       )
       assertSourceWrites()
@@ -522,9 +570,8 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
       } else {
         if (isCurrent) {
           lastReportedError = pending.error
-          replayState.failed = true
         } else {
-          oracleAssertion('existing comparison at 641', () =>
+          oracleAssertion(`obsolete acquisition is aborted`, () =>
             expect(pending.signal?.aborted).toBe(true),
           )
         }
@@ -534,86 +581,27 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
       await flushPromises()
       assertSource()
 
-      if (!replayState) {
-        oracleAssertion('existing comparison at 650', () =>
-          expect(subscription.status).toBe(`ready`),
-        )
-        assertPublished(expectedPublished)
-        oracleAssertion('existing comparison at 652', () =>
-          expect(subscription.lastError).toBe(lastReportedError),
-        )
-        return
-      }
-
-      const hasPendingReplay = replayState.pending.size > 0
-      oracleAssertion('existing comparison at 657', () =>
+      oracleAssertion(`subscription readiness after a load settles`, () =>
         expect(subscription.status).toBe(
-          hasPendingReplay ? `loadingSubset` : `ready`,
+          replayState && replayState.pending.size > 0
+            ? `loadingSubset`
+            : `ready`,
         ),
       )
-
-      if (replayState.pending.size === 0) {
-        const currentAttempt =
-          scenario.attempts[replayState.currentAttemptIndex]!
-        const currentAttemptSucceeds = currentAttempt.loads.every(
-          ({ demandId, outcome }) =>
-            !activeDemandIds.has(demandId) || outcome === `resolve`,
-        )
-        const previousPublication = new Map(expectedPublished)
-        expectedPublished.clear()
-        const nextRows = currentAttemptSucceeds
-          ? sourceRows
-          : replayState.baseline
-        for (const [id, row] of nextRows) {
-          expectedPublished.set(id, { ...row })
-        }
-
-        if (currentAttemptSucceeds) {
-          const expectedBatch = publicationDiff(
-            previousPublication,
-            expectedPublished,
-          )
-          oracleAssertion('existing comparison at 682', () =>
-            expect(publicationCount - replayState.publicationCount).toBe(
-              Number(expectedBatch.length > 0),
-            ),
-          )
-          if (expectedBatch.length > 0) {
-            oracleAssertion('existing comparison at 686', () =>
-              expect(sortedChanges(publicationBatches.at(-1)!)).toEqual(
-                sortedChanges(expectedBatch),
-              ),
-            )
-          }
-          modelReplayState = undefined
-        } else {
-          oracleAssertion('existing comparison at 692', () =>
-            expect(publicationCount).toBe(replayState.publicationCount),
-          )
-        }
-        expectedPublicationCount = publicationCount
-      } else {
-        oracleAssertion('existing comparison at 696', () =>
-          expect(publicationCount).toBe(replayState.publicationCount),
-        )
-      }
-
-      assertPublished(expectedPublished)
-      oracleAssertion('existing comparison at 700', () =>
+      if (replayState?.pending.size === 0) modelReplayState = undefined
+      assertRawPublication(`raw publication after a load settles`)
+      oracleAssertion(`last reported load error identity`, () =>
         expect(subscription.lastError).toBe(lastReportedError),
       )
-      oracleAssertion('existing comparison at 701', () =>
+      oracleAssertion(`load error callback identity`, () =>
         expect(reportedErrors.at(-1)).toBe(lastReportedError),
       )
     }
 
     for (const [attemptIndex, attempt] of scenario.attempts.entries()) {
       modelReplayState ??= {
-        baseline: new Map(expectedPublished),
         pending: new Set(),
         currentAttemptIndex: attemptIndex,
-        publicationCount: expectedPublicationCount,
-        failed: false,
       }
       startModelAttempt(modelReplayState, attemptIndex)
 
@@ -621,11 +609,17 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
         queuedLoads.push({ attemptIndex, load })
       }
       const firstReplayIndex = pendingReplays.length
+      const beforeTruncate = new Map(sourceRows)
       begin()
       truncate()
       commit()
       sourceRows.clear()
+      recordRawTransaction(beforeTruncate)
       await flushPromises()
+      assertSource()
+      if (beforeTruncate.size > 0 && pendingReplays.length > firstReplayIndex)
+        reached?.(`applied truncate while replay loads are held`)
+      assertRawPublication(`raw publication after applied truncate`)
       for (
         let replayIndex = firstReplayIndex;
         replayIndex < pendingReplays.length;
@@ -649,50 +643,18 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
             modelReplayState.pending.delete(replayIndex)
           }
         }
-        // A released request does not retract rows already applied by the
-        // source. Releasing the final demand retires the replay: one that has
-        // not failed publishes the rows the source applied, since nothing can
-        // complete it; a failed one keeps the retained baseline (law 9).
-        if (modelReplayState.pending.size === 0 && activeDemandIds.size === 0) {
-          if (!modelReplayState.failed) {
-            const previousPublication = new Map(expectedPublished)
-            expectedPublished.clear()
-            for (const [id, row] of sourceRows) {
-              expectedPublished.set(id, { ...row })
-            }
-            const expectedBatch = publicationDiff(
-              previousPublication,
-              expectedPublished,
-            )
-            const priorPublicationCount = modelReplayState.publicationCount
-            oracleAssertion('existing comparison at 761', () =>
-              expect(publicationCount - priorPublicationCount).toBe(
-                Number(expectedBatch.length > 0),
-              ),
-            )
-            if (expectedBatch.length > 0) {
-              oracleAssertion('existing comparison at 765', () =>
-                expect(sortedChanges(publicationBatches.at(-1)!)).toEqual(
-                  sortedChanges(expectedBatch),
-                ),
-              )
-            }
-          }
-          expectedPublicationCount = publicationCount
+        // Demand release changes ownership, never an applied row transaction.
+        if (modelReplayState.pending.size === 0 && activeDemandIds.size === 0)
           modelReplayState = undefined
-        }
       }
       assertSource()
-      assertPublished(expectedPublished)
-      oracleAssertion('existing comparison at 776', () =>
-        expect(publicationCount).toBe(
-          modelReplayState?.publicationCount ?? expectedPublicationCount,
-        ),
-      )
-      oracleAssertion('existing comparison at 779', () =>
+      if (sourceRows.size > 0 && modelReplayState?.pending.size)
+        reached?.(`applied partial rows while replay loads are held`)
+      assertRawPublication(`raw publication with replay loads pending`)
+      oracleAssertion(`last reported load error identity`, () =>
         expect(subscription.lastError).toBe(lastReportedError),
       )
-      oracleAssertion('existing comparison at 780', () =>
+      oracleAssertion(`subscription readiness while replay is held`, () =>
         expect(subscription.status).toBe(
           modelReplayState && modelReplayState.pending.size > 0
             ? `loadingSubset`
@@ -712,13 +674,11 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
       }
     }
 
-    oracleAssertion('existing comparison at 798', () =>
+    oracleAssertion(`every current replay load settled`, () =>
       expect(modelReplayState?.pending.size ?? 0).toBe(0),
     )
 
     for (const action of scenario.afterSettlement) {
-      const countBeforeAction = publicationCount
-      const previousPublication = new Map(expectedPublished)
       if (action.type === `request`) {
         queuedReacquisitions.add(action.demandId)
         activeDemandIds.add(action.demandId)
@@ -726,51 +686,26 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
           optimizedOnly: false,
           where: demandWheres.get(action.demandId),
         })
-        const row = sourceRows.get(action.demandId)
-        if (!modelReplayState && row) {
-          expectedPublished.set(action.demandId, { ...row })
-        }
+        // Every already-published source key is reserved. A repeated explicit
+        // snapshot still delivers its empty selection batch.
+        expectedRawBatches.push([])
       }
       const applied = applySourceAction(action)
-      if (applied && action.type === `delete`) {
-        if (!modelReplayState) expectedPublished.delete(action.id)
-      } else if (applied && action.type === `put`) {
+      if (applied && action.type === `put`) {
         recordExpectedSourceWrite([action.row], { type: `ordinary` }, true)
         assertSourceWrites()
-        if (!modelReplayState) {
-          expectedPublished.set(action.row.id, { ...action.row })
-        }
       }
       assertSource()
-      assertPublished(expectedPublished)
-      const expectedBatch = publicationDiff(
-        previousPublication,
-        expectedPublished,
-      )
-      const expectsPublication =
-        !modelReplayState &&
-        (action.type === `request` || expectedBatch.length > 0)
-      oracleAssertion('existing comparison at 834', () =>
-        expect(publicationCount).toBe(
-          countBeforeAction + Number(expectsPublication),
-        ),
-      )
-      if (expectsPublication) {
-        oracleAssertion('existing comparison at 838', () =>
-          expect(sortedChanges(publicationBatches.at(-1)!)).toEqual(
-            sortedChanges(expectedBatch),
-          ),
-        )
-      }
+      assertRawPublication(`raw publication after ${action.type}`)
     }
 
     subscription.unsubscribe()
     unsubscribed = true
-    oracleAssertion('existing comparison at 846', () =>
+    oracleAssertion(`balanced acquisition and release counts`, () =>
       expect(unloadCount).toBe(loadCount),
     )
     for (const counts of acquisitionCounts.values()) {
-      oracleAssertion('existing comparison at 848', () =>
+      oracleAssertion(`every acquisition released once`, () =>
         expect(counts).toEqual({ acquisitions: 1, releases: 1 }),
       )
     }
@@ -917,33 +852,22 @@ async function runSequentialReplayScenario(
       }
       await flushPromises()
 
-      const succeeded = load.outcome === `return` || load.outcome === `resolve`
-      if (succeeded) {
-        expectedPublished.clear()
-        for (const [id, row] of sourceRows) {
-          expectedPublished.set(id, { ...row })
-        }
-      } else {
-        expectedPublished.clear()
-        for (const [id, row] of baseline) expectedPublished.set(id, { ...row })
+      if (load.outcome === `throw` || load.outcome === `reject`)
         expectedLastError = expectedError
-      }
+      expectedPublished.clear()
+      for (const row of load.rows) expectedPublished.set(row.id, { ...row })
 
-      const expectedBatch = succeeded
-        ? publicationDiff(baseline, expectedPublished)
-        : []
-      oracleAssertion('existing comparison at 1008', () =>
-        expect(publicationCount - publicationBefore).toBe(
-          Number(expectedBatch.length > 0),
-        ),
+      const expectedBatches = [
+        publicationDiff(baseline, new Map()),
+        publicationDiff(new Map(), expectedPublished),
+      ].filter((batch) => batch.length > 0)
+      oracleAssertion(
+        `raw sequential replay publishes accepted transactions`,
+        () =>
+          expect(
+            publicationBatches.slice(publicationBefore).map(sortedChanges),
+          ).toEqual(expectedBatches.map(sortedChanges)),
       )
-      if (expectedBatch.length > 0) {
-        oracleAssertion('existing comparison at 1012', () =>
-          expect(sortedChanges(publicationBatches.at(-1)!)).toEqual(
-            sortedChanges(expectedBatch),
-          ),
-        )
-      }
       oracleAssertion('existing comparison at 1016', () =>
         expect(sortedRows(visible)).toEqual(sortedRows(expectedPublished)),
       )
@@ -1487,19 +1411,23 @@ async function runOptimisticReplayScenario(
     await flushPromises()
     await flushPromises()
 
-    // A failed replay leaves the subscription at its last coherent snapshot.
-    const expected =
-      scenario.outcome === `resolve` ? replaySource : optimisticBaseline
-    const expectedBatch =
-      scenario.outcome === `resolve`
-        ? publicationDiff(optimisticBaseline, expected)
-        : []
+    // Truncate releases the synced baseline and replays the optimistic
+    // overlay. The held source write then publishes with overlay settlement.
+    const afterTruncate = applyOptimisticOperation(new Map(), scenario)
+    const expected = replaySource
+    const expectedBatches = [
+      [
+        ...publicationDiff(optimisticBaseline, new Map()),
+        ...publicationDiff(new Map(), afterTruncate),
+      ],
+      publicationDiff(afterTruncate, expected),
+    ].filter((batch) => batch.length > 0)
     oracleAssertion('existing comparison at 1486', () =>
       expect(sortedRows(visible)).toEqual(sortedRows(expected)),
     )
     oracleAssertion('existing comparison at 1487', () =>
       expect(batches.map(sortedChanges)).toEqual(
-        expectedBatch.length > 0 ? [sortedChanges(expectedBatch)] : [],
+        expectedBatches.map(sortedChanges),
       ),
     )
     oracleAssertion('existing comparison at 1490', () =>
@@ -1523,33 +1451,40 @@ const { multiplier } = readOracleRunConfig()
 const generatedRuns = 30 * multiplier
 
 /**
- * The filtered-replay model. Replay replaces every source row that the callback
- * mirror does not show, as one insert batch, and the next ordered row is the
- * first value of at least 1 that replay did not select privately.
+ * A truncate deletes the selected baseline. During source callback reentry,
+ * a filtered snapshot selects its matching rows, the ordered snapshot selects
+ * the first remaining ordered row, and the source batch supplies other keys.
+ * Each key is delivered once; load settlement adds no row transaction.
  */
 function predictFilteredReplay(
   rows: ReadonlyArray<{ id: string; value: number }>,
   initialPublicRows: ReadonlyMap<string, { id: string; value: number }>,
-  privatelySelected: ReadonlySet<string>,
+  selected: ReadonlySet<string>,
 ): {
   nextOrdered: { id: string; value: number } | undefined
-  replacement: Array<string>
+  batches: Array<Array<string>>
 } {
   const nextOrdered = rows
     .filter(({ value }) => value >= 1)
     .sort((left, right) => left.value - right.value)
-    .find(({ id }) => !privatelySelected.has(id))
-  const replacement = rows
-    .filter(({ id }) => !initialPublicRows.has(id))
-    .map(({ id }) => `insert:${id}`)
-  return { nextOrdered, replacement }
+    .find(({ id }) => !selected.has(id))
+  const selectedAfterReentry = new Set([
+    ...selected,
+    ...(nextOrdered ? [nextOrdered.id] : []),
+  ])
+  return {
+    nextOrdered,
+    batches: [
+      [...initialPublicRows.keys()].map((id) => `delete:${id}`),
+      rows.filter(({ id }) => selected.has(id)).map(({ id }) => `insert:${id}`),
+      nextOrdered ? [`insert:${nextOrdered.id}`] : [],
+      rows
+        .filter(({ id }) => !selectedAfterReentry.has(id))
+        .map(({ id }) => `insert:${id}`),
+    ].filter((batch) => batch.length > 0),
+  }
 }
 
-// A snapshot chosen while a direct truncate replay is pending enters the
-// private replacement, not the callback mirror. Its key still excludes that
-// row from the next ordered local selection. An earlier subscriber's callback
-// is a legal reentry cut: it can read the source replacement before this
-// subscriber receives the same source transaction.
 async function runFilteredSnapshotReentry(): Promise<void> {
   type Row = { id: string; value: number }
   const rows: Array<Row> = [
@@ -1557,15 +1492,17 @@ async function runFilteredSnapshotReentry(): Promise<void> {
     { id: `two`, value: 2 },
     { id: `three`, value: 3 },
   ]
-  // The model separates a callback-visible row from rows selected locally
-  // during replay. Neither all source rows nor the callback mirror determines
-  // the next choice; only the filtered snapshot selected `one` here.
-  const privatelySelected = new Set(
+  // The filtered snapshot explicitly selects the first ordered key during
+  // reentry, before the source transaction reaches this subscriber.
+  const selectedDuringReentry = new Set(
     rows.filter(({ id }) => id === `one`).map(({ id }) => id),
   )
   const initialPublicRows = new Map<string, Row>([[`one`, rows[0]!]])
-  const { nextOrdered, replacement: expectedReplacement } =
-    predictFilteredReplay(rows, initialPublicRows, privatelySelected)
+  const { nextOrdered, batches: expectedBatches } = predictFilteredReplay(
+    rows,
+    initialPublicRows,
+    selectedDuringReentry,
+  )
   const publicRows = new Map<string, Row>()
 
   let begin!: () => void
@@ -1676,14 +1613,14 @@ async function runFilteredSnapshotReentry(): Promise<void> {
       expect(reentered).toBe(true),
     )
     oracleAssertion('existing comparison at 1722', () =>
-      expect(batches).toEqual([]),
+      expect(batches).toEqual(expectedBatches),
     )
     oracleAssertion('existing comparison at 1723', () =>
       expect(loadOptions.at(-1)).toMatchObject({ offset: 0 }),
     )
     oracleAssertion('existing comparison at 1724', () =>
       expect(loadOptions.at(-1)?.limit).toBeGreaterThanOrEqual(
-        1 + privatelySelected.size + Number(nextOrdered !== undefined),
+        1 + selectedDuringReentry.size + Number(nextOrdered !== undefined),
       ),
     )
     oracleAssertion('existing comparison at 1727', () =>
@@ -1692,9 +1629,7 @@ async function runFilteredSnapshotReentry(): Promise<void> {
     heldReplay.resolve()
     await flushPromises()
     oracleAssertion('existing comparison at 1730', () =>
-      expect(batches.map((batch) => [...batch].sort())).toEqual([
-        expectedReplacement.sort(),
-      ]),
+      expect(batches).toEqual(expectedBatches),
     )
     oracleAssertion('existing comparison at 1733', () =>
       expect(invalidChanges).toEqual([]),
@@ -1713,21 +1648,18 @@ async function runFilteredSnapshotReentry(): Promise<void> {
 }
 
 describe(`CollectionSubscription replay oracle`, () => {
-  // A snapshot chosen while a direct truncate replay is pending enters the
-  // private replacement, not the callback mirror. Its key still excludes that
-  // row from the next ordered local selection. An earlier subscriber's callback
-  // is a legal reentry cut: it can read the source replacement before this
-  // subscriber receives the same source transaction.
+  // An earlier subscriber may request snapshots during the source callback,
+  // before the target subscription receives that same transaction.
   oracleProperty({
     id: `subscription-replay.filtered-reentry`,
     law: {
-      statement: `A snapshot selected privately during a pending replay excludes its key from the next ordered local selection, and the replay then publishes the filtered-replay model's replacement batch.`,
+      statement: `A filtered snapshot selected during callback reentry excludes its key from the next ordered snapshot, and the raw subscriber receives each matching row once.`,
       authority: `Collection subscribeChanges contract; the replay laws stated above and the filtered-replay model.`,
       limits: `The one callback-reentry history with three static rows and one held replay request.`,
     },
     owns: [`src/collection/subscription.ts`],
     histories: [
-      `continues after a privately selected filtered snapshot during callback reentry`,
+      `continues after a filtered snapshot selected during callback reentry`,
     ] as const,
     label: (name) => name,
     resolve: (history) => ({ history }),
@@ -1742,29 +1674,40 @@ describe(`CollectionSubscription replay oracle`, () => {
     check: forwardAssertionJudgment,
   })
 
-  // The fixed campaign's histories reach a replacement that changes a row
-  // only by a zero's sign, where a diff without signed zeros publishes
-  // nothing.
-  it(`reaches a zero-sign replacement in the fixed campaign`, async () => {
+  // A truncate starts an empty row prefix, so a prior zero sign can only
+  // affect a same-key update within an applied prefix. Cross both signs
+  // after the same generated replay histories while preserving their cuts.
+  it(`publishes signed-zero source updates after generated replays`, async () => {
     oracleRoute(`fixed seed`)
     zeroSignReplacements = 0
-    for (const scenario of fc.sample(
+    const histories = fc.sample(
       replayScenarioArbitrary,
       oracleFixedSeed(1756, { numRuns: generatedRuns }),
-    )) {
-      await runReplayScenario(scenario)
+    )
+    for (const [index, scenario] of histories.entries()) {
+      const [id] = scenario.demandIds
+      if (id === undefined) throw new Error(`Missing generated demand`)
+      const from = index % 2 === 0 ? 0 : -0
+      await runReplayScenario({
+        ...scenario,
+        afterSettlement: [
+          ...scenario.afterSettlement,
+          { type: `put`, row: { id, value: from } },
+          { type: `put`, row: { id, value: -from } },
+        ],
+      })
     }
-    oracleAssertion('existing comparison at 2105', () =>
-      expect(zeroSignReplacements).toBeGreaterThan(0),
+    oracleAssertion(`each generated replay reaches a signed-zero update`, () =>
+      expect(zeroSignReplacements).toBeGreaterThanOrEqual(histories.length),
     )
   })
 })
 
 // The existing independent helper retains its model and comparison checkpoints.
 oracleProperty({
-  id: `subscription-replay.completion`,
+  id: replayCompletionProperty,
   law: {
-    statement: `Replay publication is atomic and obsolete work cannot publish.`,
+    statement: `Raw subscriptions publish applied source transactions and obsolete demand work cannot publish.`,
     authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
     limits: `The existing bounded scenario grammar and its public-row, error, readiness, and event checkpoints; no additional histories are claimed.`,
   },
@@ -1775,17 +1718,35 @@ oracleProperty({
     arbitrary: replayScenarioArbitrary,
     runs: 30,
     fixedSeeds: [1756],
+    measured: replayPublicationStates,
   },
   resolve: (history) => ({ history }),
   model: recordedAssertionJudgment,
-  driver: (plan, observe) =>
-    recordAssertionJudgment(
-      `Replay publication is atomic and obsolete work cannot publish.`,
+  driver: (plan, observe) => {
+    const states = new Set<ReplayPublicationState>()
+    return recordAssertionJudgment(
+      `Raw subscriptions publish applied source transactions and obsolete demand work cannot publish.`,
       plan,
       observe,
-      () => runReplayScenario(plan.history),
-    ),
+      async () => {
+        await runReplayScenario(plan.history, (state) => {
+          if (states.has(state)) return
+          states.add(state)
+          observe(state, true)
+          if (countingReplayPublication)
+            replayPublicationCounts.set(
+              state,
+              (replayPublicationCounts.get(state) ?? 0) + 1,
+            )
+        })
+      },
+    )
+  },
   check: forwardAssertionJudgment,
+  reached: (_plan, observations) =>
+    observations
+      .filter(({ value }) => value === true)
+      .map(({ checkpoint }) => checkpoint),
 })
 
 // Named regressions that the replay scenario grammar cannot take back: its
@@ -1796,7 +1757,29 @@ const replayFixedScenarios: ReadonlyArray<{
   history: ReplayScenario
 }> = [
   {
-    name: `keeps private row tracking through consecutive failed replays`,
+    name: `applies a truncate and a partial write during a held replay, then preserves a signed-zero update`,
+    history: {
+      initialRows: [{ id: `one`, value: 1 }],
+      demandIds: [`one`],
+      attempts: [
+        {
+          loads: [
+            {
+              demandId: `one`,
+              rows: [{ id: `one`, value: 0 }],
+              writeBeforeSettlement: true,
+              outcome: `reject`,
+            },
+          ],
+        },
+      ],
+      settlementOrder: [0],
+      settlementPhases: [0],
+      afterSettlement: [{ type: `put`, row: { id: `one`, value: -0 } }],
+    },
+  },
+  {
+    name: `publishes accepted source transactions through consecutive failed replays`,
     history: {
       initialRows: [
         { id: `one`, value: -2 },
@@ -1886,7 +1869,7 @@ const replayFixedScenarios: ReadonlyArray<{
     },
   },
   {
-    name: `keeps a same-key source replacement private after a failed replay`,
+    name: `publishes a same-key source replacement after a failed replay`,
     history: {
       initialRows: [{ id: `one`, value: 1 }],
       demandIds: [`one`],
@@ -2115,7 +2098,7 @@ const replayFixedScenarios: ReadonlyArray<{
 oracleProperty({
   id: `subscription-replay.completion-fixed`,
   law: {
-    statement: `Replay publication is atomic and obsolete work cannot publish.`,
+    statement: `Raw subscriptions publish applied source transactions and obsolete demand work cannot publish.`,
     authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
     limits: `Named regressions that the generated scenario grammar cannot take back; each is replayed through the same driver and comparison.`,
   },
@@ -2126,7 +2109,7 @@ oracleProperty({
   model: recordedAssertionJudgment,
   driver: (plan, observe) =>
     recordAssertionJudgment(
-      `Replay publication is atomic and obsolete work cannot publish.`,
+      `Raw subscriptions publish applied source transactions and obsolete demand work cannot publish.`,
       plan,
       observe,
       () => runReplayScenario(plan.history),
@@ -2138,7 +2121,7 @@ oracleProperty({
 oracleProperty({
   id: `subscription-replay.sequential`,
   law: {
-    statement: `Synchronous, asynchronous, and partially failed replays preserve the last complete snapshot.`,
+    statement: `A load failure preserves applied raw source writes and reports the original error.`,
     authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
     limits: `The existing bounded scenario grammar and its public-row, error, readiness, and event checkpoints; no additional histories are claimed.`,
   },
@@ -2149,7 +2132,7 @@ oracleProperty({
     fixedSeeds: [1761],
     fixed: [
       {
-        name: `does not republish an identical snapshot after a synchronous replay failure`,
+        name: `publishes a new transaction restoring a row after a synchronous replay failure`,
         history: {
           initialRows: [{ id: `one`, value: 0 }],
           loads: [
@@ -2164,7 +2147,7 @@ oracleProperty({
   model: recordedAssertionJudgment,
   driver: (plan, observe) =>
     recordAssertionJudgment(
-      `Synchronous, asynchronous, and partially failed replays preserve the last complete snapshot.`,
+      `A load failure preserves applied raw source writes and reports the original error.`,
       plan,
       observe,
       () => runSequentialReplayScenario(plan.history),

@@ -44,12 +44,6 @@ export const oracleLintSettings = {
  */
 export const registrationExceptions = [
   {
-    file: `packages/browser-db-sqlite-persistence/tests/multi-tab-electric-oracle.test.ts`,
-    reports: 2,
-    retiredBy: `multi-tab driver extraction`,
-    why: `The it.fails known-defect witnesses for #2267 and #2209 share the 520-line runGeneratedHistory driver, which closes over describe state; they move to an ordinary known-defects file once the driver is extracted.`,
-  },
-  {
     file: `packages/db/tests/collection-state-retention-oracle.property.test.ts`,
     reports: 3,
     retiredBy: `F33`,

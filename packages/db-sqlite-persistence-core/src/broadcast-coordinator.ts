@@ -32,7 +32,6 @@ import type {
   PersistedRowMetadataMutation,
   PersistedStorageTarget,
   PersistedTx,
-  PersistenceAdapter,
   ProtocolEnvelope,
   PullSinceResponse,
   ReconcileCommittedTxResponse,
@@ -134,29 +133,14 @@ type CollectionState = {
 // Adapter capabilities used by coordinator-side operations. Resume snapshots
 // belong to the persisted sync wrapper, not the elected writer transport.
 type CoordinatorAdapter = Pick<
-  PersistenceAdapter,
+  HydrationPersistenceAdapter,
   | `loadSubset`
   | `applyCommittedTx`
   | `reconcileCommittedTx`
   | `ensureIndex`
   | `runInRegularScope`
+  | `pullSince`
 > & {
-  pullSince?: (
-    target: PersistedStorageTarget,
-    fromRowVersion: number,
-    ctx?: { cacheGenerationClaimId?: string },
-  ) => Promise<
-    | {
-        latestRowVersion: number
-        requiresFullReload: true
-      }
-    | {
-        latestRowVersion: number
-        requiresFullReload: false
-        changedKeys: Array<string | number>
-        deletedKeys: Array<string | number>
-      }
-  >
   getStreamPosition?: (
     target: PersistedStorageTarget,
     ctx?: { cacheGenerationClaimId?: string },
@@ -2585,6 +2569,7 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
       requiresFullReload: false,
       changedKeys: result.changedKeys,
       deletedKeys: result.deletedKeys,
+      ...(result.deltas === undefined ? {} : { deltas: result.deltas }),
     }
   }
 

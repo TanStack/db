@@ -17,6 +17,7 @@ const config = defineConfig({
       // oracleProperty, so the typecheck collector finds no suite in them.
       // Vitest still type-checks them through the project's tsc run.
       exclude: [
+        `tests/collection-public-snapshot-persisted-oracle.test.ts`,
         `**/node_modules/**`,
         `tests/persisted-options.test.ts`,
         `tests/reserved-commit-sqlite-adapter-oracle.test.ts`,

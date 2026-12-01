@@ -1,0 +1,80 @@
+{
+  "seed": 20261030,
+  "provisional": false,
+  "nondeterministic": [],
+  "beforeKills": 7,
+  "afterKills": 8,
+  "rows": [
+    {
+      "key": "src/collection/subscription.ts#CollectionSubscription.handleTruncate:value-undefined:const demandsToReload = this . replaysDemand ( ) ? [ ... this . subsetDemands ] : [ ]",
+      "before": "killed",
+      "after": "killed",
+      "laws": [
+        "(unnamed)",
+        "subscription-lifecycle.parked-reload-demand"
+      ]
+    },
+    {
+      "key": "src/collection/subscription.ts#CollectionSubscription.startTruncateReplayDemand:if-true:if ( parked && replayState . pending . delete ( parked ) ) parked . attempt . pendingCount --",
+      "before": "killed",
+      "after": "killed",
+      "laws": [
+        "(unnamed)",
+        "subscription-lifecycle.cleaned-restart-demand"
+      ]
+    },
+    {
+      "key": "src/collection/subscription.ts#CollectionSubscription.settleTruncateReplay:if-true:if ( this . truncateReplayState !== replayState ) return",
+      "before": "killed",
+      "after": "killed",
+      "laws": [
+        "(unnamed)",
+        "subscription-lifecycle.parked-reload-demand"
+      ]
+    },
+    {
+      "key": "src/collection/subscription.ts#CollectionSubscription.trackTruncateReplayParticipant:delete-call:replayState . pending . add ( pending )",
+      "before": "killed",
+      "after": "killed",
+      "laws": [
+        "a detached restart caller follows its current replay's fulfillment"
+      ]
+    },
+    {
+      "key": "src/collection/subscription.ts#CollectionSubscription.removeTruncateReplayParticipant:if-true:if ( ! replayState ) return",
+      "before": "survived",
+      "after": "killed",
+      "laws": [
+        "(unnamed)",
+        "demand retirement ends its replay readiness hold"
+      ]
+    },
+    {
+      "key": "src/collection/subscription.ts#CollectionSubscription.checkTruncateReplayComplete:if-true:if ( this . truncateReplayState !== replayState ) return",
+      "before": "killed",
+      "after": "killed",
+      "laws": [
+        "(unnamed)",
+        "subscription-lifecycle.cleaned-restart-demand"
+      ]
+    },
+    {
+      "key": "src/collection/subscription.ts#CollectionSubscription.abandonTruncateReplay:if-true:if ( this . truncateReplayState !== replayState ) return",
+      "before": "killed",
+      "after": "killed",
+      "laws": [
+        "(unnamed)",
+        "subscription-lifecycle.history-cases"
+      ]
+    },
+    {
+      "key": "src/collection/subscription.ts#CollectionSubscription.flushTruncateReplay:if-true:if ( this . truncateReplayState !== replayState ) return",
+      "before": "killed",
+      "after": "killed",
+      "laws": [
+        "(unnamed)",
+        "subscription-lifecycle.cleaned-restart-demand"
+      ]
+    }
+  ]
+}

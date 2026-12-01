@@ -1318,7 +1318,7 @@ describe(`createLiveQueryObserver`, () => {
     }
   })
 
-  it(`does not expose a truncate while its subscription is buffering a refetch`, async () => {
+  it(`observes a raw Collection truncate while its refetch is pending`, async () => {
     const { collection, syncOps, resolveLoad, loadCount } =
       makeControlledTruncateSource()
     await collection.stateWhenReady()
@@ -1335,8 +1335,9 @@ describe(`createLiveQueryObserver`, () => {
     syncOps.commit()
     await vi.waitFor(() => expect(loadCount()).toBe(2))
 
-    expect(observer.getSnapshot()).toBe(before)
-    expect(observer.getSnapshot().data).toHaveLength(1)
+    expect(observer.getSnapshot()).not.toBe(before)
+    expect(observer.getSnapshot().data).toEqual([])
+    expect(before.data).toHaveLength(1)
     observer.dispose()
   })
 })

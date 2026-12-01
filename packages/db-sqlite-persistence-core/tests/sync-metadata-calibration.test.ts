@@ -198,7 +198,11 @@ it.each(recoveryPhases)(
       runRecoverySchedule(
         { phase, interruption: `seed`, bare: false, value: 7 },
         async () => {
-          const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar)
+          const driver = await createSQLiteDriver(
+            persistedPeerOnDemandGrammar,
+            undefined,
+            0,
+          )
           const hold = driver.holdRecovery
           let holding = false
           driver.holdRecovery = (selected) => {
@@ -242,7 +246,11 @@ it.each(recoveryPhases)(
       runRecoverySchedule(
         { phase, interruption: `cleanup`, bare: true, value: 7 },
         async () => {
-          const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar)
+          const driver = await createSQLiteDriver(
+            persistedPeerOnDemandGrammar,
+            undefined,
+            0,
+          )
           const stop = driver.stopSource
           const observe = driver.observe
           let ended = false

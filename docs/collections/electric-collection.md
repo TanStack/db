@@ -434,12 +434,28 @@ rather than when its durable-cache notification arrives. Outside scoped
 recovery, coordinator invalidation retains its normal behavior.
 
 An eager or progressive resume cannot apply a partial update to an unknown row.
-The adapter rejects that batch, stops the stream, and records a reset so the
-next sync starts from a full snapshot. Before the Collection is ready, this
-fails the first load (`status: 'error'`); after it, the rows stay and the
-source node shows an `error` in `collection.health` and in each live query's
-`health` tree. This does not silently retry the failed stream;
-`collection.reload()` refetches.
+An eager Collection over shared SQLite can skip a complete, untagged callback
+when the applied peer journal covers that exact source position and proves
+that the peer deleted the row. The shared resume position stays at the peer's
+checkpoint. Later changes from the same stream can still advance it.
+
+With Browser coordination and automatic eager startup, tabs can share a
+certified SQLite position for the same shape. An overlapping delivery can
+refer to a row that an earlier source position still held. Valid untagged
+overlap preserves the established rows and applies new source writes without
+an application reload.
+
+This overlap admission uses HTTP-only streams. An SSE-enabled Electric SDK
+subscription can switch transports within one subscription. Its callback
+does not identify the request that supplied a delivery, so these subscriptions
+keep their existing publication behavior through fallback.
+
+A partial update to an unknown row at the established source position
+rejects the batch. The adapter stops the stream and records a reset so the
+next sync starts from a full snapshot. Before Collection readiness this
+fails the first load (`status: 'error'`). After readiness the rows stay and
+the source node shows an `error` in `collection.health` and in each live
+query's `health` tree. `collection.reload()` refetches after that failure.
 
 While the Electric stream retries a failed request, the Collection stays
 `loading` before its first up-to-date. After it, a short outage leaves the

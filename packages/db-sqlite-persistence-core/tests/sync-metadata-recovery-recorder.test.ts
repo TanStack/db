@@ -36,6 +36,21 @@ it(`rejects a completed task that never read storage`, async () => {
   expect(() => recorder.take()).toThrow(`was not applied`)
 })
 
+it(`credits a delivered journal to its own recovery after application`, async () => {
+  const recorder = createRecoveryRecorder()
+  const journal = input()
+  recorder.delivered(journal, true)
+  await recorder.hydrate(() => Promise.resolve())
+  expect(recorder.take()).toEqual([journal])
+
+  recorder.delivered(input(), true)
+  recorder.delivered(input())
+  await expect(recorder.hydrate(() => Promise.resolve())).rejects.toThrow(
+    `no storage observation`,
+  )
+  expect(() => recorder.take()).toThrow(`was not applied`)
+})
+
 it(`preserves failed and later responses instead of crediting an unrelated task`, async () => {
   const recorder = createRecoveryRecorder()
   recorder.delivered(input())

@@ -10,6 +10,8 @@ export const SYNC_PERSISTENCE_PROTOCOL =
   `@tanstack/db/sync-persistence` as const
 /** @internal See {@link SYNC_PERSISTENCE_PROTOCOL}. */
 export const SYNC_PERSISTENCE_VERSION = 1 as const
+/** @internal The writer rejected a source transaction before applying any changes. */
+export const SYNC_SOURCE_POSITION_CHANGED = `SYNC_SOURCE_POSITION_CHANGED`
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === `object` && value !== null
@@ -106,6 +108,19 @@ export function validateSyncPersistenceCapability<
       `resumeSnapshot.getSourceProgressCompatible`,
     )
   }
+  if (resumeSnapshot.hasAppliedSourcePrefix !== undefined) {
+    requireFunction(
+      resumeSnapshot,
+      `hasAppliedSourcePrefix`,
+      `resumeSnapshot.hasAppliedSourcePrefix`,
+    )
+  }
+  if (resumeSnapshot.readSourceProgress !== undefined)
+    requireFunction(
+      resumeSnapshot,
+      `readSourceProgress`,
+      `resumeSnapshot.readSourceProgress`,
+    )
 
   return value as SyncPersistenceCapabilityV1<TKey>
 }

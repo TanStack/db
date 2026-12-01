@@ -364,7 +364,7 @@ export type LoadSubsetOptions = {
    * is cooperative: async adapters should stop before installing more
    * request-scoped rows. If an in-flight baseline cannot be canceled, the
    * returned load promise must settle after those writes become visible so
-   * core can keep overlapping replay private until then.
+   * consumers can keep overlapping replay results private until then.
    */
   signal?: AbortSignal
   /**
@@ -377,6 +377,9 @@ export type LoadSubsetOptions = {
    */
   subscription?: Subscription
 }
+
+/** @internal Replacement acquisitions for demands retained across a truncate. */
+export const loadSubsetsAfterTruncate = new WeakSet<LoadSubsetOptions>()
 
 /** @internal Result returned by the collection's normalized subset boundary. */
 export type LoadSubsetRequestResult = true | Promise<void>
@@ -599,6 +602,15 @@ export type SyncPersistenceScannedRow<
 /**
  * @internal Unstable cross-package protocol for persistence-aware adapters.
  */
+export type SyncPersistenceSourcePrefix<
+  TKey extends string | number = string | number,
+> = {
+  metadataKey: string
+  from: string
+  through: string
+  missingKeys: ReadonlyArray<TKey>
+}
+
 export type SyncPersistenceCapabilityV1<
   TKey extends string | number = string | number,
 > = {
@@ -651,9 +663,26 @@ export type SyncPersistenceCapabilityV1<
     readonly expectSourceProgress?: (progress: {
       key: string
       previous: string | undefined
+      guard?: boolean
     }) => void
+    /** Read the current shared source position independently of peer notices. */
+    readonly readSourceProgress?: (
+      key: string,
+      restore?: boolean,
+    ) => Promise<{
+      token: string | undefined
+      compatible: boolean
+    }>
     /** Source progress evidence from the atomic persisted resume snapshot. */
     readonly getSourceProgressCompatible?: () => boolean | undefined
+    /**
+     * Check durable history at one read boundary. The source callback ending
+     * at `through` was applied, and every missing key was deleted by that
+     * callback or by a later transaction in the same certified source prefix.
+     */
+    readonly hasAppliedSourcePrefix?: (
+      prefix: SyncPersistenceSourcePrefix<TKey>,
+    ) => Promise<boolean>
   }
 }
 

@@ -25,8 +25,21 @@ import {
   syncLifecycleHistory,
   syncLifecycleHistoryArbitrary,
 } from './collection-subscription-lifecycle-grammar-oracle.js'
-import { flushPromises, withOracleCleanup } from './utils.js'
-import { oracleProperty } from './oracle-property.js'
+import {
+  captureMicrotaskErrors,
+  flushPromises,
+  withOracleCleanup,
+} from './utils.js'
+import {
+  checkLoaderQuiescence,
+  driveLoaderQuiescence,
+  expectedLoaderQuiescence,
+  loaderQuiescenceCalibrations,
+  loaderQuiescenceHistories,
+  loaderQuiescenceLaw,
+  reachedLoaderQuiescence,
+} from './collection-subscription-loader-quiescence-oracle.js'
+import { oracleProperty, pass, violation } from './oracle-property.js'
 import { subscriptionComparison } from './collection-subscription-property-registration.js'
 import {
   forwardAssertionJudgment,
@@ -41,6 +54,9 @@ import {
   oracleReplayRequested,
   readOracleRunConfig,
 } from './oracle-config.js'
+import type { CollectionSubscription } from '../src/collection/subscription.js'
+import type { Observation } from './oracle-property.js'
+import type { LoaderQuiescenceHistory } from './collection-subscription-loader-quiescence-oracle.js'
 import type { LoadSubsetOptions, SyncConfig } from '../src/types.js'
 import type {
   DemandName,
@@ -373,12 +389,17 @@ describe(`demand parked behind a failed first load across a reload`, () => {
  * owner's predicate, and a `replace` as `replaceSnapshots()`, the internal
  * call a lazy join's fragmented-churn replacement makes. The comparison runs
  * after the whole change, the checkpoint at which the model judged the
- * replay: a replay judged between the releases publishes early, so a later
- * snapshot request publishes where the model keeps it private, and a waiting
- * caller settles differently.
+ * replay. A waiting caller follows that verdict. A raw snapshot request
+ * selects applied source rows regardless of the verdict, under the October 30
+ * raw Collection decision.
  *
  * Row contents and real-provider behavior are outside this controlled adapter
  * driver. The publication oracle checks row contents separately.
+ *
+ * A released owner stops holding readiness at the return of the demand
+ * change (ARCHITECTURE, "Replay participants and failure"). The focused
+ * release-return histories compare public subscription status before draining
+ * Promise callbacks. A settled peer still owns its demand at that cut.
  */
 
 type RuntimeAttempt = {
@@ -497,10 +518,410 @@ function updateCallerOutcomes(
 }
 
 const replacementPendingReachLabel = `replacement-load-replaces-pending-attempt`
+const releaseReturnReachLabel = `release returns after the last pending replay demand retires with a fulfilled peer`
+
+const callbackReleaseReachLabel = `a pending replay demand releases through its public error boundary`
+const callbackFailureReachLabel = `a retained replay rejection reports without an uncaught callback error`
+
+/**
+ * A demand admitted before a restart returns its loader owns a publication
+ * wait, even if a snapshot already opened the replacement replay. The
+ * architecture's "Cleanup, restart, and detached waiters" contract requires
+ * that caller to fulfill when the current replay's acquisitions fulfill.
+ * An unfulfilled peer still holds both that caller and subscription readiness.
+ *
+ * This callback cut is absent from command histories that drain between steps.
+ * The grammar varies the retained demand, fulfillment order, and whether the
+ * new caller supplies a live abort signal. Separate constructions force each
+ * fulfillment order. In particular, the new demand's fulfilled acquisition
+ * cannot settle its caller while the retained peer remains held. The peer's
+ * controlled provider promise witnesses that unfinished work, independently
+ * of production's replay storage. The grammar never aborts or rejects a load;
+ * those outcomes belong to the general lifecycle histories above. Supplying a
+ * previously aborted signal would remove the live-caller premise and is not
+ * part of this successful-restart grammar.
+ */
+type RestartCallbackDemandHistory = {
+  retained: `a` | `b`
+  first: `retained` | `new`
+  withSignal: boolean
+}
+type RestartCallbackDemandObservation = {
+  caller?: string
+  subscriptionStatus: string
+  collectionStatus: string
+}
+const restartCallbackDemandState = `a new demand is admitted before the restart loader returns and both current acquisitions start`
+const restartCallbackDemandOrderStates = {
+  retained: `the retained acquisition fulfills while the new acquisition remains pending`,
+  new: `the new acquisition fulfills while the retained acquisition remains pending`,
+} as const
+const restartCallbackDemandLaw = `a detached restart caller follows its current replay's fulfillment`
+const restartCallbackDemandHistory: fc.Arbitrary<RestartCallbackDemandHistory> =
+  fc.record({
+    retained: fc.constantFrom(`a` as const, `b` as const),
+    first: fc.constantFrom(`retained` as const, `new` as const),
+    withSignal: fc.boolean(),
+  })
+
+/**
+ * Reuse the lifecycle model and the public-caller judgment, rather than model
+ * production's participant storage. For this projection, admission while the
+ * replacement callback has no loader is the model's detached-demand request.
+ * We place that request before `restart` in the model. Both orders retain the
+ * old demand, give the new caller one pending publication wait, and then start
+ * those two acquisitions in the same replay. We compare only after the callback
+ * returns; the snapshot carries no rows and starts no physical acquisition at
+ * its callback cut. This abstraction makes no claim about intermediate adapter
+ * call order, replay generations, or raw row publication.
+ */
+function expectedRestartCallbackDemand(history: RestartCallbackDemandHistory) {
+  const model = createLifecycleModel()
+  const fresh = history.retained === `a` ? `b` : `a`
+  const callers: Array<ExpectedCaller> = []
+  const failed = new Map<number, unknown>()
+  const step = (command: LifecycleCommand) => {
+    const effect = reduceLifecycle(model, command)
+    updateCallerOutcomes(callers, model, command, failed)
+    return effect
+  }
+  const observation = (): RestartCallbackDemandObservation => ({
+    ...(callers[0] ? { caller: callers[0].outcome.status } : {}),
+    subscriptionStatus: model.status,
+    collectionStatus: model.collectionStatus,
+  })
+  step({ type: `request`, demand: history.retained })
+  step(settle(history.retained, `current`, `oldest`, `resolve`))
+  const expected = [{ checkpoint: `before cleanup`, value: observation() }]
+  step({ type: `cleanup` })
+  const effect = step({ type: `request`, demand: fresh })
+  if (effect.ownerId === undefined)
+    throw new Error(`The model must admit the detached logical owner`)
+  callers.push({
+    ownerId: effect.ownerId,
+    attemptId: `unacquired`,
+    outcome: { status: `pending` },
+  })
+  step({ type: `restart` })
+  expected.push({
+    checkpoint: `current acquisitions pending`,
+    value: observation(),
+  })
+  const order: Array<`a` | `b`> =
+    history.first === `retained`
+      ? [history.retained, fresh]
+      : [fresh, history.retained]
+  for (const [index, demand] of order.entries()) {
+    step(settle(demand, `current`, `oldest`, `resolve`))
+    expected.push({
+      checkpoint:
+        index === 0
+          ? `first current acquisition fulfilled`
+          : `all current acquisitions fulfilled`,
+      value: observation(),
+    })
+  }
+  return expected
+}
+
+/**
+ * The real Collection retains one direct subscription across cleanup. Its next
+ * sync callback commits a snapshot and requests the other demand before it
+ * returns a loader. Source commit receipts apply before each controlled load
+ * can fulfill. The cuts await those authored acquisition promises, never the
+ * potentially broken public caller. A finite wrong caller/status observation
+ * therefore reaches the check without relying on the runner's timeout.
+ */
+async function driveRestartCallbackDemand(
+  history: RestartCallbackDemandHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  const fresh = history.retained === `a` ? `b` : `a`
+  const where = {
+    a: new Func(`eq`, [new PropRef([`id`]), new Value(`a`)]),
+    b: new Func(`eq`, [new PropRef([`id`]), new Value(`b`)]),
+  }
+  const current = new Map<
+    `a` | `b`,
+    {
+      deferred: ReturnType<typeof createDeferred<void>>
+      applied: Promise<void>
+    }
+  >()
+  const controller = new AbortController()
+  let syncRuns = 0
+  let caller: `pending` | `fulfilled` | `rejected` = `pending`
+  let callerCallbacks = 0
+  let admittedBeforeLoaderReturn = false
+  const collection = createCollection<{ id: string; v: number }, string>({
+    getKey: (row) => row.id,
+    syncMode: `on-demand`,
+    sync: {
+      sync: (operations) => {
+        const syncRun = syncRuns++
+        if (syncRun > 0) {
+          operations.begin({ snapshot: true })
+          operations.commit()
+          subscription.requestSnapshot({
+            where: where[fresh],
+            ...(history.withSignal ? { signal: controller.signal } : {}),
+            onLoadSubsetResult: (returned) => {
+              callerCallbacks++
+              admittedBeforeLoaderReturn =
+                returned instanceof Promise && current.size === 0
+              void Promise.resolve(returned).then(
+                () => {
+                  caller = `fulfilled`
+                },
+                () => {
+                  caller = `rejected`
+                },
+              )
+            },
+          })
+        }
+        operations.markReady()
+        return {
+          loadSubset: (options) => {
+            const demand = options.where === where.a ? `a` : `b`
+            operations.begin()
+            operations.write({
+              type: collection.base.has(demand) ? `update` : `insert`,
+              value: { id: demand, v: syncRun + 1 },
+            })
+            const receipt = operations.commit()
+            if (syncRun === 0) return receipt
+            if (current.has(demand))
+              throw new Error(`Duplicate current acquisition for ${demand}`)
+            const deferred = createDeferred<void>()
+            const applied = Promise.resolve(receipt).then(
+              () => deferred.promise,
+            )
+            current.set(demand, { deferred, applied })
+            return applied
+          },
+        }
+      },
+    },
+  })
+  const subscription: CollectionSubscription = collection.subscribeChanges(
+    () => {},
+    {
+      includeInitialState: false,
+    },
+  )
+  const capture = (checkpoint: string, includeCaller = true) => {
+    const value: RestartCallbackDemandObservation = {
+      ...(includeCaller ? { caller } : {}),
+      subscriptionStatus: subscription.status,
+      collectionStatus: collection.status,
+    }
+    observe(checkpoint, value)
+  }
+  await withOracleCleanup(async () => {
+    subscription.requestSnapshot({ where: where[history.retained] })
+    await flushPromises()
+    capture(`before cleanup`, false)
+    await collection.cleanup()
+    collection.startSyncImmediate()
+    await flushPromises()
+    // An actual callback admission and both real acquisitions witness this
+    // receiving path. The law check separately rejects a missing state on
+    // every generated history, as well as in the constructed campaign unit.
+    if (
+      admittedBeforeLoaderReturn &&
+      callerCallbacks === 1 &&
+      current.has(history.retained) &&
+      current.has(fresh)
+    )
+      observe(restartCallbackDemandState, true)
+    capture(`current acquisitions pending`)
+    const order: Array<`a` | `b`> =
+      history.first === `retained`
+        ? [history.retained, fresh]
+        : [fresh, history.retained]
+    for (const [index, demand] of order.entries()) {
+      const acquisition = current.get(demand)
+      // An omitted actual acquisition is an observable missing-path result;
+      // do not hang setup waiting for work that never started.
+      if (acquisition) {
+        acquisition.deferred.resolve()
+        await acquisition.applied
+      }
+      await flushPromises()
+      if (
+        index === 0 &&
+        acquisition &&
+        !acquisition.deferred.isPending() &&
+        current.get(order[1]!)?.deferred.isPending()
+      )
+        observe(restartCallbackDemandOrderStates[history.first], true)
+      capture(
+        index === 0
+          ? `first current acquisition fulfilled`
+          : `all current acquisitions fulfilled`,
+      )
+    }
+  }, [
+    () => {
+      for (const acquisition of current.values()) acquisition.deferred.resolve()
+    },
+    () => subscription.unsubscribe(),
+    () => collection.cleanup(),
+  ])
+}
+
+oracleProperty({
+  id: `subscription-lifecycle.restart-callback-demand`,
+  law: {
+    statement: `A new demand admitted before a restart returns its loader waits for all current replay acquisitions, then its original caller fulfills and the subscription becomes ready.`,
+    authority: `ARCHITECTURE.md, Cleanup, restart, and detached waiters, and Replay participants and failure; the existing lifecycle model and updateCallerOutcomes public-caller judgment.`,
+    limits: `A direct on-demand subscription, one retained demand and one new demand, one cleanup/restart, an empty snapshot inside the replacement sync callback, and two successful current acquisitions. Rejection, cancellation, reload without a loading status transition, compiled graph publication, and provider behavior have separate scope.`,
+  },
+  owns: [`src/collection/subscription.ts`],
+  histories: {
+    arbitrary: restartCallbackDemandHistory,
+    runs: 8,
+    fixedSeeds: [20261130],
+    states: [
+      restartCallbackDemandState,
+      ...Object.values(restartCallbackDemandOrderStates),
+    ],
+    constructed: ([`retained`, `new`] as const).map((first) => ({
+      name: `fulfill ${first} demand before its peer`,
+      enters: [
+        restartCallbackDemandState,
+        restartCallbackDemandOrderStates[first],
+      ],
+      build: (history: RestartCallbackDemandHistory) => ({ ...history, first }),
+    })),
+    fixed: [
+      {
+        name: `a new caller joins the retained demand's restart replay`,
+        history: { retained: `a`, first: `retained`, withSignal: false },
+      },
+    ],
+  },
+  resolve: (history: RestartCallbackDemandHistory) => ({ history }),
+  model: ({ history }) => expectedRestartCallbackDemand(history),
+  driver: ({ history }, observe) =>
+    driveRestartCallbackDemand(history, observe),
+  check: ({ history }, observations, expected) => {
+    for (const state of [
+      restartCallbackDemandState,
+      restartCallbackDemandOrderStates[history.first],
+    ])
+      if (
+        !observations.some(
+          ({ checkpoint, value }) => checkpoint === state && value === true,
+        )
+      )
+        return violation(
+          `restart callback reach`,
+          `Missing state: ${state}`,
+          restartCallbackDemandLaw,
+        )
+    for (const { checkpoint, value } of expected) {
+      const actual = observations.filter(
+        (entry) => entry.checkpoint === checkpoint,
+      )
+      if (
+        actual.length !== 1 ||
+        JSON.stringify(actual[0]!.value) !== JSON.stringify(value)
+      )
+        return violation(
+          checkpoint,
+          `Expected ${JSON.stringify(value)}; observed ${JSON.stringify(actual.map((entry) => entry.value))}`,
+          restartCallbackDemandLaw,
+        )
+    }
+    return pass
+  },
+  reached: (_plan, observations) =>
+    observations
+      .filter(
+        ({ checkpoint, value }) =>
+          value === true &&
+          (checkpoint === restartCallbackDemandState ||
+            Object.values(restartCallbackDemandOrderStates).some(
+              (state) => checkpoint === state,
+            )),
+      )
+      .map(({ checkpoint }) => checkpoint),
+  calibrations: [
+    ...([`retained`, `new`] as const).flatMap((first) =>
+      [restartCallbackDemandState, restartCallbackDemandOrderStates[first]].map(
+        (state) => ({
+          name: `missing ${state} with ${first} demand first`,
+          law: restartCallbackDemandLaw,
+          history: { constructed: `fulfill ${first} demand before its peer` },
+          corrupt: (observations: ReadonlyArray<Observation>) =>
+            observations.filter(({ checkpoint }) => checkpoint !== state),
+        }),
+      ),
+    ),
+    {
+      name: `a caller fulfills from its own acquisition before its retained peer`,
+      law: restartCallbackDemandLaw,
+      history: { constructed: `fulfill new demand before its peer` },
+      corrupt: (observations: ReadonlyArray<Observation>) =>
+        observations.map((entry) =>
+          entry.checkpoint === `first current acquisition fulfilled`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as RestartCallbackDemandObservation),
+                  caller: `fulfilled`,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `a caller still pending after its current replay fulfilled`,
+      law: restartCallbackDemandLaw,
+      history: {
+        fixed: `a new caller joins the retained demand's restart replay`,
+      },
+      corrupt: (observations: ReadonlyArray<Observation>) =>
+        observations.map((entry) =>
+          entry.checkpoint === `all current acquisitions fulfilled`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as RestartCallbackDemandObservation),
+                  caller: `pending`,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+  timeout: 120_000,
+})
+
+// This companion adds the host-quiescent progress cut to the lifecycle owner.
+// It shares the direct Collection/subscription boundary; its small keyed-data
+// projection does not duplicate the acquisition and caller transition model.
+oracleProperty({
+  id: `subscription-lifecycle.loader-quiescence`,
+  law: loaderQuiescenceLaw,
+  owns: [`src/collection/subscription.ts`],
+  histories: loaderQuiescenceHistories,
+  resolve: (history: LoaderQuiescenceHistory) => ({ history }),
+  model: expectedLoaderQuiescence,
+  driver: driveLoaderQuiescence,
+  check: checkLoaderQuiescence,
+  reached: reachedLoaderQuiescence,
+  calibrations: loaderQuiescenceCalibrations,
+  timeout: 120_000,
+})
 
 async function runHistory(
   history: ReadonlyArray<LifecycleCommand>,
   runOptions: {
+    observeDemandChangeCompletion?: boolean
+    observeReleaseReturn?: boolean
     acquisitionMode?: `async-pending` | `sync-success`
     cancellation?: `manual` | `reject`
     continueAfterMismatch?: boolean
@@ -603,7 +1024,7 @@ async function runHistory(
     Parameters<SyncConfig<{ id: string }, string>[`sync`]>[0] | undefined
   // Law 13 (space): state does not scale with settled historical attempts.
   // A listener on an acquisition's abort signal keeps what its closure
-  // holds, such as a replay's private rows, for as long as the acquisition
+  // holds, such as its owning replay, for as long as the acquisition
   // lives. So once an attempt settled without an abort, core keeps no abort
   // listener on its signal. The driver counts the listeners core adds after
   // the adapter's `loadSubset` call, by attempt; an abort removes them all,
@@ -735,7 +1156,18 @@ async function runHistory(
       publications.push(changes)
       observedTrace.push({ type: `publication` })
     },
-    { includeInitialState: false },
+    {
+      includeInitialState: false,
+      ...(runOptions.observeDemandChangeCompletion
+        ? {
+            truncateReplayPublication: {
+              start: () => {},
+              succeed: () => {},
+              siblingReplays: () => undefined,
+            },
+          }
+        : {}),
+    },
   )
   subscription.on(`status:change`, ({ status }) => {
     observedStatuses.push(status)
@@ -747,6 +1179,13 @@ async function runHistory(
     observedTrace.push({ type: `error`, attemptId })
   })
 
+  // Every adapter and subscriber callback in this driver conforms. The model's
+  // authored acquisition failures belong to its load errors and caller results;
+  // none authorizes an additional uncaught host error. Keep that channel as a
+  // public observation. The host still runs each queued callback in its turn.
+  // Separate release-breach properties model intentionally throwing adapters.
+  const uncaught = captureMicrotaskErrors()
+
   const assertState = (command: LifecycleCommand) => {
     const context = JSON.stringify({
       history,
@@ -754,6 +1193,10 @@ async function runHistory(
       observedTrace,
       expectedTrace: model.trace,
     })
+    oracleAssertion(
+      `conforming lifecycle callbacks report no uncaught error`,
+      () => check(uncaught.errors, context).toEqual([]),
+    )
     oracleAssertion(`lifecycle history comparison at 715`, () =>
       check(observedLoads, context).toEqual(model.loads),
     )
@@ -904,6 +1347,7 @@ async function runHistory(
 
   try {
     for (const command of history) {
+      let callbackBoundary: string | undefined
       const runtimeOwner =
         command.type === `request`
           ? {
@@ -927,6 +1371,34 @@ async function runHistory(
       abortedBeforeStep = new Set(
         model.attempts.flatMap(({ id, aborted }) => (aborted ? [id] : [])),
       )
+      // Keep the original consumer replay wait before retiring any demand.
+      // The model decides its result from the owners left after the change.
+      let demandChangeCompletion:
+        | { status: `pending` | `fulfilled` | `rejected`; error?: unknown }
+        | undefined
+      if (
+        command.type === `change` &&
+        runOptions.observeDemandChangeCompletion
+      ) {
+        const pending = subscription.pendingTruncateReplacement
+        if (!pending)
+          throw new Error(
+            `Missing consumer replay promise before demand change`,
+          )
+        const result: NonNullable<typeof demandChangeCompletion> = {
+          status: `pending`,
+        }
+        demandChangeCompletion = result
+        void pending.then(
+          () => {
+            result.status = `fulfilled`
+          },
+          (error: unknown) => {
+            result.status = `rejected`
+            result.error = error
+          },
+        )
+      }
       const effect = reduceLifecycle(model, command)
       if (command.type === `request` && effect.ownerId !== undefined) {
         const result = model.results.at(-1)!
@@ -1023,13 +1495,57 @@ async function runHistory(
         oracleAssertion(`lifecycle history comparison at 926`, () =>
           check(effect.ownerId).toBe(runtimeOwner?.id),
         )
+        const currentAttempts = runtimeOwners.flatMap(({ attemptId }) => {
+          const attempt =
+            attemptId === undefined ? undefined : runtimeAttempts.get(attemptId)
+          return attempt?.current ? [attempt] : []
+        })
+        const releasedAttempt =
+          runtimeOwner?.attemptId === undefined
+            ? undefined
+            : runtimeAttempts.get(runtimeOwner.attemptId)
+        const retiresLastReplayWait =
+          observedReplayGeneration > 0 &&
+          releasedAttempt?.current === true &&
+          !releasedAttempt.settled &&
+          !releasedAttempt.options.signal?.aborted &&
+          currentAttempts.filter(({ settled }) => !settled).length === 1 &&
+          currentAttempts.some(
+            (attempt) =>
+              attempt !== releasedAttempt &&
+              attempt.settled &&
+              !attempt.options.signal?.aborted &&
+              !observedErrors.some(({ attemptId }) => attemptId === attempt.id),
+          ) &&
+          subscription.status === `loadingSubset`
+        const pendingReplayDemand =
+          observedReplayGeneration > 0 &&
+          releasedAttempt?.current === true &&
+          !releasedAttempt.settled &&
+          !releasedAttempt.options.signal?.aborted
         if (runtimeOwner) {
           if (runtimeOwner.attemptId !== undefined) {
             runtimeAttempts.get(runtimeOwner.attemptId)!.current = false
           }
           runtimeOwners.splice(runtimeOwners.indexOf(runtimeOwner), 1)
         }
-        subscription.releaseSnapshot(where[command.demand])
+        // This public operation receives a legal owned demand and a conforming
+        // adapter. A source rejection must not turn its retirement into a throw.
+        oracleAssertion(
+          `releaseSnapshot accepts a legal lifecycle release`,
+          () =>
+            check(() =>
+              subscription.releaseSnapshot(where[command.demand]),
+            ).not.toThrow(),
+        )
+        if (pendingReplayDemand) callbackBoundary = callbackReleaseReachLabel
+        if (runOptions.observeReleaseReturn && retiresLastReplayWait) {
+          oracleAssertion(
+            `subscription readiness when releaseSnapshot returns`,
+            () => check(subscription.status).toBe(model.status),
+          )
+          driverReach.add(releaseReturnReachLabel)
+        }
       } else if (command.type === `change`) {
         const retired: Array<number> = []
         for (const demand of command.release) {
@@ -1065,7 +1581,15 @@ async function runHistory(
         } else {
           runtimeAttempt.settled = true
           if (command.outcome === `resolve`) runtimeAttempt.deferred.resolve()
-          else runtimeAttempt.deferred.reject(runtimeAttempt.failure)
+          else {
+            if (
+              observedReplayGeneration > 0 &&
+              runtimeAttempt.current &&
+              !runtimeAttempt.options.signal?.aborted
+            )
+              callbackBoundary = callbackFailureReachLabel
+            runtimeAttempt.deferred.reject(runtimeAttempt.failure)
+          }
         }
       } else if (command.type === `truncate`) {
         if (observedActive) {
@@ -1116,7 +1640,28 @@ async function runHistory(
         runtimeOwners.length = 0
       }
       await flushPromises()
+      if (demandChangeCompletion) {
+        const failure = model.owners
+          .map(({ attemptId }) =>
+            attemptId === undefined ? undefined : model.attempts[attemptId],
+          )
+          .find(
+            (attempt) => attempt?.outcome === `reject` && !attempt.endedByAbort,
+          )
+        oracleAssertion(
+          `consumer replay verdict after one complete demand change`,
+          () => {
+            if (model.publicationBarrierOpen && failure) {
+              expect(demandChangeCompletion.status).toBe(`rejected`)
+              expect(demandChangeCompletion.error).toBe(failure.failure)
+            } else {
+              expect(demandChangeCompletion.status).toBe(`fulfilled`)
+            }
+          },
+        )
+      }
       assertState(command)
+      if (callbackBoundary) driverReach.add(callbackBoundary)
       runOptions.onResultCheckpoint?.(command, returnedResults, failures)
     }
     if (runOptions.retiredDelivery) {
@@ -1198,10 +1743,17 @@ async function runHistory(
         `retired-attempt-delivery:${runOptions.retiredDelivery}`,
       )
     }
+    oracleAssertion(
+      `conforming lifecycle history ends without an uncaught error`,
+      () => check(uncaught.errors).toEqual([]),
+    )
   } catch (error) {
     primaryFailure = error
     primaryFailed = true
   } finally {
+    // The command checkpoint owns errors it already observed. Only errors
+    // first raised by cleanup belong to the secondary cleanup diagnostics.
+    const errorsBeforeCleanup = uncaught.errors.length
     if (runOptions.cleanupFault) {
       await cleanup(`injected cleanup`, runOptions.cleanupFault)
     }
@@ -1211,6 +1763,14 @@ async function runHistory(
     await cleanup(`pending callback drain`, flushPromises)
     await cleanup(`subscription unsubscribe`, () => subscription.unsubscribe())
     await cleanup(`Collection cleanup`, () => collection.cleanup())
+    await cleanup(`cleanup callback drain`, flushPromises)
+    await cleanup(`cleanup callback error observation`, () =>
+      oracleAssertion(
+        `conforming lifecycle cleanup reports no uncaught error`,
+        () => check(uncaught.errors.slice(errorsBeforeCleanup)).toEqual([]),
+      ),
+    )
+    uncaught.restore()
   }
   if (cleanupFailures.length > 0) {
     throw new AggregateError(
@@ -1385,9 +1945,9 @@ const lifecycleFixedHistories: ReadonlyArray<NamedLifecycleHistory> = [
     runs: [{ continueAfterMismatch: true }],
   },
   {
-    // Minimized from seed 317005625 at 100×. The mismatch is an empty
-    // notification, not lost rows: failed replacement must keep reads private.
-    name: `keeps a new snapshot private after failed restart`,
+    // Minimized from seed 317005625 at 100×. This replays the empty
+    // notification at an explicit raw snapshot after a failed restart.
+    name: `publishes a new raw snapshot after failed restart`,
     history: [
       { type: `request`, demand: `b` },
       { type: `cleanup` },
@@ -1910,14 +2470,245 @@ const requiredCoverageHistories = [
   })),
 ]
 
-async function runChangeRetirementCase(): Promise<void> {
-  const reached = await runHistory(changeRetiresReplacementHistory)
-  oracleAssertion(`lifecycle history comparison at 1724`, () =>
-    expect(reached).toContain(`change:between-releases-would-publish`),
+async function runChangeRetirementCase(
+  retireReplacement: boolean,
+): Promise<void> {
+  const history = changeRetiresReplacementHistory.map((command) =>
+    command.type === `change` && !retireReplacement
+      ? { ...command, release: [`c` as const] }
+      : command,
   )
+  const reached = await runHistory(history, {
+    observeDemandChangeCompletion: true,
+  })
+  if (retireReplacement)
+    oracleAssertion(`the two releases distinguish a premature verdict`, () =>
+      expect(reached).toContain(`change:between-releases-would-publish`),
+    )
 }
 
 describe(`CollectionSubscription async lifecycle history oracle`, () => {
+  /**
+   * A conforming acquisition may reject, and its logical owner may retire.
+   * Rejection uses the model's load-error channel. Retirement is a legal void
+   * operation. Neither event authorizes an additional uncaught callback error.
+   * These constructions exercise both public boundaries without reading replay
+   * participant storage. The shared driver compares the error channels after
+   * each command, so cleanup cannot hide an escaped callback failure.
+   *
+   * The grammar varies demand identity, prior completed replays and physical
+   * cancellation. Removing the pending current replay would remove the release
+   * premise; rejecting an aborted old transport would remove the current-error
+   * premise. Throwing adapter release callbacks are a separate contract and
+   * remain in the release-breach oracle, outside this conforming grammar.
+   */
+  type CallbackBoundaryHistory = {
+    boundary: `release` | `rejection`
+    demand: `a` | `b`
+    priorReplays: number
+    cancellation: `manual` | `reject`
+  }
+  const callbackBoundaryHistory: fc.Arbitrary<CallbackBoundaryHistory> =
+    fc.record({
+      boundary: fc.constantFrom(`release` as const, `rejection` as const),
+      demand: fc.constantFrom(`a` as const, `b` as const),
+      priorReplays: fc.integer({ min: 0, max: 2 }),
+      cancellation: fc.constantFrom(`manual` as const, `reject` as const),
+    })
+  const callbackBoundaryStates = {
+    release: callbackReleaseReachLabel,
+    rejection: callbackFailureReachLabel,
+  } as const
+  const callbackBoundaryLaw = `conforming lifecycle operations preserve their public error channels`
+  oracleProperty({
+    id: `subscription-lifecycle.callback-boundary`,
+    law: {
+      statement: `A legal owned-demand release does not throw when the adapter and subscriber conform. A retained acquisition's rejection reports the modeled load failure without an additional uncaught host error.`,
+      authority: `Collection subscription release and loadSubset:error contracts; ARCHITECTURE's Replay participants and failure section normalizes genuine replay failure once and reserves host-microtask errors for throwing subscriber callbacks; the shared lifecycle grammar's release and settle transitions.`,
+      limits: `One demand on a direct subscription, zero to two completed replays, conforming unload and subscriber callbacks, and a pending current replay that releases or rejects. Intentional adapter contract breaches and compiled graph publication have separate owners.`,
+    },
+    owns: [`src/collection/subscription.ts`],
+    histories: {
+      arbitrary: callbackBoundaryHistory,
+      runs: 8,
+      fixedSeeds: [20261130],
+      states: [callbackReleaseReachLabel, callbackFailureReachLabel],
+      constructed: ([`release`, `rejection`] as const).map((boundary) => ({
+        name: `observe the ${boundary} callback boundary`,
+        enters: [callbackBoundaryStates[boundary]],
+        build: (history: CallbackBoundaryHistory) => ({
+          ...history,
+          boundary,
+        }),
+      })),
+    },
+    resolve: (history: CallbackBoundaryHistory) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(callbackBoundaryLaw, plan, observe, async () => {
+        const { boundary, demand, priorReplays, cancellation } = plan.history
+        const commands: Array<LifecycleCommand> = [
+          { type: `request`, demand },
+          settle(demand, `current`, `oldest`, `resolve`),
+          ...Array.from(
+            { length: priorReplays },
+            (): Array<LifecycleCommand> => [
+              { type: `truncate` },
+              settle(demand, `current`, `oldest`, `resolve`),
+            ],
+          ).flat(),
+          { type: `truncate` },
+          ...(boundary === `release`
+            ? [{ type: `release`, demand } as const]
+            : [settle(demand, `current`, `oldest`, `reject`)]),
+        ]
+        const reached = await runHistory(commands, { cancellation })
+        const state = callbackBoundaryStates[boundary]
+        if (reached.has(state)) observe(state, true)
+      }),
+    check: (plan, observations, judgment) => {
+      if (judgment.kind !== `pass`) return judgment
+      const state = callbackBoundaryStates[plan.history.boundary]
+      return observations.some(
+        ({ checkpoint, value }) => checkpoint === state && value === true,
+      )
+        ? judgment
+        : violation(
+            `callback boundary reach`,
+            `the legal ${plan.history.boundary} boundary was not observed`,
+            callbackBoundaryLaw,
+          )
+    },
+    reached: (_plan, observations) =>
+      observations
+        .filter(
+          ({ checkpoint, value }) =>
+            value === true &&
+            Object.values(callbackBoundaryStates).some(
+              (state) => checkpoint === state,
+            ),
+        )
+        .map(({ checkpoint }) => checkpoint),
+    calibrations: ([`release`, `rejection`] as const).map((boundary) => ({
+      name: `missing ${boundary} callback boundary`,
+      law: callbackBoundaryLaw,
+      history: { constructed: `observe the ${boundary} callback boundary` },
+      corrupt: (observations: ReadonlyArray<Observation>) =>
+        observations.filter(
+          ({ checkpoint }) => checkpoint !== callbackBoundaryStates[boundary],
+        ),
+    })),
+    timeout: 120_000,
+  })
+
+  /**
+   * Retiring the final logical owner uses the separate empty-replay rule and
+   * cannot distinguish a stale participant from a current one. These histories
+   * keep the other owner alive after its replay load fulfilled. The shared
+   * model has no remaining load at release return, so status is ready then.
+   * Prior completed replays and the retired transport's later outcome vary.
+   * No acquisition settlement is awaited between release and this comparison.
+   * Manual cancellation keeps transport pending for a late outcome. Rejecting
+   * cancellation settles it on abort, so that history's late-settle step stutters.
+   */
+  type ReleaseReturnHistory = {
+    retired: `a` | `b`
+    priorReplays: number
+    cancellation: `manual` | `reject`
+    lateOutcome: `resolve` | `reject`
+  }
+  const releaseReturnHistory: fc.Arbitrary<ReleaseReturnHistory> = fc.record({
+    retired: fc.constantFrom(`a` as const, `b` as const),
+    priorReplays: fc.integer({ min: 0, max: 2 }),
+    cancellation: fc.constantFrom(`manual` as const, `reject` as const),
+    lateOutcome: fc.constantFrom(`resolve` as const, `reject` as const),
+  })
+  const releaseReturnLaw = `demand retirement ends its replay readiness hold`
+  oracleProperty({
+    id: `subscription-lifecycle.release-return`,
+    law: {
+      statement: `A demand change that retires the only pending replay load returns with subscription readiness established when a fulfilled peer remains active. A later outcome from the retired transport changes no current owner.`,
+      authority: `ARCHITECTURE's Replay participants and failure section requires a released demand to stop participating and its work to leave readiness at once; the shared lifecycle grammar's release-owner transition.`,
+      limits: `Two demands on one direct subscription, zero to two prior completed replays, one fulfilled current peer, and one release followed by a late resolve or reject. Raw row contents and compiled graph publication are separately owned.`,
+    },
+    owns: [`src/collection/subscription.ts`],
+    histories: {
+      arbitrary: releaseReturnHistory,
+      runs: 8,
+      fixedSeeds: [20261030],
+      states: [releaseReturnReachLabel],
+      constructed: ([`a`, `b`] as const).map((retired) => ({
+        name: `retire ${retired} with a fulfilled peer`,
+        enters: [releaseReturnReachLabel],
+        build: (input: ReleaseReturnHistory) => ({ ...input, retired }),
+      })),
+    },
+    resolve: (history: ReleaseReturnHistory) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(releaseReturnLaw, plan, observe, async () => {
+        const { retired, priorReplays, cancellation, lateOutcome } =
+          plan.history
+        const retained = retired === `a` ? `b` : `a`
+        const commands: Array<LifecycleCommand> = [
+          { type: `request`, demand: retired },
+          { type: `request`, demand: retained },
+          settle(retired, `current`, `oldest`, `resolve`),
+          settle(retained, `current`, `oldest`, `resolve`),
+          ...Array.from(
+            { length: priorReplays },
+            (): Array<LifecycleCommand> => [
+              { type: `truncate` },
+              settle(retired, `current`, `oldest`, `resolve`),
+              settle(retained, `current`, `oldest`, `resolve`),
+            ],
+          ).flat(),
+          { type: `truncate` },
+          settle(retained, `current`, `oldest`, `resolve`),
+          { type: `release`, demand: retired },
+          settle(retired, `obsolete`, `oldest`, lateOutcome),
+        ]
+        const reached = await runHistory(commands, {
+          cancellation,
+          observeReleaseReturn: true,
+        })
+        if (reached.has(releaseReturnReachLabel))
+          observe(releaseReturnReachLabel, true)
+      }),
+    check: (_plan, observations, judgment) => {
+      if (judgment.kind !== `pass`) return judgment
+      return observations.some(
+        ({ checkpoint, value }) =>
+          checkpoint === releaseReturnReachLabel && value === true,
+      )
+        ? judgment
+        : violation(
+            `release return reach`,
+            `the two-demand release cut was not observed`,
+            releaseReturnLaw,
+          )
+    },
+    reached: (_plan, observations) =>
+      observations
+        .filter(
+          ({ checkpoint, value }) =>
+            checkpoint === releaseReturnReachLabel && value === true,
+        )
+        .map(({ checkpoint }) => checkpoint),
+    calibrations: [
+      {
+        name: `missing two-demand release return`,
+        law: releaseReturnLaw,
+        history: { constructed: `retire a with a fulfilled peer` },
+        corrupt: (observations) =>
+          observations.filter(
+            ({ checkpoint }) => checkpoint !== releaseReturnReachLabel,
+          ),
+      },
+    ],
+    timeout: 120_000,
+  })
+
   oracleProperty({
     id: `subscription-lifecycle.history-fixed`,
     law: {
@@ -2120,14 +2911,15 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
     law: {
       statement: `A demand change is one step: the replay is judged once, after the change that retires a replacement and a pending owner.`,
       authority: `ARCHITECTURE law 9 and the shared lifecycle grammar.`,
-      limits: `The one named change that retires a held replacement and a pending owner.`,
+      limits: `The controlled consumer replay handoff when a change retires a pending owner alone or also retires its peer's replacement.`,
     },
     owns: [`src/collection/subscription.ts`],
-    histories: [
-      `judges a replay once after a change that retires a replacement and a pending owner`,
-    ] as const,
-    label: (name) => name,
-    ...subscriptionComparison<string>(
+    histories: [false, true],
+    label: (retireReplacement) =>
+      retireReplacement
+        ? `rejects with the original failure when the same change retires its replacement`
+        : `fulfills when the change retains the successful replacement`,
+    ...subscriptionComparison<boolean>(
       `subscription-lifecycle.change-retirement`,
       runChangeRetirementCase,
     ),
@@ -2138,8 +2930,9 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
   // replacement decides nothing: it never applied, so it covers none of the
   // owners it replaces (law 10: a failed or obsolete replacement cannot
   // retire established coverage). The replaced owner's failure stays, and
-  // the replay keeps its publication private. 30-times counterexamples of
-  // production, which counted the aborted replacement as covering.
+  // the consumer's complete-result replay stays failed. These histories came
+  // from a 30-times campaign where production counted the aborted replacement
+  // as covering.
   const replayFailedHistories = [
     {
       name: `a replacement aborted after its replaced owner failed`,

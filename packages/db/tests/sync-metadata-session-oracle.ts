@@ -131,6 +131,9 @@ export const sessionPrefix = `gc:`
 export type SessionRowKey = (typeof sessionRowKeys)[number]
 export type SessionCollectionKey = (typeof sessionCollectionKeys)[number]
 
+type PeerNoticeGap =
+  boolean | `before-same-key-replacement` | `unchanged-marker`
+
 export type SessionAction =
   | { type: `begin` }
   | { type: `commit` }
@@ -170,6 +173,13 @@ export type SessionAction =
        */
       keepsValue?: boolean
       /**
+       * Lose this notice. `true` also authors a second peer write.
+       * `unchanged-marker` exposes the gap with a write of existing metadata.
+       * `before-same-key-replacement` is used only when a later write
+       * supersedes this key before the receiver recovers.
+       */
+      gap?: PeerNoticeGap
+      /**
        * A reset after which the resetting tab writes back the rows and
        * metadata storage held, so the reset's reload finds what this tab
        * holds.
@@ -184,7 +194,8 @@ export type SessionAction =
  * reset of storage (`collection:reset`). Model-only term: a peer is another
  * tab; its notice is the `tx:committed` or `collection:reset` message.
  */
-export type PeerNotice = `row` | `metadata` | `delete` | `reload` | `reset`
+export type PeerNotice =
+  `row` | `partial` | `metadata` | `delete` | `reload` | `reset`
 
 /**
  * A grammar profile fixes which actions the grammar may choose and the nesting depth.
@@ -1823,7 +1834,6 @@ export class SessionModel {
     rowValue: unknown = value,
     rewrites = false,
   ): void {
-    const row: ModelValue = { present: true, value: { id: key, v: rowValue } }
     const metadata: ModelValue = { present: true, value: { peer: value } }
     if (notice === `reset`) {
       this.reset(rewrites)
@@ -1834,9 +1844,9 @@ export class SessionModel {
     // tab reloads storage instead (the reset fence); the peer keeps one term.
     if (notice !== `reload` && !this.fenced) {
       this.acceptPeerFrame(
-        notice === `row`
+        notice === `row` || notice === `partial`
           ? [
-              [`row`, key, row],
+              [`row`, key, this.storedRow(key)],
               [`rowMetadata`, key, metadata],
             ]
           : notice === `metadata`
@@ -1862,13 +1872,24 @@ export class SessionModel {
     value: unknown,
     rowValue: unknown = value,
   ): void {
-    const row: ModelValue = { present: true, value: { id: key, v: rowValue } }
-    const metadata: ModelValue = { present: true, value: { peer: value } }
     // The peer's write reaches storage before its notice.
     const previous = this.storage.get(key) ?? {
       row: absent,
       metadata: absent,
     }
+    // A partial source write changes only the authored fields. The named
+    // notice or replay makes that same effective row this run's source row.
+    const row: ModelValue = {
+      present: true,
+      value: {
+        ...(notice === `partial` && previous.row.present
+          ? (previous.row.value as object)
+          : {}),
+        id: key,
+        v: rowValue,
+      },
+    }
+    const metadata: ModelValue = { present: true, value: { peer: value } }
     this.storage.set(
       key,
       notice === `metadata`
@@ -2418,6 +2439,7 @@ export type SessionDriver = {
     row: unknown,
     metadata: unknown,
     rewrites: boolean,
+    gap?: PeerNoticeGap,
   ) => Promise<void>
   /** Whether a thrown error is core's duplicate-key rejection. */
   isDuplicateKeyError?: (error: unknown) => boolean
@@ -2433,6 +2455,11 @@ export type SessionDriver = {
    * reads them back into this tab.
    */
   storedRows?: () => Record<string, unknown>
+  /** A peer receiver may also compare both tabs at the same settled cut. */
+  peerReplica?: () => {
+    rows: Record<string, unknown>
+    rowMetadata: Record<string, unknown>
+  }
   /** Durable metadata, distinct from the source's tab-local seed reads. */
   storedRowMetadata?: () => Record<string, unknown>
   /** Raw completed storage snapshots, including commits drained by one release. */
@@ -2454,14 +2481,17 @@ export type SessionDriver = {
 }
 
 /**
- * Model abstraction: a successful pull response lacks transaction authorship.
- * This records the provider input, not production's reload classification or
- * observed metadata. Drivers must finish its application before returning it.
+ * A recovery can omit transaction authorship or supply the exact journal
+ * across startup. Only an unnamed storage observation applies D15. A complete
+ * journal keeps startup writes older than the current run and preserves the
+ * authorship of the current-run suffix. The driver records that distinction
+ * from the response, independently of the resulting metadata values.
  */
 export type SessionRecoveryInput = {
-  type: `unknown-storage-observation`
+  type: `unknown-storage-observation` | `cached-startup-journal`
   fromRowVersion: number
   latestRowVersion: number
+  journalIncludesCachedStartup?: true
 }
 
 export type SessionMismatch = {
@@ -2521,7 +2551,8 @@ export async function runSessionHistory(
   const applyRecoveryInputs = () => {
     for (const input of driver.takeRecoveryInputs?.() ?? []) {
       recoveryInputs.push(input)
-      model.observeUnknownStorage()
+      if (input.type === `unknown-storage-observation`)
+        model.observeUnknownStorage()
     }
   }
   try {
@@ -2603,6 +2634,21 @@ export async function runSessionHistory(
             step: history.length,
             action: `settle`,
             law: `storage holds the rows this tab shows once they are durable`,
+            expected,
+            actual,
+          }
+      }
+      if (!mismatch && driver.peerReplica) {
+        const expected = {
+          rows: model.storedRows(),
+          rowMetadata: model.storedRowMetadata(),
+        }
+        const actual = driver.peerReplica()
+        if (canonical(expected) !== canonical(actual))
+          mismatch = {
+            step: history.length,
+            action: `settle`,
+            law: `the second native peer reaches the same durable rows and metadata`,
             expected,
             actual,
           }
@@ -2962,6 +3008,12 @@ function isLegal(
       return (
         grammar.peers === true &&
         !model.blocksPeerNotices &&
+        (action.notice !== `partial` || !grammar.fullRows) &&
+        ((action.gap !== true && action.gap !== `unchanged-marker`) ||
+          model.storedRow(action.key === 1 ? 2 : 1).present) &&
+        (action.gap !== `before-same-key-replacement` ||
+          action.notice === `metadata` ||
+          action.notice === `row`) &&
         (action.notice === `row` ||
           action.notice === `reload` ||
           action.notice === `reset` ||
@@ -3135,13 +3187,24 @@ export function planAction(
       const kept =
         action.keepsValue === true ? model.acceptedValue(action.key) : undefined
       const rowValue = kept ? kept.value : value
-      model.peer(
-        action.key,
-        action.notice,
-        value,
-        rowValue,
-        action.rewrites === true,
-      )
+      if (
+        action.gap === `before-same-key-replacement` &&
+        (action.notice === `metadata` || action.notice === `row`)
+      ) {
+        // The write exists in storage. Until the gap closes it supplies no
+        // write to this sync run's read.
+        model.stagePeerWrite(action.key, action.notice, value, rowValue)
+      } else {
+        model.peer(
+          action.key,
+          action.notice,
+          value,
+          rowValue,
+          action.rewrites === true,
+        )
+        if (action.gap === true)
+          model.peer(action.key === 1 ? 2 : 1, `metadata`, value)
+      }
       return (driver) =>
         driver.peer!(
           action.key,
@@ -3149,6 +3212,7 @@ export function planAction(
           { id: action.key, v: rowValue },
           { peer: value },
           action.rewrites === true,
+          action.gap,
         )
     }
     case `insertOverSeed`: {
@@ -3257,7 +3321,7 @@ export function describeMismatch(
       action.type === `seed`
         ? `seed(${[action.key, action.narrow === true ? `narrow` : ``, action.bare === true ? `bare` : ``].filter(Boolean).join(`,`)})`
         : action.type === `peer`
-          ? `peer(${action.key},${action.notice}${action.keepsValue === true ? `,keeps` : ``})`
+          ? `peer(${action.key},${action.notice}${action.keepsValue === true ? `,keeps` : ``}${action.gap ? `,lost notice` : ``})`
           : `key` in action
             ? `${action.type}(${action.key})`
             : action.type === `hold` && action.store === true
