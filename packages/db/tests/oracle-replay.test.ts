@@ -1039,6 +1039,18 @@ describe(`named oracle replay manifest`, () => {
     })
   })
 
+  it(`selects the finite received SQLite predicate histories directly`, () => {
+    expect(
+      oracleReplayManifest.find(
+        ({ property }) =>
+          property === `sqlite-persistence.cold-received-predicate`,
+      ),
+    ).toMatchObject({
+      status: `enumerated-campaign`,
+      testNamePattern: `sqlite-persistence\\.cold-received-predicate > `,
+    })
+  })
+
   it(`gives every index and pagination matrix property a direct test selector`, () => {
     const direct = oracleReplayManifest.filter(({ property }) =>
       /^(index-update|pagination\.matrix)\./.test(property),

@@ -788,6 +788,7 @@ that test identifiers must copy production's private data structures.
 
 | Indexed predicate filtering | Complete for bounded dotted-path collision | An independent row filter checks direct predicates and public callback predicates for a dotted scalar field beside a nested path, with and without an index. Selected-field ordering checks the same distinction through `$selected`. |
 | WHERE predicate publication | Complete for bounded predicate and sync-transaction grammar | The contract, Kleene reference evaluator, snapshot and change-history grammar, three subscriber consumers plus direct snapshot, and per-commit key-set refinement check are literate. A fixed same-key update checks live-row and direct-subscriber payloads; a focused descriptor boundary checks stored-row prefilter safety. Generated cleanup and restart histories for filtered subscribers remain open. |
+| Public function IR compilation | [Cold public IR oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/query/compiler/cold-public-ir-oracle.test.ts) | Fresh module contexts compile all built-in scalar opcodes through the public IR constructor, exercise single-row and namespaced evaluation and Collection subscriptions, and check that builder expressions share the IR prototype. The model covers three primitive inputs per opcode. |
 | Joined result keys | Complete for bounded two-source key and whole-source receiving grammars | The nested-loop pair model retains delimiter-, typed, infinite and `NaN` keys. The November 5 extension crosses whole-source selection and spreads, direct/QueryRef receivers, all four join kinds, either selected side and authored collisions. Each of 192 finite histories and fixed/random 80-history campaigns compares root Collections, include facades, toArray and materialize at six cuts. Published `$key` equals the actual default pair or explicit custom key; the other three fields retain source attribution. Inline authored fields and multiplicity remain unchanged. Value-only updates and rejoining preserve key sets. The 4,608 declared receiving states must each reach once. More than two sources, arbitrary nested projection/QueryRef depth, custom-key functions outside the generated key grammar, arbitrary optimistic overlap, frameworks and real providers remain outside this owner. |
 | Grouped result keys | [Grouped result key oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/query/group-result-key-oracle.property.test.ts) | A grouped live-query Collection gives each group one key of the Collection key type, a string or a number, whatever the group value. Maintainer decision (2026-10-27): grouped keys match the declared key type rather than widening it to nullish keys. Group values come from strings, numbers, `NaN`, `null`, `undefined`, booleans, a bigint, strings that print like those values, and strings in the reserved `\u0000tanstack-db:` namespace; histories move, delete, and insert rows. After preload and each synced change, the (group value, count) pairs equal an independent partition by type and value, every key is a string or number, no two groups share a key, and a group that survives a change keeps its key. Reach: each of the three states (a nullish group published, a group value published beside a string that prints like it, and a key kept across a change) is named by a constructed history that splices its steps at the front of a generated history, so every campaign enters each state; a builder that omits its steps fails the framework's reach check. Random histories also reach them (campaign counts including the constructed histories, 48 to 53, 23 to 30, and 61 to 65 across seeds 1 to 5 and the fixed seed). RED on the parent commit: keys `undefined`, `null`, `false`, and `10n`. Mutants that encode with `String(value)` (lookalike keys collide) or that encode only nullish values (boolean keys) fail. Encoding only the internal D2 key is equivalent in this domain, because the Collection keys rows by the public group key. A focused witness in `collection.test.ts` checks that `sync.write` rejects `undefined`, `null`, boolean, and bigint keys before staging them, and that a later valid write commits alone. A sync adapter that writes such a key breaks its contract, so this is a fail-fast invariant witness under AGENTS.md ("Separate Valid Edge Cases from Contract Contradictions"), not a generated owner; SortedMap never receives these keys. Not covered: Dates, `-0`, objects, and multi-field groups, whose values the aggregate select oracle owns; real sync adapters, since the source is a controlled mock. |
 | D2 Index storage | Complete for bounded prefix grammar | The contract, plain-`Map` multiset model, prefixed and unprefixed value grammar, `Index` driver, and per-addition `get`/`has` check are literate. Compaction, presence tracking, and structural payloads remain outside this owner. |
@@ -2613,6 +2614,14 @@ Persisted startup replacement is owned by the shared
 The Query ownership oracle retains its scope-local removal, peer ownership,
 mutation, and non-startup lifecycle laws. Its former startup dimension now runs
 as a receiving path of the shared owner, with the same histories and cuts.
+
+The [cold Query DB refetch histories](https://github.com/TanStack/db/blob/main/packages/query-db-collection/tests/ownership-settlement.oracle.test.ts)
+hold delivery of the persisted eager runtime while a real QueryClient receives
+provider results. The memory and Node SQLite paths compare the visible base
+rows, original selection error, provider calls, and promise outcome at
+refetch settlement. They distinguish joining the initial fetch, superseding a
+result, cleanup, and a mutation handler whose refetch settles before the module
+arrives.
 
 The Query DB ownership oracle also owns the explicit mutation-handler refresh
 contract ([evidence](oracle-reviews/pr-2171-explicit-query-refresh.md)). Its 18-history table crosses insert, update, and delete with no
@@ -5621,6 +5630,16 @@ reload after a named notice keeps a seed's metadata (decision 18).
 | [hydration authority oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/db-client-hydration-authority-oracle.test.ts) | `DbClient` initialData, hydration chunks, and an adapter sync transaction (inserts, updates, deletes, truncates, and metadata-only writes) in full and partial row modes | public rows, the synced store, and row metadata through `client.dehydrate()` after each action; D5 per object |
 | [Query ownership lifecycle](https://github.com/TanStack/db/blob/main/packages/query-db-collection/tests/ownership-lifecycle.oracle.test.ts) receiving witnesses | Query DB claims, releases, and retention cleanup over core and `persistedCollectionOptions` | published owners and non-owner row metadata |
 | receiving expectations in the [persisted oracle](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/persisted-oracle.test.ts), the Electric oracle, the Browser coordinator oracle, and the Electron IPC tests | persisted source inserts over a hydrated baseline; the durable mutation a source insert writes | public and durable rows; persisted mutation types |
+
+The Query DB ownership lifecycle oracle also generates warm on-demand startup
+histories with an until-revalidated retention entry. It issues two to five
+acquisitions with equal demands using shared or separate options objects, then
+releases some or all, or cleans up the Collection. It checks provider calls
+before retirement and compares abort receipts, fulfilled acquisitions, provider
+calls, and rows at settlement. Histories with distinct request objects also
+compare which acquisition fulfilled or aborted. A calibration exchanges the
+settlements of released and surviving acquisitions. The provider is controlled and the sync adapter
+uses in-memory metadata.
 
 On `30175be48`, 51 of 186 tests fail in the session, composition, and retention
 files: held reads, commit order and outer writes after a held inner commit,
@@ -10082,3 +10101,390 @@ observations; an exact empty-container representation is not a product law.
 Full mutation inventories and concrete framework cases remain explicit in the
 review. No passing selection establishes arbitrary callback programs, every
 provider, or universal scheduling coverage.
+
+
+### Cold Query DB and ordered loader startup
+
+- **Law.** An acquisition retired before runtime delivery settles as an abort
+  and starts no provider request. Surviving acquisitions of one demand may
+  share a fetch. A live query awaiting its ordered loader rejects initial
+  readiness on failure. An Effect reports that failure and releases its
+  source. A failed persisted eager bootstrap releases its observer before
+  reporting the failure. See the live-query architecture's *Source cancellation
+  and applied settlement*, *Initial readiness*, and laws 6, 10, 14 and 16.
+- **Reach.** The cold Query DB owner compares 15 histories with up to three
+  distinct acquisitions, at the held delivery cut and after delivery. The
+  warm owner also retires a later distinct request. The cold refetch owner
+  crosses memory and Node SQLite, checks observer count before cleanup after
+  import failure, and restarts after the host can import the runtime. It
+  records provider calls before refetch and all superseded row publications.
+  The ordered runtime owner crosses active and retired live-query and Effect
+  consumers, plus speculative loading without a consumer.
+- **RED and GREEN.** Run the Query DB ownership lifecycle and settlement
+  oracle files and the core ordered runtime startup oracle. On `14e99f779`
+  retirement fails to settle at the held cut, the failed bootstrap leaves a
+  Query observer attached, and ordered startup fails to settle or restart.
+  The repaired receivers satisfy those cuts. Restoring a stuck import cache
+  or bypassing the startup-error path fails the corresponding comparison.
+- **Limits.** The host's module cache and arbitrary provider schedules remain
+  outside these histories. The ordered lifecycle owner checks the synchronous
+  cut whenever an index or the loaded runtime supplies the loader.
+
+### Eager refetch during startup retention maintenance
+
+- **Law.** Explicit refetch bypasses `enabled: false`. A successful result
+  settles at its application boundary outside a mutation and at its fetch
+  boundary inside a mutation handler. Cleanup cancels work owned by the
+  retired sync run. See the Query Collection guide's *Explicit Refetch
+  Inside a Handler* and *Utility Methods*.
+- **Reach.** The `query-db.ownership.cold-refetch` oracle adds 24 histories
+  across memory and native Node SQLite. Each host reaches two live and two
+  expired histories for each of ordinary and handler refetch before import,
+  one expired history for each refetch during a held scan, and cleanup once
+  at each gate. It compares provider calls while the gate is held, the
+  result and exposed authoritative base at settlement, and final rows.
+- **RED.** On `15c4b63d6`, all 16 expired histories fulfill without a Query
+  result. The eight neighboring live histories pass. Run
+  `pnpm --filter @tanstack/query-db-collection test tests/ownership-settlement.oracle.test.ts --coverage.enabled=false -t cold-refetch`.
+- **GREEN.** All 73 tests in the owner pass. Refetch waits for observer
+  admission through import and retention maintenance. With a prepared
+  observer, the provider still starts before module delivery.
+- **Mutant.** Keep the import wait but omit the maintenance wait. All 12
+  expired refetch histories and the two cleanup histories during maintenance
+  fail at settlement. Cleanup before import still passes.
+- **Limits.** One disabled eager Query and one retained hash per history.
+  The new histories use controlled provider replies. They make no browser
+  chunk-delivery or multi-process persistence claim.
+
+### Eager results during retention expiry
+
+- **Law.** Expiring a retention entry releases its own claims. A result
+  accepted while the expiry read is held retains its ownership, including
+  when the read already contains its key. See the live-query architecture's
+  ownership law and the Query DB persisted retention contract.
+- **Reach.** Four histories in `query-db.retention.startup-expiry-race`
+  cross same-Query and peer ownership with controlled metadata and Node
+  SQLite. They hold a cold-start expiry scan, apply a fresh result, then
+  release the scan. The SQLite receiver compares both public and durable
+  rows, owners, and retention metadata.
+- **RED and GREEN.** Run `tests/reload-housekeeping-oracle.test.ts` in
+  Query DB. The original expiry uses the scan's old owner set and deletes
+  the fresh row. The repair checks the current entry and merges current
+  owners before retiring the expired claim. The neighboring housekeeping
+  histories also check ordinary expiry and a lagging clock.
+- **Limits.** The race covers one reused key and one expired claim. It does
+  not model multi-process write ordering.
+
+### Cold public IR and compiler compatibility
+
+- **Law.** Public evaluator exports accept transported built-in IR. Public
+  snapshot option names survive the minified build. Plain projected records
+  remain data beside real includes, malformed include runtimes fail at
+  admission, and public parent-key streams still route children. Metadata
+  and events describe an installed index even if its constructor returns a
+  reader. The public signatures and the live-query architecture authorize
+  these contracts.
+- **Reach.** The evaluator owner covers 27 scalar functions through each cold
+  entry point and a constructed subscription path. Date comparison histories
+  observe coercion order for all four relational operators. The SQLite owner
+  crosses a custom subset owner and native fallback, using three predicates
+  and three Boolean forms. The compiler owners run actual D2 parent routing,
+  FROM and joined projections, and legacy and incomplete runtime admissions.
+  Index metadata, additions and removals cross two readers and two
+  constructor forms. Four snapshot cases use the built package.
+- **RED and GREEN.** The corresponding owners reject unknown built-ins,
+  reversed Date operands, lost routes, misclassified projected records,
+  malformed runtime errors, and missing metadata on the parent. The
+  minified distribution rejects mangled snapshot option names. The same
+  comparisons pass with the repaired production paths.
+- **Limits.** These finite histories cover the named public and SQLite
+  receivers, simple projection and routing shapes, and one index lifecycle.
+  They do not establish arbitrary wire transport or cross-process indexes.
+
+### Received WHERE predicates and rejected Query startup
+
+- **Law.** Public query compilation and public construction of a raw query
+  plan accept supported built-in WHERE expressions in a cold runtime.
+  The public `compileQuery` and `BaseQueryBuilder` signatures authorize
+  those entry points. A refused Query Collection sync run keeps no
+  QueryClient mount or direct-write context. That ownership follows the
+  Collection sync lifecycle and the Query guide's focus and reconnect
+  contract.
+- **Reach.** `evaluators.cold-public-ir` reaches each of four received
+  relational opcodes, at three input orders, through D2 compilation, live
+  query Collections, and Effects. It compares published IDs with direct
+  relational comparisons. `query-db.ownership.sync-start-refusal` crosses
+  a key factory throw and malformed persistence capability with and
+  without a ready peer on the same QueryClient. It compares the failure
+  and surviving resources before cleanup and the mount balance afterward.
+- **RED and GREEN.** On `95fd97544` the received predicates fail with
+  unknown functions across all three paths. The four startup refusals
+  retain one mount each. The malformed capability also leaves direct
+  writes admitted. The repaired owners pass. Registering evaluators
+  only in the public compiler leaves 24 live query and Effect histories
+  failing, and omitting failure teardown leaves the malformed capability
+  histories failing.
+- **Limits.** The received graph histories use one source, numeric
+  comparisons, and a scalar projection. The startup refusal histories
+  use eager Collections and reach validation before Query observer
+  admission.
+
+The sync-start refusal owner also checks rollback before runtime installation
+on an eager persisted Collection. Eight histories cross memory and Node
+SQLite, key generation and observer subscription throws, and an optional
+peer sharing the same physical Query. On `7c6b47e12`, all eight histories
+retain a cache watcher. The subscription cases also retain a Query observer.
+The repair invalidates the run, releases its watcher and observer, and
+propagates the original exception. A mutant omitting watcher teardown fails
+all eight. A mutant removing the shared Query fails the two histories that
+attach an observer alongside a peer. These histories cover the cold bootstrap
+before runtime adoption.
+
+The ordered runtime startup oracle also crosses each original history with
+healthy module delivery that takes longer than the former 50 ms deadline.
+The deadline reported a failed recovery in all five delayed histories.
+Awaiting preload preserves the original failure and retirement comparisons
+and lets all five delayed recoveries publish.
+
+### Retention startup cancellation and scan refusal
+
+- **Law.** A subset whose signal aborts before observer admission starts no
+  provider work of its own. A run whose required retention scan fails reports
+  the original error before readiness. Cleanup retires the run's authority to
+  report a later failure. These laws follow the live-query architecture's
+  source cancellation and initial readiness contracts.
+- **Reach.** The warm startup retirement grammar aborts every request or a
+  subset of equivalent requests, with distinct signals and surviving peers.
+  The scan refusal oracle crosses eager and on-demand startup, active and
+  retired runs, and memory and Node SQLite. It injects the expiry metadata at
+  the sync boundary and reads through the storage host before refusing.
+- **RED and GREEN.** On `3cf77708f` the aborted demand can pass observer
+  admission, and all four active scan-refusal histories stay loading. The
+  on-demand scan also produces unhandled rejections. The repaired receivers
+  reject the aborted demands, report the original scan failure once in
+  active runs, and let the retired cases finish without a late report.
+  Restoring the prior startup handoff reproduces both failures.
+- **Limits.** One held retention scan before the first Query observer,
+  one Collection and a controlled provider. The startup retirement
+  comparison covers settlement after maintenance. The cold import owner
+  separately covers settlement while module delivery stays held.
+
+The cold refetch owner also compares retired runs with `throwOnError` true
+and false. The default returns the completed Query result while the retired
+Collection publishes no rows. This follows *Explicit Refetch Inside a
+Handler* in the Query Collection guide.
+
+
+### Startup maintenance rejection and partial admission
+
+- **Law.** A retired or aborted source acquisition keeps its abort outcome
+  when startup maintenance rejects. A live acquisition keeps the original
+  failure. Eager admission after maintenance reports its original failure
+  and rejects waiting refetches before a provider result. Partial startup
+  preserves pre-existing Query cache data and leaves no Collection listener
+  or Query observer from the failed installation. Collection sync-run
+  ownership, initial readiness, and the Query guide's refetch contract
+  authorize these laws.
+- **Reach.** `query-db.retention.startup-scan-refusal` enumerates 32 histories
+  across memory and native Node SQLite. They cross eager and on-demand
+  startup, run retirement, request cancellation, source and persisted-wrapper
+  entry points, and scan, key factory, and observer subscription refusals.
+  Each declared state is reached once. The source continuation checks load
+  outcomes directly because the persisted wrapper has its own fallback
+  settlement. `query-db.ownership.sync-start-refusal` enumerates 48 histories:
+  four validation controls, 32 cold bootstrap histories, eight warm-runtime
+  subscription refusals and four ordinary eager subscription refusals.
+  Its 24 declared states each have two witnesses, with and without a peer. The cold histories
+  cross new and existing cache entries, both storage hosts, bootstrap key
+  generation, bootstrap subscription, installation subscription, and import
+  rejection. They observe error identity, cache contents, mounts, watchers,
+  Collection listeners, observers, and direct-write admission where sync
+  throws before returning.
+- **RED.** On unchanged `c260e11de`, the extended owners expose lost cache
+  data, leaked Collection listeners, discarded eager admission failures,
+  and original scan errors delivered to cancelled or retired acquisitions.
+  The final scan-refusal run has ten failed histories: four eager admission
+  refusals and six cancelled or retired source loads. The earlier startup
+  ownership run exposes twelve failed histories across both storage hosts.
+  Extending the same grammar to warm advanced and ordinary eager startup
+  exposes twelve more observer leaks. They fail before the shared rollback
+  repair. The new-entry observations also reject retained empty Query entries.
+  Partial subscription refusal could additionally orphan a readiness rejection.
+  Admitting the main subscription before creating the wait removes that path.
+- **GREEN and mutants.** The [review record](oracle-reviews/2026-11-30-query-startup-refusal.md) records the exact
+  commands, final source revision, successful campaigns, and four production
+  mutants. The surrounding cold-refetch and retention-expiry histories also
+  check disabled Queries, result application, cleanup and successful startup.
+- **Limits.** These finite histories use one failed startup, one retained
+  entry, controlled provider results and injected refusals. Native SQLite
+  supplies the real persistence scan and durable storage, while the driver
+  supplies identical expired retention metadata at the source sync boundary.
+  The source load comparison does not define the persisted wrapper's fallback
+  policy. Arbitrary user callbacks, multiple processes and browser chunk
+  transport are outside these owner claims.
+The IR identity oracle's output-denotation driver now invokes public
+`compileExpression`. Its finite literal/wrapper model and all comparisons
+remain unchanged. The internal evaluator does not promise cold registration.
+On `c260e11de`, the old internal entry point fails 19 tests with unknown
+`concat`, `coalesce`, or `caseWhen`. The public-path driver passes the existing
+metamorphic, denotation, fixed-history, determinism and corrupted-trace checks.
+This repairs the test's production boundary after evaluator registration moved
+to public entries. It adds no production fallback and changes no product law.
+
+### Cold receivers, constructor refusal, and review integrity
+
+The [Fable and CodeRabbit evaluation](oracle-reviews/2026-11-30-cold-receivers-and-startup-ownership.md)
+records the 2026-11-30 extension, original RED results, mutations, and exact
+validated revision. It preserves the earlier startup-refusal evidence above.
+
+- **Law.** Public built-in IR compilation does not depend on prior builder
+  calls. Parent routing and indexed cursor capabilities cannot disappear
+  silently. A refused startup releases its own partial Query resources and
+  preserves existing cache data and other observers. Fractional bounds must
+  admit a strictly intermediate key. The public APIs, live-query architecture,
+  and replaced fractional-index contract supply these authorities.
+- **Primary owners and reach.** `evaluators.cold-public-ir` now starts with
+  received subscription and snapshot requests. Its Query DB receiving driver
+  reaches scoped direct-row reconciliation and ordered-page compilation with
+  the same independent scalar model. Each opcode/receiver has three operand
+  witnesses, except division's two non-null Query DB inputs. The grammar has
+  613 histories. `subquery.public-parent-routing` crosses public, complete
+  internal, and missing internal capability entries with absent, empty, single,
+  and multiple parent-key streams. The index metadata owner adds two missing
+  constructor-runtime histories. `collection-index.cursor-capability` crosses
+  native/bare readers with absent/present boundaries.
+- **Startup ownership.** The sync-start refusal owner has 73 histories across
+  ordinary eager, cold advanced, and warm advanced receivers. Constructor
+  refusals observe cache entries with infinite retention before teardown.
+  Five histories let an external Query Core observer adopt the new Query
+  inside the throwing callback. Warm reach uses actual runtime entry.
+  Startup maintenance refusal has 40 histories across memory and native
+  SQLite, scan/key/constructor/subscription failure, retirement, cancellation,
+  cache data, and peers. Eager histories claim no cancelled acquisition.
+- **Cold cut.** `ordered-runtime.initial-cut`, in the existing ordered runtime
+  startup owner, holds/releases actual module delivery. Two cold and two warm
+  histories compare immediate and settled rows/status independently of the
+  production module-cache getter. Two corrupt traces fail its comparison.
+  The 2026-11-28 maintainer decision remains unchanged.
+- **Fractional bounds.** `ivm.fractional-key-bounds` is owned by
+  [fractional-index-oracle.test.ts](../../packages/db-ivm/tests/operators/fractional-index-oracle.test.ts).
+  It checks all 169 pairs of thirteen valid/open bounds. The former library
+  supplies compatible valid keys. Strict inequality independently rejects
+  twelve equal and 66 reversed pairs.
+- **RED and GREEN.** Unchanged production fails 313 cold-receiver checks,
+  thirteen startup resource histories, four parent capability histories,
+  two metadata histories, and all 78 contradictory fractional pairs. The
+  corrected cursor comparison rejects a missing capability before delivery.
+  Repaired comparisons pass. The review record distinguishes setup failures
+  and a corrected inclusive-boundary fixture from valid product evidence.
+- **Sensitivity.** Removing opcode support, capability checks, constructor
+  tracking, or deferred admission rollback fails the corresponding comparison.
+  Removing adopted Queries fails five peer controls. Removing import priming
+  passed the old warm claim but fails all eight improved histories. A swapped
+  same-typed binding fails the source wiring check. An unsafe property used
+  only by an imported distribution fixture now fails the mangling scan.
+- **Limits.** Finite scalar/bound domains, one startup refusal/retention entry,
+  bounded peers, real Query Core and native SQLite, and controlled failures and
+  module delivery. These checks establish no browser network-delivery,
+  multi-process, arbitrary custom-alphabet, or arbitrary callback-program claim.
+  No accepted comparison or random run budget was relaxed.
+
+### Public inferred returns and cold window operations
+
+The [2026-11-30 review record](oracle-reviews/2026-11-30-public-returns-and-cold-windows.md)
+preserves the joint pre-edit gate for review 6122081418 and its ten-item audit.
+
+- **Law and authority.** Public inferred compiler/subscription return shapes
+  retain their declared names in a minified consumer. A cold window move waits
+  for startup and its complete acquisition/publication chain. Atomic window
+  publication, cleanup, and the approved cold initial cut authorize these laws.
+- **Primary owners.** `evaluators.cold-public-ir` retains 613 histories and adds
+  a built compiler-result surface observation. Query DB WHERE reconciliation
+  keeps a nonmatching direct row after an empty provider response; ordered
+  receiving separately measures a leading-value read. `ordered-runtime.window-startup`
+  adds 24 enumerated histories, each with reach one: cold/warm module delivery,
+  success/refusal, literal/Promise provider, retirement, and superseding moves.
+  Immediate, held-provider, and settlement cuts compare completion and windows.
+- **Ownership and cursor reach.** Startup refusal now has 81 histories,
+  separating advanced option refusal from an actual prepared-observer
+  subscription refusal. Existing ordinary states have two peer witnesses;
+  adoption states each have one. The 40 startup-maintenance histories observe
+  deferred eager Collection listeners before cleanup. Eight cursor-capability
+  histories cross native/bare readers with absent/1/2/3 boundaries; independent
+  continuation/equality observations cover each adjacent numeric point.
+- **RED and sensitivity.** Unchanged a670d2633 fails twelve built public-result
+  checks and sixteen cold-window histories. Five mutants passed the old checks
+  and fail the improved comparisons: skipped WHERE reconciliation (80), skipped
+  ordered evaluation (80), replacement of the prepared observer (8), omitted
+  deferred listener disposal (14), and a defaulted positional receiver (1).
+  Inclusive cursor continuation fails three native boundary histories. A
+  nested public-result rename absent from receiver strings fails the scanner.
+  Two corrupted traces reject import-only and provider-early completion.
+- **GREEN and limits.** The review record lists final commands and results.
+  Scalar kernels, existing fixed/random budgets, and accepted contracts remain.
+  The histories bound numeric values, one startup, one/two moves, and peers.
+  They use actual core, Query Core and native SQLite with controlled failures.
+  They establish no browser network, multi-process, or arbitrary callback law.
+
+## Unindexed ordered snapshot work (#2491)
+
+The cursor oracle also owns the local ordering observed through
+`Collection.currentStateAsChanges` after preload. It uses an independent
+nullable tuple comparison and the collection's public iteration order to
+judge prefixes and full snapshots, including the order of rows tied on every
+authored term. The leading nested getter has no redundant root-field alias.
+Its four-row driver inserts two copies of each generated tuple under distinct
+keys. The constructed histories copy the generated boundary into the
+candidate's authored terms, with five full ties per campaign for each of
+the exact-width and partial-width grammars.
+
+The #2491 scan work target is at most one read of the stable leading order
+field per input row during one snapshot. Both seeded and random campaigns
+enforce it by counting each row separately for limits zero, one, two, four,
+and no limit. Calibrations reject swapping only the final tied pair after a correct
+prefix, and two reads of one row even when the total remains below four. The
+parent and a mutant that reads values on every comparison both exceed four
+reads. This evidence covers
+unindexed, nullable numeric terms and stable nested getters. It does not
+cover indexed traversal, stateful getters, or adapter continuation.
+
+The [tail-order review](https://github.com/TanStack/db/pull/2502#discussion_r4745793065)
+found that the limit-one and limit-two observations on `ef89740b6` could not
+judge the final tied pair. The added calibration fails with those original
+limits because the check accepts the wrong observation. Including limit four
+and no limit rejects that swap; the cursor oracle's 64 tests pass on unchanged
+production. Each width grammar retains five constructed full-tie histories
+in each fixed-seed and random campaign, with the same generated run budgets.
+
+## B-tree equality conjuncts (#2491)
+
+The WHERE predicate publication oracle runs each history unindexed, with a
+BasicIndex, and with ordinary and custom-comparator BTreeIndex paths. When an
+indexed field has a direct equality conjunct, an additional `optimizedOnly`
+snapshot after subscription and every source transaction must equal the same
+independent Kleene result. These checkpoints distinguish an incorrect exact
+bucket from full-scan fallback and from stale membership after writes. A mutant that supplies an
+empty bucket for a matching B-tree equality conjunct fails both generated
+campaigns and the fixed matching-row history.
+
+
+## Core indexed snapshot oracle review (2026-11-30)
+
+The cursor owner now keeps generated full ties and distinct leading values,
+checks zero-width snapshots with the same tuple model, and binds its legacy
+calibrations to explicit histories. An unrelated builder failure propagates as
+a driver error instead of counting as a law rejection.
+
+The WHERE publication owner observes callback types and keys, retaining
+multiplicity while ignoring independent-key order. Its expected messages come
+from before/after independent predicate membership and accepted changed keys.
+Direct and eligible index-only snapshots run after subscription and every
+source transaction. A built-in BTree path with a custom comparator groups
+non-null values together while exact WHERE equality still distinguishes them.
+
+Constructed conjunction histories move one row out and one row in, then run
+the generated suffix. Each campaign enforces all four receiving paths: scan,
+BasicIndex, BTreeIndex and comparator-group BTreeIndex. Missing-state
+calibrations reject omitted paths. These extend the existing owners; no new
+oracle is introduced. See the [review evidence](oracle-reviews/2026-11-30-core-index-oracle-review.md)
+for source-mutant results, finite limits and the pinned gap runner's unresolved baseline failure.

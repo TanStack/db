@@ -12,6 +12,23 @@ import {
 } from '../utils/comparison.js'
 import { codedMessage, codedWarning, devBuild } from '../error-message.js'
 import { CollectionConfigurationError } from '../errors.js'
+import {
+  findIndexForField,
+  optimizeExpressionWithIndexes,
+} from '../utils/index-optimization.js'
+import { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
+import { OrderedSourceLoader } from '../query/live/ordered-source-loader.js'
+import { ensureIndexForExpression, ensureIndexForField } from './auto-index.js'
+import {
+  cloneCollectionIndexMetadata,
+  createCollectionIndexMetadata,
+} from './index-metadata.js'
+import {
+  INDEX_RUNTIME,
+  builtInIndexResolverNames,
+  readExactBucket,
+} from './index-runtime.js'
+import type { IndexRuntime } from './index-runtime.js'
 import type { CompiledSingleRowExpression } from '../query/compiler/evaluators.js'
 import type { RangeQueryOptions } from './btree-index.js'
 import type { CompareOptions } from '../query/builder/types.js'
@@ -68,7 +85,21 @@ export const IndexOperation = comparisonFunctions
 
 export { indexableOperations } from '../query/builder/functions.js'
 
-export const builtInIndexResolverNames = new WeakMap<object, string>()
+export { builtInIndexResolverNames, readExactBucket }
+export { reversedRangeOperation } from './index-runtime.js'
+export type { RangeOperation } from './index-runtime.js'
+
+const baseIndexRuntime: IndexRuntime = {
+  findIndexForField,
+  optimizeExpressionWithIndexes,
+  ensureIndexForField,
+  ensureIndexForExpression,
+  createCollectionIndexMetadata,
+  cloneCollectionIndexMetadata,
+  buildCursor,
+  buildCursorCurrent,
+  OrderedSourceLoader,
+}
 
 /**
  * Type for index operation values
@@ -78,6 +109,12 @@ export type IndexOperation = (typeof comparisonFunctions)[number]
 export interface IndexComparisonOptions {
   compareFn?: (a: any, b: any) => number
   compareOptions?: CompareOptions
+}
+
+/** Synchronous key iteration and membership shared by native and draft buckets. */
+export type KeyBucket<TKey> = {
+  keys: () => IterableIterator<TKey>
+  has: (key: TKey) => boolean
 }
 
 /** The read-side surface consumers use on a resolved (possibly reversed) index. */
@@ -92,6 +129,7 @@ export type IndexReader<TKey extends string | number = string | number> = Pick<
   | `supportsRangeOptimization`
   | `supportsOrderOptimization`
   | `canOptimizeRangeFor`
+  | typeof readExactBucket
 >
 
 export interface IndexInterface<
@@ -106,6 +144,7 @@ export interface IndexInterface<
 
   lookup: (operation: IndexOperation, value: any) => Set<TKey>
 
+  [readExactBucket]?: (value: unknown) => KeyBucket<TKey> | undefined
   equalityLookup: (value: any) => Set<TKey>
   inArrayLookup: (values: Array<any>) => Set<TKey>
 
@@ -160,6 +199,14 @@ export interface IndexInterface<
 export abstract class BaseIndex<
   TKey extends string | number = string | number,
 > implements IndexInterface<TKey> {
+  static get [INDEX_RUNTIME](): IndexRuntime {
+    return baseIndexRuntime
+  }
+
+  get [INDEX_RUNTIME](): IndexRuntime {
+    return baseIndexRuntime
+  }
+
   public readonly id: number
   public readonly name?: string
   public readonly expression: BasicExpression
@@ -530,7 +577,7 @@ function indexPreparationRequired(): CollectionConfigurationError {
   return new CollectionConfigurationError(
     devBuild() && process.env.NODE_ENV !== `production`
       ? `An index used in a live-query publication must support private preparation`
-      : codedMessage(263),
+      : codedMessage(266),
   )
 }
 
@@ -539,7 +586,7 @@ export function indexOldValueMismatch(key: string | number): Error {
   return new Error(
     devBuild() && process.env.NODE_ENV !== `production`
       ? `Index old value for key ${key} does not match its current membership`
-      : codedMessage(265, { key }),
+      : codedMessage(268, { key }),
   )
 }
 

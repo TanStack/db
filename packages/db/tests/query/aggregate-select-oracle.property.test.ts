@@ -389,6 +389,8 @@ function shapeHasAggregate(shape: Shape): boolean {
  * orderBy aggregate only.
  */
 type Stripped = `none` | `grouping` | `runtime` | `orderBy`
+const runtimeForms = [`absent`, `legacy parent filters`, `incomplete`] as const
+type RuntimeForm = (typeof runtimeForms)[number]
 
 /** Every error the model says applies. The query must throw one of them. */
 function modelErrors(
@@ -1029,7 +1031,11 @@ function buildSelect(
  * includes. Source refs are kept as they are, because their identity is the
  * compiled input identity.
  */
-function withoutOperatorCode<T>(value: T, stripped: Stripped): T {
+function withoutOperatorCode<T>(
+  value: T,
+  stripped: Stripped,
+  runtimeForm: RuntimeForm,
+): T {
   const grouping = stripped === `grouping`
   const runtime = stripped === `runtime`
   const copied = (node: any, fields: Record<string, unknown>) =>
@@ -1044,7 +1050,16 @@ function withoutOperatorCode<T>(value: T, stripped: Stripped): T {
     if (node instanceof IncludesSubquery)
       return copied(node, {
         query: strip(node.query),
-        ...(runtime ? { runtime: undefined } : {}),
+        ...(runtime
+          ? {
+              runtime:
+                runtimeForm === `legacy parent filters`
+                  ? (node.parentFilters ?? [])
+                  : runtimeForm === `incomplete`
+                    ? { ...node.runtime, builder: undefined }
+                    : undefined,
+            }
+          : {}),
       })
     if (node instanceof QueryRef)
       return copied(node, { query: strip(node.query) })
@@ -1147,6 +1162,7 @@ type History = {
   union?: boolean
   bareKeys?: boolean
   stripped?: Stripped
+  runtimeForm?: RuntimeForm
   alone?: boolean
 }
 
@@ -1159,6 +1175,7 @@ async function runHistory({
   union = false,
   bareKeys = false,
   stripped = `none`,
+  runtimeForm = `absent`,
   alone = false,
 }: History): Promise<void> {
   const grouped = grouping !== `none`
@@ -1182,7 +1199,10 @@ async function runHistory({
       first?.by === `agg` ? first : { by: `agg`, fn: `sum`, dir: `asc` }
     top = { fields: { f0: { k: `agg`, fn: term.fn } }, orderBy: [term] }
   }
-  if (stripped === `runtime`) reach?.reach(`include runtime stripped`)
+  if (stripped === `runtime`) {
+    reach?.reach(`include runtime stripped`)
+    reach?.reach(`include runtime ${runtimeForm}`)
+  }
   for (const s of [top, nested]) {
     if (s.include?.wrap === `bare`)
       reach?.reach(`bare include: ${s.include.at}`)
@@ -1304,7 +1324,7 @@ async function runHistory({
       : new BaseQueryBuilder(
           stripped === `orderBy`
             ? withoutOrderByGrouping(getQueryIR(built))
-            : withoutOperatorCode(getQueryIR(built), stripped),
+            : withoutOperatorCode(getQueryIR(built), stripped, runtimeForm),
         )
   // Each term is one `orderBy` call, in order; a string term passes the
   // documented locale collation.
@@ -1580,6 +1600,7 @@ const historyFor = (
     union: fc.boolean(),
     bareKeys: fc.boolean(),
     stripped,
+    runtimeForm: fc.constantFrom(...runtimeForms),
     alone,
   })
 
@@ -1749,11 +1770,20 @@ function requiredHistory(
     ],
   }
 }
+const expandRuntimeForms = (entries: ReadonlyArray<History>) =>
+  entries.flatMap((entry) =>
+    entry.stripped === `runtime`
+      ? runtimeForms.map((runtimeForm) => ({ ...entry, runtimeForm }))
+      : [entry],
+  )
+
 const resolveRequiredHistories = (
   inputs: ReadonlyArray<RequiredHistoryInput>,
 ) =>
-  inputs.map((input, index) =>
-    requiredHistory(structuralHistories[index]!, input),
+  expandRuntimeForms(
+    inputs.map((input, index) =>
+      requiredHistory(structuralHistories[index]!, input),
+    ),
   )
 
 /** The states the operator laws need; each campaign must reach all of them. */
@@ -1770,6 +1800,7 @@ const reachStates = [
   `grouping stripped alone: one group`,
   `grouping stripped alone: HAVING aggregate`,
   `include runtime stripped`,
+  ...runtimeForms.map((form) => `include runtime ${form}` as const),
   `orderBy aggregate stripped beside a select aggregate`,
   `an aggregate orders the published rows`,
   `a number select field orders the published rows`,
@@ -1846,7 +1877,10 @@ describe(`aggregate select shapes`, () => {
       'src/query/live-query-collection.ts#createLiveQueryCollection',
     ],
     histories: [structuralHistories],
-    resolve: (entries) => ({ entries, required: reachStates }),
+    resolve: (entries) => ({
+      entries: expandRuntimeForms(entries),
+      required: reachStates,
+    }),
     model: recordedAssertionJudgment,
     driver: driveHistories,
     check: forwardAssertionJudgment,

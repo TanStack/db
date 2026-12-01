@@ -1,7 +1,8 @@
 import { describe, expect, vi } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { createDeferred } from '../src/deferred.js'
-import { Func, PropRef, Value } from '../src/query/ir.js'
+import { PropRef, Value } from '../src/query/ir.js'
+import { gt } from '../src/query/builder/functions.js'
 import { where } from './collection-subscription-reentrancy-fixture.js'
 import { reentrantSnapshotHistories } from './collection-subscription-lifecycle-grammar-oracle.js'
 import { oracleProperty } from './oracle-config.js'
@@ -82,7 +83,7 @@ async function runSnapshotReentry({
   }
   const requestedWhere =
     phase === `snapshotEvaluation`
-      ? new Func(`gt`, [new PropRef([`id`]), new Value(threshold)])
+      ? gt(new PropRef([`id`]), new Value(threshold))
       : where()
   const loads: Array<LoadSubsetOptions> = []
   const unloads: Array<LoadSubsetOptions> = []

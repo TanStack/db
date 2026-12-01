@@ -9,9 +9,14 @@ import {
   BaseIndex,
   builtInIndexResolverNames,
   indexOldValueMismatch,
+  readExactBucket,
   warnRemovalFailure,
 } from './base-index.js'
-import type { IndexComparisonOptions, IndexOperation } from './base-index.js'
+import type {
+  IndexComparisonOptions,
+  IndexOperation,
+  KeyBucket,
+} from './base-index.js'
 import type { MutableMap } from '../utils/map-draft.js'
 import type { MutableSet } from '../utils/set-draft.js'
 
@@ -307,12 +312,26 @@ export class BTreeIndex<
   }
 
   protected exactBucketKeys(value: any): Iterable<TKey> | undefined {
+    return this.getExactBucket(value)?.keys()
+  }
+
+  [readExactBucket](value: unknown): KeyBucket<TKey> | undefined {
+    const constructorIdentity: unknown = this.constructor
+    if (
+      constructorIdentity === BTreeIndex &&
+      this.lookup === builtInLookup &&
+      this.equalityLookup === builtInEqualityLookup
+    ) {
+      return this.getExactBucket(value)
+    }
+    return undefined
+  }
+
+  private getExactBucket(value: unknown): KeyBucket<TKey> | undefined {
     const exact = normalizeValue(value)
     const reference = this.valueMap.get(exact)
     const group = reference && this.groupState(reference)
-    return group?.buckets
-      ? group.buckets.get(exact)!.keys()
-      : group?.keys.keys()
+    return group?.buckets ? group.buckets.get(exact)! : group?.keys
   }
 
   rangeQuery(options: RangeQueryOptions = {}): Set<TKey> {
@@ -389,3 +408,6 @@ export class BTreeIndex<
 }
 
 builtInIndexResolverNames.set(BTreeIndex, 'BTreeIndex')
+
+const builtInLookup = BTreeIndex.prototype.lookup
+const builtInEqualityLookup = BTreeIndex.prototype.equalityLookup

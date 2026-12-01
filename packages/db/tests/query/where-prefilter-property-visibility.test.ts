@@ -6,6 +6,7 @@
  */
 import { expect, it } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
+import { isUndefined } from '../../src/query/builder/functions.js'
 import { Func, PropRef, Value } from '../../src/query/ir.js'
 import { mockSyncCollectionOptions } from '../utils.js'
 
@@ -159,7 +160,7 @@ it.each(['inherited', 'non-enumerable'] as const)(
       await collection.stateWhenReady()
       const hidden = new Func('and', [
         new Func('eq', [new PropRef(['id']), new Value('hidden')]),
-        new Func('isUndefined', [new PropRef(['v'])]),
+        isUndefined(new PropRef(['v'])),
       ])
       expect(
         collection

@@ -50,9 +50,6 @@
     "dist",
     "src"
   ],
-  "dependencies": {
-    "fractional-indexing": "^3.4.0"
-  },
   "peerDependencies": {
     "typescript": ">=4.7"
   },
@@ -63,6 +60,7 @@
   },
   "devDependencies": {
     "@vitest/coverage-istanbul": "^5.1.0",
+    "fractional-indexing": "^3.4.0",
     "temporal-polyfill": "^0.3.2"
   }
 }

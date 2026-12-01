@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { DeduplicatedLoadSubset } from '../../src/query/subset-dedupe'
 import { eq, gt } from '../../src/query/builder/functions'
-import { Func, PropRef, Value } from '../../src/query/ir'
-import { compileSingleRowExpression } from '../../src/query/compiler/evaluators'
+import { Func, PropRef, Value } from '../../src/query/public-ir'
+import { compileSingleRowExpression } from '../../src/query/compiler/public-evaluators'
 import type { LoadSubsetFn, LoadSubsetOptions } from '../../src/types'
 
 const ref = (name: string) => new PropRef([name])

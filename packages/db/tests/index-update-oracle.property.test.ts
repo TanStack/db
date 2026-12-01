@@ -4388,7 +4388,7 @@ oracleProperty({
   law: {
     statement: oldMembershipLaw,
     authority:
-      'AGENTS fail-fast-before-established-state rule; keyed derived-multimap ownership; valid absent and identical membership removal rules; published diagnostic site265.',
+      'AGENTS fail-fast-before-established-state rule; keyed derived-multimap ownership; valid absent and identical membership removal rules; published diagnostic site268.',
     limits:
       'Owned-key remove/update, numeric keys and values, comparator-equal exact-different old values, another existing comparator group and missing exact values, with two to six peers. Update candidates may differ, equal the current value or equal the claimed old value. Development, production and process-free hosts. No absent-update or competing-write outcome policy.',
   },

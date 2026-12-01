@@ -637,7 +637,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sqlite-boolean-arity-oracle.test.ts`,
     `sqlite-persistence`,
-    `boolean-arity-fixed`,
+    `boolean-arity-fixed cold-received-predicate`,
   ],
   [
     `browser-db-sqlite-persistence/tests/opfs-page-lifecycle-oracle.test.ts`,
@@ -1215,12 +1215,12 @@ const ownerGroups: ReadonlyArray<
   [
     `query-db-collection/tests/ownership-lifecycle.oracle.test.ts`,
     `query-db.ownership`,
-    `reacquisition published-owners direct-lifetime direct-order overlap`,
+    `reacquisition startup-retirement cold-startup-retirement published-owners direct-lifetime direct-order overlap`,
   ],
   [
     `query-db-collection/tests/ownership-settlement.oracle.test.ts`,
     `query-db.ownership`,
-    `application-failure handler-failure empty-result reentrant-receipt invalid-result deferred-result deferred-cleanup recovered-result eager-recovery retained-invalid overlapping-deferral independent-result`,
+    `application-failure cold-refetch sync-start-refusal handler-failure empty-result reentrant-receipt invalid-result deferred-result deferred-cleanup recovered-result eager-recovery retained-invalid overlapping-deferral independent-result`,
   ],
   [
     `query-db-collection/tests/ownership-settlement.oracle.test.ts`,
@@ -1904,6 +1904,11 @@ const ownerGroups: ReadonlyArray<
     `topk-batch-relations topk-batch-file-independent topk-batch-shared-subtrees topk-batch-unrelated-payloads topk-batch-long-cancellation`,
   ],
   [
+    `db-ivm/tests/operators/fractional-index-oracle.test.ts`,
+    `ivm`,
+    `fractional-key-bounds`,
+  ],
+  [
     `db-ivm/tests/operators/topk-support-window-oracle.test.ts`,
     `ivm`,
     `topk-support-window topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy`,
@@ -1920,6 +1925,31 @@ const ownerGroups: ReadonlyArray<
     `settled-history`,
   ],
   [`db/tests/query/compiler/evaluators-oracle.test.ts`, `evaluators`, `like`],
+  [
+    `db/tests/collection-index-value-oracle.test.ts`,
+    `collection-index`,
+    `runtime-metadata cursor-capability`,
+  ],
+  [
+    `db/tests/query/subquery-user-value-oracle.test.ts`,
+    `subquery`,
+    `public-parent-routing include-payload-projection`,
+  ],
+  [
+    `query-db-collection/tests/reload-housekeeping-oracle.test.ts`,
+    `query-db.retention`,
+    `startup-expiry-race startup-scan-refusal`,
+  ],
+  [
+    `db/tests/query/ordered-runtime-startup-oracle.test.ts`,
+    `ordered-runtime`,
+    `startup initial-cut window-startup`,
+  ],
+  [
+    `db/tests/query/compiler/cold-public-ir-oracle.test.ts`,
+    `evaluators`,
+    `cold-public-ir`,
+  ],
   [
     `db/tests/sync-metadata-session-oracle.property.test.ts`,
     `sync-metadata-session`,
@@ -2485,6 +2515,19 @@ const reseededProperties = new Set<string>()
 // Keep their literal registry names here; the owner groups still supply their
 // receiving files and any shared source module.
 const enumeratedProperties = new Set([
+  `evaluators.cold-public-ir`,
+  `sqlite-persistence.cold-received-predicate`,
+  `query-db.ownership.sync-start-refusal`,
+  `ordered-runtime.startup`,
+  `ordered-runtime.initial-cut`,
+  `ordered-runtime.window-startup`,
+  `query-db.retention.startup-expiry-race`,
+  `query-db.retention.startup-scan-refusal`,
+  `subquery.public-parent-routing`,
+  `subquery.include-payload-projection`,
+  `collection-index.runtime-metadata`,
+  `collection-index.cursor-capability`,
+  `ivm.fractional-key-bounds`,
   `adapter.convex.persisted-demand-peer.node-sqlite`,
   `adapter.convex.persisted-demand-peer.chromium-opfs`,
   ...[`query`, `electric`, `powersync`, `trailbase`, `convex`].flatMap(
@@ -2517,6 +2560,8 @@ const enumeratedProperties = new Set([
   `query-db.ownership.direct-order`,
   `query-db.ownership.overlap`,
   `query-db.ownership.application-failure`,
+  `query-db.ownership.cold-startup-retirement`,
+  `query-db.ownership.cold-refetch`,
   `query-db.ownership.handler-failure`,
   `query-db.ownership.empty-result`,
   `query-db.ownership.reentrant-receipt`,

@@ -1,13 +1,18 @@
 import { normalizeExpressionPaths } from '../compiler/expressions.js'
 import { getTruncateReplayDiscard } from '../../collection/subscription.js'
-import { OrderedSourceLoader } from './ordered-source-loader.js'
+import { getIndexRuntimeFromReader } from '../../indexes/index-runtime.js'
+import {
+  getLoadedOnDemandRuntime,
+  loadOnDemandRuntime,
+} from './on-demand-runtime.js'
 import {
   computeSubscriptionOrderByHints,
   reconcileChangesForD2,
   sendChangesToInput,
   splitUpdates,
 } from './utils.js'
-import { SubsetDemandController } from './subset-demand-controller.js'
+import type { OrderedSourceLoader } from './ordered-source-loader.js'
+import type { SubsetDemandController } from './subset-demand-controller.js'
 import type { Collection } from '../../collection/index.js'
 import type {
   ChangeMessage,
@@ -49,14 +54,11 @@ export class CollectionSubscriber<
   // Direct load tracking callback for ordered path (set during subscribeToOrderedChanges,
   // used by loadNextItems for subsequent requestLimitedSnapshot calls)
   private orderedLoader: OrderedSourceLoader | undefined
+  private orderedLoaderStart: Promise<void> | undefined
   // Each needed key's failed request is a request error until a later load
-  // of the key succeeds or the query no longer needs it.
-  private readonly demand = new SubsetDemandController((planId, key, error) => {
-    const request = `${planId}:${key}`
-    if (error)
-      this.collectionConfigBuilder.reportFailedRequest(request, [error])
-    else this.collectionConfigBuilder.clearFailedRequest(request)
-  })
+  // of the key succeeds or the query no longer needs it. Lazily created when
+  // lazy demand is actually used.
+  private demand: SubsetDemandController | undefined
 
   constructor(
     private sourceId: string,
@@ -223,7 +225,7 @@ export class CollectionSubscriber<
       }
 
       try {
-        this.demand.clear()
+        this.demand?.clear()
       } finally {
         subscription.unsubscribe()
       }
@@ -240,7 +242,15 @@ export class CollectionSubscriber<
     plan: LazyDemandPlan,
     keys: Set<unknown>,
   ): true | undefined {
-    const update = this.demand.setDemand(subscription, plan, keys)
+    const demand = (this.demand ??= new plan.SubsetDemandController(
+      (planId, key, error) => {
+        const request = `${planId}:${key}`
+        if (error)
+          this.collectionConfigBuilder.reportFailedRequest(request, [error])
+        else this.collectionConfigBuilder.clearFailedRequest(request)
+      },
+    ))
+    const update = demand.setDemand(subscription, plan, keys)
     if (!update.changed) return
 
     // A synchronous demand has no participant to keep. The current graph
@@ -339,6 +349,8 @@ export class CollectionSubscriber<
   ): CollectionSubscription {
     // Use a holder to forward-reference subscription in the callback
     const subscriptionHolder: { current?: CollectionSubscription } = {}
+    const syncRunGeneration =
+      this.collectionConfigBuilder.getSyncRunGeneration()
 
     const sendChangesInRange = (
       changes: Iterable<ChangeMessage<any, string | number>>,
@@ -417,7 +429,7 @@ export class CollectionSubscriber<
         if (!loader) return
         loader.revalidateLoadedCoverage()
         this.collectionConfigBuilder.scheduleGraphRunIfSyncRunCurrent(
-          this.collectionConfigBuilder.getSyncRunGeneration(),
+          syncRunGeneration,
         )
       },
     )
@@ -431,34 +443,63 @@ export class CollectionSubscriber<
       this.orderedLoader = undefined
     })
 
-    this.orderedLoader = new OrderedSourceLoader(
-      orderByInfo,
-      subscription,
-      this.alias,
-      (result, holdPublication, settlesAsync, options) => {
-        if (result instanceof Promise) {
-          // A literal answer from a joined repair can still leave its next
-          // acquisition pending. Other literal repairs publish in this turn.
-          this.collectionConfigBuilder.trackOrderedLoadPromise(
-            result,
-            holdPublication &&
-              (settlesAsync ||
-                Boolean(orderByInfo.joinedFilterSourceIds?.length)) &&
-              !subscription.hasPendingTruncateReplacement,
-          )
-        }
-        onLoadSubsetResult(result, options)
-      },
-      () =>
-        this.collectionConfigBuilder.liveQueryCollection?.status === `ready` &&
-        !this.collectionConfigBuilder.hasActiveWindowOperation(),
-      () => this.collectionConfigBuilder.getGraphInputRevision(),
-      () =>
-        orderByInfo.joinedFilterSourceIds?.some((sourceId) =>
-          this.collectionConfigBuilder.hasPendingJoinedWork(sourceId),
-        ) ?? false,
-    )
-    this.orderedLoader.start()
+    const startLoader = (LoaderCtor: typeof OrderedSourceLoader) => {
+      if (!subscriptionHolder.current) return
+      const loader = new LoaderCtor(
+        orderByInfo,
+        subscription,
+        this.alias,
+        (result, holdPublication, settlesAsync, options) => {
+          if (result instanceof Promise) {
+            // A literal answer from a joined repair can still leave its next
+            // acquisition pending. Other literal repairs publish in this turn.
+            this.collectionConfigBuilder.trackOrderedLoadPromise(
+              result,
+              holdPublication &&
+                (settlesAsync ||
+                  Boolean(orderByInfo.joinedFilterSourceIds?.length)) &&
+                !subscription.hasPendingTruncateReplacement,
+            )
+          }
+          onLoadSubsetResult(result, options)
+        },
+        () =>
+          this.collectionConfigBuilder.liveQueryCollection?.status ===
+            `ready` && !this.collectionConfigBuilder.hasActiveWindowOperation(),
+        () => this.collectionConfigBuilder.getGraphInputRevision(),
+        () =>
+          orderByInfo.joinedFilterSourceIds?.some((sourceId) =>
+            this.collectionConfigBuilder.hasPendingJoinedWork(sourceId),
+          ) ?? false,
+      )
+      this.orderedLoader = loader
+      loader.start()
+    }
+
+    const LoaderCtor =
+      getIndexRuntimeFromReader(orderByInfo.index)?.OrderedSourceLoader ??
+      getLoadedOnDemandRuntime()?.OrderedSourceLoader
+    if (LoaderCtor) {
+      startLoader(LoaderCtor)
+    } else {
+      const pendingStart = (this.orderedLoaderStart = loadOnDemandRuntime()
+        .then((runtime) => {
+          this.orderedLoaderStart = undefined
+          startLoader(runtime.OrderedSourceLoader)
+          if (subscriptionHolder.current) {
+            this.collectionConfigBuilder.scheduleGraphRunIfSyncRunCurrent(
+              syncRunGeneration,
+            )
+          }
+        })
+        .catch((error: unknown) => {
+          if (subscriptionHolder.current)
+            this.collectionConfigBuilder.recordSubsetError(error, true)
+          throw error
+        }))
+      this.collectionConfigBuilder.trackOrderedLoadPromise(pendingStart, true)
+      this.collectionConfigBuilder.trackSubsetLoadPromise(pendingStart)
+    }
 
     return subscription
   }
@@ -483,7 +524,7 @@ export class CollectionSubscriber<
         this.collectionConfigBuilder.failReplay(this.sourceId, errors)
       else this.collectionConfigBuilder.settleReplayedRequests(this.sourceId)
       this.collectionConfigBuilder.settleRootLoad(this.sourceId)
-      this.demand.clearRequestErrors()
+      this.demand?.clearRequestErrors()
     }
     return {
       start: (retired) => onStart?.(retired),
@@ -529,9 +570,13 @@ export class CollectionSubscriber<
     }
 
     try {
-      const pending = this.orderedLoader?.loadMore(
-        this.collectionConfigBuilder.getActiveWindowOperationGeneration(),
-      )
+      // Startup joins the operation before a loader exists. Its requests and
+      // continuations then join through the existing subset-load tracker.
+      const pending =
+        this.orderedLoaderStart ??
+        this.orderedLoader?.loadMore(
+          this.collectionConfigBuilder.getActiveWindowOperationGeneration(),
+        )
       if (pending) {
         this.collectionConfigBuilder.trackSubsetLoadOperationPromise(pending)
       }

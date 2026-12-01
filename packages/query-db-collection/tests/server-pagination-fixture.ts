@@ -1,10 +1,21 @@
 import { QueryClient } from '@tanstack/query-core'
-import { BTreeIndex, createCollection } from '@tanstack/db'
+import {
+  BTreeIndex,
+  IR,
+  and,
+  createCollection,
+  eq,
+  gt,
+  gte,
+  inArray,
+  lt,
+  lte,
+  not,
+  or,
+} from '@tanstack/db'
 import { queryCollectionOptions } from '../src/index'
 import { evaluateReferenceExpression } from '../../db/tests/reference-expression-oracle'
-import { Func, PropRef, Value } from '../../db/src/query/ir'
 import type { LoadSubsetOptions } from '@tanstack/db'
-import type { BasicExpression } from '../../db/src/query/ir'
 
 export { QueryClient }
 
@@ -47,19 +58,19 @@ function numeric(value: unknown): value is number {
 function expression(
   input: unknown,
   kind: `number` | `numbers` | `boolean`,
-): BasicExpression {
+): IR.BasicExpression {
   const node = record(input, [`type`, `path`, `value`, `name`, `args`])
   if (node.type === `val`) {
     record(input, [`type`, `value`])
     if (kind === `numbers`) {
       const values = list(node.value)
       if (!values.every(numeric)) return invalid()
-      return new Value([...values])
+      return new IR.Value([...values])
     }
     if (
       kind === `number` ? numeric(node.value) : typeof node.value === `boolean`
     )
-      return new Value(node.value)
+      return new IR.Value(node.value)
     return invalid()
   }
   if (node.type === `ref` && kind === `number`) {
@@ -67,30 +78,41 @@ function expression(
     const path = list(node.path)
     if (path.length !== 1 || (path[0] !== `id` && path[0] !== `rank`))
       return invalid()
-    return new PropRef([path[0]])
+    return new IR.PropRef([path[0]])
   }
   if (node.type !== `func` || kind !== `boolean`) return invalid()
   record(input, [`type`, `name`, `args`])
   const args = list(node.args)
   if (node.name === `and` || node.name === `or`) {
     if (!args.length) return invalid()
-    return new Func(
-      node.name,
-      args.map((arg) => expression(arg, `boolean`)),
-    )
+    const mapped = args.map((arg) => expression(arg, `boolean`))
+    if (mapped.length === 1) return mapped[0]!
+    const [first, second, ...rest] = mapped
+    return node.name === `and`
+      ? and(first!, second!, ...rest)
+      : or(first!, second!, ...rest)
   }
   if (node.name === `not` && args.length === 1)
-    return new Func(`not`, [expression(args[0], `boolean`)])
-  if (
-    typeof node.name !== `string` ||
-    ![`eq`, `gt`, `gte`, `lt`, `lte`, `in`].includes(node.name) ||
-    args.length !== 2
-  )
-    return invalid()
-  return new Func(node.name, [
-    expression(args[0], `number`),
-    expression(args[1], node.name === `in` ? `numbers` : `number`),
-  ])
+    return not(expression(args[0], `boolean`))
+  if (typeof node.name !== `string` || args.length !== 2) return invalid()
+  const left = expression(args[0], `number`)
+  const right = expression(args[1], node.name === `in` ? `numbers` : `number`)
+  switch (node.name) {
+    case `eq`:
+      return eq(left, right)
+    case `gt`:
+      return gt(left, right)
+    case `gte`:
+      return gte(left, right)
+    case `lt`:
+      return lt(left, right)
+    case `lte`:
+      return lte(left, right)
+    case `in`:
+      return inArray(left, right)
+    default:
+      return invalid()
+  }
 }
 
 function freezeStatic<T>(value: T): T {

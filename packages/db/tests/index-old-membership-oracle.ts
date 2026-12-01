@@ -16,7 +16,7 @@ import type { Observation, Verdict } from './oracle-config.js'
  * values, another comparator group and a missing exact value distinguish the
  * three contradictory paths. Public count, exact lookup, full forward/reverse
  * order and a next legal write judge preserved state. The coded diagnostic
- * follows error site265; the invariant does not prescribe any other message.
+ * follows error site268; the invariant does not prescribe any other message.
  */
 const indexes = ['BasicIndex', 'BTreeIndex'] as const
 const cases = [
@@ -194,7 +194,7 @@ export function modelOldMembership(
         message:
           history.mode === 'development'
             ? `Index old value for key ${history.key} does not match its current membership`
-            : `TanStack DB error 265 (key=${history.key}): https://tanstack.com/db/latest/docs/errors#error-265`,
+            : `TanStack DB error 268 (key=${history.key}): https://tanstack.com/db/latest/docs/errors#error-268`,
       }
     : returned()
   return [
