@@ -28,6 +28,8 @@ const config = defineConfig({
         `tests/sync-metadata-session-sqlite-oracle.test.ts`,
         `tests/sync-metadata-buffered-recovery-oracle.test.ts`,
         `tests/shared-logical-scheduling-oracle.test.ts`,
+        `tests/persisted-peer-claim-admission-oracle.test.ts`,
+        `tests/persisted-peer-gap-demand-oracle.test.ts`,
         `tests/persisted-peer-read-authority-oracle.test.ts`,
         `tests/persisted-retired-peer-work-oracle.test.ts`,
         `tests/persisted-reload-replacement-oracle.test.ts`,

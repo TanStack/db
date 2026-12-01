@@ -2829,6 +2829,7 @@ const ownerReplayConfigs = new Map([
     `adapter-persisted-demand-peer-oracle.browser.test.ts`,
     `adapter-persisted-demand-acceptance-oracle.browser.test.ts`,
     `persisted-source-fifo-oracle.browser.test.ts`,
+    `reload-class-oracle.browser.test.ts`,
     `resume-row-projection-oracle.browser.test.ts`,
     `native-powersync-batch-decode-oracle.browser.test.ts`,
     `trailbase-mutation-events-oracle.browser.test.ts`,

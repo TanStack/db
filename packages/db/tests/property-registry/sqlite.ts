@@ -8,6 +8,7 @@ export const properties: ReadonlyArray<string> = [
   `electron.ipc-readiness`,
   `electron.follower-settlement`,
   `sqlite-reload.class.electron-app`,
+  `sqlite-reload.class.chromium-opfs`,
   `sqlite-persistence.typed-value-reopen`,
   `sqlite-persistence.native-temporal-query`,
   `persisted-demand-coverage.cell`,
@@ -116,6 +117,11 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
     `class.electron-app`,
   ],
   [
+    `browser-db-sqlite-persistence/e2e/reload-class-oracle.browser.test.ts`,
+    `sqlite-reload`,
+    `class.chromium-opfs`,
+  ],
+  [
     `db-sqlite-persistence-core/tests/sqlite-temporal-value-oracle.test.ts`,
     `sqlite-persistence`,
     `typed-value-reopen native-temporal-query`,
@@ -159,11 +165,21 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db-sqlite-persistence-core/tests/persisted-peer-read-authority-oracle.test.ts`,
     `persistence`,
-    `bounded-read-source-authority-during-hold covered-metadata-from-newer-read failed-read-recovery-during-reload gap-reply-during-cache-rotation gap-snapshot-validates-held-row known-reload-after-held-delete reset-after-reload-with-held-delete restarted-receiver-accepts-current-notice peer-replay-publishes-row-outcome gap-trigger-across-provider-positions`,
+    `bounded-read-source-authority-during-hold covered-metadata-from-newer-read failed-read-recovery-during-reload gap-reply-during-cache-rotation gap-snapshot-validates-held-row known-reload-after-held-delete reset-after-reload-with-held-delete restarted-receiver-accepts-current-notice peer-replay-publishes-row-outcome gap-trigger-across-provider-positions paged-peer-notice-window peer-reload-overlaps-replacement-baseline scoped-notice-refreshes-demand`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/persisted-peer-claim-admission-oracle.test.ts`,
+    `persistence`,
+    `peer-reload-claim-admission`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/persisted-peer-gap-demand-oracle.test.ts`,
+    `persistence`,
+    `gap-fallback-retains-demand`,
   ],
   [
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
     `persistence`,
-    `hydration-boundary-commit hydration-straddle-fifo hydration-straddle-abort buffered-abort-readiness queued-hydration-publication durable-row-shape accepted-row-validation retirement-during-metadata-read same-term-notice-after-reset targeted-partial-transition targeted-seed-replacement targeted-same-key-order rotated-reacquisition rotated-reacquisition-fixed on-demand-evidence-baseline on-demand-evidence-force-reload persisted-read-row-algebra persisted-read-re-reserve persisted-read-reservation hydration-source-routing buffered-receipt-causal-replay`,
+    `hydration-boundary-commit hydration-straddle-fifo hydration-straddle-abort buffered-abort-readiness queued-hydration-publication durable-row-shape accepted-row-validation retirement-during-metadata-read same-term-notice-after-reset eager-reset-during-startup-metadata targeted-partial-transition targeted-seed-replacement targeted-same-key-order rotated-reacquisition rotated-reacquisition-fixed on-demand-evidence-baseline on-demand-evidence-force-reload persisted-read-row-algebra persisted-read-re-reserve persisted-read-reservation hydration-source-routing buffered-receipt-causal-replay`,
   ],
 ]

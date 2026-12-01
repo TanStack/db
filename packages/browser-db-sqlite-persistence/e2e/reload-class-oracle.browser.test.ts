@@ -1,0 +1,61 @@
+// @vitest-environment node
+/** The fixed reload laws observe real Chromium Web Locks, worker SQL and OPFS. */
+import { afterAll, beforeAll } from 'vitest'
+import {
+  expectedReload,
+  fixedReloadHistories,
+} from '../../db-sqlite-persistence-core/tests/reload-class-oracle'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
+import {
+  captureBrowserHistory,
+  startAdapterChromium,
+} from '../tests/adapter-chromium-host'
+
+let browser: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
+
+beforeAll(async () => {
+  browser = await startAdapterChromium({
+    entry: `/packages/browser-db-sqlite-persistence/e2e/reload-class-oracle.opfs.html`,
+    ready: `runReloadClassHistory`,
+  })
+}, 120_000)
+afterAll(async () => {
+  await browser?.close()
+}, 120_000)
+
+oracleProperty({
+  id: `sqlite-reload.class.chromium-opfs`,
+  law: {
+    statement: `A reload repairs missing setup and preserves lawful rows within the shared model's setup, snapshot, registry, and election budgets.`,
+    authority: `The shared reload-class contract in db-sqlite-persistence-core/tests/reload-class-oracle.ts.`,
+    limits: `The existing fixed reload histories in real Chromium. The page judges the complete SQL and row observation before returning its verdict.`,
+  },
+  owns: [
+    `src/browser-coordinator.ts`,
+    `src/browser-persistence.ts`,
+    `../db-sqlite-persistence-core/src/persisted.ts`,
+  ],
+  histories: fixedReloadHistories.map(([name, history]) => ({ name, history })),
+  label: ({ name }) => name,
+  resolve: ({ history }) => history,
+  model: (history) => expectedReload(history),
+  driver: async (history, observe) => {
+    const host = browser
+    if (!host) throw new Error(`Chromium reload receiving host did not start`)
+    const result = await captureBrowserHistory(host, async () => ({
+      violations: await host.page.evaluate(
+        (input) => window.runReloadClassHistory!(input),
+        history,
+      ),
+    }))
+    observe(`reload comparison`, result)
+  },
+  check: (_, trace) =>
+    differs(
+      `reload comparison`,
+      `real OPFS reload preserves rows and respects the work budget`,
+      trace.find(({ checkpoint }) => checkpoint === `reload comparison`)?.value,
+      { violations: [], browserErrors: [] },
+    ) ?? pass,
+  timeout: 120_000,
+})

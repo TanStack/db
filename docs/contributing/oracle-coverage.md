@@ -5934,6 +5934,9 @@ at an unscheduled provider while a reset publishes a new baseline. It checks
 that the source starts with the new cursor and source progress evidence. A
 reset after startup checks both baseline publications and the original source
 entry. The real Chromium OPFS FIFO receiver still checks scheduled startup.
+The reload-class witness now also registers each of its 30 fixed histories
+as a Vitest case on real Chromium OPFS. Both entry points use the same
+browser driver, model, and reload comparison.
 
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces
