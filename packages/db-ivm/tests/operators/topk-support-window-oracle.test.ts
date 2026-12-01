@@ -4,7 +4,12 @@ import fc from 'fast-check'
 import { D2 } from '../../src/d2.js'
 import { MultiSet } from '../../src/multiset.js'
 import { output } from '../../src/operators/index.js'
-import { topKWithFractionalIndex } from '../../src/operators/topKWithFractionalIndex.js'
+import {
+  GroupedTopKWithFractionalIndexOperator,
+  TopKWithFractionalIndexOperator,
+  topKWithFractionalIndex,
+} from '../../src/operators/topKWithFractionalIndex.js'
+import { unaryOperator } from '../../src/unary-operator.js'
 import { groupedTopKWithFractionalIndex } from '../../src/operators/groupedTopKWithFractionalIndex.js'
 import { groupedOrderByWithFractionalIndex } from '../../src/operators/groupedOrderBy.js'
 import { orderByWithFractionalIndex } from '../../src/operators/orderBy.js'
@@ -21,8 +26,8 @@ import {
   orderedKeys,
   selectedWindowKeys,
 } from './topk-window-model-oracle.js'
+import type { Key, RowTopKFactory, Window  } from './topk-window-model-oracle.js'
 import type { TopKComparisonRecorder } from './topk-relation-oracle.js'
-import type { Key, Window } from './topk-window-model-oracle.js'
 import type { TopKWithFractionalIndexOptions } from '../../src/operators/topKWithFractionalIndex.js'
 
 /**
@@ -45,12 +50,290 @@ import type { TopKWithFractionalIndexOptions } from '../../src/operators/topKWit
  * negative net support and downstream lazy acquisition are
  * outside this owner. The numeric-window grammar does observe the empty output message
  * that lets a downstream graph respond to changed requested demand.
+ * All three properties also bound mutation work at instrumented source sites
+ * against unmodified execution of the same history. This comparison promises
+ * neither elapsed/JIT time nor complexity inside builtin calls.
  */
 
 // The key domain and the window selection model are in
 // topk-window-model-oracle.ts.
 type Row = { id: number; value: string }
 type Step = { slot: number; support: number; offset: number; limit: number }
+
+// The raw and ordered factories accept omitted options. Together with the public
+// subclass hook, they receive the same support law through the original typed-key
+// histories and signed relation check; none supplies a separate expected answer.
+function checkRawReceivers(
+  steps: Array<Step>,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  for (const mode of [
+    `omitted options`,
+    `ordered omitted options`,
+    `custom hook`,
+    `grouped hook isolation`,
+    `window move work`,
+  ] as const) {
+    const recorder = topKRecorder(observe)
+    recorder.at(`${mode}: construction`)
+    try {
+      const graph = new D2()
+      const input = graph.newInput<[Key, Row]>()
+      const relation = new TopKRelation<Key>(recorder.record)
+      const counts = new Map<Key, number>()
+      const calls: Array<[Key, number, number]> = []
+      let delivered = 0
+      let move!: (window: Partial<Window>) => void
+      class ObservedTopK extends TopKWithFractionalIndexOperator<Key, Row> {
+        override processElement(
+          ...args: Parameters<
+            TopKWithFractionalIndexOperator<Key, Row>[`processElement`]
+          >
+        ) {
+          calls.push([args[0], args[2], args.length])
+          super.processElement(...args)
+        }
+      }
+      class IsolatedGroupedTopK extends GroupedTopKWithFractionalIndexOperator<
+        Key,
+        Row
+      > {
+        override processElement(): void {
+          throw new Error(`grouped execution called ungrouped hook`)
+        }
+      }
+      input.pipe(
+        mode === `omitted options`
+          ? topKWithFractionalIndex<Key, Row>(() => 0)
+          : mode === `ordered omitted options`
+            ? orderByWithFractionalIndex<[Key, Row], number>(() => 0)
+            : mode === `custom hook`
+              ? unaryOperator(ObservedTopK, () => 0, {})
+              : mode === `grouped hook isolation`
+                ? unaryOperator(IsolatedGroupedTopK, () => 0, {
+                    groupKeyFn: () => `one`,
+                  })
+                : topKWithFractionalIndex<Key, Row>(() => 0, {
+                    setWindowFn: (fn) => {
+                      move = fn
+                    },
+                  }),
+        output((message) => {
+          delivered += message.getInner().length
+          relation.add(message.getInner())
+        }),
+      )
+      graph.finalize()
+      for (const [step, action] of steps.entries()) {
+        recorder.at(`${mode}: input ${step}`)
+        const key = keys[action.slot]!
+        const weight = action.support - (counts.get(key) ?? 0)
+        counts.set(key, action.support)
+        const row = { id: 10 - keys.indexOf(key), value: `tie` }
+        calls.length = 0
+        // Consolidation owes one hook call for the net nonzero keyed change.
+        input.sendData(
+          new MultiSet([
+            [[key, row], weight + 1],
+            [[key, row], -1],
+          ]),
+        )
+        graph.run()
+        relation.expectRows(
+          orderedKeys
+            .filter((candidateKey) => (counts.get(candidateKey) ?? 0) > 0)
+            .map((selectedKey) => [selectedKey, 10 - keys.indexOf(selectedKey), `tie`]),
+        )
+        if (mode === `custom hook`)
+          recorder.record(
+            `consolidated hook dispatch and original arity`,
+            calls,
+            weight === 0 ? [] : [[key, weight, 4]],
+            true,
+          )
+      }
+      if (mode === `window move work`) {
+        recorder.at(`window move work`)
+        input.sendData(
+          new MultiSet(
+            keys.map((key) => [
+              [key, { id: 10 - keys.indexOf(key), value: `tie` }],
+              1 - (counts.get(key) ?? 0),
+            ]),
+          ),
+        )
+        graph.run()
+        const width = 2 + (steps.length % 3)
+        move({ offset: 0, limit: width })
+        graph.run()
+        const before = orderedKeys.slice(0, width)
+        relation.expectRows(
+          before.map((key) => [key, 10 - keys.indexOf(key), `tie`]),
+        )
+        delivered = 0
+        move({ offset: 1 })
+        graph.run()
+        relation.expectRows(
+          orderedKeys
+            .slice(1, 1 + width)
+            .map((key) => [key, 10 - keys.indexOf(key), `tie`]),
+        )
+        const after = orderedKeys.slice(1, 1 + width)
+        const crossed =
+          before.filter((key) => !after.includes(key)).length +
+          after.filter((key) => !before.includes(key)).length
+        recorder.record(
+          `crossed ranks bound emitted delta work`,
+          delivered,
+          crossed,
+        )
+      }
+      observe(`reach`, mode)
+    } catch (error) {
+      recorder.record(`legal receiver completed`, String(error), `completed`)
+    }
+  }
+}
+
+// Authored accessor options use the same selected-row judgment. Grouping is
+// read when a grouped operator is piped. Ordered bounds are captured before
+// comparator construction can mutate the authored object, as before this refactor.
+function checkAccessorReceivers(
+  steps: Array<Step>,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const count = 3 + (steps.length % 7)
+  const width = 1 + (steps[0]!.limit % (count - 1))
+  const offset = steps[0]!.offset % (count - width)
+  for (const mode of [
+    `raw grouped bound accessors`,
+    `raw ungrouped unrelated getter`,
+    `ordered accessor`,
+    `grouped ordered accessor`,
+    `grouped accessor`,
+  ] as const) {
+    const recorder = topKRecorder(observe)
+    recorder.at(mode)
+    try {
+      const graph = new D2()
+      const input = graph.newInput<[number, Row]>()
+      const groups = mode === `grouped accessor` ? [0, 1] : [0]
+      const relations = groups.map(
+        () => new TopKRelation<number>(recorder.record),
+      )
+      let groupReads = 0
+      let limitReads = 0
+      let authoredWidth = width
+      const compare = (a: Row, b: Row) => a.id - b.id
+      const groupedOptions = {
+        limit: 1,
+        offset: 0,
+        get groupKeyFn() {
+          groupReads++
+          return groupReads === 1
+            ? (key: number) => key % groups.length
+            : (key: number) => key
+        },
+      }
+      const orderedOptions = {
+        get limit() {
+          limitReads++
+          return authoredWidth
+        },
+        offset,
+        get comparator() {
+          authoredWidth = count
+          return (a: number, b: number) => a - b
+        },
+        groupKeyFn: mode === `grouped ordered accessor` ? () => 0 : undefined,
+      }
+      let groupedOffset = 0
+      const rawBounds = {
+        get groupKeyFn() {
+          return (_key: number) => 0
+        },
+        get limit() {
+          limitReads++
+          groupedOffset = 1
+          return width
+        },
+        get offset() {
+          return groupedOffset
+        },
+      }
+      const unrelatedOptions = {
+        limit: width,
+        offset,
+        get groupKeyFn(): never {
+          throw new Error(`unrelated group getter read`)
+        },
+      }
+      const operator =
+        mode === `raw grouped bound accessors`
+          ? groupedTopKWithFractionalIndex<number, Row>(compare, rawBounds)
+          : mode === `raw ungrouped unrelated getter`
+            ? topKWithFractionalIndex<number, Row>(compare, unrelatedOptions)
+            : mode === `grouped accessor`
+              ? groupedTopKWithFractionalIndex<number, Row>(
+                  compare,
+                  groupedOptions,
+                )
+              : mode === `ordered accessor`
+                ? orderByWithFractionalIndex<[number, Row], number>(
+                    (row) => row.id,
+                    orderedOptions,
+                  )
+                : groupedOrderByWithFractionalIndex<[number, Row], number>(
+                    (row) => row.id,
+                    orderedOptions as typeof orderedOptions & {
+                      groupKeyFn: () => number
+                    },
+                  )
+      if (mode === `grouped accessor`)
+        recorder.record(`group option deferred until pipe`, groupReads, 0)
+      input.pipe(
+        operator,
+        output((message) => {
+          for (const entry of message.getInner())
+            relations[entry[0][0] % groups.length]!.add([entry])
+        }),
+      )
+      graph.finalize()
+      const rows = Array.from({ length: count }, (_, key): [number, Row] => [
+        key,
+        { id: key, value: `row` },
+      ])
+      input.sendData(new MultiSet(rows.map((row) => [row, 1])))
+      graph.run()
+      const selectedOffset =
+        mode === `raw grouped bound accessors`
+          ? 1
+          : mode === `grouped accessor`
+            ? 0
+            : offset
+      const selectedWidth = mode === `grouped accessor` ? 1 : width
+      for (const group of groups) {
+        const selected = Array.from({ length: count }, (_, key) => key)
+          .filter((key) => key % groups.length === group)
+          .slice(selectedOffset, selectedOffset + selectedWidth)
+        relations[group]!.expectRows(selected.map((key) => [key, key, `row`]))
+      }
+      if (mode !== `raw ungrouped unrelated getter`)
+        recorder.record(
+          `authored option read once`,
+          mode === `grouped accessor` ? groupReads : limitReads,
+          1,
+        )
+      observe(`reach`, mode)
+    } catch (error) {
+      recorder.record(
+        `legal accessor receiver completed`,
+        String(error),
+        `completed`,
+      )
+    }
+  }
+}
 
 // A requested window is a set of ranks, independently of installed rows.
 // Distinct nonempty windows differ even when both currently select no row.
@@ -86,7 +369,7 @@ const boundaryHistory: Array<Step> = [
   { slot: 0, support: 0, offset: 0, limit: 3 },
   { slot: 1, support: 0, offset: 1, limit: 1 },
 ]
-const grouped: typeof topKWithFractionalIndex = (compare, options) =>
+const grouped: RowTopKFactory = (compare, options) =>
   groupedTopKWithFractionalIndex(compare, {
     ...options,
     groupKeyFn: () => `one`,
@@ -109,7 +392,14 @@ describe.each([
     firstFailure = undefined
   })
   oracleProperty<
-    { steps: Array<Step>; batch: { count: number; offset: number } | null },
+    {
+      steps: Array<Step>
+      batch: {
+        count: number
+        offset: number
+        moveDuringCompare: boolean
+      } | null
+    },
     Array<unknown>
   >({
     id: `ivm.topk-support-window`,
@@ -118,9 +408,12 @@ describe.each([
       authority: `The existing top-K support/window contract documented above.`,
       limits: `Five typed keys for window moves and larger numeric-key batches. One payload per key, with two groups on the grouped batch path.`,
     },
+    work: { ratio: 1 },
     // What this oracle owns: the gap report judges these entries, and their
     // reference trees within the package, by this file's tests.
     owns: [
+      `src/operators/topKState.ts`,
+      `src/operators/topKWithFractionalIndex.ts`,
       `src/operators/topKWithFractionalIndex.ts#topKWithFractionalIndex`,
       `src/operators/groupedTopKWithFractionalIndex.ts#groupedTopKWithFractionalIndex`,
       `src/operators/orderBy.ts#orderByWithFractionalIndex`,
@@ -140,6 +433,7 @@ describe.each([
           fc.record({
             count: fc.integer({ min: 16, max: 24 }),
             offset: fc.integer({ min: 0, max: 6 }),
+            moveDuringCompare: fc.boolean(),
           }),
         ),
       }),
@@ -148,13 +442,43 @@ describe.each([
       states: [
         `load empty window`,
         `mixed batch below cutoff`,
-        `mixed batch at or above cutoff`,
+        {
+          name: `mixed batch at or above cutoff`,
+          probe: `db-ivm#topk-occupied-merge`,
+        },
+        `retained rows reentered`,
+        `multiple new rows in an occupied gap`,
+        `occupied tail batch`,
+        `comparator moved window`,
+        `omitted options`,
+        `ordered omitted options`,
+        ...(name === `grouped` ? [`grouped size ignores predicates`] : []),
+        `custom hook`,
+        `grouped hook isolation`,
+        `window move work`,
+        `raw grouped bound accessors`,
+        `raw ungrouped unrelated getter`,
+        `grouped accessor`,
+        `ordered accessor`,
+        `grouped ordered accessor`,
       ],
       constructed: [
         {
           name: `load and interleave signed batches`,
           enters: [
             `load empty window`,
+            `raw grouped bound accessors`,
+            `raw ungrouped unrelated getter`,
+            `grouped accessor`,
+            `ordered accessor`,
+            `grouped ordered accessor`,
+            `multiple new rows in an occupied gap`,
+            `omitted options`,
+            `ordered omitted options`,
+            ...(name === `grouped` ? [`grouped size ignores predicates`] : []),
+            `custom hook`,
+            `grouped hook isolation`,
+            `window move work`,
             `mixed batch below cutoff`,
             `mixed batch at or above cutoff`,
           ],
@@ -163,6 +487,23 @@ describe.each([
             batch: {
               count: 16 + (steps.length % 9),
               offset: steps[0]!.offset,
+              moveDuringCompare: false,
+            },
+          }),
+        },
+        {
+          name: `move during occupied comparison and return`,
+          enters: [
+            `comparator moved window`,
+            `retained rows reentered`,
+            `occupied tail batch`,
+          ],
+          build: ({ steps }) => ({
+            steps,
+            batch: {
+              count: 16 + (steps.length % 9),
+              offset: steps[0]!.offset,
+              moveDuringCompare: true,
             },
           }),
         },
@@ -175,21 +516,33 @@ describe.each([
       ],
     },
     model: topKReferences,
+    predict: ({ batch }) => ({
+      [`mixed batch at or above cutoff`]: batch !== null,
+    }),
     driver: ({ steps, batch: batchInput }, observe) => {
+      checkAccessorReceivers(steps, observe)
+      checkRawReceivers(steps, observe)
       if (batchInput) {
         const { count, offset } = batchInput
         const graph = new D2()
         const input = graph.newInput<[number, Row]>()
         const recorder = topKRecorder(observe)
         const groups = name === `grouped` ? [0, 1] : [0]
-        const groupOf = (key: number) => key % groups.length
+        const groupOf = (key: number) =>
+          ((key % groups.length) + groups.length) % groups.length
         const relations = groups.map(
           () => new TopKRelation<number>(recorder.record),
         )
         const present = new Set<number>()
-        let size!: () => number
+        let size!: (counts?: (row: unknown) => boolean) => number
         let extractions = 0
         let comparisons = 0
+        let window: Window = { offset, limit: 24 }
+        let move!: (options: Partial<Window>) => void
+        let moveDuringCompare = false
+        // Remember an index while source support remains positive, including
+        // cuts where that row is outside the selected window.
+        const knownIndices = groups.map(() => new Map<number, string>())
         const extract = (row: Row) => {
           extractions++
           return row.id
@@ -199,10 +552,22 @@ describe.each([
           limit: 24,
           comparator: (left: number, right: number) => {
             comparisons++
+            if (
+              moveDuringCompare &&
+              (left <= -170 * groups.length || right <= -170 * groups.length)
+            ) {
+              moveDuringCompare = false
+              window = { ...window, offset: window.offset + 1 }
+              move({ offset: window.offset })
+              observe(`reach`, `comparator moved window`)
+            }
             return left - right
           },
           setSizeCallback: (getSize: () => number) => {
             size = getSize
+          },
+          setWindowFn: (fn: typeof move) => {
+            move = fn
           },
         }
         const ordered =
@@ -225,11 +590,23 @@ describe.each([
         )
         graph.finalize()
 
+        // A legal graph input must drain successfully. Record runtime failures
+        // as an observation so the comparison judges the completion law too.
+        const drain = () => {
+          try {
+            graph.run()
+            return true
+          } catch (error) {
+            recorder.record(
+              `legal graph drain completed`,
+              String(error),
+              `completed`,
+            )
+            return false
+          }
+        }
         const batch = (add: Array<number>, remove: Array<number>) => {
           const priorExtractions = extractions
-          const oldIndices = relations.map((relation) =>
-            relation.indicesByKey(),
-          )
           const changes: Array<[[number, Row], number]> = []
           for (const key of add) {
             present.add(key)
@@ -237,22 +614,61 @@ describe.each([
           }
           for (const key of remove) {
             present.delete(key)
+            knownIndices[groupOf(key)]!.delete(key)
             changes.push([[key, { id: -key, value: `row` }], -1])
           }
           input.sendData(new MultiSet(changes))
-          graph.run()
+          if (!drain()) return false
+          checkSelected()
+          recorder.record(
+            `extract only admitted and retracted rows`,
+            extractions - priorExtractions,
+            add.length + remove.length,
+          )
+          return true
+        }
+        const readSize = (counts?: (row: unknown) => boolean): unknown => {
+          try {
+            return size(counts)
+          } catch (error) {
+            return { error: String(error) }
+          }
+        }
+        const checkSelected = () => {
           let expectedSize = 0
           for (const group of groups) {
             const relation = relations[group]!
             const selected = [...present]
               .filter((key) => groupOf(key) === group)
               .sort((a, b) => b - a)
-              .slice(offset, offset + 24)
+              .slice(window.offset, window.offset + window.limit)
             expectedSize += selected.length
+            if (name === `array`) {
+              const leading = Math.floor(selected.length / 2)
+              const boundary = selected[leading]
+              recorder.record(
+                `empty leading prefix`,
+                readSize(() => false),
+                0,
+              )
+              recorder.record(
+                `complete leading prefix`,
+                readSize(() => true),
+                selected.length,
+              )
+              recorder.record(
+                `leading window size`,
+                readSize(
+                  (row) =>
+                    boundary !== undefined && (row as Row).id < -boundary,
+                ),
+                leading,
+              )
+            }
             relation.expectRows(selected.map((key) => [key, -key, `row`]))
             const indices = relation.indicesByKey()
             for (const key of selected) {
-              const previous = oldIndices[group]!.get(key)
+              const previous = knownIndices[group]!.get(key)
               if (previous !== undefined) {
                 recorder.record(
                   `surviving fractional index`,
@@ -260,43 +676,118 @@ describe.each([
                   previous,
                 )
               }
+              knownIndices[group]!.set(key, indices.get(key)!)
             }
           }
-          recorder.record(`reported window size`, size(), expectedSize)
-          recorder.record(
-            `extract only admitted and retracted rows`,
-            extractions - priorExtractions,
-            add.length + remove.length,
-          )
+          recorder.record(`reported window size`, readSize(), expectedSize)
+          if (name === `grouped`) {
+            // The grouped API supplies a parameterless aggregate getter. Extra
+            // JavaScript predicates therefore leave both groups' selected count
+            // unchanged, unlike the ungrouped getter's leading-prefix contract.
+            recorder.record(
+              `grouped size ignores false predicate`,
+              readSize(() => false),
+              expectedSize,
+            )
+            recorder.record(
+              `grouped size ignores partial predicate`,
+              readSize((row) => (row as Row).id % groups.length === 0),
+              expectedSize,
+            )
+            if (expectedSize > 0 && groups.length === 2)
+              observe(`reach`, `grouped size ignores predicates`)
+          }
         }
 
         const keysFor = (ranks: Array<number>) =>
           ranks.flatMap((rank) =>
             groups.map((group) => rank * groups.length + group),
           )
-        const initial = Array.from({ length: count }, (_, i) => 100 + 2 * i)
-        observe(`reach`, `load empty window`)
+        const initial = Array.from(
+          { length: count },
+          (_, i) => 100 + 2 * i + (i >= 5 ? 2 + 2 * (count % 3) : 0),
+        )
         recorder.at(`initial batch`)
         const initialKeys = keysFor(initial)
-        batch(initialKeys, [])
+        if (batch(initialKeys, []) === false) return
+        observe(`reach`, `load empty window`)
         recorder.record(
           `monotone initial load comparison budget`,
           comparisons <= initialKeys.length * 2,
           true,
         )
-        observe(`reach`, `mixed batch below cutoff`)
         recorder.at(`small mixed batch`)
-        batch(keysFor([101, 103]), keysFor([100]))
-        observe(`reach`, `mixed batch at or above cutoff`)
+        if (batch(keysFor([101, 103]), keysFor([100])) === false) return
+        observe(`reach`, `mixed batch below cutoff`)
         recorder.at(`large mixed batch`)
-        batch(
-          keysFor([
-            ...Array.from({ length: 5 }, (_, i) => 170 + i),
-            ...Array.from({ length: 6 }, (_, i) => 105 + 2 * i),
-            ...Array.from({ length: 5 }, (_, i) => 80 + i),
-          ]),
-          keysFor([102]),
+        moveDuringCompare = batchInput.moveDuringCompare
+        if (
+          batch(
+            keysFor([
+              ...Array.from({ length: 5 }, (_, i) => 170 + i),
+              ...Array.from({ length: 6 }, (_, i) => 105 + 2 * i),
+              ...Array.from({ length: 5 }, (_, i) => 80 + i),
+            ]),
+            keysFor([102]),
+          ) === false
         )
+          return
+        observe(`reach`, `multiple new rows in an occupied gap`)
+        // Keep a later occupied batch larger than the mixed batch. Moving the
+        // internal cutoff must still permit genuine bulk-merge reach; the row,
+        // extraction and mutation-work laws judge the earlier batch's result.
+        recorder.at(`subsequent occupied batch`)
+        if (
+          batch(
+            keysFor(Array.from({ length: 17 }, (_, rank) => 180 + rank)),
+            [],
+          ) === false
+        )
+          return
+        // Reveal every retained row on the same graph. A fresh graph cannot
+        // observe index churn that happened while a row was hidden.
+        recorder.at(`retained rows reentered`)
+        window = { offset: 0, limit: Infinity }
+        move(window)
+        if (!drain()) return
+        checkSelected()
+        observe(`reach`, `retained rows reentered`)
+        window = { offset, limit: 24 }
+        move(window)
+        if (!drain()) return
+        checkSelected()
+        recorder.at(`grow occupied tail`)
+        const tailStart = -512 - count
+        if (
+          batch(
+            keysFor(Array.from({ length: -tailStart }, (_, i) => -i - 1)),
+            [],
+          ) === false
+        )
+          return
+        recorder.at(`occupied tail batch`)
+        const before = comparisons
+        const tail = keysFor(
+          Array.from({ length: 16 + (count % 9) }, (_, i) => tailStart - i - 1),
+        )
+        if (batch(tail, []) === false) return
+        // A tail append owes work for the new rows and their positions, not
+        // another full scan of retained rows. This is a work observation,
+        // separate from the selected-row law above.
+        recorder.record(
+          `tail comparison work`,
+          comparisons - before <=
+            tail.length * (Math.ceil(Math.log2(present.size)) + 2),
+          true,
+        )
+        observe(`reach`, `occupied tail batch`)
+        // The front window cannot judge newly appended hidden rows. Reveal
+        // them before this graph is discarded, using the same model and check.
+        recorder.at(`tail rows revealed`)
+        window = { offset: 0, limit: Infinity }
+        move(window)
+        if (!drain()) return
+        checkSelected()
       }
       const graph = new D2()
       const input = graph.newInput<[Key, Row]>()
@@ -553,6 +1044,7 @@ describe.each([
           authority: `The existing numeric-window and demand contracts documented above.`,
           limits: `The original three-to-five-key safe-integer numeric profiles; no CPU threshold or provider-acquisition claim.`,
         },
+        work: { ratio: 1 },
         owns: [
           `src/operators/topKWithFractionalIndex.ts#topKWithFractionalIndex`,
           `src/operators/groupedTopKWithFractionalIndex.ts#groupedTopKWithFractionalIndex`,
@@ -744,9 +1236,9 @@ const negativeStates = [
   `offset below negative cardinality`,
   `partial move retained width`,
 ] as const
-const ordered: typeof topKWithFractionalIndex = <K extends string | number, T>(
+const ordered: RowTopKFactory = <K extends string | number, T>(
   compare: (a: T, b: T) => number,
-  options?: TopKWithFractionalIndexOptions,
+  options?: TopKWithFractionalIndexOptions<K, T>,
 ) =>
   orderByWithFractionalIndex<[K, T], T>((row) => row, {
     ...options,
@@ -754,7 +1246,7 @@ const ordered: typeof topKWithFractionalIndex = <K extends string | number, T>(
   })
 
 function checkNegativeWindowHistory(
-  operator: typeof topKWithFractionalIndex,
+  operator: RowTopKFactory,
   generated: NegativeWindowHistory,
   reach: { reach: (state: (typeof negativeStates)[number]) => void },
   countsLeading: boolean,
@@ -898,6 +1390,7 @@ describe.each([
         authority: `The maintainer's 2026-11-02 absolute-rank decision documented above.`,
         limits: `The original negative-depth, installed-cardinality, width, gap and legal support-tail grammar; multiple groups and downstream acquisition remain outside this owner.`,
       },
+      work: { ratio: 1 },
       owns: [
         `src/operators/topKWithFractionalIndex.ts#topKWithFractionalIndex`,
         `src/operators/groupedTopKWithFractionalIndex.ts#groupedTopKWithFractionalIndex`,

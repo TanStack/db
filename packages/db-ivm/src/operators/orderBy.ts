@@ -1,5 +1,9 @@
+import { unaryOperator } from '../unary-operator.js'
 import { consolidate } from './consolidate.js'
-import { topKWithFractionalIndex } from './topKWithFractionalIndex.js'
+import {
+  GroupedTopKWithFractionalIndexOperator,
+  TopKWithFractionalIndexOperator,
+} from './topKWithFractionalIndex.js'
 import type { IStreamBuilder, KeyValue } from '../types.js'
 import type {
   SetSizeCallback,
@@ -18,6 +22,7 @@ type OrderByWithFractionalIndexOptions<Ve> = OrderByOptions<Ve> & {
   groupKeyFn?: (key: any, value: any) => unknown
 }
 
+/** Capture authored ordering/window options and emit rows with fractional indices. */
 export function orderByWithFractionalIndex<
   T extends KeyValue<unknown, unknown>,
   Ve = unknown,
@@ -29,6 +34,14 @@ export function orderByWithFractionalIndex<
 ) {
   type KeyType = T extends KeyValue<infer K, unknown> ? K : never
   type ValueType = T extends KeyValue<unknown, infer V> ? V : never
+  const windowOptions = {
+    limit: options?.limit,
+    offset: options?.offset,
+    setSizeCallback: options?.setSizeCallback,
+    setWindowFn: options?.setWindowFn,
+    groupKeyFn: options?.groupKeyFn,
+    valueExtractor,
+  }
   const comparator =
     options?.comparator ??
     ((a: Ve, b: Ve) => {
@@ -37,14 +50,13 @@ export function orderByWithFractionalIndex<
       if (a < b) return -1
       return 1
     })
-  const operator = topKWithFractionalIndex<any, any>(comparator, {
-    limit: options?.limit,
-    offset: options?.offset,
-    groupKeyFn: options?.groupKeyFn,
-    setSizeCallback: options?.setSizeCallback,
-    setWindowFn: options?.setWindowFn,
-    valueExtractor,
-  })
+  // The grouped constructor is selected only with its required key function.
+  const Operator = (
+    windowOptions.groupKeyFn
+      ? GroupedTopKWithFractionalIndexOperator<any, any, Ve>
+      : TopKWithFractionalIndexOperator<any, any, Ve>
+  ) as typeof TopKWithFractionalIndexOperator<any, any, Ve>
+  const operator = unaryOperator(Operator, comparator, windowOptions)
   return (
     stream: IStreamBuilder<T>,
   ): IStreamBuilder<[KeyType, [ValueType, string]]> =>

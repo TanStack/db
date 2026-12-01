@@ -1,3 +1,12 @@
+import type { PipedOperator } from '../../src/types.js'
+import type { TopKWithFractionalIndexOptions } from '../../src/operators/topKWithFractionalIndex.js'
+
+// The raw-row receiving paths of the shared window law use no sort-key cache.
+export type RowTopKFactory = <K extends string | number, T>(
+  comparator: (a: T, b: T) => number,
+  options?: TopKWithFractionalIndexOptions<K, T>,
+) => PipedOperator<[K, T], [K, [T, string]]>
+
 // The typed key domain and the window selection model of the top-K support
 // window oracle. The law, grammars, production drivers, and checks are in
 // topk-support-window-oracle.test.ts; topk-support-window-calibration.test.ts

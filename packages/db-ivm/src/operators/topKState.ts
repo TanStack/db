@@ -67,12 +67,6 @@ export class TopKState<K extends string | number, T> {
     this.#shared = shared
   }
 
-  get isEmpty(): boolean {
-    // Installed rows are exactly the keys with positive support. Negative
-    // support remains recorded, so an empty map also means an empty array.
-    return this.#multiplicities.size === 0
-  }
-
   /** The window size, or the length of its leading run that satisfies `counts`. */
   size(counts?: (value: T) => boolean): number {
     const start = Math.max(0, this.#shared.offset)
@@ -90,15 +84,18 @@ export class TopKState<K extends string | number, T> {
    * Apply a support change. A retraction publishes now; a newly positive row
    * waits for `flush`, because a consolidated batch retracts before it adds.
    */
-  apply(key: K, value: T, weight: number, result: TopKOutput<K, T>): void {
+  apply(key: K, value: T, weight: number, result: TopKOutput<K, T>): number {
     const previous = this.#multiplicities.get(key) ?? 0
     const next = previous + weight
     if (next === 0) this.#multiplicities.delete(key)
     else this.#multiplicities.set(key, next)
-    if (previous > 0 === next > 0) return
-    const entry: Entry<K, T> = [key, value, ``, this.#shared.extract(value)]
-    if (next > 0) this.#insertions.push(entry)
-    else this.#change(entry, false, result)
+    if (previous > 0 !== next > 0) {
+      const entry: Entry<K, T> = [key, value, ``, this.#shared.extract(value)]
+      if (next > 0) this.#insertions.push(entry)
+      else this.#change(entry, false, result)
+    }
+    // Negative support remains recorded too; only an empty map can retire.
+    return this.#multiplicities.size
   }
 
   /** Install the waiting rows: one at a time, or as one O(m log m + n) merge. */
@@ -110,17 +107,41 @@ export class TopKState<K extends string | number, T> {
       for (const entry of insertions) this.#change(entry, true, result)
       return
     }
-    const { offset, limit, compare } = this.#shared
+    const { compare } = this.#shared
     // The installed rows are one sorted run, so the sort merges into it. The
     // fresh array has no spare capacity, which keeps later splices fast.
-    const sorted = (this.#sorted = this.#sorted
-      .concat(insertions)
-      .sort(compare))
+    let sorted = this.#sorted
+    let start = sorted.length
+    const tail = sorted[start - 1]
+    if (tail && insertions.every((entry) => compare(tail, entry) < 0)) {
+      for (const entry of insertions.sort(compare)) sorted.push(entry)
+    } else {
+      sorted = sorted.concat(insertions).sort(compare)
+      start = 0
+      const probing =
+        typeof process === `undefined`
+          ? false
+          : process.env.NODE_ENV !== `production`
+      probing &&
+        (
+          globalThis as {
+            __oracleProbe?: (name: string, condition: unknown) => void
+          }
+        ).__oracleProbe?.(`db-ivm#topk-occupied-merge`, this.#sorted.length > 0)
+    }
+    this.#sorted = sorted
+    // Comparators can synchronously move the window. Read the bounds after
+    // comparisons, while every move still observes the installed old rows.
+    const { offset, limit } = this.#shared
     // One pass indexes each run of new rows and publishes every row whose
     // rank crossed a window bound. A retained row's old rank is its new rank
     // less the new rows before it.
     const within = (rank: number) => rank >= offset && rank < offset + limit
-    for (let rank = 0, added = 0, runEnd = 0; rank < sorted.length; rank++) {
+    for (
+      let rank = start, added = 0, runEnd = 0;
+      rank < sorted.length;
+      rank++
+    ) {
       if (!sorted[rank]![2]) {
         runEnd = rank
         while (sorted[runEnd]?.[2] === ``) runEnd++
@@ -133,7 +154,7 @@ export class TopKState<K extends string | number, T> {
   }
 
   // Index the rows in [from, to) between their neighbours' indices. An open
-  // end takes successive keys. A closed gap bisects, so that key length grows
+  // upper end takes successive keys. A bounded upper end bisects, so key length grows
   // with log m, not m.
   #index(
     from: number,
@@ -142,22 +163,11 @@ export class TopKState<K extends string | number, T> {
     upper = this.#sorted[to]?.[2] ?? null,
   ): void {
     while (from < to) {
-      const at =
-        upper === null
-          ? from
-          : lower === null
-            ? to - 1
-            : from + ((to - from) >>> 1)
+      const at = upper === null ? from : from + ((to - from) >>> 1)
       const index = (this.#sorted[at]![2] = generateKeyBetween(lower, upper))
-      if (upper !== null && lower === null) {
-        to = at
-        upper = index
-      } else {
-        // An open upper end leaves nothing to the left of `at`.
-        this.#index(from, at, lower, index)
-        from = at + 1
-        lower = index
-      }
+      this.#index(from, at, lower, index)
+      from = at + 1
+      lower = index
     }
   }
 
@@ -207,9 +217,9 @@ export class TopKState<K extends string | number, T> {
     result: TopKOutput<K, T>,
   ): void {
     const sorted = this.#sorted
-    const { offset: start, limit, compare } = this.#shared
+    const index = binarySearch(sorted, entry, this.#shared.compare)
+    const { offset: start, limit } = this.#shared
     const end = start + limit
-    const index = binarySearch(sorted, entry, compare)
     let removed: Entry<K, T> | undefined
     if (inserting) {
       sorted.splice(index, 0, entry)

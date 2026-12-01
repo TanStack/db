@@ -9,27 +9,34 @@ import type {
 } from '../graph.js'
 import type { PipedOperator } from '../types.js'
 
-export interface TopKWithFractionalIndexOptions<K = any, T = any> {
+export interface TopKWithFractionalIndexOptions<_K = any, T = any, Sort = T> {
   limit?: number
   offset?: number
   setSizeCallback?: SetSizeCallback
   setWindowFn?: (
     windowFn: (options: { offset?: number; limit?: number }) => void,
   ) => void
-  /** Rows with the same group key share one window. Absent: one group. */
-  groupKeyFn?: (key: K, value: T) => unknown
   /** @internal The comparator then orders these sort keys, extracted once per row. */
-  valueExtractor?: (value: T) => unknown
+  valueExtractor?: (value: T) => Sort
 }
+
+// A row comparator needs no extractor. An unlike sort-key type does.
+type TopKConstructorOptions<K, T, Sort> = TopKWithFractionalIndexOptions<
+  K,
+  T,
+  Sort
+> &
+  ([T] extends [Sort] ? unknown : { valueExtractor: (value: T) => Sort })
 
 export type SetSizeCallback = (
   getSize: (counts?: (value: unknown) => boolean) => number,
 ) => void
 
-class TopKOperator<K extends string | number, T> extends UnaryOperator<
-  [K, T],
-  [K, IndexedValue<T>]
-> {
+export class TopKWithFractionalIndexOperator<
+  K extends string | number,
+  T,
+  Sort = T,
+> extends UnaryOperator<[K, T], [K, IndexedValue<T>]> {
   #groups: Map<unknown, TopKState<K, T>> = new Map()
   #groupKeyFn: ((key: K, value: T) => unknown) | undefined
   #shared: TopKShared<K, T>
@@ -38,25 +45,29 @@ class TopKOperator<K extends string | number, T> extends UnaryOperator<
     id: number,
     inputA: DifferenceStreamReader<[K, T]>,
     output: DifferenceStreamWriter<[K, IndexedValue<T>]>,
-    comparator: (a: any, b: any) => number,
-    options: TopKWithFractionalIndexOptions<K, T>,
+    comparator: (a: Sort, b: Sort) => number,
+    options: TopKConstructorOptions<K, T, Sort>,
+    /** @internal The grouped constructor captures its authored key function. */
+    groupKeyFn?: (key: K, value: T) => unknown,
+    /** @internal Grouped options read their limit before their offset. */
+    limit?: number,
   ) {
     super(id, inputA, output)
-    this.#groupKeyFn = options.groupKeyFn
+    this.#groupKeyFn = groupKeyFn
     this.#shared = {
       offset: options.offset ?? 0,
-      limit: options.limit ?? Infinity,
+      limit: limit ?? options.limit ?? Infinity,
       extract: options.valueExtractor ?? ((value) => value),
       // Equal sort keys fall back to the row key, a stable total order.
       compare: (a, b) => {
-        const order = comparator(a[3], b[3])
+        const order = comparator(a[3] as Sort, b[3] as Sort)
         return order === 0 ? compareKeys(a[0], b[0]) : order
       },
     }
     options.setSizeCallback?.((counts) => {
+      if (groupKeyFn) counts = undefined
       let size = 0
-      for (const state of this.#groups.values())
-        size += state.size(this.#groupKeyFn ? undefined : counts)
+      for (const state of this.#groups.values()) size += state.size(counts)
       return size
     })
     options.setWindowFn?.(this.moveTopK.bind(this))
@@ -84,9 +95,7 @@ class TopKOperator<K extends string | number, T> extends UnaryOperator<
 
   run(): void {
     const result: TopKOutput<K, T> = []
-    const processElement = this.#groupKeyFn
-      ? undefined
-      : (this as Partial<TopKWithFractionalIndexOperator<K, T>>).processElement
+    const processElement = this.#groupKeyFn ? undefined : this.processElement
     const customProcessElement =
       processElement !==
       TopKWithFractionalIndexOperator.prototype.processElement
@@ -96,57 +105,88 @@ class TopKOperator<K extends string | number, T> extends UnaryOperator<
     for (const [[key, value], weight] of topKBatch(this.inputMessages())) {
       if (customProcessElement)
         customProcessElement.call(this, key, value, weight, result)
-      else this.applyElement(key, value, weight, result, touched)
+      else
+        TopKWithFractionalIndexOperator.prototype.processElement.call(
+          this,
+          key,
+          value,
+          weight,
+          result,
+          touched,
+        )
     }
     for (const state of touched) state.flush(result)
     if (result.length > 0) this.output.sendData(result)
   }
 
-  protected applyElement(
-    key: K,
-    value: T,
-    weight: number,
-    result: TopKOutput<K, T>,
-    touched?: Set<TopKState<K, T>>,
-  ): void {
-    const group = this.#groupKeyFn?.(key, value)
-    let state = this.#groups.get(group)
-    if (!state) this.#groups.set(group, (state = new TopKState(this.#shared)))
-    state.apply(key, value, weight, result)
-    if (state.isEmpty) this.#groups.delete(group)
-    else if (touched) touched.add(state)
-    else state.flush(result)
-  }
-}
-
-export class TopKWithFractionalIndexOperator<
-  K extends string | number,
-  T,
-> extends TopKOperator<K, T> {
   processElement(
     key: K,
     value: T,
     weight: number,
     result: TopKOutput<K, T>,
+    /** @internal A default graph run flushes touched groups together. */
+    touched?: Set<TopKState<K, T>>,
   ): void {
-    this.applyElement(key, value, weight, result)
+    const group = this.#groupKeyFn?.(key, value)
+    let state = this.#groups.get(group)
+    if (!state) this.#groups.set(group, (state = new TopKState(this.#shared)))
+    if (state.apply(key, value, weight, result) === 0)
+      this.#groups.delete(group)
+    else if (touched) touched.add(state)
+    else state.flush(result)
   }
 }
 
 export class GroupedTopKWithFractionalIndexOperator<
   K extends string | number,
   T,
-> extends TopKOperator<K, T> {}
+  Sort = T,
+> extends TopKWithFractionalIndexOperator<K, T, Sort> {
+  constructor(
+    id: number,
+    input: DifferenceStreamReader<[K, T]>,
+    output: DifferenceStreamWriter<[K, IndexedValue<T>]>,
+    comparator: (a: Sort, b: Sort) => number,
+    options: TopKConstructorOptions<K, T, Sort> & {
+      groupKeyFn: (key: K, value: T) => unknown
+    },
+  ) {
+    super(
+      id,
+      input,
+      output,
+      comparator,
+      options,
+      options.groupKeyFn,
+      options.limit ?? Infinity,
+    )
+  }
+}
+
+/** Order supported rows in an offset/limit window and attach stable fractional indices. */
 
 export function topKWithFractionalIndex<KType extends string | number, T>(
   comparator: (a: T, b: T) => number,
   options?: TopKWithFractionalIndexOptions<KType, T>,
+): PipedOperator<[KType, T], [KType, IndexedValue<T>]>
+export function topKWithFractionalIndex<KType extends string | number, T, Sort>(
+  comparator: (a: Sort, b: Sort) => number,
+  options: TopKWithFractionalIndexOptions<KType, T, Sort> & {
+    valueExtractor: (value: T) => Sort
+  },
+): PipedOperator<[KType, T], [KType, IndexedValue<T>]>
+export function topKWithFractionalIndex<
+  KType extends string | number,
+  T,
+  Sort = T,
+>(
+  comparator: (a: Sort, b: Sort) => number,
+  options?: TopKWithFractionalIndexOptions<KType, T, Sort>,
 ): PipedOperator<[KType, T], [KType, IndexedValue<T>]> {
   return unaryOperator(
-    options?.groupKeyFn
-      ? GroupedTopKWithFractionalIndexOperator<KType, T>
-      : TopKWithFractionalIndexOperator<KType, T>,
+    TopKWithFractionalIndexOperator<KType, T, Sort>,
     comparator,
-    options || {},
+    // The overload for unlike sort keys requires the extractor.
+    (options || {}) as TopKConstructorOptions<KType, T, Sort>,
   )
 }

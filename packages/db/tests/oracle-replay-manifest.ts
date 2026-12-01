@@ -19,6 +19,11 @@ const ownerGroups: ReadonlyArray<
   readonly [string, string, string] | readonly [string, string, string, string]
 > = [
   [
+    `db-ivm/tests/graph-wiring-oracle.test.ts`,
+    `ivm`,
+    `factory-admission factory-source-graph factory-operator-id`,
+  ],
+  [
     `browser-db-sqlite-persistence/tests/host-quiescence-oracle.test.ts`,
     `browser`,
     `host-quiescence`,
@@ -1754,7 +1759,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/index-refinement-oracle.property.test.ts`,
     `ivm`,
-    `index-refinement`,
+    `index-refinement index-prefix-invariant`,
   ],
   [
     `offline-transactions/tests/KeyScheduler-oracle.property.test.ts`,

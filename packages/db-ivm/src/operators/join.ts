@@ -157,29 +157,27 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
     extend: (value: V) => [V1 | null, V2 | null],
   ): void {
     // A changed row is unmatched when the opposite side's final mass is zero.
-    if (delta.size)
-      for (const [key, rows] of delta.entriesIterators()) {
-        const finalMass =
-          otherInstalled.getConsolidatedMultiplicity(key) +
-          otherDelta.getConsolidatedMultiplicity(key)
-        if (finalMass === 0) {
-          for (const [value, weight] of rows) {
-            results.add([key, extend(value)], weight)
-          }
+    for (const key of delta.keys()) {
+      const finalMass =
+        otherInstalled.getConsolidatedMultiplicity(key) +
+        otherDelta.getConsolidatedMultiplicity(key)
+      if (finalMass === 0) {
+        for (const [value, weight] of delta.get(key)) {
+          results.add([key, extend(value)], weight)
         }
       }
+    }
 
     // A peer presence transition changes the null extension of installed rows.
     // Both indexes still reflect the state before appending this turn's deltas.
-    if (otherDelta.size)
-      for (const key of otherDelta.getPresenceKeys()) {
-        const before = otherInstalled.getConsolidatedMultiplicity(key)
-        const after = before + otherDelta.getConsolidatedMultiplicity(key)
-        if ((before === 0) === (after === 0)) continue
-        for (const [value, weight] of installed.getIterator(key)) {
-          results.add([key, extend(value)], before === 0 ? -weight : weight)
-        }
+    for (const key of otherDelta.getPresenceKeys()) {
+      const before = otherInstalled.getConsolidatedMultiplicity(key)
+      const after = before + otherDelta.getConsolidatedMultiplicity(key)
+      if ((before === 0) === (after === 0)) continue
+      for (const [value, weight] of installed.get(key)) {
+        results.add([key, extend(value)], before === 0 ? -weight : weight)
       }
+    }
   }
 }
 

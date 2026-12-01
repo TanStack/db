@@ -8,27 +8,18 @@
  *
  * **Single value**: `IndexMap['key'] → [value, multiplicity]` (no hashing needed)
  *
- * **Multiple unprefixed values**: Direct ValueMap (avoids NO_PREFIX lookup)
+ * **Multiple values**: PrefixMap partitions by prefix. Unprefixed values
+ * share the NO_PREFIX bucket. A bucket holds one tuple directly, or a plain
+ * Map from value hashes to tuples when several values share that prefix.
  * ```
- * IndexMap['key'] → ValueMap { hash(value1) → [value1, mult1], ... }
- * ```
- *
- * **Values with prefixes**: PrefixMap uses prefix keys directly (no hashing)
- * ```
- * IndexMap['key'] → PrefixMap { 'prefix1' → [value1, mult1], NO_PREFIX → ValueMap{...} }
- * ```
- *
- * **Multiple values per prefix**: ValueMap within PrefixMap (hash only suffixes)
- * ```
- * PrefixMap['prefix'] → ValueMap { hash(suffix1) → [full_value1, mult1], ... }
+ * IndexMap['key'] → PrefixMap { 'prefix1' → [value1, mult1], NO_PREFIX → Map{...} }
  * ```
  *
  * ## Dynamic Evolution
  *
- * Structure automatically evolves as data is added:
- * - Single → ValueMap (when both values unprefixed)
- * - Single → PrefixMap (when at least one prefixed)
- * - ValueMap → PrefixMap (adding prefixed value to unprefixed)
+ * A second distinct value promotes the single tuple to a PrefixMap. A second
+ * distinct value under one prefix promotes that prefix's tuple to a hash map.
+ * The single-value path avoids both maps and hashing.
  *
  * Prefixes extracted from array values: `['prefix', 'suffix']` → prefix='prefix'
  */
@@ -45,102 +36,20 @@ type NO_PREFIX = typeof NO_PREFIX
 // A single value is a tuple of the value and the multiplicity.
 type SingleValue<TValue> = [TValue, number]
 
-// Base map type for the index. Stores single values, prefix maps, or value maps against a key.
+// Base map type: one row directly, or rows partitioned by prefix.
 type IndexMap<TKey, TValue, TPrefix> = Map<
   TKey,
-  SingleValue<TValue> | PrefixMap<TValue, TPrefix> | ValueMap<TValue>
+  SingleValue<TValue> | PrefixMap<TValue, TPrefix>
 >
 
-// Second level map type for the index, stores single values or value maps against a prefix.
-class PrefixMap<TValue, TPrefix> extends Map<
+// Multiple rows use a plain map partitioned by prefix.
+type PrefixMap<TValue, TPrefix> = Map<
   TPrefix | NO_PREFIX,
   SingleValue<TValue> | ValueMap<TValue>
-> {
-  /**
-   * Add a value to the PrefixMap. Returns true if the map becomes empty after the operation.
-   * With `prefixIdentity`, values that share a prefix are the same value.
-   */
-  addValue(
-    value: TValue,
-    multiplicity: number,
-    prefixIdentity = false,
-  ): boolean {
-    if (multiplicity === 0) return this.size === 0
+>
 
-    const prefix = getPrefix<TValue, TPrefix>(value)
-    const valueMapOrSingleValue = this.get(prefix)
-
-    if (isSingleValue(valueMapOrSingleValue)) {
-      const [currentValue, currentMultiplicity] = valueMapOrSingleValue
-      const currentPrefix = getPrefix<TValue, TPrefix>(currentValue)
-
-      if (!isSamePrefix(currentPrefix, prefix)) {
-        throw new Error(`Mismatching prefixes, this should never happen`)
-      }
-
-      if (
-        currentValue === value ||
-        (prefixIdentity && prefix !== NO_PREFIX) ||
-        hash(currentValue) === hash(value)
-      ) {
-        // Same value, update multiplicity
-        const newMultiplicity = currentMultiplicity + multiplicity
-        if (newMultiplicity === 0) {
-          this.delete(prefix)
-        } else {
-          this.set(prefix, [value, newMultiplicity])
-        }
-      } else {
-        // Different suffixes, need to create ValueMap
-        const valueMap = new ValueMap<TValue>()
-        valueMap.set(hash(currentValue), valueMapOrSingleValue)
-        valueMap.set(hash(value), [value, multiplicity])
-        this.set(prefix, valueMap)
-      }
-    } else if (valueMapOrSingleValue === undefined) {
-      // No existing value for this prefix
-      this.set(prefix, [value, multiplicity])
-    } else {
-      // Existing ValueMap
-      const isEmpty = valueMapOrSingleValue.addValue(value, multiplicity)
-      if (isEmpty) {
-        this.delete(prefix)
-      }
-    }
-
-    return this.size === 0
-  }
-}
-
-// Third level map type for the index, stores single values or value maps against a hash.
-class ValueMap<TValue> extends Map<Hash, [TValue, number]> {
-  /**
-   * Add a value to the ValueMap. Returns true if the map becomes empty after the operation.
-   * @param value - The full value to store
-   * @param multiplicity - The multiplicity to add
-   * @param hashKey - Optional hash key to use instead of hashing the full value (used when in PrefixMap context)
-   */
-  addValue(value: TValue, multiplicity: number): boolean {
-    if (multiplicity === 0) return this.size === 0
-
-    const key = hash(value)
-    const currentValue = this.get(key)
-
-    if (currentValue) {
-      const [, currentMultiplicity] = currentValue
-      const newMultiplicity = currentMultiplicity + multiplicity
-      if (newMultiplicity === 0) {
-        this.delete(key)
-      } else {
-        this.set(key, [value, newMultiplicity])
-      }
-    } else {
-      this.set(key, [value, multiplicity])
-    }
-
-    return this.size === 0
-  }
-}
+// Third-level buckets need no class: Index admission owns their update path.
+type ValueMap<TValue> = Map<Hash, SingleValue<TValue>>
 
 /**
  * A map from a difference collection trace's keys -> (value, multiplicities) that changed.
@@ -239,13 +148,10 @@ export class Index<TKey, TValue, TPrefix = any> {
    * @returns An array of value tuples [value, multiplicity].
    */
   get(key: TKey): Array<[TValue, number]> {
-    // Built directly, in getIterator's order: join and reduce call this for
-    // every changed key.
+    // Join and reduce read each selected bucket once per changed key.
     const mapOrSingleValue = this.#inner.get(key)
     if (mapOrSingleValue === undefined) return []
     if (isSingleValue(mapOrSingleValue)) return [mapOrSingleValue]
-    if (mapOrSingleValue instanceof ValueMap)
-      return [...mapOrSingleValue.values()]
     const result: Array<[TValue, number]> = []
     for (const singleValueOrValueMap of mapOrSingleValue.values()) {
       if (isSingleValue(singleValueOrValueMap))
@@ -257,45 +163,9 @@ export class Index<TKey, TValue, TPrefix = any> {
     return result
   }
 
-  /**
-   * This method returns an iterator over all values for a given key.
-   * @param key - The key to get the values for.
-   * @returns An iterator of value tuples [value, multiplicity].
-   */
-  *getIterator(key: TKey): Iterable<[TValue, number]> {
-    const mapOrSingleValue = this.#inner.get(key)
-    if (isSingleValue(mapOrSingleValue)) {
-      yield mapOrSingleValue
-    } else if (mapOrSingleValue === undefined) {
-      return
-    } else if (mapOrSingleValue instanceof ValueMap) {
-      // Direct ValueMap - all values have NO_PREFIX
-      for (const valueTuple of mapOrSingleValue.values()) {
-        yield valueTuple
-      }
-    } else {
-      // PrefixMap - iterate through all prefixes
-      for (const singleValueOrValueMap of mapOrSingleValue.values()) {
-        if (isSingleValue(singleValueOrValueMap)) {
-          yield singleValueOrValueMap
-        } else {
-          for (const valueTuple of singleValueOrValueMap.values()) {
-            yield valueTuple
-          }
-        }
-      }
-    }
-  }
-
-  /**
-   * This method only iterates over the keys and not over the values.
-   * It returns an iterator that you can use if you need to iterate over the values for a given key.
-   * @returns An iterator of all *keys* in the index and their corresponding value iterator.
-   */
-  *entriesIterators(): Iterable<[TKey, Iterable<[TValue, number]>]> {
-    for (const key of this.#inner.keys()) {
-      yield [key, this.getIterator(key)]
-    }
+  /** Iterate keys without reading their value buckets. */
+  keys(): IterableIterator<TKey> {
+    return this.#inner.keys()
   }
 
   /**
@@ -339,38 +209,52 @@ export class Index<TKey, TValue, TPrefix = any> {
       return
     }
 
-    if (mapOrSingleValue instanceof ValueMap) {
-      // Handle existing ValueMap
-      const prefix = getPrefix<TValue, TPrefix>(value)
-      if (prefix !== NO_PREFIX) {
-        // Convert ValueMap to PrefixMap since we have a prefixed value
-        const prefixMap = new PrefixMap<TValue, TPrefix>()
-        prefixMap.set(NO_PREFIX, mapOrSingleValue)
-        prefixMap.set(prefix, valueTuple)
-        this.#inner.set(key, prefixMap)
+    const prefix = getPrefix<TValue, TPrefix>(value)
+    const valueMapOrSingleValue = mapOrSingleValue.get(prefix)
+
+    if (isSingleValue(valueMapOrSingleValue)) {
+      const [currentValue, currentMultiplicity] = valueMapOrSingleValue
+      const currentPrefix = getPrefix<TValue, TPrefix>(currentValue)
+
+      if (!isSamePrefix(currentPrefix, prefix)) {
+        throw new Error(`Mismatching prefixes, this should never happen`)
+      }
+
+      if (
+        currentValue === value ||
+        (this.#prefixIdentity && prefix !== NO_PREFIX) ||
+        hash(currentValue) === hash(value)
+      ) {
+        // Same value, update multiplicity
+        writeValue(
+          mapOrSingleValue,
+          prefix,
+          value,
+          currentMultiplicity + multiplicity,
+        )
       } else {
-        // Add to existing ValueMap
-        const isEmpty = mapOrSingleValue.addValue(value, multiplicity)
-        if (isEmpty) {
-          this.#inner.delete(key)
-        }
+        // Different suffixes, need to create ValueMap
+        const valueMap = new Map<Hash, SingleValue<TValue>>()
+        valueMap.set(hash(currentValue), valueMapOrSingleValue)
+        valueMap.set(hash(value), [value, multiplicity])
+        mapOrSingleValue.set(prefix, valueMap)
       }
+    } else if (valueMapOrSingleValue === undefined) {
+      // No existing value for this prefix
+      mapOrSingleValue.set(prefix, [value, multiplicity])
     } else {
-      // Handle existing PrefixMap
-      const isEmpty = mapOrSingleValue.addValue(
-        value,
-        multiplicity,
-        this.#prefixIdentity,
-      )
-      if (isEmpty) {
-        this.#inner.delete(key)
-      }
+      // The prefix selects this hash bucket. Sum its stored value's weight.
+      const hashKey = hash(value)
+      const current = valueMapOrSingleValue.get(hashKey)
+      const next = (current?.[1] ?? 0) + multiplicity
+      writeValue(valueMapOrSingleValue, hashKey, value, next)
+      if (valueMapOrSingleValue.size === 0) mapOrSingleValue.delete(prefix)
     }
+
+    if (mapOrSingleValue.size === 0) this.#inner.delete(key)
   }
 
-  /**
-   * Handle the transition from a single value to either a ValueMap or PrefixMap
-   */
+  /** Promote a single row to a prefix map when a distinct row arrives. */
   #handleSingleValueTransition(
     key: TKey,
     currentSingleValue: SingleValue<TValue>,
@@ -381,12 +265,7 @@ export class Index<TKey, TValue, TPrefix = any> {
 
     // Check for exact same value (reference equality)
     if (currentValue === newValue) {
-      const newMultiplicity = currentMultiplicity + multiplicity
-      if (newMultiplicity === 0) {
-        this.#inner.delete(key)
-      } else {
-        this.#inner.set(key, [newValue, newMultiplicity])
-      }
+      writeValue(this.#inner, key, newValue, currentMultiplicity + multiplicity)
       return
     }
 
@@ -400,40 +279,25 @@ export class Index<TKey, TValue, TPrefix = any> {
       ((this.#prefixIdentity && newPrefix !== NO_PREFIX) ||
         hash(currentValue) === hash(newValue))
     ) {
-      const newMultiplicity = currentMultiplicity + multiplicity
-      if (newMultiplicity === 0) {
-        this.#inner.delete(key)
-      } else {
-        this.#inner.set(key, [newValue, newMultiplicity])
-      }
+      writeValue(this.#inner, key, newValue, currentMultiplicity + multiplicity)
       return
     }
 
-    // Different values - choose appropriate map type
-    if (currentPrefix === NO_PREFIX && newPrefix === NO_PREFIX) {
-      // Both have NO_PREFIX, use ValueMap directly
-      const valueMap = new ValueMap<TValue>()
+    // Distinct values share a prefix map; unprefixed rows use NO_PREFIX.
+    const prefixMap = new Map<
+      TPrefix | NO_PREFIX,
+      SingleValue<TValue> | ValueMap<TValue>
+    >()
+    if (isSamePrefix(currentPrefix, newPrefix)) {
+      const valueMap = new Map<Hash, SingleValue<TValue>>()
       valueMap.set(hash(currentValue), currentSingleValue)
       valueMap.set(hash(newValue), [newValue, multiplicity])
-      this.#inner.set(key, valueMap)
+      prefixMap.set(currentPrefix, valueMap)
     } else {
-      // At least one has a prefix, use PrefixMap
-      const prefixMap = new PrefixMap<TValue, TPrefix>()
-
-      if (isSamePrefix(currentPrefix, newPrefix)) {
-        // Same prefix, different suffixes - need ValueMap within PrefixMap
-        const valueMap = new ValueMap<TValue>()
-        valueMap.set(hash(currentValue), currentSingleValue)
-        valueMap.set(hash(newValue), [newValue, multiplicity])
-        prefixMap.set(currentPrefix, valueMap)
-      } else {
-        // Different prefixes - store as separate single values
-        prefixMap.set(currentPrefix, currentSingleValue)
-        prefixMap.set(newPrefix, [newValue, multiplicity])
-      }
-
-      this.#inner.set(key, prefixMap)
+      prefixMap.set(currentPrefix, currentSingleValue)
+      prefixMap.set(newPrefix, [newValue, multiplicity])
     }
+    this.#inner.set(key, prefixMap)
   }
 
   /**
@@ -442,7 +306,7 @@ export class Index<TKey, TValue, TPrefix = any> {
    */
   append(other: Index<TKey, TValue>): void {
     for (const key of other.#inner.keys()) {
-      for (const value of other.getIterator(key)) this.addValue(key, value)
+      for (const value of other.get(key)) this.addValue(key, value)
     }
   }
 
@@ -459,20 +323,20 @@ export class Index<TKey, TValue, TPrefix = any> {
     // We want to iterate over the smaller of the two indexes to reduce the
     // number of operations we need to do.
     if (this.size <= other.size) {
-      for (const [key, valueIt] of this.entriesIterators()) {
+      for (const key of this.keys()) {
         if (!other.has(key)) continue
         const otherValues = other.get(key)
-        for (const [val1, mul1] of valueIt) {
+        for (const [val1, mul1] of this.get(key)) {
           for (const [val2, mul2] of otherValues) {
             result.push([[key, [val1, val2]], mul1 * mul2])
           }
         }
       }
     } else {
-      for (const [key, otherValueIt] of other.entriesIterators()) {
+      for (const key of other.keys()) {
         if (!this.has(key)) continue
         const values = this.get(key)
-        for (const [val2, mul2] of otherValueIt) {
+        for (const [val2, mul2] of other.get(key)) {
           for (const [val1, mul1] of values) {
             result.push([[key, [val1, val2]], mul1 * mul2])
           }
@@ -517,3 +381,14 @@ function getPrefix<TValue, TPrefix>(value: TValue): TPrefix | NO_PREFIX {
 const isSingleValue = Array.isArray as <TValue>(
   value: unknown,
 ) => value is SingleValue<TValue>
+
+// All tuple buckets erase zero support and otherwise retain the latest value.
+function writeValue<K, V>(
+  map: { set: (key: K, value: SingleValue<V>) => unknown; delete: (key: K) => boolean },
+  key: K,
+  value: V,
+  next: number,
+): void {
+  if (next === 0) map.delete(key)
+  else map.set(key, [value, next])
+}
