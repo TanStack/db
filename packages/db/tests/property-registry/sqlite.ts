@@ -57,6 +57,7 @@ export const properties: ReadonlyArray<string> = [
   `persistence.bounded-read-source-authority-during-hold`,
   `persistence.covered-metadata-from-newer-read`,
   `persistence.gap-trigger-across-provider-positions`,
+  `persistence.scoped-notice-refreshes-demand`,
   `persistence.failed-read-recovery-during-reload`,
   `persistence.gap-snapshot-validates-held-row`,
   `persistence.gap-reply-during-cache-rotation`,

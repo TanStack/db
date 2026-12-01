@@ -447,8 +447,8 @@ M3412 removes the duplicate claim in the options. The managed target still
 supplies the required claim. M3417 uses the supported snapshot capability
 for the position. M3419 and M3420 can materialize extra rows that the
 position fallback discards. The latter three have a provider-work cost.
-These findings leave the general mutation ratchet's allowance rules in
-effect.
+The [follow-up](#five-outstanding-anchors) removes the two redundant
+expressions and adds a provider-work comparison for the three read variants.
 
 **Law.** D11 and D16 preserve a named metadata write across an unrelated
 write. A later set, clear, or delete of the same key takes precedence.
@@ -482,3 +482,78 @@ cases use one process. The controlled provider cases vary the two
 capabilities, active or retired demand, cache claims, and the replay
 cut. A keys-only or pruned suffix can leave the exact rowless value
 unknown.
+
+## Five outstanding anchors
+
+| Earlier anchor | Follow-up |
+| --- | --- |
+| M3080 | Detailed replay sends the delta directly to the targeted handler. Only a live notice needs the wire discriminator. |
+| M3412 | Position and suffix replay use the explicit storage target, which already carries the managed claim. |
+| M3417 | The provider-work comparison rejects a resume snapshot when the provider offers a stream-position read. |
+| M3419, M3420 | The same comparison rejects a fallback that materializes rows to obtain the position. |
+
+**Law and reach.** The reload work contract excludes avoidable work ahead of
+reads. The controlled receiver observes provider requests during a keys-only
+gap as well as source metadata, rows, status, and the next applied receipt.
+The grammar constructs 28 states spanning the two provider capabilities,
+active filters or retired demand, managed or unmanaged storage, a later
+delete, and replay coverage. The same read-work comparison runs in the
+fixed and random campaigns.
+
+**RED and GREEN.** With the new comparison, the parent passed all 89
+provider-position tests. Bypassing the stream-position read failed 26
+comparisons. Omitting or reversing the option to omit rows each failed 18.
+The refactor removes the other two mutation sites from production.
+
+**Neighboring paths.** Named and full notices during scoped recovery refresh
+the retained demand and release the refresh's lease. They do not publish
+the notice's metadata or open a storage scope. Both constructed states
+reach the comparison five times in each campaign. Skipping either
+quarantine check or dropping the targeted refresh fails four comparisons
+per mutant. A notice handled this way supplies no new row authority, so
+the full-notice path no longer sets the unnamed-write flag.
+
+A contiguous targeted read now crosses a reservation opened while storage
+admits the read. The receiver shows the cached row while the reservation
+is open and the peer's row after the source commits. The existing
+reservation matrix rejects restarting the hydration cycle inside detailed
+replay in eight comparisons. Native SQLite also rejects dropping the
+later replay read in four comparisons where it loses a named value after
+an unrelated durable write.
+
+**Focused sweep.** At seed 2220047, `oracle-gaps` rejected all 31
+candidates on the altered lines and the adjacent position, replay, and
+dispatch branches. The selected routes include the timed reservation
+cases and the native SQLite later-write history. The four affected SQLite
+suites passed 970 tests, and the Chromium OPFS reload, hydration, and
+leader-close witnesses passed 31 tests.
+
+**Wider sweep.** The same seed evaluated all 337 candidates in the four
+edited production functions. The first selection yielded 197 assertion
+kills, 117 survivors, 17 unreached candidates, and six timeouts. The
+follow-up distinguishes an early gap request while a reservation is open
+from a legal request after it settles. It also checks the public row and
+metadata outside the active filter after the reload. A durable delete
+removes that row. If it moves into the filter between the two reads, the
+active read supplies its later row.
+
+The second 337-candidate sweep kept every earlier assertion kill and
+added 21. It reported 218 assertion kills, 96 survivors, 16 unreached
+candidates, two crashes, and five timeouts. A subsequent targeted
+comparison distinguishes no replay capability from a failed replay
+request, preserves the live notice after an earlier certified prefix,
+and checks that a contiguous notice needs no second replay. The
+held-reply history also rejects publication from an expired claim.
+It observes the source getter before a later source commit can renew
+or replace that claim.
+
+The final focused scan rejected all 56 selected candidates, including
+seven that remained open in the second function-wide sweep. The
+combined reports leave 112 candidates unresolved. The four affected
+SQLite suites passed 1,001 tests. Both Chromium OPFS cache-claim
+witnesses passed in addition to the 31 earlier Chromium tests.
+
+**Limits.** The controlled fixture judges provider requests. The real
+Chromium OPFS witnesses exercise the receiving path and its scheduling.
+The check makes no claim about elapsed time or work inside third-party
+providers.

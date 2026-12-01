@@ -5890,6 +5890,14 @@ capabilities, active filters, retired demand, and expired or missing
 replay evidence. Public row and receipt comparisons detect failures from
 broken reply routing. A controlled lifetime test stops obsolete replay
 before it can renew the replacement claim.
+The [provider-work follow-up](oracle-reviews/2026-11-30-p6-public-mutation-audit.md#five-outstanding-anchors)
+also checks that a keys-only gap reuses the complete retired-demand read
+or asks for the position without materializing extra rows. It varies the
+provider's capabilities and judges work at the provider interface. The
+same follow-up checks that a scoped notice refreshes the retained demand
+without applying its metadata, and that a targeted read leaves the public
+row alone while the source owns the next commit. The Chromium OPFS
+witnesses continue to exercise the real receiving path.
 
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces

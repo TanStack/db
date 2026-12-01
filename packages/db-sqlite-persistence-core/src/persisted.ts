@@ -115,7 +115,6 @@ type FullReloadInvalidation = {
 }
 
 type TargetedTxInvalidation = {
-  requiresFullReload: false
   changedRows: Array<{
     key: string | number
     value: Record<string, unknown>
@@ -131,7 +130,10 @@ export type TxCommitted = {
   seq: number
   txId: string
   latestRowVersion: number
-} & (FullReloadInvalidation | TargetedTxInvalidation)
+} & (
+  | FullReloadInvalidation
+  | (TargetedTxInvalidation & { requiresFullReload: false })
+)
 
 export type EnsureRemoteSubsetRequest = {
   type: `rpc:ensureRemoteSubset:req`
@@ -5611,18 +5613,7 @@ class PersistedCollectionRuntime<
           await this.runInHydrationScope(async (adapter) => {
             for (const delta of deltas) {
               if (lifecycleGeneration !== this.lifecycleGeneration) return
-              await this.invalidateFromCommittedTxUnsafe(
-                {
-                  requiresFullReload: false,
-                  changedRows: delta.changedRows,
-                  deletedKeys: delta.deletedKeys,
-                  rowMetadataMutations: delta.rowMetadataMutations,
-                  collectionMetadataMutations:
-                    delta.collectionMetadataMutations,
-                },
-                adapter,
-                true,
-              )
+              await this.invalidateFromTargetedTxUnsafe(delta, adapter, true)
             }
           })
         }
@@ -5777,27 +5768,38 @@ class PersistedCollectionRuntime<
   }
 
   private async invalidateFromCommittedTxUnsafe(
-    txCommitted: FullReloadInvalidation | TargetedTxInvalidation,
+    txCommitted: TxCommitted,
+    adapter: HydrationPersistenceAdapter,
+  ): Promise<void> {
+    if (!txCommitted.requiresFullReload) {
+      await this.invalidateFromTargetedTxUnsafe(txCommitted, adapter)
+      return
+    }
+    const lifecycleGeneration = this.lifecycleGeneration
+    if (this.scopedRecovery) {
+      this.refreshScopedSubsets()
+      return
+    }
+    await this.runInHydrationScope(
+      (scopedAdapter) =>
+        this.reloadUnknownWritesUnsafe(
+          scopedAdapter,
+          lifecycleGeneration,
+          txCommitted.reconciliationReload,
+        ),
+      adapter,
+    )
+  }
+
+  private async invalidateFromTargetedTxUnsafe(
+    txCommitted: TargetedTxInvalidation,
     adapter: HydrationPersistenceAdapter,
     continuesHydrationCycle = false,
   ): Promise<void> {
     const lifecycleGeneration = this.lifecycleGeneration
-    if (!txCommitted.requiresFullReload) this.noteNamedPeerWrites(txCommitted)
+    this.noteNamedPeerWrites(txCommitted)
     if (this.scopedRecovery) {
-      if (txCommitted.requiresFullReload) this.runWritesUnknown = true
       this.refreshScopedSubsets()
-      return
-    }
-    if (txCommitted.requiresFullReload) {
-      await this.runInHydrationScope(
-        (scopedAdapter) =>
-          this.reloadUnknownWritesUnsafe(
-            scopedAdapter,
-            lifecycleGeneration,
-            txCommitted.reconciliationReload === true,
-          ),
-        adapter,
-      )
       return
     }
 
@@ -6092,15 +6094,11 @@ class PersistedCollectionRuntime<
           // can include a later write, an old set must not restore metadata
           // after a row was deleted.
           const target = this.storageTargetFor()
-          const context = {
-            cacheGenerationClaimId: this.cacheGenerationClaim?.claimId,
-          }
           const position =
             !hasActiveDemand && validationSnapshot
               ? validationSnapshot
-              : await (adapter.getStreamPosition?.(target, context) ??
+              : await (adapter.getStreamPosition?.(target) ??
                   adapter.loadResumeSnapshot(target, {
-                    ...context,
                     includeRows: false,
                   }))
           if (lifecycleGeneration !== this.lifecycleGeneration) return
@@ -6110,7 +6108,6 @@ class PersistedCollectionRuntime<
             const later = await adapter.pullSince?.(
               target,
               peerMetadata.throughRowVersion,
-              context,
             )
             if (lifecycleGeneration !== this.lifecycleGeneration) return
             if (
