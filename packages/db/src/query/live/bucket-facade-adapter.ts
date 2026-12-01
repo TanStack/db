@@ -712,7 +712,8 @@ export class BucketFacadeAdapter {
     // facade rows they refer to: a rollback puts them back for the next flush.
     const pending = this.takePendingChanges()
 
-    let closed = false
+    // Restoration can throw and enter the outer rollback catch again.
+    let rolledBack = false
     let prepared = false
     const prepare = () => {
       if (prepared) return
@@ -722,14 +723,9 @@ export class BucketFacadeAdapter {
           newBaselines.map((entry) => () => entry.sync?.markReady()),
         )
     }
-    const ready = () => {
-      if (!closed) prepare()
-    }
     const publication: FacadePublication = {
-      prepare: atomic ? () => {} : ready,
+      prepare: atomic ? () => {} : prepare,
       publish: () => {
-        if (closed) return
-        closed = true
         // Failed row writes cannot apply, but their route departure can join
         // the next independent publication. A private return keeps the interval.
         for (const write of this.queuedFacadeWrites) {
@@ -758,8 +754,8 @@ export class BucketFacadeAdapter {
         }
       },
       rollback: () => {
-        if (closed) return
-        closed = true
+        if (rolledBack) return
+        rolledBack = true
         if (this.cleanedUp) {
           notifyCrashes()
           return
@@ -782,7 +778,7 @@ export class BucketFacadeAdapter {
     return {
       ...publication,
       refresh,
-      ready,
+      ready: prepare,
       install: () => {
         for (const { entry, write } of staged) {
           publications.push(entry.collection._deferPublication())

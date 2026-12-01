@@ -19,13 +19,37 @@ import type { Observation } from '../oracle-property.js'
  * mutation reports the original callback error, and an accepted root's
  * applied receipt still fulfills. A source snapshot also produces ordinary
  * facade writes, whose readiness belongs to the graph publication.
+ *
+ * In the standalone child-only history, one containing facade gets the new
+ * rows and their empty nested facades only need readiness. Register one or
+ * two throwing callbacks on one nested facade. Its registration order
+ * determines its first failure. The sibling callback can run on either side
+ * of them and must still see the complete result.
  */
-export const facadeReadinessPlans = (
+const emptyNestedOutput = 'child-only output with empty nested facades'
+const readinessFailureKinds = [
+  'undefined',
+  'null',
+  'false',
+  'zero',
+  'empty string',
+  'error',
+] as const
+type ReadinessFailureKind = (typeof readinessFailureKinds)[number]
+
+function standaloneReadinessFailureState(
+  first: ReadinessFailureKind,
+  withLaterError: boolean,
+) {
+  return `standalone facade readiness throws ${first}${withLaterError ? ' before a later Error' : ' alone'}` as const
+}
+
+const ordinaryReadinessPlans = (
   [
     'root output from a source delta',
     'root output from a source snapshot',
     'child-only output',
-    'child-only output with empty nested facades',
+    emptyNestedOutput,
   ] as const
 ).flatMap((output) =>
   (['throw first', 'throw last', 'throw alone', 'no throw'] as const).map(
@@ -33,16 +57,30 @@ export const facadeReadinessPlans = (
       scenario: `new facade readiness after ${output}: ${readiness}` as const,
       output,
       readiness,
+      standaloneFailure: undefined,
     }),
   ),
 )
+
+export const facadeReadinessPlans = [
+  ...ordinaryReadinessPlans,
+  ...readinessFailureKinds.flatMap((first) =>
+    [false, true].map((withLaterError) => ({
+      scenario: standaloneReadinessFailureState(first, withLaterError),
+      output: emptyNestedOutput,
+      readiness: 'throw first' as const,
+      standaloneFailure: { first, withLaterError },
+    })),
+  ),
+]
 
 export type FacadeReadinessPlan = (typeof facadeReadinessPlans)[number]
 export type FacadeReadinessHistory = { keyOffset: number; value: number }
 
 const waiting = 'before facade readiness'
 const delivered = 'after facade readiness'
-const registered = 'new facade readiness registered during preparation'
+export const facadeReadinessRegistered =
+  'new facade readiness registered during preparation'
 
 type SourceRow = {
   id: number
@@ -53,6 +91,11 @@ type SourceRow = {
 type CallbackReceipt = { acceptance: string; application: string }
 type PublicationRows = Array<[number, number, Array<[number, number]>] | null>
 type ReadyRead = { id: number; rows: PublicationRows }
+type FailureAttempt = ReadyRead & { callback: 'first' | 'later' }
+type CallbackOutcome =
+  | { kind: 'returned' }
+  | { kind: 'threw'; value: ReadinessFailureKind | 'later error' | 'other' }
+const returned = { kind: 'returned' } as const
 type ChildRow = { id: number; value: number }
 type Facade = {
   status: string
@@ -67,7 +110,7 @@ function input(
   const rootOutput =
     output === 'root output from a source delta' ||
     output === 'root output from a source snapshot'
-  const hasLeafRows = output !== 'child-only output with empty nested facades'
+  const hasLeafRows = output !== emptyNestedOutput
   const parent: SourceRow = {
     id: keyOffset + 1,
     parent: 0,
@@ -145,6 +188,12 @@ export function modelFacadeReadiness(
   )
   const receipts = (application: string) =>
     rootOutput ? [{ acceptance: 'fulfilled', application }] : []
+  const { standaloneFailure } = plan
+  const failureAttempts: Array<FailureAttempt> = standaloneFailure
+    ? [{ id: faultId!, rows, callback: 'first' }]
+    : []
+  if (standaloneFailure?.withLaterError)
+    failureAttempts.push({ id: faultId!, rows, callback: 'later' })
   return [
     {
       checkpoint: waiting,
@@ -163,9 +212,16 @@ export function modelFacadeReadiness(
         statuses: targets.map(() => 'ready'),
         readyCalls: targets.map((id) => ({ id, rows })),
         publications: [rows],
-        reportedFailure: faultId === undefined ? null : 'original cause',
+        failureAttempts,
+        outcome:
+          faultId === undefined
+            ? returned
+            : { kind: 'threw', value: standaloneFailure?.first ?? 'error' },
       },
     },
+    // Every draw must register each target during real index preparation.
+    // Readiness alone could succeed without the production driver doing so.
+    { checkpoint: facadeReadinessRegistered, value: targets },
   ]
 }
 
@@ -176,12 +232,19 @@ export function reachedFacadeReadiness(
 ): boolean {
   const { faultId, rootOutput, targets } = input(history, plan)
   const registeredIds = trace.find(
-    ({ checkpoint }) => checkpoint === registered,
+    ({ checkpoint }) => checkpoint === facadeReadinessRegistered,
   )?.value as ReadonlyArray<number> | undefined
   const before = trace.find(({ checkpoint }) => checkpoint === waiting)
     ?.value as { receipts: ReadonlyArray<CallbackReceipt> } | undefined
   const after = trace.find(({ checkpoint }) => checkpoint === delivered)
-    ?.value as { readyCalls: ReadonlyArray<ReadyRead> } | undefined
+    ?.value as
+    | {
+        receipts: ReadonlyArray<CallbackReceipt>
+        readyCalls: ReadonlyArray<ReadyRead>
+        failureAttempts: ReadonlyArray<FailureAttempt>
+      }
+    | undefined
+  const attempts = plan.standaloneFailure?.withLaterError ? 2 : 1
   return (
     registeredIds?.length === targets.length &&
     targets.every((id) => registeredIds.includes(id)) &&
@@ -191,8 +254,33 @@ export function reachedFacadeReadiness(
         acceptance === 'fulfilled' && application === 'pending',
     ) &&
     (faultId === undefined ||
-      after?.readyCalls.some(({ id }) => id === faultId) === true)
+      after?.readyCalls.some(({ id }) => id === faultId) === true) &&
+    (!plan.standaloneFailure ||
+      (after?.receipts.length === 0 &&
+        after.failureAttempts.length === attempts &&
+        after.failureAttempts[0]?.id === faultId &&
+        after.failureAttempts[0]?.callback === 'first' &&
+        (attempts === 1 ||
+          (after.failureAttempts[1]?.id === faultId &&
+            after.failureAttempts[1]?.callback === 'later'))))
   )
+}
+
+function readyFailureValue(kind: ReadinessFailureKind): unknown {
+  switch (kind) {
+    case 'undefined':
+      return undefined
+    case 'null':
+      return null
+    case 'false':
+      return false
+    case 'zero':
+      return 0
+    case 'empty string':
+      return ''
+    case 'error':
+      return new Error('facade ready callback failed')
+  }
 }
 
 // A custom index preparing the receiving Collection is handed each proposed
@@ -247,7 +335,10 @@ export async function driveFacadeReadiness(
           ),
         })),
   })
-  const fault = new Error('facade ready callback failed')
+  const { standaloneFailure } = plan
+  const firstFailureKind = standaloneFailure?.first ?? 'error'
+  const fault = readyFailureValue(firstFailureKind)
+  const laterFault = new Error('later ready callback failed')
   const receipts: Array<CallbackReceipt> = []
   let observeReceipts = false
   const trackReceipt = (receipt: SyncAppliedReceipt) => {
@@ -293,15 +384,24 @@ export async function driveFacadeReadiness(
     },
   })
   const gate = createDeferred<void>()
-  let mutationSettlement: Promise<string | null> | undefined
+  let mutationSettlement: Promise<CallbackOutcome> | undefined
   const cleanup: Array<() => void> = []
-  const failureOf = (error: unknown) =>
-    error === fault ? 'original cause' : 'unexpected failure'
+  // Preserve a normal return and a thrown undefined as different facts on
+  // both hosts. Compare identity before serializing an exception label.
+  const failureOf = (error: unknown): CallbackOutcome => ({
+    kind: 'threw',
+    value: Object.is(error, fault)
+      ? firstFailureKind
+      : Object.is(error, laterFault)
+        ? 'later error'
+        : 'other',
+  })
   return withOracleCleanup(async () => {
     await root.preload()
     const receiver = rootOutput ? root : root.get(baseline[0]!.id)!.nested
     const facades = new Map<number, Facade>()
     const readyCalls: Array<ReadyRead> = []
+    const failureAttempts: Array<FailureAttempt> = []
     const publications: Array<PublicationRows> = []
     const rows = (): PublicationRows =>
       targets.map((id) => {
@@ -330,10 +430,26 @@ export async function driveFacadeReadiness(
           facades.set(row.id, row.nested)
           cleanup.push(
             row.nested.onFirstReady(() => {
-              readyCalls.push({ id: row.id, rows: rows() })
-              if (row.id === faultId) throw fault
+              const read = { id: row.id, rows: rows() }
+              readyCalls.push(read)
+              if (row.id === faultId) {
+                if (standaloneFailure)
+                  failureAttempts.push({ ...read, callback: 'first' })
+                throw fault
+              }
             }),
           )
+          if (row.id === faultId && standaloneFailure?.withLaterError)
+            cleanup.push(
+              row.nested.onFirstReady(() => {
+                failureAttempts.push({
+                  id: row.id,
+                  rows: rows(),
+                  callback: 'later',
+                })
+                throw laterFault
+              }),
+            )
         }
         super.add(key, row)
       }
@@ -358,7 +474,7 @@ export async function driveFacadeReadiness(
           draft.value = -1
         }),
       )
-      mutationSettlement = transaction.commit().then(() => null, failureOf)
+      mutationSettlement = transaction.commit().then(() => returned, failureOf)
     } else recordWaiting()
     observeReceipts = true
     const sourceSnapshot = plan.output === 'root output from a source snapshot'
@@ -370,16 +486,18 @@ export async function driveFacadeReadiness(
       writer.write({ type: 'insert', value: child })
       if (hasLeafRows) writer.write({ type: 'insert', value: leaf })
     }
-    let reportedFailure: string | null = null
+    let outcome: CallbackOutcome = returned
     try {
       await writer.commit()
     } catch (error) {
-      reportedFailure = failureOf(error)
+      outcome = failureOf(error)
     }
     if (rootOutput) {
       recordWaiting()
       gate.resolve()
-      reportedFailure ??= (await mutationSettlement) ?? null
+      const mutationOutcome = await mutationSettlement
+      if (outcome.kind === 'returned' && mutationOutcome)
+        outcome = mutationOutcome
     }
     await Promise.resolve()
     observe(delivered, {
@@ -388,9 +506,13 @@ export async function driveFacadeReadiness(
       statuses: targets.map((id) => facades.get(id)?.status),
       readyCalls: [...readyCalls].sort((left, right) => left.id - right.id),
       publications: [...publications],
-      reportedFailure,
+      failureAttempts: [...failureAttempts],
+      outcome,
     })
-    observe(registered, [...facades.keys()])
+    observe(
+      facadeReadinessRegistered,
+      [...facades.keys()].sort((left, right) => left - right),
+    )
   }, [
     async () => {
       gate.resolve()

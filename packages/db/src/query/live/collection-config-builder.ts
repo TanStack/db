@@ -1559,19 +1559,8 @@ export class CollectionConfigBuilder<
       }
       if (!withdrawOffer) pendingChanges = new Map()
 
-      let publicationError: unknown
-      for (const publish of [
-        rootPublication?.publish,
-        facadePublication?.publish,
-      ]) {
-        if (!publish) continue
-        try {
-          publish()
-        } catch (error) {
-          publicationError ??= error
-        }
-      }
-      if (publicationError !== undefined) throw publicationError
+      const publish = rootPublication?.publish ?? facadePublication?.publish
+      publish?.()
     }
     graph.finalize()
 

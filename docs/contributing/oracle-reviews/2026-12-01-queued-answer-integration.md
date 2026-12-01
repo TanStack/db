@@ -310,3 +310,91 @@ as do all 26 inline bodies and 14 overflow items. Their 68 items reconcile to
 The mutable summary is paused and still covers `54356b53`; updating its latest
 unreviewed SHA does not supply a review of `85429c125` or this merge. Existing
 receipts remain historical where the implementation changed.
+
+## Exact readiness callback failures and publication simplification
+
+This continuation starts at `6293d2ff5d64bddf31de54aeed8c323ebfc40ef7`.
+The frozen repaired adapter has SHA-256
+`c5e4231f5dffe68ce44caf8ed6c5d0b4b84cb7f01cbd0b8a2ca494e5540afa5a`;
+the builder has SHA-256
+`1a60d968ae874b1e684ae8c405c1846bf6fe819aa8e012be65dababf374f3828`.
+The shared readiness oracle has SHA-256
+`5892abfde457a19b619db4cb1d3685c982ddd6c17ba94c63c6c42e77a0385475`;
+its Node registration has SHA-256
+`29867bac42d7e25f37574782ab70ac38db8dbd6327319ede48193f806ce800f1`.
+These source identities distinguish this evidence from the earlier production
+tree and the narrower adapter-only mutation run below.
+
+- **Law:** the architecture's *Coherent publication* section requires every
+  still-owned new facade to receive readiness, followed by propagation of the
+  first exact callback error. Applied rows and fulfilled receipts remain intact.
+  This is an enforcement repair under that existing law.
+- **Reach:** `includes-collection.facade-queue-publication` constructs twelve
+  standalone child-only histories with two new empty nested facades. Six first
+  thrown values cross one or two callbacks on the same facade. Each construction
+  reaches its state five times in each campaign: 120 entries in total. A sibling
+  callback remains successful. Registration order selects the first error only
+  within the throwing facade; no cross-facade callback order is promised.
+- **RED:** before either production edit, the shared comparison rejects four
+  Node campaign units and two native Chromium cases at `after facade readiness`.
+  The source returned instead of throwing `undefined`. The 56 Node and 14
+  Chromium neighboring controls pass. Rows and readiness already agree.
+- **GREEN:** the affected property passes 370 Node checks. The complete native
+  Chromium receiver passes 111 cases. DB test TypeScript, oracle lint,
+  formatting and whitespace checks pass. Both hosts use the same model and
+  comparison. Run the Node property with
+  `TANSTACK_DB_ORACLE_PROPERTY=includes-collection.facade-queue-publication node node_modules/vitest/vitest.mjs run --maxWorkers 2 tests/query/includes-collection-oracle.property.test.ts`
+  from `packages/db`. The browser receiver is
+  `packages/db/e2e/query-db-progress/includes-facade-queue-publication-witness.spec.ts`.
+- **Mutant:** restoring only the old builder error-sentinel block, while keeping
+  the repaired adapter and both frozen oracle files, reproduces all four Node
+  and two Chromium comparison failures. Neighboring controls pass. The direct
+  Node replay uses campaign seed `20261124`, path `0:0:0`, and unit
+  `random seed: standalone facade readiness throws undefined alone`.
+- **Limits:** this extension supplies a synthetic eager source, one containing
+  facade and empty nested facades. Existing root-bearing and grouped histories
+  remain in the same oracle owner. It establishes neither arbitrary framework
+  schedules nor an additional provider contract. The full DB mutation matrix
+  remains a separate unfinished gate.
+
+Independent review found that the initial registration observation contributed
+to reach accounting but not to every generated comparison. R01 is repaired:
+registration IDs are a third modeled checkpoint on every draw. All twelve new
+plans have bound omission controls. An actual production-driver omission in a
+passing null-valued neighbor fails at that checkpoint; its unaltered replay
+passes. This repairs the false-green observation, without changing the law.
+
+The builder now invokes its one available publication handle directly. Root
+and standalone facade handles are mutually exclusive. The old accumulator
+used `undefined` both for no error and for a legal thrown value. The recorder
+now tags normal return separately from every thrown value and retains exact
+Error identity.
+
+The separate adapter simplification keeps only rollback idempotence and the
+existing preparation idempotence. Caller review and a paired protocol audit
+found no legal ready/publish after rollback or rollback after publish. Stock
+and private candidate each pass the same 1,396 Node checks and 33 Chromium
+witnesses. Across 98 installed receiver tests, both record the same 2,933
+protocol activities, including 72 callback faults and 79 repeated rollback
+attempts. Repeated rollback remains necessary when restoration throws.
+
+The exact three-site stock CLI run on that adapter, with the old builder and
+the `6293` oracle portfolio, records three actual registered law kills with
+`provisional: false`, no unowned sites and no exclusions. Omitting active-bucket
+deletion fails the failed-active-interval identity law (M513); removing either
+rollback guard component fails rejected-offer-unwind work (M521/M522). Its
+report SHA-256 is
+`7f9e896f6272b68a10d887360c3dbc969c5bbb4b1fbbd71b2170ce66fe3c0b9b`.
+These are focused adapter results, not final-tree matrix results.
+
+For ORC-012, authority, independence and literate responsibilities (001–003)
+remain in the shared oracle. Six first values and callback multiplicity supply
+the grammar axes (004); callbacks are registered only on newly created facades,
+and source-authored IDs and values vary. Removing registration or replacing an
+exact outcome is rejected (005–006, 013, 015). Both normal campaigns and the
+guarded replay use the same driver, model and comparison (007). No new stateful
+model lifecycle or model-only product concept is introduced (008–009). Shared
+cleanup retains the primary comparison failure (010). No shared semantic-fault
+hypothesis requires another model (011). Chromium receives the same callback
+premise and comparison (014). All fixed histories and calibrations use that
+shared judgment (016).

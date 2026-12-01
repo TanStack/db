@@ -9406,6 +9406,22 @@ result, retained facade rows and index, and callback-time public reads.
 Nested child-only histories retire an empty healthy facade beside a failed
 one. They compare the new facade's identity when the route returns after
 publication, and the retained identity when the route returns privately.
+The same facade queue owner generates standalone child-only output that adds
+two empty nested facades. During real index preparation it registers one or
+two throwing first-ready callbacks on one facade and a successful callback on
+its sibling. Twelve constructions cross `undefined`, `null`, `false`, zero,
+empty string and an Error with a later distinct Error. The comparison checks
+the exact first thrown value, registration IDs on every generated draw,
+complete callback-time rows, subscriber rows and both facade statuses. It
+imposes no callback order between different facades. Each new state reached
+five histories in each campaign; twelve bound registration-omission controls
+and an actual omitted-registration replay reject the missing checkpoint.
+Node and native Chromium reject the original swallowed-`undefined` behavior
+before repair and when only the old builder logic is restored. The repaired
+property passes 370 Node checks; its Chromium receiver passes 111 cases.
+This synthetic eager-source witness claims no additional provider or
+framework scheduling guarantee. See the
+[integration record](oracle-reviews/2026-12-01-queued-answer-integration.md#exact-readiness-callback-failures-and-publication-simplification).
 The rollback owner also compares a retryable exception whose thrown value is
 `undefined`. The next flush must still publish the retained changes once.
 Two further generated histories recheck facade eligibility before the
