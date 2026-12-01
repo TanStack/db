@@ -736,3 +736,21 @@ Each new declared state reached five constructed histories in each
 campaign. The seed-2220047 run rejected all nine selected variants at
 the provider request or source metadata comparison. The mutation
 inventory is unchanged. The combined audit leaves 26 open anchors.
+
+### A second notice during a read
+
+While a page reread is held, the next notice deletes the first row of
+the replacement page. Hold the next notice at storage admission. A new
+acquisition must wait for that notice and see the newer page. The
+fixed and random campaigns construct this history for limit, offset,
+and cursor demands.
+
+The validation oracle also checks the provider's required index context
+against two indexes declared on the Collection. The unrelated delete
+history checks earlier delivered metadata for a rowless key outside the
+read and the delivered notice.
+
+At `f11ab6619`, the seed-2220047 run rejected M3366, M3504, and
+M3506 at acquisition, M3370 and M3371 at the provider's read context,
+and M3435 at the unrelated metadata comparison. All 449 tests in the
+four affected authority suites passed. Twenty anchors remain open.

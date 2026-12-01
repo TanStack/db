@@ -5919,6 +5919,13 @@ The scoped notice driver can start recovery while the notice waits to enter
 the storage scope. It compares the notice's acquisition and provider work
 before recovery can acquire demand itself.
 
+The paginated oracle also queues a second peer delete while the first
+reread is held. A fresh acquisition made before the next read starts waits
+and sees the newer page. The validation oracle compares the active index
+declarations with the provider's full-read context. Its unrelated delete
+history observes previously delivered rowless metadata for a key outside the
+read and the delivered notice.
+
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces
 it. The named and unknown-author neighbors establish source authority.
