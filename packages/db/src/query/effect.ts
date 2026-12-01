@@ -140,10 +140,11 @@ export interface EffectConfig<
 
   /**
    * Called when a source crashes, fails its first load before the effect's
-   * initial-query readiness, or is cleaned up while the effect reads it, and
-   * when a subset load the effect requests from a source, or its release,
-   * fails, before or after that readiness. A cascade cleanup that ends the
-   * effect does not call it.
+   * initial-query readiness, or is cleaned up while the effect reads it, when
+   * a subset load the effect requests from a source, or its release, fails,
+   * before or after that readiness, and when a step of the effect's own graph
+   * throws (a `fn.select` that fails, a row that hashing rejects). A cascade
+   * cleanup that ends the effect does not call it.
    * The effect is automatically disposed after this callback fires. If not
    * provided, the error is logged to console.error.
    */
@@ -1090,6 +1091,11 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
       ) {
         this.initialLoadComplete = true
       }
+    } catch (error) {
+      // A graph step that throws leaves operator state partly applied, so the
+      // Effect fails closed: the source-error path reports once and disposes,
+      // as a live query does on the same throw.
+      this.onSourceError(normalizeError(error))
     } finally {
       this.isGraphRunning = false
     }

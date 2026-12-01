@@ -102,11 +102,14 @@ import type {
  * Grammar notes: an object carries up to two enumerable symbol keys, which the
  * realization seed inserts in either order, so the hash's symbol-key order
  * must come from symbol identity and not from insertion. `ivm.hash-identity-shared`
- * (`shared-subtree-revisited`) compares a shared subtree, referenced
+ * (`shared-subtree-history`) compares a shared subtree, referenced
  * twice from a shared parent, with two distinct parents that reference two
  * other shared copies of it, so equality meets the same pair of objects again
  * under a new parent and the memo of compared pairs decides how much work the
- * comparison does; a memo that forgets a pair fails the work bound.
+ * comparison does; a memo that forgets a pair fails the work bound. The state
+ * names that history shape, which the driver reads from the spec; the memo
+ * hit itself is internal to `compareHashValues`, and the work bound is what
+ * measures its saving.
  *
  * Authority: the method comments in `src/hashing/hash.ts`, and the behavior at
  * `8283f2e8`, which this file fixes before the hash dispatch refactor.
@@ -152,7 +155,7 @@ import type {
 type PairPlan = { pair: Pair; seeds: [number, number] }
 type Observe = (checkpoint: string, value: unknown) => void
 
-// The `shared-subtree-revisited` history of `ivm.hash-identity-shared`. S is
+// The `shared-subtree-history` history of `ivm.hash-identity-shared`. S is
 // one row of generated fields; Y holds S twice and is held twice on the left,
 // so the left visits S under one parent. The right holds two distinct arrays
 // that both reference S1 and S2. Equality meets (S, S1) and (S, S2) under the
@@ -191,7 +194,7 @@ type SharedHistory = [
 const sharedConstructed: ReadonlyArray<ConstructedHistory<SharedHistory>> = [
   {
     name: `a three-string row shared under two parents`,
-    enters: [`shared-subtree-revisited`],
+    enters: [`shared-subtree-history`],
     build: ([, left, right]) => [
       [`alpha`, `beta`, `gamma`].map((v) => ({ k: `str` as const, v })),
       left,
@@ -215,7 +218,7 @@ function drivePair(
   const left = realize(pair.left, seeds[0])
   const right = realize(pair.right, seeds[1])
   if (hasShared(pair.left) || hasShared(pair.right))
-    observe(`reach`, `shared-subtree-revisited`)
+    observe(`reach`, `shared-subtree-history`)
   for (const module of modules) {
     const context = `${module.name}, ${pair.mutation}: ${identity(pair.left)} vs ${identity(pair.right)}`
     // A throw from any call is the `completion` observation of this module;
@@ -353,7 +356,7 @@ describe(`hash identity oracle`, () => {
       ),
       runs: 300,
       fixedSeeds: [2026930],
-      states: [`shared-subtree-revisited`],
+      states: [`shared-subtree-history`],
       constructed: sharedConstructed,
     },
     // The work bound explained above; the memo mutants are its target.
@@ -604,6 +607,14 @@ describe(`hash identity oracle`, () => {
     // `null` leaves the stream untouched and `undefined` writes its marker;
     // the two must hash apart (`digests apart`).
     [`null differs from undefined`, { k: `null` }, { k: `undef` }],
+    // Each boolean writes its own marker: without them both booleans would
+    // leave the stream as empty as `null` does.
+    [
+      `true differs from false`,
+      { k: `bool`, v: true },
+      { k: `bool`, v: false },
+    ],
+    [`true differs from null`, { k: `bool`, v: true }, { k: `null` }],
     // Keys and string values are framed alike, so the `KEY` separator and the
     // `NULL` marker are what keep two null-valued keys apart from one key whose
     // value is the other key's name (`digests apart`).

@@ -10,7 +10,11 @@ import {
   oracleProperty,
   pass,
 } from '../../db/tests/oracle-property.js'
-import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  Verdict,
+} from '../../db/tests/oracle-property.js'
 
 /**
  * # Does a structural identity agree with D2 value identity?
@@ -68,8 +72,21 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
  * reference-leaf `lastIndex` (a header that D2 compares with `===`, so a
  * reference header equals only itself and gets no identity), Maps and Sets
  * with zero to two entries, arrays with an
- * enumerable non-index field, small binary values, holes, reference leaves,
- * self-holding arrays, and nesting at and past the identity's depth cap.
+ * enumerable non-index field or an enumerable symbol key (ineligible, like an
+ * object with one), binary values of up to three bytes and at the 128-byte
+ * content threshold (129 bytes and more is a reference leaf, equal only to
+ * itself, so the equal-pair grammar leaves it out as it leaves out a NaN
+ * `lastIndex`), holes, reference leaves, self-holding arrays, and nesting at
+ * and past the identity's depth cap.
+ *
+ * Reach (ORC-015): the laws depend on histories that the driver reports from
+ * the specs of a pair, and each state has a constructed history in every
+ * campaign: `cycle` (a self-holding array), `reference-member` (a reference
+ * leaf as a member), `reference-header` (a reference leaf as a RegExp
+ * `lastIndex`), `container-at-depth-cap` (a depth-gated value at nesting
+ * depth 4, ineligible by depth alone), `container-below-depth-cap` (one at
+ * depth 3, the last eligible level), and, in the independent-pair grammar
+ * only, `nan-last-index`.
  * Fixed pairs cover distinct symbols with the same description, and different
  * object kinds with the same body. Hand-written collision pairs are ordinary
  * tests in structural-identity.test.ts. Fixed representation witnesses verify that the driver reaches each
@@ -85,7 +102,7 @@ type RefSpec = { k: `ref`; kind: `fn` | `handle` | `bigbin`; id: number }
 type Spec =
   | { k: `leaf`; i: number }
   | { k: `text`; s: string }
-  | { k: `array`; items: Array<Spec | null>; extra?: Spec }
+  | { k: `array`; items: Array<Spec | null>; extra?: Spec; symbol?: Spec }
   | { k: `object`; entries: Array<[string, Spec]>; symbol?: Spec }
   | { k: `date`; t: number }
   // A `lastIndex` is a header that D2 compares with `===`: a number, or a
@@ -156,6 +173,7 @@ const specArbitrary = fc.letrec<{ spec: Spec }>((tie) => ({
           maxLength: 3,
         }),
         extra: tie(`spec`),
+        symbol: tie(`spec`),
       },
       { requiredKeys: [`k`, `items`] },
     ),
@@ -192,7 +210,12 @@ const specArbitrary = fc.letrec<{ spec: Spec }>((tie) => ({
     }),
     fc.record({
       k: fc.constant(`binary` as const),
-      bytes: fc.array(fc.nat(2), { maxLength: 3 }),
+      // Short values, and values at the 128-byte content threshold and just
+      // past it (a reference leaf from 129 bytes on).
+      bytes: fc.oneof(
+        { weight: 3, arbitrary: fc.array(fc.nat(2), { maxLength: 3 }) },
+        fc.array(fc.nat(2), { minLength: 128, maxLength: 129 }),
+      ),
     }),
     fc.record({
       k: fc.constant(`deep` as const),
@@ -224,44 +247,79 @@ function refObject(kind: `fn` | `handle` | `bigbin`, id: number): object {
   return value
 }
 
-// Distinct RegExp instances with a NaN lastIndex are not equal, even when
-// built from one spec. This grammar check does not consult the normal-form
-// model; the independent-pair grammar still generates those RegExps.
-function containsNaNRegExp(spec: Spec): boolean {
+// Two values built from one spec are unequal when the spec holds a RegExp
+// with a NaN lastIndex or a binary value over 128 bytes (a reference leaf,
+// fresh on each build). This grammar check does not consult the normal-form
+// model; the independent-pair grammar still generates those specs.
+function selfUnequal(spec: Spec): boolean {
   switch (spec.k) {
     case `regexp`:
       return typeof spec.lastIndex === `number` && Number.isNaN(spec.lastIndex)
+    case `binary`:
+      return spec.bytes.length > BINARY_CONTENT_BYTES
     case `array`:
       return (
-        spec.items.some((item) => item !== null && containsNaNRegExp(item)) ||
-        (spec.extra !== undefined && containsNaNRegExp(spec.extra))
+        spec.items.some((item) => item !== null && selfUnequal(item)) ||
+        (spec.extra !== undefined && selfUnequal(spec.extra)) ||
+        (spec.symbol !== undefined && selfUnequal(spec.symbol))
       )
     case `object`:
       return (
-        spec.entries.some(([, value]) => containsNaNRegExp(value)) ||
-        (spec.symbol !== undefined && containsNaNRegExp(spec.symbol))
+        spec.entries.some(([, value]) => selfUnequal(value)) ||
+        (spec.symbol !== undefined && selfUnequal(spec.symbol))
       )
     case `map`:
     case `set`:
-      return spec.values.some(containsNaNRegExp)
+      return spec.values.some(selfUnequal)
     case `deep`:
-      return containsNaNRegExp(spec.v)
+      return selfUnequal(spec.v)
     default:
       return false
   }
 }
+// Rule 2 of D2 value identity: a binary value of more than this many bytes
+// compares by reference.
+const BINARY_CONTENT_BYTES = 128
 const comparableSpecArbitrary = specArbitrary.filter(
-  (spec) => !containsNaNRegExp(spec),
+  (spec) => !selfUnequal(spec),
 )
 
+const sameSpec = (left: Spec, right: Spec) =>
+  JSON.stringify(left) === JSON.stringify(right)
+
+// Each spelling has an unmapper, so a constructed history can be taken back
+// and shrunk like a generated one.
 const equalSpecPairArbitrary = fc.oneof(
-  comparableSpecArbitrary.map((spec): [Spec, Spec] => [spec, spec]),
-  fc
-    .tuple(comparableSpecArbitrary, fc.integer({ min: 3, max: 5 }))
-    .map(([spec, depth]): [Spec, Spec] => [
+  comparableSpecArbitrary.map(
+    (spec): [Spec, Spec] => [spec, spec],
+    (pair: unknown) => {
+      const [left, right] = pair as [Spec, Spec]
+      if (!sameSpec(left, right)) throw new Error(`not one spec twice`)
+      return left
+    },
+  ),
+  fc.tuple(comparableSpecArbitrary, fc.integer({ min: 3, max: 5 })).map(
+    ([spec, depth]): [Spec, Spec] => [
       { k: `array`, items: [{ k: `deep`, depth, v: spec }] },
       { k: `deep`, depth: depth + 1, v: spec },
-    ]),
+    ],
+    (pair: unknown): [Spec, number] => {
+      const [left, right] = pair as [Spec, Spec]
+      const inner = left.k === `array` ? left.items[0] : null
+      if (
+        left.k === `array` &&
+        left.items.length === 1 &&
+        left.extra === undefined &&
+        left.symbol === undefined &&
+        inner?.k === `deep` &&
+        right.k === `deep` &&
+        right.depth === inner.depth + 1 &&
+        sameSpec(right.v, inner.v)
+      )
+        return [inner.v, inner.depth]
+      throw new Error(`not two spellings of one nested array`)
+    },
+  ),
 )
 
 /** Build a value; `vary` picks representations that D2 identity ignores. */
@@ -280,6 +338,8 @@ function build(spec: Spec, vary: () => boolean): unknown {
       if (spec.extra !== undefined) {
         Object.assign(array, { note: build(spec.extra, vary) })
       }
+      if (spec.symbol)
+        array[ENUMERABLE_SYMBOL as never] = build(spec.symbol, vary)
       if (vary()) Object.defineProperty(array, Symbol(`hidden`), { value: 1 })
       return array
     }
@@ -379,11 +439,12 @@ function normal(spec: Spec): string | undefined {
       if (items.length === 1 && items[0] === CYCLE && spec.extra === undefined)
         return CYCLE
       const base = `array:${JSON.stringify(items)}`
-      if (spec.extra === undefined) return base
-      const extra = normal(spec.extra)
-      return extra === undefined
-        ? undefined
-        : `${base}:note:${JSON.stringify(extra)}`
+      const extra = spec.extra === undefined ? `` : normal(spec.extra)
+      const symbol = spec.symbol === undefined ? `` : normal(spec.symbol)
+      if (extra === undefined || symbol === undefined) return undefined
+      return extra === `` && symbol === ``
+        ? base
+        : `${base}:note:${JSON.stringify([extra, symbol])}`
     }
     case `object`: {
       const entries: Array<[string, string]> = []
@@ -422,7 +483,11 @@ function normal(spec: Spec): string | undefined {
       return `set:${JSON.stringify(values)}`
     }
     case `binary`:
-      return `binary:${spec.bytes.join(`,`)}`
+      // Over the content threshold a binary value is a reference leaf, fresh
+      // on each build, so it equals nothing the model can name.
+      return spec.bytes.length > BINARY_CONTENT_BYTES
+        ? undefined
+        : `binary:${spec.bytes.join(`,`)}`
     case `deep`: {
       // `deep` is model shorthand for repeated single-element arrays.
       let value = normal(spec.v)
@@ -473,8 +538,9 @@ function identityDefined(spec: Spec, depth = 0): boolean {
     case `cycle`:
       return false
     case `date`:
-    case `binary`:
       return within
+    case `binary`:
+      return within && spec.bytes.length <= BINARY_CONTENT_BYTES
     case `regexp`:
       return (
         within &&
@@ -484,6 +550,7 @@ function identityDefined(spec: Spec, depth = 0): boolean {
     case `array`:
       return (
         within &&
+        spec.symbol === undefined &&
         spec.items.every((item) => member(item, depth + 1)) &&
         member(spec.extra ?? null, depth + 1)
       )
@@ -518,6 +585,113 @@ function identityDefined(spec: Spec, depth = 0): boolean {
 
 type Agreement = { equal: boolean; defined: [left: boolean, right: boolean] }
 
+// The declared states, read from a pair's specs. `gatedDepths` lists the
+// nesting depth of every depth-gated node with the same accounting as
+// `identityDefined`, so the two depth states name the boundary of law 4.
+type ReachState =
+  | `cycle`
+  | `reference-member`
+  | `reference-header`
+  | `container-at-depth-cap`
+  | `container-below-depth-cap`
+  | `nan-last-index`
+function gatedDepths(spec: Spec, depth: number, out: Array<number>): void {
+  const child = (item: Spec | null | undefined, at: number) => {
+    if (item) gatedDepths(item, at, out)
+  }
+  switch (spec.k) {
+    case `leaf`:
+    case `text`:
+    case `ref`:
+      return
+    case `date`:
+    case `binary`:
+    case `regexp`:
+    case `cycle`:
+      out.push(depth)
+      return
+    case `array`:
+      out.push(depth)
+      spec.items.forEach((item) => child(item, depth + 1))
+      child(spec.extra, depth + 1)
+      child(spec.symbol, depth + 1)
+      return
+    case `object`:
+      out.push(depth)
+      spec.entries.forEach(([, value]) => child(value, depth + 1))
+      child(spec.symbol, depth + 1)
+      return
+    case `map`:
+      out.push(depth)
+      spec.values.forEach((value) => {
+        out.push(depth + 1)
+        child(value, depth + 2)
+      })
+      return
+    case `set`:
+      out.push(depth)
+      spec.values.forEach((value, index) => {
+        if (index === 0) child(value, depth + 1)
+        else {
+          out.push(depth + 1)
+          child(value, depth + 2)
+        }
+      })
+      return
+    case `deep`:
+      for (let level = 0; level < spec.depth; level++) out.push(depth + level)
+      child(spec.v, depth + spec.depth)
+  }
+}
+function nodesOf(spec: Spec, out: Array<Spec> = []): Array<Spec> {
+  out.push(spec)
+  switch (spec.k) {
+    case `array`:
+      spec.items.forEach((item) => item && nodesOf(item, out))
+      if (spec.extra) nodesOf(spec.extra, out)
+      if (spec.symbol) nodesOf(spec.symbol, out)
+      break
+    case `object`:
+      spec.entries.forEach(([, value]) => nodesOf(value, out))
+      if (spec.symbol) nodesOf(spec.symbol, out)
+      break
+    case `map`:
+    case `set`:
+      spec.values.forEach((value) => nodesOf(value, out))
+      break
+    case `deep`:
+      nodesOf(spec.v, out)
+      break
+    default:
+      break
+  }
+  return out
+}
+function reachOf(specs: ReadonlyArray<Spec>): Set<ReachState> {
+  const states = new Set<ReachState>()
+  for (const spec of specs) {
+    const depths: Array<number> = []
+    gatedDepths(spec, 0, depths)
+    if (depths.includes(IDENTITY_DEPTH_CAP))
+      states.add(`container-at-depth-cap`)
+    if (depths.includes(IDENTITY_DEPTH_CAP - 1))
+      states.add(`container-below-depth-cap`)
+    for (const node of nodesOf(spec)) {
+      if (node.k === `cycle`) states.add(`cycle`)
+      if (node.k === `ref`) states.add(`reference-member`)
+      if (node.k === `regexp` && typeof node.lastIndex !== `number`)
+        states.add(`reference-header`)
+      if (
+        node.k === `regexp` &&
+        typeof node.lastIndex === `number` &&
+        Number.isNaN(node.lastIndex)
+      )
+        states.add(`nan-last-index`)
+    }
+  }
+  return states
+}
+
 // Normal forms decide value identity independently of production. The original
 // reference-equality exception also permits a value to agree with itself.
 // `defined` names the sides that law 3 promises an identity; law 4 denies the
@@ -539,9 +713,12 @@ function expectedAgreement({
 
 // Read equality and both structural identities at the original comparison cut.
 function driveAgreement(
-  { left, right }: AgreementPlan,
+  { leftSpec, rightSpec, left, right }: AgreementPlan,
   observe: (checkpoint: string, value: unknown) => void,
+  trackReach = false,
 ): void {
+  if (trackReach)
+    for (const state of reachOf([leftSpec, rightSpec])) observe(`reach`, state)
   try {
     observe(`value identity`, {
       equal: equalHashValues(left, right),
@@ -564,6 +741,7 @@ function checkAgreement(
   expected: Agreement,
 ): Verdict {
   for (const { checkpoint, value } of trace) {
+    if (checkpoint === `reach`) continue
     if (typeof value === `object` && value !== null && `rejection` in value) {
       const mismatch = differs(checkpoint, `completion`, value.rejection, null)
       if (mismatch) return mismatch
@@ -847,13 +1025,86 @@ function expectRepresentation(
   }
 }
 
+// Constructed histories name each declared state in every campaign. The
+// equal-pair builders keep the campaign's own coins and put one spec on both
+// sides; the independent builders put two objects of one kind on the two
+// sides. An object nested four deep enters both depth states: its arrays
+// sit at depths 0 to 3 and it sits at the cap.
+const CYCLE_SPEC: Spec = { k: `cycle` }
+const fnRef = (id: number): Spec => ({ k: `ref`, kind: `fn`, id })
+const refHeader = (id: number): Spec => ({
+  k: `regexp`,
+  flags: ``,
+  lastIndex: { k: `ref`, kind: `fn`, id },
+})
+const AT_CAP: Spec = { k: `deep`, depth: 4, v: { k: `object`, entries: [] } }
+const BELOW_CAP: Spec = { k: `deep`, depth: 3, v: { k: `object`, entries: [] } }
+const NAN_REGEXP: Spec = { k: `regexp`, flags: ``, lastIndex: Number.NaN }
+const equalConstructed: ReadonlyArray<
+  ConstructedHistory<[[Spec, Spec], Array<boolean>]>
+> = [
+  {
+    name: `a self-holding array on both sides`,
+    enters: [`cycle`],
+    build: ([, coins]) => [[CYCLE_SPEC, CYCLE_SPEC], coins],
+  },
+  {
+    name: `one function on both sides`,
+    enters: [`reference-member`],
+    build: ([, coins]) => [[fnRef(0), fnRef(0)], coins],
+  },
+  {
+    name: `one RegExp with a function header on both sides`,
+    enters: [`reference-header`],
+    build: ([, coins]) => [[refHeader(0), refHeader(0)], coins],
+  },
+  {
+    name: `an object at the depth cap on both sides`,
+    enters: [`container-at-depth-cap`, `container-below-depth-cap`],
+    build: ([, coins]) => [[AT_CAP, AT_CAP], coins],
+  },
+  {
+    name: `an object below the depth cap on both sides`,
+    enters: [`container-below-depth-cap`],
+    build: ([, coins]) => [[BELOW_CAP, BELOW_CAP], coins],
+  },
+]
+const independentConstructed: ReadonlyArray<ConstructedHistory<[Spec, Spec]>> =
+  [
+    {
+      name: `two self-holding arrays`,
+      enters: [`cycle`],
+      build: () => [CYCLE_SPEC, CYCLE_SPEC],
+    },
+    {
+      name: `two functions as members`,
+      enters: [`reference-member`],
+      build: () => [fnRef(0), fnRef(1)],
+    },
+    {
+      name: `two RegExps with function headers`,
+      enters: [`reference-header`],
+      build: () => [refHeader(0), refHeader(1)],
+    },
+    {
+      name: `an object at the depth cap beside one below it`,
+      enters: [`container-at-depth-cap`, `container-below-depth-cap`],
+      build: () => [AT_CAP, BELOW_CAP],
+    },
+    {
+      name: `two RegExps with a NaN lastIndex`,
+      enters: [`nan-last-index`],
+      build: () => [NAN_REGEXP, NAN_REGEXP],
+    },
+  ]
+
 describe(`structuralIdentity`, () => {
   oracleProperty({
     id: `structural-identity.equal-representations`,
     law: {
       statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf (as a member or as a RegExp lastIndex header), enumerable symbol key, or NaN lastIndex.`,
       authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the eligible-value identity; hash.ts MAX_IDENTITY_DEPTH (4) as the named implementation parameter of law 4.`,
-      limits: `The original equal-spec grammar and sixty-four representation decisions; no additional value domain or mutation cut is introduced.`,
+      limits: `The equal-spec grammar (with binary values at the 128-byte content threshold and symbol keys on arrays) and sixty-four representation decisions; a RegExp with a NaN lastIndex and a binary value over 128 bytes are left out, since two builds of one spec are unequal.`,
     },
     // What this oracle owns: the gap report judges these entries, and their
     // reference trees within the package, by this file's tests.
@@ -868,6 +1119,14 @@ describe(`structuralIdentity`, () => {
       ),
       runs: 2000,
       fixedSeeds: [20261014],
+      states: [
+        `cycle`,
+        `reference-member`,
+        `reference-header`,
+        `container-at-depth-cap`,
+        `container-below-depth-cap`,
+      ],
+      constructed: equalConstructed,
     },
     resolve: ([[leftSpec, rightSpec], coins]) => {
       let index = 0
@@ -881,7 +1140,7 @@ describe(`structuralIdentity`, () => {
     },
     model: expectedAgreement,
     driver: (plan, observe) => {
-      driveAgreement(plan, observe)
+      driveAgreement(plan, observe, true)
       return Promise.resolve()
     },
     check: checkAgreement,
@@ -892,7 +1151,7 @@ describe(`structuralIdentity`, () => {
     law: {
       statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf (as a member or as a RegExp lastIndex header), enumerable symbol key, or NaN lastIndex.`,
       authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the eligible-value identity; hash.ts MAX_IDENTITY_DEPTH (4) as the named implementation parameter of law 4.`,
-      limits: `The original independent-spec grammar with plain representations; no additional value domain or mutation cut is introduced.`,
+      limits: `The independent-spec grammar with plain representations, including binary values at and past the 128-byte content threshold and symbol keys on arrays.`,
     },
     owns: [
       `src/hashing/hash.ts#structuralIdentity`,
@@ -905,6 +1164,15 @@ describe(`structuralIdentity`, () => {
       fixed: independentFixedHistories.filter(({ history }) =>
         independentPairArbitrary.canShrinkWithoutContext(history),
       ),
+      states: [
+        `cycle`,
+        `reference-member`,
+        `reference-header`,
+        `container-at-depth-cap`,
+        `container-below-depth-cap`,
+        `nan-last-index`,
+      ],
+      constructed: independentConstructed,
     },
     resolve: ([leftSpec, rightSpec]) => ({
       leftSpec,
@@ -914,7 +1182,7 @@ describe(`structuralIdentity`, () => {
     }),
     model: expectedAgreement,
     driver: (plan, observe) => {
-      driveAgreement(plan, observe)
+      driveAgreement(plan, observe, true)
       return Promise.resolve()
     },
     check: checkAgreement,

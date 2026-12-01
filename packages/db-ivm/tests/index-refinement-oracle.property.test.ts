@@ -132,10 +132,13 @@
  * delta. A throwing append changes no entry outside the delta, leaves each delta
  * entry at its prior or fully applied multiplicity, and leaves `has` and
  * presence equal to the entries it holds. Which delta entries stay applied is
- * internal: the throw leaves the join step and `graph.run()`, core crashes the
- * live query (the crash path of collection-config-builder.ts), and a crashed
- * query never runs its graph again, so no public read sees the Index after a
- * throwing `append`. The `measured` states count the outcomes that the current
+ * internal: the throw leaves the join step and `graph.run()`, and both graph
+ * owners fail closed on it. A live query crashes (the crash path of
+ * collection-config-builder.ts) and never runs its graph again; an Effect
+ * reports the throw once through its source-error path and disposes
+ * (`effect-crash.graph-step-throws`, crash-only programming, maintainer
+ * decision 2026-12-01). So no public read sees the Index after a throwing
+ * `append`, and the `measured` states count the outcomes that the current
  * code produces without judging them.
  *
  * Production driver: a fresh `Index` receives each addition through
@@ -166,7 +169,7 @@
  * `ivm.index-bucket-promotion` counts the Maps a history allocates for the
  * memory law.
  */
-import { describe, vi } from 'vitest'
+import { afterAll, describe, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { D2 } from '../src/d2.js'
 import { MultiSet } from '../src/multiset.js'
@@ -191,6 +194,37 @@ import type {
   Prefix,
   Value,
 } from './index-refinement-grammar-oracle.js'
+
+// The memory instrument of the Index laws (memory use is a law of the Index,
+// maintainer decision 2026-11-30): the number of `Map`s the Index allocates.
+// `PrefixMap` in indexes.ts extends the `Map` that is global when the module
+// loads, so the counting class must be global before the imports above run;
+// `vi.hoisted` runs first. Counting is off until `driveIndex` turns it on
+// around the Index calls it measures, and the file restores the real `Map`
+// when it ends. The replacement builds real Maps (it constructs `RealMap`
+// with the caller's `new.target` and shares its prototype), so the Index's
+// subclass, the model's Maps, and observation data are all the intrinsic
+// `Map` that the framework recognizes; only the count is new.
+const mapCounter = vi.hoisted(() => {
+  const RealMap = globalThis.Map
+  const state = { RealMap, counting: false, allocations: 0 }
+  function CountingMap(
+    this: unknown,
+    entries?: Iterable<readonly [unknown, unknown]> | null,
+  ): Map<unknown, unknown> {
+    if (state.counting) state.allocations++
+    // Only `new` reaches here (a Map constructor throws without it), so
+    // `new.target` is the class being built: Map itself or a subclass.
+    return Reflect.construct(RealMap, [entries], new.target)
+  }
+  CountingMap.prototype = RealMap.prototype
+  Object.setPrototypeOf(CountingMap, RealMap)
+  globalThis.Map = CountingMap as unknown as MapConstructor
+  return state
+})
+afterAll(() => {
+  globalThis.Map = mapCounter.RealMap
+})
 
 // ---------------------------------------------------------------------------
 // Model
@@ -306,11 +340,13 @@ type ExpectedIndexCut = {
 // Index allocates two when it is built, for its keys and its presence. A
 // bucket allocates one more only when a third distinct value promotes it: a
 // bucket of at most two values is a list, and a bucket that shrinks to one
-// value gives its Map up, so promoting it again allocates again. `PrefixMap`
-// extends the `Map` that was global when the module loaded, so the counting
-// replacement below does not see it; the law counts the Maps of keys,
-// presence, and promoted buckets. The hashing module allocates Maps of its own
-// while it hashes or compares, which the driver leaves out of the count.
+// value gives its Map up, so promoting it again allocates again. A key
+// allocates one prefix level, a `PrefixMap`, the first time it holds two
+// distinct values of which at least one carries a prefix (the storage layout
+// in the header: unprefixed values share a direct list, prefixed values need
+// the level), and keeps it until the key drains; a drained key that refills
+// allocates again. The hashing module allocates Maps of its own while it
+// hashes or compares, which the driver leaves out of the count.
 type IndexExpectation = ExpectedIndexCut | { mapAllocations: number }
 
 function expectedPromotions(
@@ -343,6 +379,46 @@ function expectedPromotions(
   return promotions
 }
 
+// The prefix levels a history allocates, from the layout law above: a key
+// with entries and no level gains one when an addition brings a new distinct
+// value and either it or a held value carries a prefix. A value merging into
+// a held one (its identity, under the mode) allocates nothing, and nor do
+// unprefixed values beside unprefixed values. The level goes when the key
+// drains.
+function expectedPrefixLevels(
+  additions: ReadonlyArray<Addition>,
+  mode: Mode,
+): number {
+  const keys = new Map<
+    string,
+    {
+      held: Map<string, { multiplicity: number; prefixed: boolean }>
+      level: boolean
+    }
+  >()
+  let levels = 0
+  for (const { key, value, multiplicity } of additions) {
+    if (multiplicity === 0) continue
+    const state = keys.get(key) ?? { held: new Map(), level: false }
+    keys.set(key, state)
+    const id = identity(value, mode)
+    const prefixed = Array.isArray(value)
+    const existing = state.held.get(id)
+    if (existing === undefined && state.held.size > 0 && !state.level) {
+      const anyPrefixed = [...state.held.values()].some((v) => v.prefixed)
+      if (prefixed || anyPrefixed) {
+        levels++
+        state.level = true
+      }
+    }
+    const next = (existing?.multiplicity ?? 0) + multiplicity
+    if (next === 0) state.held.delete(id)
+    else state.held.set(id, { multiplicity: next, prefixed })
+    if (state.held.size === 0) state.level = false
+  }
+  return levels
+}
+
 function indexExpectations(
   additions: ReadonlyArray<Addition>,
   modes: ReadonlyArray<Mode>,
@@ -351,7 +427,9 @@ function indexExpectations(
   for (const mode of modes)
     expected.set(`${mode}: map allocations`, {
       mapAllocations:
-        (mode === `untracked` ? 1 : 2) + expectedPromotions(additions, mode),
+        (mode === `untracked` ? 1 : 2) +
+        expectedPromotions(additions, mode) +
+        expectedPrefixLevels(additions, mode),
     })
   for (const mode of modes)
     for (const step of additions.keys()) {
@@ -458,35 +536,25 @@ function driveIndex(
 ) {
   let sawSmallBucket = false
   let sawPromotedBucket = false
-  // The memory instrument of `IndexExpectation`: count the Maps the Index
-  // allocates while it is built and while it adds, and pause the count while
-  // the hashing module runs.
-  const RealMap = Map
+  // The memory instrument of `IndexExpectation` (`mapCounter`, installed
+  // before the Index module loaded): count the Maps the Index allocates while
+  // it is built and while it adds, and pause the count while the hashing
+  // module runs.
+  const RealMap = mapCounter.RealMap
   const sawMixed = new Set<MixedPrefixEvent>()
-  let counting = false
-  let mapAllocations = 0
   const paused =
     <A extends Array<unknown>, R>(fn: (...args: A) => R) =>
     (...args: A): R => {
-      const was = counting
-      counting = false
+      const was = mapCounter.counting
+      mapCounter.counting = false
       try {
         return fn(...args)
       } finally {
-        counting = was
+        mapCounter.counting = was
       }
     }
   const realHash = hashing.hash
   const realEqual = hashModule.equalHashValues
-  vi.stubGlobal(
-    `Map`,
-    class CountingMap<K, V> extends RealMap<K, V> {
-      constructor(entries?: Iterable<readonly [K, V]> | null) {
-        super(entries)
-        if (counting) mapAllocations++
-      }
-    },
-  )
   const hashSpy = vi.spyOn(hashing, `hash`).mockImplementation(paused(realHash))
   const equalSpy = vi
     .spyOn(hashModule, `equalHashValues`)
@@ -494,9 +562,9 @@ function driveIndex(
   try {
     driveIndexModes()
   } finally {
+    mapCounter.counting = false
     hashSpy.mockRestore()
     equalSpy.mockRestore()
-    vi.unstubAllGlobals()
   }
 
   function driveIndexModes() {
@@ -506,7 +574,7 @@ function driveIndex(
       try {
         driveMode(mode)
       } catch (error) {
-        counting = false
+        mapCounter.counting = false
         observe(`${mode}: rejection`, rejectionText(error))
       }
     }
@@ -518,8 +586,8 @@ function driveIndex(
   }
 
   function driveMode(mode: Mode) {
-    mapAllocations = 0
-    counting = true
+    mapCounter.allocations = 0
+    mapCounter.counting = true
     const index =
       mode === `default`
         ? new Index<string, Value>()
@@ -527,12 +595,12 @@ function driveIndex(
             prefixIdentity: mode === `prefixIdentity`,
             trackPresence: mode !== `untracked`,
           })
-    counting = false
+    mapCounter.counting = false
     const mixedReach = new RealMap<string, MixedPrefixReach>()
     for (const [step, addition] of additions.entries()) {
-      counting = true
+      mapCounter.counting = true
       index.addValue(addition.key, [addition.value, addition.multiplicity])
-      counting = false
+      mapCounter.counting = false
       for (const key of [`k1`, `k2`]) {
         const rawEntries = index.get(key)
         // Observation data is built from the real Map: the counting
@@ -575,7 +643,7 @@ function driveIndex(
         } satisfies IndexSnapshot)
       }
     }
-    observe(`${mode}: map allocations`, mapAllocations)
+    observe(`${mode}: map allocations`, mapCounter.allocations)
   }
 }
 
@@ -929,23 +997,34 @@ type UpdateWorkExpected = {
 }
 
 // Hashing and comparison classify each object before they read it. A plain
-// array or a plain object needs none of the kind tests (Date, binary,
-// Temporal, RegExp, Map, Set), and `hash.ts` promises to skip them for those
-// two. `instanceof Date` is the first kind test, and a `Symbol.hasInstance`
-// method on `Date` sees each one, so the driver counts them there. Every row
-// and tuple of this driver is a plain object or a plain array.
+// array or a plain object needs none of the kind tests behind the prototype
+// gate of `objectParts` (Date, RegExp, Map, Set, and the binary and Temporal
+// tests), and `hash.ts` promises to skip them for those two. A
+// `Symbol.hasInstance` method on each of `Date`, `RegExp`, `Map`, and `Set`
+// sees its test, so a test moved above the gate fails for any of them. The
+// binary, `File`, and `Array` tests are not counted: `isReferenceHashedObject`
+// asks them of every object a comparison or hash meets, before it knows the
+// kind, so they are reference tests, not kind tests behind the gate. Every
+// row and tuple of this driver is a plain object or a plain array.
+const KIND_TESTED: ReadonlyArray<new (...args: Array<never>) => unknown> = [
+  Date,
+  RegExp,
+  Map,
+  Set,
+]
 function driveUpdateWork(
   history: UpdateWorkHistory,
   record: (checkpoint: string, value: unknown) => void,
 ) {
   let kindTests = 0
-  Object.defineProperty(Date, Symbol.hasInstance, {
-    configurable: true,
-    value(value: unknown) {
-      kindTests++
-      return Function.prototype[Symbol.hasInstance].call(Date, value)
-    },
-  })
+  for (const kind of KIND_TESTED)
+    Object.defineProperty(kind, Symbol.hasInstance, {
+      configurable: true,
+      value(value: unknown) {
+        kindTests++
+        return Function.prototype[Symbol.hasInstance].call(kind, value)
+      },
+    })
   // The framework may test a recorded value's kind; that is not Index work.
   const observe = (checkpoint: string, value: unknown) => {
     const counted = kindTests
@@ -956,7 +1035,8 @@ function driveUpdateWork(
     driveUpdateWorkCounted(history, observe)
     observe(`after all additions`, kindTests)
   } finally {
-    delete (Date as { [Symbol.hasInstance]?: unknown })[Symbol.hasInstance]
+    for (const kind of KIND_TESTED)
+      delete (kind as { [Symbol.hasInstance]?: unknown })[Symbol.hasInstance]
   }
 }
 
@@ -1941,8 +2021,13 @@ function driveCollisionSteps(
         }
       }),
     )
-    // The guard of `join`: a stream of another graph is refused before any
-    // reader is connected, so this attempt leaves the graph as it was.
+    // The guard of `join`: a stream of another graph is refused. Its public
+    // obligations are the throw, observed below, and a graph that still runs
+    // and emits every join row afterwards, which every following step of this
+    // history compares (`collision-safe join`). A refusal that first connected
+    // a reader or added an operator would have to leave those outputs
+    // unchanged to pass; a reader that no operator drains is reachable from
+    // no public cut (the writer's queues are private), so it is not promised.
     const otherInput = new D2().newInput<[string, string]>()
     let crossGraphJoinRejected = false
     try {
@@ -2112,9 +2197,11 @@ type SnapshotHistory = {
   // The caller changes the Index when it reaches this position of the result,
   // counted from zero and taken modulo `size`.
   visit: number
-  // The entry that the caller changes, by insertion position modulo `size`.
+  // The entry that the caller changes, by insertion position modulo `size`;
+  // an `insert` adds a fresh row instead, as `reduce` does when it adds a new
+  // summary while it walks the key.
   target: number
-  action: `remove` | `raise`
+  action: `remove` | `raise` | `insert`
   // With `prefixed`, the number of prefixes the rows sit under, so `get`
   // concatenates that many bucket lists. Row i sits under prefix i modulo it.
   spread: number
@@ -2128,7 +2215,11 @@ const snapshotArbitrary: fc.Arbitrary<SnapshotHistory> = fc.record({
   collide: fc.boolean(),
   visit: fc.integer({ min: 0, max: 7 }),
   target: fc.integer({ min: 0, max: 7 }),
-  action: fc.constantFrom(`remove` as const, `raise` as const),
+  action: fc.constantFrom(
+    `remove` as const,
+    `raise` as const,
+    `insert` as const,
+  ),
   spread: fc.integer({ min: 1, max: 3 }),
   reread: fc.boolean(),
 })
@@ -2156,8 +2247,9 @@ type SnapshotExpected = {
 }
 
 // Model: the rows are distinct, so the read holds each once. A `remove` takes
-// the target out of the Index and a `raise` leaves it at two; neither reaches
-// the array that `get` already returned.
+// the target out of the Index, a `raise` leaves it at two, and an `insert`
+// adds a row the read did not hold; none reaches the array that `get`
+// already returned.
 function expectedSnapshot(history: SnapshotHistory): SnapshotExpected {
   const read = Array.from(
     { length: history.size },
@@ -2169,10 +2261,12 @@ function expectedSnapshot(history: SnapshotHistory): SnapshotExpected {
     entries:
       history.action === `remove`
         ? read.filter(([label]) => label !== target)
-        : read.map(([label]): [string, number] => [
-            label,
-            label === target ? 2 : 1,
-          ]),
+        : history.action === `insert`
+          ? [...read, [`item-${history.size}`, 1]]
+          : read.map(([label]): [string, number] => [
+              label,
+              label === target ? 2 : 1,
+            ]),
   }
 }
 
@@ -2206,7 +2300,18 @@ function driveSnapshot(
     for (const value of values) index.addValue(`k1`, [value, 1])
 
     const visit = history.visit % history.size
-    const target = values[history.target % history.size]!
+    // An `insert` adds the row after the last one the key holds, under the
+    // prefix its position gives it.
+    const fresh: CollisionRow = {
+      id: `item-${history.size}`,
+      value: history.size,
+    }
+    const target: SnapshotValue =
+      history.action === `insert`
+        ? history.prefixed
+          ? [`p${history.size % history.spread}`, fresh]
+          : fresh
+        : values[history.target % history.size]!
     const read = index.get(`k1`)
     const returned = read.map(project)
     const walked: Array<[string, number]> = []
@@ -2226,8 +2331,10 @@ function driveSnapshot(
         history.prefixed && bucketOf(read[position]![0]) !== bucketOf(target)
       if (history.action === `remove`)
         observe(`reach`, `removes-${relation}-entry`)
+      else if (history.action === `insert`)
+        observe(`reach`, `inserts-new-entry`)
       else if (relation === `later`) observe(`reach`, `raises-later-entry`)
-      if (otherBucket)
+      if (otherBucket && history.action !== `insert`)
         observe(
           `reach`,
           history.action === `remove`
@@ -2484,6 +2591,21 @@ const snapshotConstructed: ReadonlyArray<ConstructedHistory<SnapshotHistory>> =
         target: 2,
         action: `remove`,
         reread: false,
+      }),
+    },
+    {
+      name: `new row inserted during a promoted-bucket walk and reread`,
+      enters: [
+        `promoted-bucket-read`,
+        `inserts-new-entry`,
+        `reread-after-change`,
+      ],
+      build: (history) => ({
+        ...history,
+        size: 4,
+        visit: 1,
+        action: `insert`,
+        reread: true,
       }),
     },
   ]
@@ -3851,9 +3973,9 @@ describe(`Index refinement oracle`, () => {
   oracleProperty({
     id: `ivm.index-get-snapshot`,
     law: {
-      statement: `The array that Index.get returns holds the entries that the key held at the call, and it and its entries stay unchanged when the caller then removes an entry or raises a multiplicity, in small, promoted, and colliding buckets.`,
+      statement: `The array that Index.get returns holds the entries that the key held at the call, and it and its entries stay unchanged when the caller then removes an entry, raises a multiplicity, or inserts a new row, in small, promoted, and colliding buckets.`,
       authority: `Index.get on main returned a fresh array of entries that later additions replaced and never rewrote; reduce.ts reads a key of its output Index with get and adds to that key while it walks the result.`,
-      limits: `One key of one to eight distinct rows and one change, a removal or a raised multiplicity, at one position of the walk. Additions of new entries during the walk are outside this grammar.`,
+      limits: `One key of one to eight distinct rows and one change, a removal, a raised multiplicity, or one inserted row, at one position of the walk.`,
     },
     owns: [`src/indexes.ts#Index.addValue`, `src/indexes.ts#Index.get`],
     histories: {
@@ -3871,6 +3993,7 @@ describe(`Index refinement oracle`, () => {
         `multi-bucket-read`,
         `removes-other-prefix-entry`,
         `raises-other-prefix-entry`,
+        `inserts-new-entry`,
         `reread-after-change`,
       ],
       constructed: snapshotConstructed,
