@@ -600,3 +600,16 @@ unchanged sibling in the offset or cursor page must still replace that
 cached row. Treating its reread as a reset instead makes the row refuse
 the seed. The rerun rejects M3206 at that comparison and retains the
 seven earlier kills. The combined reports leave 84 unresolved candidates.
+
+### Explicit reload arguments
+
+All three reload call sites already supply the four Boolean arguments.
+Remove the unused defaults and require those arguments in the private
+signature. The instrumented function now has 193 candidates instead of
+197. The four former default operators, M3329 through M3332, are gone.
+
+The seed-2220047 rerun retained all 84 focused kills by stable key.
+The 1,068 SQLite tests passed. The 12 registered Chromium OPFS peer
+tests passed before and after the change. Both Chromium cache-claim
+witnesses also passed after the change. The combined record leaves 80
+candidates unresolved.

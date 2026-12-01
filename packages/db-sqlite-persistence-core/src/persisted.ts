@@ -5992,11 +5992,11 @@ class PersistedCollectionRuntime<
   private async reloadActiveSubsetsUnsafe(
     adapter: HydrationPersistenceAdapter,
     lifecycleGeneration: number,
-    skipUnchangedReplace = false,
-    restoreResetBaseline = false,
-    replayDemand = false,
+    skipUnchangedReplace: boolean,
+    restoreResetBaseline: boolean,
+    replayDemand: boolean,
     // A reset's reload continues the cycle its truncate began.
-    continuesHydrationCycle = false,
+    continuesHydrationCycle: boolean,
     peerMetadata?: {
       mutations: ReadonlyArray<PersistedRowMetadataMutation>
       throughRowVersion?: number
