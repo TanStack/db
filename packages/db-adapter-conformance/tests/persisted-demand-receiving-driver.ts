@@ -25,6 +25,7 @@ import type {
 } from '../../db-sqlite-persistence-core/src'
 import type {
   CoverageRecord,
+  DemandLoadSettlement,
   QueryObservation,
   SourceEvent,
 } from '../../db-sqlite-persistence-core/tests/persisted-demand-coverage-model-oracle'
@@ -39,6 +40,7 @@ export type DemandReceivingHistory = {
   second: `held` | `rejected`
   waitMs: number
   lateAnswer?: true | `changed values`
+  realtime?: { event: `INSERT` | `UPDATE`; target: 1 | 2 }
 }
 export type DemandReceivingSession = {
   persistence: PersistedCollectionPersistence
@@ -48,7 +50,7 @@ type Attempt = {
   load: LoadSubsetOptions
   start: number
   sourceStart?: number
-  settlement: `pending` | `fulfilled` | `rejected`
+  settlement: DemandLoadSettlement
   signal?: AbortSignal
 }
 const requestData = (request: LoadSubsetOptions) =>
@@ -74,6 +76,8 @@ export type DemandReceivingCut = {
     settlement: Attempt['settlement']
   }>
   storage: { revision: number; pending: number; receipts: number }
+  /** The same query had already settled from SQLite before this change. */
+  alreadyReady?: true
 }
 export type DemandReceivingResult = {
   cuts: Array<DemandReceivingCut>
@@ -399,6 +403,7 @@ export async function observePersistedDemandReceiving(
     const source = await factory({
       id,
       waitMs: history.waitMs,
+      realtime: session === 2 && !!history.realtime,
       persistence: ledger.persistence,
       events,
       wrapSync,
@@ -495,14 +500,20 @@ export async function observePersistedDemandReceiving(
       () => second.source.requests() > 0,
       `offline provider acquisition`,
     )
-    const capture = async (name: string) => {
-      await second.ledger.barrier(second.source, second.receipts)
+    const capture = async (
+      name: string,
+      current: Awaited<ReturnType<typeof create>>,
+      live: ReturnType<typeof startQuery>,
+      upstream: CoverageRecord[`upstream`],
+      alreadyReady?: true,
+    ) => {
+      await current.ledger.barrier(current.source, current.receipts)
       const at = Date.now()
       const observed: QueryObservation = {
-        status: query.query.status,
+        status: live.query.status,
         rows:
-          query.query.status === `ready` || query.query.status === `loading`
-            ? [...query.query.values()].map((row) => row.id)
+          live.query.status === `ready` || live.query.status === `loading`
+            ? [...live.query.values()].map((row) => row.id)
             : undefined,
       }
       // Keep every declared provider field beside the readiness record's IDs.
@@ -511,7 +522,7 @@ export async function observePersistedDemandReceiving(
       const queryRows =
         observed.rows === undefined
           ? undefined
-          : [...query.query.values()].map(
+          : [...live.query.values()].map(
               ({ id: rowId, group, rank, value }) => ({
                 id: rowId,
                 group,
@@ -522,14 +533,16 @@ export async function observePersistedDemandReceiving(
       // base is the public exposed source state and does not start another
       // acquisition. A loading live query may withhold its initial graph;
       // the persisted source still owes its restored rows before readiness.
-      const sourceWindow = [...second.source.collection.base.values()]
+      const sourceWindow = [...current.source.collection.base.values()]
         .filter((row) => row.group === `a`)
         .sort((a, b) => a.rank - b.rank || a.id.localeCompare(b.id))
         .slice(0, 2)
         .map((row) => ({ ...row }))
-      const active = second.attempts.filter(
+      const active = current.attempts.filter(
         (attempt) => !attempt.signal?.aborted,
       )
+      if (session === 3)
+        observed.loadSettlements = active.map((attempt) => attempt.settlement)
       const waits = active.map(
         (attempt) => at - attempt.start >= history.waitMs,
       )
@@ -549,16 +562,15 @@ export async function observePersistedDemandReceiving(
           },
         },
         collection: {
-          status: second.source.collection.status,
-          sourceMarkedReady: second.markedReady(),
+          status: current.source.collection.status,
+          sourceMarkedReady: current.markedReady(),
         },
-        upstream:
-          history.second === `rejected` ? `fails at once` : `never answers`,
+        upstream,
         waitPassed: false,
       }
       // A durable observation may cross a deadline. It must not change the
       // already captured public state or its per-load timer premises.
-      const preload = query.preload()
+      const preload = live.preload()
       const progress = active.map((attempt) => ({
         admittedMsAgo: at - attempt.start,
         sourceStartedMsAgo:
@@ -567,8 +579,8 @@ export async function observePersistedDemandReceiving(
             : at - attempt.sourceStart,
         settlement: attempt.settlement,
       }))
-      const storage = second.ledger.diagnostic(second.receipts)
-      const durable = await readDemandDurableRows(second.host.persistence, id)
+      const storage = current.ledger.diagnostic(current.receipts)
+      const durable = await readDemandDurableRows(current.host.persistence, id)
       cuts.push({
         name,
         record,
@@ -579,9 +591,14 @@ export async function observePersistedDemandReceiving(
         queryRows,
         progress,
         storage,
+        alreadyReady,
       })
     }
-    await capture(`offline inputs applied`)
+    const upstream =
+      history.second === `rejected` ? `fails at once` : `never answers`
+    const captureSecond = (name: string, alreadyReady?: true) =>
+      capture(name, second, query, upstream, alreadyReady)
+    await captureSecond(`offline inputs applied`)
     // A finite two-row window can issue a later tie-boundary load. Each round
     // advances the known loads' own deadlines without waiting for readiness.
     for (let round = 0; round < 2; round++) {
@@ -596,7 +613,7 @@ export async function observePersistedDemandReceiving(
         )
         await turn(Math.max(0, deadline - Date.now()) + 2)
       }
-      await capture(`offline deadline round ${round + 1}`)
+      await captureSecond(`offline deadline round ${round + 1}`)
     }
     if (history.lateAnswer) {
       // Same keys and ranks distinguish value replacement from membership.
@@ -608,7 +625,7 @@ export async function observePersistedDemandReceiving(
           : rows
       const priorEvents = events.length
       await second.source.answer(lateRows)
-      await capture(`late provider answer applied`)
+      await captureSecond(`late provider answer applied`)
       const changed = events
         .slice(priorEvents)
         .some(
@@ -626,7 +643,41 @@ export async function observePersistedDemandReceiving(
       if (changed && history.first === `covered`)
         reached.add(`changed-value late answer supplied after covered reopen`)
     }
-    requests.push(second.source.requests())
+    if (history.realtime && query.preload() === `fulfilled`) {
+      const { event, target } = history.realtime
+      const row: DemandRow =
+        event === `UPDATE`
+          ? { ...rows[target - 1]!, value: `realtime-${target}` }
+          : {
+              id: `realtime-${target}`,
+              group: `a`,
+              rank: target - 0.5,
+              value: `inserted-${target}`,
+            }
+      if (second.source.deliverRealtime?.(event, row))
+        reached.add(`Realtime ${event} after covered restore`)
+      await captureSecond(`after Realtime delivery`, true)
+      requests.push(second.source.requests())
+      await closeAll()
+
+      session = 3
+      const reopened = await create()
+      const offline = startQuery(reopened.source, 2)
+      await until(
+        () => reopened.source.requests() > 0,
+        `provider acquisition after Realtime reopen`,
+      )
+      await capture(
+        `reopened after Realtime delivery`,
+        reopened,
+        offline,
+        `never answers`,
+      )
+      reached.add(`storage reopened after Realtime delivery`)
+      requests.push(reopened.source.requests())
+    } else {
+      requests.push(second.source.requests())
+    }
     return {
       cuts,
       beforeStartup,

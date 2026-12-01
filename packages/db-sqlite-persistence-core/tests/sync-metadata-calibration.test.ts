@@ -6,6 +6,9 @@ import {
   persistedPeerGrammar,
   persistedPeerOnDemandGrammar,
   queuedMetadataRepairHistoriesArbitrary,
+  readHoldDurabilityHistoriesArbitrary,
+  retiredDemandHeldRowBatch,
+  retiredDemandReached,
   runSessionHistory,
   seedReinsertReloadReplay,
 } from '../../db/tests/sync-metadata-session-oracle'
@@ -16,8 +19,46 @@ import {
 } from '../../db/tests/sync-metadata-recovery-oracle'
 import { createPersistedDriver } from './sync-metadata-session-persisted-driver'
 import { createSQLiteDriver } from './sync-metadata-session-sqlite-driver'
-import type { SessionDriver } from '../../db/tests/sync-metadata-session-oracle'
+import type {
+  SessionAction,
+  SessionDriver,
+} from '../../db/tests/sync-metadata-session-oracle'
 import type { RecoveryPhase } from '../../db/tests/sync-metadata-recovery-oracle'
+
+it(`credits a retired-demand delete only while the peer can delete the held row`, async () => {
+  const name = `core-held row deleted by peer reload`
+  for (const repeats of [1, 3]) {
+    const { history } = retiredDemandHeldRowBatch(repeats).find(
+      (entry) => entry.name === name,
+    )!
+    const prefix = history.slice(0, -3)
+    const suffix = history.slice(-3)
+    const remove = { type: `remove`, key: 2 } as const
+    const cases: Array<[Array<SessionAction>, string | undefined]> = [
+      [history, name],
+      [[...prefix, remove, ...suffix], undefined],
+      [
+        [
+          ...prefix,
+          remove,
+          { type: `upsert`, key: 2, metadata: true },
+          ...suffix,
+        ],
+        name,
+      ],
+    ]
+    for (const [actions, reached] of cases) {
+      const result = await runSessionHistory(
+        persistedPeerOnDemandGrammar,
+        actions,
+        () => createPersistedDriver(true, true, false, true, false, true, true),
+      )
+      expect(result.mismatch).toBeUndefined()
+      expect(result.steps).toBe(actions.length)
+      expect(retiredDemandReached(actions)).toBe(reached)
+    }
+  }
+})
 
 it(`retains missing-row metadata boundaries in every generated batch`, () => {
   const required = new Set([
@@ -28,6 +69,7 @@ it(`retains missing-row metadata boundaries in every generated batch`, () => {
     `after source truncate: immediate`,
     `after source truncate: core held`,
     `peer row replaces metadata`,
+    `peer row update keeps metadata`,
     `peer metadata replaces metadata`,
     `unknown writes replace metadata`,
     `peer delete clears metadata`,
@@ -125,6 +167,91 @@ it(`rejects a wrong durable write even when a later queued write repairs it`, as
     expect(injected, `${bare}/${held}`).toBe(true)
     expect(mutant.mismatch?.law).toContain(`keeping metadata does not write`)
     expect(mutant.mismatch?.action).not.toBe(`settle`)
+  }
+}, 30_000)
+
+// Issue #2341 calibration: a wrong intermediate durable write followed by
+// repair during a read hold (including buffered-commit abandonment) must fail
+// at the release durable-trace cut even when the final durable snapshot agrees.
+it(`rejects a wrong intermediate durable write followed by repair during a read hold and abandonment`, async () => {
+  const cases = fc
+    .sample(readHoldDurabilityHistoriesArbitrary, {
+      seed: 2220039,
+      numRuns: 1,
+    })[0]!
+    .filter(({ preloadDemand }) => preloadDemand)
+  expect(cases).toHaveLength(6)
+  for (const { name, grammar, history: actions } of cases) {
+    const repairsKeep = name.startsWith(`applied keep then explicit repair`)
+    const history = [...actions]
+    if (repairsKeep) {
+      // A second row's metadata distinguishes the keep snapshot from the
+      // initial snapshot, even after the comparison removes duplicates.
+      const firstCommit = history.findIndex(
+        (action) => action.type === `commit`,
+      )
+      history.splice(firstCommit, 0, {
+        type: `upsert`,
+        key: 2,
+        metadata: true,
+      })
+    }
+    const baseline = await runSessionHistory(grammar, history, () =>
+      createPersistedDriver(true, true, true, false, false, true, true),
+    )
+    expect(baseline.mismatch, name).toBeUndefined()
+    let injected = false
+    const mutant = await runSessionHistory(grammar, history, async () => {
+      const driver = await createPersistedDriver(
+        true,
+        true,
+        true,
+        false,
+        false,
+        true,
+        true,
+      )
+      const trace = driver.storedMetadataTrace!
+      let released = false
+      const release = driver.release
+      driver.release = async () => {
+        await release()
+        released = true
+      }
+      driver.storedMetadataTrace = () => {
+        const snapshots = trace()
+        if (!released) return snapshots
+        injected = true
+        const last = snapshots.at(-1)!
+        const wrong = { corrupt: `transient read-hold durable write` }
+        if (repairsKeep) {
+          const first = snapshots[0]!
+          const beforeRepair = snapshots.findIndex(
+            (snapshot) =>
+              JSON.stringify(snapshot[2]) !== JSON.stringify(first[2]),
+          )
+          const afterRepair = snapshots.findIndex(
+            (snapshot) =>
+              JSON.stringify(snapshot[1]) === JSON.stringify(last[1]),
+          )
+          expect(beforeRepair, name).toBeGreaterThan(0)
+          expect(afterRepair, name).toBeGreaterThan(beforeRepair)
+          return snapshots.map((snapshot, index) =>
+            index >= beforeRepair && index < afterRepair
+              ? { ...snapshot, 1: wrong }
+              : snapshot,
+          )
+        }
+        // An abandoned transaction must not add a durable write at all.
+        return [...snapshots.slice(0, -1), { ...last, 1: wrong }, last]
+      }
+      return driver
+    })
+    expect(injected, name).toBe(true)
+    expect(mutant.mismatch?.law, name).toContain(
+      `keeping metadata does not write`,
+    )
+    expect(mutant.mismatch?.action, name).toEqual({ type: `release` })
   }
 }, 30_000)
 

@@ -1878,7 +1878,9 @@ function createOrderByTests(autoIndex: `off` | `eager`): void {
           const orderedSource = builder.collectionSources.find(
             (source: { alias: string }) => source.alias === `employees`,
           )
-          expect(orderByInfo.sourceId).toBe(orderedSource.sourceId)
+          expect(collection.toArray.map(({ id }) => id)).toEqual([4, 2, 3])
+          if (autoIndex === `off`) expect(orderByInfo).toBeUndefined()
+          else expect(orderByInfo.sourceId).toBe(orderedSource.sourceId)
         } finally {
           CollectionConfigBuilder.prototype.getConfig = originalGetConfig
         }
@@ -1927,11 +1929,23 @@ function createOrderByTests(autoIndex: `off` | `eager`): void {
           const orderedSource = builder.collectionSources.find(
             (source: { alias: string }) => source.alias === `departments`,
           )
-          expect(orderByInfo).toBeDefined()
-          expect(orderByInfo.alias).toBe(`departments`)
-          expect(orderByInfo.sourceId).toBe(orderedSource.sourceId)
-          expect(orderByInfo.offset).toBe(0)
-          expect(orderByInfo.limit).toBe(5)
+          expect(
+            collection.toArray.map(({ departmentName }) => departmentName),
+          ).toEqual([
+            `Engineering`,
+            `Engineering`,
+            `Engineering`,
+            `Sales`,
+            `Sales`,
+          ])
+          if (autoIndex === `off`) expect(orderByInfo).toBeUndefined()
+          else
+            expect(orderByInfo).toMatchObject({
+              alias: `departments`,
+              sourceId: orderedSource.sourceId,
+              offset: 0,
+              limit: 5,
+            })
         } finally {
           CollectionConfigBuilder.prototype.getConfig = originalGetConfig
         }
@@ -2003,7 +2017,9 @@ function createOrderByTests(autoIndex: `off` | `eager`): void {
           const orderedSource = builder.collectionSources.find(
             (source: { alias: string }) => source.alias === `employees`,
           )
-          expect(orderByInfo.sourceId).toBe(orderedSource.sourceId)
+          expect(collection.toArray.map(({ id }) => id)).toEqual([4, 2, 3])
+          if (autoIndex === `off`) expect(orderByInfo).toBeUndefined()
+          else expect(orderByInfo.sourceId).toBe(orderedSource.sourceId)
         } finally {
           CollectionConfigBuilder.prototype.getConfig = originalGetConfig
         }

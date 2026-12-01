@@ -6,10 +6,7 @@ import {
   registerSourceFifoOrderingOracle,
   registerSourcePublicationOracle,
 } from '../../db-sqlite-persistence-core/tests/persisted-source-fifo-oracle'
-import {
-  captureBrowserHistory,
-  startAdapterChromium,
-} from '../tests/adapter-chromium-host'
+import { startAdapterChromium } from '../tests/adapter-chromium-host'
 import type { SourcePublicationObservation } from '../../db-sqlite-persistence-core/tests/persisted-source-publication-driver'
 import type {
   SourceClaimHistory,
@@ -40,9 +37,10 @@ registerSourceFifoOrderingOracle({
   run: async (history) => {
     const host = browser
     if (!host) throw new Error(`Chromium FIFO receiving host did not start`)
-    const observed = await captureBrowserHistory(host, () =>
-      host.page.evaluate(
+    const observed = await host.captureFreshHistory((page) =>
+      page.evaluate(
         async (input) => ({
+          cleanupErrors: [],
           results: await (
             window as unknown as {
               runPersistedSourceFifo: (
@@ -57,6 +55,7 @@ registerSourceFifoOrderingOracle({
     return observed.results.map((result) => ({
       ...result,
       browserErrors: observed.browserErrors,
+      cleanupErrors: [...result.cleanupErrors, ...observed.cleanupErrors],
     }))
   },
 })
@@ -70,21 +69,19 @@ registerSourceClaimBoundaryOracle({
   run: async (history) => {
     const host = browser
     if (!host) throw new Error(`Chromium claim receiving host did not start`)
-    const observed = await captureBrowserHistory(host, () =>
-      host.page.evaluate(
-        async (input) => ({
-          result: await (
+    return host.captureFreshHistory((page) =>
+      page.evaluate(
+        (input) =>
+          (
             window as unknown as {
               runPersistedSourceClaim: (
                 history: SourceClaimHistory,
               ) => Promise<SourceClaimObservation>
             }
           ).runPersistedSourceClaim(input),
-        }),
         history,
       ),
     )
-    return { ...observed.result, browserErrors: observed.browserErrors }
   },
 })
 
@@ -94,10 +91,10 @@ registerSourcePublicationOracle({
   run: async (history, fault) => {
     const host = browser
     if (!host) throw new Error(`Chromium publication host did not start`)
-    const observed = await captureBrowserHistory(host, () =>
-      host.page.evaluate(
-        async ({ history: input, fault: selected }) => ({
-          result: await (
+    return host.captureFreshHistory((page) =>
+      page.evaluate(
+        ({ history: input, fault: selected }) =>
+          (
             window as unknown as {
               runPersistedSourcePublication: (
                 h: typeof input,
@@ -105,10 +102,8 @@ registerSourcePublicationOracle({
               ) => Promise<SourcePublicationObservation>
             }
           ).runPersistedSourcePublication(input, selected),
-        }),
         { history, fault },
       ),
     )
-    return { ...observed.result, browserErrors: observed.browserErrors }
   },
 })

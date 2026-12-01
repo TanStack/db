@@ -788,6 +788,7 @@ that test identifiers must copy production's private data structures.
 
 | Indexed predicate filtering | Complete for bounded dotted-path collision | An independent row filter checks direct predicates and public callback predicates for a dotted scalar field beside a nested path, with and without an index. Selected-field ordering checks the same distinction through `$selected`. |
 | WHERE predicate publication | Complete for bounded predicate and sync-transaction grammar | The contract, Kleene reference evaluator, snapshot and change-history grammar, three subscriber consumers plus direct snapshot, and per-commit key-set refinement check are literate. A fixed same-key update checks live-row and direct-subscriber payloads; a focused descriptor boundary checks stored-row prefilter safety. Generated cleanup and restart histories for filtered subscribers remain open. |
+| Public function IR compilation | [Cold public IR oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/query/compiler/cold-public-ir-oracle.test.ts) | Fresh module contexts compile all built-in scalar opcodes through the public IR constructor, exercise single-row and namespaced evaluation and Collection subscriptions, and check that builder expressions share the IR prototype. The model covers three primitive inputs per opcode. |
 | Joined result keys | Complete for bounded two-source key and whole-source receiving grammars | The nested-loop pair model retains delimiter-, typed, infinite and `NaN` keys. The November 5 extension crosses whole-source selection and spreads, direct/QueryRef receivers, all four join kinds, either selected side and authored collisions. Each of 192 finite histories and fixed/random 80-history campaigns compares root Collections, include facades, toArray and materialize at six cuts. Published `$key` equals the actual default pair or explicit custom key; the other three fields retain source attribution. Inline authored fields and multiplicity remain unchanged. Value-only updates and rejoining preserve key sets. The 4,608 declared receiving states must each reach once. More than two sources, arbitrary nested projection/QueryRef depth, custom-key functions outside the generated key grammar, arbitrary optimistic overlap, frameworks and real providers remain outside this owner. |
 | Grouped result keys | [Grouped result key oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/query/group-result-key-oracle.property.test.ts) | A grouped live-query Collection gives each group one key of the Collection key type, a string or a number, whatever the group value. Maintainer decision (2026-10-27): grouped keys match the declared key type rather than widening it to nullish keys. Group values come from strings, numbers, `NaN`, `null`, `undefined`, booleans, a bigint, strings that print like those values, and strings in the reserved `\u0000tanstack-db:` namespace; histories move, delete, and insert rows. After preload and each synced change, the (group value, count) pairs equal an independent partition by type and value, every key is a string or number, no two groups share a key, and a group that survives a change keeps its key. Reach: each of the three states (a nullish group published, a group value published beside a string that prints like it, and a key kept across a change) is named by a constructed history that splices its steps at the front of a generated history, so every campaign enters each state; a builder that omits its steps fails the framework's reach check. Random histories also reach them (campaign counts including the constructed histories, 48 to 53, 23 to 30, and 61 to 65 across seeds 1 to 5 and the fixed seed). RED on the parent commit: keys `undefined`, `null`, `false`, and `10n`. Mutants that encode with `String(value)` (lookalike keys collide) or that encode only nullish values (boolean keys) fail. Encoding only the internal D2 key is equivalent in this domain, because the Collection keys rows by the public group key. A focused witness in `collection.test.ts` checks that `sync.write` rejects `undefined`, `null`, boolean, and bigint keys before staging them, and that a later valid write commits alone. A sync adapter that writes such a key breaks its contract, so this is a fail-fast invariant witness under AGENTS.md ("Separate Valid Edge Cases from Contract Contradictions"), not a generated owner; SortedMap never receives these keys. Not covered: Dates, `-0`, objects, and multi-field groups, whose values the aggregate select oracle owns; real sync adapters, since the source is a controlled mock. |
 | D2 Index storage | Complete for bounded prefix, bucket-promotion, hash-collision, deep-cached-values, update-work, atomic-rejection, and read-snapshot grammars | The contract, plain-`Map` multiset/presence model, prefixed and unprefixed value grammars (including zero multiplicity, bucket promotion past the hash threshold of 2, demotion at 1, collision-safe hash chaining under a forced digest and a real colliding pair, fresh NaN-`lastIndex` RegExp rows that share a hash under the real digest, deep cached-hash values past JS call-stack depth, rejected cyclic and deep values, and one change to the Index during a walk of a `get` result), `Index` plus D2 `reduce` and `join` receiving drivers, per-addition consolidated `get`/`has`/`presence` checks in structural, prefixIdentity, and untracked (`trackPresence: false`) modes, the read-snapshot check, bounded update/reversed-field/demotion work checks, and atomic-rejection retention checks are literate. Compaction and broader structural payloads remain outside this owner. |
@@ -2332,13 +2333,15 @@ generic visitor behavior outside the named collectors.
 | QueryRef operators and user-value boundaries | `packages/db/tests/query/subquery-user-value-oracle.test.ts`, shared `subquery-literal-value-oracle.ts`, supporting `subquery-literal-value-driver.ts`, correlated `subquery-literal-correlated-oracle.test.ts` / `subquery-literal-correlated-oracle.ts` with concrete factory/driver support, supplemental `subquery-user-value.test.ts` and `transactions.test.ts`, [repair record](oracle-reviews/2026-09-30-queryref-publication-repair.md), [chunk 19](oracle-reviews/2026-10-28-pr-2171-oracle-chunks.md) | The independent relational models own joined DISTINCT with outer WHERE, aggregate-source updates and joined findOne histories. Other fixed container/no-select/functional/predicate-literal examples are supplemental ordinary tests, not independent oracle scope. Chunk 19 adds one ordinary-JavaScript literal model with 17 forms × two positions × root/QueryRef receivers: 68 histories and three cuts each. It checks complete ordinary rows, event bags/current/previous values, event-time reads and immutable QueryRef callback inputs, with all 204 receiving and 102 callback states reached once. Strict exact-driver admission passes; unchanged production has eight undefined-to-null REDs (P11), ten empty-container-loss REDs (P12), 50 passing new histories and six passing relational neighbors. Twenty-four mutant and four lawful controls pass; partial selections still fail mandatory reach. Chunk 20 receives the same literal law through toArray, array/singleton materialize and Collection facades: 272 exact histories, all 3,264 path/cut states once, 200 main passes and 72 intended P11/P12 REDs; 33 checker controls and six independent facet controls pass. Legal QueryRef children have their own correlation WHERE and preserve the authored routeGroup input until actual projection removes it. Facade layouts are ordered, startup callbacks permit canonical empty values but owe complete ready inputs, and all 272 titles remain distinct for precise selection. Chunk 21 adds a separate source-public type judgment (`subquery-literal-types-oracle.ts` / `.test.ts`, supporting `subquery-literal-types-support.ts`) for those exact 340 authored receivers: 1,870 actual QueryResult, Collection-row, contextual-input, inline and facade/API markers. All consumers compile without diagnostics under TypeScript 5.9.3, and all 2,550 syntax/admission/marker states execute once. Unchanged production has 280 intended RED histories: 40 raw-nullish precision failures and 272 contextual-input or propagated-inline metadata failures, with 32 overlapping; 60 native histories and 55 checker/source controls pass. Independent review exposed erased call/construct signatures on records; the recorder now retains those declared capabilities and eight existing empty/nonempty × root/nested record controls reject invented signatures, after all eight failed under the original checker. Only the separate four virtual fields at named query-output or published/source Collection row roots are excluded from this ordinary-value judgment; callbacks and inline children remain strict. The full static callback metadata grammar remains open under existing `virtual-row-fields-types-oracle.test.ts`, with the literal sources as receiving witnesses of its accepted P10 law. Source-public inference does not establish declaration portability; an exported inferred factory currently gives TS4058 and is preserved for O22, including exported Collection and built/installed controls. Broader mixed-expression admission, sparse authored arrays, symbols, ordinary-record readonly modifiers, descriptor flags, arbitrary recursion and provider/framework schedules remain open with their sequential receiving owners. Metadata attribution stays with its separate owner; the four reserved fields are excluded only at each observed root row. No production repair or closure is claimed. |
 | Opaque backend pagination | [window oracle](https://github.com/TanStack/db/blob/main/packages/query-db-collection/tests/cursor-pagination.oracle.test.ts), [cache histories](https://github.com/TanStack/db/blob/main/packages/query-db-collection/tests/cursor-pagination.cache-oracle.test.ts), [cache publication](https://github.com/TanStack/db/blob/main/packages/query-db-collection/tests/cursor-pagination.publication-oracle.test.ts), [browser acquisition boundaries](https://github.com/TanStack/db/blob/main/packages/query-db-collection/tests/cursor-pagination.boundary-oracle.test.ts), [QueryCollection integration](https://github.com/TanStack/db/blob/main/packages/query-db-collection/tests/cursor-pagination-oracle.integration.test.ts) | Full filter/sort/slice reference, opaque token transport, actual Query cache expiry/invalidation/GC, forced refresh during growth, protocol failure publication/recovery, bounded slice work, nested cancellation/replacement, reader abort, browser retry defaults, manual-write cache isolation, and production window publications. Stable backend sequences; not snapshot guarantees for changing endpoints. Peek-ahead remains enabled. |
 | Experimental no-peek continuation | [test-only live-window probe](https://github.com/TanStack/db/blob/main/packages/query-db-collection/tests/cursor-pagination-oracle.no-peek.integration.test.ts) | The candidate uses an authoritative fact only for the same complete output prefix and otherwise requests the extra row. It remains test-only; the shipped opaque-pagination owner keeps peek-ahead. See [experiment limits](https://github.com/TanStack/db/blob/main/packages/query-db-collection/tests/cursor-pagination/NO-PEEK-RESULTS.md). |
-| Electric and TrailBase | [Electric histories](https://github.com/TanStack/db/blob/main/packages/electric-db-collection/tests/electric-oracle.property.test.ts), [recovery histories](https://github.com/TanStack/db/blob/main/packages/electric-db-collection/tests/electric-recovery-oracle.test.ts), [held resume snapshots](https://github.com/TanStack/db/blob/main/packages/electric-db-collection/tests/electric-resume-snapshot-races.test.ts), [PostgreSQL semantics](https://github.com/TanStack/db/blob/main/packages/electric-db-collection/e2e/sql-predicate-semantics-oracle.e2e.test.ts), [TrailBase contract](https://github.com/TanStack/db/blob/main/packages/trailbase-db-collection/tests/ORACLE.md) | Installed SDK delivery/framing, independent predicates, exact subscription arguments, restart/reset lineage, held certification and durability races, source-order publication before durability, and late errors. The queued-presence property runs identical fixed/random generators plus isolated seed-and-path replay across insert, update, delete, and truncate callbacks. The recovery fixtures use a mocked ShapeStream; they do not establish live Electric-service framing or native persistence-host behavior. The TrailBase lifecycle oracle's early-demand grammar checks that an on-demand load issued before the change listener runs does not fetch until the listener runs or cannot start, through a real live query and the subset boundary: 16 histories cross listen, subscribe rejection, reader failure, abort, and cleanup with a service change before the subscription; the adapter from before the wait fails all 16. Its page-event grammar checks that a page read before a concurrent change event neither reverts nor resurrects that row, and its stream-end grammar checks that the adapter does not resubscribe: 17 histories, 6 of which fail on the adapter before the page fence. A generated page grammar (`trailbase.page-event`) crosses two-page loads, cursor and offset paging, overlapping on-demand loads, and up to four changes among page releases. A held-commit grammar checks that a page never fails a load for an older event that core holds while a user mutation persists; deciding insert or update from visible rows fails it. After a generated history drains, the Collection holds exactly the rows a page returned or an event touched. Both page grammar deliver events for changes made before the list call at once, during the page, or after it applies, and check that the listener survives a late insert for a row a page already holds. The retry-decision property (`electric.retry-decision`) generates histories over full-log and progressive waits, with and without `onError`, crossing synchronous and asynchronous retries and give-ups, a throwing `onError`, a later error after a retry, an Electric client give-up, an external abort before or during a decision, new demands, the first up-to-date, a persisting optimistic transaction that holds the retried snapshot and later settles, and cleanup. The retry-decision grammar also crosses eager and changes-only sources, an external signal already aborted at sync start, and a status listener that cleans up inside the failure; it checks that a readiness wait rejects with the same cause as every waiting demand, and that such a cleanup leaves a rejected demand rejected. It also holds the acceptance of the first up-to-date commit across later errors, retries, give-ups, and aborts, and checks that the Collection becomes ready with the snapshot's rows when the commit is accepted, and fails with the acceptance's cause when it is not. The descriptor-isolation oracle holds that acceptance across a managed-cache rotation and checks that the retired session's acceptance settles nothing, whether it resolves or rejects, and that the replacement session's snapshot decides readiness. A progressive snapshot's truncate applies at once; a demand whose snapshot arrived before an external abort settles when its rows apply, and cleanup after the abort rejects it. An independent model checks the status, every demand's settlement and cause, and row visibility after each step: a source that still tries stays `loading`, and only a give-up fails its waits. `main` before #2127 and mutants that fail before the decision, skip the failure on a throw or give-up, or skip `markError` on a client give-up or an external abort each fail it at an assertion. An installed-client grammar in the SDK delivery oracle drives the same model (`electric-retry-decision-model.ts`) through the real Electric client and HTTP: a retried 503, a response without Electric headers, and an exhausted 50-retry budget, in eager, full-log, and progressive modes, with a synchronous or asynchronous retry (18 cells). Skipping `markError` on the client's give-up fails the 12 give-up cells; failing before the decision, or `main` before #2127, fails 15; the 3 survivors give up in the same continuation that decides, so an early failure is not observable there. A mutant that settles a held demand on acceptance instead of visibility fails the held replays. Excluded: stream steps while `onError` decides or after a final failure, which the client cannot produce. The source-release property (`electric.sdk-source-release`) checks that cleanup removes every `visibilitychange` listener that the installed client registered for a sync run's streams: one to three runs in eager, on-demand, and progressive modes, each answering up to three requests with row-only delivery, an up-to-date, an HTTP 409 reset, or a retried 503, then staying open, giving up, aborting the external signal, or holding an asynchronous retry/give-up decision through cleanup and later runs, with restarts through `preload()`. It declares separate cleanup reach for partial delivery, reset before a later up-to-date, and a pending error decision. The minimal partial/reset histories cross all five endings in every sync mode through the same driver. It compares the live listener count with the number of active runs after each step. The recorder tracks ordered callback/capture identities with duplicate-add semantics; all 8,421 add/remove histories of length zero to three over two callbacks and five capture spellings compare its count with native EventTarget dispatch before teardown. Recorder teardown independently removes retained registrations after the comparison; bounded callback-subset enumeration checks actual EventTarget dispatch and preservation of a primary failure. `main` before the fix, and mutants that release only while the stream is unaborted or only without a final initial failure, fail it at cleanup; the generated managed-rotation property (`electric.sdk-rotation-release`) checks the approved Electric deadline before replacement `ShapeStream` construction. It rotates one to three times in one on-demand sync run, so a replacement session is itself retired. Each old HTTP snapshot arrives during held rotation, before replacement snapshots, or after their settlement. It declares reach for all three delivery cuts, initial/replacement session retirement, and demands awaiting replacement source responses. A transparent constructor observer records zero retired listeners immediately before the real SDK constructor; both retained demands stay pending while rotation is held and before any replacement response, then fulfill after their source snapshots apply. Fresh public/current-generation durable rows, late old-response rejection, and final cleanup comparisons remain. Each round also remembers its retired storage target and checks that the late response's absent key reaches neither that target after delivery nor after replacement settlement. The seventh declared state requires this retired-target observation. This constrains the expired session's row; unrelated retained rows remain allowed, and a separate run with a valid claim can still use a retired generation. Assertion inputs copy mutable observations so cleanup cannot change their failure payload. The browser listener is observed in jsdom; React Native's AppState adapter and overlapping rotations are outside this generated grammar. |
-| PowerSync | [tests](https://github.com/TanStack/db/tree/main/packages/powersync-db-collection/tests), `tests/correctness.test.ts` (fixed tests; no oracle owner (tracked in #2264)) | Applied receipt positions crossed with held peers, native SQLite/SDK and cleanup evidence. A metadata-bearing `Collection.update` passes through an observed SDK watcher callback to the public and SQLite rows and an exact queued CRUD patch. Held callback ordering and synthetic zero-field cases remain controlled-only, and remote upload has no receiving fixture here. Run the focused owner with the package's `test:oracles` command. A timeout mutant proves a progress failure, not every value assertion. |
-| SQLite persistence and native hosts | [persisted histories](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/persisted-oracle.test.ts), [reset/resume histories](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/sqlite-core-adapter-oracle.test.ts), [setup reopen](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/collection-setup-reopen-oracle.test.ts), [reload class](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/reload-class-oracle.ts), [dual-adapter resume snapshots](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/sqlite-resume-snapshot-oracle.test.ts), [Browser composed-owner histories](https://github.com/TanStack/db/blob/main/packages/browser-db-sqlite-persistence/tests/per-collection-coordinator-oracle.test.ts), [Browser coordinator RPC](https://github.com/TanStack/db/blob/main/packages/browser-db-sqlite-persistence/tests/browser-coordinator-oracle.test.ts) (fixed histories and the source-commit scheduler-order test live in `packages/browser-db-sqlite-persistence/tests/browser-coordinator.test.ts`), [shared-driver fairness](https://github.com/TanStack/db/blob/main/packages/browser-db-sqlite-persistence/tests/shared-driver-fairness-oracle.test.ts), [driver contracts](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/contracts/sqlite-driver-contract.ts), [Node shared-handle scheduling](https://github.com/TanStack/db/blob/main/packages/node-db-sqlite-persistence/tests/node-driver.test.ts), [OP-SQLite shared-handle scheduling](https://github.com/TanStack/db/blob/main/packages/react-native-db-sqlite-persistence/tests/op-sqlite-driver-oracle.test.ts), [browser OPFS lifecycle](https://github.com/TanStack/db/blob/main/packages/browser-db-sqlite-persistence/tests/opfs-page-lifecycle-oracle.test.ts), [worker diagnostics](https://github.com/TanStack/db/blob/main/packages/browser-db-sqlite-persistence/tests/opfs-worker-diagnostics-oracle.test.ts), [request order](https://github.com/TanStack/db/blob/main/packages/browser-db-sqlite-persistence/tests/opfs-request-order-oracle.ts), [Electron IPC and composed owner](https://github.com/TanStack/db/blob/main/packages/electron-db-sqlite-persistence/tests/electron-ipc.test.ts), [113-law manifest](https://github.com/TanStack/db/blob/main/packages/db-collection-e2e/src/fixtures/persisted-conformance-manifest.ts), [persisted sync problems](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/persisted-sync-problem-oracle.test.ts), [persisted reload replacement](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/persisted-reload-replacement-oracle.test.ts) | Core cache/remote rejection/peer/reopen histories, atomic reset/resume lineage, key-set evidence, dual-adapter races, queued coordinator reload/gap notifications during startup, unscheduled startup/reset overlap, and exact driver results. The persisted sync-problem oracle (`packages/db-sqlite-persistence-core/tests/persisted-sync-problem-oracle.test.ts`) owns how the wrapper reports failures of its own remote work and to which sync run: a later successful remote request ends the wrapper's remote failures (maintainer decision: a coarse clear, by any remote request that succeeds, the same one repeated or another; 8 histories failed before it, and a wrapper without the clear fails 7); 35 histories over eight sites (coordinator release, the adapter's own `unloadSubset` throw or reject, scoped refresh ensure and release, rotated reacquisition through a routed or single-process coordinator, and a reload's cleanup release), each crossed with ready or loading and with the current run or a run that `reload()` retired before or after the new run's `markReady()`. A remote failure is a ready Collection's failure reason and never a crash; before the first ready it is only logged; an `unloadSubset` breach surfaces uncaught; a retired run's failures change nothing in the new run and never reject its cleanup. HEAD failed 29 histories; mutants that crash, remove the generation fence, or let a cleanup release reject each fail. Limits: controlled adapter and coordinator doubles; no Browser or Electron follower routing; no coordinator retry queue. The persisted reload-replacement oracle (`packages/db-sqlite-persistence-core/tests/persisted-reload-replacement-oracle.test.ts`) checks over 40 histories that the wrapper forwards `begin({ snapshot })` and `truncate({ markReady })`, that its restore and metadata commits replace nothing and do not complete a reload, and that durable rows equal visible rows after a replacement. HEAD's wrapper failed 15; a dropped snapshot, a non-durable snapshot, dropped truncate options, and a restore marked as a snapshot each fail. Limits: eager Collection only, in-memory adapter. The setup-reopen owner checks that a fresh adapter's first read repairs an interrupted setup, every subset of missing indexes, triggers, and bookkeeping rows, and a schema change to the fresh-install schema with rows kept or reset; complete setup costs at most one driver call over a cached read. It excludes cache-generation claims and concurrent adapters; the held-registration resume cases cover a collected generation at the setup DDL and at the registry read. The reload class owner keeps the reload law, model, histories, driver loop, and comparison in one module, with four production drivers: the Node Browser driver (real Browser persistence and coordinator, one connection per tab), the Node Electron driver (real renderers and main handler with an in-process `ipcMain` double), the real Chromium OPFS page, and a real Electron app (renderer over real IPC to a main process running the Node persistence over `node:sqlite`). Histories cover 1 to 4 eager or managed Collections with any subset of missing derived setup facts, a schema change, a database missing a migrated column or index, lock grants 1 to 5 tasks after the request, statement latency where the host controls it, a local write during another startup read (issued before or after its grant), a write held in flight at another Collection's grant, a follower write, a write from a third tab, takeover (also while a follower read is held after an earlier follower or third-tab write, and while a follower that knows the departed leader's route has a source commit queued behind a held subset read, which it flushes after the grant or which the departed leader received and never answered), restart, and a tab closed while its terms wait. It checks skipped and repaired Collection and database setup, that no term runs ahead of work queued on its tab at its grant unless a leader need is live in that election (a need that an earlier election served exempts none), that needs elect and settle, that a takeover's queued source commit settles within one RPC timeout (one timeout and a retry when the departed leader received it), and an exact per-reload budget: one registry read per adapter, one row scan per tab, two startup snapshots per eager Collection (metadata before the source starts, rows at the baseline hydrate, both required by the Electric resume laws), no rescan after a commit the tab already knows, and no database setup statement when it is complete. The implementation on origin/main fails every fixed history: the original 24 on all four drivers, and the 5 that cover per-election needs on the Node Browser driver. Production on this branch passes all 29 on all four drivers. The Node drivers reject 14 production mutants by assertion, including a lasting need latch, an earlier served need from this tab or another, a need still waiting at the grant that is ignored, and a grant that keeps the departed leader's route. The per-election cells in `browser-coordinator.test.ts` (fixed tests; no oracle owner (tracked in #2264)) also reject those latches and a delayed heartbeat from the departed leader that restores its route during an election. Real Chromium rejects the never-waiting barrier across its histories; the real Electron app rejects it in 10 of the 29 fixed histories; in the others, real IPC finishes the startup reads before any grant. Hold seams patch the adapter in the process that runs it. Not owned here: a barrier that skips queued but not yet running regular work, which driver transaction order and the writer lock hide in reload histories; the shared logical scheduling oracle owns it. The real Electron app uses `node:sqlite` because Electron's ABI cannot load better-sqlite3; a native better-sqlite3 build for Electron is not run. The shared core-adapter contract checks custom local comparator dispatch for ascending, descending, and comparator-equal public-key ordering at `loadSubset` completion. Host packages register this contract, but the local sqlite3 CLI run does not prove native host execution. Browser composes public source commits with per-collection elected-owner routing and covers the complete committed-transaction wire partition through deterministic Node transport seams. Remote-subset histories distinguish logical demand, physical acquisitions, exact acquisition leases, and released replay tombstones. Electron composes source commits with a per-collection renderer owner, IPC adapter, real SQLite, and reopen checks. The shared-driver fairness owner checks K=1 complete-logical-hydrate scheduling with identical fixed, random, and seed-plus-path campaigns. It records public rows, raw dequeue reach, and a persist-first FIFO mutant control. Its Chromium OPFS fixture refines the provider boundary but does not establish a browser matrix, elapsed-time latency, unbounded eventuality, or multi-process coordination. Same-handle Node and OP-SQLite tests cover transaction admission. Controlled OPFS page/worker histories cover ownership and diagnostic-cause retention. The reset/resume owners use sqlite3 CLI and in-memory node:sqlite seams; they do not prove multi-process WAL, mobile/Tauri, or other native-device execution. Distinct database handles rely on SQLite lock admission rather than one in-process queue. React Native hosts without async-context propagation must use the transaction driver supplied to the callback for nested work. Fake workers and synthetic page events do not prove native handle release or real bfcache admission. The Browser composed seams are not real multi-context/OPFS-worker execution; the Electron harness is not an actual Electron process unless its explicit runtime-bridge mode runs. An ownerless elected node suppresses core routing, while a follower may route demand to the elected owner. The follower generation-notice and rotated-reacquisition grammars state the rotation law: a rotated follower holds the new generation's commit notices until the owner has reacquired every active demand, then ends scoped recovery and applies them. Production does not yet end that recovery, so their cells that require it are fixed as failing under the known limit [#2139](https://github.com/TanStack/db/issues/2139), as `it.fails` witnesses in the ordinary file [`persisted-known-defects.test.ts`](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/persisted-known-defects.test.ts) through the oracle's own drivers and models; the random generation-notice campaign is omitted until the fix, because some of its histories pass today. Cells that still pass cover failed reacquisitions (scoped recovery stays and the failure is reported), a superseding rotation as leader, and a scoped recovery without rotation, with or without an active demand (untrusted durable rows stay hidden). Other cells cover a follower whose claim expires while its ensure is in flight and an owner reset (the follower requests its demand again). The follower remote-demand grammar checks that a follower's load, and a live query over its demand, settle only after the owner's broadcast applies here, for a broadcast that applies at once, one queued behind another subset's hydration, and one while the cache claim is expired; the claim-rotation placement is fixed under #2139. A failed apply rejects the load, errors the query, and fails the source. A renewal that fails transiently at the reply rejects the load but keeps and retries the demand, without releasing the owner's acquisition; a rotation during the reply wait is tracked under #2139. The flush-side expiry check and arrival-order queueing have no killing witness yet. Removing the follower's wait on either ensure path, its terminal check, or the queued flush's terminal marking each fails it. The Electron IPC readiness oracle checks a fresh or reopened renderer, a successful or failed IPC hydration, and an upstream load that succeeds, fails, or is released during hydration, against a model of the three readiness checkpoints; a renderer that replies before the main-process read or treats an IPC failure as empty fails it. The owner is a controlled coordinator double, not two real coordinators; host coordinators retry only classified transport or admission failures while demand remains retained. The manifest excludes progressive and move suites; registration and shim runs are not device execution. The per-collection coordinator oracle's real-tab grammar runs a follower and an owner tab with real Browser coordinators over Node's BroadcastChannel and Web Locks and one real SQLite file: 16 histories over the owner's source (custom or Query Collection), the broadcast's placement, the follower's apply outcome, and the consumer, plus a rotation cell. Main fails all 16 histories; an owner tab for a rotated follower generation is not reachable there. The Electron IPC readiness oracle adds a follower and an owner renderer with Electron coordinators: 4 histories over the apply outcome and the consumer, in process and through a real Electron main process; main fails all 4. |
-| SQLite expression-index planning | [Node expression-index oracle](https://github.com/TanStack/db/blob/main/packages/node-db-sqlite-persistence/tests/expression-index-oracle.test.ts) | RFC #1659 invariant 8 owns identical persisted-index and runtime-expression shapes. Independent expected keys are checked against direct captured SQL, adapter results, and named-index plans. Generated BigInts use SQLite's signed range; one fixed case checks legacy oversized-value reads. Other limits: bounded unqualified JSON paths/scalars, Node BetterSQLite, and no null, arbitrary raw SQL, or native-host planning. Run the package's `test:oracles` campaign. |
-| Offline execution | [scheduler](https://github.com/TanStack/db/blob/main/packages/offline-transactions/tests/KeyScheduler-oracle.property.test.ts), [leadership](https://github.com/TanStack/db/blob/main/packages/offline-transactions/tests/leadership-replay-oracle.property.test.ts), [settlement](https://github.com/TanStack/db/blob/main/packages/offline-transactions/tests/transaction-settlement-oracle.property.test.ts), [serialization](https://github.com/TanStack/db/blob/main/packages/offline-transactions/tests/transaction-serializer-oracle.property.test.ts), [web connectivity replay](https://github.com/TanStack/db/blob/main/packages/offline-transactions/tests/connectivity-replay-oracle.test.ts), [review record](oracle-reviews/pr-1879-visible-replay.md) | Declarative FIFO eligibility, per-transaction outcomes, durable state and typed wire trees. The web connectivity owner checks a persisted write under a false browser online hint, then visible replay by event or explicit retry, at provider-call, outbox, and caller-settlement cuts. It uses controlled browser globals and fake storage; it does not prove actual browser network detection, genuine offline retry timing, multi-tab leadership transfer, or React Native behavior. Issued work may finish after ownership loss, but new work must not start. Exactly-once network execution is not promised. |
-| Frameworks | [React conformance](https://github.com/TanStack/db/blob/main/packages/react-db/tests/conformance.test.tsx), [React pagination](https://github.com/TanStack/db/blob/main/packages/react-db/tests/infinite-query-conformance.test.tsx), [shared framework contracts](https://github.com/TanStack/db/tree/main/packages/db/tests/conformance), [Vue synchronous publication](https://github.com/TanStack/db/blob/main/packages/vue-db/tests/useLiveQuery-publication-oracle.test.ts), [Preact conformance](https://github.com/TanStack/db/blob/main/packages/preact-db/tests/conformance.test.ts), [Preact binding witnesses](https://github.com/TanStack/db/blob/main/packages/preact-db/tests/useLiveQuery.test.ts) | Exact exposed rows/pages and each framework's own lifecycle cuts. Vue's synchronous watcher checks insert, update, and nonterminal delete through supplied Collection and identity query inputs; it does not cover an empty final result, multiple changes in one transaction, or query recompilation. A React witness does not prove Preact/Vue/Solid/Angular/Svelte scheduling. Preserve their receiving registrations. The Preact driver observes each result at commit through a layout-effect probe under an error boundary, because Preact runs passive effects after paint and `act` drains only those it scheduled; it has no Suspense, server-snapshot, or DbClient witness. Its binding witnesses check that a write between render and subscription publishes and that an equal `queryKey` or structurally equal query keeps its live-query Collection. Subscribing in a passive effect instead of a layout effect survives both, as allowed scheduling freedom. The query-identity laws (1.0, maintainer decisions 2026-10-22 and 2026-10-23) run through every live-query driver and the React, Preact, Vue, and Svelte infinite drivers, branching on each driver's public `comparesQueryIdentity` policy. In a binding that compares identity (React and Preact), a query without a nonempty `queryKey` whose IR has no stable hash throws `UnhashableQueryIRError` at mount and at recompilation; an empty key counts as none, and a nonempty key runs the query. React no longer accepts dependency arrays. Such a binding claims each source Collection ID it compiled, so A(x) -> C(y) -> A(x) is legal while a later B(x) throws `SourceCollectionIdReuseError`. A pairwise model judges 32 enumerated histories over A(x), B(x), C(y), and a disabled step, with declared reach for a swap after an intervening query, a swap after a disabled step, and a revisit after an intervening query. Reach labels name the steps between the claim and its test, so a direct swap does not count; removing the C(y) step fails reach. Claims that keep only the latest query, or reset at a disabled step, fail it. React retains two shared-suite registrations, but both now call the same derived-identity API; the registration still named `react (dependency list)` does not establish a second production path. The earlier five failures from skipping a dependency-list check at first compile were evidence for the removed API. A nonempty `queryKey` skips the claim: React and Preact witnesses swap a same-ID source under a changed key, and a key reader that ignores keys fails both. One query over two same-ID objects uses overlapping but different rows; an engine mutant that resolves each source through the Collection-ID map, so the last object serves both join sides, fails the live and infinite scenarios. A Svelte hydration witness checks that a `DbClient`-backed query with a dependency list hydrates `queryKey: []` exactly as it hydrates an omitted key. The infinite suite runs the same pairwise grammar over A(x), B(x), and C(y), 18 histories with declared reach for a swap and a revisit after an intervening query; it has no disabled or page-shape step, because one infinite handle changes either its query or its page shape. A new binding starts unclaimed. The former React dependency-list/`DbClient` witness is historical; it does not establish current reuse or hydration behavior. The shared conformance rejection scenarios currently check that, after a rejected rerender, two reads each throw or hold no rows. Reactive drivers accept an unhashable query, as described below. React unmounts a tree whose render throws. Preact keeps such a component mounted, so its driver mounts the hook under an error boundary, which unmounts it; a Preact component with no boundary keeps its last committed rows and is not witnessed here. It guards a future driver whose binding stays mounted; the `DbClient`-backed Svelte binding, which stays mounted, is checked field by field in fixed [descriptor release tests](https://github.com/TanStack/db/blob/main/packages/svelte-db/tests/descriptor-query-release.svelte.test.ts) (no oracle owner; tracked in #2264). A reactive binding (Vue, Solid, Angular, Svelte without a `DbClient`) runs the same histories and must publish the current input's rows: the unhashable query runs and recompiles when a captured value changes, and B(x) shows B's rows, never A's. One query over two same-ID objects is likewise rejected by a comparing binding and read through an inner join by a reactive one. The same mount-and-recompile split is not yet generated for `DbClient`-backed Svelte or React hooks beyond the receiving witnesses below. The [React source ID reuse oracle](https://github.com/TanStack/db/blob/main/packages/react-db/tests/source-id-reuse-oracle.test.tsx) owns the release law for `DbClient` descriptors: a rejected query releases every sync start it deferred. React exercises applicable causes (source-ID collision, unhashable IR, a descriptor factory that throws, a query rejected during compilation, a single-result infinite query, and a render abandoned by a sibling throw or suspension) through live, infinite, and Suspense hooks with derived identity or changed explicit `queryKey`, plus ordinary-hook configurations that disable reclamation, at initial mounts or rerenders and through four readers. Explicit keys bypass source-ID and derived-IR rejection; single-result rejection applies only to infinite hooks, and abandoned-after-hook histories exclude Suspense because its preload already starts the sources. Svelte crosses collision, unhashable, factory, compile, and abandoned-setup causes with eager and lazy sources and three readers, and its collision history reads every public result field separately after the rejection; dropping the guard from one getter, such as `isLoadingError`, fails all six collision cells. The earlier dependency-list Suspense cache-claim failures are historical. Current ordinary [source-ID tests](https://github.com/TanStack/db/blob/main/packages/react-db/tests/source-id-reuse.test.tsx) check separate client-scoped Suspense hooks and an initial suspended retry with different same-ID sources; they use the current derived-identity API. These fixed histories are supplemental tests, not a dimension of the claim grammar: that grammar's disabled step has no Suspense form, because `useLiveSuspenseQuery` rejects a disabled query. React ordinary/infinite hooks and Svelte's compiled query release at their render boundaries. The current React Suspense rejection histories fail within its shared ordinary-hook preparation; removing only the outer Suspense wrapper's catch is an unreached mutant, not a demonstrated kill. The former dependency-array SSR history was removed because its API is absent from the RC; it had executed no cells in the preceding grammar. Routing Svelte's getters around the compiled query fails its collision cells; `preload()` overrides a deferral, so those cells pass without the release by design. Declared reach: each enumerated release history asserts that the rejected query ran the shared descriptor's factory once before the reader, and a history that binds the failing descriptor first fails that check. A render that never commits (React: a sibling throws after the hook returns, or the render suspends; Svelte: setup throws after the hook returns) releases its deferral when garbage collection reclaims the live query it built (maintainer decision 2026-10-23), or after the unsubscribed GC floor when the hook's config disables that reclaim (`gcTime` 0 or `Infinity`, or `startSync: false`); both release grammars add these causes, React adds the three config paths and Svelte a `gcTime: 0` setup, and waiting only for the reclaim fails those cells; removing the reclaim release fails exactly them, and releasing at the end of render instead fails the descriptor binding owner's no-work-before-commit law. Known limit, owner the maintainer: the reclaim follows the 50 ms unsubscribed GC floor, so a render whose commit React holds past that floor releases its deferral, and its source may start, before it commits; that render then subscribes to a cleaned-up live query, which restarts. No history holds a commit past the floor, which needs a controlled React scheduler or fake timers; this joins the existing held-commit open cell in the infinite-query publication row. A keyed step records no claim and checks none (maintainer decision 2026-10-23): for a comparing binding the claim grammar adds keyed steps AK and BK over the same-ID objects, 108 histories with declared reach for a claim that crosses a keyed step and a keyed step after a claim; a keyed step that claims, or that resets earlier claims, fails it for the current React derived-identity path and for Preact. Each controllable driver records a publication log (`publication-log.ts`) at the end of each synchronous turn, plus the value on screen at the first paint after each `setParam`, once the framework has flushed and before any later task (maintainer decision 2026-10-23). After a same-ID swap, a reactive binding's every logged value holds only the new source's rows or none: a binding that keeps the old rows published until a later task fails it in Vue and Svelte. A value replaced within one synchronous turn is not logged, because the browser never paints it; Solid and Svelte publish the previous query's rows once inside the swap's own turn, for any input change, and pass. Accepted design (maintainer decision 2026-10-23): React claims source IDs during render, so a concurrent render that is abandoned before commit keeps its claim, as the React oracle states for a render that suspends, because that render's live query may still own the source until cleanup. Same-ID source objects stay legal; the claim, not `createCollection`, rejects a swap. Trace: committed C(y); a transition render reads B(x) and is interrupted; an urgent render reads A(x) and throws `SourceCollectionIdReuseError`. The abandoned-transition history has no witness. Adapter-specific `queryKey` change semantics stay with each adapter's own tests; React's infinite hook also has a focused witness that a `queryKey` array changed in place recompiles, because only React hands the caller's array to the shared window binding. The shared lifecycle histories distinguish adapter-created projections from caller-owned retention: omitted and explicitly `undefined` `gcTime` use the 1 ms adapter policy; `gcTime: 0`, a positive 100 ms retention, and supplied Collections keep caller authority. They observe retirement after unmount, replacement, disabling, and positive expiry, plus survival before that expiry. The shared suite also checks initial-query readiness over a lagging on-demand source, for a list and a `findOne` query and for the infinite query (React, Preact, Vue, and Svelte): not ready before the subset settles, ready at settlement while the source is still `loading`, and still ready after the source becomes ready. Solid's Suspense over that source has its own witness. A Solid Suspense witness also checks that a source's `reportError()` and `fail()` after readiness keep the boundary's rows shown and the query `ready`; a hook whose status follows the health tree fails it. A resource that suspends again on a tree change is not observable at that cut, because its refetch over a ready query settles before a fallback renders. A separate Solid two-resource Suspense witness holds one ready projection past the 50 ms unsubscribed floor while its sibling remains pending, then checks both commit and boundary abandonment release the temporary preload owner and preserve ordinary 1 ms teardown. |
-| Backend Collection E2E | [shared provider suites](https://github.com/TanStack/db/tree/main/packages/db-collection-e2e/src/suites); [Electric registration](https://github.com/TanStack/db/blob/main/packages/electric-db-collection/e2e/electric.e2e.test.ts); [Query registration](https://github.com/TanStack/db/blob/main/packages/query-db-collection/e2e/query.e2e.test.ts); [TrailBase registration](https://github.com/TanStack/db/blob/main/packages/trailbase-db-collection/e2e/trailbase.e2e.test.ts) | Electric, Query, and TrailBase register reusable predicate, pagination, join, and live-update checks at their provider boundaries; Electric also registers the move suite. These are receiving paths for core query and Collection laws, not framework render cuts. Witness files (maintainer decision, 2026-11-11: witnesses for runtimes that are not Vitest on Node): `predicates-witness.suite.ts`, `pagination-witness.suite.ts`, `joins-witness.suite.ts`, and `live-updates-witness.suite.ts` keep their 84 plain tests and their existing checks and models (`withPredicateRows`, `createWindowOracle`, `createJoinOracle`, `expectNotificationHistory`) without `oracleProperty`, because `persisted-collection-conformance-contract.ts` also bundles them into the Capacitor and Tauri WebView apps, and the framework's main entry, which `oracleProperty` needs, is Node-only (`node:async_hooks`, `node:fs`, `node:util`). Their native runs check the exact 113 test names in `persisted-conformance-manifest.ts`. `eslint.config.js` applies every oracle rule to them except `oracle/no-unit-test`. Owner: this row. The move suite, which only `electric.e2e.test.ts` runs on Node, registers `collection-e2e.moves.{eager,on-demand,progressive}` through `oracleProperty`. Shared e2e suites follow-up: the suites and `notification-laws-oracle.ts` declare no `owns` (they have no production code in `db-collection-e2e`), and no consumer (`electric.e2e.test.ts`, `query.e2e.test.ts`, `trailbase.e2e.test.ts`, `persisted-collection-conformance-contract.ts`) declares one either, so the gap report counts none of their kills. Owner: this row. Needed: `owns` in each consumer for the adapter entries it judges, which the gap report can run only once a consumer is an oracle-named file under the package's Vitest config; the consumers run under separate e2e configs or host runtimes, not under it. |
+| Electric and TrailBase                       | [Electric histories](https://github.com/TanStack/db/blob/main/packages/electric-db-collection/tests/electric-oracle.property.test.ts), [recovery histories](https://github.com/TanStack/db/blob/main/packages/electric-db-collection/tests/electric-recovery-oracle.test.ts), [held resume snapshots](https://github.com/TanStack/db/blob/main/packages/electric-db-collection/tests/electric-resume-snapshot-races.test.ts), [PostgreSQL semantics](https://github.com/TanStack/db/blob/main/packages/electric-db-collection/e2e/sql-predicate-semantics-oracle.e2e.test.ts), [TrailBase contract](https://github.com/TanStack/db/blob/main/packages/trailbase-db-collection/tests/ORACLE.md)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Installed SDK delivery/framing, independent predicates, exact subscription arguments, restart/reset lineage, held certification and durability races, source-order publication before durability, and late errors. The queued-presence property runs identical fixed/random generators plus isolated seed-and-path replay across insert, update, delete, and truncate callbacks. The recovery fixtures use a mocked ShapeStream; they do not establish live Electric-service framing or native persistence-host behavior. The TrailBase lifecycle oracle's early-demand grammar checks that an on-demand load issued before the change listener runs does not fetch until the listener runs or cannot start, through a real live query and the subset boundary: 16 histories cross listen, subscribe rejection, reader failure, abort, and cleanup with a service change before the subscription; the adapter from before the wait fails all 16. Its page-event grammar checks that a page read before a concurrent change event neither reverts nor resurrects that row, and its stream-end grammar checks that the adapter does not resubscribe: 17 histories, 6 of which fail on the adapter before the page fence. A generated page grammar (`trailbase.page-event`) crosses two-page loads, cursor and offset paging, overlapping on-demand loads, and up to four changes among page releases. A held-commit grammar checks that a page never fails a load for an older event that core holds while a user mutation persists; deciding insert or update from visible rows fails it. After a generated history drains, the Collection holds exactly the rows a page returned or an event touched. Both page grammar deliver events for changes made before the list call at once, during the page, or after it applies, and check that the listener survives a late insert for a row a page already holds. The retry-decision property (`electric.retry-decision`) generates histories over full-log and progressive waits, with and without `onError`, crossing synchronous and asynchronous retries and give-ups, a throwing `onError`, a later error after a retry, an Electric client give-up, an external abort before or during a decision, new demands, the first up-to-date, a persisting optimistic transaction that holds the retried snapshot and later settles, and cleanup. The retry-decision grammar also crosses eager and changes-only sources, an external signal already aborted at sync start, and a status listener that cleans up inside the failure; it checks that a readiness wait rejects with the same cause as every waiting demand, and that such a cleanup leaves a rejected demand rejected. It also holds the acceptance of the first up-to-date commit across later errors, retries, give-ups, and aborts, and checks that the Collection becomes ready with the snapshot's rows when the commit is accepted, and fails with the acceptance's cause when it is not. The descriptor-isolation oracle holds that acceptance across a managed-cache rotation and checks that the retired session's acceptance settles nothing, whether it resolves or rejects, and that the replacement session's snapshot decides readiness. A progressive snapshot's truncate applies at once; a demand whose snapshot arrived before an external abort settles when its rows apply, and cleanup after the abort rejects it. An independent model checks the status, every demand's settlement and cause, and row visibility after each step: a source that still tries stays `loading`, and only a give-up fails its waits. `main` before #2127 and mutants that fail before the decision, skip the failure on a throw or give-up, or skip `markError` on a client give-up or an external abort each fail it at an assertion. An installed-client grammar in the SDK delivery oracle drives the same model (`electric-retry-decision-model.ts`) through the real Electric client and HTTP: a retried 503, a response without Electric headers, and an exhausted 50-retry budget, in eager, full-log, and progressive modes, with a synchronous or asynchronous retry (18 cells). Skipping `markError` on the client's give-up fails the 12 give-up cells; failing before the decision, or `main` before #2127, fails 15; the 3 survivors give up in the same continuation that decides, so an early failure is not observable there. A mutant that settles a held demand on acceptance instead of visibility fails the held replays. Excluded: stream steps while `onError` decides or after a final failure, which the client cannot produce. The source-release property (`electric.sdk-source-release`) checks that cleanup removes every `visibilitychange` listener that the installed client registered for a sync run's streams: one to three runs in eager, on-demand, and progressive modes, each answering up to three requests with row-only delivery, an up-to-date, an HTTP 409 reset, or a retried 503, then staying open, giving up, aborting the external signal, or holding an asynchronous retry/give-up decision through cleanup and later runs, with restarts through `preload()`. It declares separate cleanup reach for partial delivery, reset before a later up-to-date, and a pending error decision. The minimal partial/reset histories cross all five endings in every sync mode through the same driver. It compares the live listener count with the number of active runs after each step. The recorder tracks ordered callback/capture identities with duplicate-add semantics; all 8,421 add/remove histories of length zero to three over two callbacks and five capture spellings compare its count with native EventTarget dispatch before teardown. Recorder teardown independently removes retained registrations after the comparison; bounded callback-subset enumeration checks actual EventTarget dispatch and preservation of a primary failure. `main` before the fix, and mutants that release only while the stream is unaborted or only without a final initial failure, fail it at cleanup; the generated managed-rotation property (`electric.sdk-rotation-release`) checks the approved Electric deadline before replacement `ShapeStream` construction. It rotates one to three times in one on-demand sync run, so a replacement session is itself retired. Each old HTTP snapshot arrives during held rotation, before replacement snapshots, or after their settlement. It declares reach for all three delivery cuts, initial/replacement session retirement, and demands awaiting replacement source responses. A transparent constructor observer records zero retired listeners immediately before the real SDK constructor; both retained demands stay pending while rotation is held and before any replacement response, then fulfill after their source snapshots apply. Fresh public/current-generation durable rows, late old-response rejection, and final cleanup comparisons remain. Each round also remembers its retired storage target and checks that the late response's absent key reaches neither that target after delivery nor after replacement settlement. The seventh declared state requires this retired-target observation. This constrains the expired session's row; unrelated retained rows remain allowed, and a separate run with a valid claim can still use a retired generation. Assertion inputs copy mutable observations so cleanup cannot change their failure payload. The browser listener is observed in jsdom; React Native's AppState adapter and overlapping rotations are outside this generated grammar. |
+| PowerSync                                    | [tests](https://github.com/TanStack/db/tree/main/packages/powersync-db-collection/tests), `tests/correctness.test.ts` (fixed tests; no oracle owner (tracked in #2264))                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Applied receipt positions crossed with held peers, native SQLite/SDK and cleanup evidence. A metadata-bearing `Collection.update` passes through an observed SDK watcher callback to the public and SQLite rows and an exact queued CRUD patch. Held callback ordering and synthetic zero-field cases remain controlled-only, and remote upload has no receiving fixture here. Run the focused owner with the package's `test:oracles` command. A timeout mutant proves a progress failure, not every value assertion.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| SQLite persistence and native hosts          | [persisted histories](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/persisted-oracle.test.ts), [reset/resume histories](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/sqlite-core-adapter-oracle.test.ts), [setup reopen](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/collection-setup-reopen-oracle.test.ts), [reload class](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/reload-class-oracle.ts), [dual-adapter resume snapshots](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/sqlite-resume-snapshot-oracle.test.ts), [Browser composed-owner histories](https://github.com/TanStack/db/blob/main/packages/browser-db-sqlite-persistence/tests/per-collection-coordinator-oracle.test.ts), [Browser coordinator RPC](https://github.com/TanStack/db/blob/main/packages/browser-db-sqlite-persistence/tests/browser-coordinator-oracle.test.ts) (fixed histories and the source-commit scheduler-order test live in `packages/browser-db-sqlite-persistence/tests/browser-coordinator.test.ts`), [shared-driver fairness](https://github.com/TanStack/db/blob/main/packages/browser-db-sqlite-persistence/tests/shared-driver-fairness-oracle.test.ts), [driver contracts](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/contracts/sqlite-driver-contract.ts), [Node shared-handle scheduling](https://github.com/TanStack/db/blob/main/packages/node-db-sqlite-persistence/tests/node-driver.test.ts), [OP-SQLite shared-handle scheduling](https://github.com/TanStack/db/blob/main/packages/react-native-db-sqlite-persistence/tests/op-sqlite-driver-oracle.test.ts), [browser OPFS lifecycle](https://github.com/TanStack/db/blob/main/packages/browser-db-sqlite-persistence/tests/opfs-page-lifecycle-oracle.test.ts), [worker diagnostics](https://github.com/TanStack/db/blob/main/packages/browser-db-sqlite-persistence/tests/opfs-worker-diagnostics-oracle.test.ts), [request order](https://github.com/TanStack/db/blob/main/packages/browser-db-sqlite-persistence/tests/opfs-request-order-oracle.ts), [Electron IPC and composed owner](https://github.com/TanStack/db/blob/main/packages/electron-db-sqlite-persistence/tests/electron-ipc.test.ts), [113-law manifest](https://github.com/TanStack/db/blob/main/packages/db-collection-e2e/src/fixtures/persisted-conformance-manifest.ts), [persisted sync problems](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/persisted-sync-problem-oracle.test.ts), [persisted reload replacement](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/persisted-reload-replacement-oracle.test.ts) | Core cache/remote rejection/peer/reopen histories, atomic reset/resume lineage, key-set evidence, dual-adapter races, queued coordinator reload/gap notifications during startup, unscheduled startup/reset overlap, and exact driver results. The persisted sync-problem oracle (`packages/db-sqlite-persistence-core/tests/persisted-sync-problem-oracle.test.ts`) owns how the wrapper reports failures of its own remote work and to which sync run: a later successful remote request ends the wrapper's remote failures (maintainer decision: a coarse clear, by any remote request that succeeds, the same one repeated or another; 8 histories failed before it, and a wrapper without the clear fails 7); 35 histories over eight sites (coordinator release, the adapter's own `unloadSubset` throw or reject, scoped refresh ensure and release, rotated reacquisition through a routed or single-process coordinator, and a reload's cleanup release), each crossed with ready or loading and with the current run or a run that `reload()` retired before or after the new run's `markReady()`. A remote failure is a ready Collection's failure reason and never a crash; before the first ready it is only logged; an `unloadSubset` breach surfaces uncaught; a retired run's failures change nothing in the new run and never reject its cleanup. HEAD failed 29 histories; mutants that crash, remove the generation fence, or let a cleanup release reject each fail. Limits: controlled adapter and coordinator doubles; no Browser or Electron follower routing; no coordinator retry queue. The persisted reload-replacement oracle (`packages/db-sqlite-persistence-core/tests/persisted-reload-replacement-oracle.test.ts`) checks over 40 histories that the wrapper forwards `begin({ snapshot })` and `truncate({ markReady })`, that its restore and metadata commits replace nothing and do not complete a reload, and that durable rows equal visible rows after a replacement. HEAD's wrapper failed 15; a dropped snapshot, a non-durable snapshot, dropped truncate options, and a restore marked as a snapshot each fail. Limits: eager Collection only, in-memory adapter. The setup-reopen owner checks that a fresh adapter's first read repairs an interrupted setup, every subset of missing indexes, triggers, and bookkeeping rows, and a schema change to the fresh-install schema with rows kept or reset; complete setup costs at most one driver call over a cached read. It excludes cache-generation claims and concurrent adapters; the held-registration resume cases cover a collected generation at the setup DDL and at the registry read. The reload class owner keeps the reload law, model, histories, driver loop, and comparison in one module, with four production drivers: the Node Browser driver (real Browser persistence and coordinator, one connection per tab), the Node Electron driver (real renderers and main handler with an in-process `ipcMain` double), the real Chromium OPFS page, and a real Electron app (renderer over real IPC to a main process running the Node persistence over `node:sqlite`). Histories cover 1 to 4 eager or managed Collections with any subset of missing derived setup facts, a schema change, a database missing a migrated column or index, lock grants 1 to 5 tasks after the request, statement latency where the host controls it, a local write during another startup read (issued before or after its grant), a write held in flight at another Collection's grant, a follower write, a write from a third tab, takeover (also while a follower read is held after an earlier follower or third-tab write, and while a follower that knows the departed leader's route has a source commit queued behind a held subset read, which it flushes after the grant or which the departed leader received and never answered), restart, and a tab closed while its terms wait. It checks skipped and repaired Collection and database setup, that no term runs ahead of work queued on its tab at its grant unless a leader need is live in that election (a need that an earlier election served exempts none), that needs elect and settle, that a takeover's queued source commit settles within one RPC timeout (one timeout and a retry when the departed leader received it), and an exact per-reload budget: one registry read per adapter, one row scan per tab, two startup snapshots per eager Collection (metadata before the source starts, rows at the baseline hydrate, both required by the Electric resume laws), no rescan after a commit the tab already knows, and no database setup statement when it is complete. The implementation on origin/main fails every fixed history: the original 24 on all four drivers, and the 5 that cover per-election needs on the Node Browser driver. Production on this branch passes all 29 on all four drivers. The Node drivers reject 14 production mutants by assertion, including a lasting need latch, an earlier served need from this tab or another, a need still waiting at the grant that is ignored, and a grant that keeps the departed leader's route. The per-election cells in `browser-coordinator.test.ts` (fixed tests; no oracle owner (tracked in #2264)) also reject those latches and a delayed heartbeat from the departed leader that restores its route during an election. Real Chromium rejects the never-waiting barrier across its histories; the real Electron app rejects it in 10 of the 29 fixed histories; in the others, real IPC finishes the startup reads before any grant. Hold seams patch the adapter in the process that runs it. Not owned here: a barrier that skips queued but not yet running regular work, which driver transaction order and the writer lock hide in reload histories; the shared logical scheduling oracle owns it. The real Electron app uses `node:sqlite` because Electron's ABI cannot load better-sqlite3; a native better-sqlite3 build for Electron is not run. The shared core-adapter contract checks custom local comparator dispatch for ascending, descending, and comparator-equal public-key ordering at `loadSubset` completion. Host packages register this contract, but the local sqlite3 CLI run does not prove native host execution. Browser composes public source commits with per-collection elected-owner routing and covers the complete committed-transaction wire partition through deterministic Node transport seams. Remote-subset histories distinguish logical demand, physical acquisitions, exact acquisition leases, and released replay tombstones. Electron composes source commits with a per-collection renderer owner, IPC adapter, real SQLite, and reopen checks. The shared-driver fairness owner checks K=1 complete-logical-hydrate scheduling with identical fixed, random, and seed-plus-path campaigns. It records public rows, raw dequeue reach, and a persist-first FIFO mutant control. Its Chromium OPFS fixture refines the provider boundary but does not establish a browser matrix, elapsed-time latency, unbounded eventuality, or multi-process coordination. Same-handle Node and OP-SQLite tests cover transaction admission. Controlled OPFS page/worker histories cover ownership and diagnostic-cause retention. The reset/resume owners use sqlite3 CLI and in-memory node:sqlite seams; they do not prove multi-process WAL, mobile/Tauri, or other native-device execution. Distinct database handles rely on SQLite lock admission rather than one in-process queue. React Native hosts without async-context propagation must use the transaction driver supplied to the callback for nested work. Fake workers and synthetic page events do not prove native handle release or real bfcache admission. The Browser composed seams are not real multi-context/OPFS-worker execution; the Electron harness is not an actual Electron process unless its explicit runtime-bridge mode runs. An ownerless elected node suppresses core routing, while a follower may route demand to the elected owner. The follower generation-notice and rotated-reacquisition grammars state the rotation law: a rotated follower holds the new generation's commit notices until the owner has reacquired every active demand, then ends scoped recovery and applies them. Production does not yet end that recovery, so their cells that require it are fixed as failing under the known limit [#2139](https://github.com/TanStack/db/issues/2139), as `it.fails` witnesses in the ordinary file [`persisted-known-defects.test.ts`](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/persisted-known-defects.test.ts) through the oracle's own drivers and models; the random generation-notice campaign is omitted until the fix, because some of its histories pass today. Cells that still pass cover failed reacquisitions (scoped recovery stays and the failure is reported), a superseding rotation as leader, and a scoped recovery without rotation, with or without an active demand (untrusted durable rows stay hidden). Other cells cover a follower whose claim expires while its ensure is in flight and an owner reset (the follower requests its demand again). The follower remote-demand grammar checks that a follower's load, and a live query over its demand, settle only after the owner's broadcast applies here, for a broadcast that applies at once, one queued behind another subset's hydration, and one while the cache claim is expired; the claim-rotation placement is fixed under #2139. A failed apply rejects the load, errors the query, and fails the source. A renewal that fails transiently at the reply rejects the load but keeps and retries the demand, without releasing the owner's acquisition; a rotation during the reply wait is tracked under #2139. The flush-side expiry check and arrival-order queueing have no killing witness yet. Removing the follower's wait on either ensure path, its terminal check, or the queued flush's terminal marking each fails it. The Electron IPC readiness oracle checks a fresh or reopened renderer, a successful or failed IPC hydration, and an upstream load that succeeds, fails, or is released during hydration, against a model of the three readiness checkpoints; a renderer that replies before the main-process read or treats an IPC failure as empty fails it. The owner is a controlled coordinator double, not two real coordinators; host coordinators retry only classified transport or admission failures while demand remains retained. The manifest excludes progressive and move suites; registration and shim runs are not device execution. The per-collection coordinator oracle's real-tab grammar runs a follower and an owner tab with real Browser coordinators over Node's BroadcastChannel and Web Locks and one real SQLite file: 16 histories over the owner's source (custom or Query Collection), the broadcast's placement, the follower's apply outcome, and the consumer, plus a rotation cell. Main fails all 16 histories; an owner tab for a rotated follower generation is not reachable there. The Electron IPC readiness oracle adds a follower and an owner renderer with Electron coordinators: 4 histories over the apply outcome and the consumer, in process and through a real Electron main process; main fails all 4. |
+| SQLite expression-index planning             | [Node expression-index oracle](https://github.com/TanStack/db/blob/main/packages/node-db-sqlite-persistence/tests/expression-index-oracle.test.ts)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | RFC #1659 invariant 8 owns identical persisted-index and runtime-expression shapes. Independent expected keys are checked against direct captured SQL, adapter results, and named-index plans. Generated BigInts use SQLite's signed range; one fixed case checks legacy oversized-value reads. Other limits: bounded unqualified JSON paths/scalars, Node BetterSQLite, and no null, arbitrary raw SQL, or native-host planning. Run the package's `test:oracles` campaign.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Offline execution                            | [scheduler](https://github.com/TanStack/db/blob/main/packages/offline-transactions/tests/KeyScheduler-oracle.property.test.ts), [leadership](https://github.com/TanStack/db/blob/main/packages/offline-transactions/tests/leadership-replay-oracle.property.test.ts), [settlement](https://github.com/TanStack/db/blob/main/packages/offline-transactions/tests/transaction-settlement-oracle.property.test.ts), [serialization](https://github.com/TanStack/db/blob/main/packages/offline-transactions/tests/transaction-serializer-oracle.property.test.ts), [web connectivity replay](https://github.com/TanStack/db/blob/main/packages/offline-transactions/tests/connectivity-replay-oracle.test.ts), [review record](oracle-reviews/pr-1879-visible-replay.md)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Declarative FIFO eligibility, per-transaction outcomes, durable state and typed wire trees. The web connectivity owner checks a persisted write under a false browser online hint, then visible replay by event or explicit retry, at provider-call, outbox, and caller-settlement cuts. It uses controlled browser globals and fake storage; it does not prove actual browser network detection, genuine offline retry timing, multi-tab leadership transfer, or React Native behavior. Issued work may finish after ownership loss, but new work must not start. Exactly-once network execution is not promised.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Frameworks                                   | [React conformance](https://github.com/TanStack/db/blob/main/packages/react-db/tests/conformance.test.tsx), [React pagination](https://github.com/TanStack/db/blob/main/packages/react-db/tests/infinite-query-conformance.test.tsx), [shared framework contracts](https://github.com/TanStack/db/tree/main/packages/db/tests/conformance), [Vue synchronous publication](https://github.com/TanStack/db/blob/main/packages/vue-db/tests/useLiveQuery-publication-oracle.test.ts), [Preact conformance](https://github.com/TanStack/db/blob/main/packages/preact-db/tests/conformance.test.ts), [Preact binding witnesses](https://github.com/TanStack/db/blob/main/packages/preact-db/tests/useLiveQuery.test.ts)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Exact exposed rows/pages and each framework's own lifecycle cuts. Vue's synchronous watcher checks insert, update, and nonterminal delete through supplied Collection and identity query inputs; it does not cover an empty final result, multiple changes in one transaction, or query recompilation. A React witness does not prove Preact/Vue/Solid/Angular/Svelte scheduling. Preserve their receiving registrations. The Preact driver observes each result at commit through a layout-effect probe under an error boundary, because Preact runs passive effects after paint and `act` drains only those it scheduled; it has no Suspense, server-snapshot, or DbClient witness. Its binding witnesses check that a write between render and subscription publishes and that an equal `queryKey` or structurally equal query keeps its live-query Collection. Subscribing in a passive effect instead of a layout effect survives both, as allowed scheduling freedom. The query-identity laws (1.0, maintainer decisions 2026-10-22 and 2026-10-23) run through every live-query driver and the React, Preact, Vue, and Svelte infinite drivers, branching on each driver's public `comparesQueryIdentity` policy. In a binding that compares identity (React and Preact), a query without a nonempty `queryKey` whose IR has no stable hash throws `UnhashableQueryIRError` at mount and at recompilation; an empty key counts as none, and a nonempty key runs the query. React no longer accepts dependency arrays. Such a binding claims each source Collection ID it compiled, so A(x) -> C(y) -> A(x) is legal while a later B(x) throws `SourceCollectionIdReuseError`. A pairwise model judges 32 enumerated histories over A(x), B(x), C(y), and a disabled step, with declared reach for a swap after an intervening query, a swap after a disabled step, and a revisit after an intervening query. Reach labels name the steps between the claim and its test, so a direct swap does not count; removing the C(y) step fails reach. Claims that keep only the latest query, or reset at a disabled step, fail it. React retains two shared-suite registrations, but both now call the same derived-identity API; the registration still named `react (dependency list)` does not establish a second production path. The earlier five failures from skipping a dependency-list check at first compile were evidence for the removed API. A nonempty `queryKey` skips the claim: React and Preact witnesses swap a same-ID source under a changed key, and a key reader that ignores keys fails both. One query over two same-ID objects uses overlapping but different rows; an engine mutant that resolves each source through the Collection-ID map, so the last object serves both join sides, fails the live and infinite scenarios. A Svelte hydration witness checks that a `DbClient`-backed query with a dependency list hydrates `queryKey: []` exactly as it hydrates an omitted key. The infinite suite runs the same pairwise grammar over A(x), B(x), and C(y), 18 histories with declared reach for a swap and a revisit after an intervening query; it has no disabled or page-shape step, because one infinite handle changes either its query or its page shape. A new binding starts unclaimed. The former React dependency-list/`DbClient` witness is historical; it does not establish current reuse or hydration behavior. The shared conformance rejection scenarios currently check that, after a rejected rerender, two reads each throw or hold no rows. Reactive drivers accept an unhashable query, as described below. React unmounts a tree whose render throws. Preact keeps such a component mounted, so its driver mounts the hook under an error boundary, which unmounts it; a Preact component with no boundary keeps its last committed rows and is not witnessed here. It guards a future driver whose binding stays mounted; the `DbClient`-backed Svelte binding, which stays mounted, is checked field by field in fixed [descriptor release tests](https://github.com/TanStack/db/blob/main/packages/svelte-db/tests/descriptor-query-release.svelte.test.ts) (no oracle owner; tracked in #2264). A reactive binding (Vue, Solid, Angular, Svelte without a `DbClient`) runs the same histories and must publish the current input's rows: the unhashable query runs and recompiles when a captured value changes, and B(x) shows B's rows, never A's. One query over two same-ID objects is likewise rejected by a comparing binding and read through an inner join by a reactive one. The same mount-and-recompile split is not yet generated for `DbClient`-backed Svelte or React hooks beyond the receiving witnesses below. The [React source ID reuse oracle](https://github.com/TanStack/db/blob/main/packages/react-db/tests/source-id-reuse-oracle.test.tsx) owns the release law for `DbClient` descriptors: a rejected query releases every sync start it deferred. React exercises applicable causes (source-ID collision, unhashable IR, a descriptor factory that throws, a query rejected during compilation, a single-result infinite query, and a render abandoned by a sibling throw or suspension) through live, infinite, and Suspense hooks with derived identity or changed explicit `queryKey`, plus ordinary-hook configurations that disable reclamation, at initial mounts or rerenders and through four readers. Explicit keys bypass source-ID and derived-IR rejection; single-result rejection applies only to infinite hooks, and abandoned-after-hook histories exclude Suspense because its preload already starts the sources. Svelte crosses collision, unhashable, factory, compile, and abandoned-setup causes with eager and lazy sources and three readers, and its collision history reads every public result field separately after the rejection; dropping the guard from one getter, such as `isLoadingError`, fails all six collision cells. The earlier dependency-list Suspense cache-claim failures are historical. Current ordinary [source-ID tests](https://github.com/TanStack/db/blob/main/packages/react-db/tests/source-id-reuse.test.tsx) check separate client-scoped Suspense hooks and an initial suspended retry with different same-ID sources; they use the current derived-identity API. These fixed histories are supplemental tests, not a dimension of the claim grammar: that grammar's disabled step has no Suspense form, because `useLiveSuspenseQuery` rejects a disabled query. React ordinary/infinite hooks and Svelte's compiled query release at their render boundaries. The current React Suspense rejection histories fail within its shared ordinary-hook preparation; removing only the outer Suspense wrapper's catch is an unreached mutant, not a demonstrated kill. The former dependency-array SSR history was removed because its API is absent from the RC; it had executed no cells in the preceding grammar. Routing Svelte's getters around the compiled query fails its collision cells; `preload()` overrides a deferral, so those cells pass without the release by design. Declared reach: each enumerated release history asserts that the rejected query ran the shared descriptor's factory once before the reader, and a history that binds the failing descriptor first fails that check. A render that never commits (React: a sibling throws after the hook returns, or the render suspends; Svelte: setup throws after the hook returns) releases its deferral when garbage collection reclaims the live query it built (maintainer decision 2026-10-23), or after the unsubscribed GC floor when the hook's config disables that reclaim (`gcTime` 0 or `Infinity`, or `startSync: false`); both release grammars add these causes, React adds the three config paths and Svelte a `gcTime: 0` setup, and waiting only for the reclaim fails those cells; removing the reclaim release fails exactly them, and releasing at the end of render instead fails the descriptor binding owner's no-work-before-commit law. Known limit, owner the maintainer: the reclaim follows the 50 ms unsubscribed GC floor, so a render whose commit React holds past that floor releases its deferral, and its source may start, before it commits; that render then subscribes to a cleaned-up live query, which restarts. No history holds a commit past the floor, which needs a controlled React scheduler or fake timers; this joins the existing held-commit open cell in the infinite-query publication row. A keyed step records no claim and checks none (maintainer decision 2026-10-23): for a comparing binding the claim grammar adds keyed steps AK and BK over the same-ID objects, 108 histories with declared reach for a claim that crosses a keyed step and a keyed step after a claim; a keyed step that claims, or that resets earlier claims, fails it for the current React derived-identity path and for Preact. Each controllable driver records a publication log (`publication-log.ts`) at the end of each synchronous turn, plus the value on screen at the first paint after each `setParam`, once the framework has flushed and before any later task (maintainer decision 2026-10-23). After a same-ID swap, a reactive binding's every logged value holds only the new source's rows or none: a binding that keeps the old rows published until a later task fails it in Vue and Svelte. A value replaced within one synchronous turn is not logged, because the browser never paints it; Solid and Svelte publish the previous query's rows once inside the swap's own turn, for any input change, and pass. Accepted design (maintainer decision 2026-10-23): React claims source IDs during render, so a concurrent render that is abandoned before commit keeps its claim, as the React oracle states for a render that suspends, because that render's live query may still own the source until cleanup. Same-ID source objects stay legal; the claim, not `createCollection`, rejects a swap. Trace: committed C(y); a transition render reads B(x) and is interrupted; an urgent render reads A(x) and throws `SourceCollectionIdReuseError`. The abandoned-transition history has no witness. Adapter-specific `queryKey` change semantics stay with each adapter's own tests; React's infinite hook also has a focused witness that a `queryKey` array changed in place recompiles, because only React hands the caller's array to the shared window binding. The shared lifecycle histories distinguish adapter-created projections from caller-owned retention: omitted and explicitly `undefined` `gcTime` use the 1 ms adapter policy; `gcTime: 0`, a positive 100 ms retention, and supplied Collections keep caller authority. They observe retirement after unmount, replacement, disabling, and positive expiry, plus survival before that expiry. The shared suite also checks initial-query readiness over a lagging on-demand source, for a list and a `findOne` query and for the infinite query (React, Preact, Vue, and Svelte): not ready before the subset settles, ready at settlement while the source is still `loading`, and still ready after the source becomes ready. Solid's Suspense over that source has its own witness. A Solid Suspense witness also checks that a source's `reportError()` and `fail()` after readiness keep the boundary's rows shown and the query `ready`; a hook whose status follows the health tree fails it. A resource that suspends again on a tree change is not observable at that cut, because its refetch over a ready query settles before a fallback renders. A separate Solid two-resource Suspense witness holds one ready projection past the 50 ms unsubscribed floor while its sibling remains pending, then checks both commit and boundary abandonment release the temporary preload owner and preserve ordinary 1 ms teardown. |
+| Backend Collection E2E | [shared provider suites](https://github.com/TanStack/db/tree/main/packages/db-collection-e2e/src/suites); [Electric registration](https://github.com/TanStack/db/blob/main/packages/electric-db-collection/e2e/electric.e2e.test.ts); [Query registration](https://github.com/TanStack/db/blob/main/packages/query-db-collection/e2e/query.e2e.test.ts); [TrailBase registration](https://github.com/TanStack/db/blob/main/packages/trailbase-db-collection/e2e/trailbase.e2e.test.ts); [Supabase registration](https://github.com/TanStack/db/blob/main/packages/supabase-db-collection/e2e/supabase.e2e.test.ts) | Electric, Query, TrailBase, and Supabase register reusable predicate, pagination, join, and live-update checks at their provider boundaries; Electric also registers the move suite. Supabase runs against a local Supabase stack (PostgREST and Realtime) and skips `should maintain query state during data changes`: local Realtime adds about 500 ms per change, so the case outlives the five-second cleanup of a live query without subscribers. These are receiving paths for core query and Collection laws, not framework render cuts. Witness files (maintainer decision, 2026-11-11: witnesses for runtimes that are not Vitest on Node): `predicates-witness.suite.ts`, `pagination-witness.suite.ts`, `joins-witness.suite.ts`, and `live-updates-witness.suite.ts` keep their 84 plain tests and their existing checks and models (`withPredicateRows`, `createWindowOracle`, `createJoinOracle`, `expectNotificationHistory`) without `oracleProperty`, because `persisted-collection-conformance-contract.ts` also bundles them into the Capacitor and Tauri WebView apps, and the framework's main entry, which `oracleProperty` needs, is Node-only (`node:async_hooks`, `node:fs`, `node:util`). Their native runs check the exact 113 test names in `persisted-conformance-manifest.ts`. `eslint.config.js` applies every oracle rule to them except `oracle/no-unit-test`. Owner: this row. The move suite, which only `electric.e2e.test.ts` runs on Node, registers `collection-e2e.moves.{eager,on-demand,progressive}` through `oracleProperty`. Shared e2e suites follow-up: the suites and `notification-laws-oracle.ts` declare no `owns` (they have no production code in `db-collection-e2e`), and no consumer (`electric.e2e.test.ts`, `query.e2e.test.ts`, `trailbase.e2e.test.ts`, `persisted-collection-conformance-contract.ts`) declares one either, so the gap report counts none of their kills. Owner: this row. Needed: `owns` in each consumer for the adapter entries it judges, which the gap report can run only once a consumer is an oracle-named file under the package's Vitest config; the consumers run under separate e2e configs or host runtimes, not under it. |
+| Supabase `experimental_queryOnce` server aggregates | [shared oracle](https://github.com/TanStack/db/blob/main/packages/supabase-db-collection/tests/query-once-aggregate-oracle.ts); [local-stack receiver](https://github.com/TanStack/db/blob/main/packages/supabase-db-collection/e2e/query-once-aggregate-oracle.e2e.test.ts); [controlled Node receiver](https://github.com/TanStack/db/blob/main/packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts) | Differential law (IFCS-154): `experimental_queryOnce` resolves to what TanStack DB's `queryOnce` resolves to over an eager Collection of the same table. Generated histories against a local Supabase stack with PostgREST aggregates enabled vary the rows (nulls, an empty table, text, a timestamptz and two numbers stored as text read with `parse`), `count`/`sum`/`avg`/`min`/`max`, pushable and unpushable filters, a filter-only subquery source, `limit`/`offset`, and `findOne`. The fixed-seed and random campaigns use `oracleProperty` constructions for each declared server and client state, including empty matches, null inputs, `findOne`, filtered subqueries, converted columns, paging, and unpushable filters. The driver measures the chosen route from actual requests. The comparison projects each row to the select's aliases and drops the virtual fields `$key`, `$origin`, `$hasPendingWrites`, and `$collectionId` (maintainer decision, Ivan Vasilov, 2026-11-11): they describe the temporary live-query Collection that `queryOnce` creates, which the server path does not create. Route law (docs `#server-aggregates`): the model predicts the server route from the query alone (count/sum/avg of plain columns, pushable filters that read no parsed column, no paging) and the driver counts the aggregate requests the installed client sent; a server-eligible query must send exactly one aggregate request and nothing else, and every other query none. The controlled Node receiver (`supabase.query-once-aggregate.controlled`, seed 20261022) evaluates filters with SQL three-valued logic, typed comparison, and SQL aggregates over the seeded rows, and answers anything else with a PostgREST error. It reaches all ten declared states five times per constructed campaign. RED on unchanged production: `count(id)` with `eq(amount, 1.5)` over a stored `1.50` took the server route and returned `[]` where TanStack DB's parsed comparison counts one row; `serverAggregateOf` now keeps a filter that reads a parsed column in TanStack DB, as the Collection's own loads already do. Mutants killed by the controlled receiver: an all-null `sum` left `null`; an empty match publishing the SQL aggregate row; `min`/`max` admitted to the server route; the original pushed parsed-column filter; and a lost Supabase marker, which sends every query through the client and fails the route law in 24 units (the `db.ts` marker mutants `M1`, `M43`, `M44` were previously flagged with no public failure). Limits: `min`/`max` are generated only over columns that hold no text, because TanStack DB's own result there depends on row order (see the reusable-law backlog); values are small integers and decimals that doubles represent exactly; one local stack and one table; no grouped, joined, or computed queries. |
+| Supabase filtered ordered window | `packages/supabase-db-collection/tests/ordered-window-oracle.ts`; local-stack receiver `packages/supabase-db-collection/e2e/query-once-aggregate-oracle.e2e.test.ts`; controlled Node receiver `packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts` | The on-demand `queryOnce` path is compared with the ordered prefix of independently chosen matching rows. Histories cover a converted predicate, a residual expression, converted numeric ordering with an ID tiebreaker, intersecting memberships within and beyond the request URL budget, a lexical text range, and native bounded filters. A live window controller checks first and expanded windows ordered by a parsed column or a native score with a boundary tie group. The native tied continuation records the keyset request and checks the complete ordered window. An isolated adapter cursor compares all boundary and later rows against the same model without a prior boundary probe. These native reads page past the PostgREST response cap. The comparison rejects omitted or duplicated tie rows and a missing live keyset continuation. Each constructed tied state reached five histories per campaign. With seed 2413, the original implementation failed the four constructed unsafe-pushdown cases. An oversized intersection then failed on the split path after the single-request repair. The repaired receiver passes all cases. The ordered-window comparison rejects an unsafe limit and a restored membership union. The local en-US PostgreSQL stack dropped rows matching a lexical text predicate in four campaign units before Collection reads deferred text ranges to TanStack DB. The repaired run passed 35 checks, with five lexical text histories reached by each constructed campaign. Restoring text-range pushdown failed at the settled window. A direct parsed cursor over text values 09, 9.00, and 10 and above requires the parsed tie group and enough following rows for local ordering, and permits extra rows. The zero-limit request returns no rows and sends no provider request. Each of these two constructed states reached five histories per campaign. The comparison rejects raw-text cursor pushdown, retaining the positive provider limit, and losing the zero limit. Descending native and parsed cursors cover the boundary ties and the following lower values. A mixed-order history sorts by native score descending and parsed amount ascending. It compares both live windows and the rows owed by an isolated leading-score cursor. These three constructed states each reached five histories per campaign. Mutants that reverse the descending continuation, push a descending cursor over raw text, or inspect only the leading order term fail the cursor comparisons. Limits include externally supplied composite cursor expressions, backend text ordering under a mismatched collation, and concurrent writes during pagination. |
 | Window-controller overlap | [shared infinite-query conformance](https://github.com/TanStack/db/blob/main/packages/db/tests/conformance/infinite-suite.ts), [React driver](https://github.com/TanStack/db/blob/main/packages/react-db/tests/infinite-query-conformance.test.tsx), [Vue driver](https://github.com/TanStack/db/blob/main/packages/vue-db/tests/infinite-query-conformance.test.ts), [Svelte driver](https://github.com/TanStack/db/blob/main/packages/svelte-db/tests/infinite-query-conformance.svelte.test.ts), [Preact driver](https://github.com/TanStack/db/blob/main/packages/preact-db/tests/infinite-query-conformance.test.ts), [review record](oracle-reviews/dec-03-window-overlap.md) | Four or five ordered source rows, two window-settlement orders, and public snapshots after each settlement, a subscribed observer update, a detached controller read, and explicit recovery. Insertion and removal of the fifth row distinguish both continuation directions while an earlier error remains visible. The detached read follows a source change with no controller subscriber; its preloaded Collection retains the five-row window. The exact overlap uses the exported DB controller in each package realm. Framework hooks expose no controller preload, so this cell does not establish a hook scheduling path; direct hook paging remains in the adjacent shared scenarios. An unsubscribed controller has no notification claim. |
 | Infinite-query publication | [shared publication laws](https://github.com/TanStack/db/blob/main/packages/db/tests/conformance/infinite-suite-laws-oracle.ts), [React render cuts](https://github.com/TanStack/db/blob/main/packages/react-db/tests/infinite-query-render-cuts-oracle.test.tsx), [Svelte hook tests](https://github.com/TanStack/db/blob/main/packages/svelte-db/tests/useLiveInfiniteQuery.svelte.test.ts), [review record](oracle-reviews/2026-10-05-infinite-first-paint.md) | Each driver records every value its framework published: React layout commits, Vue pre-flushes, and the Svelte construction value plus pre-effect runs. The shared suite checks that a synchronous source shows its ready first page on the first value, for a query callback and for a supplied collection that has not started, that every ready value in a fixed-source, fixed-query scenario equals the source prefix for its own page count, including an equal dependency replacement that keeps page depth, and that a mount requests an on-demand first window once, for a query callback and for a supplied collection whose finite window is wider than or equal to the one the hook needs, judged by the rows the on-demand source holds after mount. Under deferred acquisition, an on-demand first value is either the ready first page or a value with no rows, by framework: React and Svelte publish before the hook subscribes, Vue after. `preloaded-collection-first-paint` checks the documented route-loader pattern: a limited live query preloaded before mount shows its ready first page on the first value in every framework and asks the source for nothing more; a preload that does not count as demand never settles there. Pre-commit work has no shared form, because Vue setup is its commit. The React driver owns renders that never commit, StrictMode double renders (one first-window request on React 19), retries after GC, a mounted replacement whose startup error must reach the error boundary, and a collection kept from an abandoned render that enters terminal error before its query is selected again, each as under `useLiveQuery`. The React source ID reuse oracle drives the infinite hook too. Svelte owns construction and superseded recomputes before the subscribing effect. In both, the hook acquires an on-demand source as often as `useLiveQuery` does under the same history, for either input form, direct or behind a live-query Collection. On-demand requests from renders that never commit are now owned by the live-query deferred acquisition oracle; the React render-cut oracle checks that an abandoned render makes no acquisition. Open cells, owned here: React 18 StrictMode, where neither hook keeps refs across the double render; a React commit held after the 50 ms unsubscribed GC floor, where a controlled-premise controller witness shows no non-ready value but no React scheduling witness exists; ready values in scenarios that write the source or replace the query, which need a per-step source model; a join of eager and on-demand sources, which needs a zero-acquisition check before commit; a supplied collection with no `.limit`, which sends one unbounded request on `main` too, because the controller cannot narrow it before the source request; and Svelte `state_unsafe_mutation` when a start inside `$derived.by` synchronously writes rows a peer is waiting for, shared with Svelte's `useLiveQuery`, which a two-component probe reproduces and the deferred-acquisition follow-up removes. |
 | Structural values and ordered primitives | [hash values](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/hash-oracle.property.test.ts), [hash identity](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/hash-identity-oracle.property.test.ts), [MultiSet consolidation](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/multiset-consolidate-oracle.property.test.ts), [hash graphs](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/hash-graph-oracle.property.test.ts), [mixed hash graphs](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/hash-mixed-graph-oracle.property.test.ts), [hash retry](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/hash-failure-retry-oracle.property.test.ts), [murmur stream](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/murmur-stream-oracle.property.test.ts), [comparison](https://github.com/TanStack/db/blob/main/packages/db/tests/comparison-oracle.property.test.ts), [deep equality](https://github.com/TanStack/db/blob/main/packages/db/tests/utils-oracle.property.test.ts), [cursor](https://github.com/TanStack/db/blob/main/packages/db/tests/cursor-oracle.property.test.ts), [indexes](https://github.com/TanStack/db/blob/main/packages/db/tests/index-update-oracle.property.test.ts), [BTree Map](https://github.com/TanStack/db/blob/main/packages/db/tests/btree-map-oracle.test.ts), [query identity](https://github.com/TanStack/db/blob/main/packages/db/tests/query/identity-output-shape-oracle.test.ts), [LIKE semantics](https://github.com/TanStack/db/blob/main/packages/db/tests/query/compiler/evaluators-oracle.test.ts) | Independent flat values, graph topology, algebraic laws, structural object keys in code-unit order (the flat-value, identity and consolidation grammars include keys that tie under locale collation), murmur byte framing against a byte-at-a-time reference (block mixing, the finalizer and symbol framing have no owner there), Map/group/sort recomputation, expression denotation, custom comparator dispatch/reference identity/index compatibility, LIKE wildcard refinement, compiled output bags, declared value-pair agreement between D2 equality keys and IR equality operands, and Collection collation with exact public scan/index order and one-index reuse across repeated reads. The auto-index cells cross BasicIndex and BTreeIndex; scan cells omit indexes. Both paths cover lexical and numeric `en-US` locale defaults plus an explicit ordinary locale override of a numeric default. An unindexed six-row work cell bounds Collection collation resolution to at most two reads per ordered scan: one index-path check and one scan clause. Other locales and ordered histories are outside this owner. The identity pair grammar covers primitives, signed zero, NaN/invalid Date, valid Date/timestamp, binary/Buffer, Temporal, nested references, symbols, and functions; fixed and sampled pairs do not prove every JavaScript value or hash collision freedom. Every `hash` and `equalHashValues` call on an acyclic pair must return (`completion`: a throw is observed as its text), objects carry up to two enumerable symbol keys inserted in either order, and the identity properties declare a work bound of 1.01 (law `work bound`, maintainer decision 2026-11-12), so dropping the array-length check before an array's elements are read fails under the gap report. `ivm.hash-identity-shared` (state `shared-subtree-revisited`, constructed and generated) compares a row shared under one parent with two distinct parents that reference two shared copies of it, so the comparison meets the same pair of objects again and only the memo of compared pairs saves expanding the row: a memo that forgets a pair, or replaces a left value's set of compared peers, does more work and fails the bound. Two values of different identities must have different 32-bit digests under the native module (`digests apart`: the work law behind buckets, with one chance in 2^32 per unequal pair of noise in the random campaign and none in the fixed one), a 128-byte binary witness holds the content-hash threshold, `ivm.hash-caps` hashes a value at the structural depth cap (768 levels) and the structural work cap (1,000,000 units) and requires the RangeError one step past each, and `ivm.hash-dense-array-sorts` counts `Array.prototype.sort` calls on two or more keys while a dense array hashes and requires none (sorting is native, so the site count of `work bound` cannot see it). The cyclic property lives in its own file (hash-identity-cycles-oracle.property.test.ts, driver support in hash-identity-values.ts): a test file that hangs records no verdict, so a design that drops the memo of compared pairs hangs that file alone and fails `work bound` on the shared-subtree history. `ivm.hash-identity-hidden` gives both sides of a flat pair a non-enumerable own property named `undefined` with different values: a compare loop that never pops a frame reads that property after the last key and returns a wrong answer (`equality`, identity rule 9) instead of hanging; its work bound of 1 also rejects the extra `Array.isArray` site of a reordered length check. `ivm.hash-reference-leaves` hashes a fresh function, registered handle, File, and 200-byte binary twice and against every integer below 4,096 (`reference hash stable`, `reference leaves hash apart from integers`): a reference hash without its random constant is the counter id, byte-identical to that number. The identity grammar realizes some NaN leaves with non-canonical payload bits, so a hash that skips NaN normalization tells equal NaNs apart (`hash consequence`), and `ivm.hash-caps` adds a `width` history of 2,000 sibling objects, so an active set that keeps finished objects trips the depth cap. The `KEY` separator and the `NULL` marker of the hash stream were once judged equivalent and removed together; an independent review found the collisions that refute it (`{a: null, b: null}` hashed like `{a: 'b'}`, and `{a: 0, b: 0}` like one key that swallows the next: keys and string values are framed alike). `KEY` stays, held by fixed witnesses of both pairs under `digests apart`. With `KEY` delimiting every key, `null` contributes nothing to the stream and no pair can tell, so the `NULL` marker is gone; dropping `UNDEFINED` as well would hash `null` and `undefined` alike, which the `null differs from undefined` witness rejects. Ref proxies are expressions rather than literal values in this grammar. The utility owner additionally generates widths 6–12 of ambiguous object-valued Sets. An independent count/capacity model judges equal reordered bags, late unmatched prototypes, multiplicity deficits, and a generic plain/class bridge that needs reassignment. Row comparison requires exact shape/value counts; generic equality permits keyed class/plain/null bridges. General and row comparison paths run in both directions, with acyclic members or links back to the Set. Separate cubic scalar-field-read and scoped native Map/Set-operation ceilings reject repeated-comparison and cached-candidate factorial searches without a timing assertion. Empty and singleton neighbors use the same model. Thirteen declared states each reach 200 histories. A paired-input lane adds widths 1,024–3,072, distinct/interchangeable members, and root-linked cycles. Its eight states each reach 20 histories; linear scalar-read and native-operation ceilings protect this equal corresponding-member family. Arbitrary unordered inputs retain the polynomial fallback; arbitrary graph topology and nested-value cost remain outside these bounded work laws. The deep-equality owner also checks that `deepEquals` ignores Map and Set insertion order, RegExp `lastIndex`, array holes, and typed-array class, the rules draft equality keeps. It also checks that `sameRowValue` preserves record prototypes (maintainer decision 2026-11-03), while exported `deepEquals` retains its established keyed-class/plain/null/cross-realm bridge, that a class instance without enumerable keys equals only itself, that URLs compare by `href`, and that typed-array elements compare like numbers. The hash-values owner checks equal-hash consequences for independently constructed flat values. Distinct type identities are checked by the hash-identity owner through `equalHashValues`, including forced digest collisions; distinct 32-bit digests are not promised. The hash-identity owner checks `hash` and `equalHashValues` against one spec-level identity model: primitives with signed zero, NaN, and bigint; reference leaves (functions, registered handles, `File`, binary over 128 bytes); Date, binary, Temporal, and RegExp headers; array length and holes; Map and Set insertion order; and object keys in any order, for acyclic values and for cycles through arrays, Map values, Sets, and plain objects. Map/Set order sensitivity is pinned current behavior, not a promise. Arrays from another realm, RegExps with a `NaN` `lastIndex`, getters, proxies, other cycle carriers, and pairs that differ only in a back-edge target are outside its grammar; fixed cases keep equality's cross-realm length check and strict RegExp field comparison. `hash-work.test.ts` fixes how visited values and array/RegExp headers count toward the structural work cap, and that equality copies a shared Map's entries once per distinct pair ([code-weight hash dispatch review](oracle-reviews/code-weight-hash-dispatch.md)). Custom string indexes do not optimize ordinary ranges, and custom cursors remain unsupported. The LIKE owner covers boolean string matching and bounded work, not nullish three-valued logic or a general Unicode collation contract. Unsupported composite cursors reject. The MultiSet consolidation owner checks keyed, single-type, and structural identity, signed zero and NaN in keyed and single-number data, the retained first record, zero-sum removal, and input record contents. It does not assert output order. Its keyed grammar includes cross-type key and value collisions, non-finite numeric keys, the `\|` delimiter, symbol and function identity, and a direct-object/object-tuple delimiter control from #1948. Eight named collision witnesses and both generated campaigns are RED on `c879ba6d` and GREEN with the repair ([#1948 review record](oracle-reviews/issue-1948-keyed-consolidation.md)); the [code-weight consolidation review](oracle-reviews/code-weight-multiset-consolidation.md) records the earlier exclusion. The keyed reference uses direct value/reference equality, including SameValueZero for numeric keys. The unkeyed fallback keeps its original key and value domains. The direct `MultiSet` owner does not prove which `@tanstack/db` query shapes produce primitive keyed values or mixed-type source keys; that needs a live-query production witness. The index owner enforces one invalid-comparator law across both BasicIndex and BTreeIndex: for each comparator, accepted numeric prefix (including the empty prefix), and probe operation (add, update, eq/range lookup, take, build), the operation throws exactly when it receives a `NaN` or non-number result and never when every comparison is valid. A `signed infinity` comparator is the valid control, and a custom collation `compare` supplied through `compareOptions` is checked the same way. Two BTree Map split histories check inserted-key reads, exact whole-range payloads/order, size, and extrema, proving split placement follows the insertion index without a post-mutation comparison. A rejected index add or remove leaves the index refining its accepted rows; update and build are not atomic. At the Collection boundary, both index types and both write paths (optimistic insert, sync commit) crash the collection: status becomes `error` and the next mutation throws, so a usable collection never holds rows its subscribers were not told about. Open: a sync source can still commit writes on a collection in `error` state, which stores unpublished rows; this is existing `markError` behavior and needs a lifecycle-owner witness. Comparator transitivity is outside this evidence. |
@@ -2601,6 +2604,14 @@ Persisted startup replacement is owned by the shared
 The Query ownership oracle retains its scope-local removal, peer ownership,
 mutation, and non-startup lifecycle laws. Its former startup dimension now runs
 as a receiving path of the shared owner, with the same histories and cuts.
+
+The [cold Query DB refetch histories](https://github.com/TanStack/db/blob/main/packages/query-db-collection/tests/ownership-settlement.oracle.test.ts)
+hold delivery of the persisted eager runtime while a real QueryClient receives
+provider results. The memory and Node SQLite paths compare the visible base
+rows, original selection error, provider calls, and promise outcome at
+refetch settlement. They distinguish joining the initial fetch, superseding a
+result, cleanup, and a mutation handler whose refetch settles before the module
+arrives.
 
 The Query DB ownership oracle also owns the explicit mutation-handler refresh
 contract ([evidence](oracle-reviews/pr-2171-explicit-query-refresh.md)). Its 18-history table crosses insert, update, and delete with no
@@ -4846,6 +4857,18 @@ boundary. Track the generalized repairs here instead of accumulating isolated
 regressions. Completion requires an executable owner, a production-path witness,
 a mutant wrong-answer control, and an explicit statement of remaining limits.
 
+- [ ] **Order-dependent `min`/`max` over text with nulls.** TanStack DB maps
+      a null to `0` before `min` and `max` compare values with `<`, and
+      JavaScript orders text and `0` inconsistently (`'a' < 0` and `0 < 'a'`
+      are both false). Over labels `'a'`, `null`, `null` an ungrouped
+      `min(label)` returns `'a'` or `0` depending on the order in which rows
+      reach the reduction. The Supabase server-aggregate oracle found it on
+      November 11: the same query over an on-demand and an eager Collection of
+      the same table disagreed. Owner: Aggregate selects
+      (`packages/db/tests/query/aggregate-select-oracle.property.test.ts`).
+      Needed witness: `min`/`max` over a text column with nulls, compared
+      across two arrival orders of the same rows. The Supabase oracle generates
+      `min`/`max` only over columns that hold no text until this is decided.
 - [ ] **Unchanged `NaN` keys at optimistic mutation admission.** With an eager
       Collection keyed by `row.id`, preload a row whose `id` is `NaN`, then
       call `update(NaN, row => { row.label = "held" })`. Admission throws
@@ -5610,6 +5633,16 @@ reload after a named notice keeps a seed's metadata (decision 18).
 | [Query ownership lifecycle](https://github.com/TanStack/db/blob/main/packages/query-db-collection/tests/ownership-lifecycle.oracle.test.ts) receiving witnesses                                                                                                                                                                                                                                                                                                                                                                                            | Query DB claims, releases, and retention cleanup over core and `persistedCollectionOptions`                                                                                                                                                                                         | published owners and non-owner row metadata                                                                                                                                                                                              |
 | receiving expectations in the [persisted oracle](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/persisted-oracle.test.ts), the Electric oracle, the Browser coordinator oracle, and the Electron IPC tests                                                                                                                                                                                                                                                                                                             | persisted source inserts over a hydrated baseline; the durable mutation a source insert writes                                                                                                                                                                                      | public and durable rows; persisted mutation types                                                                                                                                                                                        |
 
+The Query DB ownership lifecycle oracle also generates warm on-demand startup
+histories with an until-revalidated retention entry. It issues two to five
+acquisitions with equal demands using shared or separate options objects, then
+releases some or all, or cleans up the Collection. It checks provider calls
+before retirement and compares abort receipts, fulfilled acquisitions, provider
+calls, and rows at settlement. Histories with distinct request objects also
+compare which acquisition fulfilled or aborted. A calibration exchanges the
+settlements of released and surviving acquisitions. The provider is controlled and the sync adapter
+uses in-memory metadata.
+
 On `30175be48`, 51 of 186 tests fail in the session, composition, and retention
 files: held reads, commit order and outer writes after a held inner commit,
 every seed rule, and the paired properties. The persisted production path fails
@@ -5638,7 +5671,11 @@ reset notices, crossed with seeds, the cached row, nesting, and holds. A reload
 that a notice causes is a storage read: its truncate replaces rows without
 truncating source authority or row metadata, an unchanged row keeps its status,
 and a seed's metadata survives a reload after a named notice (decisions 9, 11,
-and 15 to 18). A reset is a source truncate, and every later notice in its term
+and 15 to 18). The persisted oracle's targeted seed replacement matrix
+observes explicit metadata edits through the source getter at row publication
+and settlement. It distinguishes a plain row deletion from a delete followed
+by a metadata set, and covers a row leaving an active filter.
+A reset is a source truncate, and every later notice in its term
 reloads storage; on demand the reset keeps the seeds this tab holds (decisions
 19 and 20). After settlement the stored rows must equal the model's, which a
 restart would read. `persisted-peers-full` repeats the production path under
@@ -5700,6 +5737,17 @@ snapshots from empty commits. A constructive immediate/store-held ×
 bare/metadata-bearing repair campaign declares all four regimes, eight times
 each. Native commits are individually awaited, so its action cuts already
 separate these writes. No claim covers intermediate SQL statements.
+
+The [buffered recovery receiver](../../packages/db-sqlite-persistence-core/tests/sync-metadata-buffered-recovery-oracle.test.ts)
+checks the public row and applied receipt while SQLite still holds a failed
+subset read. A peer first commits a set or clear on the same unhydrated row,
+and the receiving Collection misses that notice. The source lets the buffered
+partial update apply or abandons it before handoff. The oracle checks
+every subscriber callback, the row and metadata at receipt settlement, and
+the independently committed SQLite edit after either outcome. The fixed and
+random campaigns construct all four peer edit and source outcome combinations.
+The peer commits before the held read on this single-connection driver.
+
 The ordinary campaigns retain this serialized schedule. A separate fixed/random
 recovery campaign constructs all 18 response/read/application × seed/peer/cleanup
 × bare/non-bare states per batch. Every state reaches its held source comparison
@@ -5765,15 +5813,277 @@ metadata (metadata.row.get)`, row 2 `<absent>` where the model owes
 issue itself awaits the maintainer's closure. P6's durability evidence does
 not close the broader #2281 persistence reports.
 
-Remaining observation work under this owner: the read-hold and abandonment
-production paths retain source-facing comparisons but do not provide the peer
-production paths' direct durable transaction trace. A receiving witness must
-stage a wrong durable write followed by repair while a read hold buffers a
-commit, including abandonment, and reject it at the appropriate durable
-boundary. These additions do not retire that obligation. Cross-host recovery
-schedules still need actual Chromium OPFS and Electron IPC receiving witnesses;
-their owner remains this session oracle with the broader receiving work tracked
-by #2272.
+Remaining observation work under this owner: read-hold and abandonment durable
+metadata observation ([#2341](https://github.com/TanStack/db/issues/2341)) is
+now closed in code and awaits maintainer closure. `SessionModel` defers durable
+commits during read holds and drops abandoned frames without mutating durable
+storage; `compareStoredMetadata` and `storedRows` now run on `persisted-reads`,
+`persisted-reads-seeds`, and the new controlled + native SQLite campaigns
+`sync-metadata-session.persisted-read-hold-durability` and
+`sync-metadata-session.sqlite-read-hold-durability` (13 declared states each,
+covering buffered keep + explicit repair, abandoned writes with late seeds, and
+failed-load baseline recovery over seeded, bare-seeded, and unhydrated rows).
+Late bare and metadata-bearing seeds cross partial row updates on the
+unhydrated path, with a no-seed control. The checker confirms the executed
+premise of each declared state in both constructed and generated units. A
+failed read can also hold an abandoned partial update while an optimistic
+insert still delays publication. Both receivers check that the update
+never becomes durable under D21 and D22. Permanent
+calibration in `sync-metadata-calibration.test.ts` rejects a wrong intermediate
+durable write followed by repair during a read hold or abandonment. Cross-host
+recovery schedules still need actual Chromium OPFS and Electron IPC receiving
+witnesses; their owner remains this session oracle with the broader receiving
+work tracked by #2272.
+
+`sync-metadata-session.sqlite-fresh-restore-before-repair` checks the first
+committed row, row metadata, and collection metadata through a fresh
+Collection's public subscription on a separate connection to the SQLite
+file. The writer releases its held read and completes its first buffered
+commit before this subscription. The next source transaction starts after
+the observation. The checker uses the session model's committed prefix and
+calibrates each restored value independently. This receiving path uses
+Node SQLite in one process.
+
+The `persisted-observed-peer-metadata` and `sqlite-observed-peer-metadata`
+campaigns cross bare and metadata-bearing seeds with an earlier unnamed
+reload and a later named notice. A completed storage comparison resolves
+unknown authorship for the keys it observes, even if their values agree
+(D15/D18). A named notice then keeps an accepted seed for an object it does
+not write. A fresh unknown observation may still supply differing storage,
+and an earlier read that skipped a held row seed leaves its key unresolved.
+Both receivers cover partial, full, and on-demand paths. Each batch checks
+24 declared states and retains the CI history from PR #2493.
+
+The [follow-up review](oracle-reviews/2026-11-28-p6-metadata-bug-class.md#review-of-6483d37b1)
+adds four native SQLite witnesses. `sqlite-baseline-acceptance` compares
+accepted and rejected failed-read recoveries at source-read and durable cuts.
+`sqlite-reload-object-authority` checks that an unknown reload can update
+metadata without claiming an unchanged row under either active or retired
+demand. `sqlite-notice-across-restart` compares a fresh hydration seed in the
+new run with and without a delayed notice from the old run.
+`sqlite-coordinator-inline-metadata` compares a receiving source, persisted
+metadata and `pullSince` for both inline and explicit metadata writes. These
+histories use real Node SQLite and the real coordinator.
+
+The follow-up sweep extends the recovery witness through a cleanup from the
+row-key callback, an explicit source metadata write, and a late hydration
+seed. The reload witness compares named and unknown writes over equal and
+changed rows. In the held histories, a source read sees accepted peer
+metadata while `DbClient.dehydrate()` still reports the applied cache.
+The typed SQLite reopen oracle also checks inline metadata in replay.
+`db-client-hydration.held-metadata-authority` checks the same D5 rule
+through bare core. A late seed preserves a held source write and replaces
+held seed metadata, including when the late seed names no metadata.
+The reload witness also covers a missed row or metadata-only notice followed
+by a gap on the next peer notice. Its optional detailed response carries real
+SQLite replay deltas. The witness checks the receiving source's row and metadata
+authority under active and retired demand.
+
+The `sqlite-named-gap-trigger` campaign checks that a keys-only recovery
+through a delivered notice keeps the named writes. A peer can replace the
+receiver's own rowless metadata, and an equal named row still defeats a later
+seed. Later writes and deletes can enter before the pull reply or before the
+SQLite read. `sqlite-notice-across-restart` also holds a real source notice
+for an old rowless write, then delivers it to the replacement receiver
+before its first demand. It checks the same-version keys-only reply and
+the absence of old run-only metadata from both SQLite and the restarted source.
+
+The [public mutation audit](oracle-reviews/2026-11-30-p6-public-mutation-audit.md)
+checks the source receipt and metadata after a failed gap pull or omitted
+optional sync control. It also checks the exposed authoritative base after
+retired-demand deletion and the public rows after a delayed same-term
+notice around reset. The controlled validation campaign constructs and
+measures the optional metadata API cases for bounded reads, targeted
+notices, and full peer reloads. The native SQLite campaign checks the
+triggering notice's metadata after real storage fallback and named
+metadata on a retained hydration seed. The follow-up also measures source
+and provider promise settlement after reentrant cleanup or reload, fresh
+preload while retired work is gated, and source acceptance after a cache
+rotation. The controlled and native SQLite row-key cases compare
+retirement of a storage read and its next sync run. The controlled
+provider schedules do not establish native multi-tab timing.
+
+The [targeted review](oracle-reviews/2026-11-30-p6-public-mutation-audit.md#targeted-review-of-cb7a23a23)
+adds detailed and rejected gap controls that check the earlier source
+publication. A named metadata reread compares equal and changed values and
+clears against a later seed. An older deletion and a legacy notice use the
+newer durable metadata over a prior source write. The controlled retirement
+property holds a gap reply, claim renewal, or position read across cleanup
+or reload and compares fresh source acceptance. The resume property checks
+ordinary fulfillment even when its public rows already agree.
+
+The [remaining-anchor review](oracle-reviews/2026-11-30-p6-public-mutation-audit.md#public-guarantees-in-the-46-remaining-results)
+checks the next contiguous notice while replay is held, the live notice
+after an older certified prefix, and an equal durable read with a named
+rowless set. Its native recovery histories preserve a named set through
+an unrelated later write, a metadata-free creation, and another reread.
+They also apply a newer same-key named edit when the scoped replay covers
+that cut. The controlled receiver crosses position and snapshot provider
+capabilities, active filters, retired demand, and expired or missing
+replay evidence. Public row and receipt comparisons detect failures from
+broken reply routing. A controlled lifetime test stops obsolete replay
+before it can renew the replacement claim.
+The [provider-work follow-up](oracle-reviews/2026-11-30-p6-public-mutation-audit.md#five-outstanding-anchors)
+also checks that a keys-only gap reuses the complete retired-demand read
+or asks for the position without materializing extra rows. It varies the
+provider's capabilities and judges work at the provider interface. The
+same follow-up checks that a scoped notice refreshes the retained demand
+without applying its metadata, and that a targeted read leaves the public
+row alone while the source owns the next commit. The Chromium OPFS
+witnesses continue to exercise the real receiving path.
+The [follow-up after the first push](oracle-reviews/2026-11-30-p6-public-mutation-audit.md#follow-up-after-the-first-push)
+also judges the provider reads that may begin after cleanup, the
+subscription and source metadata after unchanged reconciliation, and
+the durable row when a targeted notice loses mutation order or contains
+an equal value from an earlier write. Its complete replay history
+observes removal of already visible rowless metadata.
+The paginated peer-notice property crosses a deletion and a metadata-only
+notice with limit, offset, and cursor demands. It checks the final public
+page, the source metadata, and whether the provider reread the page.
+Offset and cursor histories also check that an unchanged cached sibling
+can still accept a later DbClient seed after the page is reread.
+
+The peer position oracle now compares provider reads for a filtered limit,
+offset, and cursor with an already accepted out-of-filter row. It also checks
+a filter with an out-of-filter hydration seed. Those reads require no full
+validation. The suffix history applies a later rowless set to an unrelated
+key and checks that it remains absent from the receiving source's metadata.
+The scoped notice driver can start recovery while the notice waits to enter
+the storage scope. It compares the notice's acquisition and provider work
+before recovery can acquire demand itself.
+
+The paginated oracle also queues a second peer delete while the first
+reread is held. A fresh acquisition made before the next read starts waits
+and sees the newer page. The validation oracle compares the active index
+declarations with the provider's full-read context. Its unrelated delete
+history observes previously delivered rowless metadata for a key outside the
+read and the delivered notice.
+The position oracle also uses a managed provider that materializes rows only
+on request. The comparison checks the accepted row outside active demand
+after validation, along with its metadata.
+
+`persistence.eager-reset-during-startup-metadata` holds an eager startup read
+at an unscheduled provider while a reset publishes a new baseline. It checks
+that the source starts with the new cursor and source progress evidence. A
+reset after startup checks both baseline publications and the original source
+entry. The real Chromium OPFS FIFO receiver still checks scheduled startup.
+The on-demand startup stream property delivers a delayed notice after
+metadata-only startup. The source keeps the cleared metadata absent. The
+neighboring history applies a new notice at the next stream position.
+The managed startup property expires a claim during a held metadata
+snapshot. It checks the source's cursor and the claim used to request
+the startup index. A live-claim control uses the original cursor.
+The startup lifetime property returns a retired metadata read after a new
+run becomes ready. It compares the cursor at source entry and after the
+retired read returns.
+
+The eager reset recovery property starts scoped recovery from a Collection
+change callback or after the reset read. It observes whether the source
+can commit and publish a rebuild after recovery.
+The targeted row owner also compares complete delete notices at 127 and
+128 keys with a full reload. The named deletions publish while the
+provider read is held. The full reload waits for durable row evidence.
+The row metadata transport oracle judges the last effective write for
+each typed key. The native SQLite owner also checks an inline metadata
+clear on a retained row, including the delete operation in its replay.
+
+The peer replacement oracle also delivers an unrelated DbClient chunk
+between writes in an active replacement. It compares readiness, both
+replaced rows, and both seeds. The Collection open-write-intent oracle
+checks that the same rebase preserves a partial update's omitted field
+and still rejects a real source insert overtaken by a nested source write.
+
+The same peer replacement driver submits an upstream commit from the row
+key callback and after replacement. Both receipts owe the same visible and
+durable row. The Collection admission oracle checks key extraction, row
+metadata inside an open transaction, and settled rows and receipts. It
+covers retired controls, invalidated transactions, invalid keys, duplicate
+and equal inserts, and the development diagnostic for a reused row.
+
+The retired peer oracle checks delivery to the original coordinator
+subscription before and after cleanup, including during setup. It also
+reuses a request object after a peer callback reloads the Collection.
+Before the new storage scope opens, a repeated acquisition must wait.
+
+The staged metadata dependency oracle distinguishes passive reads,
+queued sets and deletes, and an open set or delete that hides a queued
+write from get or list. It compares successor receipts and durable
+metadata after the predecessor aborts.
+
+The reload-class witness registers its 29 fixed histories and its
+determinism check as 30 Vitest cases on real Chromium OPFS. The Playwright
+cases use the same browser driver, model, and reload comparison.
+
+The source claim property pauses renewal while a reload replaces the
+run. The old receipt rejects with `AbortError` whether the replacement
+starts or its cache claim fails. The replacement owns its exact startup
+error. The generated replay also expires a queued claim after its
+baseline read and checks the rejected receipt and the next durable write.
+
+`persistence.durable-resume-declarations` crosses reserved and unreserved
+source writes with and without a predecessor cursor. It checks the
+certified key set and the provider's durable row and cursor.
+`persistence.subset-handoff-receipt` checks that a subset load and a
+buffered source receipt share the same error when the row-key callback
+aborts application. Its successful control checks both receipts and
+the durable row. A partial update over a DbClient seed also preserves the
+fields the source did not write, including when SQLite had no seed row.
+
+The independent review adds controlled validation histories in which an
+unrelated notice refreshes a cache seed and a later DbClient chunk replaces
+it. The named and unknown-author neighbors establish source authority.
+Reentrant reload histories observe the replacement seed after the next
+bounded read. The native peer-order property compares a live notice and
+detailed replay with the receiving source and a fresh sync run. The
+native baseline property also observes recovery after a bare seed was
+deleted before reload, at the source receipt before gap recovery.
+
+P6 bug-class closeout (2026-11-28,
+[review record](oracle-reviews/2026-11-28-p6-metadata-bug-class.md)): auditing
+PR #2303's unreviewed commits (`60ace06b`, `12558a9d38`) closed three additional
+production defects in the same bug class across `src/persisted.ts` and
+`src/broadcast-coordinator.ts`:
+1. Named metadata-free peer row updates (`rowUpdate`, `rowMetadataMutations: []`)
+   no longer mark `runMetadataWriters` as `'peer'`, preserving D16 run-only
+   metadata and held `DbClient` seed metadata on controlled and native SQLite
+   receivers while unmasking differing stored metadata after an unknown-author
+   reload once a named notice ends a held seed (D13/D15/D18). Covered by
+   `peer row update keeps metadata` in
+   `sync-metadata-session.{persisted,sqlite}-missing-row-metadata` (39 states per
+   host) and `peer row update over a held seed` in `persisted-peers*`.
+2. Failed local `loadSubset` baseline recovery (`prependHydrationRows`) no
+   longer copies cached baseline metadata onto `baselineOperations` or
+   `openTransaction.rowMetadataWrites`, eliminating spurious
+   `rowMetadataMutations` and preserving seed authority (D4/D9/D18) for both
+   already-seeded and unhydrated cached rows (`seedBaselineMetadata`). Covered
+   by `sync-metadata-session.{persisted,sqlite}-read-hold-durability` and
+   `sync-metadata-write-work.test.ts`.
+   Both session campaigns also check the settled durable value across
+   unhydrated partial updates with an early seed, a late seed, or no seed.
+   A late seed that supplied no row leaves the durable merge base intact.
+   The controlled `sync-metadata-session.persisted-restart-seed-metadata`
+   campaign compares two runs of the same Collection with the same durable
+   adapter. After cleanup, a failed read recovers the cached row's metadata
+   beneath partial source updates regardless of a bare, metadata-bearing, or
+   absent seed in the old run. The mutant that skips clearing bare metadata
+   seed authority in core cleanup fails at the second run's release.
+3. Retired on-demand validation (`reloadActiveSubsetsUnsafe`,
+   `applyRowsToCollection`) now inspects
+   `collection._state.acceptedSyncedEntries()` rather than `collection.base`,
+   preventing core-held rows deleted or updated by peers while demand is retired
+   from resurrecting after the hold releases.
+   Covered by `sync-metadata-session.persisted-retired-demand-held-rows` (6
+   declared states, 8 runs per campaign). A cached row that changes during
+   an unknown-author read becomes a source row. A later equal reinsert
+   keeps its metadata. The unchanged cached row remains a seed, so a
+   fresh insert of the same value can still replace its metadata.
+   The controlled `persistence.accepted-row-validation` campaign also checks
+   that a complete durable read preserves an unchanged, locally confirmed
+   row's `$origin`, and that a peer rescan after empty demand retires receives
+   collection metadata with no row reads. Complete and bounded reads cross
+   row keys and limits, with changed-row and metadata-only controls. The
+   equality-skip mutant M2147 reports a remote origin. The empty-baseline
+   guard mutant M3328 records a full row read.
 
 Repaired counterexample, **META-CI-051-S001**: an enclosing update reads a
 cached row, an inner transaction deletes that row and sets its metadata while
@@ -8580,7 +8890,7 @@ searches: seed 2118, a ceiling of 600 histories each, exact whole-law string or
 RegExp predicates, and each original driver configuration. Native property
 calibrations are supplemental; the fixed prompt-restart comparison remains.
 All eager live-source receivers register through `oracleProperty`: reference,
-RxDB, Electric, Convex, PowerSync, TrailBase, and the separately run Neon
+RxDB, Electric, Convex, PowerSync, TrailBase, Supabase, and the separately run Neon
 baseline. Their original fixed seed, run budgets, and shared comparisons stay.
 Electric's no-on-error path and Convex's React and wrapped-client paths also
 have named fixed/fresh campaigns and replay routes.
@@ -8591,7 +8901,497 @@ recorded entries, including constructions absent from the pinned framework's
 seeded-example association. Date and
 `Float64Array` history values use tagged data until resolution; the shared
 model and strict comparison still receive native values. Named verdicts keep
-the original conformance law and step checkpoint. The Neon Realtime receiving driver
+the original conformance law and step checkpoint. The [Supabase Node receiver](../../packages/supabase-db-collection/tests/eager-live-source-oracle.property.test.ts)
+and [Chromium receiver](../../packages/supabase-db-collection/tests/eager-live-source-oracle.browser.test.ts)
+run the shared comparison through the installed Supabase client's PostgREST
+requests and controlled Realtime channels. They cover first readiness, whole-row
+publication, per-change batches, terminal initial-read failure, channel release,
+and restart after failure. The fixed seed 2118 reaches failure before ready in
+31 generated histories and restart after failure in six on each host, in
+addition to the constructed cases. Before the repair, a failed initial read
+left a channel open at the error checkpoint (LIFE-10). The
+[local SDK and server witness](../../packages/supabase-db-collection/e2e/initial-read-failure.e2e.test.ts)
+reproduces this with a joined channel and a real PostgREST error. The
+controlled cases include a channel still joining when the read fails. The
+comparison rejects a late-close mutant that releases an already retired
+channel twice. The Supabase driver declares `retry-policy` with
+`retryReportAfter: 1` (HEALTH-1, HEALTH-2, RETRY-1; maintainer decision,
+2026-11-30: follow the pattern of the retrying adapters). realtime-js
+reports a lost socket or a failed rejoin to the joined channel's subscribe
+callback as `CHANNEL_ERROR` with its error, keeps the channel's bindings,
+and reports `SUBSCRIBED` again after the rejoin; the controlled channel
+reports the same, and a delivery first reports the rejoin, as realtime-js
+rejoins before it can deliver. On unchanged production, 84 units failed
+HEALTH-1: the outage never reached the health tree. The adapter now reports
+each error of a joined channel to the sync run's health while the Collection
+is ready and clears them all on the rejoin; before ready it reports nothing,
+as core requires. A failed filtered join and a pending replacement's error
+are not outages: they fall back as before. The controlled channel joins at
+subscribe time, as the join and the first read race in production, so a
+failure before ready reaches a joined channel. Each campaign's constructed
+transient-failure histories reach the reported state five times, and the
+fixed generated run reaches it 25 times. Both hosts pass. Three mutants
+fail: an adapter that never reports fails HEALTH-1 in 84 units; one that
+never clears on the rejoin fails HEALTH-2 in 64; one that reports before
+ready throws core's readiness assertion in 9. A first version that reported
+only the first error of an outage failed two units whose outage began
+before ready and continued after it. The driver then gained a second failed
+attempt kind: realtime-js reports a rejoin that times out as `TIMED_OUT`
+with no error. On production that reported only `CHANNEL_ERROR`, 71 units
+failed HEALTH-1; the adapter now reports every failed attempt after the
+join, with an error of its own for a timeout, and the receiver's channel
+surfaces a callback that throws as a detached rejection, so a health report
+that throws fails HEALTH-5 instead of crashing the driver. Both hosts pass
+with 110 Node and 271 Chromium units.
+
+Closing census (2026-11-30): a seed-2413 sweep of `db.ts`, `query-once.ts`,
+`realtime.ts`, and `functions.ts` together ran 537 mutants on Node: 493
+killed, 0 crashed, 44 gaps. Of the gaps, 32 are in `functions.ts` and are the
+groups described above: the subset query key's cursor and offset terms (a
+Query Collection ownership question), the key-order and page-boundary
+details of offset paging (indistinguishable in rows under a two-row cap and
+total orders), the defaulted request methods and signal arguments, the
+widest-page URL estimate, the pre-aborted-signal branch, and the listener
+housekeeping. The six in `query-once.ts` are the `{ expression, residual }`
+where form the builder never emits here and the defaulted method. The four
+in `realtime.ts` are the undefined change filter that JSON omits, the
+release of a pending channel when the last observer leaves while a
+replacement is still joining, and two optional chains on a required hook.
+The two in `db.ts` are the equivalent dropped cleanup value and the
+readiness guard on clearing a report, which nothing in the grammar can reach
+because no rejoin precedes the first ready.
+
+CodeRabbit's review of the pull request (2026-11-30) was evaluated against
+the oracles. Two inline findings were production defects the oracles had not
+reached. The aggregate gate pushed text ranges to PostgREST although the
+Collection's own reads keep them local: the shared aggregate grammar gained a
+`label-gt` filter, the controlled PostgREST orders text by an en-US collation
+where JavaScript orders by code unit, and on unchanged production seven
+units failed, five on the route and two on the result; the gate now passes
+`localTextRanges`. Realtime subscribed to `public` while the client's
+`db.schema` sent PostgREST elsewhere: the mutation-confirmation receiver
+gained a `custom schema` state, 34 units failed on unchanged production, and
+the listener now uses the client's schema. A third finding was a defect in
+this branch's own health reporting: a joined channel's outage stayed in
+health after a replacement retired it; the handoff receiver's new `outage
+cleared on replacement` scenario observes the health failure count at each
+checkpoint, and releasing a channel now clears the causes it reported. The
+review's receiver findings were applied too: the controlled PostgREST rejects
+`sum` and `avg` of a text column whatever the rows, drops aborted reads from
+its hold queue while keeping them observable, recognises a whole-row
+`count()`, and the cancellation verdict observes the Collection's rows across
+the boundary; the receipt drivers fail instead of waiting when a read
+settles without the commit they hold, and keep teardown failures beside a
+completed observation.
+
+Follow-up fills (2026-11-30). The handoff receiver gained the scenario
+`demand withdrawn while joining`: the first demand leaves while the
+replacement joins, which supersedes it with a replacement for the remaining
+demand, and that demand then leaves too; the joined channel and the pending
+replacement are both released, in that order, and a stale status for the
+released replacement changes nothing. The ordered-window oracle gained
+`tied page window`: every row ties on the order column and the window spans
+several two-row provider pages, so the law is that the window holds `limit`
+distinct tied rows, whichever the provider ranks first; the pages of a
+non-total order must agree. The query function no longer guards request
+metadata that Query Collection installs on every query it runs. Targeted
+reruns after these fills kill the pending-channel release and the metadata
+guard, so the closing census stands at 495 killed and 42 gaps of 537. The
+paging mutants that remain can only over-apply the key order or discard the
+first page early, never omit the key order, so no receiver can see them. An
+experiment on the query key answers one question and opens another:
+with the cursor terms removed from the subset key, every ordered-window
+unit still passes, including the tied and mixed continuations whose two
+pages then share one key. Either Query Collection keeps both windows' rows
+under one key, and the terms are unnecessary, or the collision bites only
+under a path these histories do not take, such as a cache eviction or a
+refetch. The terms stay until a Query Collection ownership history with two
+concurrent windows of one subset decides it; the adapter cannot tell from
+its side. A `direct aborted load` state then reached the pre-aborted-signal
+branch: a direct call whose signal is already aborted must reject, which
+holds only because the chunk loader aborts its own controller before the
+first request; without that, the requests carry a live signal and the load
+fulfils. The controlled fetch rejects a request whose signal is already
+aborted, as fetch does, and the controlled PostgREST's tie parity now
+restarts with every history so two runs of one history see the same
+provider. The earlier
+`transport-reconnect` declaration is withdrawn: for Supabase a socket loss
+and a retried attempt are the same `CHANNEL_ERROR`, and RECON-1 would have
+required the outage to stay out of health. Changes committed while the
+socket is down are not replayed by Realtime, and a rejoin owes no refetch
+(maintainer decision, 2026-11-30: known limitation, documented in the
+Supabase collection guide beside the fetch-to-subscribe window). These receivers exercise eager
+sync with one Collection and one QueryClient, without transaction evidence,
+concurrent collection ownership, persistence, or a listen-before-fetch
+guarantee.
+The separate Supabase complete-result reload and terminal-gate registrations
+reuse their shared models in Node and Chromium with controlled PostgREST
+responses. They cover fresh and reload entry, omitted or changed rows,
+readiness while an optimistic transaction is held, failed reads, and recovery.
+They use a fresh QueryClient per history and do not exercise shared cache
+ownership or persistence. The Backend Collection E2E entry covers both sync
+modes against the local stack.
+
+The [Supabase queued Realtime receipt receiver](../../packages/supabase-db-collection/tests/realtime-receipt-oracle.property.test.ts)
+crosses a held initial source commit with INSERT and UPDATE, including an
+UPDATE to a row in the pending snapshot. It also crosses a held refresh
+commit with DELETE and with an unfiltered UPDATE of a synced row on a
+filtered subscription. It also delivers both kinds of events for unseen
+rows and requires zero scheduled writes. The driver compares the actual
+provider registrations, scheduled writes before application, synchronous
+callback errors, write settlement, and Node unhandled rejections.
+Retired DELETE reproduced a detached AbortError before the fix. The active
+and retired filtered-channel UPDATE histories each reach the unfiltered
+listener in five constructed histories with seed 2413. Two more
+constructions generate an UPDATE that violates the local schema. The active
+run's write rejects with `SchemaValidationError` and the same error reaches
+Node's unhandled-rejection event. Cleanup cancels the queued write before
+validation and produces no detached rejection. Each construction reaches
+its state five times with seed 2413. Reconnect and real transport timing
+are outside these receipt histories.
+
+Supabase also receives the shared initial applied-receipt cleanup family in
+Node and Chromium. A held first receipt is rejected on retirement; a delivered
+first receipt applies before retirement. Both include empty and nonempty
+PostgREST results. The separate QueryClient ownership oracle uses two
+different tables with equal row keys. Either table can retire or fail startup
+while its peer keeps its channel and receives the next insert. A foreign
+QueryObserver remains active across cleanup or attaches afterward. Both
+cases must leave the retired channel closed. A sequential replacement of
+the same table receives changes through its own client when Realtime is
+enabled and opens no channel when disabled. On the PR #2413 worktree at
+`5ba477dca`, the ownership comparisons observed the foreign observer
+retaining or reopening the old channel and the replacement opening a
+channel on the predecessor's client in both option cases. The fix scopes
+observer ownership and channel release to the Collection's sync run. The
+constructed histories reach each observer timing and replacement option
+five times on their fixed campaigns. These cases use controlled sessions
+and complete cleanup before same-table replacement. The
+[Realtime filter handoff oracle](../../packages/supabase-db-collection/tests/realtime-filter-handoff-oracle.ts)
+owns coverage across channel changes and the delivery that coverage owes. Its
+[controlled receiver](../../packages/supabase-db-collection/tests/query-client-ownership-oracle.property.test.ts)
+covers one on-demand table with up to three distinct ID predicates. It compares
+channel release, filter coverage, and topic uniqueness across demand
+changes and provider statuses. The previous channel stays open through the
+handoff, even if a pending replacement times out, closes, or its catch-all
+fallback fails. A third demand can supersede a pending replacement; stale
+joins, errors, and closes cannot take it back. Two demands can share a
+pending catch-all. When demand returns to the joined channel's filter set,
+the pending replacement is released. An unrelated table-prefixed observer
+can attach without widening filters.
+In the original targeted M112 run, campaign seed 2413 generated 13 replacement joins
+and 12 rejections, with five more histories for each constructed state. The
+early-release calibration rejects a trace that drops the previous channel
+before the replacement joins. On the PR #2413 worktree at `5ba477dca`, the
+`syncTableSubscription` filter-key mutant `realtime.ts:M112` went from
+unreached to killed by `channel filter handoff` in the fixed-seed
+`SUBSCRIBED` unit. Both runs used the same production code.
+
+The later full `db.ts,realtime.ts` sweep (seed 2413) ran 956 baseline
+oracle tests. It killed the same filter-key change, now numbered
+`realtime.ts:M105`. Focused mutants also failed when foreign observers
+contributed filters, a replacement reused the predecessor's Supabase client
+for the same table, a replacement's Realtime opt-out was ignored, and a
+retired unfiltered UPDATE detached its rejection. The full sweep flagged 44
+Realtime operator mutants. The extended handoff histories reached each
+declared state five times in their fixed-seed constructions. They exposed
+an extra channel when a demand withdrew during a pending handoff. The same
+history now preserves the matching joined channel, and a mutant that
+reopens it is rejected. The extended receipt and handoff checks killed 114
+of 118 mutants in the full Realtime sweep. A focused follow-up observed
+live-query preload errors and rejected both mutants that crashed filter
+derivation. The schema-rejection history kills the mutant that swallows
+unexpected write failures. The remaining flag adds an explicitly undefined
+filter for an unfiltered subscription. JSON serialization omits that field.
+These transitions use controlled channel callbacks; the local Realtime suite
+exercises ordinary WebSocket delivery and cleanup.
+
+The [local Supabase receiver](../../packages/supabase-db-collection/e2e/realtime-filter-handoff-oracle.e2e.test.ts)
+uses the same handoff oracle. It observes publication after a later matching
+commit on the joined channel. A native numeric predicate excludes an unrelated
+row at the provider. A lexical range and a predicate on a parsed column retain
+matching rows delivered by INSERT and UPDATE. A native predicate also receives
+an UPDATE of a row that the initial read did not load. In the filter round
+trip, the existing channel delivers while the next join is held, the catch-all
+delivers to the added query, and the narrowed channel again excludes a
+nonmatching row at the provider. The earlier local RED lost the qualifying
+insert for both collated and converted predicates. Each of the seven
+constructed states reached five histories in both campaigns. The receiver
+rejects a filtered UPDATE that handles only known rows, a predecessor
+released before replacement joins, and unsafe remote filtering of each
+UPDATE predicate. Other database collations and WebSocket reconnect remain
+outside this receiver.
+
+The [Supabase DbClient routing oracle](../../packages/supabase-db-collection/tests/db-client-routing-oracle.property.test.ts)
+materializes a Collection descriptor in Node with a supplied DbClient dependency,
+a configured QueryClient, or the server default. It checks the actual
+PostgREST route, active observers in both supplied caches, published rows
+and keys, and cleanup of the selected observer and Realtime channel. It
+generates parsed snapshots, composite keys, a provider cap with changing
+implicit row order, and a query that inherits a custom string collation
+from its eager source. Seed 2413 reaches each constructed state five times.
+The routing comparison rejects a missing DbClient dependency, an eager
+startup that issues no request, an omitted pagination key, and a lost
+collation option.
+
+The seed-2413 full `db.ts` sweep went from 47 to 79 kills across the same
+100 stable mutant keys, with no lost kills. Flags fell from 51 to 19 and
+two aggregate parsing mutants remained unowned. Focused replays subsequently
+rejected the pagination-key omission (`M31`), two foreign-observer crashes
+(`M70` and `M71`), the omitted collation option (`M41`), and the omitted
+teardown on a synchronous startup failure (`M94`). The real PostgREST
+ordered-window receiver also rejects removal of eager indexing (`M39`) at
+its keyset continuation checkpoint. A new full seed-2413 Node sweep confirmed
+84 kills with no lost kills across the same 100 mutant keys. Its 14 flags
+include `M39`, which the real receiving path rejects. A focused opt-out
+history now rejects `M48`. An application observer with a table-prefixed query
+key and the literal metadata key `"undefined"` caused that mutant to open a
+Realtime channel on an opted-out Collection. The oracle compares channels
+while the observer is subscribed and after it leaves. Both fixed and random
+constructions reached this case five times.
+
+Twelve of the full sweep's flags remained, plus two unowned mutants in
+aggregate parsing. A later seed-2413 `db.ts` sweep on the worktree ran 97
+mutants against 9 oracle files: 86 killed, 11 gaps. The maintainer asked
+for the gaps to be filled rather than allowed (2026-11-30). The controlled
+`experimental_queryOnce` receiver now owns `createSupabaseConfig` too and
+checks the promised route, so a dropped marker (`M43`) and a marker present
+only with `parse` (`M44`) fail it. Its foreign-source property runs an
+aggregate query over a local-only collection whose config carries a
+property literally named `undefined`; a marker symbol replaced by
+`undefined` (`M1`) then takes the server route and fails four units. The
+Realtime owner check now reads the marker's value, so a false marker (`M25`)
+is a foreign observer. The optional chain on the owned observer's request
+options (`M78`) and the four null initializers of the sync run's channel
+state (`M54`–`M57`) are removed: Query Collection installs those options on
+every observer it owns, and the fields are optional. The routing oracle
+observes each supplied QueryClient's net mounts at ready and after cleanup
+(startup-resources law). A wrapper cleanup that never calls Query
+Collection's cleanup fails 17 of its units; Query Collection's own
+subscriber-count teardown had hidden that from the observer counts. The
+report's `M89` is weaker: it still evaluates that call and drops only its
+returned value, and Query Collection's cleanup is synchronous, so the value
+is `undefined` either way; it is equivalent and stays open. The wrapper's
+dead sync-handle normalization (`M88`, `M91`, `M93`) is removed: Query
+Collection's sync always returns a handle object, which the wrapper now
+states once. With the optional chain gone, a removed Realtime opt-out guard
+(`M48`) throws into an application observer's subscription instead of
+opening a channel, which the report records as a crash rather than a kill;
+the owner-replacement driver now records that subscription error as an
+observation, and the law requires none, so `M48` is killed again. The final
+seed-2413 sweep runs 91 mutants: 89 killed, 2 gaps. `M39` drops eager
+indexing, which the real PostgREST ordered-window receiver rejects at its
+keyset continuation; no controlled Node receiver runs an on-demand ordered
+window, so the Node report keeps it as a gap. `M83` is the equivalent
+dropped cleanup value described above.
+
+The [QueryClient startup resource oracle](../../packages/query-db-collection/tests/startup-resources-oracle.ts)
+receives both Query and Supabase Collections. It compares the original
+preload error, Collection status, net QueryClient mounts, and cache listeners
+when an application-supplied hash callback throws before provider acquisition.
+An independent application mount must survive. Six units failed in each
+receiver before Query released its mount on the throwing path. All 14
+passed in each receiver after the repair. The two constructed failure states
+and the successful neighbor reached five histories apiece per campaign.
+Omitting Query's unmount leaves one extra mount. Omitting Supabase's
+teardown leaves its cache listener in place (`db.ts:M94`). Later failures
+after partial provider acquisition are outside this startup comparison.
+
+Supabase's persisted startup receiver reuses the Query cache-origin grammar
+including fetched, initial and cached results, network-first fallback, owner
+replacement, and surviving peer ownership. Its saved-demand receivers reuse
+the persistence coverage model with real SQLite close/reopen on Node and
+Chromium OPFS. The overlapping-demand receiver covers an accepted, unapplied
+saved suffix and derives its membership from the provider's actual finite
+prefix width. It credits a saved boundary peer only when that key is in the
+pending suffix and remains unapplied. The Convex and Supabase receivers each
+reached the tied boundary four times on Node SQLite and Chromium OPFS. The
+recorded cut waits for the smaller raw request to settle after release of
+the accepted receipt, independently of the larger query's readiness.
+
+The [saved-demand receiving oracle](../../packages/db-adapter-conformance/tests/persisted-demand-receiving-oracle-suite.ts)
+also exercises Supabase Realtime while an HTTP read is held after a covered
+restore. Two UPDATE histories change values at either saved key. Two INSERT
+histories change membership at either window position. Each history compares
+the ready query and SQLite rows after delivery, then reopens the same storage
+with a fresh client and another held HTTP read. The
+[SQLite persistence guide](../guides/sqlite-persistence.md#on-demand-collections-offline)
+requires coverage to survive a value-only change and to end when the ordered
+window holds different keys. The oracle observes individual load settlements
+on reopen because an uncovered tie-boundary load can keep the query loading
+even when the ordered load settles incorrectly.
+
+All four histories pass on unchanged production in Node SQLite and Chromium
+OPFS. On each host, two histories reach each event and the changed-membership
+state, and four reach the final reopen. A Node mutation that drops Realtime
+upserts fails all four publication checks. Dropping only the Realtime UPDATE
+writes to SQLite fails both durability checks. Ignoring ordered-window keys
+fails both INSERT histories at the reopen settlement comparison. Both hosts
+also reject stale reopened data in the durability calibration. The
+Realtime and HTTP transports are controlled. This receiver covers one
+catch-all channel and a two-row window with unique ranks.
+
+Supabase receives the shared mutation-confirmation model at the pending and
+settled HTTP cuts. The transport applies the captured method, primary-key
+filter, and body to provider rows. The comparison checks the captured request
+and committed rows independently of optimistic publication and response
+settlement. A generated conversion writes a numeric Collection key as text
+on the wire and reads it back from the provider. The oracle also rejects
+a missing mutation handler when settlement occurs before an HTTP request.
+The same receiver delivers the committed change on a joined catch-all
+Realtime channel before or after the HTTP response for INSERT, UPDATE, and
+DELETE. Each of the six delivery states has five constructed histories on
+seed 2376, and the generated run reaches every state. At the delivery cut the
+comparison checks the published rows, the Query cache, and Node unhandled
+rejections; the mutation must still settle fulfilled with the committed
+rows. Current production passes. Three mutants fail: an insert handler that
+writes with insert instead of upsert fails the Realtime-before-HTTP insert; a
+Realtime INSERT or UPDATE listener that writes with insert fails every echo
+history except delete with a detached duplicate-key rejection; a delete
+handler without the synced-store guard fails the Realtime-before-HTTP delete
+with an item-not-found rejection of the transaction. Refusal has no Realtime
+event, so the echo histories cover only successful commits.
+Two further deliveries lose the response after the provider committed: the
+request rejects with the client's wrapped fetch failure, alone or followed by
+the Realtime delivery of the commit. The shared model's rejection after a
+server write with no confirmation applies: the transaction rejects with that
+failure, the optimistic edit rolls back, the ledger keeps the commit, and
+one HTTP read remains. After the Realtime delivery the Collection and the
+Query cache hold the committed rows, with no detached rejection. Each of the
+six lost states has five constructed histories on seed 2376, and the fixed
+generated run reaches every one. Current production passes. Three mutants
+fail: an insert handler that swallows the failed request and fulfills; a
+Realtime INSERT and UPDATE listener that writes only rows the Collection
+already holds, which drops the committed insert after the rollback; and a
+delete handler that treats the failed request as a confirmed delete. Retries
+after a lost response are outside these histories.
+The shared `experimental_queryOnce` grammar had generated no filter: its
+outer and subquery filters used `fc.option(filter, { freq: 1 })`, and
+fast-check builds the nil case with probability 1 / freq, so every generated
+history had `where` and `sourceWhere` undefined and the filter states were
+reached only through constructed builders. With `freq: 3`, generated
+histories carry filters, and dropping the outer `where` from the server
+request (`query-once.ts:M17`), which the seed-2413 sweep had not
+distinguished, fails 12 units. A null test on a parsed column then took the
+client route where the model predicted the server; the model now follows the
+documented rule that any filter reading a parsed column stays in TanStack DB.
+The grammar also gained an empty select, a plain column beside the
+aggregates, an ordered window on the subquery source, and an aggregate
+aliased `rows`, each a declared state with generated reach (7, 19, 18, and
+19 histories on the fixed seed). The seed-2413 sweep of `query-once.ts` and
+`realtime.ts` went from 239 mutants with 212 killed and 27 gaps to 223
+mutants with 213 killed and 10 gaps; the mutant count fell because the dead
+empty-array clause branch, the `null` returns, the `stripAlias` option of the
+pushability check, and the guard on the aggregate response row were removed.
+A later `count(row)` state, the whole row as the aggregate argument, takes
+the client route and kills the mutant on the argument's path length; the
+guard for an aggregate with no argument is removed, since every aggregate
+function takes one. The remaining gaps: the wrapped `{ expression,
+residual }` where form never reaches `experimental_queryOnce`, because the
+builder emits it only while rewriting a correlated include's child query;
+the explicit `method: 'GET'`, which the request builder also defaults to;
+and the Realtime change filter written as an explicitly undefined field,
+which JSON omits. The refactored local-stack receivers ran here against a
+Supabase stack started with the CLI (2026-11-30): all 10 e2e files and 293
+tests passed, including the shared server-aggregate oracle and the ordered
+window with the parsed-filter fix.
+
+The first seed-2413 sweep of `functions.ts` on Node ran 214 mutants: 139
+killed, 8 crashed, 75 gaps. Most gaps were fidelity holes in the controlled
+receivers rather than missing laws. The controlled PostgREST now returns
+rows tied under the requested order in a different order on every other
+request, as Postgres may, so only a total order is stable across pages; it
+rejects a request URL longer than the adapter's 8000-character budget, as
+the gateway does; and the mutation driver honours `Prefer:
+return=representation` and the object `Accept`, answering with no body, an
+array, or a 406 as PostgREST would. The ordered-window driver records a load
+that throws as an observation that the check rejects, so the eight crashes
+became kills. Dead code left `functions.ts`: the `select=*` on insert and
+update, which PostgREST's representation already returns; the parsed-cursor
+test of the server subset, which the parsed-order test implies because a
+cursor compares the order's columns; and two row-conversion unit tests
+dropped the `select` from their expected write URLs. The second sweep ran
+205 mutants: 159 killed, 0 crashed, 46 gaps. The remaining gaps fall into
+three groups that need new histories rather than fidelity. The controlled
+PostgREST can now hold its responses after a generated number of served
+reads, and the ordered-window oracle declares two states for receivers that
+supply the hold. In `cancelled oversized load`, an oversized membership load
+is split into chunk requests, the Collection is cleaned up while some are
+held, and the law requires every held request's signal to be aborted, the
+Collection `cleaned-up`, no request after the release, and no detached
+rejection. In `failed oversized chunk`, the receiver answers one held chunk
+request with a server error while its siblings are held; the load must
+reject, every sibling's signal must be aborted, and nothing follows the
+release. In `cancelled keyset continuation`, a window ordered by a tied score
+loads its first page, then its continuation's tie read and keyset read are
+held while the Collection is cleaned up; both signals must abort. Current
+production passes all three. The mutants that drop a request's signal, the
+abort of siblings on a chunk failure, or the caller's abort listener fail
+these states. The remaining abort-plumbing flags are the pre-aborted-signal
+branch, which Query Collection never reaches because it does not start a
+load with an aborted signal; the `once` option and the listener removal
+after settlement, which are housekeeping with no public effect; they stay
+open as equivalent under the receivers. Three offset states were added. A
+`converted offset` live window with a parsed predicate loads the whole match
+and skips locally. Core never sends a non-zero offset to `loadSubset`: the
+ordered-source loader loads the prefix and applies the offset itself, so the
+adapter's offset handling is reachable only through a direct call with
+`loadSubsetOptions.offset`, which the Query Collection contract allows. The
+`direct offset` state calls the adapter's query function with a native
+predicate and `offset: 1` and expects the rows after the first match; the
+`direct local offset` state does the same with a parsed predicate and expects
+the whole table, the offset and the predicate left to the caller. The
+direct states kill the mutant that keeps the offset on the server for a
+local predicate. What remains in this group is the subset query key: the
+cursor terms it appends, the fallback discriminator for a cursor it cannot
+render, and the offset it appends without a cursor. Only Query Collection
+calls that function, for the windows of its live queries, and no history
+distinguishes a key that omits them: the tied continuation's two pages keep
+their rows either way. Closing it needs a Query Collection row-ownership
+history with two concurrent windows of one subset, which belongs to the
+ownership oracle rather than this receiver. The delete
+handler's synced-store guard was dead: while the handler runs, its own
+mutation is persisting, so a Realtime echo's direct delete is held until
+settlement and the row is still synced when the handler checks; the write
+now reuses the Realtime module's `ignoreCancelledWrite`, which treats the
+row's absence as the confirmation it is. The two remaining groups are the
+cursor and offset parts of the subset query key, whose distinctness only two
+concurrent windows of one subset could show, and the key-order and
+page-boundary details of offset paging, which the two-row cap and total
+orders make indistinguishable in rows. Explicit request methods and signal
+arguments that the client defaults, and the widest-page URL estimate, are
+equivalent under these receivers.
+
+The filtered ordered-window oracle also moved into a shared module,
+`tests/ordered-window-oracle.ts`, that the local-stack e2e receiver and the
+controlled Node receiver register through. The controlled PostgREST caps
+every response at two rows, as the local stack's `max_rows = 2` does, so
+each window pages past the provider cap, and it evaluates the keyset
+cursors the adapter renders strictly, including the composite cursor of a
+mixed-order continuation. All 116 Node units pass against current
+production. With `src/db.ts#createSupabaseConfig` in its `owns`, the Node
+receiver rejects the removal of eager auto-indexing (`db.ts:M39`), which
+only the local-stack receiver had rejected before. The controlled receiver's
+text order follows JavaScript comparison, not a database collation; the
+lexical text-predicate state still needs the local stack for collation
+evidence. The aggregate receiver waits for the client to go quiet between
+queries, because an on-demand load can still be paging past the cap when
+the next query starts. One `realtime.ts` mutant
+reported a setup error in the full sweep because its copied oracle file could
+not resolve a relative import; rerun alone, it is killed.
+Seed 2376 rejects an insert with a changed body and a delete
+addressed to the peer row. The PATCH concurrency oracle also judges both the
+stored and published row after a disjoint update between preload and PATCH. The fixed
+seed varies either edited column and uses tagged local and concurrent values.
+The original full-row assignment overwrote the concurrent value in Node and
+against real PostgREST. Sending only the changed columns preserves the other
+writer's value; replaying the full-row assignment is the hostile control.
+The E2E witness uses an on-demand Collection; the generated oracle uses an
+eager Collection. The shared mutation receiver also exercises refusal before
+an HTTP write, without making claims about transaction-ID confirmation or
+an ambiguous network failure after a commit.
+
+The Neon Realtime receiving driver
 (`adapter-conformance.eager-live-source.neon-realtime`, `test:neon`) runs
 `@neon/realtime-tanstack`0.1.1 vendored at neon-pkgs`7ac55e3e`, with a local
 upstream adapter proposal for the current terminal-failure API, exact resource
@@ -9264,17 +10064,17 @@ and native SQLite hooks do not inherit Direct's stream-leasing policy.
 the receiving campaigns. They attempt every group and retain a failing exit;
 these commands do not imply that the current portfolio is entirely GREEN.
 
-| Contract and oracle owner                                                                                                               | Added receiving paths and observations                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| --------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Complete eager replacement and initial gate: `db-adapter-conformance/tests/eager-reload-oracle.ts`                                      | Query, Convex, Electric, RxDB, native and Direct PowerSync, TrailBase and actual Neon SDK; complete empty/change/omission results, applied receipts, optimistic settlement, terminal first loads where applicable. Provider-consumption barriers precede the comparison; missing readiness is an observed mismatch. LocalStorage receives complete replacement; local-only retains its user-owned rows under its existing owner.                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| Initial receipt cleanup: `powersync-direct-db-collection/tests/initial-receipt-oracle.ts`                                               | Actual provider and persistence boundaries for Electric, RxDB, native PowerSync and Neon, including Node SQLite and Chromium worker/OPFS where recorded. Rejected deferred receipts and application of already-admitted receipts are explicit alternative premises. Detached host failures and teardown diagnostics remain observable.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| Native PowerSync hooks: `powersync-db-collection/tests/hook-lifecycle-oracle.ts`                                                        | Real Node/browser SQLite; returned cleanup ownership, pending-hook retirement, subset release, and successful load settlement behind an actual held applied receipt.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| Native PowerSync decoding: `powersync-db-collection/tests/batch-decode-oracle.ts`                                                       | Real Node/browser SQLite pages; valid transformed keys and values, refused initial/live pages, terminal health and watcher release, corrected source data and new demand, cleanup/restart. Native CRUD also crosses refusal and cleanup: each confirmation belongs to its captured sync run, including a healthy same-table peer and a healthy-first two-Collection transaction. Two active observers release in either order; a peer cannot retire the writing Collection's optimism before its own source commit. Complete own/peer rows and publication cuts distinguish premature confirmation from waiting for every observer. Held SDK returns expose detached rejections without erasing already committed SQL effects. Earlier accepted initial pages remain legal; SQL cancellation is not promised.                                                                                             |
-| RxDB mutation settlement: `rxdb-db-collection/tests/mutation-source-batch-oracle.ts`, receiving `db/tests/optimistic-history-oracle.ts` | Built-in CRUD handlers and real SDK change events before/after handler settlement; whole application rows, settlement publications and detached failure observations. No invented explicit confirmation API.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| Electric decoding: `electric-db-collection/tests/sdk-decoder-oracle.ts`                                                                 | Real ShapeStream HTTP delivery in Node and Chromium; valid transformed keys and values, parser refusal, retained health and subsequent valid delivery, using actual completed SDK subscriber delivery.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| TrailBase mutation confirmation: `trailbase-db-collection/tests/mutation-events-sdk-oracle.ts`                                          | Installed SDK on Node and Chromium, one built-in CRUD handler, eager/on-demand, both response/event orders and prior same-key evidence. Maintainer decision 2026-11-24 requires prompt rejection once HTTP is available and stopped source makes confirmation impossible. Twenty-seven generated reach states cross EOF/error, buffered drain, retirement/replacement, proof held beyond the old pruning window, healthy missing-event deadline and reentrant entry through a public change callback. Accepted proof survives closure and delayed HTTP; a retired request cannot borrow replacement evidence; an older publishing event cannot confirm its new handler. Four dual-host source controls fail those comparison cuts. No concurrent-handler, persistence, deployed-service, HTTP cancellation or backend rollback claim. [Review evidence](oracle-reviews/2026-11-24-pr2446-c366-review.md). |
-| Neon exact-query client sharing: `db-adapter-conformance/tests/neon/neon-shared-client-oracle.ts`                                       | Actual SDK client with distinct query subscriptions; either peer releases while the survivor continues. This is query-local membership, unlike Direct's shared table union.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Persisted demand coverage: `db-sqlite-persistence-core/tests/persisted-demand-coverage-model-oracle.ts`                                 | `db-adapter-conformance/tests/persisted-demand-receiving-oracle-suite.ts` receives the unchanged judgment through Query, Electric, native PowerSync, TrailBase and lazy Convex. Fresh SDKs and physically closed/reopened Node SQLite or Chromium worker/OPFS storage distinguish exact/empty saved coverage from overlap, failed, unfinished and never-requested demand. Per-load waits, early failure, public restored source rows, preload, durable rows and late online answers are checked. Direct has its separate receiver below.                                                                                                                                                                                                                                                                                                                                                                  |
+| Contract and oracle owner | Added receiving paths and observations |
+| --- | --- |
+| Complete eager replacement and initial gate: `db-adapter-conformance/tests/eager-reload-oracle.ts` | Query, Convex, Electric, RxDB, native and Direct PowerSync, TrailBase and actual Neon SDK; complete empty/change/omission results, applied receipts, optimistic settlement, terminal first loads where applicable. Provider-consumption barriers precede the comparison; missing readiness is an observed mismatch. LocalStorage receives complete replacement; local-only retains its user-owned rows under its existing owner. |
+| Initial receipt cleanup: `powersync-direct-db-collection/tests/initial-receipt-oracle.ts` | Actual provider and persistence boundaries for Electric, RxDB, native PowerSync and Neon, including Node SQLite and Chromium worker/OPFS where recorded. Rejected deferred receipts and application of already-admitted receipts are explicit alternative premises. Detached host failures and teardown diagnostics remain observable. |
+| Native PowerSync hooks: `powersync-db-collection/tests/hook-lifecycle-oracle.ts` | Real Node/browser SQLite; returned cleanup ownership, pending-hook retirement, subset release, and successful load settlement behind an actual held applied receipt. |
+| Native PowerSync decoding: `powersync-db-collection/tests/batch-decode-oracle.ts` | Real Node/browser SQLite pages; valid transformed keys and values, refused initial/live pages, terminal health and watcher release, corrected source data and new demand, cleanup/restart. Native CRUD also crosses refusal and cleanup: each confirmation belongs to its captured sync run, including a healthy same-table peer and a healthy-first two-Collection transaction. Two active observers release in either order; a peer cannot retire the writing Collection's optimism before its own source commit. Complete own/peer rows and publication cuts distinguish premature confirmation from waiting for every observer. Held SDK returns expose detached rejections without erasing already committed SQL effects. Earlier accepted initial pages remain legal; SQL cancellation is not promised. |
+| RxDB mutation settlement: `rxdb-db-collection/tests/mutation-source-batch-oracle.ts`, receiving `db/tests/optimistic-history-oracle.ts` | Built-in CRUD handlers and real SDK change events before/after handler settlement; whole application rows, settlement publications and detached failure observations. No invented explicit confirmation API. |
+| Electric decoding: `electric-db-collection/tests/sdk-decoder-oracle.ts` | Real ShapeStream HTTP delivery in Node and Chromium; valid transformed keys and values, parser refusal, retained health and subsequent valid delivery, using actual completed SDK subscriber delivery. |
+| TrailBase mutation confirmation: `trailbase-db-collection/tests/mutation-events-sdk-oracle.ts` | Installed SDK on Node and Chromium, one built-in CRUD handler, eager/on-demand, both response/event orders and prior same-key evidence. Maintainer decision 2026-11-24 requires prompt rejection once HTTP is available and stopped source makes confirmation impossible. Twenty-seven generated reach states cross EOF/error, buffered drain, retirement/replacement, proof held beyond the old pruning window, healthy missing-event deadline and reentrant entry through a public change callback. Accepted proof survives closure and delayed HTTP; a retired request cannot borrow replacement evidence; an older publishing event cannot confirm its new handler. Four dual-host source controls fail those comparison cuts. No concurrent-handler, persistence, deployed-service, HTTP cancellation or backend rollback claim. [Review evidence](oracle-reviews/2026-11-24-pr2446-c366-review.md). |
+| Neon exact-query client sharing: `db-adapter-conformance/tests/neon/neon-shared-client-oracle.ts` | Actual SDK client with distinct query subscriptions; either peer releases while the survivor continues. This is query-local membership, unlike Direct's shared table union. |
+| Persisted demand coverage: `db-sqlite-persistence-core/tests/persisted-demand-coverage-model-oracle.ts` | `db-adapter-conformance/tests/persisted-demand-receiving-oracle-suite.ts` receives the judgment through Query, Electric, native PowerSync, TrailBase, lazy Convex and Supabase. Fresh SDKs and physically closed/reopened Node SQLite or Chromium worker/OPFS storage distinguish exact/empty saved coverage from overlap, failed, unfinished and never-requested demand. Per-load waits, early failure, public restored source rows, preload, durable rows and late online answers are checked. Direct has its separate receiver below. |
 
 Per-adapter review records name exact generated histories, host witnesses,
 observation cuts, source/test hashes and remaining gaps. This portfolio does
@@ -9531,3 +10331,389 @@ behavior claim. The original next-receipt guard fails the generated instrument;
 a targeted mutant accepting an unrelated receipt and a mutant losing the final
 observation both fail. This targeted evidence is not a complete mutation audit of
 the lifecycle driver. See [issue #2484 evidence](oracle-reviews/issue-2484-event-checkpoint.md).
+
+### Cold Query DB and ordered loader startup
+
+- **Law.** An acquisition retired before runtime delivery settles as an abort
+  and starts no provider request. Surviving acquisitions of one demand may
+  share a fetch. A live query awaiting its ordered loader rejects initial
+  readiness on failure. An Effect reports that failure and releases its
+  source. A failed persisted eager bootstrap releases its observer before
+  reporting the failure. See the live-query architecture's *Source cancellation
+  and applied settlement*, *Initial readiness*, and laws 6, 10, 14 and 16.
+- **Reach.** The cold Query DB owner compares 15 histories with up to three
+  distinct acquisitions, at the held delivery cut and after delivery. The
+  warm owner also retires a later distinct request. The cold refetch owner
+  crosses memory and Node SQLite, checks observer count before cleanup after
+  import failure, and restarts after the host can import the runtime. It
+  records provider calls before refetch and all superseded row publications.
+  The ordered runtime owner crosses active and retired live-query and Effect
+  consumers, plus speculative loading without a consumer.
+- **RED and GREEN.** Run the Query DB ownership lifecycle and settlement
+  oracle files and the core ordered runtime startup oracle. On `14e99f779`
+  retirement fails to settle at the held cut, the failed bootstrap leaves a
+  Query observer attached, and ordered startup fails to settle or restart.
+  The repaired receivers satisfy those cuts. Restoring a stuck import cache
+  or bypassing the startup-error path fails the corresponding comparison.
+- **Limits.** The host's module cache and arbitrary provider schedules remain
+  outside these histories. The ordered lifecycle owner checks the synchronous
+  cut whenever an index or the loaded runtime supplies the loader.
+
+### Eager refetch during startup retention maintenance
+
+- **Law.** Explicit refetch bypasses `enabled: false`. A successful result
+  settles at its application boundary outside a mutation and at its fetch
+  boundary inside a mutation handler. Cleanup cancels work owned by the
+  retired sync run. See the Query Collection guide's *Explicit Refetch
+  Inside a Handler* and *Utility Methods*.
+- **Reach.** The `query-db.ownership.cold-refetch` oracle adds 24 histories
+  across memory and native Node SQLite. Each host reaches two live and two
+  expired histories for each of ordinary and handler refetch before import,
+  one expired history for each refetch during a held scan, and cleanup once
+  at each gate. It compares provider calls while the gate is held, the
+  result and exposed authoritative base at settlement, and final rows.
+- **RED.** On `15c4b63d6`, all 16 expired histories fulfill without a Query
+  result. The eight neighboring live histories pass. Run
+  `pnpm --filter @tanstack/query-db-collection test tests/ownership-settlement.oracle.test.ts --coverage.enabled=false -t cold-refetch`.
+- **GREEN.** All 73 tests in the owner pass. Refetch waits for observer
+  admission through import and retention maintenance. With a prepared
+  observer, the provider still starts before module delivery.
+- **Mutant.** Keep the import wait but omit the maintenance wait. All 12
+  expired refetch histories and the two cleanup histories during maintenance
+  fail at settlement. Cleanup before import still passes.
+- **Limits.** One disabled eager Query and one retained hash per history.
+  The new histories use controlled provider replies. They make no browser
+  chunk-delivery or multi-process persistence claim.
+
+### Eager results during retention expiry
+
+- **Law.** Expiring a retention entry releases its own claims. A result
+  accepted while the expiry read is held retains its ownership, including
+  when the read already contains its key. See the live-query architecture's
+  ownership law and the Query DB persisted retention contract.
+- **Reach.** Four histories in `query-db.retention.startup-expiry-race`
+  cross same-Query and peer ownership with controlled metadata and Node
+  SQLite. They hold a cold-start expiry scan, apply a fresh result, then
+  release the scan. The SQLite receiver compares both public and durable
+  rows, owners, and retention metadata.
+- **RED and GREEN.** Run `tests/reload-housekeeping-oracle.test.ts` in
+  Query DB. The original expiry uses the scan's old owner set and deletes
+  the fresh row. The repair checks the current entry and merges current
+  owners before retiring the expired claim. The neighboring housekeeping
+  histories also check ordinary expiry and a lagging clock.
+- **Limits.** The race covers one reused key and one expired claim. It does
+  not model multi-process write ordering.
+
+### Cold public IR and compiler compatibility
+
+- **Law.** Public evaluator exports accept transported built-in IR. Public
+  snapshot option names survive the minified build. Plain projected records
+  remain data beside real includes, malformed include runtimes fail at
+  admission, and public parent-key streams still route children. Metadata
+  and events describe an installed index even if its constructor returns a
+  reader. The public signatures and the live-query architecture authorize
+  these contracts.
+- **Reach.** The evaluator owner covers 27 scalar functions through each cold
+  entry point and a constructed subscription path. Date comparison histories
+  observe coercion order for all four relational operators. The SQLite owner
+  crosses a custom subset owner and native fallback, using three predicates
+  and three Boolean forms. The compiler owners run actual D2 parent routing,
+  FROM and joined projections, and legacy and incomplete runtime admissions.
+  Index metadata, additions and removals cross two readers and two
+  constructor forms. Four snapshot cases use the built package.
+- **RED and GREEN.** The corresponding owners reject unknown built-ins,
+  reversed Date operands, lost routes, misclassified projected records,
+  malformed runtime errors, and missing metadata on the parent. The
+  minified distribution rejects mangled snapshot option names. The same
+  comparisons pass with the repaired production paths.
+- **Limits.** These finite histories cover the named public and SQLite
+  receivers, simple projection and routing shapes, and one index lifecycle.
+  They do not establish arbitrary wire transport or cross-process indexes.
+
+### Received WHERE predicates and rejected Query startup
+
+- **Law.** Public query compilation and public construction of a raw query
+  plan accept supported built-in WHERE expressions in a cold runtime.
+  The public `compileQuery` and `BaseQueryBuilder` signatures authorize
+  those entry points. A refused Query Collection sync run keeps no
+  QueryClient mount or direct-write context. That ownership follows the
+  Collection sync lifecycle and the Query guide's focus and reconnect
+  contract.
+- **Reach.** `evaluators.cold-public-ir` reaches each of four received
+  relational opcodes, at three input orders, through D2 compilation, live
+  query Collections, and Effects. It compares published IDs with direct
+  relational comparisons. `query-db.ownership.sync-start-refusal` crosses
+  a key factory throw and malformed persistence capability with and
+  without a ready peer on the same QueryClient. It compares the failure
+  and surviving resources before cleanup and the mount balance afterward.
+- **RED and GREEN.** On `95fd97544` the received predicates fail with
+  unknown functions across all three paths. The four startup refusals
+  retain one mount each. The malformed capability also leaves direct
+  writes admitted. The repaired owners pass. Registering evaluators
+  only in the public compiler leaves 24 live query and Effect histories
+  failing, and omitting failure teardown leaves the malformed capability
+  histories failing.
+- **Limits.** The received graph histories use one source, numeric
+  comparisons, and a scalar projection. The startup refusal histories
+  use eager Collections and reach validation before Query observer
+  admission.
+
+The sync-start refusal owner also checks rollback before runtime installation
+on an eager persisted Collection. Eight histories cross memory and Node
+SQLite, key generation and observer subscription throws, and an optional
+peer sharing the same physical Query. On `7c6b47e12`, all eight histories
+retain a cache watcher. The subscription cases also retain a Query observer.
+The repair invalidates the run, releases its watcher and observer, and
+propagates the original exception. A mutant omitting watcher teardown fails
+all eight. A mutant removing the shared Query fails the two histories that
+attach an observer alongside a peer. These histories cover the cold bootstrap
+before runtime adoption.
+
+The ordered runtime startup oracle also crosses each original history with
+healthy module delivery that takes longer than the former 50 ms deadline.
+The deadline reported a failed recovery in all five delayed histories.
+Awaiting preload preserves the original failure and retirement comparisons
+and lets all five delayed recoveries publish.
+
+### Retention startup cancellation and scan refusal
+
+- **Law.** A subset whose signal aborts before observer admission starts no
+  provider work of its own. A run whose required retention scan fails reports
+  the original error before readiness. Cleanup retires the run's authority to
+  report a later failure. These laws follow the live-query architecture's
+  source cancellation and initial readiness contracts.
+- **Reach.** The warm startup retirement grammar aborts every request or a
+  subset of equivalent requests, with distinct signals and surviving peers.
+  The scan refusal oracle crosses eager and on-demand startup, active and
+  retired runs, and memory and Node SQLite. It injects the expiry metadata at
+  the sync boundary and reads through the storage host before refusing.
+- **RED and GREEN.** On `3cf77708f` the aborted demand can pass observer
+  admission, and all four active scan-refusal histories stay loading. The
+  on-demand scan also produces unhandled rejections. The repaired receivers
+  reject the aborted demands, report the original scan failure once in
+  active runs, and let the retired cases finish without a late report.
+  Restoring the prior startup handoff reproduces both failures.
+- **Limits.** One held retention scan before the first Query observer,
+  one Collection and a controlled provider. The startup retirement
+  comparison covers settlement after maintenance. The cold import owner
+  separately covers settlement while module delivery stays held.
+
+The cold refetch owner also compares retired runs with `throwOnError` true
+and false. The default returns the completed Query result while the retired
+Collection publishes no rows. This follows *Explicit Refetch Inside a
+Handler* in the Query Collection guide.
+
+
+### Startup maintenance rejection and partial admission
+
+- **Law.** A retired or aborted source acquisition keeps its abort outcome
+  when startup maintenance rejects. A live acquisition keeps the original
+  failure. Eager admission after maintenance reports its original failure
+  and rejects waiting refetches before a provider result. Partial startup
+  preserves pre-existing Query cache data and leaves no Collection listener
+  or Query observer from the failed installation. Collection sync-run
+  ownership, initial readiness, and the Query guide's refetch contract
+  authorize these laws.
+- **Reach.** `query-db.retention.startup-scan-refusal` enumerates 32 histories
+  across memory and native Node SQLite. They cross eager and on-demand
+  startup, run retirement, request cancellation, source and persisted-wrapper
+  entry points, and scan, key factory, and observer subscription refusals.
+  Each declared state is reached once. The source continuation checks load
+  outcomes directly because the persisted wrapper has its own fallback
+  settlement. `query-db.ownership.sync-start-refusal` enumerates 48 histories:
+  four validation controls, 32 cold bootstrap histories, eight warm-runtime
+  subscription refusals and four ordinary eager subscription refusals.
+  Its 24 declared states each have two witnesses, with and without a peer. The cold histories
+  cross new and existing cache entries, both storage hosts, bootstrap key
+  generation, bootstrap subscription, installation subscription, and import
+  rejection. They observe error identity, cache contents, mounts, watchers,
+  Collection listeners, observers, and direct-write admission where sync
+  throws before returning.
+- **RED.** On unchanged `c260e11de`, the extended owners expose lost cache
+  data, leaked Collection listeners, discarded eager admission failures,
+  and original scan errors delivered to cancelled or retired acquisitions.
+  The final scan-refusal run has ten failed histories: four eager admission
+  refusals and six cancelled or retired source loads. The earlier startup
+  ownership run exposes twelve failed histories across both storage hosts.
+  Extending the same grammar to warm advanced and ordinary eager startup
+  exposes twelve more observer leaks. They fail before the shared rollback
+  repair. The new-entry observations also reject retained empty Query entries.
+  Partial subscription refusal could additionally orphan a readiness rejection.
+  Admitting the main subscription before creating the wait removes that path.
+- **GREEN and mutants.** The [review record](oracle-reviews/2026-11-30-query-startup-refusal.md) records the exact
+  commands, final source revision, successful campaigns, and four production
+  mutants. The surrounding cold-refetch and retention-expiry histories also
+  check disabled Queries, result application, cleanup and successful startup.
+- **Limits.** These finite histories use one failed startup, one retained
+  entry, controlled provider results and injected refusals. Native SQLite
+  supplies the real persistence scan and durable storage, while the driver
+  supplies identical expired retention metadata at the source sync boundary.
+  The source load comparison does not define the persisted wrapper's fallback
+  policy. Arbitrary user callbacks, multiple processes and browser chunk
+  transport are outside these owner claims.
+The IR identity oracle's output-denotation driver now invokes public
+`compileExpression`. Its finite literal/wrapper model and all comparisons
+remain unchanged. The internal evaluator does not promise cold registration.
+On `c260e11de`, the old internal entry point fails 19 tests with unknown
+`concat`, `coalesce`, or `caseWhen`. The public-path driver passes the existing
+metamorphic, denotation, fixed-history, determinism and corrupted-trace checks.
+This repairs the test's production boundary after evaluator registration moved
+to public entries. It adds no production fallback and changes no product law.
+
+### Cold receivers, constructor refusal, and review integrity
+
+The [Fable and CodeRabbit evaluation](oracle-reviews/2026-11-30-cold-receivers-and-startup-ownership.md)
+records the 2026-11-30 extension, original RED results, mutations, and exact
+validated revision. It preserves the earlier startup-refusal evidence above.
+
+- **Law.** Public built-in IR compilation does not depend on prior builder
+  calls. Parent routing and indexed cursor capabilities cannot disappear
+  silently. A refused startup releases its own partial Query resources and
+  preserves existing cache data and other observers. Fractional bounds must
+  admit a strictly intermediate key. The public APIs, live-query architecture,
+  and replaced fractional-index contract supply these authorities.
+- **Primary owners and reach.** `evaluators.cold-public-ir` now starts with
+  received subscription and snapshot requests. Its Query DB receiving driver
+  reaches scoped direct-row reconciliation and ordered-page compilation with
+  the same independent scalar model. Each opcode/receiver has three operand
+  witnesses, except division's two non-null Query DB inputs. The grammar has
+  613 histories. `subquery.public-parent-routing` crosses public, complete
+  internal, and missing internal capability entries with absent, empty, single,
+  and multiple parent-key streams. The index metadata owner adds two missing
+  constructor-runtime histories. `collection-index.cursor-capability` crosses
+  native/bare readers with absent/present boundaries.
+- **Startup ownership.** The sync-start refusal owner has 73 histories across
+  ordinary eager, cold advanced, and warm advanced receivers. Constructor
+  refusals observe cache entries with infinite retention before teardown.
+  Five histories let an external Query Core observer adopt the new Query
+  inside the throwing callback. Warm reach uses actual runtime entry.
+  Startup maintenance refusal has 40 histories across memory and native
+  SQLite, scan/key/constructor/subscription failure, retirement, cancellation,
+  cache data, and peers. Eager histories claim no cancelled acquisition.
+- **Cold cut.** `ordered-runtime.initial-cut`, in the existing ordered runtime
+  startup owner, holds/releases actual module delivery. Two cold and two warm
+  histories compare immediate and settled rows/status independently of the
+  production module-cache getter. Two corrupt traces fail its comparison.
+  The 2026-11-28 maintainer decision remains unchanged.
+- **Fractional bounds.** `ivm.fractional-key-bounds` is owned by
+  [fractional-index-oracle.test.ts](../../packages/db-ivm/tests/operators/fractional-index-oracle.test.ts).
+  It checks all 169 pairs of thirteen valid/open bounds. The former library
+  supplies compatible valid keys. Strict inequality independently rejects
+  twelve equal and 66 reversed pairs.
+- **RED and GREEN.** Unchanged production fails 313 cold-receiver checks,
+  thirteen startup resource histories, four parent capability histories,
+  two metadata histories, and all 78 contradictory fractional pairs. The
+  corrected cursor comparison rejects a missing capability before delivery.
+  Repaired comparisons pass. The review record distinguishes setup failures
+  and a corrected inclusive-boundary fixture from valid product evidence.
+- **Sensitivity.** Removing opcode support, capability checks, constructor
+  tracking, or deferred admission rollback fails the corresponding comparison.
+  Removing adopted Queries fails five peer controls. Removing import priming
+  passed the old warm claim but fails all eight improved histories. A swapped
+  same-typed binding fails the source wiring check. An unsafe property used
+  only by an imported distribution fixture now fails the mangling scan.
+- **Limits.** Finite scalar/bound domains, one startup refusal/retention entry,
+  bounded peers, real Query Core and native SQLite, and controlled failures and
+  module delivery. These checks establish no browser network-delivery,
+  multi-process, arbitrary custom-alphabet, or arbitrary callback-program claim.
+  No accepted comparison or random run budget was relaxed.
+
+### Public inferred returns and cold window operations
+
+The [2026-11-30 review record](oracle-reviews/2026-11-30-public-returns-and-cold-windows.md)
+preserves the joint pre-edit gate for review 6122081418 and its ten-item audit.
+
+- **Law and authority.** Public inferred compiler/subscription return shapes
+  retain their declared names in a minified consumer. A cold window move waits
+  for startup and its complete acquisition/publication chain. Atomic window
+  publication, cleanup, and the approved cold initial cut authorize these laws.
+- **Primary owners.** `evaluators.cold-public-ir` retains 613 histories and adds
+  a built compiler-result surface observation. Query DB WHERE reconciliation
+  keeps a nonmatching direct row after an empty provider response; ordered
+  receiving separately measures a leading-value read. `ordered-runtime.window-startup`
+  adds 24 enumerated histories, each with reach one: cold/warm module delivery,
+  success/refusal, literal/Promise provider, retirement, and superseding moves.
+  Immediate, held-provider, and settlement cuts compare completion and windows.
+- **Ownership and cursor reach.** Startup refusal now has 81 histories,
+  separating advanced option refusal from an actual prepared-observer
+  subscription refusal. Existing ordinary states have two peer witnesses;
+  adoption states each have one. The 40 startup-maintenance histories observe
+  deferred eager Collection listeners before cleanup. Eight cursor-capability
+  histories cross native/bare readers with absent/1/2/3 boundaries; independent
+  continuation/equality observations cover each adjacent numeric point.
+- **RED and sensitivity.** Unchanged a670d2633 fails twelve built public-result
+  checks and sixteen cold-window histories. Five mutants passed the old checks
+  and fail the improved comparisons: skipped WHERE reconciliation (80), skipped
+  ordered evaluation (80), replacement of the prepared observer (8), omitted
+  deferred listener disposal (14), and a defaulted positional receiver (1).
+  Inclusive cursor continuation fails three native boundary histories. A
+  nested public-result rename absent from receiver strings fails the scanner.
+  Two corrupted traces reject import-only and provider-early completion.
+- **GREEN and limits.** The review record lists final commands and results.
+  Scalar kernels, existing fixed/random budgets, and accepted contracts remain.
+  The histories bound numeric values, one startup, one/two moves, and peers.
+  They use actual core, Query Core and native SQLite with controlled failures.
+  They establish no browser network, multi-process, or arbitrary callback law.
+
+## Unindexed ordered snapshot work (#2491)
+
+The cursor oracle also owns the local ordering observed through
+`Collection.currentStateAsChanges` after preload. It uses an independent
+nullable tuple comparison and the collection's public iteration order to
+judge prefixes and full snapshots, including the order of rows tied on every
+authored term. The leading nested getter has no redundant root-field alias.
+Its four-row driver inserts two copies of each generated tuple under distinct
+keys. The constructed histories copy the generated boundary into the
+candidate's authored terms, with five full ties per campaign for each of
+the exact-width and partial-width grammars.
+
+The #2491 scan work target is at most one read of the stable leading order
+field per input row during one snapshot. Both seeded and random campaigns
+enforce it by counting each row separately for limits zero, one, two, four,
+and no limit. Calibrations reject swapping only the final tied pair after a correct
+prefix, and two reads of one row even when the total remains below four. The
+parent and a mutant that reads values on every comparison both exceed four
+reads. This evidence covers
+unindexed, nullable numeric terms and stable nested getters. It does not
+cover indexed traversal, stateful getters, or adapter continuation.
+
+The [tail-order review](https://github.com/TanStack/db/pull/2502#discussion_r4745793065)
+found that the limit-one and limit-two observations on `ef89740b6` could not
+judge the final tied pair. The added calibration fails with those original
+limits because the check accepts the wrong observation. Including limit four
+and no limit rejects that swap; the cursor oracle's 64 tests pass on unchanged
+production. Each width grammar retains five constructed full-tie histories
+in each fixed-seed and random campaign, with the same generated run budgets.
+
+## B-tree equality conjuncts (#2491)
+
+The WHERE predicate publication oracle runs each history unindexed, with a
+BasicIndex, and with ordinary and custom-comparator BTreeIndex paths. When an
+indexed field has a direct equality conjunct, an additional `optimizedOnly`
+snapshot after subscription and every source transaction must equal the same
+independent Kleene result. These checkpoints distinguish an incorrect exact
+bucket from full-scan fallback and from stale membership after writes. A mutant that supplies an
+empty bucket for a matching B-tree equality conjunct fails both generated
+campaigns and the fixed matching-row history.
+
+
+## Core indexed snapshot oracle review (2026-11-30)
+
+The cursor owner now keeps generated full ties and distinct leading values,
+checks zero-width snapshots with the same tuple model, and binds its legacy
+calibrations to explicit histories. An unrelated builder failure propagates as
+a driver error instead of counting as a law rejection.
+
+The WHERE publication owner observes callback types and keys, retaining
+multiplicity while ignoring independent-key order. Its expected messages come
+from before/after independent predicate membership and accepted changed keys.
+Direct and eligible index-only snapshots run after subscription and every
+source transaction. A built-in BTree path with a custom comparator groups
+non-null values together while exact WHERE equality still distinguishes them.
+
+Constructed conjunction histories move one row out and one row in, then run
+the generated suffix. Each campaign enforces all four receiving paths: scan,
+BasicIndex, BTreeIndex and comparator-group BTreeIndex. Missing-state
+calibrations reject omitted paths. These extend the existing owners; no new
+oracle is introduced. See the [review evidence](oracle-reviews/2026-11-30-core-index-oracle-review.md)
+for source-mutant results, finite limits and the pinned gap runner's unresolved baseline failure.

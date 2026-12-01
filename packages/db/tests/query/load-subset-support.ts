@@ -2,7 +2,8 @@
 // axis pairs that each differ in one request-data field, and the conversion of a
 // demand to LoadSubsetOptions. The identity laws are owned by
 // load-subset-oracle.property.test.ts.
-import { Func, PropRef, Value } from '../../src/query/ir.js'
+import { eq, gt, inArray, lt } from '../../src/query/builder/functions.js'
+import { PropRef, Value } from '../../src/query/ir.js'
 import type { LoadSubsetOptions } from '../../src/types.js'
 
 export type ExactDemand = {
@@ -49,7 +50,7 @@ export const exactDemandAxisPairs: ReadonlyArray<
 export function toLoadSubsetOptions(demand: ExactDemand): LoadSubsetOptions {
   const orderRef = demand.orderField === `rank` ? rankRef : scoreRef
   return {
-    where: new Func(`in`, [scoreRef, new Value([...demand.values])]),
+    where: inArray(scoreRef, new Value([...demand.values])),
     orderBy: [
       {
         expression: orderRef,
@@ -66,14 +67,11 @@ export function toLoadSubsetOptions(demand: ExactDemand): LoadSubsetOptions {
       demand.cursorBoundary === undefined
         ? undefined
         : {
-            whereFrom: new Func(demand.direction === `asc` ? `gt` : `lt`, [
+            whereFrom: (demand.direction === `asc` ? gt : lt)(
               orderRef,
               new Value(demand.cursorBoundary),
-            ]),
-            whereCurrent: new Func(`eq`, [
-              orderRef,
-              new Value(demand.cursorBoundary),
-            ]),
+            ),
+            whereCurrent: eq(orderRef, new Value(demand.cursorBoundary)),
             lastKey: demand.cursorBoundary,
           },
   }

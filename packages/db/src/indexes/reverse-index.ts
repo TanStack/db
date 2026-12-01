@@ -1,11 +1,24 @@
 import { compareKeys } from '@tanstack/db-ivm'
-import type { IndexInterface, IndexOperation, IndexReader } from './base-index'
+import { INDEX_RUNTIME, reversedRangeOperation } from './index-runtime.js'
+import type { IndexRuntime } from './index-runtime.js'
+import type {
+  IndexInterface,
+  IndexOperation,
+  IndexReader,
+  RangeOperation,
+} from './base-index'
 import type { RangeQueryOptions } from './btree-index'
 
 export class ReverseIndex<
   TKey extends string | number,
 > implements IndexReader<TKey> {
   private originalIndex: IndexInterface<TKey>
+
+  get [INDEX_RUNTIME](): IndexRuntime | undefined {
+    return (this.originalIndex as { readonly [INDEX_RUNTIME]?: IndexRuntime })[
+      INDEX_RUNTIME
+    ]
+  }
 
   /**
    * @param nullsFirst - Whether nullish values come first in the reversed
@@ -23,16 +36,9 @@ export class ReverseIndex<
   // Define the reversed operations
 
   lookup(operation: IndexOperation, value: any): Set<TKey> {
-    const reverseOperation =
-      operation === `gt`
-        ? `lt`
-        : operation === `gte`
-          ? `lte`
-          : operation === `lt`
-            ? `gt`
-            : operation === `lte`
-              ? `gte`
-              : operation
+    const reverseOperation = Object.hasOwn(reversedRangeOperation, operation)
+      ? reversedRangeOperation[operation as RangeOperation]
+      : operation
     return this.originalIndex.lookup(reverseOperation, value)
   }
 

@@ -23,20 +23,25 @@ const ownerGroups: ReadonlyArray<
     `browser`,
     `host-quiescence`,
   ],
-  ...[`query`, `electric`, `powersync`, `trailbase`, `convex`].flatMap(
-    (adapter) => [
-      [
-        `db-adapter-conformance/tests/persisted-demand-receiving-oracle.test.ts`,
-        `adapter.${adapter}.persisted-demand`,
-        `node-sqlite`,
-      ] as const,
-      [
-        `browser-db-sqlite-persistence/e2e/adapter-persisted-demand-oracle.browser.test.ts`,
-        `adapter.${adapter}.persisted-demand`,
-        `chromium-opfs`,
-      ] as const,
-    ],
-  ),
+  ...[
+    `query`,
+    `electric`,
+    `powersync`,
+    `trailbase`,
+    `convex`,
+    `supabase`,
+  ].flatMap((adapter) => [
+    [
+      `db-adapter-conformance/tests/persisted-demand-receiving-oracle.test.ts`,
+      `adapter.${adapter}.persisted-demand`,
+      `node-sqlite`,
+    ] as const,
+    [
+      `browser-db-sqlite-persistence/e2e/adapter-persisted-demand-oracle.browser.test.ts`,
+      `adapter.${adapter}.persisted-demand`,
+      `chromium-opfs`,
+    ] as const,
+  ]),
   [
     `db-adapter-conformance/tests/persisted-demand-peer-oracle.test.ts`,
     `adapter.convex.persisted-demand-peer`,
@@ -45,6 +50,16 @@ const ownerGroups: ReadonlyArray<
   [
     `browser-db-sqlite-persistence/e2e/adapter-persisted-demand-peer-oracle.browser.test.ts`,
     `adapter.convex.persisted-demand-peer`,
+    `chromium-opfs`,
+  ],
+  [
+    `db-adapter-conformance/tests/persisted-demand-peer-oracle.test.ts`,
+    `adapter.supabase.persisted-demand-peer`,
+    `node-sqlite`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/adapter-persisted-demand-peer-oracle.browser.test.ts`,
+    `adapter.supabase.persisted-demand-peer`,
     `chromium-opfs`,
   ],
   [
@@ -636,7 +651,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sqlite-boolean-arity-oracle.test.ts`,
     `sqlite-persistence`,
-    `boolean-arity-fixed`,
+    `boolean-arity-fixed cold-received-predicate`,
   ],
   [
     `browser-db-sqlite-persistence/tests/opfs-page-lifecycle-oracle.test.ts`,
@@ -1214,12 +1229,12 @@ const ownerGroups: ReadonlyArray<
   [
     `query-db-collection/tests/ownership-lifecycle.oracle.test.ts`,
     `query-db.ownership`,
-    `reacquisition published-owners direct-lifetime direct-order overlap`,
+    `reacquisition startup-retirement cold-startup-retirement published-owners direct-lifetime direct-order overlap`,
   ],
   [
     `query-db-collection/tests/ownership-settlement.oracle.test.ts`,
     `query-db.ownership`,
-    `application-failure handler-failure empty-result reentrant-receipt invalid-result deferred-result deferred-cleanup recovered-result eager-recovery retained-invalid overlapping-deferral independent-result`,
+    `application-failure cold-refetch sync-start-refusal handler-failure empty-result reentrant-receipt invalid-result deferred-result deferred-cleanup recovered-result eager-recovery retained-invalid overlapping-deferral independent-result`,
   ],
   [
     `query-db-collection/tests/ownership-bottom.oracle.test.ts`,
@@ -1540,6 +1555,11 @@ const ownerGroups: ReadonlyArray<
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
     `persistence`,
     `generation-notice`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
+    `persistence`,
+    `validation-seed-authority retired-validation-seed-authority`,
   ],
   [
     `db-sqlite-persistence-core/tests/persisted-optimistic-history-oracle.property.test.ts`,
@@ -1890,6 +1910,11 @@ const ownerGroups: ReadonlyArray<
     `topk-batch-relations topk-batch-file-independent topk-batch-shared-subtrees topk-batch-unrelated-payloads topk-batch-long-cancellation`,
   ],
   [
+    `db-ivm/tests/operators/fractional-index-oracle.test.ts`,
+    `ivm`,
+    `fractional-key-bounds`,
+  ],
+  [
     `db-ivm/tests/operators/topk-support-window-oracle.test.ts`,
     `ivm`,
     `topk-support-window topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy`,
@@ -1907,6 +1932,36 @@ const ownerGroups: ReadonlyArray<
   ],
   [`db/tests/query/compiler/evaluators-oracle.test.ts`, `evaluators`, `like`],
   [
+    `db/tests/db-client-hydration-authority-oracle.test.ts`,
+    `db-client-hydration`,
+    `held-metadata-authority queued-truncate-authority open-write-intent sync-write-admission`,
+  ],
+  [
+    `db/tests/collection-index-value-oracle.test.ts`,
+    `collection-index`,
+    `runtime-metadata cursor-capability`,
+  ],
+  [
+    `db/tests/query/subquery-user-value-oracle.test.ts`,
+    `subquery`,
+    `public-parent-routing include-payload-projection`,
+  ],
+  [
+    `query-db-collection/tests/reload-housekeeping-oracle.test.ts`,
+    `query-db.retention`,
+    `startup-expiry-race startup-scan-refusal`,
+  ],
+  [
+    `db/tests/query/ordered-runtime-startup-oracle.test.ts`,
+    `ordered-runtime`,
+    `startup initial-cut window-startup`,
+  ],
+  [
+    `db/tests/query/compiler/cold-public-ir-oracle.test.ts`,
+    `evaluators`,
+    `cold-public-ir`,
+  ],
+  [
     `db/tests/sync-metadata-session-oracle.property.test.ts`,
     `sync-metadata-session`,
     [
@@ -1922,22 +1977,27 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-persisted-oracle.test.ts`,
     `sync-metadata-session`,
-    `persisted-flat persisted-nested persisted-seeds persisted-conflicts persisted-cached persisted-nested-seeds persisted-reads persisted-reads-seeds persisted-peers persisted-peers-full persisted-peers-on-demand persisted-seed-reinsert-reload persisted-kept-metadata-durability persisted-queued-metadata-repair`,
+    `persisted-flat persisted-nested persisted-seeds persisted-conflicts persisted-cached persisted-nested-seeds persisted-reads persisted-reads-seeds persisted-peers persisted-peers-full persisted-peers-on-demand persisted-seed-reinsert-reload persisted-kept-metadata-durability persisted-queued-metadata-repair persisted-staged-dependency persisted-read-hold-durability persisted-observed-peer-metadata persisted-restart-seed-metadata persisted-retired-demand-held-rows`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability`,
+    `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability sqlite-read-hold-durability sqlite-observed-peer-metadata sqlite-fresh-restore-before-repair sqlite-coordinator-inline-metadata`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-recovery-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-recovery-schedules`,
+    `sqlite-recovery-schedules sqlite-notice-across-restart sqlite-retirement-during-metadata-read sqlite-baseline-acceptance sqlite-reload-object-authority sqlite-named-gap-trigger sqlite-named-metadata-alongside-row-reload sqlite-ordered-peer-metadata`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-missing-row-oracle.test.ts`,
     `sync-metadata-session`,
     `persisted-missing-row-metadata sqlite-missing-row-metadata`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-buffered-recovery-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-buffered-source-after-silent-peer`,
   ],
   [
     `db-adapter-conformance/tests/reference-adapter-oracle.property.test.ts`,
@@ -2027,6 +2087,101 @@ for (const law of [
 owners.set(
   `collection-lifecycle.gc-retention-boundaries`,
   `packages/db/tests/collection-gc-retention-oracle.property.test.ts`,
+)
+
+for (const property of [
+  `adapter.supabase.eager-reload`,
+  `adapter.supabase.eager-gate`,
+  `adapter.supabase.initial-receipt`,
+]) {
+  owners.set(
+    property,
+    `packages/supabase-db-collection/tests/eager-reload-oracle.property.test.ts`,
+  )
+}
+owners.set(
+  `adapter-conformance.eager-live-source.supabase`,
+  `packages/supabase-db-collection/tests/eager-live-source-oracle.property.test.ts`,
+)
+for (const property of [
+  `adapter-conformance.eager-live-source.supabase.chromium`,
+  `adapter.supabase.eager-reload.chromium`,
+  `adapter.supabase.eager-gate.chromium`,
+  `adapter.supabase.initial-receipt.chromium`,
+]) {
+  owners.set(
+    property,
+    `packages/supabase-db-collection/tests/eager-live-source-oracle.browser.test.ts`,
+  )
+}
+owners.set(
+  `supabase.query-once-aggregate`,
+  `packages/supabase-db-collection/e2e/query-once-aggregate-oracle.e2e.test.ts`,
+)
+owners.set(
+  `supabase.query-once-aggregate.controlled`,
+  `packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.query-once-aggregate.foreign-source`,
+  `packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.filtered-ordered-window.controlled`,
+  `packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.filtered-ordered-window`,
+  `packages/supabase-db-collection/e2e/query-once-aggregate-oracle.e2e.test.ts`,
+)
+owners.set(
+  `supabase.realtime-filter-handoff.local-supabase`,
+  `packages/supabase-db-collection/e2e/realtime-filter-handoff-oracle.e2e.test.ts`,
+)
+
+owners.set(
+  `supabase.startup-ownership`,
+  `packages/supabase-db-collection/tests/persisted-startup-oracle.property.test.ts`,
+)
+
+owners.set(
+  `supabase.patch-concurrency`,
+  `packages/supabase-db-collection/tests/patch-concurrency-oracle.property.test.ts`,
+)
+
+owners.set(
+  `supabase.mutation-confirmation`,
+  `packages/supabase-db-collection/tests/mutation-confirmation-oracle.property.test.ts`,
+)
+
+owners.set(
+  `supabase.db-client-routing`,
+  `packages/supabase-db-collection/tests/db-client-routing-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.startup-resources`,
+  `packages/supabase-db-collection/tests/db-client-routing-oracle.property.test.ts`,
+)
+owners.set(
+  `query-db.startup-resources`,
+  `packages/query-db-collection/tests/ownership-lifecycle.oracle.test.ts`,
+)
+
+owners.set(
+  `supabase.query-client-ownership`,
+  `packages/supabase-db-collection/tests/query-client-ownership-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.realtime-filter-handoff`,
+  `packages/supabase-db-collection/tests/query-client-ownership-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.realtime-owner-replacement`,
+  `packages/supabase-db-collection/tests/query-client-ownership-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.realtime-receipt`,
+  `packages/supabase-db-collection/tests/realtime-receipt-oracle.property.test.ts`,
 )
 
 for (const property of registeredOracleProperties) {
@@ -2475,14 +2630,34 @@ const reseededProperties = new Set<string>()
 // Keep their literal registry names here; the owner groups still supply their
 // receiving files and any shared source module.
 const enumeratedProperties = new Set([
+  `adapter.supabase.persisted-demand-peer.node-sqlite`,
+  `adapter.supabase.persisted-demand-peer.chromium-opfs`,
+  `evaluators.cold-public-ir`,
+  `sqlite-persistence.cold-received-predicate`,
+  `query-db.ownership.sync-start-refusal`,
+  `ordered-runtime.startup`,
+  `ordered-runtime.initial-cut`,
+  `ordered-runtime.window-startup`,
+  `query-db.retention.startup-expiry-race`,
+  `query-db.retention.startup-scan-refusal`,
+  `subquery.public-parent-routing`,
+  `subquery.include-payload-projection`,
+  `collection-index.runtime-metadata`,
+  `collection-index.cursor-capability`,
+  `ivm.fractional-key-bounds`,
   `adapter.convex.persisted-demand-peer.node-sqlite`,
   `adapter.convex.persisted-demand-peer.chromium-opfs`,
-  ...[`query`, `electric`, `powersync`, `trailbase`, `convex`].flatMap(
-    (adapter) => [
-      `adapter.${adapter}.persisted-demand.node-sqlite`,
-      `adapter.${adapter}.persisted-demand.chromium-opfs`,
-    ],
-  ),
+  ...[
+    `query`,
+    `electric`,
+    `powersync`,
+    `trailbase`,
+    `convex`,
+    `supabase`,
+  ].flatMap((adapter) => [
+    `adapter.${adapter}.persisted-demand.node-sqlite`,
+    `adapter.${adapter}.persisted-demand.chromium-opfs`,
+  ]),
   `adapter.electric.mutation-confirmation`,
   `adapter.electric.mutation-confirmation.chromium`,
   `local-storage.write-order.chromium`,
@@ -2507,6 +2682,8 @@ const enumeratedProperties = new Set([
   `query-db.ownership.direct-order`,
   `query-db.ownership.overlap`,
   `query-db.ownership.application-failure`,
+  `query-db.ownership.cold-startup-retirement`,
+  `query-db.ownership.cold-refetch`,
   `query-db.ownership.handler-failure`,
   `query-db.ownership.empty-result`,
   `query-db.ownership.reentrant-receipt`,
@@ -2620,6 +2797,7 @@ const nativeSyncMetadataProperties = new Set(
     `persisted-seed-reinsert-reload`,
     `persisted-kept-metadata-durability`,
     `persisted-queued-metadata-repair`,
+    `persisted-staged-dependency`,
     `persisted-nested`,
     `persisted-seeds`,
     `persisted-cached`,
@@ -2839,6 +3017,7 @@ const ownerReplayConfigs = new Map([
     `adapter-persisted-demand-peer-oracle.browser.test.ts`,
     `adapter-persisted-demand-acceptance-oracle.browser.test.ts`,
     `persisted-source-fifo-oracle.browser.test.ts`,
+    `reload-class-oracle.browser.test.ts`,
     `resume-row-projection-oracle.browser.test.ts`,
     `native-powersync-batch-decode-oracle.browser.test.ts`,
     `trailbase-mutation-events-oracle.browser.test.ts`,
@@ -2931,6 +3110,18 @@ const ownerReplayConfigs = new Map([
   [
     `packages/browser-db-sqlite-persistence/tests/native-browser-context-oracle.test.ts`,
     `vitest.adapter-oracles.config.ts`,
+  ],
+  [
+    `packages/supabase-db-collection/tests/eager-live-source-oracle.browser.test.ts`,
+    `vitest.browser-oracles.config.ts`,
+  ],
+  [
+    `packages/supabase-db-collection/e2e/query-once-aggregate-oracle.e2e.test.ts`,
+    `vitest.e2e.config.ts`,
+  ],
+  [
+    `packages/supabase-db-collection/e2e/realtime-filter-handoff-oracle.e2e.test.ts`,
+    `vitest.e2e.config.ts`,
   ],
   [
     `packages/convex-db-collection/e2e/backend-oracle.test.ts`,

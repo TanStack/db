@@ -5,6 +5,7 @@ import { nativePowerSyncPersistedDemandSource } from '../../powersync-db-collect
 import { openBrowserReceivingDatabase } from '../../powersync-db-collection/tests/native-receiving-browser'
 import { trailBasePersistedDemandSource } from '../../trailbase-db-collection/tests/persisted-demand-source'
 import { convexPersistedDemandSource } from '../../convex-db-collection/tests/persisted-demand-source'
+import { supabasePersistedDemandSource } from '../../supabase-db-collection/tests/persisted-demand-source'
 import { observePersistedDemandReceiving } from '../../db-adapter-conformance/tests/persisted-demand-receiving-driver'
 import { retainOracleCleanupObservation } from '../../db/tests/oracle-cleanup'
 import {
@@ -15,6 +16,7 @@ import { removeStartupOPFSArtifacts } from './persisted-startup-opfs-cleanup'
 import type { DemandReceivingHistory } from '../../db-adapter-conformance/tests/persisted-demand-receiving-driver'
 
 const factories = {
+  supabase: supabasePersistedDemandSource,
   query: createQueryPersistedDemandSource,
   electric: createElectricPersistedDemandSource,
   powersync: nativePowerSyncPersistedDemandSource(openBrowserReceivingDatabase),

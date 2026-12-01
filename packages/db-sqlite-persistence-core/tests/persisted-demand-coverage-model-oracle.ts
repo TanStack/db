@@ -149,11 +149,15 @@ export type QuerySpec = FilterSpec | JoinSpec
 /** How a source answers the loads that its log neither settles nor fails. */
 export type OfflineUpstream = `never answers` | `fails at once`
 
+export type DemandLoadSettlement = `pending` | `fulfilled` | `rejected`
+
 export type QueryObservation = {
   // Record every public lifecycle value, including an unexpected crash or
   // cleanup. Mapping those values to loading would conceal a law violation.
   status: CollectionStatus
   rows?: ReadonlyArray<string | Readonly<Record<string, unknown>>>
+  /** Settlements at the adapter boundary, in the order of sent loads. */
+  loadSettlements?: ReadonlyArray<DemandLoadSettlement>
 }
 
 export type CoverageReach =
@@ -509,9 +513,9 @@ export function expectedObservations(
     const loads = query.sent.map((load) => {
       if (complete.has(collection) && load.refetch !== true) {
         reach(`settled from a completed full sync`)
-        return `settled` as const
+        return `fulfilled` as const
       }
-      if (settledByUpstream.has(load)) return `settled` as const
+      if (settledByUpstream.has(load)) return `fulfilled` as const
       const upstreamFailed =
         failed.has(load) || record.upstream === `fails at once`
       const isCovered = covered(load)
@@ -519,29 +523,33 @@ export function expectedObservations(
         reach(
           isWindow(query.spec) ? `window covered offline` : `covered offline`,
         )
-        if (upstreamFailed || waitPassed(load)) return `settled` as const
+        if (upstreamFailed || waitPassed(load)) return `fulfilled` as const
         reach(`covered load waits for the deadline`)
-        return `waiting` as const
+        return `pending` as const
       }
       reach(`uncovered offline`)
       if (upstreamFailed) {
         reach(`uncovered load fails with its upstream`)
-        return `failed` as const
+        return `rejected` as const
       }
-      return `waiting` as const
+      return `pending` as const
     })
     if (
       isWindow(query.spec) &&
-      loads[0] === `settled` &&
-      loads.includes(`waiting`)
+      loads[0] === `fulfilled` &&
+      loads.includes(`pending`)
     ) {
       reach(`tie-boundary load uncovered`)
     }
-    expected[name] = loads.includes(`failed`)
+    expected[name] = loads.includes(`rejected`)
       ? { status: `error` }
-      : loads.every((load) => load === `settled`)
+      : loads.every((load) => load === `fulfilled`)
         ? { status: `ready`, rows: readQuery(query.spec, rowsIn) }
         : { status: `loading` }
+    // Judge the exact demand separately when its settlement is observed.
+    // An uncovered tie-boundary load can keep the query loading even if
+    // the ordered load settled from invalid coverage.
+    if (query.observed.loadSettlements) expected[name].loadSettlements = loads
   }
   return expected
 }
@@ -571,6 +579,14 @@ export function coverageViolations(
   for (const [name, query] of Object.entries(record.queries)) {
     const want = expected[name]!
     const got = query.observed
+    if (
+      JSON.stringify(want.loadSettlements) !==
+      JSON.stringify(got.loadSettlements)
+    ) {
+      violations.push(
+        `query ${name}: expected load settlements ${JSON.stringify(want.loadSettlements)}, observed ${JSON.stringify(got.loadSettlements)}`,
+      )
+    }
     const ordered = !(`join` in query.spec) && query.spec.orderByRank === true
     const rows = (observation: QueryObservation) => {
       const list = (observation.rows ?? []).map((row) => JSON.stringify(row))
