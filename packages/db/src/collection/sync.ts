@@ -356,10 +356,10 @@ export class CollectionSyncManager<
                 messageWithOptionalKey.type === `insert`
                   ? (`insert` as const)
                   : (
-                      messageWithOptionalKey as {
-                        [syncWriteNamesWholeRow]?: true
-                      }
-                    )[syncWriteNamesWholeRow]
+                        messageWithOptionalKey as {
+                          [syncWriteNamesWholeRow]?: true
+                        }
+                      )[syncWriteNamesWholeRow]
                     ? (`update` as const)
                     : undefined,
             } as OptimisticChangeMessage<TOutput, TKey> & {
