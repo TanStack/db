@@ -25,7 +25,7 @@
  *
  * **Consolidated multiplicity tracking** (built into Index):
  * - Each Index maintains sum of multiplicities per key internally
- * - Provides O(1) presence checks: `index.hasPresence(key)` and `index.getConsolidatedMultiplicity(key)`
+ * - Provides O(1) presence checks through `index.getConsolidatedMultiplicity(key)`
  * - Avoids scanning entire index buckets just to check if key has any rows
  *
  * ## Join Types
@@ -48,11 +48,14 @@
  * - **Bag semantics**: Proper multiplicity handling including negatives
  */
 
-import { BinaryOperator, DifferenceStreamWriter } from '../graph.js'
-import { StreamBuilder } from '../d2.js'
+import { BinaryOperator } from '../graph.js'
+import { binaryOperator } from '../unary-operator.js'
 import { MultiSet } from '../multiset.js'
 import { Index } from '../indexes.js'
-import type { DifferenceStreamReader } from '../graph.js'
+import type {
+  DifferenceStreamReader,
+  DifferenceStreamWriter,
+} from '../graph.js'
 import type { IStreamBuilder, KeyValue, PipedOperator } from '../types.js'
 
 /**
@@ -91,13 +94,17 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
     )
 
     // Early-out if nothing changed
-    if (deltaA.size === 0 && deltaB.size === 0) return
+    if (deltaA.size + deltaB.size === 0) return
 
     const results = new MultiSet<any>()
 
     // Emit inner results (all modes except anti)
     if (this.#mode !== `anti`) {
-      this.emitInnerResults(deltaA, deltaB, results)
+      // Emit the three standard delta terms: ΔA⋈B_old, A_old⋈ΔB, ΔA⋈ΔB
+      if (deltaA.size > 0) results.extend(deltaA.join(this.#indexB))
+      if (deltaB.size > 0) results.extend(this.#indexA.join(deltaB))
+      if (deltaA.size > 0 && deltaB.size > 0)
+        results.extend(deltaA.join(deltaB))
     }
 
     // Emit left outer/anti results
@@ -106,12 +113,26 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
       this.#mode === `full` ||
       this.#mode === `anti`
     ) {
-      this.emitLeftOuterResults(deltaA, deltaB, results)
+      this.emitOuterResults(
+        deltaA,
+        deltaB,
+        this.#indexA,
+        this.#indexB,
+        results,
+        (value) => [value, null],
+      )
     }
 
     // Emit right outer results
     if (this.#mode === `right` || this.#mode === `full`) {
-      this.emitRightOuterResults(deltaA, deltaB, results)
+      this.emitOuterResults(
+        deltaB,
+        deltaA,
+        this.#indexB,
+        this.#indexA,
+        results,
+        (value) => [null, value],
+      )
     }
 
     // Update state and send results
@@ -127,121 +148,34 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
     }
   }
 
-  private emitInnerResults(
-    deltaA: Index<K, V1>,
-    deltaB: Index<K, V2>,
-    results: MultiSet<any>,
+  private emitOuterResults<V, Other>(
+    delta: Index<K, V>,
+    otherDelta: Index<K, Other>,
+    installed: Index<K, V>,
+    otherInstalled: Index<K, Other>,
+    results: MultiSet<[K, [V1 | null, V2 | null]]>,
+    extend: (value: V) => [V1 | null, V2 | null],
   ): void {
-    // Emit the three standard delta terms: ΔA⋈B_old, A_old⋈ΔB, ΔA⋈ΔB
-    if (deltaA.size > 0) results.extend(deltaA.join(this.#indexB))
-    if (deltaB.size > 0) results.extend(this.#indexA.join(deltaB))
-    if (deltaA.size > 0 && deltaB.size > 0) results.extend(deltaA.join(deltaB))
-  }
-
-  private emitLeftOuterResults(
-    deltaA: Index<K, V1>,
-    deltaB: Index<K, V2>,
-    results: MultiSet<any>,
-  ): void {
-    // Emit unmatched left rows from deltaA
-    if (deltaA.size > 0) {
-      for (const [key, valueIterator] of deltaA.entriesIterators()) {
-        const currentMultiplicityB =
-          this.#indexB.getConsolidatedMultiplicity(key)
-        const deltaMultiplicityB = deltaB.getConsolidatedMultiplicity(key)
-        const finalMultiplicityB = currentMultiplicityB + deltaMultiplicityB
-
-        if (finalMultiplicityB === 0) {
-          for (const [value, multiplicity] of valueIterator) {
-            if (multiplicity !== 0) {
-              results.add([key, [value, null]], multiplicity)
-            }
-          }
+    // A changed row is unmatched when the opposite side's final mass is zero.
+    for (const key of delta.keys()) {
+      const finalMass =
+        otherInstalled.getConsolidatedMultiplicity(key) +
+        otherDelta.getConsolidatedMultiplicity(key)
+      if (finalMass === 0) {
+        for (const [value, weight] of delta.get(key)) {
+          results.add([key, extend(value)], weight)
         }
       }
     }
 
-    // Handle presence transitions from right side changes
-    if (deltaB.size > 0) {
-      for (const key of deltaB.getPresenceKeys()) {
-        const before = this.#indexB.getConsolidatedMultiplicity(key)
-        const deltaMult = deltaB.getConsolidatedMultiplicity(key)
-        if (deltaMult === 0) continue
-        const after = before + deltaMult
-
-        // Skip transition handling if presence doesn't flip (both zero or both non-zero)
-        // Note: Index updates happen later regardless - we're only skipping null-extension emissions here
-        if ((before === 0) === (after === 0)) continue
-
-        // Determine the type of transition:
-        // - 0 → non-zero: Right becomes non-empty, left rows transition from unmatched to matched
-        //   → RETRACT previously emitted null-extended rows (emit with negative multiplicity)
-        // - non-zero → 0: Right becomes empty, left rows transition from matched to unmatched
-        //   → EMIT new null-extended rows (emit with positive multiplicity)
-        const transitioningToMatched = before === 0
-
-        for (const [value, multiplicity] of this.#indexA.getIterator(key)) {
-          if (multiplicity !== 0) {
-            results.add(
-              [key, [value, null]],
-              transitioningToMatched ? -multiplicity : +multiplicity,
-            )
-          }
-        }
-      }
-    }
-  }
-
-  private emitRightOuterResults(
-    deltaA: Index<K, V1>,
-    deltaB: Index<K, V2>,
-    results: MultiSet<any>,
-  ): void {
-    // Emit unmatched right rows from deltaB
-    if (deltaB.size > 0) {
-      for (const [key, valueIterator] of deltaB.entriesIterators()) {
-        const currentMultiplicityA =
-          this.#indexA.getConsolidatedMultiplicity(key)
-        const deltaMultiplicityA = deltaA.getConsolidatedMultiplicity(key)
-        const finalMultiplicityA = currentMultiplicityA + deltaMultiplicityA
-
-        if (finalMultiplicityA === 0) {
-          for (const [value, multiplicity] of valueIterator) {
-            if (multiplicity !== 0) {
-              results.add([key, [null, value]], multiplicity)
-            }
-          }
-        }
-      }
-    }
-
-    // Handle presence transitions from left side changes
-    if (deltaA.size > 0) {
-      for (const key of deltaA.getPresenceKeys()) {
-        const before = this.#indexA.getConsolidatedMultiplicity(key)
-        const deltaMult = deltaA.getConsolidatedMultiplicity(key)
-        if (deltaMult === 0) continue
-        const after = before + deltaMult
-
-        // Skip transition handling if presence doesn't flip (both zero or both non-zero)
-        // Note: Index updates happen later regardless - we're only skipping null-extension emissions here
-        if ((before === 0) === (after === 0)) continue
-
-        // Determine the type of transition:
-        // - 0 → non-zero: Left becomes non-empty, right rows transition from unmatched to matched
-        //   → RETRACT previously emitted null-extended rows (emit with negative multiplicity)
-        // - non-zero → 0: Left becomes empty, right rows transition from matched to unmatched
-        //   → EMIT new null-extended rows (emit with positive multiplicity)
-        const transitioningToMatched = before === 0
-
-        for (const [value, multiplicity] of this.#indexB.getIterator(key)) {
-          if (multiplicity !== 0) {
-            results.add(
-              [key, [null, value]],
-              transitioningToMatched ? -multiplicity : +multiplicity,
-            )
-          }
-        }
+    // A peer presence transition changes the null extension of installed rows.
+    // Both indexes still reflect the state before appending this turn's deltas.
+    for (const key of otherDelta.getPresenceKeys()) {
+      const before = otherInstalled.getConsolidatedMultiplicity(key)
+      const after = before + otherDelta.getConsolidatedMultiplicity(key)
+      if ((before === 0) === (after === 0)) continue
+      for (const [value, weight] of installed.get(key)) {
+        results.add([key, extend(value)], before === 0 ? -weight : weight)
       }
     }
   }
@@ -259,26 +193,15 @@ export function join<
   T,
 >(
   other: IStreamBuilder<KeyValue<K, V2>>,
-  type: JoinType = `inner`,
+  type?: JoinType,
 ): PipedOperator<T, KeyValue<K, [V1 | null, V2 | null]>> {
-  return (
-    stream: IStreamBuilder<T>,
-  ): IStreamBuilder<KeyValue<K, [V1 | null, V2 | null]>> => {
-    if (stream.graph !== other.graph) {
-      throw new Error(`Cannot join streams from different graphs`)
-    }
-    const output = new StreamBuilder<KeyValue<K, [V1 | null, V2 | null]>>(
-      stream.graph,
-      new DifferenceStreamWriter<KeyValue<K, [V1 | null, V2 | null]>>(),
-    )
-    const operator = new JoinOperator<K, V1, V2>(
-      stream.graph.getNextOperatorId(),
-      stream.connectReader() as DifferenceStreamReader<KeyValue<K, V1>>,
-      other.connectReader(),
-      output.writer,
-      type,
-    )
-    stream.graph.addOperator(operator)
-    return output
-  }
+  return binaryOperator<
+    KeyValue<K, V1>,
+    KeyValue<K, V2>,
+    KeyValue<K, [V1 | null, V2 | null]>,
+    [JoinType | undefined]
+  >(JoinOperator<K, V1, V2>, other, `join`, type) as PipedOperator<
+    T,
+    KeyValue<K, [V1 | null, V2 | null]>
+  >
 }

@@ -19,6 +19,11 @@ const ownerGroups: ReadonlyArray<
   readonly [string, string, string] | readonly [string, string, string, string]
 > = [
   [
+    `db-ivm/tests/graph-wiring-oracle.test.ts`,
+    `ivm`,
+    `factory-admission factory-source-graph factory-operator-id`,
+  ],
+  [
     `browser-db-sqlite-persistence/tests/host-quiescence-oracle.test.ts`,
     `browser`,
     `host-quiescence`,
@@ -1769,7 +1774,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/index-refinement-oracle.property.test.ts`,
     `ivm`,
-    `index-refinement`,
+    `index-refinement index-prefix-invariant`,
   ],
   [
     `offline-transactions/tests/KeyScheduler-oracle.property.test.ts`,
@@ -1907,7 +1912,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/operators/topk-support-window-oracle.test.ts`,
     `ivm`,
-    `topk-support-window topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy`,
+    `topk-support-window topk-default-support topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy`,
   ],
   [
     `db-sqlite-persistence-core/tests/sqlite-boolean-arity-oracle.test.ts`,
@@ -2554,6 +2559,7 @@ const replayTestNames = new Map([
   [`ivm.hash-value`, `ivm\\.hash-value > random seed`],
   [`ivm.incrementalization-law`, `ivm\\.incrementalization-law > random seed`],
   [`ivm.topk-support-window`, `ivm\\.topk-support-window > random seed`],
+  [`ivm.topk-default-support`, `ivm\\.topk-default-support > random seed`],
   [`ivm.topk-numeric-window`, `ivm\\.topk-numeric-window > random seed`],
   [
     `ivm.topk-negative-window-array`,

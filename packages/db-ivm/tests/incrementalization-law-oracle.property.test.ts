@@ -16,6 +16,7 @@ import {
   differs,
   oracleProperty,
   pass,
+  violation,
 } from '../../db/tests/oracle-property.js'
 import {
   forwardAssertionJudgment,
@@ -55,13 +56,22 @@ import {
   weightedWorld,
   withoutIndex,
 } from './incrementalization-law-domain-oracle.js'
-import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
+import type {
+  GeneratedHistories,
+  Observation,
+  OraclePropertyOptions,
+  Verdict,
+} from '../../db/tests/oracle-property.js'
 import type { Arbitrary } from 'fast-check'
 import type {
   IncrementalizationComparisonRecorder,
   IncrementalizationReach,
+  Weighted,
 } from './incrementalization-law-oracle.js'
-import type { Keyed } from './incrementalization-law-domain-oracle.js'
+import type {
+  Keyed,
+  OuterJoinOutput,
+} from './incrementalization-law-domain-oracle.js'
 
 /**
  * # Does incremental execution equal full recomputation?
@@ -108,6 +118,15 @@ import type { Keyed } from './incrementalization-law-domain-oracle.js'
  * ties would change the distinct-rank rule; non-JSON identities need another
  * value policy. Neither arbitrary ties nor intermediate message order is a
  * generated claim here.
+ * Anti joins use the same binary worlds and comparisons: a left row remains,
+ * null-extended with its original weight, exactly when its peer key has zero
+ * total weight. The anti-join contract in operators/join-types.test.ts supplies
+ * this membership rule. A constructed four-world prefix keeps two left keys
+ * while one peer key becomes present, loses only part of its support, and
+ * becomes absent. It retains up to three generated continuation worlds, within
+ * the original 2-7-world grammar. Thus every original random history remains
+ * available, while both campaigns must judge matched and unmatched keys and
+ * both directions of peer-presence change.
  *
  * Before this repair the groupBy branch observed only sums. Truthiness defects
  * in `min` and `max` were therefore outside both its model and its assertions.
@@ -200,7 +219,9 @@ function incrementalizationReferences(
   _history: unknown,
   trace: ReadonlyArray<Observation>,
 ) {
-  return trace.map(({ value }) => (value as Comparison).expected)
+  return trace.map(({ checkpoint, value }) =>
+    checkpoint === `reach` ? [] : (value as Comparison).expected,
+  )
 }
 function checkIncrementalization(
   _history: unknown,
@@ -208,6 +229,7 @@ function checkIncrementalization(
   expected: Array<Array<[string, number]>>,
 ): Verdict {
   for (const [at, { checkpoint, value }] of trace.entries()) {
+    if (checkpoint === `reach`) continue
     const comparison = value as Comparison
     // Preserve the shared checker's JSON-normalized relation comparison.
     const mismatch = differs(
@@ -221,10 +243,111 @@ function checkIncrementalization(
   return pass
 }
 
+// Anti join suppresses every left row whose key has nonzero peer mass. Full
+// recomputation needs no installed index or transition classifier: sum the
+// peer relation, then select the unmatched left rows with their own weights.
+function antiJoined(
+  left: Weighted<Keyed>,
+  right: Weighted<Keyed>,
+): Weighted<OuterJoinOutput> {
+  const peers = new Map<number, number>()
+  for (const [[key], weight] of right)
+    peers.set(key, (peers.get(key) ?? 0) + weight)
+  return left
+    .filter(([[key]]) => (peers.get(key) ?? 0) === 0)
+    .map(([[key, value], weight]) => [[key, [value, null]], weight])
+}
+
+type BinaryWorlds = Array<[Weighted<Keyed>, Weighted<Keyed>]>
+const ANTI_STATES = [
+  `anti matched and unmatched left keys`,
+  `anti peer became present`,
+  `anti peer stayed present after partial removal`,
+  `anti peer became absent`,
+] as const
+const antiConstructions = new WeakSet<BinaryWorlds>()
+
+// Keep the original arbitrary unchanged. The prefix varies keys, values and
+// weights from its generated base; its four worlds plus at most three suffix
+// worlds remain members of that same arbitrary. Partial removal distinguishes
+// peer presence from a boolean toggle or a count that ignores surviving rows.
+function antiPresenceCycle(generated: BinaryWorlds): BinaryWorlds {
+  const [[key, value], weight] = generated.flatMap(([left]) => left)[0] ?? [
+    [0, 0],
+    1,
+  ]
+  const [[, peerValue], peerWeight] = generated.flatMap(
+    ([, right]) => right,
+  )[0] ?? [[key, value], 1]
+  const left: Weighted<Keyed> = [
+    [[key, value], weight],
+    [[(key + 1) % 4, value === 0 ? 0 : -value], peerWeight],
+  ]
+  const peer: Weighted<Keyed> = [[[key, peerValue], 1]]
+  const history: BinaryWorlds = [
+    [left, []],
+    [
+      left,
+      [...peer, [[key, peerValue === 3 ? -3 : peerValue + 1], peerWeight]],
+    ],
+    [left, peer],
+    [left, []],
+    ...generated.slice(0, 3),
+  ]
+  antiConstructions.add(history)
+  return history
+}
+
+// Reach comes from the input worlds actually run through the anti receiver,
+// after its relation comparisons complete. A presence change counts only when
+// the same left row survives across that change, so a fresh insertion cannot
+// stand in for retracting or restoring an installed unmatched row.
+function antiReach(worlds: BinaryWorlds): Set<string> {
+  const reached = new Set<string>()
+  const mass = (right: Weighted<Keyed>, key: number) =>
+    right.reduce(
+      (sum, [[peer], weight]) => sum + (peer === key ? weight : 0),
+      0,
+    )
+  for (const [at, [left, right]] of worlds.entries()) {
+    const matched = left.some(([[key]]) => mass(right, key) !== 0)
+    const unmatched = left.some(([[key]]) => mass(right, key) === 0)
+    if (matched && unmatched) reached.add(ANTI_STATES[0])
+    const previous = worlds[at - 1]
+    if (!previous) continue
+    for (const [[key, value]] of left) {
+      if (
+        !previous[0].some(
+          ([[oldKey, oldValue]]) => oldKey === key && oldValue === value,
+        )
+      )
+        continue
+      const before = mass(previous[1], key)
+      const after = mass(right, key)
+      if (before === 0 && after > 0) reached.add(ANTI_STATES[1])
+      if (before > after && after > 0) reached.add(ANTI_STATES[2])
+      if (before > 0 && after === 0) reached.add(ANTI_STATES[3])
+    }
+  }
+  return reached
+}
+
 function registerIncrementalization<T>(
   name: string,
   arbitrary: Arbitrary<T>,
-  drive: (history: T, reach: CampaignReach) => Promise<void>,
+  drive: (
+    history: T,
+    reach: CampaignReach,
+    entered: (state: string) => void,
+  ) => Promise<void>,
+  options: {
+    histories?: Pick<GeneratedHistories<T>, `states` | `constructed`>
+    requiredStates?: (history: T) => ReadonlyArray<string>
+    calibrations?: OraclePropertyOptions<
+      T,
+      Array<Array<[string, number]>>
+    >[`calibrations`]
+  } = {},
 ) {
   describe(name, () => {
     let reach: CampaignReach
@@ -247,6 +370,10 @@ function registerIncrementalization<T>(
         authority: `The existing DBSP accumulation/difference law and direct evaluators documented above.`,
         limits: `The original bounded JSON relation, delivery and operator domains; message order and client publication remain outside this owner.`,
       },
+      // Mutation runs compare instrumented source-site work with unmodified
+      // execution of the same history. This deterministic comparison bounds
+      // neither elapsed/JIT time nor work hidden inside a builtin call.
+      work: { ratio: 1 },
       owns: [
         `src/operators/map.ts#map`,
         `src/operators/filter.ts#filter`,
@@ -257,17 +384,38 @@ function registerIncrementalization<T>(
         `src/operators/orderBy.ts#orderByWithFractionalIndex`,
         `src/operators/groupedOrderBy.ts#groupedOrderByWithFractionalIndex`,
       ],
-      histories: { arbitrary, runs: 100, fixedSeeds: [1741] },
+      histories: {
+        arbitrary,
+        runs: 100,
+        fixedSeeds: [1741],
+        ...options.histories,
+      },
       model: incrementalizationReferences,
       driver: async (history, observe) => {
         observeComparison = observe
         try {
-          await drive(history, reach)
+          await drive(history, reach, (state) => observe(`reach`, state))
         } finally {
           observeComparison = undefined
         }
       },
-      check: checkIncrementalization,
+      check: (history, trace, expected) => {
+        const verdict = checkIncrementalization(history, trace, expected)
+        if (verdict.kind === `violation`) return verdict
+        for (const state of options.requiredStates?.(history) ?? [])
+          if (
+            !trace.some(
+              (entry) => entry.checkpoint === `reach` && entry.value === state,
+            )
+          )
+            return violation(
+              `constructed states`,
+              `constructed history missed ${state}`,
+              `constructed reach`,
+            )
+        return pass
+      },
+      calibrations: options.calibrations,
     })
   })
 }
@@ -576,7 +724,7 @@ describe(`DBSP incrementalization laws`, () => {
       minLength: 2,
       maxLength: 7,
     }),
-    async (generated, reach) => {
+    async (generated, reach, entered) => {
       await setImmediate()
       const worlds = generated.map(([left, right]) => ({ left, right }))
       const batches = worlds.slice(1).map((next, index) => ({
@@ -638,6 +786,18 @@ describe(`DBSP incrementalization laws`, () => {
         evaluate: rightJoined,
       })
       reach.binary({
+        name: `anti join`,
+        initialLeft: worlds[0]!.left,
+        initialRight: worlds[0]!.right,
+        batches,
+        leftPolicy: keyedPolicy,
+        rightPolicy: keyedPolicy,
+        outputPolicy: outerJoinPolicy,
+        build: (left, right) => left.pipe(join(right, `anti`)),
+        evaluate: antiJoined,
+      })
+      for (const state of antiReach(generated)) entered(state)
+      reach.binary({
         name: `join then grouped reduction`,
         initialLeft: worlds[0]!.left,
         initialRight: worlds[0]!.right,
@@ -667,6 +827,32 @@ describe(`DBSP incrementalization laws`, () => {
           ),
         evaluate: joinedSums,
       })
+    },
+    {
+      histories: {
+        states: ANTI_STATES,
+        constructed: [
+          {
+            name: `anti peer presence cycle`,
+            enters: ANTI_STATES,
+            build: antiPresenceCycle,
+          },
+        ],
+      },
+      requiredStates: (history) =>
+        antiConstructions.has(history) ? ANTI_STATES : [],
+      calibrations: [
+        {
+          name: `omits constructed anti presence reach`,
+          history: { constructed: `anti peer presence cycle` },
+          law: `constructed reach`,
+          corrupt: (trace) =>
+            trace.filter(
+              (entry) =>
+                entry.checkpoint !== `reach` || entry.value !== ANTI_STATES[3],
+            ),
+        },
+      ],
     },
   )
 
