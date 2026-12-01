@@ -82,8 +82,8 @@ Query collections with `useLiveQuery`. Mutations are methods on the collection, 
 
 ```tsx
 import { useLiveQuery, eq } from '@tanstack/react-db'
-import { todosCollection } from './collections'
 
+// todosCollection is the collection created in Basic Usage.
 function Todos() {
   const { data: todos, isLoading } = useLiveQuery({
     query: (q) =>
@@ -262,7 +262,7 @@ If the server rejects a mutation (for example, because an RLS policy denies it),
 
 ```typescript
 // Applies instantly; rolls back if Postgres or RLS rejects it
-todosCollection.update(todoId, (draft) => {
+todosCollection.update('todo-1', (draft) => {
   draft.completed = true
 })
 ```
@@ -363,10 +363,7 @@ import { supabaseCollectionOptions } from '@tanstack/supabase-db-collection'
 import { createClient } from '@supabase/supabase-js'
 import { z } from 'zod'
 
-const supabase = createClient(
-  import.meta.env.VITE_SUPABASE_URL,
-  import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY
-)
+const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY)
 
 // Define the schema for a single row
 const todoSchema = z.object({

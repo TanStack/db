@@ -101,6 +101,7 @@ Under a `DbClient`, wrap the options in `collectionOptions` and materialize with
 ```typescript
 import { QueryClient } from '@tanstack/query-core'
 import { DbClient, collectionOptions } from '@tanstack/db'
+import { supabaseCollectionOptions } from '@tanstack/supabase-db-collection'
 
 const todosDescriptor = collectionOptions(
   supabaseCollectionOptions({
@@ -120,6 +121,13 @@ const todos = dbClient.collection(todosDescriptor)
 ```tsx
 import { createCollection, useLiveQuery, eq } from '@tanstack/react-db'
 import { supabaseCollectionOptions } from '@tanstack/supabase-db-collection'
+import { z } from 'zod'
+
+const todoSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  completed: z.boolean(),
+})
 
 const todosCollection = createCollection(
   supabaseCollectionOptions({
