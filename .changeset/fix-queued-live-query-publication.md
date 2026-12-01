@@ -8,3 +8,5 @@ Let queued backend answers settle during live-query reloads. Keep the root and a
 Keep filtered subscribers, rollback metadata, and built-in indexes consistent when callbacks write or change a sync run.
 
 Preserve the exact value thrown by a facade readiness callback, including `undefined`, after publishing the complete result.
+
+Retain graph changes during a child Collection's reload until its current sync callbacks can publish rows and activation readiness coherently.

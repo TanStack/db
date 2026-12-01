@@ -159,7 +159,12 @@ export class BucketFacadeAdapter {
       let affectedCount = 0
       for (const buckets of this.pending.rows.values())
         affectedCount += buckets.size
-      if (affectedCount < 2 && !this.hasPendingFacadeWrites()) return
+      if (
+        affectedCount < 2 &&
+        !this.hasPendingFacadeWrites() &&
+        !this.unavailableFacade(this.pending)
+      )
+        return
       hold = this.held = {
         changes: emptyFacadeChanges(),
         kind: `child-only`,
@@ -282,6 +287,25 @@ export class BucketFacadeAdapter {
     )
   }
 
+  /** A row write or first activation needs callbacks from the current sync run. */
+  private unavailableFacade(changes: FacadeChanges): FacadeEntry | undefined {
+    for (const [edgeId, buckets] of changes.rows) {
+      for (const bucketKey of buckets.keys()) {
+        const entry = this.entries.get(edgeId)?.get(bucketKey)
+        if (entry && !entry.sync) return entry
+      }
+    }
+    for (const [edgeId, buckets] of changes.activity) {
+      const active = this.activeBuckets.get(edgeId)
+      for (const [bucketKey, multiplicity] of buckets) {
+        if (multiplicity <= 0 || active?.has(bucketKey)) continue
+        const entry = this.entries.get(edgeId)?.get(bucketKey)
+        if (entry && !entry.sync) return entry
+      }
+    }
+    return undefined
+  }
+
   private applicationBlockers(
     changes: FacadeChanges,
     kind: FacadeHold[`kind`],
@@ -298,6 +322,8 @@ export class BucketFacadeAdapter {
       }
       blockers.add(write.entry)
     }
+    const unavailable = this.unavailableFacade(changes)
+    if (unavailable) blockers.add(unavailable)
     for (const [edgeId, buckets] of changes.rows) {
       for (const bucket of buckets.keys()) {
         const entry = this.entries.get(edgeId)?.get(bucket)
@@ -510,6 +536,8 @@ export class BucketFacadeAdapter {
       }
     }
     if (!this.hasPendingChanges()) return NO_FACADE_CHANGES
+    if (this.unavailableFacade(this.pending))
+      return atomic ? undefined : NO_FACADE_CHANGES
     const snapshot = this.snapshot()
     const publications: Array<PublicationDeferral> = []
     const staged: Array<{
@@ -588,8 +616,11 @@ export class BucketFacadeAdapter {
           if (!active.has(bucketKey) && !existing) continue
           const entry = this.getEntry(compilation.edgeId, bucketKey)
           const sync = entry.sync
-          if (!sync || changes.size === 0) continue
-          if (atomic && entry.collection._state.willDeferSyncApplication()) {
+          if (changes.size === 0) continue
+          if (
+            !sync ||
+            (atomic && entry.collection._state.willDeferSyncApplication())
+          ) {
             blocked = true
             break apply
           }
@@ -706,7 +737,7 @@ export class BucketFacadeAdapter {
     }
     if (blocked) {
       abort()
-      return
+      return atomic ? undefined : NO_FACADE_CHANGES
     }
     // A failed root commit keeps the builder's pending root rows, so keep the
     // facade rows they refer to: a rollback puts them back for the next flush.
@@ -977,6 +1008,7 @@ export class BucketFacadeAdapter {
 
     const order = new WeakMap<object, string>()
     let sync: FacadeSync | undefined
+    let syncCallbackEpoch: number | undefined
     const collection = createCollection<any, string | number>({
       id: `__bucket-facade:${this.parentId}:${edgeId}:${bucketKey}`,
       getKey: (row) => {
@@ -1003,7 +1035,10 @@ export class BucketFacadeAdapter {
       sync: {
         rowUpdateMode: `full`,
         sync: (methods) => {
+          const rebound = syncCallbackEpoch !== undefined
           sync = methods
+          syncCallbackEpoch = methods.collection._sync.getSyncCallbackEpoch()
+          if (rebound) this.queueResume()
           return () => {
             sync = undefined
           }
@@ -1028,7 +1063,9 @@ export class BucketFacadeAdapter {
       collection,
       dispose,
       get sync() {
-        return sync
+        return syncCallbackEpoch === collection._sync.getSyncCallbackEpoch()
+          ? sync
+          : undefined
       },
       order,
     }

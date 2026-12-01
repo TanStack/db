@@ -1835,6 +1835,14 @@ until that facade can apply its writes. The root's applied receipt stays
 pending over that hold. The same rule covers child-only graph results, whether
 one facade changes or several change. Child-only output can publish
 immediately when its facade writes can apply and no root batch holds it.
+
+A facade reload can invalidate its sync callbacks before its replacement
+callbacks are installed. Keep required graph changes private across that
+interval, including first activation of an empty facade. The existing sync
+callback epoch distinguishes retired methods from current methods before
+reload health callbacks run. A new binding resumes the existing publication
+hold. Already accepted facade writes retain their application obligations.
+
 Graph snapshots follow the application eligibility of their root and affected
 facades. An ordinary source truncate keeps its synchronous clear checkpoint
 and can drain during persistence when its accepted prefix contains no

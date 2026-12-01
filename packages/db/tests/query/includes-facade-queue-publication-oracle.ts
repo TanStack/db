@@ -10,6 +10,12 @@ import {
 } from '../../src/sync-receipt.js'
 import { createTransaction } from '../../src/transactions.js'
 import {
+  driveFacadeReload,
+  facadeReloadCases,
+  modelFacadeReload,
+  reachedFacadeReload,
+} from './includes-facade-reload-oracle.js'
+import {
   driveFacadeReadiness,
   facadeReadinessPlans,
   modelFacadeReadiness,
@@ -312,6 +318,7 @@ export const facadeQueuePublicationCases = [
   ...failedFacadeRetirementCases,
   ...facadeReadinessPlans.map(({ scenario }) => scenario),
   ...reentrantRootOfferCases,
+  ...facadeReloadCases.map(({ scenario }) => scenario),
 ] as const
 
 // Existing scenario constructions keep Error faults as controls. The added
@@ -344,6 +351,10 @@ export const facadeQueuePublicationPlans = [
     indexFailurePlacement: 'after index write' as const,
   })),
 ]
+
+function facadeReload(scenario: FacadeQueuePublicationHistory['scenario']) {
+  return facadeReloadCases.find((candidate) => candidate.scenario === scenario)
+}
 
 function reentrantRootOffer(
   scenario: (typeof facadeQueuePublicationCases)[number],
@@ -616,6 +627,8 @@ export function modelFacadeQueuePublication({
   scenario,
   causeKind,
 }: FacadeQueuePublicationHistory): Array<PublicationObservation> {
+  const reload = facadeReload(scenario)
+  if (reload) return modelFacadeReload({ keyOffset, value }, reload)
   const reentrantOffer = reentrantRootOffer(scenario)
   if (reentrantOffer)
     return modelReentrantRootOffer({
@@ -1462,6 +1475,9 @@ export function reachedFacadeQueuePublication(
   history: FacadeQueuePublicationHistory,
   trace: ReadonlyArray<Observation>,
 ) {
+  const reload = facadeReload(history.scenario)
+  if (reload)
+    return reachedFacadeReload(reload, trace) ? [history.scenario] : []
   const reentrantOffer = reentrantRootOffer(history.scenario)
   if (reentrantOffer)
     return reachedReentrantRootOffer(
@@ -1717,6 +1733,8 @@ export async function driveFacadeQueuePublication(
   }: FacadeQueuePublicationHistory,
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
+  const reload = facadeReload(scenario)
+  if (reload) return driveFacadeReload({ keyOffset, value }, reload, observe)
   const reentrantOffer = reentrantRootOffer(scenario)
   if (reentrantOffer)
     return driveReentrantRootOffer(

@@ -750,5 +750,8 @@
   "resumeSyncApplication": "le",
   "retireRawTruncateRegistration": "lf",
   "trackRootApplication": "lg",
-  "waitForSourceRecovery": "lh"
+  "waitForSourceRecovery": "lh",
+  "unavailableFacade": "li",
+  "getExactBucket": "lj",
+  "getSyncCallbackEpoch": "lk"
 }

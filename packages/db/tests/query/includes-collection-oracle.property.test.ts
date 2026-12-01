@@ -21,6 +21,11 @@ import { runTrace } from '../trace-runner.js'
 import { withHistoryCleanup } from '../optimistic-history-oracle.js'
 import { oracleProperty } from '../oracle-config.js'
 import { flushPromises, withExpectedRejection } from '../utils.js'
+import {
+  facadeReloadActivation,
+  facadeReloadCases,
+  facadeReloadWrite,
+} from './includes-facade-reload-oracle.js'
 import { registerIncludesProperty } from './includes-registration-oracle.js'
 import { omitEarlierChildDelivery } from './includes-facade-persistence-oracle.js'
 import {
@@ -2324,7 +2329,7 @@ oracleProperty({
   law: {
     statement: facadeQueuePublicationLaw,
     authority: `ARCHITECTURE.md, Coherent publication and applied sync receipts; Transaction.mutate's established failed-callback aggregation contract (error 174 and optimistic-transaction.test.ts).`,
-    limits: `One to four source updates over two or three parent buckets. Histories include child-only and root-bearing output, an unaffected persisting facade, two separately persisting affected facades, and retraction of an unpublished child insertion. A single earlier facade write applies or fails before later root output. A later independent local mutation can fail before or after its custom index wrote. Its primary failure stays identifiable directly or in a structured restoration AggregateError; the earlier applied receipt and facade crash cause stay exact. An initially unindexed facade can register a custom index while its standalone receipt is pending. The index prepares before application, or rejects that receipt with its original failure. A subsequent child-only result can touch the failed facade, a healthy facade that applies immediately or waits for persistence, or two healthy facades that publish together once their queues permit application. An immediate standalone write can fulfill or fail before a healthy update, a dependent group, or a dependent update followed by a healthy update. An affected facade mutation with optimism enabled or disabled starts before the source write, during child-only or immediate root application, or when an accepted root resumes application. A child-only group can fail during index preparation before a later healthy facade write or dependent root offer. Its terminal preparation cause can be an Error, null, or undefined; an absent health problem never matches that thrown value. An immediate root-bearing offer can fail before returning a receipt. A later dependent root offer accepts behind persistence and rejects application with the original cause. An empty healthy nested facade can lose its last route across a separate publication or regain it privately before retirement. A buffered root offer can also be accepted from that index while a separate root transaction keeps application held. A malformed installer throws on either facade during a grouped installation, after zero, one, or two root offers. The model requires terminal failure for accepted root application and suppression of success callbacks. It does not model recovery of malformed custom index storage. Readiness histories activate one or two new facades through held root output from a source delta or snapshot, or immediate nested child-only output with populated or empty nested facades. A real facade onFirstReady callback can throw after the rows apply. In a standalone child-only publication, one or two callbacks on one empty new facade throw in registration order while a sibling also receives readiness. The source sees the first exact thrown value, including undefined, null, false, zero, an empty string, or an Error object.`,
+    limits: `One to four source updates over two or three parent buckets. Histories include child-only and root-bearing output, an unaffected persisting facade, two separately persisting affected facades, and retraction of an unpublished child insertion. A single earlier facade write applies or fails before later root output. A later independent local mutation can fail before or after its custom index wrote. Its primary failure stays identifiable directly or in a structured restoration AggregateError; the earlier applied receipt and facade crash cause stay exact. An initially unindexed facade can register a custom index while its standalone receipt is pending. The index prepares before application, or rejects that receipt with its original failure. A subsequent child-only result can touch the failed facade, a healthy facade that applies immediately or waits for persistence, or two healthy facades that publish together once their queues permit application. An immediate standalone write can fulfill or fail before a healthy update, a dependent group, or a dependent update followed by a healthy update. An affected facade mutation with optimism enabled or disabled starts before the source write, during child-only or immediate root application, or when an accepted root resumes application. A child-only group can fail during index preparation before a later healthy facade write or dependent root offer. Its terminal preparation cause can be an Error, null, or undefined; an absent health problem never matches that thrown value. An immediate root-bearing offer can fail before returning a receipt. A later dependent root offer accepts behind persistence and rejects application with the original cause. An empty healthy nested facade can lose its last route across a separate publication or regain it privately before retirement. A buffered root offer can also be accepted from that index while a separate root transaction keeps application held. A malformed installer throws on either facade during a grouped installation, after zero, one, or two root offers. The model requires terminal failure for accepted root application and suppression of success callbacks. It does not model recovery of malformed custom index storage. Readiness histories activate one or two new facades through held root output from a source delta or snapshot, or immediate nested child-only output with populated or empty nested facades. A real facade onFirstReady callback can throw after the rows apply. In a standalone child-only publication, one or two callbacks on one empty new facade throw in registration order while a sibling also receives readiness. Direct eager subscriptions can write during a facade reload, immediately or on a microtask after the facade's first publication. A health callback can write from an already published facade's reload start. The histories compare child-only and root-bearing publication. They do not judge when the facade reload itself fulfills. The source sees the first exact thrown value, including undefined, null, false, zero, an empty string, or an Error object. A delayed initial root offer can activate an empty facade from the first reload health callback. The exposed facade is ready at root delivery and the applied receipt, even with no facade row writes.`,
   },
   owns: [
     `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.flush`,
@@ -2335,6 +2340,7 @@ oracleProperty({
     `src/collection/state.ts#CollectionStateManager.commitPendingTransactions`,
     `src/collection/state.ts#CollectionStateManager.onTransactionStateChange`,
     `src/collection/state.ts#CollectionStateManager.stageRelatedSyncApplication`,
+    `src/collection/sync.ts#CollectionSyncManager.getSyncCallbackEpoch`,
   ],
   histories: {
     arbitrary: facadeQueuePublicationArbitrary(),
@@ -2358,6 +2364,17 @@ oracleProperty({
   reached: reachedFacadeQueuePublication,
   check: checkFacadeQueuePublication,
   calibrations: [
+    ...facadeReloadCases.map((plan, index) => ({
+      name: `reload case ${index + 1} omits its public reentry checkpoint`,
+      law: facadeQueuePublicationLaw,
+      history: { constructed: plan.scenario },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(
+          ({ checkpoint }) =>
+            checkpoint !==
+            ('activation' in plan ? facadeReloadActivation : facadeReloadWrite),
+        ),
+    })),
     ...facadeReadinessPlans.flatMap(({ scenario, standaloneFailure }) =>
       standaloneFailure
         ? [

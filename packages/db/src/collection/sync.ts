@@ -1081,6 +1081,11 @@ export class CollectionSyncManager<
     void promise.then(finish, finish)
   }
 
+  /** @internal Authority fence for retained sync callbacks. */
+  public getSyncCallbackEpoch(): number {
+    return this.syncCallbackEpoch
+  }
+
   /** @internal Generation fence for subscription-owned async work. */
   public getSyncRunGeneration(): number {
     return this.syncRunGeneration

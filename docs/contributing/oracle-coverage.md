@@ -9422,6 +9422,27 @@ property passes 370 Node checks; its Chromium receiver passes 111 cases.
 This synthetic eager-source witness claims no additional provider or
 framework scheduling guarantee. See the
 [integration record](oracle-reviews/2026-12-01-queued-answer-integration.md#exact-readiness-callback-failures-and-publication-simplification).
+
+Seven further constructions in this same facade queue owner exercise public
+facade reloads. Subscription callbacks start a second reload on the same stack
+or on a microtask; health callbacks update an already published facade or
+forward the initial activation of an empty facade. Root-bearing and child-only
+updates cross stale-but-present and absent sync callbacks. The comparison
+allows the prior or new coherent result at source commit return, then requires
+exact root/facade events, callback-time public and base reads, handle identity,
+activation readiness and applied receipt observations before any later update.
+Literal-true receipts are observed synchronously. Each state reached five
+constructed histories per campaign after repair. Seven bound omissions and
+guarded timing/identity replays enforce the construction premises. Unchanged
+production fails ten Node campaign units and five native Chromium cases; the
+repaired property passes 398 Node checks and its complete native receiver
+passes 118 cases. Four Node source omissions separately reject stale callback
+use, lost availability gating, missing rebinding resume and missing
+activation-only readiness gating. These histories establish no new facade
+reload fulfillment deadline. The
+[reload evidence](oracle-reviews/2026-12-01-queued-answer-integration.md#facade-reload-callback-authority)
+records the separate original comparison failures and calibration setup failures.
+
 The rollback owner also compares a retryable exception whose thrown value is
 `undefined`. The next flush must still publish the retained changes once.
 Two further generated histories recheck facade eligibility before the

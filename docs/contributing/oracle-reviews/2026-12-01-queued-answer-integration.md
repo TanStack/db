@@ -343,7 +343,7 @@ tree and the narrower adapter-only mutation run below.
   Chromium receiver passes 111 cases. DB test TypeScript, oracle lint,
   formatting and whitespace checks pass. Both hosts use the same model and
   comparison. Run the Node property with
-  `TANSTACK_DB_ORACLE_PROPERTY=includes-collection.facade-queue-publication node node_modules/vitest/vitest.mjs run --maxWorkers 2 tests/query/includes-collection-oracle.property.test.ts`
+  `node ../../node_modules/vitest/vitest.mjs run --maxWorkers 2 -t includes-collection.facade-queue-publication tests/query/includes-collection-oracle.property.test.ts`
   from `packages/db`. The browser receiver is
   `packages/db/e2e/query-db-progress/includes-facade-queue-publication-witness.spec.ts`.
 - **Mutant:** restoring only the old builder error-sentinel block, while keeping
@@ -398,3 +398,132 @@ cleanup retains the primary comparison failure (010). No shared semantic-fault
 hypothesis requires another model (011). Chromium receives the same callback
 premise and comparison (014). All fixed histories and calibrations use that
 shared judgment (016).
+
+## Facade reload callback authority
+
+Further review of production `67f46f9f324f56160dc88c610504bac3c531a372`
+found a reachable violation behind the missing-sync guard candidates. A
+public facade reload has two distinct intervals: its old methods remain
+present after their callback epoch is invalidated, and its methods are absent
+after cleanup until the new binding enters. Source updates from public health
+or subscription callbacks can enter the graph in either interval.
+
+In the initial public probe, a root callback and a fulfilled applied receipt
+read `[10, 0]` instead of the complete `[10, 20]` result. Child-only output can
+lose its change. In the stale-methods history, begin and write refuse obsolete
+callbacks, but staging assumes they opened a transaction and throws. An empty
+initial activation has a third distinguishing observation: the root publishes
+the exact facade handle while it is still `loading`, without its first-ready
+callback. It has no facade row writes, so row-only availability checks miss it.
+
+- **Law:** the existing *Coherent publication* section and normative law 9
+  require complete root/facade state and activation readiness before delivery
+  and fulfilled graph applied receipts. Public `Collection.reload()` and
+  Includes expose the relevant operations. This changes enforcement, not the law.
+- **Reach:** seven constructions extend the existing
+  `includes-collection.facade-queue-publication` owner. They cross same-stack
+  and queued subscription reentry, health callback updates of a published
+  facade, and initial empty activation. Each reaches its declared state five
+  times in each repaired fixed/random constructed campaign. The shared model
+  checks every premise on every draw, including callback timing, distinct
+  reload promises and exact published facade identity. Seven bound omissions
+  and actual generated timing/identity omission replays reject missing premises.
+- **RED:** before production changes, Node reports ten intended comparison
+  failures and native Chromium reports five. Both same-stack controls pass.
+  The seven-plan model, driver and comparison were frozen before repair.
+  A later import-order-only correction was tested against unchanged `67f46`
+  again: Node reports ten named law failures, thirteen passes and five separate
+  calibration failures because the stock traces cannot supply clean baselines.
+  Those five are not additional product violations or mutation kills. Native
+  Chromium again reports five comparison failures and two passing controls.
+- **GREEN:** the isolated candidate passes 1,361 checks across four affected
+  Node files. Its final property passes 398 checks, including all bound
+  calibrations. The complete native Chromium receiver passes 118 cases.
+  The model permits either the prior or new coherent snapshot at source commit
+  return. It requires exact callback payloads, previous values, public/base
+  reads and applied-receipt snapshots before any later update. A literal-true
+  receipt is recorded on its actual return, not in a later Promise reaction.
+- **Mutant:** four independent hash-checked Node source omissions remove the
+  epoch check, all availability gating, rebinding resume, or activation-only
+  gating. Each fails the named coherent-publication comparison at
+  `root callbacks for the graph result` in 40–67 ms. None is a timeout.
+  Original behavior and the repaired receiver were also compared in native
+  Chromium; these four separate source omissions were run on Node.
+- **Limits:** authored numeric rows and seven bounded callback schedules,
+  including a supported delayed-forwarding wrapper, are covered. No arbitrary
+  callback program, provider schedule or new facade reload fulfillment deadline
+  is established. An ordinary reload staying pending after one task was
+  recorded separately; retained ready status proves no new-run readiness or
+  replacement application. The old guard variants already had failing stock
+  baselines and receive no mutation-kill credit.
+
+The repair reads the existing sync callback epoch, which changes before reload
+health delivery. The sync-run generation changes afterward and cannot fence
+the stale-methods interval. A facade exposes methods only for the current
+epoch. Existing publication holds retain affected rows and activation until
+the new binding resumes them. Core's accepted transaction queue is unchanged.
+The single persisting facade still uses ordinary queued application.
+
+Three supplemental controls retain an immediate root receipt for zero-net
+absent child output and verify that a facade write accepted before an index
+callback reload keeps its receipt and retained index. These controls supplement
+the generated cancellation, private-interval and accepted-write owners. They
+are not additional generated-history closure claims.
+
+The repaired sync file has SHA-256
+`b63a58eb4cc1162dcc88a01db293a6fa872a0269ce840211d4920f4c0b2ca477`;
+the adapter has SHA-256
+`010312daccf69dedf20fd97f8e5da3c4289761722b2a2e242965887c2c792315`.
+The shared reload companion has SHA-256
+`af03aa7c1ae9f26a9bd02a2f74a31124bbd78a06ac41938acb0f94f24bc1f418`;
+the facade queue companion has SHA-256
+`4fe0ad55023eb4df152a6ca45edb5efa00aa88a01fbf4065b58b95355eee0198`.
+Integration adds an explicit `owns` route for the epoch getter; no model,
+history, driver or comparison changes after the frozen candidate.
+The shared-worktree property also passes all 398 checks, and the full DB test
+TypeScript project passes. Its first attempted command supplied a property
+without replay coordinates and failed during selector setup; the supported
+Vitest name selector then ran both campaigns successfully. That setup attempt
+receives no product comparison credit.
+
+The canonical private-name cache refresh preserves all 752 assignments and
+adds three safe mappings: `unavailableFacade`, `getExactBucket` and
+`getSyncCallbackEpoch`. No existing short name is reassigned.
+
+Two independent oracle reviews and a separate source review found no remaining
+actionable issue in this scope. For ORC-012, authority, independence and literate
+responsibilities (001–003), grammar axes and legal wrapper controls (004),
+actual public paths and immediate observations (005), source omissions and
+bound calibrations (006), parity and guarded replay (007), canonical vocabulary
+(009), failure-preserving cleanup (010), neighboring distinctions (013), native
+receiving comparisons (014), per-draw reach (015), and shared judgments (016)
+are recorded above. No new stateful reference lifecycle is introduced (008).
+No unresolved shared-model semantic hypothesis requires another formulation
+(011). The empty activation distinguishes row-only from full publication
+eligibility under the same independent authored-row model.
+
+Raw production source grows by 1,592 characters; this is not shipped size.
+The repair reuses the existing callback epoch, publication hold and resume
+queue. Moving the sync-run generation would change other owners' authority;
+using reloading status would also withhold valid replacement callbacks.
+Combining all blockers would change the existing single-facade queued path.
+The rebuilt shipped-size comparison remains a final-tree gate.
+
+## Larger matrix reporting failure
+
+The complete `67f46` retry retained 25 source contexts, 10,314 context sites
+and all 5,123 selected sites. Static discovery found 121 Node declarations;
+semantic routing checked every site and found 89 applicable oracle files with
+zero unowned sites. Its first baseline passed all 32,401 tests in those files.
+The real-row planner audit passed 32,480 rows, and the reach-index audit passed
+71,203,258 hits across 9,792 sites. Fork-worker and controller heap attestations
+confirmed their configured 8 GiB and 48 GiB caps.
+
+The controller exited before mutation results because `captureLines` read the
+growing capture as one UTF-8 string, exceeding V8's single-string size limit.
+This is a tool failure, independent of heap exhaustion or a product comparison.
+Raw files and failure diagnostics are preserved. A lossless bounded reader is
+being evaluated before a final-tree restart. There is no full-matrix verdict
+or zero-gap claim from this run. The newly found reload schedules were absent
+from its frozen portfolio; even its passing baseline could not establish that
+publication law for those schedules.
