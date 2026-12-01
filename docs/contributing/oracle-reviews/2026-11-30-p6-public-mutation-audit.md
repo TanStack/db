@@ -584,3 +584,16 @@ the new notice histories, and a final run also rejected dropping the
 fallback watermark. The combined reports close 20 of the 112 earlier
 results and leave 92 unresolved. All 1,045 tests in the four affected
 SQLite suites passed.
+
+### Paginated peer notices
+
+Each fixed and random campaign constructs six states. It crosses limit,
+offset, and cursor demands with a row deletion or a metadata-only notice.
+Deleting the first durable row refills a limited page and moves the offset
+boundary. The cursor case also checks the provider request. Metadata-only
+notices preserve the page and publish their named metadata without a page
+read.
+
+The focused run at seed 2220047 rejected seven more open variants at the
+row, metadata, or provider-read comparison. The demand replay flag at
+M3206 remains open. The combined reports leave 85 unresolved candidates.

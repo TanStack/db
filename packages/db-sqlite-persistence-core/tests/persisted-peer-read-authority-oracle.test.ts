@@ -24,6 +24,7 @@ import {
   createRecordingAdapter,
   flushAsyncWork,
 } from './persisted-support'
+import type { LoadSubsetOptions } from '@tanstack/db'
 import type { Observation } from '../../db/tests/oracle-property'
 import type { Todo, TodoSyncParams } from './persisted-support'
 
@@ -952,6 +953,159 @@ oracleProperty<ScopedPeer, unknown>({
       `after scoped notice`,
       scopedNoticeLaw,
       trace.find(({ checkpoint }) => checkpoint === `after scoped notice`)
+        ?.value,
+      expected,
+    ) ?? pass,
+})
+
+// In a paginated demand a deletion can shift the window without naming
+// any row in the replacement window. Its metadata-only neighbor has no
+// row effect and can publish without reading the page again.
+const pageKinds = [`limit`, `offset`, `cursor`] as const
+const pageNoticeKinds = [`row delete`, `metadata only`] as const
+type PageNotice = {
+  page: (typeof pageKinds)[number]
+  notice: (typeof pageNoticeKinds)[number]
+  value: number
+}
+const pageNoticeState = ({ page, notice }: Omit<PageNotice, `value`>) =>
+  `${page} / ${notice}`
+const pageNoticeCases = pageKinds.flatMap((page) =>
+  pageNoticeKinds.map((notice) => ({ page, notice })),
+)
+const pageNoticeLaw = `a paginated demand reflects its durable page after a row changes`
+
+oracleProperty<PageNotice, unknown>({
+  id: `persistence.paged-peer-notice-window`,
+  law: {
+    statement: `A row deletion can shift an active persisted page. Read the requested page again before publishing the result. A metadata-only notice leaves the page unchanged and publishes its named metadata without another page read.`,
+    authority: `LoadSubsetOptions pagination and sync metadata decisions D11 and D16. The persisted follower contract reloads a paginated subset after a row invalidation.`,
+    limits: `One active on-demand page with a controlled provider. The cursor includes rows after a stable boundary. The deletion is the only durable row change.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.invalidateFromTargetedTxUnsafe`,
+    `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      page: fc.constantFrom(...pageKinds),
+      notice: fc.constantFrom(...pageNoticeKinds),
+      value: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_071],
+    runs: 8,
+    states: pageNoticeCases.map(pageNoticeState),
+    constructed: pageNoticeCases.map((at) => ({
+      name: pageNoticeState(at),
+      enters: [pageNoticeState(at)],
+      build: ({ value }) => ({ ...at, value }),
+    })),
+  },
+  model: ({ page, notice, value }) => {
+    const deleted = notice === `row delete`
+    return {
+      keys:
+        page === `limit`
+          ? [deleted ? `2` : `1`]
+          : page === `offset`
+            ? deleted
+              ? [`3`]
+              : [`2`, `3`]
+            : deleted
+              ? [`2`, `3`]
+              : [`1`, `2`, `3`],
+      pageReads: deleted ? 1 : 0,
+      metadata: deleted ? undefined : { peer: value },
+    }
+  },
+  driver: async ({ page, notice, value }, observe) => {
+    const id = `page-notice-${value}`
+    const adapter = createRecordingAdapter(
+      [`1`, `2`, `3`].map((key) => ({ id: key, title: `Row ${key}` })),
+    )
+    const cursorKey = new IR.PropRef([`id`])
+    const options: Record<(typeof pageKinds)[number], LoadSubsetOptions> = {
+      limit: { limit: 1 },
+      offset: { offset: 1 },
+      cursor: {
+        cursor: {
+          whereFrom: new IR.Func(`gt`, [cursorKey, new IR.Value(`0`)]),
+          whereCurrent: new IR.Func(`eq`, [cursorKey, new IR.Value(`0`)]),
+          lastKey: `0`,
+        },
+      },
+    }
+    const loadSubset = adapter.loadSubset
+    adapter.loadSubset = async (target, request, context) => {
+      const rows = await loadSubset(target, request, context)
+      const window = request.cursor ? rows.filter(({ key }) => key > `0`) : rows
+      const offset = request.offset ?? 0
+      return window.slice(
+        offset,
+        request.limit === undefined ? undefined : offset + request.limit,
+      )
+    }
+    const coordinator = createCoordinatorHarness()
+    let source!: TodoSyncParams
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id,
+        getKey: (row) => row.id,
+        syncMode: `on-demand`,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            source.markReady()
+            return { loadSubset: () => true }
+          },
+        },
+        persistence: { adapter, coordinator },
+      }),
+    )
+    try {
+      collection.startSyncImmediate()
+      await collection._sync.loadSubset(options[page])
+      const before = adapter.loadSubsetCalls.length
+      const deleted = notice === `row delete`
+      if (deleted) adapter.rows.delete(`1`)
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          term: 1,
+          seq: 1,
+          latestRowVersion: 1,
+          txId: `page-notice`,
+          requiresFullReload: false,
+          changedRows: [],
+          deletedKeys: deleted ? [`1`] : [],
+          rowMetadataMutations: deleted
+            ? []
+            : [{ type: `set`, key: `rowless`, value: { peer: value } }],
+        },
+        undefined,
+        id,
+      )
+      await flushAsyncWork()
+      observe(`page after the notice`, {
+        keys: [...collection.base.keys()].sort(),
+        pageReads: adapter.loadSubsetCalls.length - before,
+        metadata: source.metadata?.row.get(`rowless`),
+      })
+      if (before > 0)
+        observe(`page notice route`, pageNoticeState({ page, notice }))
+    } finally {
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `page notice route` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `page after the notice`,
+      pageNoticeLaw,
+      trace.find(({ checkpoint }) => checkpoint === `page after the notice`)
         ?.value,
       expected,
     ) ?? pass,

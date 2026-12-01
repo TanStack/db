@@ -5904,6 +5904,9 @@ subscription and source metadata after unchanged reconciliation, and
 the durable row when a targeted notice loses mutation order or contains
 an equal value from an earlier write. Its complete replay history
 observes removal of already visible rowless metadata.
+The paginated peer-notice property crosses a deletion and a metadata-only
+notice with limit, offset, and cursor demands. It checks the final public
+page, the source metadata, and whether the provider reread the page.
 
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces
