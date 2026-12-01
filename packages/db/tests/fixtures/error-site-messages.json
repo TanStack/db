@@ -998,5 +998,20 @@
     "literals": [
       "LiveQueryObserver requires finite Collection row and layout revision clocks"
     ]
+  },
+  "263": {
+    "file": "collection/indexes.ts",
+    "template": "Missing index runtime",
+    "literals": ["Missing index runtime"]
+  },
+  "264": {
+    "file": "collection/subscription.ts",
+    "template": "Missing cursor runtime",
+    "literals": ["Missing cursor runtime"]
+  },
+  "265": {
+    "file": "query/compiler/index.ts",
+    "template": "Missing parent routing runtime",
+    "literals": ["Missing parent routing runtime"]
   }
 }

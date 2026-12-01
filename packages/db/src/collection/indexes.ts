@@ -96,7 +96,12 @@ export class CollectionIndexesManager<
     const runtime =
       getIndexRuntimeFromConstructor(IndexType) ??
       getIndexRuntimeFromReader(index)
-    if (!runtime) throw new Error('Missing index runtime')
+    if (!runtime)
+      throw new Error(
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Missing index runtime`
+          : codedMessage(263),
+      )
     const metadata = runtime.createCollectionIndexMetadata(
       indexId,
       expression,

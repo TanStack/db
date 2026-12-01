@@ -1652,7 +1652,11 @@ export class CollectionSubscription
     // Validate cursor input before local delivery changes sent keys or calls user code.
     const indexRuntime = getIndexRuntimeFromReader(this.orderByIndex)
     if (minValues?.length && !indexRuntime)
-      throw new Error('Missing cursor runtime')
+      throw new Error(
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Missing cursor runtime`
+          : codedMessage(264),
+      )
     const whereFromCursor = minValues
       ? indexRuntime?.buildCursor(orderBy, minValues)
       : undefined

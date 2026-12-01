@@ -2649,3 +2649,33 @@ Development builds show this message, with `${...}` replaced by values:
 ```text
 LiveQueryObserver requires finite Collection row and layout revision clocks
 ```
+
+<a id="error-263"></a>
+
+## Error 263: `collection/indexes.ts`
+
+Development builds show this message, with `${...}` replaced by values:
+
+```text
+Missing index runtime
+```
+
+<a id="error-264"></a>
+
+## Error 264: `collection/subscription.ts`
+
+Development builds show this message, with `${...}` replaced by values:
+
+```text
+Missing cursor runtime
+```
+
+<a id="error-265"></a>
+
+## Error 265: `query/compiler/index.ts`
+
+Development builds show this message, with `${...}` replaced by values:
+
+```text
+Missing parent routing runtime
+```
