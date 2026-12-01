@@ -8175,16 +8175,21 @@ oracleProperty<ResumeCommit, unknown>({
 
 // A subset read that completes successfully still owes the source receipt it
 // hands to core. An abort during that handoff rejects both promises.
-const handoffCuts = [`applied handoff`, `aborted handoff`] as const
+const handoffCuts = [
+  `applied handoff`,
+  `aborted handoff`,
+  `partial handoff over a seed`,
+  `partial handoff without a seed`,
+] as const
 type Handoff = { cut: (typeof handoffCuts)[number]; rank: number }
-const handoffLaw = `subset and source observe the same handoff rejection`
+const handoffLaw = `a buffered handoff preserves its receipts and complete row`
 
 oracleProperty<Handoff, unknown>({
   id: `persistence.subset-handoff-receipt`,
   law: {
-    statement: `If a source commit aborts during the buffered handoff, the subset load and source receipt reject with the same error. The abandoned row reaches neither the Collection nor storage. A successful handoff fulfills both promises.`,
-    authority: `SyncConfig.commit, the subset load contract, and the operation-owned receipt rule for buffered hydration.`,
-    limits: `One controlled on-demand read, one queued insert, and an abort from the row-key callback during handoff.`,
+    statement: `If a source commit aborts during the buffered handoff, the subset load and source receipt reject with the same error. The abandoned row reaches neither the Collection nor storage. A successful handoff fulfills both promises. A partial update over a hydration seed also stores the seed fields that survive the merge.`,
+    authority: `SyncConfig.commit, the subset load contract, the operation-owned receipt rule for buffered hydration, and decision D17 of the sync metadata session.`,
+    limits: `One controlled on-demand read and one buffered insert or partial update. The insert may abort from the row-key callback. The update may start over a DbClient seed that never reached storage.`,
   },
   owns: [
     `src/persisted.ts#commit`,
@@ -8207,7 +8212,15 @@ oracleProperty<Handoff, unknown>({
   model: ({ cut, rank }) => {
     const canceled = cut === `aborted handoff`
     const status = canceled ? `rejected` : `fulfilled`
-    const row = canceled ? undefined : { id: `next`, title: `Row ${rank}` }
+    const row = canceled
+      ? undefined
+      : {
+          id: `next`,
+          title: `Row ${rank}`,
+          ...(cut === `partial handoff over a seed`
+            ? { detail: `Seed detail ${rank}` }
+            : {}),
+        }
     return {
       load: status,
       receipt: status,
@@ -8234,26 +8247,30 @@ oracleProperty<Handoff, unknown>({
       return read(...args)
     }
     const value = { id: `next`, title: `Row ${rank}` }
-    const collection = createCollection(
-      persistedCollectionOptions<Todo, string>({
-        id: `subset-handoff-${rank}`,
-        syncMode: `on-demand`,
-        getKey: (row) => {
-          if (abortNextWrite && row === value) {
-            abortNextWrite = false
-            abort.abort()
-          }
-          return row.id
-        },
-        sync: {
-          sync: (controls) => {
-            source = controls
-            controls.markReady()
-            return { loadSubset: () => true }
+    const client = new DbClient()
+    const collection = client.collection(
+      collectionOptions(
+        persistedCollectionOptions<Todo, string>({
+          id: `subset-handoff-${rank}`,
+          syncMode: `on-demand`,
+          getKey: (row) => {
+            if (abortNextWrite && row === value) {
+              abortNextWrite = false
+              abort.abort()
+            }
+            return row.id
           },
-        },
-        persistence: { adapter },
-      }),
+          sync: {
+            rowUpdateMode: `partial`,
+            sync: (controls) => {
+              source = controls
+              controls.markReady()
+              return { loadSubset: () => true }
+            },
+          },
+          persistence: { adapter },
+        }),
+      ),
     )
     const pending: Array<Promise<unknown>> = []
     try {
@@ -8263,8 +8280,30 @@ oracleProperty<Handoff, unknown>({
       pending.push(load)
       void load.catch(() => undefined)
       await atPersistedOracleCheckpoint(loading.promise, `subset read held`)
+      if (cut === `partial handoff over a seed`) {
+        client.hydrate({
+          collections: [
+            {
+              collectionId: collection.id,
+              rows: [
+                {
+                  key: value.id,
+                  value: {
+                    id: value.id,
+                    title: `Seed`,
+                    detail: `Seed detail ${rank}`,
+                  },
+                },
+              ],
+            },
+          ],
+        })
+      }
       source.begin()
-      source.write({ type: `insert`, value })
+      source.write({
+        type: cut.startsWith(`partial`) ? `update` : `insert`,
+        value,
+      })
       const receipt = Promise.resolve(source.commit(abort.signal))
       pending.push(receipt)
       void receipt.catch(() => undefined)
@@ -8288,7 +8327,7 @@ oracleProperty<Handoff, unknown>({
     } finally {
       resumeLoad.resolve()
       await Promise.allSettled(pending)
-      await collection.cleanup()
+      await client.cleanup()
     }
   },
   reached: (_, trace) =>

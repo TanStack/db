@@ -1106,3 +1106,23 @@ run checks. The tests also rejected failing to settle an expired source
 receipt (a2d35c2a687b) and making the queued receipt wait for renewal of
 an expired claim (6587514f55ef). The latter holds the provider's renewal
 until the driver has observed which operation the source waits for.
+
+### Close the source-write inventory
+
+All 60 variants in the updated source-admission and transaction-field
+inventory were rejected at seed 2220047. The first 35-variant pass
+430a9200f0fd rejected 21. Focused runs then distinguished all 14 remaining
+variants. The snapshot route rejected missing snapshot flags and begin
+options (6d5e775a2e34) and a missing buffered truncate (22662670b6e4).
+Other runs rejected missing collection metadata state (0d7fd1dce345),
+run identity (87d3d5c2ade4), and buffered operation and metadata fields
+(1f66729dd688). The FIFO run e39266d470e4 covered the hydration sequence.
+
+The subset handoff property now buffers a partial update with and without
+a DbClient seed. With a seed, the model expects the source's title and the
+seed's untouched field in the public row and in storage. Without a seed
+only the source's fields exist. Both campaigns construct each state five
+times, and all 17 handoff checks pass. Exact mutant d8abc550be5b drops
+the seed base while packaging the commit and loses the durable field.
+This leaves no open anchor in the original 112 or the follow-up source
+write inventory. These are scoped mutation runs.

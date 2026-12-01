@@ -6012,7 +6012,8 @@ certified key set and the provider's durable row and cursor.
 `persistence.subset-handoff-receipt` checks that a subset load and a
 buffered source receipt share the same error when the row-key callback
 aborts application. Its successful control checks both receipts and
-the durable row.
+the durable row. A partial update over a DbClient seed also preserves the
+fields the source did not write, including when SQLite had no seed row.
 
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces
