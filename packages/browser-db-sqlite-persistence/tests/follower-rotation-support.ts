@@ -84,17 +84,23 @@ export function createFollowerRotationTab(options: {
     storageId: string
     revisions: Array<string | undefined>
   }> = []
+  const recordRows = (
+    target: Parameters<HydrationPersistenceAdapter[`loadSubset`]>[0],
+    rows: ReadonlyArray<{ metadata?: unknown }>,
+  ) => {
+    reads.push({
+      storageId:
+        target.kind === `managed`
+          ? target.storageCollectionId
+          : target.collectionId,
+      revisions: rows.map((row) => revisionToken(row.metadata)),
+    })
+  }
   const recordRead =
     (selected: HydrationPersistenceAdapter) =>
     async (...args: Parameters<HydrationPersistenceAdapter[`loadSubset`]>) => {
       const rows = await selected.loadSubset(...args)
-      reads.push({
-        storageId:
-          args[0].kind === `managed`
-            ? args[0].storageCollectionId
-            : args[0].collectionId,
-        revisions: rows.map((row) => revisionToken(row.metadata)),
-      })
+      recordRows(args[0], rows)
       return rows
     }
   const read = adapter.loadSubset.bind(adapter)
@@ -102,9 +108,26 @@ export function createFollowerRotationTab(options: {
   const hydrationScope = adapter.runInHydrationScope?.bind(adapter)
   if (hydrationScope)
     adapter.runInHydrationScope = (task) =>
-      hydrationScope((scoped) =>
-        task({ ...scoped, loadSubset: recordRead(scoped) }),
-      )
+      hydrationScope((scoped) => {
+        const readSubsets = scoped.loadSubsetsSnapshot?.bind(scoped)
+        return task({
+          ...scoped,
+          loadSubset: recordRead(scoped),
+          // Atomic reloads return the same native rows through a different
+          // adapter method. Preserve their storage/revision provenance too.
+          ...(readSubsets
+            ? {
+                loadSubsetsSnapshot: async (
+                  ...args: Parameters<typeof readSubsets>
+                ) => {
+                  const snapshot = await readSubsets(...args)
+                  recordRows(args[0], snapshot.rows)
+                  return snapshot
+                },
+              }
+            : {}),
+        })
+      })
   let persistedScanGate: ReturnType<typeof deferred> | undefined
   let persistedScanHeld = false
   const scanRows = adapter.scanRows?.bind(adapter)
