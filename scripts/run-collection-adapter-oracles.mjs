@@ -42,6 +42,7 @@ export const nodeGroups = [
     `powersync-db-collection`,
     `powersync-direct-db-collection`,
     `trailbase-db-collection`,
+    `supabase-db-collection`,
   ].map((name) => packageGroup(name)),
   packageGroup(`db-adapter-conformance`, `test:oracles:neon`),
 ]
@@ -61,6 +62,7 @@ export const browserGroups = [
   },
   packageGroup(`electric-db-collection`, `test:oracles:browser`),
   packageGroup(`rxdb-db-collection`, `test:oracles:browser`),
+  packageGroup(`supabase-db-collection`, `test:oracles:browser`),
   packageGroup(
     `browser-db-sqlite-persistence`,
     `test:oracles:adapters-browser`,

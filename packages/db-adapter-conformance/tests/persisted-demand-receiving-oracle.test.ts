@@ -12,10 +12,13 @@ import { nativePowerSyncPersistedDemandSource } from '../../powersync-db-collect
 import { openNativeReceivingDatabase } from '../../powersync-db-collection/tests/native-receiving-host'
 import { trailBasePersistedDemandSource } from '../../trailbase-db-collection/tests/persisted-demand-source'
 import { convexPersistedDemandSource } from '../../convex-db-collection/tests/persisted-demand-source'
+import { supabasePersistedDemandSource } from '../../supabase-db-collection/tests/persisted-demand-source'
 import { observePersistedDemandReceiving } from './persisted-demand-receiving-driver'
 import { registerPersistedDemandReceiving } from './persisted-demand-receiving-oracle-suite'
 
 const factories = {
+  'adapter.supabase.persisted-demand.node-sqlite':
+    supabasePersistedDemandSource,
   'adapter.query.persisted-demand.node-sqlite':
     createQueryPersistedDemandSource,
   'adapter.electric.persisted-demand.node-sqlite':
@@ -54,9 +57,11 @@ for (const [property, factory] of Object.entries(factories)) {
         `../powersync-db-collection/src/powersync.ts#powerSyncCollectionOptions`,
         `../trailbase-db-collection/src/trailbase.ts#trailBaseCollectionOptions`,
         `../convex-db-collection/src/options.ts#createConvexOptions`,
+        `../supabase-db-collection/src/db.ts#supabaseCollectionOptions`,
         `../db-sqlite-persistence-core/src/persisted.ts`,
       ],
       path: `${property}: actual SDK over controlled provider input; fresh file-backed node:sqlite connections`,
+      realtime: factory === supabasePersistedDemandSource,
     },
   )
 }
