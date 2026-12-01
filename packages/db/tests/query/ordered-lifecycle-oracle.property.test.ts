@@ -10,6 +10,7 @@ import {
 } from '../../src/query/index.js'
 import { createCollection } from '../../src/collection/index.js'
 import { createDeferred } from '../../src/deferred.js'
+import { getLoadedOnDemandRuntime } from '../../src/query/live/on-demand-runtime.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
 import { captureMicrotaskErrors, flushPromises } from '../utils.js'
@@ -55,7 +56,13 @@ import type { Scenario } from './ordered-lifecycle-model-oracle.js'
  * and atomic window publication. This refinement covers one narrower initial
  * query-readiness cut: an initial ordered load whose adapter returns literal
  * `true`, after synchronously applying every establishing receipt, installs its
- * completed window before the initiating call stack returns. The initial load
+ * completed window before the initiating call stack returns whenever the
+ * ordered loader is already available (all indexed or eager sources, and warm
+ * unindexed `on-demand` sources). Per the 2026-11-28 maintainer decision in
+ * `query/live/ARCHITECTURE.md`, an unindexed `on-demand` collection lazily
+ * imports `OrderedSourceLoader`, so a cold first tick before that chunk resolves
+ * may observe `{ rows: [], status: 'loading' }` at the synchronous checkpoint
+ * and settle asynchronously to `{ rows: [1, 2], status: 'ready' }`. The initial load
  * includes every request needed for the first window: an ordinary ordered
  * request, a requiresFullSource plan's first full-source request, and a
  * full-source fallback when the ordered boundary cannot be expressed. Promise
@@ -899,6 +906,7 @@ async function observeInitialSettlement(
         .orderBy(({ row }) => row.rank)
         .limit(2),
   })
+  const loaderCold = autoIndex === `off` && !getLoadedOnDemandRuntime()
   const subscription = live.subscribeChanges(() => {}, {
     includeInitialState: false,
   })
@@ -909,6 +917,7 @@ async function observeInitialSettlement(
 
   let observation:
     | {
+        loaderCold: boolean
         immediate: InitialSettlementObservation
         settled: InitialSettlementObservation
         requests: Array<LoadSubsetOptions>
@@ -919,7 +928,9 @@ async function observeInitialSettlement(
   try {
     const preload = live.preload()
     const immediate = observeCurrent()
-    assertInitialSettlementObservation(immediate, settlement)
+    assertInitialSettlementObservation(immediate, settlement, {
+      allowColdLoaderAsync: loaderCold,
+    })
     await preload
     const settled = observeCurrent()
     expect(settled).toEqual({ rows: [1, 2], status: `ready` })
@@ -927,7 +938,7 @@ async function observeInitialSettlement(
       autoIndex === `eager` ? `page` : `prefix`,
     )
     assertInitialBoundaryContinuation(requests)
-    observation = { immediate, settled, requests, releases }
+    observation = { loaderCold, immediate, settled, requests, releases }
   } catch (error) {
     primaryFailure = { error }
   }
@@ -951,7 +962,9 @@ describe(`synchronous initial settlement refinement`, () => {
     autoIndex,
   }: (typeof initialSettlementCells)[number]): Promise<void> {
     const observed = await observeInitialSettlement(settlement, autoIndex)
-    assertInitialSettlementObservation(observed.immediate, settlement)
+    assertInitialSettlementObservation(observed.immediate, settlement, {
+      allowColdLoaderAsync: observed.loaderCold,
+    })
     expect(observed.settled).toEqual({
       rows: [1, 2],
       status: `ready`,
@@ -968,8 +981,8 @@ describe(`synchronous initial settlement refinement`, () => {
   oracleProperty({
     id: `ordered-work.lifecycle-initial-settlement`,
     law: {
-      statement: `An initial ordered load whose adapter returns literal true installs its completed window before the initiating call stack returns; Promise settlement stays asynchronous.`,
-      authority: `query/live/ARCHITECTURE.md: ordered requests, continuation, and atomic window publication.`,
+      statement: `An initial ordered load whose adapter returns literal true installs its completed window before the initiating call stack returns (allowing one cold loader microtask for unindexed on-demand sources); Promise settlement stays asynchronous.`,
+      authority: `query/live/ARCHITECTURE.md: ordered requests, continuation, atomic window publication, and the 2026-11-28 lazy on-demand loader decision.`,
       limits: `The four indexed or prefix, synchronous or Promise cells.`,
     },
     owns: [
@@ -1234,9 +1247,11 @@ async function observeInitialFallback(
   let observer: ReturnType<typeof live.subscribeChanges> | undefined
   let observation:
     | {
+        loaderCold: boolean
         immediate: InitialSettlementObservation
         settled: InitialSettlementObservation
         atFallbackEntry: InitialSettlementObservation | undefined
+        requests: Array<LoadSubsetOptions>
         requestsAtCut: Array<LoadSubsetOptions>
         publicationsAtCut: Array<InitialFallbackPublication>
         publications: Array<InitialFallbackPublication>
@@ -1245,15 +1260,18 @@ async function observeInitialFallback(
     | undefined
   let primaryFailure: CapturedOracleFailure | undefined
   try {
+    const loaderCold = autoIndex === `off` && !getLoadedOnDemandRuntime()
     const preload = live.preload()
     const immediate = observeCurrent()
     const requestsAtCut = [...requests]
     const publicationsAtCut = [...publications]
     await preload
     observation = {
+      loaderCold,
       immediate,
       settled: observeCurrent(),
       atFallbackEntry,
+      requests: [...requests],
       requestsAtCut,
       publicationsAtCut,
       publications: [...publications],
@@ -1282,24 +1300,33 @@ describe(`initial locale-string fallback oracle`, () => {
   }: (typeof initialFallbackCells)[number]): Promise<void> {
     const observed = await observeInitialFallback(autoIndex, settlement, order)
     expect(observed.commitReturnedImmediately).toEqual([true, true])
-    expect(observed.requestsAtCut).toHaveLength(2)
-    expect(observed.requestsAtCut[0]).toMatchObject({ limit: 1 })
-    expect(observed.requestsAtCut[0]?.orderBy).toHaveLength(1)
-    expect(observed.requestsAtCut[0]?.offset).toBe(
+    const coldAsync =
+      observed.loaderCold &&
+      observed.requestsAtCut.length === 0 &&
+      isDeepStrictEqual(observed.immediate, { rows: [], status: `loading` })
+    const checkedRequests = coldAsync
+      ? observed.requests
+      : observed.requestsAtCut
+    expect(checkedRequests).toHaveLength(2)
+    expect(checkedRequests[0]).toMatchObject({ limit: 1 })
+    expect(checkedRequests[0]?.orderBy).toHaveLength(1)
+    expect(checkedRequests[0]?.offset).toBe(
       autoIndex === `eager` ? 0 : undefined,
     )
-    expect(observed.requestsAtCut[1]?.orderBy).toBeUndefined()
-    expect(observed.requestsAtCut[1]?.limit).toBeUndefined()
-    expect(observed.requestsAtCut[1]?.where).toBeUndefined()
-    expect(observed.requestsAtCut[1]?.cursor).toBeUndefined()
-    expect(observed.requestsAtCut[1]?.offset).toBeUndefined()
+    expect(checkedRequests[1]?.orderBy).toBeUndefined()
+    expect(checkedRequests[1]?.limit).toBeUndefined()
+    expect(checkedRequests[1]?.where).toBeUndefined()
+    expect(checkedRequests[1]?.cursor).toBeUndefined()
+    expect(checkedRequests[1]?.offset).toBeUndefined()
     expect(observed.atFallbackEntry).toEqual({
       rows: [],
       status: `loading`,
     })
-    expect(observed.immediate).toEqual(
-      expectedInitialFallback(settlement, order),
-    )
+    if (!coldAsync) {
+      expect(observed.immediate).toEqual(
+        expectedInitialFallback(settlement, order),
+      )
+    }
     expect(observed.settled).toEqual({
       rows: [order === `tied` ? 1 : 2],
       status: `ready`,
@@ -1337,14 +1364,22 @@ describe(`initial locale-string fallback oracle`, () => {
     )
     expect(observed.commitReturnedImmediately).toEqual([true, true])
     const id = order === `tied` ? 1 : 2
-    expect(observed.requestsAtCut).toHaveLength(2)
+    const coldAsync =
+      observed.loaderCold &&
+      observed.requestsAtCut.length === 0 &&
+      isDeepStrictEqual(observed.immediate, { rows: [], status: `loading` })
+    expect(coldAsync ? observed.requests : observed.requestsAtCut).toHaveLength(
+      2,
+    )
     expect(observed.atFallbackEntry).toEqual({
       rows: [],
       status: `loading`,
     })
-    expect(observed.immediate).toEqual(
-      expectedInitialFallback(settlement, order),
-    )
+    if (!coldAsync) {
+      expect(observed.immediate).toEqual(
+        expectedInitialFallback(settlement, order),
+      )
+    }
     if (settlement === `promise`) expect(observed.publicationsAtCut).toEqual([])
     expect(observed.settled).toEqual({ rows: [id], status: `ready` })
     const winner = { id, at: `2026-10-02` }
@@ -2499,14 +2534,16 @@ describe(`synchronous initial full-source settlement refinement`, () => {
   }: (typeof fullSourceSettlementCells)[number]): Promise<void> {
     const observed = await observeFullSourceSettlement(feature, settlement)
     assertFullSourceRequest(observed.requests[0])
-    assertInitialSettlementObservation(observed.immediate, settlement)
+    assertInitialSettlementObservation(observed.immediate, settlement, {
+      allowColdLoaderAsync: observed.loaderCold,
+    })
     expect(observed.settled).toEqual({ rows: [1, 2], status: `ready` })
   }
   oracleProperty({
     id: `ordered-work.lifecycle-full-source`,
     law: {
-      statement: `A requiresFullSource plan's first full-source request completes the initial window at the synchronous checkpoint when the adapter returns literal true.`,
-      authority: `query/live/ARCHITECTURE.md: ordered requests, continuation, and atomic window publication.`,
+      statement: `A requiresFullSource plan's first full-source request completes the initial window at the synchronous checkpoint when the adapter returns literal true (allowing one cold loader microtask on unindexed on-demand sources).`,
+      authority: `query/live/ARCHITECTURE.md: ordered requests, continuation, atomic window publication, and the 2026-11-28 lazy on-demand loader decision.`,
       limits: `The full-source features crossed with synchronous and Promise settlement.`,
     },
     owns: [

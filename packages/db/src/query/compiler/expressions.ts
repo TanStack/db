@@ -5,6 +5,7 @@ import {
   getPropRefPropertyPath,
   getPropRefSourceAlias,
 } from '../ir.js'
+
 import type { BasicExpression, OrderBy } from '../ir.js'
 
 /** Extracts the source aliases referenced by an expression. */

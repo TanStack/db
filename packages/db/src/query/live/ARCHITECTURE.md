@@ -85,6 +85,14 @@ generation fences jobs left over from an older run. The loaders' request
 latches, rather than per-job loader callbacks, stop repeated acquisitions.
 The turn processes synchronous loader writes through the graph before it
 publishes, including when the turn started without graph input.
+Indexed collections attach `OrderedSourceLoader` synchronously through
+`BaseIndex[INDEX_RUNTIME]`, and eager unindexed ordered queries do not require
+`OrderedSourceLoader`. Unindexed `on-demand` collections initiate a lazy dynamic
+import of `OrderedSourceLoader` when constructed (maintainer decision
+2026-11-28): on a cold first tick before that chunk finishes loading, an initial
+unindexed `on-demand` ordered query may remain `loading` at the synchronous
+checkpoint and settle on the following turn; once loaded, synchronous adapters
+returning literal `true` settle on the same call stack.
 The scheduler waits for a dependency only while that dependency has a queued
 job in the same context. Source demand and ordered loading use their own
 settlement barriers outside the scheduler.
@@ -114,6 +122,10 @@ and the Collection-facade adapter (`includes-runtime.ts`); aggregates and
 holds the value that carries it, so compilation stays synchronous. Joins are
 core: the join compiler and public-key reduction (`public-key-reduction.ts`)
 ship with every live query, without the include materializer.
+
+Scalar function IR uses one complete built-in compiler table. Public receivers
+can compile constructed or transported expressions before any builder runs.
+Evaluator availability does not depend on expression provenance or registration.
 
 Queries without includes keep the original compiled pipeline and do not pay
 for facade state. The one exception is a joined query with a custom public-key

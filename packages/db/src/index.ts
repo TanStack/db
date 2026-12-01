@@ -1,7 +1,7 @@
 // Re-export all public APIs
 // Re-export IR types under their own namespace
 // because custom collections need access to the IR types
-import * as IR from './query/ir.js'
+import * as IR from './query/public-ir.js'
 
 export * from './collection/index.js'
 export * from './transactions'
@@ -130,3 +130,6 @@ export { operators, type OperatorName } from './query/builder/functions.js'
 export { compareTemporalValues } from './utils/comparison'
 /** @internal Used by first-party collection adapters. */
 export { makeComparator } from './utils/comparison'
+
+/** @internal Shared production warning and error gate for first-party adapters. */
+export { devBuild } from './error-message.js'

@@ -1,3 +1,4 @@
+import { devBuild } from './errors'
 import type { CleanupFn } from '@tanstack/db'
 
 /**
@@ -50,7 +51,9 @@ function aggregateCleanupFailures(
 ): AggregateError {
   return new AggregateError(
     [cleanupError, teardownError],
-    `Adapter cleanup and local teardown both failed`,
+    devBuild() && process.env.NODE_ENV !== `production`
+      ? `Adapter cleanup and local teardown both failed`
+      : `CleanupFailed`,
     { cause: cleanupError },
   )
 }

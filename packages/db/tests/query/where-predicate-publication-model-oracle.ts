@@ -1,6 +1,6 @@
 /**
  * The independent model, history grammar, and named histories of
- * `where-predicate-publication-oracle.property.test.ts`, moved unchanged so
+ * `where-predicate-publication-oracle.property.test.ts`, shared so
  * that its model calibration in `where-predicate-publication-model.test.ts`
  * can read them. That oracle file states the law and its authority. This
  * module registers no tests.
@@ -22,6 +22,7 @@ export const DATE_ONE = new Date(1)
 export type Truth = boolean | null
 
 export const fieldValues: ReadonlyArray<FieldValue> = [
+  `A`,
   `a`,
   `b`,
   PREFIXED,
@@ -35,6 +36,7 @@ export const fieldValues: ReadonlyArray<FieldValue> = [
   MISSING,
 ]
 export const literalValues: ReadonlyArray<FieldValue> = [
+  `A`,
   `a`,
   PREFIXED,
   true,
@@ -153,45 +155,45 @@ export function settledModelRow(id: string, v: FieldValue): ModelRow {
 
 export const fieldValueArbitrary = fc.constantFrom(...fieldValues)
 export const operandArbitrary: fc.Arbitrary<Operand> = fc.oneof(
-  { weight: 4, arbitrary: fc.constant({ kind: `field` as const }) },
+  { weight: 4, arbitrary: fc.record({ kind: fc.constant(`field` as const) }) },
   {
     weight: 4,
-    arbitrary: fc
-      .constantFrom(...literalValues)
-      .map((value): Operand => ({ kind: `literal`, value })),
+    arbitrary: fc.record({
+      kind: fc.constant(`literal` as const),
+      value: fc.constantFrom(...literalValues),
+    }),
   },
   {
     weight: 1,
-    arbitrary: fc
-      .constantFrom(
+    arbitrary: fc.record({
+      kind: fc.constant(`virtual` as const),
+      name: fc.constantFrom(
         `$hasPendingWrites` as const,
         `$origin` as const,
         `$key` as const,
-      )
-      .map((name): Operand => ({ kind: `virtual`, name })),
+      ),
+    }),
   },
 )
-export const leafArbitrary: fc.Arbitrary<Predicate> = fc
-  .tuple(operandArbitrary, operandArbitrary)
-  .map(([left, right]) => ({ kind: `eq` as const, left, right }))
+export const leafArbitrary: fc.Arbitrary<Predicate> = fc.record({
+  kind: fc.constant(`eq` as const),
+  left: operandArbitrary,
+  right: operandArbitrary,
+})
 
+// Records preserve the same legal shapes while letting constructed histories
+// shrink without the original generator context.
 export const predicateArbitrary: fc.Arbitrary<Predicate> = fc.letrec<{
   predicate: Predicate
 }>((tie) => ({
   predicate: fc.oneof(
     { depthSize: `small`, maxDepth: 3 },
     leafArbitrary,
-    tie(`predicate`).map((arg) => ({ kind: `not` as const, arg })),
-    fc
-      .tuple(
-        fc.constantFrom(`and` as const, `or` as const),
-        tie(`predicate`),
-        tie(`predicate`),
-      )
-      .map(([kind, left, right]) => ({
-        kind,
-        args: [left, right] as [Predicate, Predicate],
-      })),
+    fc.record({ kind: fc.constant(`not` as const), arg: tie(`predicate`) }),
+    fc.record({
+      kind: fc.constantFrom(`and` as const, `or` as const),
+      args: fc.tuple(tie(`predicate`), tie(`predicate`)),
+    }),
   ),
 })).predicate
 
@@ -204,16 +206,32 @@ export const prefilterablePredicateArbitrary: fc.Arbitrary<Predicate> = fc
     fc.constantFrom<FieldValue>(`a`, PREFIXED, true),
     fc.option(predicateArbitrary, { nil: undefined }),
   )
-  .map(([value, rest]): Predicate => {
-    const conjunct: Predicate = {
-      kind: `eq`,
-      left: { kind: `field` },
-      right: { kind: `literal`, value },
-    }
-    return rest === undefined
-      ? conjunct
-      : { kind: `and`, args: [conjunct, rest] }
-  })
+  .map(
+    ([value, rest]): Predicate => {
+      const conjunct: Predicate = {
+        kind: `eq`,
+        left: { kind: `field` },
+        right: { kind: `literal`, value },
+      }
+      return rest === undefined
+        ? conjunct
+        : { kind: `and`, args: [conjunct, rest] }
+    },
+    (value) => {
+      const predicate = value as Predicate
+      const conjunct = predicate.kind === `and` ? predicate.args[0] : predicate
+      if (
+        conjunct.kind !== `eq` ||
+        conjunct.left.kind !== `field` ||
+        conjunct.right.kind !== `literal`
+      )
+        throw new Error(`not a favored equality conjunction`)
+      return [
+        conjunct.right.value,
+        predicate.kind === `and` ? predicate.args[1] : undefined,
+      ] as const
+    },
+  )
 
 // Histories favor one matching and one non-matching string so rows cross the
 // predicate boundary often; the full domain stays reachable.
@@ -223,23 +241,23 @@ export const changeValueArbitrary = fc.oneof(
 )
 
 export const operationArbitrary: fc.Arbitrary<Operation> = fc.oneof(
-  fc
-    .tuple(
-      changeValueArbitrary,
-      fc.option(fc.nat({ max: 7 }), { nil: undefined }),
-    )
-    .map(([v, reuse]): Operation =>
-      reuse === undefined
-        ? { type: `insert`, v }
-        : { type: `insert`, v, reuse },
-    ),
+  fc.record({
+    type: fc.constant(`insert` as const),
+    v: changeValueArbitrary,
+    reuse: fc.option(fc.nat({ max: 7 }), { nil: undefined }),
+  }),
   {
     weight: 2,
-    arbitrary: fc
-      .tuple(fc.nat({ max: 7 }), changeValueArbitrary)
-      .map(([target, v]): Operation => ({ type: `update`, target, v })),
+    arbitrary: fc.record({
+      type: fc.constant(`update` as const),
+      target: fc.nat({ max: 7 }),
+      v: changeValueArbitrary,
+    }),
   },
-  fc.nat({ max: 7 }).map((target): Operation => ({ type: `delete`, target })),
+  fc.record({
+    type: fc.constant(`delete` as const),
+    target: fc.nat({ max: 7 }),
+  }),
 )
 
 export const historyArbitrary: fc.Arbitrary<History> = fc.oneof(

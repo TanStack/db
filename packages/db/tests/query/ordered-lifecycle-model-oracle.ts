@@ -119,13 +119,20 @@ export function expectedInitialSettlementObservation(
 export function assertInitialSettlementObservation(
   observed: InitialSettlementObservation,
   settlement: InitialSettlementShape,
+  options?: { allowColdLoaderAsync?: boolean },
 ): void {
   const expected = expectedInitialSettlementObservation(settlement)
-  if (!isDeepStrictEqual(observed, expected)) {
-    throw new Error(
-      `Expected ${JSON.stringify(expected)}, received ${JSON.stringify(observed)}`,
-    )
+  if (isDeepStrictEqual(observed, expected)) return
+  if (
+    options?.allowColdLoaderAsync &&
+    settlement === `synchronous` &&
+    isDeepStrictEqual(observed, expectedInitialSettlementObservation(`promise`))
+  ) {
+    return
   }
+  throw new Error(
+    `Expected ${JSON.stringify(expected)}, received ${JSON.stringify(observed)}`,
+  )
 }
 
 export const initialSettlementCells = ([`eager`, `off`] as const).flatMap(

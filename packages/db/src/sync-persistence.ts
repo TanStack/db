@@ -56,28 +56,26 @@ export function validateSyncPersistenceCapability<
       `version must be ${SYNC_PERSISTENCE_VERSION}`,
     )
   }
-  if (
-    value.managedCacheGeneration !== undefined &&
-    typeof value.managedCacheGeneration !== `boolean`
-  ) {
-    throw new InvalidSyncPersistenceCapabilityError(
-      `managedCacheGeneration must be a boolean`,
-    )
+  for (const key of [
+    `managedCacheGeneration`,
+    `startupCacheGenerationRotated`,
+  ]) {
+    if (value[key] !== undefined && typeof value[key] !== `boolean`) {
+      throw new InvalidSyncPersistenceCapabilityError(
+        `${key} must be a boolean`,
+      )
+    }
   }
-  if (
-    value.startupCacheGenerationRotated !== undefined &&
-    typeof value.startupCacheGenerationRotated !== `boolean`
-  ) {
-    throw new InvalidSyncPersistenceCapabilityError(
-      `startupCacheGenerationRotated must be a boolean`,
-    )
+  for (const key of [
+    `hydrateBaseline`,
+    `reserveCommitTurn`,
+    `scanPersistedRows`,
+  ]) {
+    requireFunction(value, key)
   }
-  requireFunction(value, `hydrateBaseline`)
   if (value.startScopedRecovery !== undefined) {
     requireFunction(value, `startScopedRecovery`)
   }
-  requireFunction(value, `reserveCommitTurn`)
-  requireFunction(value, `scanPersistedRows`)
 
   const resumeSnapshot = value.resumeSnapshot
   if (!isRecord(resumeSnapshot)) {
@@ -85,28 +83,13 @@ export function validateSyncPersistenceCapability<
       `resumeSnapshot must be an object`,
     )
   }
-  requireFunction(resumeSnapshot, `certify`, `resumeSnapshot.certify`)
-  requireFunction(
-    resumeSnapshot,
-    `getKeySetEvidence`,
-    `resumeSnapshot.getKeySetEvidence`,
-  )
-  requireFunction(
-    resumeSnapshot,
-    `expectCurrentCommit`,
-    `resumeSnapshot.expectCurrentCommit`,
-  )
+  for (const key of [`certify`, `getKeySetEvidence`, `expectCurrentCommit`]) {
+    requireFunction(resumeSnapshot, key, `resumeSnapshot.${key}`)
+  }
   if (resumeSnapshot.expectSourceProgress !== undefined) {
-    requireFunction(
-      resumeSnapshot,
-      `expectSourceProgress`,
-      `resumeSnapshot.expectSourceProgress`,
-    )
-    requireFunction(
-      resumeSnapshot,
-      `getSourceProgressCompatible`,
-      `resumeSnapshot.getSourceProgressCompatible`,
-    )
+    for (const key of [`expectSourceProgress`, `getSourceProgressCompatible`]) {
+      requireFunction(resumeSnapshot, key, `resumeSnapshot.${key}`)
+    }
   }
   if (resumeSnapshot.hasAppliedSourcePrefix !== undefined) {
     requireFunction(
