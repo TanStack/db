@@ -527,3 +527,76 @@ being evaluated before a final-tree restart. There is no full-matrix verdict
 or zero-gap claim from this run. The newly found reload schedules were absent
 from its frozen portfolio; even its passing baseline could not establish that
 publication law for those schedules.
+
+## Exact `d4adf5b64` verification
+
+The isolated verification of
+`d4adf5b64a165ea9cdc73ba68389c0bc2bd255cb` passes 62,578 DB tests in
+402 files, 1,472 IVM tests in 59 files, and 7,540 Query DB tests in 58 files.
+That is 71,590 passes across 519 files, with two separately declared expected
+failures. All three package TypeScript programs have zero diagnostics. Nine
+packages rebuild successfully for the official shipped-size comparison.
+
+Against merged main `bc9de77d60d3602f02dc5c1ace0520ab7784cd26`, the DB package
+grows by 8,885 gzip bytes and 7,451 Brotli bytes. The typical eager app grows
+by 4,952 gzip bytes and 4,394 Brotli bytes; its lazy app grows by 27 and 22
+bytes. These are whole-branch costs, including earlier publication and index
+preparation changes. They are not the incremental cost of the facade reload
+repair. The complete 100-file evidence packet matches its manifest; its
+archive SHA-256 is
+`5fb28358674a8bc4d7b3f35e4890957148219597110cc2c6f17eeb7a01b3b49b`.
+
+The capture reader repair now passes generated and real-capture checks. It
+reads bounded LF rows from a fixed-size snapshot and preserves UTF-8,
+unterminated-row policy, order, duplicates and descriptor cleanup. Independent
+review found one remaining whole-capture read in spin attribution. Its repair
+retains the original rule: parse every row before selecting the first truthy
+spin, including the original priority of a later parse error. There are no
+remaining whole-capture reads in the audited 78 private CLI files.
+
+Author evidence includes 9,274 generated reader cases in 27,822 modes, seven
+growing-file cases, the exact 20,365-row, 538,626,945-byte capture, and 4,028
+spin-consumer cases. Independent evidence includes 312 helper comparisons and
+30 comparisons of the exact old and new spin expressions. The oversized
+capture reproduces the original string-limit failure; the repaired reader
+preserves its values and attribution. No classifier or verdict rule changes.
+The final private check has SHA-256
+`dbe3772f83dc9ab8d11087b13f038b7b07268d43f30cdffc7c0ea560abe95709`.
+
+The restarted exact-`d4adf5b64` matrix retains all 25 source contexts, 10,356
+context sites and 5,165 selected sites. Its first baseline passes 89 files and
+32,429 tests; semantic ownership finds no unowned selected site. Mutation
+outcomes remain pending. This is baseline evidence, not a completed gap check.
+
+## CI ordered-refetch counterexample
+
+The random CI campaign of `query-db.refetch-ordered-prefix` fails at seed
+`-741693833`, path `20:0:1:2:3:0:1:0:2:2:0:0:1:1:5:8:8:8`. After a held
+refetch and its release, later unchanged refetches make two first-page requests
+where the existing work law permits at most one. The rows and final window
+remain correct. Exact replay reproduces on both `d4adf5b64` and its merged-main
+base; that age does not close the in-scope defect.
+
+The public `LoadSubsetFn` contract and the architecture's ordered-request rule
+require an autonomous refetch report after its establishing rows apply. The
+adapter currently reports from accepted page-answer facts while application is
+held. The existing report comparison also ties a report to a changed answer
+in the same authored command. It cannot represent a report whose causal answer
+applied earlier. Both enforcement defects remain open while the oracle is
+extended, before production changes.
+
+Unchanged production fails the shared work comparison in Node and native
+Chromium for constructed histories crossing widths one and two with static
+and function Query keys. Independent Chromium replay of the exact CI history
+reaches the same causal state and fails the same two-versus-one comparison;
+five nearby no-hold controls pass. A separate legal history applies answer A,
+holds its report, then accepts unrelated answer B behind a persisting mutation.
+Delivering A's report while B remains pending starts one bounded acquisition.
+Removing core's held-source guard loses that acquisition. The repair must
+preserve this distinction: report eligibility follows its own applied reason,
+not the absence of all pending source work.
+
+The source remains at `d4adf5b64` for these pre-edit comparisons. Integration
+with newer main `c54b6f30` and the combined-tree verification remain pending.
+Neither the passing package gates nor the unfinished mutation matrix supplies
+a PR-readiness verdict while this confirmed counterexample is open.
