@@ -28,6 +28,11 @@ export type RealtimeSubscription = {
    * for a server rejection.
    */
   outcome: Promise<REALTIME_SUBSCRIBE_STATES>
+  /**
+   * Removes the channel. An outage it reported to health is cleared first:
+   * the channel will not rejoin, so nothing else would clear it.
+   */
+  release: () => void
 }
 
 /**
@@ -100,6 +105,9 @@ export const attachSupabaseListeners = <
   health: ChannelHealth,
 ): RealtimeSubscription => {
   const channel = supabase.channel(topic)
+  // The client's `db.schema`, which its PostgREST reads use, so Realtime
+  // subscribes to the same table.
+  const schema = supabase.from(tableName).schema ?? 'public'
 
   const changesFilter = <TEvent extends ChangeEvent>(
     event: TEvent,
@@ -107,7 +115,7 @@ export const attachSupabaseListeners = <
   ): RealtimePostgresChangesFilter<TEvent> => {
     const config: RealtimePostgresChangesFilter<TEvent> = {
       event,
-      schema: 'public',
+      schema,
       table: tableName,
     }
     if (filter) {
@@ -212,7 +220,15 @@ export const attachSupabaseListeners = <
     }
   })
 
-  return { channel, outcome }
+  return {
+    channel,
+    outcome,
+    release() {
+      for (const cause of outage) health.reportHealthy(cause)
+      outage.clear()
+      void supabase.removeChannel(channel)
+    },
+  }
 }
 
 /**
@@ -227,7 +243,7 @@ export interface RealtimeSyncRun {
   /** Reports a joined channel's outages to the sync run's health. */
   health: ChannelHealth
   /** The joined channel currently delivering changes, when there is one. */
-  realtimeChannel?: ReturnType<SupabaseClient['channel']>
+  realtimeChannel?: RealtimeSubscription
   /** Serialized set of Realtime filters the current channel was subscribed with */
   realtimeFiltersKey?: string
   /**
@@ -236,7 +252,7 @@ export interface RealtimeSyncRun {
    * be superseded or torn down without losing the channel that is still
    * delivering changes.
    */
-  realtimePendingChannel?: ReturnType<SupabaseClient['channel']>
+  realtimePendingChannel?: RealtimeSubscription
   /** Serialized set of Realtime filters {@link realtimePendingChannel} is subscribing with */
   realtimePendingFiltersKey?: string
   /**
@@ -285,7 +301,7 @@ function releasePendingChannel(entry: RealtimeSyncRun) {
   if (!pending) return
   entry.realtimePendingChannel = undefined
   entry.realtimePendingFiltersKey = undefined
-  entry.supabase.removeChannel(pending)
+  pending.release()
 }
 
 /**
@@ -324,20 +340,18 @@ function subscribeToChanges(
     entry.health,
   )
 
-  entry.realtimePendingChannel = subscription.channel
+  entry.realtimePendingChannel = subscription
   entry.realtimePendingFiltersKey = filtersKey
 
   // True once a newer swap (or a teardown) has taken over this pending channel.
-  const superseded = () => entry.realtimePendingChannel !== subscription.channel
+  const superseded = () => entry.realtimePendingChannel !== subscription
 
   const onJoined = () => {
     if (superseded()) {
       return
     }
-    if (previousChannel) {
-      entry.supabase.removeChannel(previousChannel)
-    }
-    entry.realtimeChannel = subscription.channel
+    previousChannel?.release()
+    entry.realtimeChannel = subscription
     entry.realtimeFiltersKey = filtersKey
     entry.realtimePendingChannel = undefined
     entry.realtimePendingFiltersKey = undefined
@@ -352,7 +366,7 @@ function subscribeToChanges(
       // A filtered subscription the server refused: drop it, remember it, and
       // let syncTableSubscription pick the catch-all it now maps to — the same
       // decision the observer makes — while the previous channel keeps working.
-      entry.supabase.removeChannel(subscription.channel)
+      subscription.release()
       entry.rejectedFilterKeys.add(filtersKey)
       syncTableSubscription(tableName, entry)
       return
@@ -363,7 +377,7 @@ function subscribeToChanges(
     if (previousChannel) {
       // A previous channel is still delivering changes: drop the failed
       // catch-all and hand the swap back to the predecessor.
-      entry.supabase.removeChannel(subscription.channel)
+      subscription.release()
       entry.realtimeChannel = previousChannel
       entry.realtimeFiltersKey = previousFiltersKey
       return
@@ -371,7 +385,7 @@ function subscribeToChanges(
     // Nothing else is subscribed: keep the errored channel so realtime-js
     // reconnects it (its listeners stay attached) instead of leaving the table
     // with no subscription until an observer changes.
-    entry.realtimeChannel = subscription.channel
+    entry.realtimeChannel = subscription
     entry.realtimeFiltersKey = filtersKey
   }
 
@@ -379,7 +393,7 @@ function subscribeToChanges(
     // A terminal close before joining will not reconnect: drop it and hand the
     // swap back to the still-open previous channel.
     if (superseded()) return
-    entry.supabase.removeChannel(subscription.channel)
+    subscription.release()
     entry.realtimeChannel = previousChannel
     entry.realtimeFiltersKey = previousFiltersKey
     entry.realtimePendingChannel = undefined
@@ -410,9 +424,7 @@ export function syncTableSubscription(
 ) {
   // A retired run and a run without active demand both release their channels.
   if (entry.observers.size === 0) {
-    if (entry.realtimeChannel) {
-      entry.supabase.removeChannel(entry.realtimeChannel)
-    }
+    entry.realtimeChannel?.release()
     entry.realtimeChannel = undefined
     entry.realtimeFiltersKey = undefined
     releasePendingChannel(entry)

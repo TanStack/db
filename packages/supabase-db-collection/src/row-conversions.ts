@@ -61,6 +61,8 @@ const convertRow = (
   }
   const converted: Record<string, unknown> = { ...row }
   for (const [column, convert] of Object.entries(conversions)) {
+    // A column the row does not own, such as one named `toString`, is absent.
+    if (!Object.hasOwn(converted, column)) continue
     const value = converted[column]
     if (value != null) {
       converted[column] = convert(value as never)

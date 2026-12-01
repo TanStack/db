@@ -631,4 +631,21 @@ describe('subsetOptionsToQueryKey', () => {
     expect(zero).not.toEqual(unlimited)
     expect(new URLSearchParams(zero[1]).get('limit')).toBe('0')
   })
+
+  test('a filter on a column named like a PostgREST parameter goes in a logic group', () => {
+    const order = new IR.PropRef(['order'])
+    const key = subsetOptionsToQueryKey('users', {
+      where: eq(order, 2),
+      orderBy: [
+        {
+          expression: id,
+          compareOptions: { direction: 'asc', nulls: 'first' },
+        },
+      ],
+    })
+    const search = new URLSearchParams(key[1])
+    // The sort keeps the reserved `order` param; the predicate survives as a group.
+    expect(search.get('order')).toBe('id.asc.nullsfirst')
+    expect(search.getAll('or')).toEqual(['(order.eq.2)'])
+  })
 })

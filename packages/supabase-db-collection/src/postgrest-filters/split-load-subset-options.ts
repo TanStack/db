@@ -109,7 +109,8 @@ function buildChunkOptions(
     ...options,
     where: rebuildWhere(conjuncts),
   }
-  if (!options.cursor && options.offset) {
+  // A zero limit stays zero: an empty window needs no rows from any chunk.
+  if (!options.cursor && options.offset && options.limit !== 0) {
     if (options.limit !== undefined) {
       chunk.limit = options.limit + options.offset
     }

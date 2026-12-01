@@ -447,7 +447,7 @@ describe('realtime filter propagation', () => {
       const { mockChannel, collection } = await captureChannel(
         (c) => (q) => q.from({ user: c }),
       )
-      const { handler } = nth(mockChannel.onCalls, 0)
+      const { handler } = nth(listenersFor(mockChannel, 'UPDATE'), 0)
 
       expect(() =>
         handler({ eventType: 'UPDATE', new: row, old: {} }),

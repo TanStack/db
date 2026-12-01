@@ -70,12 +70,29 @@ type LiveUsersCollection = ReturnType<typeof liveUsers>
 // joined, so changes written afterwards are guaranteed to be captured. The
 // adapter numbers its channel topics (see realtimeChannelTopicPrefix in
 // src/db.ts), and supabase-js exposes them under its own "realtime:" prefix.
-export const waitForChannel = (supabase: SupabaseClient, table: string) =>
+// With `filtered`, the joined channel must carry a filtered `postgres_changes`
+// binding: a rejected filter falls back to a catch-all channel, which also
+// joins, and a test of filter acceptance must not accept that fallback.
+export const waitForChannel = (
+  supabase: SupabaseClient,
+  table: string,
+  { filtered = false } = {},
+) =>
   vi.waitFor(() => {
     const prefix = `realtime:${realtimeChannelTopicPrefix(table)}`
-    const joined = supabase
-      .getChannels()
-      .some((c) => c.topic.startsWith(prefix) && c.state === 'joined')
+    const joined = supabase.getChannels().some(
+      (c) =>
+        c.topic.startsWith(prefix) &&
+        c.state === 'joined' &&
+        (!filtered ||
+          (
+            c as unknown as {
+              bindings: Record<string, Array<{ filter: { filter?: string } }>>
+            }
+          ).bindings.postgres_changes?.some(
+            (binding) => binding.filter.filter !== undefined,
+          )),
+    )
     expect(joined).toBe(true)
   }, WAIT)
 
@@ -96,13 +113,20 @@ export const startFilteredRealtime = async (
   ctx: UsersContext,
   ...lives: Array<Preloadable>
 ) => {
-  await Promise.all(lives.map((live) => live.preload()))
-  await waitForChannel(ctx.supabase, 'users')
-  return async () => {
+  const cleanup = async () => {
     await Promise.all(lives.map((live) => live.cleanup()))
     await ctx.collection.cleanup()
     await ctx.supabase.removeAllChannels()
   }
+  try {
+    await Promise.all(lives.map((live) => live.preload()))
+    await waitForChannel(ctx.supabase, 'users', { filtered: true })
+  } catch (error) {
+    // The caller has no cleanup yet when setup fails.
+    await cleanup()
+    throw error
+  }
+  return cleanup
 }
 
 const preloadSeeded = async (live: LiveUsersCollection) => {

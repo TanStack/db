@@ -3,7 +3,7 @@
 ## Install
 
 ```bash
-pnpm add @tanstack/supabase-db-collection @tanstack/react-db @tanstack/query-core @supabase/supabase-js
+pnpm add @tanstack/supabase-db-collection @tanstack/react-db @tanstack/db @tanstack/query-core @supabase/supabase-js zod
 ```
 
 ## Required Config
@@ -65,6 +65,8 @@ The adapter owns `onInsert`, `onUpdate`, and `onDelete`: they write through Post
 ## Query Pushdown
 
 Pushed to PostgREST: `where` (`eq`, `gt`, `gte`, `lt`, `lte`, `inArray`, `like`, `ilike`, `not`, `isNull`, `and`, `or`), `orderBy` on source columns, `limit`, and join keys (`in` filter). Evaluated client-side: computed selects, aggregates, `groupBy`, `having`, `distinct`, except an aggregate-only `count`/`sum`/`avg` in `experimental_queryOnce`. Reads page past PostgREST's `db-max-rows` (1000 by default) with `offset`; a multi-page read also orders by the `keys` columns so the pages form one sequence.
+
+A `where` that reads a column converted with `parse` stays in TanStack DB, because PostgREST compares the stored value and the collection compares the parsed one; the load then reads the whole matching set without that predicate. The same holds for text ranges (`gt`, `gte`, `lt`, `lte` on strings), whose order depends on the database collation.
 
 ## experimental_queryOnce
 

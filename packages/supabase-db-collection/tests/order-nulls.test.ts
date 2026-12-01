@@ -146,12 +146,13 @@ describe(`ordering with nulls`, () => {
           )
         ).map((row) => row.id)
 
-      const expected = await window(localRows)
-      const actual = await window(supabaseRows as unknown as typeof localRows)
-
-      expect(actual).toEqual(expected)
-      await supabaseRows.cleanup()
-      await localRows.cleanup()
+      try {
+        const expected = await window(localRows)
+        const actual = await window(supabaseRows as unknown as typeof localRows)
+        expect(actual).toEqual(expected)
+      } finally {
+        await Promise.allSettled([supabaseRows.cleanup(), localRows.cleanup()])
+      }
     },
   )
 })

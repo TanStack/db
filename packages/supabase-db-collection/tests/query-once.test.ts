@@ -402,7 +402,7 @@ describe('queryOnce PostgREST query generation', () => {
         supabase,
       )
       expectFetchUrls(mockFetch, [
-        '/rest/v1/users?select=rows:count(),totalUsers:id.count()',
+        '/rest/v1/users?select=a:count(),a0:id.count()',
       ])
     })
 
@@ -415,7 +415,7 @@ describe('queryOnce PostgREST query generation', () => {
         supabase,
       )
       expectFetchUrls(mockFetch, [
-        '/rest/v1/users?select=rows:count(),sumId:id.sum()',
+        '/rest/v1/users?select=a:count(),a0:id.sum()',
       ])
     })
 
@@ -430,7 +430,7 @@ describe('queryOnce PostgREST query generation', () => {
       // TanStack DB averages over every matching row, nulls included, so the
       // average is computed from the sum and the row count.
       expectFetchUrls(mockFetch, [
-        '/rest/v1/users?select=rows:count(),avgId:id.sum()',
+        '/rest/v1/users?select=a:count(),a0:id.sum()',
       ])
     })
 
@@ -480,7 +480,7 @@ describe('queryOnce PostgREST query generation', () => {
         supabase,
       )
       expectFetchUrls(mockFetch, [
-        '/rest/v1/users?select=rows:count(),totalUsers:id.count()&active=eq.true',
+        '/rest/v1/users?select=a:count(),a0:id.count()&active=eq.true',
       ])
     })
 
@@ -497,7 +497,7 @@ describe('queryOnce PostgREST query generation', () => {
         supabase,
       )
       expectFetchUrls(mockFetch, [
-        '/rest/v1/users?select=rows:count(),totalUsers:id.count()&name=like.%25Ali%25&email=ilike.%25ali%25',
+        '/rest/v1/users?select=a:count(),a0:id.count()&name=like.%25Ali%25&email=ilike.%25ali%25',
       ])
     })
 
@@ -513,7 +513,7 @@ describe('queryOnce PostgREST query generation', () => {
         supabase,
       )
       expectFetchUrls(mockFetch, [
-        '/rest/v1/users?select=rows:count(),totalUsers:id.count()&or=(name.ilike.%25ali%25,email.ilike.%25ali%25)',
+        '/rest/v1/users?select=a:count(),a0:id.count()&or=(name.ilike.%25ali%25,email.ilike.%25ali%25)',
       ])
     })
 
@@ -532,7 +532,7 @@ describe('queryOnce PostgREST query generation', () => {
         supabase,
       )
       expectFetchUrls(mockFetch, [
-        '/rest/v1/users?select=rows:count(),totalUsers:id.count()&active=eq.true&or=(name.ilike.%25ali%25,email.ilike.%25ali%25)',
+        '/rest/v1/users?select=a:count(),a0:id.count()&active=eq.true&or=(name.ilike.%25ali%25,email.ilike.%25ali%25)',
       ])
     })
 
@@ -548,7 +548,7 @@ describe('queryOnce PostgREST query generation', () => {
         supabase,
       )
       expectFetchUrls(mockFetch, [
-        '/rest/v1/users?select=rows:count(),totalUsers:id.count()&or=(id.in.(1,2,3),active.eq.true)',
+        '/rest/v1/users?select=a:count(),a0:id.count()&or=(id.in.(1,2,3),active.eq.true)',
       ])
     })
 
@@ -564,7 +564,7 @@ describe('queryOnce PostgREST query generation', () => {
         supabase,
       )
       expectFetchUrls(mockFetch, [
-        '/rest/v1/users?select=rows:count(),totalUsers:id.count()&or=(name.ilike."%25a,b%25",email.eq."x,y")',
+        '/rest/v1/users?select=a:count(),a0:id.count()&or=(name.ilike."%25a,b%25",email.eq."x,y")',
       ])
     })
 
@@ -580,7 +580,7 @@ describe('queryOnce PostgREST query generation', () => {
         supabase,
       )
       expectFetchUrls(mockFetch, [
-        '/rest/v1/users?select=rows:count(),totalUsers:id.count()&or=(active.not.eq.true,name.not.ilike.%25ali%25)',
+        '/rest/v1/users?select=a:count(),a0:id.count()&or=(active.not.eq.true,name.not.ilike.%25ali%25)',
       ])
     })
 
@@ -622,7 +622,7 @@ describe('queryOnce PostgREST query generation', () => {
         supabase,
       )
       expectFetchUrls(mockFetch, [
-        '/rest/v1/users?select=rows:count(),totalUsers:id.count()&name=not.like.%25Ali%25',
+        '/rest/v1/users?select=a:count(),a0:id.count()&name=not.like.%25Ali%25',
       ])
     })
   })
@@ -1476,7 +1476,7 @@ describe('queryOnce server aggregate path', () => {
   let supabase: ReturnType<typeof createClient>
 
   beforeEach(() => {
-    response = [{ rows: 5, total: 5 }]
+    response = [{ a: 5, a0: 5 }]
     mockFetch = vi.fn<typeof fetch>().mockImplementation(() =>
       Promise.resolve(
         new Response(JSON.stringify(response), {
@@ -1505,13 +1505,13 @@ describe('queryOnce server aggregate path', () => {
     )
 
     expectFetchUrls(mockFetch, [
-      '/rest/v1/users?select=rows:count(),total:id.count()',
+      '/rest/v1/users?select=a:count(),a0:id.count()',
     ])
     expect(result).toEqual({ total: 5 })
   })
 
   test('no matching rows give no aggregate row, as in TanStack DB', async () => {
-    response = [{ rows: 0, total: null }]
+    response = [{ a: 0, a0: null }]
     const select = (q: InitialQueryBuilder) =>
       q.from({ user: users }).select(({ user }) => ({ total: sum(user.id) }))
 
@@ -1522,7 +1522,7 @@ describe('queryOnce server aggregate path', () => {
   })
 
   test('a sum of nulls is 0 and an average counts every row, as in TanStack DB', async () => {
-    response = [{ rows: 4, total: null, mean: 6 }]
+    response = [{ a: 4, a0: null, a1: 6 }]
     const rows = await experimental_queryOnce(
       (q) =>
         q.from({ user: users }).select(({ user }) => ({
@@ -1533,13 +1533,13 @@ describe('queryOnce server aggregate path', () => {
     )
 
     expectFetchUrls(mockFetch, [
-      '/rest/v1/users?select=rows:count(),total:id.sum(),mean:id.sum()',
+      '/rest/v1/users?select=a:count(),a0:id.sum(),a1:id.sum()',
     ])
     expect(rows).toEqual([{ total: 0, mean: 1.5 }])
   })
 
-  test('the row count alias avoids a selected alias', async () => {
-    response = [{ _rows: 5, rows: 5 }]
+  test('a selected alias named rows is read back as the user named it', async () => {
+    response = [{ a: 5, a0: 5 }]
     const rows = await experimental_queryOnce(
       (q) =>
         q
@@ -1549,7 +1549,7 @@ describe('queryOnce server aggregate path', () => {
     )
 
     expectFetchUrls(mockFetch, [
-      '/rest/v1/users?select=_rows:count(),rows:id.count()',
+      '/rest/v1/users?select=a:count(),a0:id.count()',
     ])
     expect(rows).toEqual([{ rows: 5 }])
   })
@@ -1565,7 +1565,7 @@ describe('queryOnce server aggregate path', () => {
     }, supabase)
 
     expectFetchUrls(mockFetch, [
-      '/rest/v1/users?select=rows:count(),total:id.count()&id=gt.2',
+      '/rest/v1/users?select=a:count(),a0:id.count()&id=gt.2',
     ])
     expect(rows).toEqual([{ total: 5 }])
   })
@@ -1588,5 +1588,25 @@ describe('queryOnce server aggregate path', () => {
 
     expect(mockFetch).not.toHaveBeenCalled()
     expect(rows).toMatchObject([{ total: 2 }])
+  })
+
+  test('the query callback runs once, on the fallback path too', async () => {
+    const mockFetch = createMockFetch()
+    const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
+      global: { fetch: mockFetch },
+    })
+    const users = createMockedUsersCollection(mockFetch)
+    let calls = 0
+    try {
+      await experimental_queryOnce((q) => {
+        calls += 1
+        return q
+          .from({ user: users })
+          .select(({ user }) => ({ max: max(user.id) }))
+      }, supabase)
+      expect(calls).toBe(1)
+    } finally {
+      await users.cleanup()
+    }
   })
 })

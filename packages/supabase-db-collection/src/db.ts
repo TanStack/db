@@ -111,9 +111,17 @@ const createSupabaseConfig = <TSchema extends StandardSchemaV1>(
   // keeps its string form (`6` becomes `'6'`). Composite keys encode each
   // value's string form as a JSON array, so distinct tuples cannot share a key
   // the way `'-'` joining let `['a-b', 'c']` and `['a', 'b-c']` do.
+  // A Date keeps its milliseconds, which its default string form drops.
+  const keyPart = (value: unknown) =>
+    value instanceof Date ? value.toISOString() : `${value ?? ``}`
   const getKey = (item: TItem): string | number => {
-    const values = keys.map((key) => `${item[key] ?? ``}`)
+    const values = keys.map((key) => keyPart(item[key]))
     return values.length === 1 ? values[0]! : JSON.stringify(values)
+  }
+  // Updates and deletes address rows by these columns; with none, a DELETE
+  // would carry no row filter.
+  if (keys.length === 0) {
+    throw new Error(`supabaseCollectionOptions: keys must name a column`)
   }
 
   const conversions = { parse, serialize } as ColumnConversions

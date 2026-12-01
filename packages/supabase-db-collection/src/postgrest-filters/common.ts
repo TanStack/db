@@ -226,6 +226,20 @@ export function mergeInFilters(filters: Array<Expression>): Array<Expression> {
   return merged
 }
 
+// PostgREST reads these query parameters itself, so a column of that name
+// cannot be a top-level `column=op.value` param; it goes in a logic group.
+const RESERVED_PARAMS = new Set([
+  'select',
+  'order',
+  'limit',
+  'offset',
+  'columns',
+  'on_conflict',
+  'and',
+  'or',
+  'not',
+])
+
 /** One top-level conjunct as a PostgREST param, or `null` if it cannot be pushed */
 function toParam(
   filter: Expression,
@@ -236,7 +250,8 @@ function toParam(
     options.quoteScalars ?? false,
     options,
   )
-  if (comparison) return { kind: 'column', ...comparison }
+  if (comparison && !RESERVED_PARAMS.has(comparison.column))
+    return { kind: 'column', ...comparison }
   const embedded = toFilterString(filter, options)
   if (embedded === null) return null
   return {

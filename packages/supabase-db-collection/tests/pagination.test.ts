@@ -4,6 +4,8 @@ import {
   createCollection,
   createLiveQueryCollection,
   createLiveQueryWindowController,
+  eq,
+  gt,
 } from '@tanstack/db'
 import { QueryClient } from '@tanstack/query-core'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
@@ -388,7 +390,8 @@ describe('db-max-rows paging loop (supabaseQueryFn)', () => {
     test('pages ordered by the key return each tied row exactly once', async () => {
       const rows = await readTied(makeTieShufflingFetch(TIED, 2), ['id'])
 
-      expect(rows.map((row) => row.id).sort()).toEqual([1, 2, 3, 4, 5, 6])
+      // The adapter returns the pages in the key order it read them under.
+      expect(rows.map((row) => row.id)).toEqual([1, 2, 3, 4, 5, 6])
     })
 
     test('the first page is read again under the key order when more pages follow', async () => {
@@ -407,7 +410,7 @@ describe('db-max-rows paging loop (supabaseQueryFn)', () => {
       const mockFetch = makeTieShufflingFetch(TIED, 2)
       const rows = await readTied(mockFetch, ['id'], {})
 
-      expect(rows.map((row) => row.id).sort()).toEqual([1, 2, 3, 4, 5, 6])
+      expect(rows.map((row) => row.id)).toEqual([1, 2, 3, 4, 5, 6])
       expect(getSearches(mockFetch).slice(1)).toEqual([
         'select=*&order=id.asc&offset=0&limit=2',
         'select=*&order=id.asc&offset=2&limit=2',
@@ -502,6 +505,21 @@ describe('db-max-rows paging loop (supabaseQueryFn)', () => {
         signal: new AbortController().signal,
         meta: { loadSubsetOptions: { orderBy: ORDER_BY } } as never,
       }),
-    ).rejects.toBeDefined()
+    ).rejects.toThrow(/boom/)
+    // The failure came from the second page, not from the first.
+    expect(calls).toBeGreaterThanOrEqual(2)
+  })
+
+  test('a zero-limit cursor load makes no request, not even for ties', async () => {
+    const mockFetch = makePaginatingFetch(ROWS, { cap: 2 })
+    await run(mockFetch, {
+      orderBy: ORDER_BY,
+      limit: 0,
+      cursor: {
+        whereFrom: gt(new IR.PropRef(['rank']), 3),
+        whereCurrent: eq(new IR.PropRef(['rank']), 3),
+      },
+    })
+    expect(mockFetch).not.toHaveBeenCalled()
   })
 })

@@ -49,11 +49,13 @@ describe('PostgREST query generation', () => {
     todosCollection = createMockedTodosCollection(mockFetch)
   })
 
-  afterEach(() => {
-    usersCollection.cleanup()
-    utCollection.cleanup()
-    todosCollection.cleanup()
-  })
+  afterEach(() =>
+    Promise.all([
+      usersCollection.cleanup(),
+      utCollection.cleanup(),
+      todosCollection.cleanup(),
+    ]),
+  )
 
   describe('FROM', () => {
     test('SELECT * FROM users', async () => {

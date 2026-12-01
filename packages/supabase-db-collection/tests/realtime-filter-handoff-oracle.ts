@@ -24,6 +24,9 @@ export const handoffCases = [
   // The joined channel and the pending replacement are both released, and
   // nothing reopens.
   `demand withdrawn while joining`,
+  // The joined channel reports an outage; the replacement that retires it
+  // clears the outage from health, since the retired channel never rejoins.
+  `outage cleared on replacement`,
 ] as const
 export const filterHistories = fc.record({
   firstId: fc.integer({ min: 1, max: 100 }),
@@ -94,6 +97,12 @@ function modelControlledHandoff({
       }
       return { joining, intermediate: withdrawn, joined: withdrawn }
     }
+    case `outage cleared on replacement`:
+      return {
+        joining: { ...joining, healthFailures: 1 },
+        intermediate: { ...joining, healthFailures: 1 },
+        joined: { filters, released: [0], healthFailures: 0 },
+      }
     case `SUBSCRIBED`:
     case `join after timeout`:
       return {
@@ -134,7 +143,7 @@ function modelHandoff(history: HandoffHistory): Record<string, unknown> {
       Object.entries(modelControlledHandoff(history)).map(
         ([checkpoint, state]) => [
           checkpoint,
-          { ...state, distinctTableTopics: true },
+          { healthFailures: 0, ...state, distinctTableTopics: true },
         ],
       ),
     )

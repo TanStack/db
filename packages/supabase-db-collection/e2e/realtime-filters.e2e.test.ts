@@ -109,9 +109,16 @@ for (const c of COMPARISONS) {
     )
     const cleanup = await startFilteredRealtime(ctx, live)
     try {
+      // The excluded row commits first; the matching row commits after it, so
+      // its delivery is a later checkpoint than any delivery of the excluded
+      // row could be.
+      const excluded = await other
+        .from('users')
+        .insert([userRow(c.miss)] as unknown as never)
+      expect(excluded.error).toBeNull()
       const { error } = await other
         .from('users')
-        .insert([userRow(c.match), userRow(c.miss)] as unknown as never)
+        .insert([userRow(c.match)] as unknown as never)
       expect(error).toBeNull()
 
       await vi.waitFor(

@@ -113,6 +113,11 @@ type Cancellation = {
   loadSettled: `fulfilled` | `rejected` | null
   /** Requests after the release; `null` where requests may still be made. */
   requestsAfterRelease: number | null
+  /**
+   * Rows the Collection holds after the release: none after cleanup, and the
+   * rows it held before a chunk failed; `null` for a direct call.
+   */
+  rows: number | null
   detached: Array<string>
 }
 
@@ -195,6 +200,7 @@ async function cancelHeldLoad(
       status: failChunk ? null : collection.status,
       loadSettled: failChunk ? loadSettled : null,
       requestsAfterRelease: requests.length - before,
+      rows: collection.size,
       detached,
     }
   } finally {
@@ -258,6 +264,7 @@ async function cancelHeldContinuation(
       status: collection.status,
       loadSettled: null,
       requestsAfterRelease: requests.length - before,
+      rows: collection.size,
       detached,
     }
   } finally {
@@ -373,6 +380,9 @@ export function registerOrderedWindowOracle({
           status: failed ? null : `cleaned-up`,
           loadSettled: failed ? `rejected` : null,
           requestsAfterRelease: 0,
+          // A failed load publishes nothing, and the Collection held nothing
+          // before its first load; cleanup leaves nothing.
+          rows: 0,
           detached: [],
         }
         return {
@@ -479,6 +489,7 @@ export function registerOrderedWindowOracle({
             status: null,
             loadSettled: `rejected`,
             requestsAfterRelease: null,
+            rows: null,
             detached: [],
           },
           tiedWindow: null,
@@ -641,6 +652,7 @@ export function registerOrderedWindowOracle({
             pageSize: limit,
           })
           const unsubscribe = window.subscribe(() => {})
+          // The fixture is disposed in `finally`, also when preload rejects.
           try {
             await window.preload()
             const initial = window.getSnapshot().data.map(({ id }) => id)
@@ -767,6 +779,7 @@ export function registerOrderedWindowOracle({
             status: null,
             loadSettled,
             requestsAfterRelease: null,
+            rows: null,
             detached: [],
           } satisfies Cancellation)
           observe(`reach`, predicate)

@@ -67,4 +67,31 @@ describe(`collection keys`, () => {
       expect(getKeyFor([`a`])(rowOf([id]))).toBe(id)
     },
   )
+
+  fcTest.prop([fc.integer({ min: 0, max: 999 })], { numRuns: 50 })(
+    `a Date key keeps its milliseconds`,
+    (millis) => {
+      const getKey = supabaseCollectionOptions({
+        tableName: `rows`,
+        keys: [`at`],
+        schema: z.object({ at: z.date() }),
+        supabase: createClient(SUPABASE_URL, SUPABASE_KEY),
+      }).getKey
+      const base = Date.UTC(2024, 0, 1, 12, 30, 0)
+      const same =
+        getKey({ at: new Date(base + millis) }) ===
+        getKey({ at: new Date(base + ((millis + 1) % 1000)) })
+      expect(same).toBe(false)
+      expect(getKey({ at: new Date(base + millis) })).toBe(
+        new Date(base + millis).toISOString(),
+      )
+    },
+  )
+
+  fcTest.prop([fc.constant(undefined)], { numRuns: 1 })(
+    `a collection needs at least one key column`,
+    () => {
+      expect(() => getKeyFor([])).toThrow(/keys must name a column/)
+    },
+  )
 })

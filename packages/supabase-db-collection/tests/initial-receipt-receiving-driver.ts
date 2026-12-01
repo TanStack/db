@@ -60,12 +60,37 @@ export async function observeSupabaseInitialReceipt(
     },
   }
   const collection = createCollection(options)
+  const cleanupErrors: Array<string> = []
   try {
     await provider.deliver(startupRows(history.rows, 2))
-    const preload = collection.preload().catch(() => {})
-    await reached.promise
+    let preloadSettled: string | undefined
+    const preload = collection.preload().then(
+      () => {
+        preloadSettled = `fulfilled`
+      },
+      (error: unknown) => {
+        preloadSettled = `rejected: ${String(error)}`
+      },
+    )
+    // The receipt is held at the first commit. A read that settles before any
+    // commit reports why the receipt is missing instead of waiting forever.
+    await Promise.race([reached.promise, preload])
+    if (apply === undefined) {
+      return {
+        receiptCreated: false,
+        receiptPendingAtCleanup: false,
+        receiptAppliedBeforeCleanup: false,
+        receiptRejected: false,
+        finalStatus: collection.status,
+        finalRows: [...collection.values()].map(({ id, value }) => ({
+          id,
+          value,
+        })),
+        detachedErrors: [...detachedErrors, `preload ${preloadSettled}`],
+      }
+    }
     if (history.cleanupAt === `after-application`) {
-      await apply!()
+      await apply()
       await preload
     }
     const receiptPendingAtCleanup = pending
@@ -74,7 +99,7 @@ export async function observeSupabaseInitialReceipt(
     for (let turn = 0; turn < 4; turn++)
       await new Promise<void>((resolve) => setTimeout(resolve, 0))
     return {
-      receiptCreated: apply !== undefined,
+      receiptCreated: true,
       receiptPendingAtCleanup,
       receiptAppliedBeforeCleanup,
       receiptRejected: rejected,
@@ -84,9 +109,15 @@ export async function observeSupabaseInitialReceipt(
         value,
       })),
       detachedErrors,
+      ...(cleanupErrors.length > 0 ? { cleanupErrors } : {}),
     }
   } finally {
-    await collection.cleanup()
-    await provider.dispose()
+    // Both teardown steps run; their failures stay beside the observation.
+    for (const result of await Promise.allSettled([
+      collection.cleanup(),
+      provider.dispose(),
+    ]))
+      if (result.status === `rejected`)
+        cleanupErrors.push(String(result.reason))
   }
 }

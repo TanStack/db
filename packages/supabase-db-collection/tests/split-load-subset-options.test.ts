@@ -281,4 +281,14 @@ describe('splitLoadSubsetOptions', () => {
     )
     expect(chunks.length).toBeLessThan(150)
   })
+
+  test('a zero limit stays zero in every chunk of an offset window', () => {
+    const values = Array.from({ length: 2000 }, (_, i) => i + 1)
+    const chunks = splitLoadSubsetOptions(
+      { where: inArray(id, values), offset: 1, limit: 0 },
+      { maxUrlLength: 2000, measure },
+    )
+    expect(chunks.length).toBeGreaterThan(1)
+    for (const chunk of chunks) expect(chunk.limit).toBe(0)
+  })
 })

@@ -258,6 +258,20 @@ oracleProperty({
     }
     if (event === `DELETE`) snapshot.push({ id: 2, value: 0 })
     const preload = (live ?? collection).preload().catch(() => undefined)
+    let committed = false
+    void heldCommit.promise.then(() => {
+      committed = true
+    })
+    // A read that settles before the commit it should hold is a failed
+    // premise, not a wait.
+    const awaitHeldCommit = (read: Promise<unknown>) =>
+      Promise.race([
+        heldCommit.promise,
+        read.then(() => {
+          if (!committed)
+            throw new Error(`The read settled without the held commit`)
+        }),
+      ])
     try {
       let refresh: Promise<unknown> | undefined
       if (holdRefresh) {
@@ -270,7 +284,9 @@ oracleProperty({
         if (event === `DELETE`) snapshot.push({ id: 2, value: 0 })
         refresh = collection.utils.refetch().catch(() => undefined)
       }
-      await heldCommit.promise
+      // The held commit belongs to the refresh when one was started, else to
+      // the initial read.
+      await awaitHeldCommit(refresh ?? preload)
       channel.report(`SUBSCRIBED`)
       const registrations = channel
         .registrations()

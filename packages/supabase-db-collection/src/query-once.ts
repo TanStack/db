@@ -60,34 +60,35 @@ async function executeServerAggregate(
   ir: SerializedQueryIR,
   aggregates: Record<string, ServerAggregate>,
 ): Promise<unknown> {
-  let rowsAlias = 'rows'
-  while (rowsAlias in aggregates) rowsAlias = `_${rowsAlias}`
+  // Wire aliases are generated, so a user alias can neither collide with the
+  // row count nor be rewritten by PostgREST's alias syntax.
+  const entries = Object.entries(aggregates)
   const select: SerializedSelect = {
-    [rowsAlias]: { type: 'agg', name: 'count', args: [] },
+    a: { type: 'agg', name: 'count', args: [] },
   }
-  for (const [alias, aggregate] of Object.entries(aggregates)) {
-    select[alias] =
+  entries.forEach(([, aggregate], index) => {
+    select[`a${index}`] =
       aggregate.name === 'avg' ? { ...aggregate, name: 'sum' } : aggregate
-  }
+  })
   const [row] = (await executeQuery(supabase, {
     from: ir.from,
     where: ir.where,
     select,
   })) as Array<Record<string, number | null>>
   // An aggregate select always answers with one row.
-  const rows = row![rowsAlias] ?? 0
+  const rows = row!.a ?? 0
   if (rows === 0) return ir.singleResult ? undefined : []
 
   const result: Record<string, number | null> = {}
-  for (const [alias, { name }] of Object.entries(aggregates)) {
-    const value = row![alias] ?? null
+  entries.forEach(([alias, { name }], index) => {
+    const value = row![`a${index}`] ?? null
     result[alias] =
       name === 'count'
         ? value
         : name === 'sum'
           ? (value ?? 0)
           : (value ?? 0) / rows
-  }
+  })
   return ir.singleResult ? result : [result]
 }
 
@@ -157,8 +158,10 @@ function isPushableFilter(
   if (!('type' in where)) {
     return !where.residual && isPushableFilter(where.expression, parsed)
   }
+  // Text ranges stay in TanStack DB, as the Collection's reads keep them: the
+  // server would order text by its collation, TanStack DB by code unit.
   return (
-    isPushable(where) &&
+    isPushable(where, { localTextRanges: true }) &&
     IR.collectPropRefs(where as IR.BasicExpression).every(
       ({ path }) => !parsed.has(path[1]!),
     )
@@ -246,8 +249,9 @@ export const experimental_queryOnce = <
   callback: TQueryFn,
   supabase: SupabaseClient,
 ): Promise<InferResultType<ExtractContext<TQuery>>> => {
-  const q = new Query()
-  const ir = (callback(q) as unknown as BaseQueryBuilder)._getQuery()
+  // The callback runs once; core's queryOnce receives the query it built.
+  const built = callback(new Query())
+  const ir = (built as unknown as BaseQueryBuilder)._getQuery()
   const serialized = serializeQueryIR(ir)
   const aggregates = serverAggregateOf(ir, serialized)
   if (aggregates) {
@@ -255,7 +259,7 @@ export const experimental_queryOnce = <
       InferResultType<ExtractContext<TQuery>>
     >
   }
-  return queryOnce(callback as any) as Promise<
+  return queryOnce((() => built) as any) as Promise<
     InferResultType<ExtractContext<TQuery>>
   >
 }

@@ -232,17 +232,27 @@ function compare(node: Node & { kind: `cmp` }, row: Wire): Truth {
   }
   if (left === null) return null
   const right = typed(node.column, node.value)
+  // Text ranges follow the database collation, here en-US, which orders
+  // letters case-insensitively first; JavaScript orders by code unit.
+  const order =
+    typeof left === `string` && typeof right === `string`
+      ? left.localeCompare(right, `en-US`)
+      : left < right
+        ? -1
+        : left > right
+          ? 1
+          : 0
   switch (node.op) {
     case `eq`:
       return left === right
     case `gt`:
-      return left > right
+      return order > 0
     case `gte`:
-      return left >= right
+      return order >= 0
     case `lt`:
-      return left < right
+      return order < 0
     case `lte`:
-      return left <= right
+      return order <= 0
   }
   throw failure(`PGRST100`, `unknown operator ${node.op}`)
 }
@@ -284,11 +294,12 @@ function aggregateValue(
       : rows.filter((row) => row[column] !== null).length
   }
   if (column === null) throw failure(`PGRST100`, `${fn}() needs a column`)
+  // Postgres resolves the function by the column's type, whatever the rows.
+  if ((fn === `sum` || fn === `avg`) && !NUMERIC.includes(column))
+    throw failure(`42883`, `function ${fn}(text) does not exist`)
   const values = rows.map((row) => row[column]).filter((v) => v !== null)
   if (values.length === 0) return null
   if (fn === `sum` || fn === `avg`) {
-    if (!NUMERIC.includes(column))
-      throw failure(`42883`, `function ${fn}(text) does not exist`)
     const total = (values as Array<number>).reduce((a, b) => a + b, 0)
     return fn === `sum` ? total : total / values.length
   }
@@ -416,14 +427,21 @@ const holding = {
     settle: (response: Response) => void
     response: Response
   }>,
+  /** Signals of held reads that aborted since the hold was armed. */
+  aborted: [] as Array<AbortSignal | undefined>,
 }
 const hold = {
   arm: (after: number) => {
     holding.armed = true
     holding.armAt = served + after
+    holding.aborted = []
   },
   pending: () => holding.pending.length,
-  signals: () => holding.pending.map(({ signal }) => signal),
+  /** Every read held since arming: the ones still pending and the aborted. */
+  signals: () => [
+    ...holding.aborted,
+    ...holding.pending.map(({ signal }) => signal),
+  ],
   fail: () => {
     holding.pending.shift()?.settle(
       Response.json(
@@ -463,14 +481,20 @@ function controlledPostgrest(rows: ReadonlyArray<Wire>): typeof fetch {
       // signal aborts, as fetch does.
       return new Promise<Response>((resolve, reject) => {
         const signal = init?.signal ?? undefined
-        holding.pending.push({ signal, settle: resolve, response })
+        const entry = { signal, settle: resolve, response }
+        holding.pending.push(entry)
         signal?.addEventListener(
           `abort`,
-          () =>
+          () => {
+            // An aborted read leaves the queue, so a later failure or release
+            // settles a read that is still pending.
+            holding.pending.splice(holding.pending.indexOf(entry), 1)
+            holding.aborted.push(signal)
             reject(
               (signal.reason as unknown) ??
                 new DOMException(`The operation was aborted.`, `AbortError`),
-            ),
+            )
+          },
           { once: true },
         )
       })

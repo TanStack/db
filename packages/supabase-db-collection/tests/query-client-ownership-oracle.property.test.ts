@@ -235,6 +235,7 @@ registerRealtimeFilterHandoff({
           filtersFor(channel, `INSERT`).sort(),
         ),
         released: [...released],
+        healthFailures: collection.health.failureReason?.errors.length ?? 0,
         distinctTableTopics:
           topics.every((topic) =>
             String(topic).startsWith(`supabase-tanstack-db:users:`),
@@ -265,6 +266,10 @@ registerRealtimeFilterHandoff({
       if (!(await preload(first))) return
       if (scenario !== `catch-all still joining`)
         await report(0, catchAll ? `CHANNEL_ERROR` : `SUBSCRIBED`)
+      // The joined channel loses its socket: realtime-js reports the outage
+      // and the adapter puts it in the Collection's health.
+      if (scenario === `outage cleared on replacement`)
+        await report(0, `CHANNEL_ERROR`)
       if (foreignObserver) {
         try {
           unsubscribeForeign = new QueryObserver(queryClient, {
@@ -333,6 +338,7 @@ registerRealtimeFilterHandoff({
           await report(1, `SUBSCRIBED`)
           break
         case `SUBSCRIBED`:
+        case `outage cleared on replacement`:
           observe(`intermediate`, snapshot())
           await report(1, `SUBSCRIBED`)
           break

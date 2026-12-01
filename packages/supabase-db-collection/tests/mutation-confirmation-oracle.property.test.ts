@@ -20,6 +20,7 @@ import {
 } from '../../db/tests/mutation-confirmation-oracle'
 import { supabaseCollectionOptions } from '../src/index'
 import { makeChannel } from './eager-receiving-driver'
+import type { SupabaseClient } from '@supabase/supabase-js'
 import type {
   MutationConfirmationCut,
   MutationConfirmationHistory,
@@ -59,6 +60,9 @@ const arbitrary = fc.record({
     ...lostDeliveries,
   ),
   convertKey: fc.boolean(),
+  // The client's `db.schema`: PostgREST reads it, and Realtime must subscribe
+  // to the same schema's changes.
+  customSchema: fc.boolean(),
 })
 type History = typeof arbitrary extends fc.Arbitrary<infer T> ? T : never
 type Delivery = History[`delivery`]
@@ -188,6 +192,7 @@ oracleProperty({
     states: [
       ...operations,
       `converted key`,
+      `custom schema`,
       ...echoCases.flatMap(({ enters }) => enters),
     ],
     constructed: [
@@ -200,6 +205,11 @@ oracleProperty({
         name: `converted key`,
         enters: [`converted key`],
         build: (history: History) => ({ ...history, convertKey: true }),
+      },
+      {
+        name: `custom schema`,
+        enters: [`custom schema`],
+        build: (history: History) => ({ ...history, customSchema: true }),
       },
       ...echoCases,
     ],
@@ -281,7 +291,11 @@ oracleProperty({
       }
     })
   },
-  driver: async ({ operation, peer, delivery, convertKey }, observe) => {
+  driver: async (
+    { operation, peer, delivery, convertKey, customSchema },
+    observe,
+  ) => {
+    const dbSchema = customSchema ? `app` : `public`
     const hasEcho = isEchoCut(delivery)
     const request = Promise.withResolvers<MutationRequest>()
     let representation: Representation = { returnRows: false, single: false }
@@ -296,6 +310,7 @@ oracleProperty({
         persistSession: false,
         storageKey: `supabase-mutation-${serial++}`,
       },
+      db: { schema: dbSchema },
       global: {
         async fetch(resource, options) {
           if (options?.method && options.method !== `GET`) {
@@ -332,7 +347,7 @@ oracleProperty({
           )
         },
       },
-    })
+    }) as unknown as SupabaseClient
     let joined: ReturnType<typeof makeChannel> | undefined
     if (hasEcho) {
       supabase.channel = (() => {
@@ -443,6 +458,7 @@ oracleProperty({
         })
       observe(`reach`, operation)
       if (convertKey) observe(`reach`, `converted key`)
+      if (customSchema) observe(`reach`, `custom schema`)
       record(`entered`)
       const original = serverRows.get(1)
       const result =
@@ -464,7 +480,7 @@ oracleProperty({
               (entry) =>
                 entry.event === event &&
                 entry.table === `rows` &&
-                entry.schema === `public` &&
+                entry.schema === dbSchema &&
                 entry.filter === undefined,
             )
         ) {

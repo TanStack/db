@@ -8674,6 +8674,29 @@ The two in `db.ts` are the equivalent dropped cleanup value and the
 readiness guard on clearing a report, which nothing in the grammar can reach
 because no rejoin precedes the first ready.
 
+CodeRabbit's review of the pull request (2026-11-30) was evaluated against
+the oracles. Two inline findings were production defects the oracles had not
+reached. The aggregate gate pushed text ranges to PostgREST although the
+Collection's own reads keep them local: the shared aggregate grammar gained a
+`label-gt` filter, the controlled PostgREST orders text by an en-US collation
+where JavaScript orders by code unit, and on unchanged production seven
+units failed, five on the route and two on the result; the gate now passes
+`localTextRanges`. Realtime subscribed to `public` while the client's
+`db.schema` sent PostgREST elsewhere: the mutation-confirmation receiver
+gained a `custom schema` state, 34 units failed on unchanged production, and
+the listener now uses the client's schema. A third finding was a defect in
+this branch's own health reporting: a joined channel's outage stayed in
+health after a replacement retired it; the handoff receiver's new `outage
+cleared on replacement` scenario observes the health failure count at each
+checkpoint, and releasing a channel now clears the causes it reported. The
+review's receiver findings were applied too: the controlled PostgREST rejects
+`sum` and `avg` of a text column whatever the rows, drops aborted reads from
+its hold queue while keeping them observable, recognises a whole-row
+`count()`, and the cancellation verdict observes the Collection's rows across
+the boundary; the receipt drivers fail instead of waiting when a read
+settles without the commit they hold, and keep teardown failures beside a
+completed observation.
+
 Follow-up fills (2026-11-30). The handoff receiver gained the scenario
 `demand withdrawn while joining`: the first demand leaves while the
 replacement joins, which supersedes it with a replacement for the remaining

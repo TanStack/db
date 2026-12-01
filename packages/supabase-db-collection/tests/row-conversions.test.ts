@@ -287,14 +287,66 @@ describe('parse and serialize', () => {
     })
 
     test('a deleted row is found by its parsed key', async () => {
+      // The wire key `008` parses to 8n, whose collection key is `8`; a delete
+      // that skipped parsing would look for `008` and miss the row.
       const { collection, channel } = await attached([
-        { id: 8, title: 'Live', startsAt: START, endsAt: null, tags: [] },
+        // The wire carries the bigint as text.
+        {
+          id: '008' as unknown as number,
+          title: 'Live',
+          startsAt: START,
+          endsAt: null,
+          tags: [],
+        },
       ])
+      expect(collection.has('8')).toBe(true)
 
       // A delete payload carries only the key columns of the old row.
-      emit(channel, { eventType: 'DELETE', old: { id: 8 } })
+      emit(channel, { eventType: 'DELETE', old: { id: '008' } })
 
       expect(collection.has('8')).toBe(false)
     })
+  })
+
+  test('a conversion for a column the row does not own is not applied', async () => {
+    const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
+      global: {
+        fetch: async (_input, init) =>
+          new Response(
+            init?.method === 'PATCH'
+              ? JSON.stringify({ id: 1, toString: '2024-01-01T00:00:00.000Z' })
+              : JSON.stringify([
+                  { id: 1, toString: '2024-01-01T00:00:00.000Z' },
+                ]),
+            {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'content-range': '0-0/1',
+              },
+            },
+          ),
+      },
+    })
+    // A column named like an inherited method: a PATCH that omits it must not
+    // serialize `Object.prototype.toString`.
+    const collection = createCollection(
+      supabaseCollectionOptions({
+        tableName: 'odd',
+        keys: ['id'],
+        schema: z.object({ id: z.number(), toString: z.date() }),
+        supabase,
+        queryClient: new QueryClient(),
+        syncMode: 'eager',
+        parse: { toString: (value) => new Date(String(value)) },
+        serialize: { toString: (value: Date) => value.toISOString() },
+      }),
+    )
+    await collection.preload()
+    const tx = collection.update('1', (draft) => {
+      draft.id = 1
+    })
+    await expect(tx.when('settled')).resolves.toBeDefined()
+    await collection.cleanup()
   })
 })

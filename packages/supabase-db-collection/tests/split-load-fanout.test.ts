@@ -206,10 +206,24 @@ describe('supabaseQueryFn: chunked fan-out for an oversized IN list', () => {
             )
           }
           const timer = setTimeout(settle, isFailingChunk ? 0 : 50)
+          let settled = false
+          const once =
+            <T>(fn: (value: T) => void) =>
+            (value: T) => {
+              if (settled) return
+              settled = true
+              fn(value)
+            }
+          const settleOnce = once(settle)
+          const rejectOnce = once(reject)
+          clearTimeout(timer)
+          const pendingTimer = setTimeout(settleOnce, isFailingChunk ? 0 : 50)
           signal?.addEventListener('abort', () => {
-            clearTimeout(timer)
+            // Only a request still pending counts as a cancelled sibling.
+            if (settled) return
+            clearTimeout(pendingTimer)
             abortedCount += 1
-            reject(new DOMException('Aborted', 'AbortError'))
+            rejectOnce(new DOMException('Aborted', 'AbortError'))
           })
         })
       })

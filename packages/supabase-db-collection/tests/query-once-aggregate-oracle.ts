@@ -127,6 +127,8 @@ type Filter =
   | { kind: `amount-eq`; value: number }
   | { kind: `gt`; value: number }
   | { kind: `eq`; value: string }
+  /** A text range: JavaScript and a database collation can order text differently */
+  | { kind: `label-gt`; value: string }
   | { kind: `upper`; value: string }
   | { kind: `isNull`; column: Column }
   | { kind: `in`; ids: Array<number> }
@@ -138,8 +140,8 @@ export interface AggregateQuery {
   aggregates: Array<Aggregate>
   /** A plain column beside the aggregates, which is not aggregate-only */
   plainField?: Column
-  /** Name the first aggregate `rows`, the alias the server path counts under */
-  rowsAlias?: boolean
+  /** Name the first aggregate `rows`, or `r ows`, which PostgREST would read as `rows` */
+  rowsAlias?: boolean | `spaced`
   where?: Filter
   /** A filter applied inside a subquery source instead of the outer query */
   sourceWhere?: Filter
@@ -233,6 +235,13 @@ const filter: fc.Arbitrary<Filter> = fc.letrec<{ filter: Filter }>((tie) => ({
       }),
     },
     {
+      weight: 2,
+      arbitrary: fc.record({
+        kind: fc.constant(`label-gt` as const),
+        value: fc.constantFrom(`B`, `a`),
+      }),
+    },
+    {
       weight: 3,
       arbitrary: fc.record({
         kind: fc.constant(`in` as const),
@@ -287,6 +296,7 @@ export const aggregateQuery: fc.Arbitrary<AggregateQuery> = fc
     rowsAlias: fc.oneof(
       { weight: 3, arbitrary: fc.constant(undefined) },
       { weight: 1, arbitrary: fc.constant(true) },
+      { weight: 1, arbitrary: fc.constant(`spaced` as const) },
     ),
     // fast-check builds the nil case with probability 1 / freq.
     where: fc.option(filter, { nil: undefined, freq: 3 }),
@@ -316,7 +326,7 @@ export const aggregateQuery: fc.Arbitrary<AggregateQuery> = fc
       } = query as Omit<AggregateQuery, `limit` | `offset`> & {
         limit?: 0 | 1 | 5
         offset?: 0 | 1
-        rowsAlias?: true
+        rowsAlias?: true | `spaced`
         sourceLimit?: 1 | 2
       }
       const paging = {
@@ -461,6 +471,8 @@ export function where(row: RowRef, spec: Filter): ReturnType<typeof eq> {
       return gt(row.score, spec.value)
     case `eq`:
       return eq(row.label, spec.value)
+    case `label-gt`:
+      return gt(row.label, spec.value)
     case `upper`:
       return eq(upper(row.label), spec.value)
     case `isNull`:
@@ -516,7 +528,9 @@ function filteredRows(
 export const aliasOf = (spec: AggregateQuery, index: number) => {
   const agg = spec.aggregates[index]!
   return spec.rowsAlias && index === 0
-    ? `rows`
+    ? spec.rowsAlias === `spaced`
+      ? `r ows`
+      : `rows`
     : `${agg.fn}_${agg.column}_${index}`
 }
 /** Every select alias of a generated query, aggregates then the plain field */
@@ -641,9 +655,13 @@ interface QueryObservation {
 }
 
 const isPushableFilter = (spec: Filter | undefined): boolean => {
+  // A text range compares by the database collation on the server and by
+  // JavaScript order in TanStack DB, so the Collection's reads keep it local
+  // and the aggregate route must too.
   switch (spec?.kind) {
     case `upper`:
     case `amount-eq`:
+    case `label-gt`:
       return false
     // Any read of a parsed column stays in TanStack DB, even a null test
     // that PostgREST would answer the same way (docs: "none reads a column
@@ -719,7 +737,9 @@ const usesUpper = (spec: Filter | undefined): boolean => {
 }
 
 export const isAggregateSelect = (url: URL) =>
-  /\.(count|sum|avg|min|max)\(\)/.test(url.searchParams.get(`select`) ?? ``)
+  /(^|[,:.])(count|sum|avg|min|max)\(\)/.test(
+    url.searchParams.get(`select`) ?? ``,
+  )
 
 async function withCleanup(
   body: () => Promise<void>,

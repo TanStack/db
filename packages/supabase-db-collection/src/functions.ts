@@ -133,8 +133,11 @@ function withKeyOrder(
  * looping past PostgREST's `db-max-rows` cap instead of silently truncating at
  * it. The first request asks for `count=exact` so the loop knows the total up
  * front and stops without a trailing empty probe; each later page advances the
- * offset by the rows actually received (self-correcting under concurrent
- * writes) and is capped by the observed page size and the rows still owed.
+ * offset by the rows actually received and is capped by the observed page
+ * size and the rows still owed. Each page is its own read: a row deleted
+ * before the offset between pages shifts the rest left and one is skipped, and
+ * a row inserted before it repeats one. Realtime, or the next refetch,
+ * repairs that; offset paging alone cannot.
  *
  * A result that fits in one page is returned as read. When more pages are
  * needed, the first page is read again under a total order (see
@@ -213,6 +216,9 @@ async function loadWindow<TItem>(
   options: LoadSubsetOptions,
   signal: AbortSignal,
 ): Promise<Array<TItem>> {
+  // A zero limit is an empty window, with or without a cursor: no main read
+  // and no tie read.
+  if (options.limit === 0) return []
   const search = loadSubsetOptionsToSearch(options)
   // Cursor reads pin their own window start, so they never carry an offset (see
   // loadSubsetOptionsToSearch); only a cursor-less read advances from `offset`.

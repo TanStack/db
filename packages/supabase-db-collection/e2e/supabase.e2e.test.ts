@@ -23,6 +23,7 @@ import {
   generateSeedData,
 } from '@tanstack/db-collection-e2e'
 import { supabaseCollectionOptions } from '../src/index'
+import { waitForChannel } from './e2e.utils'
 import { makeAdminClient } from './setup'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Collection } from '@tanstack/db'
@@ -303,6 +304,15 @@ describe('Supabase Collection E2E Tests', async () => {
       eager.posts.preload(),
       eager.comments.preload(),
     ])
+    // The initial read does not wait for the Realtime join. The suites write
+    // through another client and expect receipt, so wait for the eager
+    // collections' channels to join first; on-demand collections have no
+    // demand yet and no channel to wait for.
+    await Promise.all(
+      [`e2e_users`, `e2e_posts`, `e2e_comments`].map((table) =>
+        waitForChannel(supabase, table),
+      ),
+    )
     expect(eager.users.size).toEqual(seedData.users.length)
     expect(eager.posts.size).toEqual(seedData.posts.length)
     expect(eager.comments.size).toEqual(seedData.comments.length)

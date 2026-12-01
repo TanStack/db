@@ -39,10 +39,16 @@ describe('query key matches request URL', () => {
     })
     const sent = new URL(String(mockFetch.mock.calls[0]?.[0])).searchParams
     sent.delete('select')
-    // Every filter param in the key is present verbatim in the request.
-    for (const [key, value] of new URLSearchParams(keyString)) {
-      expect(sent.getAll(key)).toContain(value)
-    }
+    // The key and the request carry the same filter params, no more, no less.
+    const sortedEntries = (params: URLSearchParams) =>
+      [...params.entries()].sort()
+    expect(sortedEntries(sent)).toEqual(
+      sortedEntries(new URLSearchParams(keyString)),
+    )
+    expect(sortedEntries(sent)).toEqual([
+      ['id', 'gt.3'],
+      ['name', 'eq.Alice&x=1'],
+    ])
   })
 })
 
