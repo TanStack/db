@@ -36,8 +36,10 @@ const VALUE_MAP_HASH_THRESHOLD = 2
 
 // We use a symbol to represent the absence of a prefix, unprefixed values a stored
 // against this key.
-const NO_PREFIX = Symbol(`NO_PREFIX`)
-type NO_PREFIX = typeof NO_PREFIX
+// The key of the unprefixed bucket. `getPrefix` yields a prefix only for a
+// string, number, or bigint first element, so `undefined` never collides
+// with a real prefix.
+type NO_PREFIX = undefined
 
 // A single value is a tuple of the value and the multiplicity. A stored tuple
 // is never changed in place: a new multiplicity gets a new tuple.
@@ -98,7 +100,7 @@ class PrefixMap<TValue, TPrefix> extends Map<
     } else if (!isSingleValue(existing)) {
       if (existing.addValue(entry)) this.delete(prefix)
     } else if (
-      (prefixIdentity && prefix !== NO_PREFIX) ||
+      (prefixIdentity && prefix !== undefined) ||
       equalHashValues(existing[0], entry[0])
     ) {
       mergeSingleValue(this, prefix, existing, entry)
@@ -325,9 +327,9 @@ export class Index<TKey, TValue, TPrefix = any> {
     } else if (mapOrSingleValue instanceof ValueMap) {
       // The key holds unprefixed values only.
       const prefix = getPrefix<TValue, TPrefix>(value)
-      if (prefix !== NO_PREFIX) {
+      if (prefix !== undefined) {
         const prefixMap = new PrefixMap<TValue, TPrefix>()
-        prefixMap.set(NO_PREFIX, mapOrSingleValue)
+        prefixMap.set(undefined, mapOrSingleValue)
         prefixMap.set(prefix, valueTuple)
         this.#inner.set(key, prefixMap)
       } else if (mapOrSingleValue.addValue(valueTuple)) {
@@ -346,11 +348,11 @@ export class Index<TKey, TValue, TPrefix = any> {
         currentPrefix === prefix || Object.is(currentPrefix, prefix)
       if (
         samePrefix &&
-        ((this.#prefixIdentity && prefix !== NO_PREFIX) ||
+        ((this.#prefixIdentity && prefix !== undefined) ||
           equalHashValues(mapOrSingleValue[0], value))
       ) {
         mergeSingleValue(this.#inner, key, mapOrSingleValue, valueTuple)
-      } else if (samePrefix && prefix === NO_PREFIX) {
+      } else if (samePrefix && prefix === undefined) {
         this.#inner.set(key, new ValueMap(mapOrSingleValue, valueTuple))
       } else {
         const prefixMap = new PrefixMap<TValue, TPrefix>()
@@ -435,7 +437,7 @@ function getPrefix<TValue, TPrefix>(value: TValue): TPrefix | NO_PREFIX {
   ) {
     return value[0] as TPrefix
   }
-  return NO_PREFIX
+  return undefined
 }
 
 /**

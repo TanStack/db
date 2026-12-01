@@ -7,3 +7,5 @@ Avoid structural hashing on small `Index` buckets. A bucket of up to two values 
 `Index`, and so `join` and `reduce`, no longer merges two distinct values whose 32-bit hashes collide. An `Index.addValue` that throws leaves the entries and presence of its key unchanged. A cyclic or very deep value is rejected when a bucket first hashes it, at its third distinct value, where it was rejected at the second before. `equalHashValues` compares deeply nested values without overflowing the call stack.
 
 Two separate `RegExp` values with a `NaN` `lastIndex` now stay distinct in an `Index`, as `equalHashValues` already defined them. They merged before because their hashes are equal.
+
+Operators no longer take or store an `id`: the `Operator`, `UnaryOperator`, and `BinaryOperator` constructors lose their first parameter, and `D2.getNextOperatorId` is no longer called by the package. The hash stream drops two internal markers, so digest values differ from earlier versions; D2 value identity is unchanged.

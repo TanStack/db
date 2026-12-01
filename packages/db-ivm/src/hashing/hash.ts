@@ -9,9 +9,7 @@ import type { Hasher } from './murmur.js'
 
 const TRUE = randomHash()
 const FALSE = randomHash()
-const NULL = randomHash()
 const UNDEFINED = randomHash()
-const KEY = randomHash()
 const FUNCTIONS = randomHash()
 // Identity is distinct even if two random hash values happen to collide.
 const DATE_MARKER = { hash: randomHash() }
@@ -89,8 +87,8 @@ function hashObject(input: object, context: HashContext): number {
           (left, right) => getSymbolIdentity(left) - getSymbolIdentity(right),
         ),
       )
+      // Every key begins with its own type marker, so no separator is needed.
       for (const key of keys) {
-        hasher.update(KEY)
         hasher.update(key)
         updateHasher(hasher, body[key as keyof typeof body], context)
       }
@@ -156,10 +154,9 @@ function updateHasher(
   if (context && ++context.work > MAX_STRUCTURAL_HASH_WORK) {
     throw new RangeError(`Value is too complex to hash safely: structural work`)
   }
-  if (input === null) {
-    hasher.update(NULL)
-    return
-  }
+  // `null` contributes nothing: no other value leaves the stream untouched,
+  // and `undefined` has its marker, so the two stay apart.
+  if (input === null) return
   switch (typeof input) {
     case `undefined`:
       hasher.update(UNDEFINED)
@@ -402,7 +399,7 @@ export function structuralIdentity(
       let head = MARKER_TAGS.get(marker)!
       for (const part of header) {
         if (Number.isNaN(part)) return undefined
-        head += structuralIdentity(part, depth + 1)
+        head += structuralIdentity(part, depth)
       }
       if (!body) return head
       if (enumerableSymbols(body).length > 0) return undefined
