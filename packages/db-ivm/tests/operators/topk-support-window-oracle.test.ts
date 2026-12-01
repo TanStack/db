@@ -26,7 +26,7 @@ import {
   orderedKeys,
   selectedWindowKeys,
 } from './topk-window-model-oracle.js'
-import type { Key, RowTopKFactory, Window  } from './topk-window-model-oracle.js'
+import type { Key, RowTopKFactory, Window } from './topk-window-model-oracle.js'
 import type { TopKComparisonRecorder } from './topk-relation-oracle.js'
 import type { TopKWithFractionalIndexOptions } from '../../src/operators/topKWithFractionalIndex.js'
 
@@ -142,7 +142,11 @@ function checkRawReceivers(
         relation.expectRows(
           orderedKeys
             .filter((candidateKey) => (counts.get(candidateKey) ?? 0) > 0)
-            .map((selectedKey) => [selectedKey, 10 - keys.indexOf(selectedKey), `tie`]),
+            .map((selectedKey) => [
+              selectedKey,
+              10 - keys.indexOf(selectedKey),
+              `tie`,
+            ]),
         )
         if (mode === `custom hook`)
           recorder.record(

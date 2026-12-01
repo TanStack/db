@@ -384,7 +384,10 @@ const isSingleValue = Array.isArray as <TValue>(
 
 // All tuple buckets erase zero support and otherwise retain the latest value.
 function writeValue<K, V>(
-  map: { set: (key: K, value: SingleValue<V>) => unknown; delete: (key: K) => boolean },
+  map: {
+    set: (key: K, value: SingleValue<V>) => unknown
+    delete: (key: K) => boolean
+  },
   key: K,
   value: V,
   next: number,
