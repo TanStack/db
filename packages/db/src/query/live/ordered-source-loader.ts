@@ -756,9 +756,8 @@ export class OrderedSourceLoader {
   // the page.
   private ownPrefixEnd(): Record<string, unknown> | undefined {
     const size = this.info.offset + this.info.limit
-    // A report can arrive while the refetched rows are accepted but held
-    // back, as behind a persisting optimistic transaction. The visible rows
-    // then predate the refetch and prove nothing about its page.
+    // A report can describe an earlier applied answer while later source
+    // work is held. Do not use visible rows alone to prove the page then.
     if (
       (this.ownPrefixCount ?? 0) < size ||
       !this.info.dataNeeded ||

@@ -365,6 +365,8 @@ const staticOracleProperties = [
   `query-db.refetch-ordered-prefix`,
   `query-db.refetch-held-page-end`,
   `query-db.refetch-held-report`,
+  `query-db.refetch-ordered-report-application`,
+  `query-db.refetch-applied-report-held-source`,
   `query-db.reload-housekeeping`,
   `query-db.failing-queries`,
   `ordered-loader.request-authority`,

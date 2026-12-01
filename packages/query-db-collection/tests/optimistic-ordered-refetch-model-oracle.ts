@@ -2,7 +2,7 @@
 // optimistic-ordered-refetch-oracle.test.ts. That oracle and its checker
 // calibrations in optimistic-ordered-refetch-calibration.test.ts both import
 // them. This module registers no tests.
-import { expect } from 'vitest'
+import { sameOrderedIds } from './refetch-ordered-prefix-support.js'
 import type { Row } from './optimistic-ordered-refetch-probe.js'
 
 export type OrderedMutationHistory = {
@@ -38,9 +38,14 @@ export function checkOrderedMutationObservation(
   observed: { ids: Array<number>; error: unknown; state: string },
   failure: Error,
 ): void {
-  expect(observed.ids).toEqual(expectedPublicWindow(remote))
-  expect(observed.error).toBe(ending.startsWith(`reject`) ? failure : undefined)
-  expect(observed.state).toBe(
-    ending.startsWith(`reject`) ? `failed` : `completed`,
-  )
+  const expected = expectedPublicWindow(remote)
+  if (!sameOrderedIds(observed.ids, expected))
+    throw new Error(
+      `the settled ordered window was ${JSON.stringify(observed.ids)}, expected ${JSON.stringify(expected)}`,
+    )
+  const rejected = ending.startsWith(`reject`)
+  if (observed.error !== (rejected ? failure : undefined))
+    throw new Error(`the settlement did not report the authored handler result`)
+  if (observed.state !== (rejected ? `failed` : `completed`))
+    throw new Error(`the transaction state did not match the handler result`)
 }

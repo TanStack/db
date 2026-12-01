@@ -600,3 +600,149 @@ The source remains at `d4adf5b64` for these pre-edit comparisons. Integration
 with newer main `c54b6f30` and the combined-tree verification remain pending.
 Neither the passing package gates nor the unfinished mutation matrix supplies
 a PR-readiness verdict while this confirmed counterexample is open.
+
+## Hydration authority during raw truncate delivery
+
+Integration review found that a raw truncate listener could submit a late
+hydration seed while core temporarily removed the applying transaction prefix
+from its queue. The applied base was intentionally empty, but DbClient's
+authority lookup also lost the accepted source truncate. The seed could supply
+both a row and row metadata, including after a replacement index failed.
+
+- **Law:** the existing hydration decisions D4, D5 and D22, the SSR initial-data
+  contract, and the glossary's hydration-seed rule judge a seed when it arrives.
+  An accepted source truncate excludes later seeds even if application fails.
+  This authority is separate from the raw callback's cleared applied base.
+- **Reach:** the existing DbClient hydration owner adds twenty constructions
+  across eight submission-cut/key states. They vary existing and unseen keys,
+  empty and nonempty replacements, metadata and bare seeds, and partial/full
+  row modes. Every construction checks its actual submission state. Missing-state
+  controls reject all twenty constructions; both failure constructions reject
+  a comparator event moved before raw seed submission. Normal constructed units
+  each execute five histories in both campaigns.
+- **RED:** unchanged `d4adf5b64` fails eighteen named Node comparisons and eight
+  native Chromium comparisons. Four additional Node calibration refusals cannot
+  obtain a clean stock trace and receive no product-failure or kill credit.
+  Newer main `c54b6f30` passes all 141 Node checks and twenty native histories;
+  its different rollback behavior is not used as the failure-row model.
+- **GREEN:** the repaired source passes 141 Node checks and twenty native
+  Chromium histories. A direct shared-worktree run reproduced the pre-edit
+  failure, then passed the full 141-check owner after the source change.
+  The proposed main merge also passes these comparisons and 657 SQLite recovery
+  checks in three receiving-owner files. Those provisional merge checks do not
+  replace final committed-tree verification.
+- **Mutant:** restoring only DbClient's old queue input, while retaining the
+  extracted state accessor, reproduces the same eighteen Node and eight native
+  law failures. The four unclean-stock calibration refusals remain separate.
+- **Limits:** these histories use eager DbClient source Collections and finite
+  authored row/metadata values. On a failed replacement they compare only the
+  seed's contribution; the existing index rollback owner judges the remaining
+  rows. No persisted provider or cross-tab authority follows from this direct
+  receiving path.
+
+The repair shares the existing pending-transaction view with DbClient. It
+includes the detached applying prefix before the remaining queue. DbClient
+still filters for committed transactions and includes the wrapping sync's
+staged work. Open-transaction seed rules, applied metadata reads, and private
+preparation remain separate. No new queue or authority flag is introduced.
+
+Independent review exposed two harness defects before production changed:
+presence-only reach admitted a comparator event before the raw callback, and
+cleanup could replace the primary action error. The final driver checks event
+order, boxes thrown values, and attempts both listener disposal and client
+cleanup. Eight error combinations retain the primary and every cleanup error.
+The browser receiver rejects unexpected page errors and unhandled rejections.
+Final independent review verified all seven installed hashes and inspected
+the final model, production driver, source patch and control results.
+
+The installed state and client files respectively have SHA-256
+`2817b30975ab90bb091d02b218601bf69175a37e2fb5e90a6810fa559d894027`
+and `e051d45f5013f80e2087981865e0943ece7c7b7216322b58d73f0ec7c10cf101`.
+The source patch reuses the queued projection's transaction ordering. Moving
+the applied-authority flag earlier would conflate acceptance with application.
+
+For ORC-012, authority, the unchanged independent per-object fold, and the
+literate responsibilities satisfy 001–003. Submission cuts, key presence,
+replacement contents, metadata presence and row modes define the bounded
+grammar (004); the direct callback/base/metadata/dehydration observations and
+source omission distinguish its promise (005–006, 013). Fixed and random
+campaigns share the same property and preserve the existing owners' budgets
+(007). No new stateful reference structure is introduced (008), and the
+accepted-authority/applied-base distinction is explicit (009). The ordered
+trace and cleanup controls cover failure fidelity (010). No additional shared
+semantic fault requires another reference formulation (011). The native
+receiver shares the model and comparison without claiming a persisted-provider
+handoff (014). All twenty constructions have enforced omission controls and
+five bases in each normal campaign (015). Fixed histories and calibrations use
+the shared judgment, with ordinary examples kept outside the owner (016).
+
+## Ordered reports follow their applied answer
+
+The ordered-refetch repair retains page-answer facts at acceptance and makes
+each qualifying answer eligible to report only after its applied receipt
+fulfills. Rejection supplies no report reason. The existing timer coalesces
+eligible changes, and both scheduling and delivery check the current sync run.
+Mutation handlers retain their existing fetch/acceptance boundary.
+
+- **Law:** the existing `LoadSubsetFn` application rule, ordered window and
+  source-prefix laws, and unchanged-refetch first-page bound. No mandatory
+  notification law is added: an adapter may maintain complete served prefixes.
+- **Reach:** separate work and first-cause timing constructions cross widths
+  one/two and static/function Query keys. Source index comparison failure and
+  change-callback failure distinguish rejected application from fulfilled
+  application. A separate core pair establishes applied answer A and an
+  unrelated accepted, unapplied B, then supplies one permitted invalidation.
+  Each constructed unit reaches its premise five times in each normal campaign.
+- **RED:** the unchanged source produces five native work failures, eight native
+  premature-report failures and passing core controls. The exact CI seed/path
+  still reproduces the two-first-page result. The shared-worktree timing run
+  separately reproduces eighteen named Node violations before the source edit.
+- **GREEN:** the integrated source passes all 182 checks across the ordered
+  prefix, optimistic mutation and comparison-calibration files. The isolated
+  combined native receiver passes 43 histories; 96 neighboring Node checks
+  pass separately. The corrected conditional core receiver passes eleven Node
+  checks and both native cases. Scoped types and oracle lint pass.
+- **Mutants:** original reporting rejects at the application and work cuts.
+  Reporting on a rejected receipt fails four Node and two native cases.
+  Omitting a needed report leaves `[4, 1]` where the public window law owes
+  `[5, 4]`, rejected in Node and Chromium. Removing core's held-source guard
+  starts no bounded acquisition in the held-B case, rejected in both hosts;
+  the unheld control still passes.
+- **Limits:** finite numeric cursor pages, a controlled provider, and the named
+  source/Query/core paths are covered. The generic report-relevance comparison
+  carries raw changed-answer candidates across a held interval; it does not
+  assign per-answer receipt or repair identity. The separate first-cause model
+  supplies that application-order judgment in its declared domain.
+
+The optimistic mutation neighbor preserves all twenty-four CRUD/outcome
+histories. Its old driver waited for a held answer's premature report. The
+replacement first applies an independent archive answer, then delivers that
+answer's permitted report while the inbox answer is accepted and held. The
+unchanged source passes all twenty-five Node checks and twenty-four native
+histories with this valid premise. Its expected public windows and handler
+outcomes remain unchanged. Its pre-existing model-based settled-window wait
+remains a separate observation limitation under evaluation; the primary
+ordered-prefix owner supplies the actual wrong-window source-omission result.
+
+Independent review accounts for ten instrument findings: nine repaired and one
+explicitly partial relevance judgment. The first timing draft could confuse an
+older applied report with the held answer; the final construction has no older
+qualifying cause. Cleanup preserves primary and secondary failures. A proposed
+timer-identity witness and an unconditional notification requirement were
+removed because they constrained lawful implementations. The durable core
+receiver controls a permitted public input instead.
+
+The original eighty-run campaign at seed `20261013` remains unchanged. The
+two new eight-run properties use seeds `20261201` and `20261202`; reusing the
+older seed collided with the run-budget checker's per-file seed key. No budget
+was lowered. All twelve affected fixed units pass after the seed correction.
+Original reporting fails all nine timing units at the new seed; core guard
+omission fails both held units while its unheld control passes. The run-budget
+check and final oracle lint pass.
+
+The repaired extension and sync files respectively have SHA-256
+`bb80cf5da710abed8f92aafb1821fdaf8d6a8c204c59905d8767402454a3c6ed`
+and `c96ef43a244250478059462fbfc18f16921628fd74a77afe0064ce6d8d2a1800`.
+The isolated production bundle grows by 32 gzip bytes and 62 Brotli bytes
+against exact `d4adf5b64`; final merged-tree official size remains pending.
+This evidence clears these source repairs, not the final PR or mutation matrix.

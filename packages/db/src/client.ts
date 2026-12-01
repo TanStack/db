@@ -380,7 +380,9 @@ function createAdapterAuthorityLookups<TKey extends string | number>(
         }
       : undefined
   for (const transaction of [
-    ...state.pendingSyncedTransactions.filter((pending) => pending.committed),
+    ...state
+      .getPendingSyncTransactions()
+      .filter((pending) => pending.committed),
     ...state.getStagedSyncTransactions(),
   ]) {
     if (

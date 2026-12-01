@@ -1049,6 +1049,16 @@ export class CollectionStateManager<
     this.commitPendingTransactions()
   }
 
+  /** Project the applying prefix before the queue during a raw truncate. */
+  getPendingSyncTransactions(): ReadonlyArray<
+    PendingSyncedTransaction<TOutput, TKey>
+  > {
+    const applying = this.truncateAnswers?.applyingTransactions
+    return applying
+      ? [...applying, ...this.pendingSyncedTransactions]
+      : this.pendingSyncedTransactions
+  }
+
   /** Close the raw registration view when the adapter's sync callbacks retire. */
   retireRawTruncateRegistration(): void {
     this.rowsBeforeRawTruncate = undefined
@@ -1210,11 +1220,7 @@ export class CollectionStateManager<
     // The source keys that an accepted transaction writes.
     const acceptedSourceKeys = new Set<TKey>()
 
-    const applying = this.truncateAnswers?.applyingTransactions
-    const transactions = applying
-      ? [...applying, ...this.pendingSyncedTransactions]
-      : this.pendingSyncedTransactions
-    for (const transaction of transactions) {
+    for (const transaction of this.getPendingSyncTransactions()) {
       if (transaction.invalidationError !== undefined) continue
       // Only an open transaction can become invalid and need this rollback.
       const before = transaction.committed

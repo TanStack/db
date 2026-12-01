@@ -1146,7 +1146,9 @@ refetch.) A window that needs a row
 past the page, such as one whose page
 holds rows a joined filter rejects, still repairs. So does any loader while
 its source holds accepted sync rows back, as behind a persisting optimistic
-transaction: the visible rows then predate the refetch. Core reissues the
+transaction: the loader does not use visible rows to prove the current prefix
+while that work is held. A report can describe an earlier applied answer while
+a later sync transaction is held. Core reissues the
 ordered prefix from the start with the query predicate, order terms, and
 `limit = offset + limit`; the transport `offset` is omitted because this
 acquisition starts at the provider's source prefix. It then reacquires the
