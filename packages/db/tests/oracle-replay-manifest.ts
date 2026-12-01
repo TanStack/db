@@ -1548,6 +1548,11 @@ const ownerGroups: ReadonlyArray<
     `generation-notice`,
   ],
   [
+    `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
+    `persistence`,
+    `validation-seed-authority retired-validation-seed-authority`,
+  ],
+  [
     `db-sqlite-persistence-core/tests/persisted-optimistic-history-oracle.property.test.ts`,
     `sqlite-persistence`,
     `optimistic-history`,
@@ -1926,6 +1931,11 @@ const ownerGroups: ReadonlyArray<
   ],
   [`db/tests/query/compiler/evaluators-oracle.test.ts`, `evaluators`, `like`],
   [
+    `db/tests/db-client-hydration-authority-oracle.test.ts`,
+    `db-client-hydration`,
+    `held-metadata-authority queued-truncate-authority open-write-intent sync-write-admission`,
+  ],
+  [
     `db/tests/collection-index-value-oracle.test.ts`,
     `collection-index`,
     `runtime-metadata cursor-capability`,
@@ -1966,22 +1976,27 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-persisted-oracle.test.ts`,
     `sync-metadata-session`,
-    `persisted-flat persisted-nested persisted-seeds persisted-conflicts persisted-cached persisted-nested-seeds persisted-reads persisted-reads-seeds persisted-peers persisted-peers-full persisted-peers-on-demand persisted-seed-reinsert-reload persisted-kept-metadata-durability persisted-queued-metadata-repair`,
+    `persisted-flat persisted-nested persisted-seeds persisted-conflicts persisted-cached persisted-nested-seeds persisted-reads persisted-reads-seeds persisted-peers persisted-peers-full persisted-peers-on-demand persisted-seed-reinsert-reload persisted-kept-metadata-durability persisted-queued-metadata-repair persisted-staged-dependency persisted-read-hold-durability persisted-observed-peer-metadata persisted-restart-seed-metadata persisted-retired-demand-held-rows`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability`,
+    `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability sqlite-read-hold-durability sqlite-observed-peer-metadata sqlite-fresh-restore-before-repair sqlite-coordinator-inline-metadata`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-recovery-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-recovery-schedules`,
+    `sqlite-recovery-schedules sqlite-notice-across-restart sqlite-retirement-during-metadata-read sqlite-baseline-acceptance sqlite-reload-object-authority sqlite-named-gap-trigger sqlite-named-metadata-alongside-row-reload sqlite-ordered-peer-metadata`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-missing-row-oracle.test.ts`,
     `sync-metadata-session`,
     `persisted-missing-row-metadata sqlite-missing-row-metadata`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-buffered-recovery-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-buffered-source-after-silent-peer`,
   ],
   [
     `db-adapter-conformance/tests/reference-adapter-oracle.property.test.ts`,
@@ -2683,6 +2698,7 @@ const nativeSyncMetadataProperties = new Set(
     `persisted-seed-reinsert-reload`,
     `persisted-kept-metadata-durability`,
     `persisted-queued-metadata-repair`,
+    `persisted-staged-dependency`,
     `persisted-nested`,
     `persisted-seeds`,
     `persisted-cached`,
@@ -2902,6 +2918,7 @@ const ownerReplayConfigs = new Map([
     `adapter-persisted-demand-peer-oracle.browser.test.ts`,
     `adapter-persisted-demand-acceptance-oracle.browser.test.ts`,
     `persisted-source-fifo-oracle.browser.test.ts`,
+    `reload-class-oracle.browser.test.ts`,
     `resume-row-projection-oracle.browser.test.ts`,
     `native-powersync-batch-decode-oracle.browser.test.ts`,
     `trailbase-mutation-events-oracle.browser.test.ts`,

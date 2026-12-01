@@ -12,10 +12,7 @@ import { applyPredicates } from '../e2e/query-filter.js'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { atMutationCheckpoint } from '../../db/tests/mutation-confirmation-support'
 import { isNarrowRankTieProbe } from './optimistic-ordered-refetch-probe.js'
-import {
-  checkOrderedMutationObservation,
-  expectedPublicWindow,
-} from './optimistic-ordered-refetch-model-oracle.js'
+import { expectedPublicWindow } from './optimistic-ordered-refetch-model-oracle.js'
 import type { Observation, Verdict } from '../../db/tests/oracle-property'
 import type { QueryCollectionConfig } from '../src/query'
 import type { LoadSubsetOptions } from '@tanstack/db'
@@ -39,13 +36,15 @@ type ProviderPhase =
  * The mutation handler calls `utils.refetch()` after changing the provider,
  * matching the receiving path reported in #2169. A second history applies an
  * earlier ordered reanswer, then adds a new provider head and invalidates the
- * Query while an independent mutation holds the later answer. A report owed
- * to the earlier applied reanswer starts a bounded repair at that cut. The
+ * Query while an independent mutation holds the later answer. A permitted
+ * report for the earlier applied reanswer starts a bounded repair at that cut. The
  * repair preserves the immediate optimistic publication, and the final
  * window follows the backend edit and the handler's confirmation.
  * CRUD, fulfilled void/legacy returns and rejection before/after confirmation
  * use the same window model. Source publication may need ordered repair after
- * handler settlement; the final cut waits for that fixed point.
+ * handler settlement; the final cut drains actual public application and
+ * acquisition obligations and the fixture's host reactions before comparing
+ * the observed window with the model.
  *
  * The reference is the plain remote row ledger and filter/sort/slice below.
  * The real QueryClient and queryCollectionOptions adapter receive each request
@@ -99,6 +98,25 @@ export async function driveOptimisticOrderedRefetch(
       queries: { retry: false, staleTime: Infinity, gcTime: Infinity },
     },
   })
+  // The fixture supplies synchronous provider answers and has no polling,
+  // retries, or GC timers. Track actual public demand and application promises;
+  // settlement is observed after these obligations and host reactions drain,
+  // independently of whether the public rows agree with the model.
+  const pending = new Set<Promise<void>>()
+  let activity = 0
+  const stopQueryActivity = queryClient
+    .getQueryCache()
+    .subscribe(() => activity++)
+  const trackWork = (result: true | Promise<void>) => {
+    activity++
+    if (result === true) return
+    pending.add(result)
+    const settled = () => {
+      pending.delete(result)
+      activity++
+    }
+    void result.then(settled, settled)
+  }
   const remote: Array<Row> = [-1, 0, 1, 2, 3, 4].map((id) => ({
     id,
     folder: id === 4 ? `archive` : `inbox`,
@@ -175,9 +193,8 @@ export async function driveOptimisticOrderedRefetch(
         ...config.sync,
         sync: (operations) => {
           reportAppliedAnswer = operations.invalidateLoadedSubsets
-          if (!reportDuringHold) return config.sync.sync(operations)
           let writesHead = false
-          return config.sync.sync({
+          const result = config.sync.sync({
             ...operations,
             begin: (...args) => {
               writesHead = false
@@ -191,6 +208,7 @@ export async function driveOptimisticOrderedRefetch(
             commit: (...args) => {
               const containsHead = writesHead
               const applied = operations.commit(...args)
+              trackWork(applied)
               if (containsHead) {
                 laterAnswer = {
                   accepted: whenSyncAccepted(applied) === true,
@@ -201,8 +219,21 @@ export async function driveOptimisticOrderedRefetch(
             },
             // The chosen history supplies one permitted report at its exact
             // cut. Automatic reports would give the core receiver another cause.
-            invalidateLoadedSubsets: () => undefined,
+            invalidateLoadedSubsets: reportDuringHold
+              ? () => undefined
+              : operations.invalidateLoadedSubsets,
           })
+          if (!result || typeof result === `function` || !result.loadSubset)
+            return result
+          const loadSubset = result.loadSubset
+          return {
+            ...result,
+            loadSubset: (options) => {
+              const loaded = loadSubset(options)
+              trackWork(loaded)
+              return loaded
+            },
+          }
         },
       },
     })
@@ -375,18 +406,23 @@ export async function driveOptimisticOrderedRefetch(
         ),
       )
     }
-    await waitForCut(() =>
-      checkOrderedMutationObservation(
-        remote,
-        history.ending,
-        {
-          ids: publicIds(),
-          error: actualError,
-          state: transaction.state,
-        },
-        failure,
-      ),
-    )
+    // Every admitted source result and subset acquisition joins the cut.
+    // A host task drains native Promise, Query notification, and graph reactions
+    // in this fixture. Repeat if those reactions start or settle more work.
+    // This is a quiescent fixture observation, not a time-to-correctness law.
+    for (;;) {
+      await Promise.allSettled([...pending])
+      const beforeDrain = activity
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      if (
+        beforeDrain === activity &&
+        pending.size === 0 &&
+        queryClient.isFetching() === 0 &&
+        !source.isLoadingSubset &&
+        !live.isLoadingSubset
+      )
+        break
+    }
     observe(`settled`, publicIds())
     observe(`settled-publication`, publications.at(-1))
     observe(`cut settled-fixed-point`, true)
@@ -399,6 +435,7 @@ export async function driveOptimisticOrderedRefetch(
     () => cleanupEarlierWindow?.(),
     () => cleanupSource?.(),
     () => queryClient.clear(),
+    () => stopQueryActivity(),
   ])
 }
 

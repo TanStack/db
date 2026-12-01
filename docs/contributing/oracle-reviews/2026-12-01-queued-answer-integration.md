@@ -746,3 +746,54 @@ and `c96ef43a244250478059462fbfc18f16921628fd74a77afe0064ce6d8d2a1800`.
 The isolated production bundle grows by 32 gzip bytes and 62 Brotli bytes
 against exact `d4adf5b64`; final merged-tree official size remains pending.
 This evidence clears these source repairs, not the final PR or mutation matrix.
+
+## Integration with SQLite metadata recovery
+
+The next normal merge combines repair `c3793fde6` with main `c54b6f30b`.
+Only Collection state has a textual conflict. The resolution retains the
+branch's extracted application and rollback paths, then carries main's
+per-key metadata preservation and whole-row update intent into them. Bare
+hydration-metadata authority is isolated during private preparation and
+included in rollback and cleanup. Raw metadata reads do not advance that
+applied authority. The accepted-prefix accessor remains shared with DbClient.
+
+The automatically merged DbClient owner needed its incoming `ObservedRow`
+type import restored and its introductory limits aligned with all properties.
+It retains all eight property IDs, including main's four added properties and
+their budgets. The full combined owner passes 213 checks in the shared tree;
+the earlier 141-check provisional run covered only the branch's test overlay
+against merged production. The separate 657 SQLite receiving checks remain
+provisional-source evidence until the final committed-tree run.
+
+The canonical cache refresh preserves all 755 earlier private-name assignments
+and adds five, with none dropped or reassigned, for 760 names. The shared DB
+test TypeScript program passes. A full local Query type command encounters
+missing workspace/external dependencies and is not a green type gate. Focused
+Query source/oracle types pass; the final isolated full-package type programs
+remain a separate gate.
+
+## The mutation neighbor observes a settled result independently
+
+The settled-cut follow-up closes the observation limitation above. Both the
+earlier and corrected driver waited for the expected final window before
+recording it; changing assertion classes did not cause that limitation. The
+new driver tracks actual public applied receipts and subset-load promises,
+Query activity, and public subset-loading flags. It drains the fixture's host
+reactions until those obligations stay empty, then records the actual window.
+It never waits for agreement with the model.
+
+All twenty-four histories and their determinism check pass on both unchanged
+and repaired source: twenty-five Node checks and twenty-four native Chromium
+histories on each. The actual shared merged tree also passes all twenty-five.
+A persistent reversed final-read driver mutant now reaches the shared
+`settled` violation in Node and the attached native verdict. The older driver
+failed before its check. The model, expected windows, handler outcomes and run
+budgets remain unchanged. TypeScript and direct ESLint pass on the isolated
+change; normal worktree oracle lint remains a final integration gate.
+
+The two-file oracle-only patch has SHA-256
+`1e7c2c6b4b67a750b3ec680f844bbd3bbee1c9a231f8f7df70065724dada978d`.
+Its source-code judgment remains the original mutation/window law. The
+quiescent cut is bounded to synchronous controlled provider answers with
+retry, polling and GC disabled; it supplies no arbitrary-host latency bound.
+This is an observation repair over correct production, not a new product law.

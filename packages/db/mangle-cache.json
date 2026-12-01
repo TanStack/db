@@ -753,5 +753,10 @@
   "waitForSourceRecovery": "lh",
   "unavailableFacade": "li",
   "getExactBucket": "lj",
-  "getSyncCallbackEpoch": "lk"
+  "getSyncCallbackEpoch": "lk",
+  "bareHydratedMetadataKeys": "ll",
+  "getPendingSyncTransactions": "lm",
+  "captureBaselineRowMetadata": "ln",
+  "hasBareHydratedMetadata": "lo",
+  "noteHydratedMetadata": "lp"
 }

@@ -15,6 +15,7 @@ import {
   createPersistedTableName,
   decodePersistedStorageKey,
   encodePersistedStorageKey,
+  getPersistedTxRowMetadataMutations,
   resolvePersistedStorageTarget,
 } from './persisted'
 import {
@@ -2672,7 +2673,7 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
             deletedKeys: tx.mutations
               .filter((mutation) => mutation.type === `delete`)
               .map((mutation) => mutation.key),
-            rowMetadataMutations: tx.rowMetadataMutations ?? [],
+            rowMetadataMutations: getPersistedTxRowMetadataMutations(tx),
             collectionMetadataMutations: tx.collectionMetadataMutations ?? [],
           }
 
