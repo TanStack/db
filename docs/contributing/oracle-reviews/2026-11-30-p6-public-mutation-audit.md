@@ -717,3 +717,22 @@ all 16 new or rewritten mutants and all 34 retained mutants in the
 focused selection failed law comparisons. All 3,022 SQLite tests and
 12 registered Chromium OPFS tests passed. The combined record leaves 35
 open anchors.
+
+### Bounded validation and scope admission
+
+At `5676ad7df`, the position oracle adds filtered limit, offset, and
+cursor reads with a previously accepted out-of-filter row. It also adds
+an unconfirmed seed outside an unbounded filter. Each history checks
+that the provider skips a full validation read. The suffix comparison
+also checks that a later set for a rowless key outside the delivered
+notice stays private.
+
+The scoped notice oracle now starts recovery while the notice waits to
+enter SQLite's scope. It observes the notice before recovery can
+reacquire demand. The receiver refreshes the existing demand without
+reading the retired cache.
+
+Each new declared state reached five constructed histories in each
+campaign. The seed-2220047 run rejected all nine selected variants at
+the provider request or source metadata comparison. The mutation
+inventory is unchanged. The combined audit leaves 26 open anchors.

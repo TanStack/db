@@ -5910,6 +5910,15 @@ page, the source metadata, and whether the provider reread the page.
 Offset and cursor histories also check that an unchanged cached sibling
 can still accept a later DbClient seed after the page is reread.
 
+The peer position oracle now compares provider reads for a filtered limit,
+offset, and cursor with an already accepted out-of-filter row. It also checks
+a filter with an out-of-filter hydration seed. Those reads require no full
+validation. The suffix history applies a later rowless set to an unrelated
+key and checks that it remains absent from the receiving source's metadata.
+The scoped notice driver can start recovery while the notice waits to enter
+the storage scope. It compares the notice's acquisition and provider work
+before recovery can acquire demand itself.
+
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces
 it. The named and unknown-author neighbors establish source authority.
