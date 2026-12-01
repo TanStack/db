@@ -6061,6 +6061,17 @@ function expectedOnDemandRecovery(
 }
 
 /**
+ * Waits for a recovery driver's step, but at most one macrotask: every
+ * adapter here settles within microtasks, so a step that has not settled by
+ * then never will. The driver goes on to its observations, which show the
+ * step's missing effect, and to its cleanup, instead of hanging until the
+ * deadline with its fixture still running.
+ */
+async function settleWithin(step: Promise<unknown> | undefined): Promise<void> {
+  await Promise.race([step?.catch(() => undefined), flushPromises()])
+}
+
+/**
  * The recovery drivers' production path: an on-demand source with `count`
  * filtered queries over it, whose select throws on row 2. Each sync run
  * calls `syncRun` with its number and parameters, and serves its loads with
@@ -6164,7 +6175,9 @@ async function runOnDemandRecovery(
         )
       fixture.params().fail(new Error(`first load failed`))
     }
-    await Promise.allSettled(queries.map((query) => query.preload()))
+    await settleWithin(
+      Promise.allSettled(queries.map((query) => query.preload())),
+    )
     await flushPromises()
     observe(`failed`, view())
     let reloaded: OnDemandRecoveryExpected[`settled`][`reload`] = `pending`
@@ -6424,8 +6437,8 @@ async function runRecoveryBoundary(
         cleanups = queries.map((query) => query.cleanup())
       })
       try {
-        await source.reload().catch(() => undefined)
-        await Promise.allSettled(cleanups)
+        await settleWithin(source.reload())
+        await settleWithin(Promise.allSettled(cleanups))
         await flushPromises()
       } finally {
         stop()
@@ -6441,8 +6454,8 @@ async function runRecoveryBoundary(
         cleanup ??= source.cleanup()
       })
       try {
-        await source.reload().catch(() => undefined)
-        await cleanup
+        await settleWithin(source.reload())
+        await settleWithin(cleanup)
       } finally {
         stop()
       }
@@ -6450,7 +6463,7 @@ async function runRecoveryBoundary(
     },
     'source cleanup after ready': async () => {
       const ready = queries.every(({ status }) => status === `ready`)
-      await source.cleanup()
+      await settleWithin(source.cleanup())
       return (await startFailingThenReload()) && ready
     },
   }
@@ -6458,15 +6471,17 @@ async function runRecoveryBoundary(
   // source's reload then makes it ready.
   async function startFailingThenReload(): Promise<boolean> {
     failNextRun = true
-    await source.preload().catch(() => undefined)
+    await settleWithin(source.preload())
     await flushPromises()
     const failed = source.status === `error`
-    await source.reload().catch(() => undefined)
+    await settleWithin(source.reload())
     await flushPromises()
     return failed && fixture.view().source === `ready`
   }
   await fixture.run(async () => {
-    await Promise.allSettled(queries.map((query) => query.preload()))
+    await settleWithin(
+      Promise.allSettled(queries.map((query) => query.preload())),
+    )
     await flushPromises()
     if (await boundaries[history.boundary]())
       observe(`reach`, recoveryBoundaryStates[history.boundary])
@@ -6625,8 +6640,10 @@ async function runRecoveryJoin(
   const consoleError = console.error
   console.error = () => {}
   try {
-    await Promise.allSettled(queries.map((query) => query.preload()))
-    await a.reload()
+    await settleWithin(
+      Promise.allSettled(queries.map((query) => query.preload())),
+    )
+    await settleWithin(a.reload())
     await flushPromises()
     if (
       queries.every(
