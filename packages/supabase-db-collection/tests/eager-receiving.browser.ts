@@ -12,7 +12,6 @@ import { supabaseEagerDriver } from './eager-receiving-driver'
 import { observeSupabaseInitialReceipt } from './initial-receipt-receiving-driver'
 import type { EagerLiveSourceHistory } from '../../db-adapter-conformance/src'
 
-
 export async function runSupabaseEager(history: EagerLiveSourceHistory) {
   const reached: Array<string> = []
   try {

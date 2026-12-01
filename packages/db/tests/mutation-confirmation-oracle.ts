@@ -198,7 +198,7 @@ export function expectedMutationConfirmation(
     providerRequests:
       history.adapter === `powersync-direct` && requested ? 1 : 0,
     fetches:
-      (history.adapter === `query` || history.adapter === `supabase`)
+      history.adapter === `query` || history.adapter === `supabase`
         ? 1 +
           (requested && history.confirmation === `refetch` ? 1 : 0) +
           (late ? 1 : 0)
