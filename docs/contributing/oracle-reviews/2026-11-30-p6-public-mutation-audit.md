@@ -681,3 +681,18 @@ Both campaigns reached five histories in each of five constructed
 states. All 20 tests passed. At seed 2220047 the oracle rejected 11
 of 13 variants, including M3474 through the rotation-during-renewal
 case. The combined audit leaves 40 anchors open.
+
+### Source receipts after a held peer read
+
+The broader fixed-seed rerun checked 65 anchors with 546 baseline tests.
+Eight variants failed law comparisons already covered in the focused
+runs above. One variant timed out when it skipped the buffered source
+drain. The timeout supplied a lead.
+
+The paginated oracle now commits an unrelated source insert while a peer
+read is held. A source receipt must fulfill and publish its row after
+that read finishes. The driver checks the receipt before any later
+notice or load can unblock it. The fixed and random campaigns each
+reached the three new states five times. The focused sweep rejected M3509
+because the source receipt stayed pending. It retained all 23 prior page
+kills. The combined record leaves 39 open anchors.

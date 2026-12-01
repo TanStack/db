@@ -968,6 +968,7 @@ const pageDemandRoutes = [
   `source owner`,
   `retained locally`,
   `retired during the read`,
+  `source commit during the read`,
 ] as const
 type PageNotice = {
   page: (typeof pageKinds)[number]
@@ -983,13 +984,13 @@ const pageNoticeState = ({
   demand === `source owner`
     ? `${page} / ${notice}`
     : `${page} / ${notice} / ${demand}`
+const pageNeedsHeldRead = (demand: PageNotice[`demand`]) =>
+  demand === `retired during the read` ||
+  demand === `source commit during the read`
 const pageNoticeCases = pageKinds.flatMap((page) =>
   pageNoticeKinds.flatMap((notice) =>
     pageDemandRoutes
-      .filter(
-        (demand) =>
-          notice === `row delete` || demand !== `retired during the read`,
-      )
+      .filter((demand) => notice === `row delete` || !pageNeedsHeldRead(demand))
       .map((demand) => ({ page, notice, demand })),
   ),
 )
@@ -998,9 +999,9 @@ const pageNoticeLaw = `a paginated demand reflects its durable page after a row 
 oracleProperty<PageNotice, unknown>({
   id: `persistence.paged-peer-notice-window`,
   law: {
-    statement: `A row deletion can shift an active persisted page. Read the requested page again before publishing the result. An unchanged cached sibling can still accept a later seed. A metadata-only notice leaves the page unchanged and publishes its named metadata without another page read. A new local acquisition of the same demand joins a retained page synchronously without reading storage again. If the last acquisition retired before the read finished, the next local acquisition needs a fresh read.`,
-    authority: `LoadSubsetOptions pagination and sync metadata decisions D4, D11, D15 and D16. The persisted follower contract reloads a paginated subset after a row invalidation. The hydrated demand contract permits a synchronous warm acquisition when the upstream load also settles synchronously. Demand coverage ends when its last acquisition retires.`,
-    limits: `One active on-demand page with a controlled provider. The cursor includes rows after a stable boundary. The source either owns demand or pushes rows without a demand callback. Only the latter admits a local synchronous reacquisition through this coordinator. The deletion is the only durable row change.`,
+    statement: `A row deletion can shift an active persisted page. Read the requested page again before publishing the result. An unchanged cached sibling can still accept a later seed. A metadata-only notice leaves the page unchanged and publishes its named metadata without another page read. A new local acquisition of the same demand joins a retained page synchronously without reading storage again. If the last acquisition retired before the read finished, the next local acquisition needs a fresh read. A source commit buffered during that read settles when the read finishes, without another notice or load.`,
+    authority: `LoadSubsetOptions pagination and sync metadata decisions D4, D11, D15 and D16. The persisted follower contract reloads a paginated subset after a row invalidation. The hydrated demand contract permits a synchronous warm acquisition when the upstream load also settles synchronously. Demand coverage ends when its last acquisition retires. Sync metadata decision D12 binds a source commit to the read active at commit.`,
+    limits: `One active on-demand page with a controlled provider. The cursor includes rows after a stable boundary. The source either owns demand or pushes rows without a demand callback. Only the latter admits a local synchronous reacquisition through this coordinator. One peer deletion can overlap the source insert of an unrelated key.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.invalidateFromTargetedTxUnsafe`,
@@ -1016,7 +1017,7 @@ oracleProperty<PageNotice, unknown>({
       })
       .filter(
         ({ notice, demand }) =>
-          notice === `row delete` || demand !== `retired during the read`,
+          notice === `row delete` || !pageNeedsHeldRead(demand),
       ),
     fixedSeeds: [2_220_071],
     runs: 8,
@@ -1030,6 +1031,7 @@ oracleProperty<PageNotice, unknown>({
   model: ({ page, notice, demand, value }) => {
     const deleted = notice === `row delete`
     const retired = demand === `retired during the read`
+    const writes = demand === `source commit during the read`
     return {
       keys:
         page === `limit`
@@ -1043,9 +1045,12 @@ oracleProperty<PageNotice, unknown>({
               : [`1`, `2`, `3`],
       pageReads: deleted ? 1 : 0,
       reacquire:
-        demand === `source owner`
+        demand === `source owner` || writes
           ? undefined
           : { synchronous: !retired, pageReads: retired ? 1 : 0 },
+      bufferedCommit: writes
+        ? { receipt: `fulfilled`, title: `Source ${value}` }
+        : undefined,
       metadata: deleted ? undefined : { peer: value },
       afterSeed: deleted && page !== `limit` ? `Seed ${value}` : undefined,
     }
@@ -1116,7 +1121,13 @@ oracleProperty<PageNotice, unknown>({
       const deleted = notice === `row delete`
       if (deleted) adapter.rows.delete(`1`)
       const retiresDuringRead = demand === `retired during the read`
-      reload.holdNextRead = retiresDuringRead
+      const holdsRead = pageNeedsHeldRead(demand)
+      const sourceCommit =
+        demand === `source commit during the read`
+          ? { receipt: `pending` }
+          : undefined
+      const insertedKey = `buffered-source-row`
+      reload.holdNextRead = holdsRead
       coordinator.emit(
         {
           type: `tx:committed`,
@@ -1134,19 +1145,40 @@ oracleProperty<PageNotice, unknown>({
         undefined,
         id,
       )
-      if (retiresDuringRead) {
+      if (holdsRead) {
         await flushAsyncWork()
-        collection._sync.unloadSubset(options[page])
+        if (retiresDuringRead) collection._sync.unloadSubset(options[page])
+        if (sourceCommit) {
+          source.begin()
+          source.write({
+            type: `insert`,
+            value: { id: insertedKey, title: `Source ${value}` },
+          })
+          void Promise.resolve(source.commit()).then(
+            () => {
+              sourceCommit.receipt = `fulfilled`
+            },
+            () => {
+              sourceCommit.receipt = `rejected`
+            },
+          )
+        }
         reload.release.resolve()
       }
       await flushAsyncWork()
       const afterNotice = {
-        keys: [...collection.base.keys()].sort(),
+        keys: [...collection.base.keys()]
+          .filter((key) => key !== insertedKey)
+          .sort(),
+        bufferedCommit: sourceCommit && {
+          receipt: sourceCommit.receipt,
+          title: collection.base.get(insertedKey)?.title,
+        },
         pageReads: adapter.loadSubsetCalls.length - before,
         metadata: source.metadata?.row.get(`rowless`),
       }
       let reacquire: { synchronous: boolean; pageReads: number } | undefined
-      if (demand !== `source owner`) {
+      if (demand !== `source owner` && !sourceCommit) {
         const readsBeforeReacquire = adapter.loadSubsetCalls.length
         const reacquired = collection._sync.loadSubset({ ...options[page] })
         await reacquired
@@ -1173,7 +1205,7 @@ oracleProperty<PageNotice, unknown>({
         reacquire,
         afterSeed,
       })
-      if (before > 0 && (!retiresDuringRead || reload.entered))
+      if (before > 0 && (!holdsRead || reload.entered))
         observe(`page notice route`, pageNoticeState({ page, notice, demand }))
     } finally {
       reload.release.resolve()
