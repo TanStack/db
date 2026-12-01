@@ -45,6 +45,14 @@ const convertedCursorStates = [
 ] as const
 const windowStates = [
   `converted`,
+  // A parsed predicate with an offset: the server cannot apply either, so
+  // the whole match loads and the offset skips rows locally.
+  `converted offset`,
+  // A direct adapter load with an offset and no cursor: a native predicate
+  // applies it on the server; a parsed predicate loads the whole table and
+  // leaves the offset, like the predicate, to the caller.
+  `direct offset`,
+  `direct local offset`,
   `residual`,
   `converted order`,
   `converted continuation`,
@@ -420,12 +428,24 @@ export function registerOrderedWindowOracle({
               ...Array.from({ length: beforeMatch }, (_, i) => i + 1),
             ]
           : matchingIds
+      const offset = predicate === `converted offset` ? 1 : 0
+      if (predicate === `direct offset` || predicate === `direct local offset`)
+        return {
+          initial: null,
+          settled: null,
+          isolatedCursor:
+            predicate === `direct offset`
+              ? matchingIds.slice(1, 1 + limit)
+              : Array.from({ length: beforeMatch + hits }, (_, i) => i + 1),
+          convertedCursorRows: null,
+          cancellation: null,
+        }
       return {
         initial:
           predicate === `converted continuation` ? ids.slice(0, limit) : null,
         settled: ids.slice(
-          0,
-          predicate === `converted continuation` ? 2 * limit : limit,
+          offset,
+          offset + (predicate === `converted continuation` ? 2 * limit : limit),
         ),
         isolatedCursor: null,
         convertedCursorRows: null,
@@ -437,6 +457,8 @@ export function registerOrderedWindowOracle({
       observe,
     ) => {
       const tied = predicate === `tied native continuation`
+      const direct =
+        predicate === `direct offset` || predicate === `direct local offset`
       // The held continuation reads the same tied rows.
       const tiedRows = tied || predicate === CANCELLED_CONTINUATION
       const nativeDescending = predicate === `descending native cursor`
@@ -581,7 +603,7 @@ export function registerOrderedWindowOracle({
           }
         }
         const result =
-          convertedCursor || nativeDescending
+          convertedCursor || nativeDescending || direct
             ? null
             : predicate === `converted continuation` || tied || mixed
               ? await readContinuation()
@@ -597,6 +619,12 @@ export function registerOrderedWindowOracle({
                       return source
                         .where(({ row }) => eq(row.amount, 1.5))
                         .orderBy(({ row }) => row.id)
+                        .limit(limit)
+                    case `converted offset`:
+                      return source
+                        .where(({ row }) => eq(row.amount, 1.5))
+                        .orderBy(({ row }) => row.id)
+                        .offset(1)
                         .limit(limit)
                     case `residual`:
                       return source
@@ -643,6 +671,56 @@ export function registerOrderedWindowOracle({
                       throw new Error(`no window query for ${predicate}`)
                   }
                 })
+        if (
+          predicate === `direct offset` ||
+          predicate === `direct local offset`
+        ) {
+          const local = predicate === `direct local offset`
+          const directRows = await supabaseQueryFn<{ id: number }>(
+            supabase,
+            `query_once_rows`,
+            {
+              client: new QueryClient(),
+              queryKey: [`query_once_rows`],
+              signal: new AbortController().signal,
+              meta: {
+                loadSubsetOptions: {
+                  where: local
+                    ? new IR.Func(`eq`, [
+                        new IR.PropRef<number>([`amount`]),
+                        new IR.Value(1.5),
+                      ])
+                    : new IR.Func(`gt`, [
+                        new IR.PropRef<number>([`id`]),
+                        new IR.Value(beforeMatch),
+                      ]),
+                  orderBy: [
+                    {
+                      expression: new IR.PropRef<number>([`id`]),
+                      compareOptions: { direction: `asc`, nulls: `first` },
+                    },
+                  ],
+                  limit,
+                  offset: 1,
+                },
+              },
+            },
+            { keys: [`id`], conversions: local ? conversions : undefined },
+          )
+          if (
+            requests.some(
+              (request) =>
+                request.pathname.endsWith(`/query_once_rows`) &&
+                (local || request.searchParams.get(`offset`) === `1`),
+            )
+          )
+            observe(`reach`, predicate)
+          observe(
+            `isolated cursor rows`,
+            directRows.map(({ id }) => id).sort((a, b) => a - b),
+          )
+          return
+        }
         if (tied || nativeDescending || convertedCursor || mixed) {
           // An adapter cursor can be acquired without core's earlier boundary
           // probe. This call uses the real provider with a fresh request trace.

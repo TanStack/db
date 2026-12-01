@@ -8965,7 +8965,25 @@ these states. The remaining abort-plumbing flags are the pre-aborted-signal
 branch, which Query Collection never reaches because it does not start a
 load with an aborted signal; the `once` option and the listener removal
 after settlement, which are housekeeping with no public effect; they stay
-open as equivalent under the receivers. The delete
+open as equivalent under the receivers. Three offset states were added. A
+`converted offset` live window with a parsed predicate loads the whole match
+and skips locally. Core never sends a non-zero offset to `loadSubset`: the
+ordered-source loader loads the prefix and applies the offset itself, so the
+adapter's offset handling is reachable only through a direct call with
+`loadSubsetOptions.offset`, which the Query Collection contract allows. The
+`direct offset` state calls the adapter's query function with a native
+predicate and `offset: 1` and expects the rows after the first match; the
+`direct local offset` state does the same with a parsed predicate and expects
+the whole table, the offset and the predicate left to the caller. The
+direct states kill the mutant that keeps the offset on the server for a
+local predicate. What remains in this group is the subset query key: the
+cursor terms it appends, the fallback discriminator for a cursor it cannot
+render, and the offset it appends without a cursor. Only Query Collection
+calls that function, for the windows of its live queries, and no history
+distinguishes a key that omits them: the tied continuation's two pages keep
+their rows either way. Closing it needs a Query Collection row-ownership
+history with two concurrent windows of one subset, which belongs to the
+ownership oracle rather than this receiver. The delete
 handler's synced-store guard was dead: while the handler runs, its own
 mutation is persisting, so a Realtime echo's direct delete is held until
 settlement and the row is still synced when the handler checks; the write
