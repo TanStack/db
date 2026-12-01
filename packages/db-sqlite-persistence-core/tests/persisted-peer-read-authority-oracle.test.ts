@@ -960,38 +960,64 @@ oracleProperty<ScopedPeer, unknown>({
 
 // In a paginated demand a deletion can shift the window without naming
 // any row in the replacement window. Its metadata-only neighbor has no
-// row effect and can publish without reading the page again.
+// row effect and can publish without reading the page again. A new
+// acquisition of a still-warm page settles synchronously after either notice.
 const pageKinds = [`limit`, `offset`, `cursor`] as const
 const pageNoticeKinds = [`row delete`, `metadata only`] as const
+const pageDemandRoutes = [
+  `source owner`,
+  `retained locally`,
+  `retired during the read`,
+] as const
 type PageNotice = {
   page: (typeof pageKinds)[number]
   notice: (typeof pageNoticeKinds)[number]
+  demand: (typeof pageDemandRoutes)[number]
   value: number
 }
-const pageNoticeState = ({ page, notice }: Omit<PageNotice, `value`>) =>
-  `${page} / ${notice}`
+const pageNoticeState = ({
+  page,
+  notice,
+  demand,
+}: Omit<PageNotice, `value`>) =>
+  demand === `source owner`
+    ? `${page} / ${notice}`
+    : `${page} / ${notice} / ${demand}`
 const pageNoticeCases = pageKinds.flatMap((page) =>
-  pageNoticeKinds.map((notice) => ({ page, notice })),
+  pageNoticeKinds.flatMap((notice) =>
+    pageDemandRoutes
+      .filter(
+        (demand) =>
+          notice === `row delete` || demand !== `retired during the read`,
+      )
+      .map((demand) => ({ page, notice, demand })),
+  ),
 )
 const pageNoticeLaw = `a paginated demand reflects its durable page after a row changes`
 
 oracleProperty<PageNotice, unknown>({
   id: `persistence.paged-peer-notice-window`,
   law: {
-    statement: `A row deletion can shift an active persisted page. Read the requested page again before publishing the result. An unchanged cached sibling can still accept a later seed. A metadata-only notice leaves the page unchanged and publishes its named metadata without another page read.`,
-    authority: `LoadSubsetOptions pagination and sync metadata decisions D4, D11, D15 and D16. The persisted follower contract reloads a paginated subset after a row invalidation.`,
-    limits: `One active on-demand page with a controlled provider. The cursor includes rows after a stable boundary. The deletion is the only durable row change.`,
+    statement: `A row deletion can shift an active persisted page. Read the requested page again before publishing the result. An unchanged cached sibling can still accept a later seed. A metadata-only notice leaves the page unchanged and publishes its named metadata without another page read. A new local acquisition of the same demand joins a retained page synchronously without reading storage again. If the last acquisition retired before the read finished, the next local acquisition needs a fresh read.`,
+    authority: `LoadSubsetOptions pagination and sync metadata decisions D4, D11, D15 and D16. The persisted follower contract reloads a paginated subset after a row invalidation. The hydrated demand contract permits a synchronous warm acquisition when the upstream load also settles synchronously. Demand coverage ends when its last acquisition retires.`,
+    limits: `One active on-demand page with a controlled provider. The cursor includes rows after a stable boundary. The source either owns demand or pushes rows without a demand callback. Only the latter admits a local synchronous reacquisition through this coordinator. The deletion is the only durable row change.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.invalidateFromTargetedTxUnsafe`,
     `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`,
   ],
   histories: {
-    arbitrary: fc.record({
-      page: fc.constantFrom(...pageKinds),
-      notice: fc.constantFrom(...pageNoticeKinds),
-      value: fc.integer({ min: 1, max: 100 }),
-    }),
+    arbitrary: fc
+      .record({
+        page: fc.constantFrom(...pageKinds),
+        notice: fc.constantFrom(...pageNoticeKinds),
+        demand: fc.constantFrom(...pageDemandRoutes),
+        value: fc.integer({ min: 1, max: 100 }),
+      })
+      .filter(
+        ({ notice, demand }) =>
+          notice === `row delete` || demand !== `retired during the read`,
+      ),
     fixedSeeds: [2_220_071],
     runs: 8,
     states: pageNoticeCases.map(pageNoticeState),
@@ -1001,8 +1027,9 @@ oracleProperty<PageNotice, unknown>({
       build: ({ value }) => ({ ...at, value }),
     })),
   },
-  model: ({ page, notice, value }) => {
+  model: ({ page, notice, demand, value }) => {
     const deleted = notice === `row delete`
+    const retired = demand === `retired during the read`
     return {
       keys:
         page === `limit`
@@ -1015,11 +1042,15 @@ oracleProperty<PageNotice, unknown>({
               ? [`2`, `3`]
               : [`1`, `2`, `3`],
       pageReads: deleted ? 1 : 0,
+      reacquire:
+        demand === `source owner`
+          ? undefined
+          : { synchronous: !retired, pageReads: retired ? 1 : 0 },
       metadata: deleted ? undefined : { peer: value },
       afterSeed: deleted && page !== `limit` ? `Seed ${value}` : undefined,
     }
   },
-  driver: async ({ page, notice, value }, observe) => {
+  driver: async ({ page, notice, demand, value }, observe) => {
     const id = `page-notice-${value}`
     const adapter = createRecordingAdapter(
       [`1`, `2`, `3`].map((key) => ({ id: key, title: `Row ${key}` })),
@@ -1036,9 +1067,19 @@ oracleProperty<PageNotice, unknown>({
         },
       },
     }
+    const reload = {
+      release: createEventGate(),
+      holdNextRead: false,
+      entered: false,
+    }
     const loadSubset = adapter.loadSubset
     adapter.loadSubset = async (target, request, context) => {
       const rows = await loadSubset(target, request, context)
+      if (reload.holdNextRead) {
+        reload.holdNextRead = false
+        reload.entered = true
+        await reload.release.promise
+      }
       const window = request.cursor ? rows.filter(({ key }) => key > `0`) : rows
       const offset = request.offset ?? 0
       return window.slice(
@@ -1059,7 +1100,9 @@ oracleProperty<PageNotice, unknown>({
             sync: (controls) => {
               source = controls
               source.markReady()
-              return { loadSubset: () => true }
+              return demand === `source owner`
+                ? { loadSubset: () => true }
+                : undefined
             },
           },
           persistence: { adapter, coordinator },
@@ -1072,6 +1115,8 @@ oracleProperty<PageNotice, unknown>({
       const before = adapter.loadSubsetCalls.length
       const deleted = notice === `row delete`
       if (deleted) adapter.rows.delete(`1`)
+      const retiresDuringRead = demand === `retired during the read`
+      reload.holdNextRead = retiresDuringRead
       coordinator.emit(
         {
           type: `tx:committed`,
@@ -1089,11 +1134,26 @@ oracleProperty<PageNotice, unknown>({
         undefined,
         id,
       )
+      if (retiresDuringRead) {
+        await flushAsyncWork()
+        collection._sync.unloadSubset(options[page])
+        reload.release.resolve()
+      }
       await flushAsyncWork()
       const afterNotice = {
         keys: [...collection.base.keys()].sort(),
         pageReads: adapter.loadSubsetCalls.length - before,
         metadata: source.metadata?.row.get(`rowless`),
+      }
+      let reacquire: { synchronous: boolean; pageReads: number } | undefined
+      if (demand !== `source owner`) {
+        const readsBeforeReacquire = adapter.loadSubsetCalls.length
+        const reacquired = collection._sync.loadSubset({ ...options[page] })
+        await reacquired
+        reacquire = {
+          synchronous: reacquired === true,
+          pageReads: adapter.loadSubsetCalls.length - readsBeforeReacquire,
+        }
       }
       let afterSeed: string | undefined
       if (deleted && page !== `limit`) {
@@ -1110,11 +1170,13 @@ oracleProperty<PageNotice, unknown>({
       }
       observe(`page after the notice`, {
         ...afterNotice,
+        reacquire,
         afterSeed,
       })
-      if (before > 0)
-        observe(`page notice route`, pageNoticeState({ page, notice }))
+      if (before > 0 && (!retiresDuringRead || reload.entered))
+        observe(`page notice route`, pageNoticeState({ page, notice, demand }))
     } finally {
+      reload.release.resolve()
       await client.cleanup()
     }
   },

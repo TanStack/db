@@ -613,3 +613,24 @@ The 1,068 SQLite tests passed. The 12 registered Chromium OPFS peer
 tests passed before and after the change. Both Chromium cache-claim
 witnesses also passed after the change. The combined record leaves 80
 candidates unresolved.
+
+### Paginated demand reacquisition
+
+For a page that can load locally, the oracle observes the return from a
+second acquisition and counts the provider's reads. A retained page
+settles synchronously without reading storage again. Retiring the only
+acquisition while its peer reload is held requires the next acquisition
+to reread the page. Sources that own remote demand still run through the
+original page checks.
+
+Each fixed and random campaign constructs 15 states, with five histories
+per state. The seed-2220047 mutation run rejected 23 of its 34 candidates
+and retained all eight earlier page kills by stable key. Omitting the
+mark for a retained demand (M3520) forces an extra read. Marking a demand
+that retired (M3515) falsely settles its next acquisition synchronously.
+This closes 15 more of the open anchors and leaves 65 unresolved.
+
+The separate Chromium reload-class Playwright witness timed out waiting
+for the page's result in two runs, including an isolated retry. Those
+runs produced no law verdict. The registered Chromium peer tests and
+the cache-claim witnesses passed as recorded above.
