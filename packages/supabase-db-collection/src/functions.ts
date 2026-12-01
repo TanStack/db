@@ -394,10 +394,8 @@ export const supabaseQueryFn = async <TItem extends object>(
     conversions = {},
   }: { keys?: Array<string>; conversions?: ColumnConversions } = {},
 ): Promise<Array<TItem>> => {
-  const options = serverSubset(
-    ctx.meta?.loadSubsetOptions ?? {},
-    conversions.parse,
-  )
+  // Query Collection installs the request options on every query it runs.
+  const options = serverSubset(ctx.meta!.loadSubsetOptions!, conversions.parse)
   // The query key stays the full, unchunked subset (subsetOptionsToQueryKey
   // never sees these chunks), so this fan-out is invisible to
   // query-db-collection: one query still owns every row it returns.

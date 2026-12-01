@@ -53,6 +53,10 @@ const windowStates = [
   // leaves the offset, like the predicate, to the caller.
   `direct offset`,
   `direct local offset`,
+  // Every row ties on the order column and the window spans several
+  // provider pages: the pages must agree, so the window holds `limit`
+  // distinct tied rows, whichever the provider ranks first.
+  `tied page window`,
   `residual`,
   `converted order`,
   `converted continuation`,
@@ -98,6 +102,7 @@ const windowHistoryOver = (predicates: ReadonlyArray<Predicate>) =>
     predicate: fc.constantFrom(...predicates),
     holdAfter: fc.integer({ min: 0, max: 2 }),
   }) as fc.Arbitrary<WindowHistory>
+type TiedWindow = { size: number; from: Array<number> }
 type Cancellation = {
   held: boolean
   allAborted: boolean
@@ -321,6 +326,15 @@ export function registerOrderedWindowOracle({
           }),
         },
         {
+          name: `tied pages`,
+          enters: [`tied page window`, `page past provider cap`],
+          build: (input: WindowHistory): WindowHistory => ({
+            ...input,
+            limit: Math.max(3, input.limit),
+            predicate: `tied page window`,
+          }),
+        },
+        {
           name: `page past provider cap`,
           enters: [`native predicate`, `page past provider cap`],
           build: (input: WindowHistory): WindowHistory => ({
@@ -333,6 +347,20 @@ export function registerOrderedWindowOracle({
       ],
     },
     model: ({ beforeMatch, hits, limit, predicate }) => {
+      if (predicate === `tied page window`) {
+        const tiedWindow: TiedWindow = {
+          size: limit,
+          from: Array.from({ length: limit + 2 }, (_, i) => i + 1),
+        }
+        return {
+          initial: null,
+          settled: null,
+          isolatedCursor: null,
+          convertedCursorRows: null,
+          cancellation: null,
+          tiedWindow,
+        }
+      }
       if (isHeld(predicate)) {
         const failed = predicate === FAILED_CHUNK
         const cancellation: Cancellation = {
@@ -349,6 +377,7 @@ export function registerOrderedWindowOracle({
           isolatedCursor: null,
           convertedCursorRows: null,
           cancellation,
+          tiedWindow: null,
         }
       }
       if (usesConvertedCursor(predicate)) {
@@ -370,6 +399,7 @@ export function registerOrderedWindowOracle({
                   amount: index < 2 ? boundary : boundary + (index - 1) * step,
                 })),
           cancellation: null,
+          tiedWindow: null,
         }
       }
       if (predicate === `mixed order continuation`) {
@@ -390,6 +420,7 @@ export function registerOrderedWindowOracle({
             })
             .sort((a, b) => a.id - b.id),
           cancellation: null,
+          tiedWindow: null,
         }
       }
       if (
@@ -412,6 +443,7 @@ export function registerOrderedWindowOracle({
           isolatedCursor: ids,
           convertedCursorRows: null,
           cancellation: null,
+          tiedWindow: null,
         }
       }
       // In the lexical text range, uppercase Z precedes lowercase a under
@@ -439,6 +471,7 @@ export function registerOrderedWindowOracle({
               : Array.from({ length: beforeMatch + hits }, (_, i) => i + 1),
           convertedCursorRows: null,
           cancellation: null,
+          tiedWindow: null,
         }
       return {
         initial:
@@ -450,6 +483,7 @@ export function registerOrderedWindowOracle({
         isolatedCursor: null,
         convertedCursorRows: null,
         cancellation: null,
+        tiedWindow: null,
       }
     },
     driver: async (
@@ -461,6 +495,7 @@ export function registerOrderedWindowOracle({
         predicate === `direct offset` || predicate === `direct local offset`
       // The held continuation reads the same tied rows.
       const tiedRows = tied || predicate === CANCELLED_CONTINUATION
+      const allTied = predicate === `tied page window`
       const nativeDescending = predicate === `descending native cursor`
       const convertedCursor = usesConvertedCursor(predicate)
       const convertedDescending = predicate === `descending converted cursor`
@@ -485,9 +520,11 @@ export function registerOrderedWindowOracle({
             ? cursorAmounts.length
             : mixed
               ? 2 * (limit + 1)
-              : tiedRows || nativeDescending
-                ? 2 * limit + 1
-                : beforeMatch + hits,
+              : allTied
+                ? limit + 2
+                : tiedRows || nativeDescending
+                  ? 2 * limit + 1
+                  : beforeMatch + hits,
         },
         (_, i) => ({
           id: i + 1,
@@ -517,13 +554,15 @@ export function registerOrderedWindowOracle({
             ? i <= limit
               ? 20
               : 10
-            : tiedRows || nativeDescending
-              ? i <= limit
-                ? 20
-                : nativeDescending
-                  ? 19 - i
-                  : 21 + i
-              : null,
+            : allTied
+              ? 20
+              : tiedRows || nativeDescending
+                ? i <= limit
+                  ? 20
+                  : nativeDescending
+                    ? 19 - i
+                    : 21 + i
+                : null,
           recorded_at: null,
           big_count: null,
         }),
@@ -626,6 +665,8 @@ export function registerOrderedWindowOracle({
                         .orderBy(({ row }) => row.id)
                         .offset(1)
                         .limit(limit)
+                    case `tied page window`:
+                      return source.orderBy(({ row }) => row.score).limit(limit)
                     case `residual`:
                       return source
                         .where(({ row }) => eq(upper(row.label), `ALICE`))
@@ -854,6 +895,27 @@ export function registerOrderedWindowOracle({
       }
     },
     check: ({ predicate, limit }, trace, expected) => {
+      if (expected.tiedWindow) {
+        const actual = trace.find(
+          ({ checkpoint }) => checkpoint === `settled ordered window`,
+        )?.value as Array<number> | undefined
+        const { size, from } = expected.tiedWindow
+        const distinct = new Set(actual ?? [])
+        return actual !== undefined &&
+          actual.length === size &&
+          distinct.size === size &&
+          actual.every((id) => from.includes(id))
+          ? pass
+          : violation(
+              `settled ordered window`,
+              `the pages of a tied order disagree`,
+              `filtered window: ${predicate}`,
+              {
+                actual,
+                expected: `${size} distinct rows of ${from.join(`,`)}`,
+              },
+            )
+      }
       if (expected.cancellation) {
         const actual = trace.find(
           ({ checkpoint }) => checkpoint === `cancelled load`,

@@ -311,6 +311,13 @@ registerRealtimeFilterHandoff({
           await report(1, staleStatus)
           observe(`intermediate`, snapshot())
           break
+        case `demand withdrawn while joining`:
+          await first.cleanup()
+          await second.cleanup()
+          observe(`intermediate`, snapshot())
+          // A stale status for a released replacement changes nothing.
+          await report(2, staleStatus)
+          break
         case `CLOSED`:
           await report(1, `CLOSED`)
           observe(`intermediate`, snapshot())

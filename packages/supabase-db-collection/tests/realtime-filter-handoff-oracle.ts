@@ -19,6 +19,11 @@ export const handoffCases = [
   `return to joined coverage`,
   `sole catch-all connection error`,
   `catch-all still joining`,
+  // The first demand leaves while the replacement joins, which supersedes it
+  // with a replacement for the remaining demand; then that demand leaves too.
+  // The joined channel and the pending replacement are both released, and
+  // nothing reopens.
+  `demand withdrawn while joining`,
 ] as const
 export const filterHistories = fc.record({
   firstId: fc.integer({ min: 1, max: 100 }),
@@ -82,6 +87,13 @@ function modelControlledHandoff({
         intermediate: { filters, released: [1] },
         joined: { filters, released: [1] },
       }
+    case `demand withdrawn while joining`: {
+      const withdrawn = {
+        filters: [...filters, predicates.slice(1, 2)],
+        released: [1, 0, 2],
+      }
+      return { joining, intermediate: withdrawn, joined: withdrawn }
+    }
     case `SUBSCRIBED`:
     case `join after timeout`:
       return {

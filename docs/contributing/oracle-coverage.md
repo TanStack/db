@@ -8672,7 +8672,19 @@ release of a pending channel when the last observer leaves while a
 replacement is still joining, and two optional chains on a required hook.
 The two in `db.ts` are the equivalent dropped cleanup value and the
 readiness guard on clearing a report, which nothing in the grammar can reach
-because no rejoin precedes the first ready. The earlier
+because no rejoin precedes the first ready.
+
+Follow-up fills (2026-11-30). The handoff receiver gained the scenario
+`demand withdrawn while joining`: the first demand leaves while the
+replacement joins, which supersedes it with a replacement for the remaining
+demand, and that demand then leaves too; the joined channel and the pending
+replacement are both released, in that order, and a stale status for the
+released replacement changes nothing. The ordered-window oracle gained
+`tied page window`: every row ties on the order column and the window spans
+several two-row provider pages, so the law is that the window holds `limit`
+distinct tied rows, whichever the provider ranks first; the pages of a
+non-total order must agree. The query function no longer guards request
+metadata that Query Collection installs on every query it runs. The earlier
 `transport-reconnect` declaration is withdrawn: for Supabase a socket loss
 and a retried attempt are the same `CHANNEL_ERROR`, and RECON-1 would have
 required the outage to stay out of health. Changes committed while the
