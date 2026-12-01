@@ -19,15 +19,16 @@ import { fileURLToPath } from 'node:url'
 //   enumerated histories). An oracle file whose units alone outlast a job is
 //   split this way, in all three parts.
 //
-// An entry with `config` in place of `package` runs the repository scripts'
-// oracles under that Vitest config, from the repository root.
+// An entry with `config` in place of `package` runs that Vitest config from
+// the repository root: the repository scripts' oracles, or the adapter oracle
+// browser receivers of the E2E workflow's `adapter-browser` jobs.
 //
 // Every package with a test script, and every config, has exactly one entry
 // without a file, so a new test file runs without an edit here. Each test runs
-// exactly once. The times beside the jobs are the entries' seconds on CI
-// (TanStack/db runs 44593906345 and 44597915696), with four entries at a
-// time; they vary
-// with what runs beside them.
+// exactly once. The times beside the entries are their seconds on CI beside
+// their neighbours, from the runs that each job's comment names; they vary
+// with what runs beside them. `scripts/ci-partition.py` proposes the
+// partition from those seconds (`docs/contributing/ci.md`).
 const testParts = {
   fixed: `fixed seed `,
   random: `^(?!.*fixed seed ).*random seed`,
@@ -41,10 +42,20 @@ const scripts = (file, part) => ({
   file,
   part,
 })
+// A receiver drives real Chromium through Playwright, so its config runs one
+// file at a time and its jobs run one entry at a time (`familySlots`).
+const receiver = (file, part) => ({
+  config: `packages/browser-db-sqlite-persistence/vitest.adapter-oracles.config.ts`,
+  file,
+  part,
+})
 const powersync = `@tanstack/powersync-db-collection`
+const direct = `@tanstack/powersync-direct-db-collection`
 const electric = `@tanstack/electric-db-collection`
 const conformance = `@tanstack/db-adapter-conformance`
 const query = `@tanstack/query-db-collection`
+const convex = `@tanstack/convex-db-collection`
+const rxdb = `@tanstack/rxdb-db-collection`
 const sqliteCore = `@tanstack/db-sqlite-persistence-core`
 const browserSqlite = `@tanstack/browser-db-sqlite-persistence`
 const reload = `tests/eager-reload-conformance-oracle.property.test.ts`
@@ -52,6 +63,10 @@ const baseline = `tests/persisted-baseline-lifecycle-oracle.test.ts`
 const liveSource = `tests/eager-live-source-conformance-oracle.property.test.ts`
 const startup = `tests/persisted-startup-conformance-oracle.property.test.ts`
 const reference = `tests/reference-adapter-oracle.property.test.ts`
+const batchDecode = `tests/batch-decode-conformance-oracle.property.test.ts`
+const batchDecodeMutations = `tests/batch-decode-mutation-refusal-oracle.property.test.ts`
+const initialReceipt = `tests/initial-receipt-conformance-oracle.property.test.ts`
+const hookLifecycle = `tests/hook-lifecycle-conformance-oracle.property.test.ts`
 const lintScope = `lint-scope-oracle.property.test.js`
 const packageJobs = {
   'ivm-offline': [
@@ -89,48 +104,69 @@ const packageJobs = {
     pkg(`@tanstack/preact-db`),
     pkg(`@tanstack/react-router-with-db`),
   ],
-  // About 1,100 to 1,350 entry-seconds each, no entry above about 400.
+  // The collection jobs are the partition that `scripts/ci-partition.py`
+  // proposed from the seconds in `scripts/ci-partition.json` (TanStack/db run
+  // 46671298841): about 1,400 to 1,550 entry-seconds each, so about 360
+  // seconds of tests per job with four at a time. Two jobs are bound by one
+  // entry instead: the startup `other` part and the Query remainder.
   'collections-1': [
-    pkg(conformance, reference, `other`), // 462
-    pkg(powersync, liveSource, `random`), // 288
-    pkg(powersync, liveSource, `other`), // 194
-    pkg(electric, liveSource, `fixed`), // 166
-    pkg(powersync, startup, `random`), // 161
-    pkg(`@tanstack/db-collection-e2e`), // 1
+    pkg(direct), // 421
+    pkg(powersync, hookLifecycle), // 339
+    pkg(powersync, batchDecode, `other`), // 227
+    pkg(electric, liveSource, `fixed`), // 177
+    pkg(powersync, baseline, `other`), // 164
+    pkg(powersync, startup, `fixed`), // 104
   ],
   'collections-2': [
-    pkg(conformance, reference, `random`), // 386
-    pkg(powersync, liveSource, `fixed`), // 364
-    pkg(powersync, reload, `other`), // 360
-    pkg(powersync, reload, `random`), // 135
-    pkg(conformance), // 58
+    pkg(powersync, startup, `other`), // 535
+    pkg(powersync, liveSource, `random`), // 300
+    pkg(query, `tests/refetch-ordered-prefix-oracle.test.ts`), // 192
+    pkg(electric, liveSource, `random`), // 168
+    pkg(powersync, reload, `fixed`), // 92
+    pkg(powersync, batchDecodeMutations, `other`), // 80
+    pkg(direct, liveSource, `other`), // 65
   ],
   'collections-3': [
-    pkg(`@tanstack/convex-db-collection`, liveSource), // 253
-    pkg(`@tanstack/trailbase-db-collection`), // 195
-    pkg(powersync, baseline, `other`), // 189
-    pkg(electric, liveSource, `random`), // 170
-    pkg(`@tanstack/rxdb-db-collection`), // 131
-    pkg(powersync, startup, `fixed`), // 114
-    pkg(powersync, reload, `fixed`), // 70
-    pkg(`@tanstack/convex-db-collection`), // 68
-    pkg(electric, liveSource, `other`), // 25
+    pkg(convex), // 419
+    pkg(powersync, batchDecode, `fixed`), // 375
+    pkg(rxdb), // 273
+    pkg(convex, liveSource), // 258
+    pkg(powersync, baseline, `random`), // 82
+    pkg(direct, liveSource, `random`), // 25
   ],
   'collections-4': [
-    pkg(powersync, startup, `other`), // 284
-    pkg(conformance, reference, `fixed`), // 261
-    pkg(powersync), // 232
-    pkg(query), // 220
-    pkg(query, `tests/refetch-ordered-prefix-oracle.test.ts`), // 172
-    pkg(electric), // 150
-    pkg(powersync, baseline, `fixed`), // 48
-    pkg(powersync, baseline, `random`), // 40
+    pkg(powersync, batchDecode, `random`), // 358
+    pkg(conformance, reference, `random`), // 336
+    pkg(powersync, reload, `other`), // 312
+    pkg(electric, `tests/cross-adapter-receipt-oracle.property.test.ts`), // 267
+    pkg(powersync, `tests/demand-union-conformance-oracle.property.test.ts`), // 133
+    pkg(direct, liveSource, `fixed`), // 26
   ],
-  // Direct is a new package on this branch. Keep its eager campaigns in
-  // separate processes, as the other costly collection receivers do.
   'collections-5': [
-    ...parts(`@tanstack/powersync-direct-db-collection`, liveSource),
-    pkg(`@tanstack/powersync-direct-db-collection`),
+    pkg(conformance), // 331
+    pkg(powersync, liveSource, `fixed`), // 307
+    pkg(powersync, liveSource, `other`), // 223
+    pkg(powersync, initialReceipt, `random`), // 181
+    pkg(powersync, initialReceipt, `other`), // 176
+    pkg(powersync, batchDecodeMutations, `fixed`), // 132
+    pkg(powersync, baseline, `fixed`), // 81
+    pkg(`@tanstack/db-collection-e2e`), // 1
+  ],
+  'collections-6': [
+    pkg(conformance, reference, `other`), // 371
+    pkg(electric), // 260
+    pkg(rxdb, `tests/persisted-initial-receipt-oracle.property.test.ts`), // 238
+    pkg(powersync), // 200
+    pkg(powersync, initialReceipt, `fixed`), // 186
+    pkg(powersync, startup, `random`), // 146
+    pkg(electric, liveSource, `other`), // 31
+  ],
+  'collections-7': [
+    pkg(query), // 467
+    pkg(conformance, reference, `fixed`), // 358
+    pkg(`@tanstack/trailbase-db-collection`), // 355
+    pkg(powersync, batchDecodeMutations, `random`), // 130
+    pkg(powersync, reload, `random`), // 119
   ],
   // The repository scripts' oracles, which the lint job ran before. Their
   // histories run ESLint and Node in child processes. lint-scope runs whole
@@ -138,6 +174,69 @@ const packageJobs = {
   // both campaigns) counts only the histories of its own process.
   'lint-rules': [scripts(`publish-http-oracle.property.test.js`), scripts()],
   'lint-scope': [scripts(lintScope)],
+  // The E2E workflow's adapter oracle browser receivers, one Chromium at a
+  // time, from the same solver: about 1,490 seconds each (TanStack/db run
+  // 46558374659). The remainder entry runs the thirteen light receivers and
+  // every new one; a receiver that joins the config lands there until the
+  // next rebalance. The two heaviest receivers run in their parts.
+  'adapter-browser-1': [receiver()], // 1487
+  'adapter-browser-2': [
+    receiver(
+      `e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
+      `other`,
+    ), // 382
+    receiver(`e2e/powersync-direct-eager-source-oracle.browser.test.ts`), // 338
+    receiver(`tests/persisted-baseline-lifecycle-oracle.test.ts`), // 317
+    receiver(`e2e/native-powersync-union-oracle.browser.test.ts`), // 265
+    receiver(`e2e/powersync-direct-decode-oracle.browser.test.ts`), // 85
+    receiver(`e2e/adapter-persisted-demand-peer-oracle.browser.test.ts`), // 62
+    receiver(`e2e/powersync-direct-persisted-receipt-oracle.browser.test.ts`), // 36
+    receiver(`e2e/powersync-direct-mutation-oracle.browser.test.ts`), // 2
+  ],
+  'adapter-browser-3': [
+    receiver(
+      `e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
+      `random`,
+    ), // 604
+    receiver(
+      `e2e/powersync-direct-cursor-persisted-demand-oracle.browser.test.ts`,
+    ), // 478
+    receiver(`e2e/adapter-persisted-demand-oracle.browser.test.ts`), // 382
+    receiver(`e2e/powersync-direct-startup-oracle.browser.test.ts`), // 17
+    receiver(`tests/trailbase-browser-fidelity.test.ts`), // 6
+  ],
+  'adapter-browser-4': [
+    receiver(`e2e/powersync-direct-persisted-subsets-oracle.browser.test.ts`), // 963
+    receiver(
+      `e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
+      `random`,
+    ), // 220
+    receiver(`tests/trailbase-hydration-oracle.test.ts`), // 153
+    receiver(
+      `e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
+      `other`,
+    ), // 135
+    receiver(`e2e/powersync-direct-startup-ownership-oracle.browser.test.ts`), // 16
+  ],
+  'adapter-browser-5': [
+    receiver(`e2e/persisted-source-fifo-oracle.browser.test.ts`), // 1257
+    receiver(
+      `e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
+      `fixed`,
+    ), // 222
+    receiver(`tests/query-rejected-write-cutoff-browser-fidelity.test.ts`), // 8
+  ],
+  'adapter-browser-6': [
+    receiver(`e2e/native-powersync-hooks-oracle.browser.test.ts`), // 744
+    receiver(
+      `e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
+      `fixed`,
+    ), // 632
+    receiver(`e2e/resume-row-projection-oracle.browser.test.ts`), // 48
+    receiver(`e2e/powersync-direct-request-boundary-oracle.browser.test.ts`), // 35
+    receiver(`e2e/adapter-persisted-demand-acceptance-oracle.browser.test.ts`), // 26
+    receiver(`e2e/query-immediate-cache-oracle.browser.test.ts`), // 1
+  ],
 }
 
 const root = fileURLToPath(new URL(`../`, import.meta.url))
@@ -338,6 +437,8 @@ async function runEntries(jobEntries, slots) {
 }
 
 const [command, group] = process.argv.slice(2)
+const family = group?.replace(/-\d+$/, ``)
+const familySlots = { 'adapter-browser': 1 }
 const dbShards = {
   'db-1': `1/2`,
   'db-2': `2/2`,
@@ -356,11 +457,10 @@ if (command === `check`) {
   // pnpm skips packages without a build script, but still builds their
   // dependencies. Keep its topological order for all selected packages.
   //
-  // The jobs of one family (`collections-1` to `collections-5`) build every
+  // The jobs of one family (`collections-1` to `collections-7`) build every
   // package of the family. A test type-checks against its workspace
   // dependencies' built declarations, including those of a package that it
   // reaches only through another package's test helpers.
-  const family = group.replace(/-\d+$/, ``)
   const packages = isDb
     ? [`@tanstack/db`]
     : [
@@ -434,6 +534,7 @@ if (command === `check`) {
   }
 } else {
   // Builds are complete: test suites need not wait for dependency suites.
-  // Four one-worker processes bound Vitest to the four-core CI runner.
-  await runEntries(packageJobs[group], 4)
+  // Four one-worker processes bound Vitest to the four-core CI runner. A
+  // browser receiver job runs one at a time: each entry drives a Chromium.
+  await runEntries(packageJobs[group], familySlots[family] ?? 4)
 }

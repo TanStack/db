@@ -1,0 +1,352 @@
+{
+  "collections": {
+    "slots": 4,
+    "overhead": 150,
+    "budget": 600,
+    "maxJobs": 8,
+    "entries": [
+      {
+        "name": "pkg(conformance, reference, other)",
+        "seconds": 371
+      },
+      {
+        "name": "pkg(conformance, reference, random)",
+        "seconds": 336
+      },
+      {
+        "name": "pkg(conformance, reference, fixed)",
+        "seconds": 358
+      },
+      {
+        "name": "pkg(conformance)",
+        "seconds": 331,
+        "typecheck": "conformance"
+      },
+      {
+        "name": "pkg(powersync, liveSource, random)",
+        "seconds": 300
+      },
+      {
+        "name": "pkg(powersync, liveSource, other)",
+        "seconds": 223
+      },
+      {
+        "name": "pkg(powersync, liveSource, fixed)",
+        "seconds": 307
+      },
+      {
+        "name": "pkg(powersync, startup, random)",
+        "seconds": 146
+      },
+      {
+        "name": "pkg(powersync, startup, fixed)",
+        "seconds": 104
+      },
+      {
+        "name": "pkg(powersync, startup, other)",
+        "seconds": 535
+      },
+      {
+        "name": "pkg(powersync, reload, other)",
+        "seconds": 312
+      },
+      {
+        "name": "pkg(powersync, reload, random)",
+        "seconds": 119
+      },
+      {
+        "name": "pkg(powersync, reload, fixed)",
+        "seconds": 92
+      },
+      {
+        "name": "pkg(powersync, baseline, other)",
+        "seconds": 164
+      },
+      {
+        "name": "pkg(powersync, baseline, fixed)",
+        "seconds": 81
+      },
+      {
+        "name": "pkg(powersync, baseline, random)",
+        "seconds": 82
+      },
+      {
+        "name": "pkg(powersync)",
+        "seconds": 200,
+        "typecheck": "powersync"
+      },
+      {
+        "name": "pkg(powersync, batchDecode)",
+        "seconds": 960,
+        "parts": {
+          "fixed": 375,
+          "random": 358,
+          "other": 227
+        }
+      },
+      {
+        "name": "pkg(powersync, batchDecodeMutations)",
+        "seconds": 342,
+        "parts": {
+          "fixed": 132,
+          "random": 130,
+          "other": 80
+        }
+      },
+      {
+        "name": "pkg(powersync, initialReceipt)",
+        "seconds": 543,
+        "parts": {
+          "fixed": 186,
+          "random": 181,
+          "other": 176
+        }
+      },
+      {
+        "name": "pkg(powersync, hookLifecycle)",
+        "seconds": 339
+      },
+      {
+        "name": "pkg(powersync, demandUnion)",
+        "seconds": 133
+      },
+      {
+        "name": "pkg(electric, liveSource, fixed)",
+        "seconds": 177
+      },
+      {
+        "name": "pkg(electric, liveSource, random)",
+        "seconds": 168
+      },
+      {
+        "name": "pkg(electric, liveSource, other)",
+        "seconds": 31
+      },
+      {
+        "name": "pkg(electric, crossAdapterReceipt)",
+        "seconds": 267
+      },
+      {
+        "name": "pkg(electric)",
+        "seconds": 260,
+        "typecheck": "electric"
+      },
+      {
+        "name": "pkg(convex, liveSource)",
+        "seconds": 258
+      },
+      {
+        "name": "pkg(convex)",
+        "seconds": 419,
+        "typecheck": "convex"
+      },
+      {
+        "name": "pkg(trailbase)",
+        "seconds": 355,
+        "typecheck": "trailbase"
+      },
+      {
+        "name": "pkg(rxdb, persistedInitialReceipt)",
+        "seconds": 238
+      },
+      {
+        "name": "pkg(rxdb)",
+        "seconds": 273,
+        "typecheck": "rxdb"
+      },
+      {
+        "name": "pkg(query)",
+        "seconds": 467,
+        "typecheck": "query"
+      },
+      {
+        "name": "pkg(query, refetchOrderedPrefix)",
+        "seconds": 192
+      },
+      {
+        "name": "pkg(e2e)",
+        "seconds": 1,
+        "typecheck": "e2e"
+      },
+      {
+        "name": "pkg(direct)",
+        "seconds": 421,
+        "typecheck": "direct"
+      },
+      {
+        "name": "pkg(direct, liveSource, other)",
+        "seconds": 65
+      },
+      {
+        "name": "pkg(direct, liveSource, fixed)",
+        "seconds": 26
+      },
+      {
+        "name": "pkg(direct, liveSource, random)",
+        "seconds": 25
+      }
+    ]
+  },
+  "adapter-browser": {
+    "slots": 1,
+    "overhead": 120,
+    "budget": 1800,
+    "maxJobs": 7,
+    "entries": [
+      {
+        "name": "receiver(e2e/native-powersync-batch-decode-oracle.browser.test.ts)",
+        "seconds": 1618,
+        "parts": {
+          "fixed": 632,
+          "random": 604,
+          "other": 382
+        }
+      },
+      {
+        "name": "receiver(e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts)",
+        "seconds": 577,
+        "parts": {
+          "fixed": 222,
+          "random": 220,
+          "other": 135
+        }
+      },
+      {
+        "name": "receiver(e2e/persisted-source-fifo-oracle.browser.test.ts)",
+        "seconds": 1257
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-persisted-subsets-oracle.browser.test.ts)",
+        "seconds": 963
+      },
+      {
+        "name": "receiver(e2e/native-powersync-hooks-oracle.browser.test.ts)",
+        "seconds": 744
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-cursor-persisted-demand-oracle.browser.test.ts)",
+        "seconds": 478
+      },
+      {
+        "name": "receiver(e2e/adapter-persisted-demand-oracle.browser.test.ts)",
+        "seconds": 382
+      },
+      {
+        "name": "receiver(e2e/query-persisted-direct-ownership-oracle.browser.test.ts)",
+        "seconds": 374
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-eager-source-oracle.browser.test.ts)",
+        "seconds": 338
+      },
+      {
+        "name": "receiver(tests/persisted-baseline-lifecycle-oracle.test.ts)",
+        "seconds": 317
+      },
+      {
+        "name": "receiver(e2e/native-powersync-union-oracle.browser.test.ts)",
+        "seconds": 265
+      },
+      {
+        "name": "receiver(tests/trailbase-hydration-oracle.test.ts)",
+        "seconds": 153
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-shared-client-oracle.browser.test.ts)",
+        "seconds": 137
+      },
+      {
+        "name": "receiver(tests/native-browser-context-oracle.test.ts)",
+        "seconds": 136
+      },
+      {
+        "name": "receiver(e2e/trailbase-mutation-events-oracle.browser.test.ts)",
+        "seconds": 133
+      },
+      {
+        "name": "receiver(e2e/native-powersync-initial-receipt-oracle.browser.test.ts)",
+        "seconds": 126
+      },
+      {
+        "name": "receiver(e2e/query-scope-omission-oracle.browser.test.ts)",
+        "seconds": 108
+      },
+      {
+        "name": "receiver(tests/trailbase-eager-live-source-oracle.test.ts)",
+        "seconds": 105
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-subsets-oracle.browser.test.ts)",
+        "seconds": 99
+      },
+      {
+        "name": "receiver(e2e/query-rejected-write-cutoff-oracle.browser.test.ts)",
+        "seconds": 91
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-decode-oracle.browser.test.ts)",
+        "seconds": 85
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-persisted-demand-oracle.browser.test.ts)",
+        "seconds": 76
+      },
+      {
+        "name": "receiver(e2e/adapter-persisted-demand-peer-oracle.browser.test.ts)",
+        "seconds": 62
+      },
+      {
+        "name": "receiver(e2e/resume-row-projection-oracle.browser.test.ts)",
+        "seconds": 48
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-eager-oracle.browser.test.ts)",
+        "seconds": 45
+      },
+      {
+        "name": "receiver(e2e/query-cross-adapter-oracle.browser.test.ts)",
+        "seconds": 42
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-persisted-receipt-oracle.browser.test.ts)",
+        "seconds": 36
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-request-boundary-oracle.browser.test.ts)",
+        "seconds": 35
+      },
+      {
+        "name": "receiver(e2e/adapter-persisted-demand-acceptance-oracle.browser.test.ts)",
+        "seconds": 26
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-startup-oracle.browser.test.ts)",
+        "seconds": 17
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-startup-ownership-oracle.browser.test.ts)",
+        "seconds": 16
+      },
+      {
+        "name": "receiver(tests/opfs-fixture-cleanup.test.ts)",
+        "seconds": 15
+      },
+      {
+        "name": "receiver(tests/query-rejected-write-cutoff-browser-fidelity.test.ts)",
+        "seconds": 8
+      },
+      {
+        "name": "receiver(tests/trailbase-browser-fidelity.test.ts)",
+        "seconds": 6
+      },
+      {
+        "name": "receiver(e2e/powersync-direct-mutation-oracle.browser.test.ts)",
+        "seconds": 2
+      },
+      {
+        "name": "receiver(e2e/query-immediate-cache-oracle.browser.test.ts)",
+        "seconds": 1
+      }
+    ]
+  }
+}
