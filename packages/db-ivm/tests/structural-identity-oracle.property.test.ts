@@ -20,6 +20,17 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
  *    never cancel.
  * 2. Values that share a defined identity are equal. Otherwise different
  *    contributions merge.
+ * 3. A flat row has a defined identity: a primitive, or an array, object,
+ *    Map, or Set whose members are primitives, Dates, RegExps with a numeric
+ *    `lastIndex`, or small binary values, with no enumerable symbol key.
+ *    groupBy's bypass of hashing is owed to such rows; an identity that
+ *    returns undefined for them is sound and hashes every contribution.
+ *    Work counting is a law (maintainer decision, 2026-11-30). Deeper or
+ *    symbol-keyed values are promised nothing: the identity may decline them.
+ *
+ * Every call completes (`completion`): a throw from `equalHashValues` or
+ * `structuralIdentity` is observed as its text and fails, so a design that
+ * throws fails a law and not only the harness.
  *
  * Model: values are built from generated specs, and two values are equal
  * exactly when their specs denote equal values after normalization: -0 as 0,
@@ -355,19 +366,60 @@ type AgreementPlan = {
   right: unknown
 }
 
+// Law 3's domain. An atom is a member that needs no nesting of its own; a
+// flat row is an atom or one container of atoms. A NaN `lastIndex` is outside
+// it: D2 compares that header with `===`, so no identity can stand for it.
+function atom(spec: Spec): boolean {
+  switch (spec.k) {
+    case `leaf`:
+    case `text`:
+    case `date`:
+    case `binary`:
+      return true
+    case `regexp`:
+      return !Number.isNaN(spec.lastIndex)
+    default:
+      return false
+  }
+}
+function flat(spec: Spec): boolean {
+  switch (spec.k) {
+    case `array`:
+      return (
+        spec.items.every((item) => item === null || atom(item)) &&
+        (spec.extra === undefined || atom(spec.extra))
+      )
+    case `object`:
+      return (
+        spec.symbol === undefined &&
+        spec.entries.every(([, value]) => atom(value))
+      )
+    case `map`:
+    case `set`:
+      return spec.values.every(atom)
+    default:
+      return atom(spec)
+  }
+}
+
+type Agreement = { equal: boolean; flat: [left: boolean, right: boolean] }
+
 // Normal forms decide value identity independently of production. The original
 // reference-equality exception also permits a value to agree with itself.
+// `flat` names the sides that law 3 promises an identity.
 function expectedAgreement({
   leftSpec,
   rightSpec,
   left,
   right,
-}: AgreementPlan): boolean {
+}: AgreementPlan): Agreement {
   const leftNormal = normal(leftSpec)
-  return (
-    left === right ||
-    (leftNormal !== undefined && leftNormal === normal(rightSpec))
-  )
+  return {
+    equal:
+      left === right ||
+      (leftNormal !== undefined && leftNormal === normal(rightSpec)),
+    flat: [flat(leftSpec), flat(rightSpec)],
+  }
 }
 
 // Read equality and both structural identities at the original comparison cut.
@@ -375,34 +427,64 @@ function driveAgreement(
   { left, right }: AgreementPlan,
   observe: (checkpoint: string, value: unknown) => void,
 ): void {
-  observe(`value identity`, {
-    equal: equalHashValues(left, right),
-    leftIdentity: structuralIdentity(left),
-    rightIdentity: structuralIdentity(right),
-  })
+  try {
+    observe(`value identity`, {
+      equal: equalHashValues(left, right),
+      leftIdentity: structuralIdentity(left),
+      rightIdentity: structuralIdentity(right),
+    })
+  } catch (error) {
+    observe(`value identity`, {
+      rejection:
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error),
+    })
+  }
 }
 
 function checkAgreement(
   _plan: AgreementPlan,
   trace: ReadonlyArray<Observation>,
-  expected: boolean,
+  expected: Agreement,
 ): Verdict {
   for (const { checkpoint, value } of trace) {
+    if (typeof value === `object` && value !== null && `rejection` in value) {
+      const mismatch = differs(checkpoint, `completion`, value.rejection, null)
+      if (mismatch) return mismatch
+      continue
+    }
     const { equal, leftIdentity, rightIdentity } = value as {
       equal: boolean
       leftIdentity: string | undefined
       rightIdentity: string | undefined
     }
     const mismatch =
-      differs(checkpoint, `model vs equalHashValues`, equal, expected) ??
-      (expected
+      differs(checkpoint, `model vs equalHashValues`, equal, expected.equal) ??
+      (expected.equal
         ? differs(checkpoint, `equal values`, leftIdentity, rightIdentity)
         : undefined) ??
       (leftIdentity !== undefined && leftIdentity === rightIdentity
         ? differs(
             checkpoint,
             `a shared identity: ${leftIdentity}`,
-            expected,
+            expected.equal,
+            true,
+          )
+        : undefined) ??
+      (expected.flat[0]
+        ? differs(
+            checkpoint,
+            `flat rows get an identity`,
+            leftIdentity !== undefined,
+            true,
+          )
+        : undefined) ??
+      (expected.flat[1]
+        ? differs(
+            checkpoint,
+            `flat rows get an identity`,
+            rightIdentity !== undefined,
             true,
           )
         : undefined)
@@ -623,8 +705,8 @@ describe(`structuralIdentity`, () => {
   oracleProperty({
     id: `structural-identity.equal-representations`,
     law: {
-      statement: `D2 equality agrees with the independent normal-form model, and structural identity preserves equality while every shared defined identity denotes equal values.`,
-      authority: `The existing structural-identity law documented above.`,
+      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a flat row has a defined identity.`,
+      authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the flat-row identity.`,
       limits: `The original equal-spec grammar and sixty-four representation decisions; no additional value domain or mutation cut is introduced.`,
     },
     // What this oracle owns: the gap report judges these entries, and their
@@ -662,8 +744,8 @@ describe(`structuralIdentity`, () => {
   oracleProperty({
     id: `structural-identity.independent-values`,
     law: {
-      statement: `D2 equality agrees with the independent normal-form model, and structural identity preserves equality while every shared defined identity denotes equal values.`,
-      authority: `The existing structural-identity law documented above.`,
+      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a flat row has a defined identity.`,
+      authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the flat-row identity.`,
       limits: `The original independent-spec grammar with plain representations; no additional value domain or mutation cut is introduced.`,
     },
     owns: [
@@ -690,12 +772,42 @@ describe(`structuralIdentity`, () => {
       return Promise.resolve()
     },
     check: checkAgreement,
+    calibrations: [
+      {
+        name: `rejects a call that throws`,
+        law: `completion`,
+        corrupt: (trace) =>
+          trace.map((entry) => ({
+            ...entry,
+            value: {
+              rejection: `TypeError: Cannot convert undefined or null to object`,
+            },
+          })),
+      },
+      {
+        name: `rejects an undefined identity for a flat row`,
+        law: `flat rows get an identity`,
+        // Both flat sides lose their identity, so an equal pair still agrees
+        // under law 1 and only law 3 can reject the corruption.
+        corrupt: (trace, plan) =>
+          flat(plan.leftSpec)
+            ? trace.map((entry) => ({
+                ...entry,
+                value: {
+                  ...(entry.value as Record<string, unknown>),
+                  leftIdentity: undefined,
+                  ...(flat(plan.rightSpec) ? { rightIdentity: undefined } : {}),
+                },
+              }))
+            : undefined,
+      },
+    ],
   })
   oracleProperty({
     id: `structural-identity.representation-fixed`,
     law: {
-      statement: `D2 equality agrees with the independent normal-form model, and structural identity preserves equality while every shared defined identity denotes equal values.`,
-      authority: `The existing structural-identity law documented above.`,
+      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a flat row has a defined identity.`,
+      authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the flat-row identity.`,
       limits: `Named array-subclass, class-instance, and null-prototype representations of two specs; no additional value domain or mutation cut is introduced.`,
     },
     owns: [
@@ -723,8 +835,8 @@ describe(`structuralIdentity`, () => {
   oracleProperty({
     id: `structural-identity.independent-values-fixed`,
     law: {
-      statement: `D2 equality agrees with the independent normal-form model, and structural identity preserves equality while every shared defined identity denotes equal values.`,
-      authority: `The existing structural-identity law documented above.`,
+      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a flat row has a defined identity.`,
+      authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the flat-row identity.`,
       limits: `Named counterexamples with plain representations that the independent-spec arbitrary cannot take back; each replays through the same resolve, driver, model, and check.`,
     },
     owns: [

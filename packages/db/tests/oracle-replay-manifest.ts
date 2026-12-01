@@ -1724,7 +1724,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/hash-identity-oracle.property.test.ts`,
     `ivm`,
-    `hash-identity hash-identity-cycles`,
+    `hash-identity hash-identity-cycles hash-identity-shared hash-caps hash-dense-array-sorts`,
   ],
   [
     `db-ivm/tests/multiset-consolidate-oracle.property.test.ts`,
@@ -2396,6 +2396,9 @@ const replayTestNames = new Map([
   ],
   [`ivm.hash-identity`, `ivm\\.hash-identity > random seed`],
   [`ivm.hash-identity-cycles`, `ivm\\.hash-identity-cycles > random seed`],
+  [`ivm.hash-identity-shared`, `ivm\\.hash-identity-shared > random seed`],
+  [`ivm.hash-caps`, `ivm\\.hash-caps > random seed`],
+  [`ivm.hash-dense-array-sorts`, `ivm\\.hash-dense-array-sorts > random seed`],
   [`ivm.hash-value`, `ivm\\.hash-value > random seed`],
   [`ivm.incrementalization-law`, `ivm\\.incrementalization-law > random seed`],
   [`ivm.topk-support-window`, `ivm\\.topk-support-window > random seed`],

@@ -9,8 +9,10 @@ import type { Temporal } from 'temporal-polyfill'
 // Value specs. A spec is plain data, so the model never reads production
 // objects. Kinds name contract rules, not production's marker/header/body
 // split. `ref` is production's reference leaf. Two kinds exist only in this
-// model: `twice` is one child that the driver shares or copies, and `back` is
-// a back edge to an ancestor container.
+// model: `twice` is one child that the driver shares or copies, `shared` is a
+// child realized once per value and referenced from every `shared` node with
+// its id (constructed histories only; the random grammar never draws it), and
+// `back` is a back edge to an ancestor container.
 
 export type Spec =
   | { k: `num`; v: number }
@@ -27,6 +29,7 @@ export type Spec =
   | { k: `regex`; source: string; flags: string; lastIndex: number; p?: Spec }
   | { k: `array`; items: Array<Spec | null>; p?: Spec }
   | { k: `twice`; child: Spec }
+  | { k: `shared`; id: number; child: Spec }
   | { k: `map`; entries: Array<[Spec, Spec]> }
   | { k: `set`; items: Array<Spec> }
   | { k: `obj`; entries: Array<[string, Spec]>; syms: Array<[number, Spec]> }
@@ -137,6 +140,9 @@ export function canon(spec: Spec): unknown {
     case `twice`:
       // A shared child and a copied child have the same identity.
       return [`array`, 2, [0, 1].map((index) => [index, inner(spec.child)]), []]
+    case `shared`:
+      // Sharing is invisible to identity.
+      return inner(spec.child)
     case `map`:
       return [
         `map`,
@@ -235,8 +241,10 @@ const specArb = fc.letrec<{ spec: Spec }>((tie) => ({
         fc.tuple(fc.constantFrom(...OBJECT_KEYS), tie(`spec`)),
         { maxLength: 3, selector: ([key]) => key },
       ),
+      // Two symbol keys reach the hash's symbol-order sort; the realization
+      // inserts them in either order.
       syms: fc.uniqueArray(fc.tuple(fc.nat(1), tie(`spec`)), {
-        maxLength: 1,
+        maxLength: 2,
         selector: ([id]) => id,
       }),
     }),
@@ -266,7 +274,7 @@ export function nodes(
         items: spec.items.map((old, i) => (i === index ? next : old)),
       })),
     )
-  else if (spec.k === `twice`)
+  else if (spec.k === `twice` || spec.k === `shared`)
     child(spec.child, (next) => ({ ...spec, child: next }))
   else if (spec.k === `map`)
     spec.entries.forEach(([key, value], index) => {
@@ -378,6 +386,11 @@ function nearMiss(spec: Spec, choice: number): [Mutation, Spec] {
                   syms: [],
                 },
               ]
+    case `shared`: {
+      // The change reaches every reference of the shared child.
+      const [mutation, child] = nearMiss(spec.child, choice)
+      return [mutation, { ...spec, child }]
+    }
     case `twice`:
       // A shared child on one side against two different copies on the other
       // tests that equality's revisit check keys on both objects.

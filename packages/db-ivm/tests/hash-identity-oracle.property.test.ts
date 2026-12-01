@@ -1,5 +1,5 @@
 import { Temporal } from 'temporal-polyfill'
-import { describe, expect } from 'vitest'
+import { describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import {
   equalHashValues,
@@ -23,7 +23,7 @@ import {
   primitiveArb,
 } from './hash-identity-grammar-oracle.js'
 import type { Pair, RefKind, Spec } from './hash-identity-grammar-oracle.js'
-import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
+import type { ConstructedHistory, Observation, Verdict  } from '../../db/tests/oracle-property.js'
 
 /**
  * # Which values share D2 value identity?
@@ -63,6 +63,41 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
  * - Type identity does not depend on random hash values. Every law above also
  *   runs in a second copy of the module whose initialization draws are all
  *   equal, so every type marker has the same hash number.
+ * - Every call completes (`completion`): `equalHashValues` and `hash` return
+ *   for every generated acyclic pair. A throw is observed as the error's text
+ *   under `completion`, so a design that throws fails a law and not only the
+ *   test harness. The cyclic grammar keeps its own promised rejection.
+ * - Digests apart (`digests apart`, native module): two values of different
+ *   identities have different 32-bit digests. Collision freedom is not
+ *   promised in general, and a chance collision has odds of one in 2^32 per
+ *   unequal pair; the law is the work law behind it: distinct rows must not
+ *   share a hashed bucket because the hash ignored one of their parts (work
+ *   counting is a law, maintainer decision 2026-11-30). The fixed campaign is
+ *   deterministic, so a collision there is a finding, not noise.
+ * - Hash caps (`hash caps`, `ivm.hash-caps`): a value at the structural depth
+ *   cap or the structural work cap hashes; one step past either is rejected
+ *   with a RangeError that names the cap (hash.ts constants, 768 and
+ *   1,000,000; implementation parameters of the hashing module).
+ * - Dense arrays sort no keys (`dense arrays sort no keys`,
+ *   `ivm.hash-dense-array-sorts`): hashing an array whose keys are its indices
+ *   lists them in index order without a sort. Sorting is native, so the site
+ *   count of `work bound` does not see it; this instrument counts
+ *   `Array.prototype.sort` calls on two or more keys while `hash` runs.
+ * - Work bound (`work: { ratio: 1.01 }`, law `work bound`): the shipped code
+ *   ends a comparison at a reference leaf, a type mismatch, or an array length
+ *   mismatch before it reads elements, and hashes a plain array or object
+ *   without kind tests. A design that drops one of those shortcuts evaluates
+ *   more sites than the shipped code on some test and fails. Work counting
+ *   is a law of the hashing module (maintainer decision, 2026-11-30).
+ *
+ * Grammar notes: an object carries up to two enumerable symbol keys, which the
+ * realization seed inserts in either order, so the hash's symbol-key order
+ * must come from symbol identity and not from insertion. `ivm.hash-identity-shared`
+ * (`shared-subtree-revisited`) compares a shared subtree, referenced
+ * twice from a shared parent, with two distinct parents that reference two
+ * other shared copies of it, so equality meets the same pair of objects again
+ * under a new parent and the memo of compared pairs decides how much work the
+ * comparison does; a memo that forgets a pair fails the work bound.
  *
  * Authority: the method comments in `src/hashing/hash.ts`, and the behavior at
  * `8283f2e8`, which this file fixes before the hash dispatch refactor.
@@ -70,7 +105,13 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
  * Limits:
  * - Arrays from another realm (`node:vm`) are outside the grammar. An ordinary
  *   test in hash-identity.test.ts keeps equality's length check for them.
- * - Work and depth caps belong to `hash-work.test.ts`.
+ * - `ivm.hash-caps` holds the two caps at their boundary; `hash-work.test.ts`
+ *   keeps the ordinary examples. The work bound compares site counts with
+ *   the shipped code's, not with a cap.
+ * - A design that drops the pair memo or the frame pop of `compareHashValues`
+ *   loops forever on a cyclic pair; no law observes a loop that never
+ *   returns. Those mutants can only time out (allowance pending, see the
+ *   coverage map).
  * - Map and Set order sensitivity and ignored Map/Set properties are current
  *   behavior. No contract promises them.
  * - Getters and proxies are outside the grammar.
@@ -122,6 +163,7 @@ function realize(spec: Spec, seed: number): unknown {
     return (state >>> 0) % 2 === 1
   }
   const ancestors: Array<object> = []
+  const shared = new Map<number, unknown>()
 
   function build(node: Spec): unknown {
     switch (node.k) {
@@ -170,6 +212,10 @@ function realize(spec: Spec, seed: number): unknown {
         const first = build(node.child)
         return [first, coin() ? first : build(node.child)]
       }
+      case `shared`: {
+        if (!shared.has(node.id)) shared.set(node.id, build(node.child))
+        return shared.get(node.id)
+      }
       case `map`: {
         const value = new Map<unknown, unknown>()
         return container(value, () => {
@@ -192,8 +238,9 @@ function realize(spec: Spec, seed: number): unknown {
         return container(value, () => {
           const entries = coin() ? [...node.entries].reverse() : node.entries
           for (const [key, child] of entries) value[key] = build(child)
-          for (const [id, child] of node.syms)
-            value[SYMBOLS[id]!] = build(child)
+          // Either insertion order: the hash must sort symbol keys by identity.
+          const syms = coin() ? [...node.syms].reverse() : node.syms
+          for (const [id, child] of syms) value[SYMBOLS[id]!] = build(child)
           // A hidden property is invisible to identity whatever its name. The
           // name `undefined` is the one a comparison that reads one key past
           // the end of a key list would look up, so it is in the grammar.
@@ -295,6 +342,56 @@ const MODULES: ReadonlyArray<Module> = [
 type PairPlan = { pair: Pair; seeds: [number, number] }
 type Observe = (checkpoint: string, value: unknown) => void
 
+// The `shared-subtree-revisited` history of `ivm.hash-identity-shared`. S is
+// one row of generated fields; Y holds S twice and is held twice on the left,
+// so the left visits S under one parent. The right holds two distinct arrays
+// that both reference S1 and S2. Equality meets (S, S1) and (S, S2) under the
+// first right array and again under the second, where only the memo of
+// compared pairs saves expanding S again.
+const KEYS = [`a`, `b`, `c`, `d`]
+function sharedPair(fields: ReadonlyArray<Spec>): Pair {
+  const row: Spec = {
+    k: `obj`,
+    entries: fields.map((field, index) => [KEYS[index]!, field]),
+    syms: [],
+  }
+  const copy = (id: number): Spec => ({ k: `shared`, id, child: row })
+  const twiceShared: Spec = {
+    k: `shared`,
+    id: 0,
+    child: { k: `array`, items: [copy(1), copy(1)] },
+  }
+  return {
+    left: { k: `array`, items: [twiceShared, twiceShared] },
+    right: {
+      k: `array`,
+      items: [
+        { k: `array`, items: [copy(2), copy(3)] },
+        { k: `array`, items: [copy(2), copy(3)] },
+      ],
+    },
+    mutation: `none`,
+  }
+}
+type SharedHistory = [
+  fields: Array<{ k: `str`; v: string }>,
+  left: number,
+  right: number,
+]
+const sharedConstructed: ReadonlyArray<ConstructedHistory<SharedHistory>> = [
+  {
+    name: `a three-string row shared under two parents`,
+    enters: [`shared-subtree-revisited`],
+    build: ([, left, right]) => [
+      [`alpha`, `beta`, `gamma`].map((v) => ({ k: `str` as const, v })),
+      left,
+      right,
+    ],
+  },
+]
+const hasShared = (spec: Spec): boolean =>
+  nodes(spec).some(([node]) => node.k === `shared`)
+
 function expectedPair({ pair }: PairPlan): boolean {
   return identity(pair.left) === identity(pair.right)
 }
@@ -307,21 +404,40 @@ function drivePair(
   const expected = identity(pair.left) === identity(pair.right)
   const left = realize(pair.left, seeds[0])
   const right = realize(pair.right, seeds[1])
+  if (hasShared(pair.left) || hasShared(pair.right))
+    observe(`reach`, `shared-subtree-revisited`)
   for (const module of modules) {
     const context = `${module.name}, ${pair.mutation}: ${identity(pair.left)} vs ${identity(pair.right)}`
-    observe(`equality, ${context}`, {
-      kind: `equality`,
-      actual: module.equalHashValues(left, right),
-    })
-    observe(`symmetry, ${context}`, {
-      kind: `equality`,
-      actual: module.equalHashValues(right, left),
-    })
-    if (expected)
-      observe(`hash, ${context}`, {
-        kind: `hash consequence`,
-        actual: Object.is(module.hash(left), module.hash(right)),
+    // A throw from any call is the `completion` observation of this module;
+    // its remaining cuts are not read.
+    try {
+      observe(`equality, ${context}`, {
+        kind: `equality`,
+        actual: module.equalHashValues(left, right),
       })
+      observe(`symmetry, ${context}`, {
+        kind: `equality`,
+        actual: module.equalHashValues(right, left),
+      })
+      if (expected)
+        observe(`hash, ${context}`, {
+          kind: `hash consequence`,
+          actual: Object.is(module.hash(left), module.hash(right)),
+        })
+      else if (module.name === `native`)
+        observe(`digests apart, ${context}`, {
+          kind: `digests apart`,
+          actual: !Object.is(module.hash(left), module.hash(right)),
+        })
+    } catch (error) {
+      observe(`completion, ${context}`, {
+        kind: `completion`,
+        actual:
+          error instanceof Error
+            ? `${error.name}: ${error.message}`
+            : String(error),
+      })
+    }
   }
 }
 
@@ -331,6 +447,7 @@ function checkPair(
   expected: boolean,
 ): Verdict {
   for (const { checkpoint, value } of trace) {
+    if (checkpoint === `reach`) continue
     const actual = value as { kind: string; actual: unknown }
     const mismatch = differs(
       checkpoint,
@@ -412,9 +529,9 @@ describe(`hash identity oracle`, () => {
   oracleProperty({
     id: `ivm.hash-identity`,
     law: {
-      statement: `D2 equality is symmetric and agrees with independent value identity; equal identities have equal hashes under native and colliding-marker modules.`,
-      authority: `The existing nine value-identity rules documented above.`,
-      limits: `The original bounded recursive value-spec grammar, mutations and realization seeds; collision freedom is not promised.`,
+      statement: `D2 equality is symmetric and agrees with independent value identity; equal identities have equal hashes under native and colliding-marker modules. Every call completes, and no test evaluates more sites than the shipped code's work bound allows.`,
+      authority: `The existing nine value-identity rules documented above; work counting as a law (maintainer decision, 2026-11-30).`,
+      limits: `The original bounded recursive value-spec grammar, mutations and realization seeds; collision freedom is not promised. The work bound judges only under the gap report.`,
     },
     owns: [
       `src/hashing/hash.ts#hash`,
@@ -426,6 +543,8 @@ describe(`hash identity oracle`, () => {
       runs: 300,
       fixedSeeds: [2026930],
     },
+    // The work bound explained above.
+    work: { ratio: 1.01 },
     resolve: ([pair, left, right]) => ({
       pair,
       seeds: [left, right] as [number, number],
@@ -433,6 +552,22 @@ describe(`hash identity oracle`, () => {
     model: expectedPair,
     driver: drivePair,
     check: checkPair,
+    calibrations: [
+      {
+        name: `rejects a call that throws`,
+        law: `completion`,
+        corrupt: (trace) => [
+          ...trace,
+          {
+            checkpoint: `completion, native, none: calibration`,
+            value: {
+              kind: `completion`,
+              actual: `TypeError: undefined is not iterable`,
+            },
+          },
+        ],
+      },
+    ],
   })
   oracleProperty({
     id: `ivm.hash-identity-cycles`,
@@ -451,9 +586,195 @@ describe(`hash identity oracle`, () => {
     driver: driveCyclicPair,
     check: checkCyclicPair,
   })
+  oracleProperty({
+    id: `ivm.hash-identity-shared`,
+    law: {
+      statement: `A pair of equal DAG values whose shared row is met again under a second parent compares equal, hashes equal, completes, and does no more work than the shipped memo of compared pairs allows.`,
+      authority: `The value-identity rules documented above; work counting as a law (maintainer decision, 2026-11-30).`,
+      limits: `One DAG shape (sharedPair) over a row of one to four generated string fields; sharing across other container kinds is not generated.`,
+    },
+    owns: [
+      `src/hashing/hash.ts#hash`,
+      `src/hashing/hash.ts#equalHashValues`,
+      `src/hashing/hash.ts#registerOpaqueHash`,
+    ],
+    histories: {
+      // String fields built with fc.record, so a constructed history can be
+      // taken back and shrunk.
+      arbitrary: fc.tuple(
+        fc.array(
+          fc.record({
+            k: fc.constant(`str` as const),
+            v: fc.string({ maxLength: 6 }),
+          }),
+          { minLength: 1, maxLength: 4 },
+        ),
+        fc.nat(),
+        fc.nat(),
+      ),
+      runs: 300,
+      fixedSeeds: [2026930],
+      states: [`shared-subtree-revisited`],
+      constructed: sharedConstructed,
+    },
+    // The work bound explained above; the memo mutants are its target.
+    work: { ratio: 1.01 },
+    resolve: ([fields, left, right]) => ({
+      pair: sharedPair(fields),
+      seeds: [left, right] as [number, number],
+    }),
+    model: expectedPair,
+    driver: drivePair,
+    check: checkPair,
+  })
+
+  // The caps of structural hashing, at their boundary. Each nested array is
+  // one structural level, the root the first, so 768 levels hash and 769
+  // throw. The root array's length header and each element count one unit
+  // of work, so 999,999 elements hash and 1,000,000 throw.
+  type CapHistory = { cap: `depth` | `work`; past: boolean }
+  const capHistories: Array<CapHistory> = [
+    { cap: `depth`, past: false },
+    { cap: `depth`, past: true },
+    { cap: `work`, past: false },
+    { cap: `work`, past: true },
+  ]
+  function capValue({ cap, past }: CapHistory): unknown {
+    if (cap === `depth`) {
+      let value: unknown = 0
+      for (let level = 0; level < 768 + (past ? 1 : 0); level++) value = [value]
+      return value
+    }
+    return Array.from({ length: 999_999 + (past ? 1 : 0) }, (_, i) => i)
+  }
+  const expectedCap = ({ cap, past }: CapHistory): string | null =>
+    past
+      ? `RangeError: Value is too complex to hash safely: structural ${cap}`
+      : null
+  function driveCap(history: CapHistory, observe: Observe): void {
+    let rejection: string | null = null
+    try {
+      hash(capValue(history))
+    } catch (error) {
+      rejection =
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error)
+    }
+    observe(`hash at the ${history.cap} cap`, rejection)
+  }
+  function checkCap(
+    _history: CapHistory,
+    trace: ReadonlyArray<Observation>,
+    expected: string | null,
+  ): Verdict {
+    for (const { checkpoint, value } of trace) {
+      const mismatch = differs(checkpoint, `hash caps`, value, expected)
+      if (mismatch) return mismatch
+    }
+    return pass
+  }
+  oracleProperty({
+    id: `ivm.hash-caps`,
+    law: {
+      statement: `A value at the structural depth cap or the structural work cap hashes; one step past either is rejected with a RangeError that names the cap.`,
+      authority: `hash.ts MAX_STRUCTURAL_HASH_DEPTH (768) and MAX_STRUCTURAL_HASH_WORK (1,000,000), implementation parameters of the hashing module; hash-work.test.ts keeps the ordinary examples.`,
+      limits: `Nested arrays for depth and a flat array of numbers for work; other shapes reach the caps through the same counters.`,
+    },
+    owns: [`src/hashing/hash.ts#hash`],
+    histories: capHistories,
+    label: ({ cap, past }) => `${cap} cap${past ? `, one past` : ``}`,
+    model: expectedCap,
+    driver: driveCap,
+    check: checkCap,
+    calibrations: [
+      {
+        name: `rejects a cap that does not reject`,
+        law: `hash caps`,
+        corrupt: (trace, plan) =>
+          plan.past
+            ? trace.map((entry) => ({ ...entry, value: null }))
+            : undefined,
+      },
+    ],
+  })
+
+  // Hashing a dense array lists its indices in one order without a sort. The
+  // instrument counts `Array.prototype.sort` calls on two or more elements
+  // while `hash` runs; the empty symbol-key list sorts with no elements.
+  type DenseField = { k: `num`; v: number } | { k: `str`; v: string }
+  const denseArb = fc.array(
+    fc.oneof(
+      fc.record({
+        k: fc.constant(`num` as const),
+        v: fc.integer({ min: -3, max: 3 }),
+      }),
+      fc.record({
+        k: fc.constant(`str` as const),
+        v: fc.string({ maxLength: 3 }),
+      }),
+    ),
+    { minLength: 2, maxLength: 8 },
+  )
+  function driveDense(fields: Array<DenseField>, observe: Observe): void {
+    const value = fields.map((field) => field.v)
+    const realSort = Array.prototype.sort
+    let sorts = 0
+    const spy = vi.spyOn(Array.prototype, `sort`).mockImplementation(function (
+      this: Array<unknown>,
+      compare,
+    ) {
+      if (this.length >= 2) sorts++
+      return realSort.call(this, compare)
+    })
+    try {
+      hash(value)
+    } finally {
+      spy.mockRestore()
+    }
+    observe(`sorts while hashing a dense array`, sorts)
+  }
+  oracleProperty({
+    id: `ivm.hash-dense-array-sorts`,
+    law: {
+      statement: `Hashing an array whose keys are its indices sorts no key list.`,
+      authority: `The dense-array shortcut of hashObject in hash.ts; work counting is a law (maintainer decision, 2026-11-30).`,
+      limits: `Flat arrays of two to eight numbers and short strings; nested dense arrays and arrays with extra properties are outside this history.`,
+    },
+    owns: [`src/hashing/hash.ts#hash`],
+    histories: { arbitrary: denseArb, runs: 100, fixedSeeds: [2026931] },
+    model: () => 0,
+    driver: driveDense,
+    check: (_fields, trace, expected) => {
+      for (const { checkpoint, value } of trace) {
+        const mismatch = differs(
+          checkpoint,
+          `dense arrays sort no keys`,
+          value,
+          expected,
+        )
+        if (mismatch) return mismatch
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects a sort of a dense array's keys`,
+        law: `dense arrays sort no keys`,
+        corrupt: (trace) => trace.map((entry) => ({ ...entry, value: 1 })),
+      },
+    ],
+  })
 
   // Fixed witnesses for rules that a wrong design would plausibly break.
   const fixedWitnesses: Array<[string, Spec, Spec]> = [
+    // 128 bytes is the longest binary value hashed by content (rule 4); the
+    // model compares every `bin` by its bytes.
+    [
+      `a 128-byte binary value compares by its bytes`,
+      { k: `bin`, bytes: Array.from({ length: 128 }, (_, i) => i) },
+      { k: `bin`, bytes: Array.from({ length: 128 }, (_, i) => i) },
+    ],
     [
       `a hole differs from undefined`,
       { k: `array`, items: [null, num(1)] },
@@ -655,9 +976,9 @@ describe(`hash identity oracle`, () => {
   oracleProperty({
     id: `ivm.hash-identity-fixed`,
     law: {
-      statement: `D2 equality is symmetric and agrees with independent value identity; equal identities have equal hashes under native and colliding-marker modules.`,
-      authority: `The existing nine value-identity rules documented above.`,
-      limits: `Named witnesses for rules that a wrong design would plausibly break, which the chained pair grammar cannot take back; each is replayed under its former realization seeds through the same driver, model, and check.`,
+      statement: `D2 equality is symmetric and agrees with independent value identity; equal identities have equal hashes under native and colliding-marker modules. Every call completes, and no test evaluates more sites than the shipped code's work bound allows.`,
+      authority: `The existing nine value-identity rules documented above; work counting as a law (maintainer decision, 2026-11-30).`,
+      limits: `Named witnesses for rules that a wrong design would plausibly break, which the chained pair grammar cannot take back; each is replayed under its former realization seeds through the same driver, model, and check. The work bound judges only under the gap report.`,
     },
     owns: [
       `src/hashing/hash.ts#hash`,
@@ -665,6 +986,8 @@ describe(`hash identity oracle`, () => {
       `src/hashing/hash.ts#registerOpaqueHash`,
     ],
     histories: fixedPairHistories,
+    // The work bound explained above; the length-mismatch witness measures it.
+    work: { ratio: 1.01 },
     label: ({ name, seeds }) => `${name} (seeds ${seeds[0]}, ${seeds[1]})`,
     model: expectedPair,
     driver: drivePair,

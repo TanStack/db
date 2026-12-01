@@ -38,7 +38,18 @@
  * key multiplicity. It does not call the Index, `hash`, or the prefix helper.
  * An `untracked` Index (`trackPresence: false`, as a reduce index is) keeps
  * its values under the structural identity and answers `get` and `has`; the
- * model expects every presence read of it to throw.
+ * model expects every presence read of it to throw. A `default` Index
+ * (`new Index()`, as `join` builds its indexes) has the structural identity
+ * and tracks presence: the constructor's defaults are part of the contract.
+ *
+ * Acceptance law (`ivm.index-refinement`, `ivm.index-bucket-promotion`, and
+ * their fixed replays): a legal addition, and the `get`, `has`, and presence
+ * reads after it, complete. A throw from any of them, or a `get` result that
+ * is not an array of entries, ends the mode at a `rejection` checkpoint that
+ * holds the error's text; the model expects no such checkpoint. Without this
+ * cut a design that throws fails the test by its exception, which proves
+ * nothing about a law; with it the failure is a verdict under
+ * `legal operations complete`.
  *
  * History grammar: `ivm.index-refinement` keeps the original twelve-addition
  * two-key grammar. `ivm.index-bucket-promotion` adds up to twenty-four signed
@@ -120,9 +131,12 @@
  * multiset contract already promises. A non-throwing append adds the whole
  * delta. A throwing append changes no entry outside the delta, leaves each delta
  * entry at its prior or fully applied multiplicity, and leaves `has` and
- * presence equal to the entries it holds. Which delta entries stay applied is a
- * proposed law that this file does not decide. The `measured` states count the
- * outcomes that the current code produces.
+ * presence equal to the entries it holds. Which delta entries stay applied is
+ * internal: the throw leaves the join step and `graph.run()`, core crashes the
+ * live query (`crashQuery` in collection-config-builder.ts), and a crashed
+ * query never runs its graph again, so no public read sees the Index after a
+ * throwing `append`. The `measured` states count the outcomes that the current
+ * code produces without judging them.
  *
  * Production driver: a fresh `Index` receives each addition through
  * `addValue`, `ivm.index-update-work` also exercises `append`, and
@@ -192,7 +206,10 @@ function scalarIdentity(value: Prefix): string {
 
 // `untracked` is an Index built with `trackPresence: false`, as a reduce index
 // is. Its values use the structural identity, and every presence read throws.
-type Mode = `structural` | `prefixIdentity` | `untracked`
+// `default` is `new Index()` with no options, as `join` builds its indexes:
+// the constructor's defaults, structural identity with presence tracked, are
+// part of the contract.
+type Mode = `structural` | `prefixIdentity` | `untracked` | `default`
 
 function identity(value: Value, mode: Mode = `structural`): string {
   if (!Array.isArray(value)) return scalarIdentity(value)
@@ -484,61 +501,14 @@ function driveIndex(
 
   function driveIndexModes() {
     for (const mode of modes) {
-      mapAllocations = 0
-      counting = true
-      const index = new Index<string, Value>({
-        prefixIdentity: mode === `prefixIdentity`,
-        trackPresence: mode !== `untracked`,
-      })
-      counting = false
-      const mixedReach = new RealMap<string, MixedPrefixReach>()
-      for (const [step, addition] of additions.entries()) {
-        counting = true
-        index.addValue(addition.key, [addition.value, addition.multiplicity])
+      // The acceptance law's cut: a throw ends this mode at its rejection
+      // checkpoint, and the other modes still run.
+      try {
+        driveMode(mode)
+      } catch (error) {
         counting = false
-        for (const key of [`k1`, `k2`]) {
-          const rawEntries = index.get(key)
-          // Observation data is built from the real Map: the counting
-          // replacement is for the Index alone.
-          const values = new RealMap<string, number>()
-          const duplicates: Array<string> = []
-          let zeroEntries = 0
-          for (const [value, multiplicity] of rawEntries) {
-            if (multiplicity === 0) zeroEntries++
-            const id = identity(value, mode)
-            if (values.has(id)) duplicates.push(id)
-            values.set(id, (values.get(id) ?? 0) + multiplicity)
-          }
-          if (trackReach && mode === `structural`) {
-            const reach = mixedReach.get(key) ?? {
-              promoted: new Set<string>(),
-              wasMixed: false,
-              drained: false,
-            }
-            mixedReach.set(key, reach)
-            for (const event of trackMixedPrefixes(reach, rawEntries))
-              sawMixed.add(event)
-            const perPrefix = new RealMap<string, number>()
-            for (const [entryValue] of rawEntries) {
-              const bucket = Array.isArray(entryValue)
-                ? scalarIdentity(entryValue[0])
-                : `unprefixed`
-              const count = (perPrefix.get(bucket) ?? 0) + 1
-              perPrefix.set(bucket, count)
-              if (count === 2) sawSmallBucket = true
-              if (count > 2) sawPromotedBucket = true
-            }
-          }
-          observe(`${mode}: after addition ${step} for ${key}`, {
-            values,
-            duplicates,
-            zeroEntries,
-            has: index.has(key),
-            presence: presenceCut(index, key),
-          } satisfies IndexSnapshot)
-        }
+        observe(`${mode}: rejection`, rejectionText(error))
       }
-      observe(`${mode}: map allocations`, mapAllocations)
     }
     if (trackReach) {
       if (sawSmallBucket) observe(`reach`, `small-bucket`)
@@ -546,6 +516,74 @@ function driveIndex(
       for (const state of sawMixed) observe(`reach`, state)
     }
   }
+
+  function driveMode(mode: Mode) {
+    mapAllocations = 0
+    counting = true
+    const index =
+      mode === `default`
+        ? new Index<string, Value>()
+        : new Index<string, Value>({
+            prefixIdentity: mode === `prefixIdentity`,
+            trackPresence: mode !== `untracked`,
+          })
+    counting = false
+    const mixedReach = new RealMap<string, MixedPrefixReach>()
+    for (const [step, addition] of additions.entries()) {
+      counting = true
+      index.addValue(addition.key, [addition.value, addition.multiplicity])
+      counting = false
+      for (const key of [`k1`, `k2`]) {
+        const rawEntries = index.get(key)
+        // Observation data is built from the real Map: the counting
+        // replacement is for the Index alone.
+        const values = new RealMap<string, number>()
+        const duplicates: Array<string> = []
+        let zeroEntries = 0
+        for (const [value, multiplicity] of rawEntries) {
+          if (multiplicity === 0) zeroEntries++
+          const id = identity(value, mode)
+          if (values.has(id)) duplicates.push(id)
+          values.set(id, (values.get(id) ?? 0) + multiplicity)
+        }
+        if (trackReach && mode === `structural`) {
+          const reach = mixedReach.get(key) ?? {
+            promoted: new Set<string>(),
+            wasMixed: false,
+            drained: false,
+          }
+          mixedReach.set(key, reach)
+          for (const event of trackMixedPrefixes(reach, rawEntries))
+            sawMixed.add(event)
+          const perPrefix = new RealMap<string, number>()
+          for (const [entryValue] of rawEntries) {
+            const bucket = Array.isArray(entryValue)
+              ? scalarIdentity(entryValue[0])
+              : `unprefixed`
+            const count = (perPrefix.get(bucket) ?? 0) + 1
+            perPrefix.set(bucket, count)
+            if (count === 2) sawSmallBucket = true
+            if (count > 2) sawPromotedBucket = true
+          }
+        }
+        observe(`${mode}: after addition ${step} for ${key}`, {
+          values,
+          duplicates,
+          zeroEntries,
+          has: index.has(key),
+          presence: presenceCut(index, key),
+        } satisfies IndexSnapshot)
+      }
+    }
+    observe(`${mode}: map allocations`, mapAllocations)
+  }
+}
+
+// The text of a production throw, as the acceptance law's observation.
+function rejectionText(error: unknown): string {
+  return error instanceof Error
+    ? `${error.name}: ${error.message}`
+    : String(error)
 }
 
 function checkIndex(
@@ -554,6 +592,16 @@ function checkIndex(
 ): Verdict {
   for (const { checkpoint, value } of trace) {
     if (checkpoint === `reach`) continue
+    if (checkpoint.endsWith(`: rejection`)) {
+      const mismatch = differs(
+        checkpoint,
+        `legal operations complete`,
+        value,
+        null,
+      )
+      if (mismatch) return mismatch
+      continue
+    }
     const model = expected.get(checkpoint)!
     if (`mapAllocations` in model) {
       const mismatch = differs(
@@ -1738,6 +1786,9 @@ type CollisionExpected = {
   reduceEntries: Array<[string, number]>
   joinEntries: Array<[string, number]>
   hashCalls: Array<number>
+  // `join` refuses a stream of another graph (join.ts), before it connects
+  // either side.
+  crossGraphJoinRejected: boolean
 }
 
 type CollisionObserved = CollisionExpected
@@ -1796,13 +1847,27 @@ function expectedCollision(history: CollisionHistory): CollisionExpected {
     reduceEntries: indexEntries.length > 0 ? [[summary.join(`,`), 1]] : [],
     joinEntries: indexEntries,
     hashCalls,
+    crossGraphJoinRejected: true,
   }
 }
 
+// A production throw anywhere in the colliding history is its rejection cut
+// (law `legal operations complete`), as in `driveIndex`.
 function driveCollision(
   history: CollisionHistory,
   observe: (checkpoint: string, value: unknown) => void,
-) {
+): void {
+  try {
+    driveCollisionSteps(history, observe)
+  } catch (error) {
+    observe(`after colliding history`, { rejection: rejectionText(error) })
+  }
+}
+
+function driveCollisionSteps(
+  history: CollisionHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): void {
   // Select the rows before the spy counts or replaces any `hash` call.
   const rows = collisionRows(history.digest)
   const spy = vi.spyOn(hashing, `hash`)
@@ -1876,6 +1941,17 @@ function driveCollision(
         }
       }),
     )
+    // The guard of `join`: a stream of another graph is refused before any
+    // reader is connected, so this attempt leaves the graph as it was.
+    const otherInput = new D2().newInput<[string, string]>()
+    let crossGraphJoinRejected = false
+    try {
+      leftInput.pipe(join(otherInput, `inner`))
+    } catch (error) {
+      crossGraphJoinRejected =
+        error instanceof Error &&
+        error.message === `Cannot join streams from different graphs`
+    }
     joinGraph.finalize()
     rightInput.sendData(
       new MultiSet([[`k1`, `R`]].map((x) => [x as [string, string], 1])),
@@ -1943,6 +2019,7 @@ function driveCollision(
       reduceEntries: [...reduceOut.entries()].sort(byLabel),
       joinEntries: [...joinOut.entries()].sort(byLabel),
       hashCalls,
+      crossGraphJoinRejected,
     } satisfies CollisionObserved)
 
     if (maxBucket === 2) observe(`reach`, `colliding-small-bucket`)
@@ -1967,8 +2044,24 @@ function checkCollision(
 ): Verdict {
   for (const { checkpoint, value } of trace) {
     if (checkpoint === `reach`) continue
+    if (typeof value === `object` && value !== null && `rejection` in value) {
+      const mismatch = differs(
+        checkpoint,
+        `legal operations complete`,
+        value.rejection,
+        null,
+      )
+      if (mismatch) return mismatch
+      continue
+    }
     const actual = value as CollisionObserved
     const mismatch =
+      differs(
+        checkpoint,
+        `cross-graph join rejected`,
+        actual.crossGraphJoinRejected,
+        true,
+      ) ??
       differs(
         checkpoint,
         `collision-safe index entries`,
@@ -2651,7 +2744,7 @@ describe(`Index refinement oracle`, () => {
   oracleProperty({
     id: `ivm.index-refinement`,
     law: {
-      statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, in both structural and prefixIdentity modes. An Index built without presence tracking (trackPresence: false, as a reduce index is) keeps get and has, and each presence read throws.`,
+      statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, in both structural and prefixIdentity modes. An Index built without presence tracking (trackPresence: false, as a reduce index is) keeps get and has, and each presence read throws. An Index built with no options has the structural identity and tracks presence. Every legal addition and every get, has, and presence read completes without a throw.`,
       authority: `Existing Index multiset and prefixIdentity contract documented above; the trackPresence option and its presence error in indexes.ts (a reduce index is built without presence, indexes.ts Index class comment).`,
       limits: `At most twelve signed additions to two keys over the original primitive/prefixed domain; bucket promotion across the hash threshold is covered by ivm.index-bucket-promotion. Untracked mode is checked only for the get, has, and presence cuts, not its work.`,
     },
@@ -2671,15 +2764,29 @@ describe(`Index refinement oracle`, () => {
         `structural`,
         `prefixIdentity`,
         `untracked`,
+        `default`,
       ]),
     driver: (additions, observe) =>
       driveIndex(
         additions,
-        [`structural`, `prefixIdentity`, `untracked`],
+        [`structural`, `prefixIdentity`, `untracked`, `default`],
         observe,
         false,
       ),
     check: (_additions, trace, expected) => checkIndex(trace, expected),
+    calibrations: [
+      {
+        name: `rejects a legal addition that throws`,
+        law: `legal operations complete`,
+        corrupt: (trace) => [
+          ...trace,
+          {
+            checkpoint: `structural: rejection`,
+            value: `TypeError: existing.addValue is not a function`,
+          },
+        ],
+      },
+    ],
   })
 
   oracleProperty({
@@ -3886,11 +3993,11 @@ describe(`Index refinement oracle`, () => {
   })
 
   // A throwing `append` is judged only on what the multiset contract promises;
-  // see the header for the undecided part.
+  // see the header for the part no public read observes.
   oracleProperty({
     id: `ivm.index-append-rejection`,
     law: {
-      statement: `After Index.append, get, has, and presence agree with each other. A non-throwing append adds every delta entry. A throwing append changes no entry outside the delta and leaves each delta entry at its prior or its fully applied multiplicity; which delta entries stay applied is not decided.`,
+      statement: `After Index.append, get, has, and presence agree with each other. A non-throwing append adds every delta entry. A throwing append changes no entry outside the delta and leaves each delta entry at its prior or its fully applied multiplicity; which delta entries stay applied is internal, because the live query that owns the join crashes on the throw and never reads the Index again.`,
       authority: `Consolidated multiset and presence contract (the Index header: presence tracks the non-zero sum of multiplicities per key); atomicity is an internal invariant of the Index, not a public guarantee (maintainer decision, 2026-11-30); hash.ts rejects cyclic values with a TypeError and deep values with a RangeError.`,
       limits: `One key, a target of up to four ordinary rows, and a delta of one or two entries that are each ordinary, cyclic, or deep. The delta is built without promotion, so only the target's promotion can reject. Covers Index.append only, not join or reduce. The outcome of a throwing append is measured, not judged.`,
     },
