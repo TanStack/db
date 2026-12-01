@@ -331,7 +331,7 @@ export function compareHashValues(
       !Object.prototype.propertyIsEnumerable.call(bBody, key)
     )
       return false
-    if (frame[4] === keys.length) stack!.pop()
+    if (frame[4] >= keys.length) stack!.pop()
     left = aBody[key as keyof object]
     right = bBody[key as keyof object]
   }

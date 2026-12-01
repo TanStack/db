@@ -194,7 +194,13 @@ function realize(spec: Spec, seed: number): unknown {
           for (const [key, child] of entries) value[key] = build(child)
           for (const [id, child] of node.syms)
             value[SYMBOLS[id]!] = build(child)
-          if (coin()) Object.defineProperty(value, `hidden`, { value: coin() })
+          // A hidden property is invisible to identity whatever its name. The
+          // name `undefined` is the one a comparison that reads one key past
+          // the end of a key list would look up, so it is in the grammar.
+          if (coin())
+            Object.defineProperty(value, coin() ? `hidden` : `undefined`, {
+              value: coin(),
+            })
         })
       }
       case `back`:

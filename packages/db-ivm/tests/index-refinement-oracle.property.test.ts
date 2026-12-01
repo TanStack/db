@@ -36,6 +36,9 @@
  * identity built from each value's type and printed value, or from its
  * prefix alone under `prefixIdentity`, and derives presence from the summed
  * key multiplicity. It does not call the Index, `hash`, or the prefix helper.
+ * An `untracked` Index (`trackPresence: false`, as a reduce index is) keeps
+ * its values under the structural identity and answers `get` and `has`; the
+ * model expects every presence read of it to throw.
  *
  * History grammar: `ivm.index-refinement` keeps the original twelve-addition
  * two-key grammar. `ivm.index-bucket-promotion` adds up to twenty-four signed
@@ -80,6 +83,11 @@
  * promoted bucket, which stays promoted until one value remains. A `shrink`
  * history opens with four rows and two retractions, so generated steps often
  * meet a promoted bucket of two values.
+ * A fresh `RegExp` with a `NaN` `lastIndex` is one such row kind: its
+ * hash ignores nothing that equality reads, but `lastIndex` compares with
+ * `===`, so every addition is its own value that never cancels another.
+ * Under the `real` digest these RegExps share a hash, because their `id` is
+ * shared; the Index must keep them apart by equality.
  *
  * Update, threshold, reversed-field, and demotion work law
  * (`ivm.index-update-work`): a two-entry prefixed join update delta, its
@@ -133,10 +141,11 @@
  * multiplicity drift after a rejected addition.
  *
  * Known omissions: compaction and structural payloads beyond scalars, prefixed
- * tuples, `RegExp` `lastIndex`, the update-work row shapes, colliding objects,
- * and cyclic or deep rejected objects remain outside this owner. The
- * reversed-field bound runs at one bucket size, and `RegExp` values with a
- * `NaN` `lastIndex` have an ordinary test in indexes.test.ts. Work counting,
+ * tuples, the update-work row shapes, colliding objects other than the rows
+ * named above, and cyclic or deep rejected objects remain outside this owner.
+ * The reversed-field bound runs at one bucket size. The ordinary test in
+ * indexes.test.ts keeps a fixed `NaN`-`lastIndex` example as a supplemental
+ * unit test. Work counting,
  * memory use, and speed are laws of the Index
  * (maintainer decision, 2026-11-30): `ivm.index-update-work` and the work
  * bound of `ivm.index-bucket-promotion` enforce the work laws, and
@@ -181,7 +190,9 @@ function scalarIdentity(value: Prefix): string {
   return `${typeof value}:${String(value)}`
 }
 
-type Mode = `structural` | `prefixIdentity`
+// `untracked` is an Index built with `trackPresence: false`, as a reduce index
+// is. Its values use the structural identity, and every presence read throws.
+type Mode = `structural` | `prefixIdentity` | `untracked`
 
 function identity(value: Value, mode: Mode = `structural`): string {
   if (!Array.isArray(value)) return scalarIdentity(value)
@@ -256,18 +267,21 @@ type IndexPresence = {
   inPresenceKeys: boolean
 }
 
+// The presence cut of an untracked Index is the throw of its presence read.
+type PresenceCut = IndexPresence | `untracked`
+
 type IndexSnapshot = {
   values: Map<string, number>
   duplicates: Array<string>
   zeroEntries: number
   has: boolean
-  presence: IndexPresence
+  presence: PresenceCut
 }
 
 type ExpectedIndexCut = {
   values: Map<string, number>
   has: boolean
-  presence: IndexPresence
+  presence: PresenceCut
 }
 
 // Memory use is a law of the Index (maintainer decision, 2026-11-30). The
@@ -319,7 +333,8 @@ function indexExpectations(
   const expected = new Map<string, IndexExpectation>()
   for (const mode of modes)
     expected.set(`${mode}: map allocations`, {
-      mapAllocations: 2 + expectedPromotions(additions, mode),
+      mapAllocations:
+        (mode === `untracked` ? 1 : 2) + expectedPromotions(additions, mode),
     })
   for (const mode of modes)
     for (const step of additions.keys()) {
@@ -332,11 +347,14 @@ function indexExpectations(
         expected.set(`${mode}: after addition ${step} for ${key}`, {
           values,
           has: model.has(key),
-          presence: {
-            hasPresence,
-            consolidatedMultiplicity,
-            inPresenceKeys: hasPresence,
-          },
+          presence:
+            mode === `untracked`
+              ? `untracked`
+              : {
+                  hasPresence,
+                  consolidatedMultiplicity,
+                  inPresenceKeys: hasPresence,
+                },
         })
       }
     }
@@ -393,6 +411,22 @@ function trackMixedPrefixes(
     reach.drained = false
   }
   return events
+}
+
+// The presence reads of one key. An Index built without presence tracking
+// throws on them; any other error propagates as a defect.
+function presenceCut(index: Index<string, Value>, key: string): PresenceCut {
+  try {
+    return {
+      hasPresence: index.hasPresence(key),
+      consolidatedMultiplicity: index.getConsolidatedMultiplicity(key),
+      inPresenceKeys: new Set(index.getPresenceKeys()).has(key),
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes(`does not track`))
+      return `untracked`
+    throw error
+  }
 }
 
 // Record every public observation at its original per-addition cut, so later
@@ -454,6 +488,7 @@ function driveIndex(
       counting = true
       const index = new Index<string, Value>({
         prefixIdentity: mode === `prefixIdentity`,
+        trackPresence: mode !== `untracked`,
       })
       counting = false
       const mixedReach = new RealMap<string, MixedPrefixReach>()
@@ -461,7 +496,6 @@ function driveIndex(
         counting = true
         index.addValue(addition.key, [addition.value, addition.multiplicity])
         counting = false
-        const presenceKeys = new Set(index.getPresenceKeys())
         for (const key of [`k1`, `k2`]) {
           const rawEntries = index.get(key)
           // Observation data is built from the real Map: the counting
@@ -500,11 +534,7 @@ function driveIndex(
             duplicates,
             zeroEntries,
             has: index.has(key),
-            presence: {
-              hasPresence: index.hasPresence(key),
-              consolidatedMultiplicity: index.getConsolidatedMultiplicity(key),
-              inPresenceKeys: presenceKeys.has(key),
-            },
+            presence: presenceCut(index, key),
           } satisfies IndexSnapshot)
         }
       }
@@ -1644,13 +1674,19 @@ function collisionSteps(
     : history.steps
 }
 
+// Step ids 0 to 9 add the object rows of `collisionRows`. Step id
+// `NAN_REGEXP_STEP` adds a fresh RegExp whose `lastIndex` is NaN. Such RegExps
+// share one `id`, so under the `real` digest they hash alike, yet equality
+// reads `lastIndex` with `===`, so each one is its own value.
+const NAN_REGEXP_STEP = 10
+
 const collisionArbitrary: fc.Arbitrary<CollisionHistory> = fc.record({
   prefixed: fc.boolean(),
   digest: fc.constantFrom<CollisionDigest>(`forced`, `real`),
   shape: fc.constantFrom<CollisionShape>(`free`, `free`, `shrink`),
   steps: fc.array(
     fc.record({
-      id: fc.integer({ min: 0, max: 9 }),
+      id: fc.integer({ min: 0, max: NAN_REGEXP_STEP }),
       multiplicity: fc.constantFrom(-2, -1, 1, 2),
     }),
     { minLength: 1, maxLength: 16 },
@@ -1658,7 +1694,8 @@ const collisionArbitrary: fc.Arbitrary<CollisionHistory> = fc.record({
 })
 
 type CollisionRow = { id: string; value: number }
-type CollisionValue = CollisionRow | [`p`, CollisionRow]
+type CollisionEntry = CollisionRow | RegExp
+type CollisionValue = CollisionEntry | [`p`, CollisionEntry]
 
 const forcedCollisionRows: ReadonlyArray<CollisionRow> = Array.from(
   { length: 10 },
@@ -1728,23 +1765,26 @@ function expectedCollision(history: CollisionHistory): CollisionExpected {
   const counts = new Map<string, number>()
   const hashCalls: Array<number> = []
   let promoted = false
-  for (const { id, multiplicity } of collisionSteps(history)) {
-    const label = rows[id]!.id
+  collisionSteps(history).forEach(({ id, multiplicity }, step) => {
+    // Equal-valued rows share a label and cancel by it. Each NaN-lastIndex
+    // RegExp addition takes the label of its own step, so it never cancels.
+    const label = id === NAN_REGEXP_STEP ? `nan-regexp#${step}` : rows[id]!.id
     hashCalls.push(expectedHashCalls(counts.size, promoted, counts.has(label)))
     const next = (counts.get(label) ?? 0) + multiplicity
     if (next === 0) counts.delete(label)
     else counts.set(label, next)
     if (counts.size >= 3) promoted = true
     if (counts.size <= 1) promoted = false
-  }
+  })
   const indexEntries = [...counts.entries()].sort(byLabel)
   let consolidatedMultiplicity = 0
   for (const [, mult] of indexEntries) consolidatedMultiplicity += mult
   const hasPresence = consolidatedMultiplicity !== 0
-  // The reducer summarizes the key's entries; its output holds the current
-  // summary once, earlier summaries having been retracted. The inner join
-  // pairs each entry with the one right row at +1, so it repeats the entries.
-  const summary = indexEntries.map(([label, mult]) => `${label}:${mult}`)
+  // The reducer summarizes the key's entries, in the order of their sorted
+  // `label:multiplicity` strings; its output holds the current summary once,
+  // earlier summaries having been retracted. The inner join pairs each entry
+  // with the one right row at +1, so it repeats the entries.
+  const summary = indexEntries.map(([label, mult]) => `${label}:${mult}`).sort()
   return {
     indexEntries,
     has: indexEntries.length > 0,
@@ -1776,17 +1816,36 @@ function driveCollision(
     const hashCalls: Array<number> = []
     let drained = false
     let heldRealPair = false
+    let heldNanRegExpPair = false
+    let promotedNanRegExps = false
+
+    // A NaN-lastIndex RegExp is labeled by the step that added it, so each
+    // entry it leaves in an observation has a label of its own.
+    const labels = new WeakMap<RegExp, string>()
+    const freshEntry = (id: number, step: number): CollisionEntry => {
+      if (id !== NAN_REGEXP_STEP) return { ...rows[id]! }
+      const regexp = Object.assign(/same/g, {
+        lastIndex: Number.NaN,
+        id: `nan-regexp`,
+      })
+      labels.set(regexp, `nan-regexp#${step}`)
+      return regexp
+    }
+    const labelOf = (entry: CollisionEntry): string =>
+      entry instanceof RegExp ? labels.get(entry)! : entry.id
+    const labelOfValue = (value: CollisionValue): string =>
+      labelOf(Array.isArray(value) ? value[1] : value)
 
     // Also drive D2 reduce and D2 join as receiving witnesses under the same
     // forced hash collisions.
     const reduceGraph = new D2()
-    const reduceInput = reduceGraph.newInput<[string, CollisionRow]>()
+    const reduceInput = reduceGraph.newInput<[string, CollisionEntry]>()
     const reduceOut = new Map<string, number>()
     reduceInput.pipe(
       reduce((values) => {
         if (values.length === 0) return []
         const key = values
-          .map(([row, mult]) => `${row.id}:${mult}`)
+          .map(([row, mult]) => `${labelOf(row)}:${mult}`)
           .sort()
           .join(`,`)
         return [[key, 1]]
@@ -1802,7 +1861,7 @@ function driveCollision(
     reduceGraph.finalize()
 
     const joinGraph = new D2()
-    const leftInput = joinGraph.newInput<[string, CollisionRow]>()
+    const leftInput = joinGraph.newInput<[string, CollisionEntry]>()
     const rightInput = joinGraph.newInput<[string, string]>()
     const joinOut = new Map<string, number>()
     leftInput.pipe(
@@ -1810,9 +1869,10 @@ function driveCollision(
       output((msg) => {
         for (const [[, [row]], mult] of msg.getInner()) {
           if (row === null) continue
-          const next = (joinOut.get(row.id) ?? 0) + mult
-          if (next === 0) joinOut.delete(row.id)
-          else joinOut.set(row.id, next)
+          const label = labelOf(row)
+          const next = (joinOut.get(label) ?? 0) + mult
+          if (next === 0) joinOut.delete(label)
+          else joinOut.set(label, next)
         }
       }),
     )
@@ -1824,18 +1884,22 @@ function driveCollision(
 
     // Every step sends a fresh structural copy of its row, so a retraction
     // never cancels by reference.
-    for (const { id, multiplicity } of collisionSteps(history)) {
-      const row: CollisionRow = { ...rows[id]! }
-      const entry: CollisionValue = history.prefixed ? [`p`, row] : row
+    for (const [step, { id, multiplicity }] of collisionSteps(
+      history,
+    ).entries()) {
+      const entry: CollisionValue = history.prefixed
+        ? [`p`, freshEntry(id, step)]
+        : freshEntry(id, step)
       // A promoted bucket that holds two values is the state where demoting
       // too early would show: the next addition must still hash once.
       if (promotedNow && heldBefore === 2) shrunkToTwo = true
       const hashCallsBefore = spy.mock.calls.length
       index.addValue(`k1`, [entry, multiplicity])
       hashCalls.push(spy.mock.calls.length - hashCallsBefore)
-      const held = index
-        .get(`k1`)
-        .map(([value]) => (Array.isArray(value) ? value[1].id : value.id))
+      const held = index.get(`k1`).map(([value]) => labelOfValue(value))
+      const heldNanRegExps = held.filter((label) =>
+        label.startsWith(`nan-regexp#`),
+      ).length
       if (held.length > maxBucket) maxBucket = held.length
       if (maxBucket > 0 && held.length === 0) drained = true
       if (held.length >= 3) promotedNow = true
@@ -1847,21 +1911,23 @@ function driveCollision(
         held.includes(rows[1]!.id)
       )
         heldRealPair = true
+      if (heldNanRegExps >= 2) heldNanRegExpPair = true
+      if (held.length >= 3 && heldNanRegExps >= 2) promotedNanRegExps = true
 
       reduceInput.sendData(
-        new MultiSet([[[`k1`, { ...rows[id]! }], multiplicity]]),
+        new MultiSet([[[`k1`, freshEntry(id, step)], multiplicity]]),
       )
       reduceGraph.run()
 
       leftInput.sendData(
-        new MultiSet([[[`k1`, { ...rows[id]! }], multiplicity]]),
+        new MultiSet([[[`k1`, freshEntry(id, step)], multiplicity]]),
       )
       joinGraph.run()
     }
 
     const indexEntries: Array<[string, number]> = index
       .get(`k1`)
-      .map(([v, m]): [string, number] => [Array.isArray(v) ? v[1].id : v.id, m])
+      .map(([v, m]): [string, number] => [labelOfValue(v), m])
       .sort(byLabel)
     const has = index.has(`k1`)
     const presence: IndexPresence = {
@@ -1887,6 +1953,8 @@ function driveCollision(
     if (shrunkToTwo) observe(`reach`, `colliding-promoted-shrunk-to-two`)
     if (drained) observe(`reach`, `colliding-drain`)
     if (heldRealPair) observe(`reach`, `real-digest-collision`)
+    if (heldNanRegExpPair) observe(`reach`, `nan-regexp-held-together`)
+    if (promotedNanRegExps) observe(`reach`, `nan-regexp-promoted`)
   } finally {
     spy.mockRestore()
   }
@@ -2026,6 +2094,8 @@ function driveSnapshot(
   const spy = vi.spyOn(hashing, `hash`)
   if (history.collide) spy.mockReturnValue(7)
   try {
+    // Snapshot rows are object rows only; the RegExp rows belong to the
+    // collision driver.
     const index = new Index<string, SnapshotValue>()
     const project = ([value, mult]: [SnapshotValue, number]): [
       string,
@@ -2581,11 +2651,12 @@ describe(`Index refinement oracle`, () => {
   oracleProperty({
     id: `ivm.index-refinement`,
     law: {
-      statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, in both structural and prefixIdentity modes.`,
-      authority: `Existing Index multiset and prefixIdentity contract documented above.`,
-      limits: `At most twelve signed additions to two keys over the original primitive/prefixed domain; bucket promotion across the hash threshold is covered by ivm.index-bucket-promotion.`,
+      statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, in both structural and prefixIdentity modes. An Index built without presence tracking (trackPresence: false, as a reduce index is) keeps get and has, and each presence read throws.`,
+      authority: `Existing Index multiset and prefixIdentity contract documented above; the trackPresence option and its presence error in indexes.ts (a reduce index is built without presence, indexes.ts Index class comment).`,
+      limits: `At most twelve signed additions to two keys over the original primitive/prefixed domain; bucket promotion across the hash threshold is covered by ivm.index-bucket-promotion. Untracked mode is checked only for the get, has, and presence cuts, not its work.`,
     },
     owns: [
+      `src/indexes.ts#Index.constructor`,
       `src/indexes.ts#Index.addValue`,
       `src/indexes.ts#Index.get`,
       `src/indexes.ts#Index.has`,
@@ -2596,9 +2667,18 @@ describe(`Index refinement oracle`, () => {
       fixedSeeds: [20260930],
     },
     model: (additions) =>
-      indexExpectations(additions, [`structural`, `prefixIdentity`]),
+      indexExpectations(additions, [
+        `structural`,
+        `prefixIdentity`,
+        `untracked`,
+      ]),
     driver: (additions, observe) =>
-      driveIndex(additions, [`structural`, `prefixIdentity`], observe, false),
+      driveIndex(
+        additions,
+        [`structural`, `prefixIdentity`, `untracked`],
+        observe,
+        false,
+      ),
     check: (_additions, trace, expected) => checkIndex(trace, expected),
   })
 
@@ -2679,13 +2759,17 @@ describe(`Index refinement oracle`, () => {
           constructed: `small linear buckets drained to empty without promotion`,
         },
         corrupt: (trace) =>
-          corruptFirstIndexCut(trace, (snap) => ({
-            ...snap,
-            presence: {
-              ...snap.presence,
-              inPresenceKeys: !snap.presence.inPresenceKeys,
-            },
-          })),
+          corruptFirstIndexCut(trace, (snap) => {
+            // This cut is tracked, so its presence is a value, not `untracked`.
+            const presence = snap.presence as IndexPresence
+            return {
+              ...snap,
+              presence: {
+                ...presence,
+                inPresenceKeys: !presence.inPresenceKeys,
+              },
+            }
+          }),
       },
       {
         name: `rejects a mixed-prefix get that drops an entry of a promoted prefix`,
@@ -2716,7 +2800,10 @@ describe(`Index refinement oracle`, () => {
             (snap) => snap.values.size === 0 && !snap.has,
             (snap) => ({
               ...snap,
-              presence: { ...snap.presence, inPresenceKeys: true },
+              presence: {
+                ...(snap.presence as IndexPresence),
+                inPresenceKeys: true,
+              },
             }),
             `last`,
           ),
@@ -3175,7 +3262,7 @@ describe(`Index refinement oracle`, () => {
     law: {
       statement: `Under 32-bit hash collisions, forced by a constant digest and real between a birthday-searched pair of rows, Index, D2 reduce, and D2 join keep distinct structural values separate on both sides of promotion, cancel equal values, and emit each reduce summary and join row at its signed multiplicity; each addition hashes nothing while the bucket holds at most two values, every value once at the promotion, and its own value once in a promoted bucket, which stays promoted until one value remains.`,
       authority: `D2 value identity (glossary.md, hash-identity-oracle.property.test.ts), D2 Index storage collision defect (oracle-coverage.md), and work counting as a law of the Index (maintainer decision, 2026-11-30).`,
-      limits: `Up to 16 signed additions of 10 distinct object payloads under a forced constant digest or under the unreplaced hash with one colliding pair. RegExp values with a NaN lastIndex, which collide by hash normalization, have an ordinary test in indexes.test.ts. A get result under later changes to the Index is covered by ivm.index-get-snapshot.`,
+      limits: `Up to 16 signed additions of 10 distinct object payloads and fresh NaN-lastIndex RegExp rows (one shared id, so one hash under the real digest) under a forced constant digest or under the unreplaced hash with one colliding pair. A get result under later changes to the Index is covered by ivm.index-get-snapshot.`,
     },
     owns: [
       `src/indexes.ts#Index.addValue`,
@@ -3192,6 +3279,8 @@ describe(`Index refinement oracle`, () => {
         `colliding-promoted-shrunk-to-two`,
         `colliding-drain`,
         `real-digest-collision`,
+        `nan-regexp-held-together`,
+        `nan-regexp-promoted`,
       ],
       constructed: [
         {
@@ -3279,6 +3368,25 @@ describe(`Index refinement oracle`, () => {
               { id: 3, multiplicity: 1 },
               { id: 0, multiplicity: -1 },
               { id: 1, multiplicity: 1 },
+              ...history.steps.slice(0, 2),
+            ],
+          }),
+        },
+        {
+          // Three NaN-lastIndex RegExp rows share a hash under the real digest
+          // and sit in one bucket. Equality keeps them apart, so the bucket
+          // promotes with all three still held; a hash hit must not merge them.
+          name: `NaN-lastIndex RegExp rows promoted past threshold under the real digest`,
+          enters: [`nan-regexp-held-together`, `nan-regexp-promoted`],
+          build: (history) => ({
+            prefixed: history.prefixed,
+            digest: `real`,
+            shape: `free`,
+            steps: [
+              { id: NAN_REGEXP_STEP, multiplicity: 1 },
+              { id: NAN_REGEXP_STEP, multiplicity: 1 },
+              { id: NAN_REGEXP_STEP, multiplicity: 1 },
+              { id: NAN_REGEXP_STEP, multiplicity: -1 },
               ...history.steps.slice(0, 2),
             ],
           }),
@@ -3431,6 +3539,69 @@ describe(`Index refinement oracle`, () => {
                       label,
                       mult + 1,
                     ]),
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        // The first three NaN-lastIndex RegExp rows merge into one entry, as a
+        // hash hit without an equality check would make them. The fourth row
+        // and the others stay, so the wrong answer differs from the model.
+        name: `rejects NaN-lastIndex RegExp rows merged by a hash hit`,
+        law: `collision-safe index entries`,
+        history: {
+          constructed: `NaN-lastIndex RegExp rows promoted past threshold under the real digest`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after colliding history`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CollisionObserved),
+                    indexEntries: [
+                      [`nan-regexp#0`, 3],
+                      [`nan-regexp#3`, -1],
+                    ],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a NaN-lastIndex RegExp reduce summary that merges its rows`,
+        law: `collision-safe reduce`,
+        history: {
+          constructed: `NaN-lastIndex RegExp rows promoted past threshold under the real digest`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after colliding history`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CollisionObserved),
+                    reduceEntries: [[`nan-regexp#0:3`, 1]],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a NaN-lastIndex RegExp join output that merges its rows`,
+        law: `collision-safe join`,
+        history: {
+          constructed: `NaN-lastIndex RegExp rows promoted past threshold under the real digest`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after colliding history`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CollisionObserved),
+                    joinEntries: [[`nan-regexp#0`, 3]],
                   },
                 }
               : entry,
@@ -3831,9 +4002,9 @@ describe(`Index refinement oracle`, () => {
   oracleProperty({
     id: `ivm.index-refinement-fixed`,
     law: {
-      statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, in both structural and prefixIdentity modes.`,
-      authority: `Existing Index multiset and prefixIdentity contract documented above.`,
-      limits: `The named NaN-prefix cancellation and merge regressions only.`,
+      statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, in both structural and prefixIdentity modes. An Index built without presence tracking keeps get and has, and each presence read throws.`,
+      authority: `Existing Index multiset and prefixIdentity contract documented above; the trackPresence option and its presence error in indexes.ts.`,
+      limits: `The named NaN-prefix cancellation and merge regressions only, plus the untracked mode's presence cut.`,
     },
     owns: [
       `src/indexes.ts#Index.addValue`,
@@ -3843,9 +4014,43 @@ describe(`Index refinement oracle`, () => {
     histories: fixedHistories,
     label: ({ name }) => `matches the multiset model when ${name}`,
     model: ({ additions }) =>
-      indexExpectations(additions, [`structural`, `prefixIdentity`]),
+      indexExpectations(additions, [
+        `structural`,
+        `prefixIdentity`,
+        `untracked`,
+      ]),
     driver: ({ additions }, observe) =>
-      driveIndex(additions, [`structural`, `prefixIdentity`], observe, false),
+      driveIndex(
+        additions,
+        [`structural`, `prefixIdentity`, `untracked`],
+        observe,
+        false,
+      ),
     check: (_history, trace, expected) => checkIndex(trace, expected),
+    calibrations: [
+      {
+        name: `rejects an untracked Index that reports presence`,
+        law: `consolidated presence`,
+        history: {
+          enumerated: `matches the multiset model when negative zero and zero share a prefix`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint.startsWith(`untracked: `)
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as IndexSnapshot),
+                    presence: {
+                      hasPresence: false,
+                      consolidatedMultiplicity: 0,
+                      inPresenceKeys: false,
+                    },
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
   })
 })
