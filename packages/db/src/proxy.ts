@@ -714,21 +714,6 @@ export function createChangeProxy<
       return result
     },
 
-    getOwnPropertyDescriptor(ptarget, prop) {
-      // Forward to target to maintain Proxy invariants for seal/freeze
-      return Reflect.getOwnPropertyDescriptor(ptarget, prop)
-    },
-
-    preventExtensions(ptarget) {
-      // Forward to target to allow Object.seal() and Object.preventExtensions()
-      return Reflect.preventExtensions(ptarget)
-    },
-
-    isExtensible(ptarget) {
-      // Forward to target to maintain consistency
-      return Reflect.isExtensible(ptarget)
-    },
-
     deleteProperty(dobj, prop) {
       const stringProp = typeof prop === `symbol` ? prop.toString() : prop
 

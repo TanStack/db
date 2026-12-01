@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { D2 } from '@tanstack/db-ivm'
-import { compileQuery } from '../../../src/query/compiler/index.js'
+import { compileQuery } from '../../../src/query/compiler/public-compiler.js'
 import { queriesMatchForCaching } from '../../../src/query/compiler/query-equivalence.js'
 import {
   CollectionRef,

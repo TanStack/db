@@ -1,5 +1,13 @@
 # @tanstack/powersync-direct-db-collection
 
+## 1.0.0-rc.1.1
+
+### Patch Changes
+
+- Rename the package to `@tanstack/powersync-direct-db-collection` to follow the ([#2486](https://github.com/TanStack/db/pull/2486))
+  collection adapter naming convention. Update dependencies and imports to use
+  the new package name.
+
 ## 1.0.0-rc.1
 
 ### Major Changes

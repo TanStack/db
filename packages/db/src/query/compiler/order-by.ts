@@ -1,7 +1,4 @@
-import {
-  groupedOrderByWithFractionalIndex,
-  orderByWithFractionalIndex,
-} from '@tanstack/db-ivm'
+import { orderByWithFractionalIndex } from '@tanstack/db-ivm'
 import { defaultComparator, makeComparator } from '../../utils/comparison.js'
 import {
   PropRef,
@@ -10,17 +7,23 @@ import {
   getWhereExpression,
   isResidualWhere,
 } from '../ir.js'
-import { ensureIndexForField } from '../../indexes/auto-index.js'
 import {
-  findIndexForField,
+  ensureCollectionIndexForField,
+  findCollectionIndex,
   supportsOrderedIndexStructure,
   supportsOrderedRange,
-} from '../../utils/index-optimization.js'
+} from '../../indexes/index-runtime.js'
 import { hasVirtualPropPath } from '../../virtual-props.js'
 import { deepEquals } from '../../utils.js'
 import { devBuild } from '../../error-message.js'
 import { compileExpression } from './evaluators.js'
 import { getSourceAliasesFromExpression } from './expressions.js'
+import type {
+  IStreamBuilder,
+  KeyValue,
+  SetSizeCallback,
+  groupedOrderByWithFractionalIndex,
+} from '@tanstack/db-ivm'
 import type { CompareOptions } from '../builder/types.js'
 import type { WindowOptions } from './types.js'
 import type { Grouping } from './grouping.js'
@@ -31,11 +34,6 @@ import type {
   NamespacedAndKeyedStream,
   NamespacedRow,
 } from '../../types.js'
-import type {
-  IStreamBuilder,
-  KeyValue,
-  SetSizeCallback,
-} from '@tanstack/db-ivm'
 import type { IndexReader } from '../../indexes/base-index.js'
 import type { Collection } from '../../collection/index.js'
 
@@ -133,6 +131,7 @@ export function processOrderBy(
   limit?: number,
   offset?: number,
   groupKeyFn?: (key: unknown, value: unknown) => unknown,
+  groupedOrderBy?: typeof groupedOrderByWithFractionalIndex,
 ): IStreamBuilder<KeyValue<unknown, [NamespacedRow, string]>> {
   const compiledOrderBy = orderByClause.map((clause) => {
     // Aggregate references read the SELECT result under $selected. A query
@@ -216,7 +215,7 @@ export function processOrderBy(
       const compareOpts = buildCompareOptions(firstClause, collection)
 
       if (fieldName) {
-        ensureIndexForField(
+        ensureCollectionIndexForField(
           fieldName,
           followRefResult.path,
           followRefCollection,
@@ -225,7 +224,7 @@ export function processOrderBy(
         )
       }
 
-      index = findIndexForField(
+      index = findCollectionIndex(
         followRefCollection,
         followRefResult.path,
         compareOpts,
@@ -250,7 +249,12 @@ export function processOrderBy(
       )?.sourceId
     }
 
-    if (orderBySourceId && followRefResult) {
+    if (
+      orderBySourceId &&
+      followRefResult &&
+      (index !== undefined ||
+        followRefResult.collection.config.syncMode === `on-demand`)
+    ) {
       const sourceOrderBy = resolveOrderBy(
         orderByClause,
         collection.compareOptions,
@@ -405,8 +409,8 @@ export function processOrderBy(
     },
   }
   return pipeline.pipe(
-    groupKeyFn
-      ? groupedOrderByWithFractionalIndex(valueExtractor, {
+    groupKeyFn && groupedOrderBy
+      ? groupedOrderBy(valueExtractor, {
           ...options,
           groupKeyFn,
         })

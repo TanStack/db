@@ -403,6 +403,7 @@ async function expectDemandReactivationRetriesAfterReleaseFailure(
   })
   const controller = new SubsetDemandController()
   const plan: LazyDemandPlan = {
+    SubsetDemandController,
     id: `release-failure-retry`,
     path: [`postId`],
     collectionId: comments.id,

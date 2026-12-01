@@ -1,5 +1,5 @@
-import { generateKeyBetween } from 'fractional-indexing'
 import { binarySearch, compareKeys } from '../utils.js'
+import { generateKeyBetween } from './fractional-index.js'
 
 // Abstraction for fractionally indexed values
 export type FractionalIndex = string

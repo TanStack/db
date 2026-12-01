@@ -78,6 +78,7 @@
     "ordered-loader-superseded-failure",
     "ordered-repair-obsolete-step",
     "persisted-reload-keeps-status",
+    "powersync-direct-package-name",
     "powersync-failed-load-release",
     "preact-db-adapter",
     "preserve-adapter-sync-evidence",
