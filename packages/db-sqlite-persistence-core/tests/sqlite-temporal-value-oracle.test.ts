@@ -27,7 +27,9 @@
  * and adapter, and observe loadSubset, scanRows, loadCollectionMetadata, and
  * pullSince. Queries check equality, range, and both positions of an ordered
  * one-row window. Installed indexes have a sqlite_master reach witness; this
- * oracle does not claim the query planner uses them.
+ * oracle does not claim the query planner uses them. Replay carries the
+ * typed inline metadata for each changed row and the typed explicit metadata
+ * on its separate key (sync metadata decision D11).
  *
  * Limits: one polyfill copy and in-process reopen. The companion rank/text
  * model below adds precision, supported-range endpoints, signed years and
@@ -216,6 +218,11 @@ async function runTypedValueCase({
         changedRows: expectedChangedRows,
         deletedKeys: [],
         rowMetadataMutations: [
+          ...keys.map((key) => ({
+            type: `set`,
+            key,
+            value: expected.find((row) => row.key === key)!.metadata,
+          })),
           {
             type: `set`,
             key: `metadata-only`,

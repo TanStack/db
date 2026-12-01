@@ -158,3 +158,76 @@ it.each([2, 100, 10_000])(
     }
   },
 )
+
+it(`emits zero rowMetadataMutations when failed-load baseline recovery folds cached metadata`, async () => {
+  const transactions: Array<PersistedTx> = []
+  let failLoad!: () => void
+  let loadStarted!: () => void
+  const loadEntered = new Promise<void>((resolve) => {
+    loadStarted = resolve
+  })
+  const cachedRow = { id: 1, v: 1 }
+  const adapter: PersistenceAdapter = {
+    loadSubset: async () => {
+      loadStarted()
+      await new Promise<void>((resolve) => {
+        failLoad = resolve
+      })
+      throw new Error(`simulated loadSubset failure`)
+    },
+    loadResumeSnapshot: () =>
+      Promise.resolve({
+        rows: [{ key: 1, value: cachedRow, metadata: { cached: true } }],
+        keySet: { status: `consistent` },
+        collectionMetadata: [],
+        latestTerm: 1,
+        latestSeq: 1,
+        latestRowVersion: 1,
+        resetEpoch: 0,
+      }),
+    applyCommittedTx: (_target, tx) => {
+      transactions.push(tx)
+      return Promise.resolve()
+    },
+    ensureIndex: async () => {},
+  }
+  let source!: Actions
+  const collection = createCollection(
+    persistedCollectionOptions<Row, number>({
+      id: `failed-load-baseline-metadata-work`,
+      getKey: (row) => row.id,
+      syncMode: `on-demand`,
+      sync: {
+        sync: (actions) => {
+          source = actions
+          actions.markReady()
+          return { loadSubset: () => true }
+        },
+      },
+      persistence: { adapter },
+    }),
+  )
+  try {
+    await collection.preload()
+    const failedRead = collection._sync.loadSubset({})
+    const settled = Promise.resolve(failedRead).catch(() => undefined)
+    await loadEntered
+    source.begin()
+    source.write({ type: `update`, value: { id: 1, v: 2 } })
+    const receipt = source.commit()
+    failLoad()
+    await settled
+    await receipt
+    expect(transactions).toHaveLength(1)
+    expect(transactions[0]!.rowMetadataMutations?.length ?? 0).toBe(0)
+    expect(
+      transactions[0]!.mutations.some(
+        (mutation) =>
+          `metadataChanged` in mutation && mutation.metadataChanged === true,
+      ),
+    ).toBe(false)
+    expect(source.metadata?.row.get(1)).toEqual({ cached: true })
+  } finally {
+    await collection.cleanup()
+  }
+})

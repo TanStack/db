@@ -5671,7 +5671,11 @@ reset notices, crossed with seeds, the cached row, nesting, and holds. A reload
 that a notice causes is a storage read: its truncate replaces rows without
 truncating source authority or row metadata, an unchanged row keeps its status,
 and a seed's metadata survives a reload after a named notice (decisions 9, 11,
-and 15 to 18). A reset is a source truncate, and every later notice in its term
+and 15 to 18). The persisted oracle's targeted seed replacement matrix
+observes explicit metadata edits through the source getter at row publication
+and settlement. It distinguishes a plain row deletion from a delete followed
+by a metadata set, and covers a row leaving an active filter.
+A reset is a source truncate, and every later notice in its term
 reloads storage; on demand the reset keeps the seeds this tab holds (decisions
 19 and 20). After settlement the stored rows must equal the model's, which a
 restart would read. `persisted-peers-full` repeats the production path under
@@ -5733,6 +5737,17 @@ snapshots from empty commits. A constructive immediate/store-held ×
 bare/metadata-bearing repair campaign declares all four regimes, eight times
 each. Native commits are individually awaited, so its action cuts already
 separate these writes. No claim covers intermediate SQL statements.
+
+The [buffered recovery receiver](../../packages/db-sqlite-persistence-core/tests/sync-metadata-buffered-recovery-oracle.test.ts)
+checks the public row and applied receipt while SQLite still holds a failed
+subset read. A peer first commits a set or clear on the same unhydrated row,
+and the receiving Collection misses that notice. The source lets the buffered
+partial update apply or abandons it before handoff. The oracle checks
+every subscriber callback, the row and metadata at receipt settlement, and
+the independently committed SQLite edit after either outcome. The fixed and
+random campaigns construct all four peer edit and source outcome combinations.
+The peer commits before the held read on this single-connection driver.
+
 The ordinary campaigns retain this serialized schedule. A separate fixed/random
 recovery campaign constructs all 18 response/read/application × seed/peer/cleanup
 × bare/non-bare states per batch. Every state reaches its held source comparison
@@ -5798,15 +5813,277 @@ metadata (metadata.row.get)`, row 2 `<absent>` where the model owes
 issue itself awaits the maintainer's closure. P6's durability evidence does
 not close the broader #2281 persistence reports.
 
-Remaining observation work under this owner: the read-hold and abandonment
-production paths retain source-facing comparisons but do not provide the peer
-production paths' direct durable transaction trace. A receiving witness must
-stage a wrong durable write followed by repair while a read hold buffers a
-commit, including abandonment, and reject it at the appropriate durable
-boundary. These additions do not retire that obligation. Cross-host recovery
-schedules still need actual Chromium OPFS and Electron IPC receiving witnesses;
-their owner remains this session oracle with the broader receiving work tracked
-by #2272.
+Remaining observation work under this owner: read-hold and abandonment durable
+metadata observation ([#2341](https://github.com/TanStack/db/issues/2341)) is
+now closed in code and awaits maintainer closure. `SessionModel` defers durable
+commits during read holds and drops abandoned frames without mutating durable
+storage; `compareStoredMetadata` and `storedRows` now run on `persisted-reads`,
+`persisted-reads-seeds`, and the new controlled + native SQLite campaigns
+`sync-metadata-session.persisted-read-hold-durability` and
+`sync-metadata-session.sqlite-read-hold-durability` (13 declared states each,
+covering buffered keep + explicit repair, abandoned writes with late seeds, and
+failed-load baseline recovery over seeded, bare-seeded, and unhydrated rows).
+Late bare and metadata-bearing seeds cross partial row updates on the
+unhydrated path, with a no-seed control. The checker confirms the executed
+premise of each declared state in both constructed and generated units. A
+failed read can also hold an abandoned partial update while an optimistic
+insert still delays publication. Both receivers check that the update
+never becomes durable under D21 and D22. Permanent
+calibration in `sync-metadata-calibration.test.ts` rejects a wrong intermediate
+durable write followed by repair during a read hold or abandonment. Cross-host
+recovery schedules still need actual Chromium OPFS and Electron IPC receiving
+witnesses; their owner remains this session oracle with the broader receiving
+work tracked by #2272.
+
+`sync-metadata-session.sqlite-fresh-restore-before-repair` checks the first
+committed row, row metadata, and collection metadata through a fresh
+Collection's public subscription on a separate connection to the SQLite
+file. The writer releases its held read and completes its first buffered
+commit before this subscription. The next source transaction starts after
+the observation. The checker uses the session model's committed prefix and
+calibrates each restored value independently. This receiving path uses
+Node SQLite in one process.
+
+The `persisted-observed-peer-metadata` and `sqlite-observed-peer-metadata`
+campaigns cross bare and metadata-bearing seeds with an earlier unnamed
+reload and a later named notice. A completed storage comparison resolves
+unknown authorship for the keys it observes, even if their values agree
+(D15/D18). A named notice then keeps an accepted seed for an object it does
+not write. A fresh unknown observation may still supply differing storage,
+and an earlier read that skipped a held row seed leaves its key unresolved.
+Both receivers cover partial, full, and on-demand paths. Each batch checks
+24 declared states and retains the CI history from PR #2493.
+
+The [follow-up review](oracle-reviews/2026-11-28-p6-metadata-bug-class.md#review-of-6483d37b1)
+adds four native SQLite witnesses. `sqlite-baseline-acceptance` compares
+accepted and rejected failed-read recoveries at source-read and durable cuts.
+`sqlite-reload-object-authority` checks that an unknown reload can update
+metadata without claiming an unchanged row under either active or retired
+demand. `sqlite-notice-across-restart` compares a fresh hydration seed in the
+new run with and without a delayed notice from the old run.
+`sqlite-coordinator-inline-metadata` compares a receiving source, persisted
+metadata and `pullSince` for both inline and explicit metadata writes. These
+histories use real Node SQLite and the real coordinator.
+
+The follow-up sweep extends the recovery witness through a cleanup from the
+row-key callback, an explicit source metadata write, and a late hydration
+seed. The reload witness compares named and unknown writes over equal and
+changed rows. In the held histories, a source read sees accepted peer
+metadata while `DbClient.dehydrate()` still reports the applied cache.
+The typed SQLite reopen oracle also checks inline metadata in replay.
+`db-client-hydration.held-metadata-authority` checks the same D5 rule
+through bare core. A late seed preserves a held source write and replaces
+held seed metadata, including when the late seed names no metadata.
+The reload witness also covers a missed row or metadata-only notice followed
+by a gap on the next peer notice. Its optional detailed response carries real
+SQLite replay deltas. The witness checks the receiving source's row and metadata
+authority under active and retired demand.
+
+The `sqlite-named-gap-trigger` campaign checks that a keys-only recovery
+through a delivered notice keeps the named writes. A peer can replace the
+receiver's own rowless metadata, and an equal named row still defeats a later
+seed. Later writes and deletes can enter before the pull reply or before the
+SQLite read. `sqlite-notice-across-restart` also holds a real source notice
+for an old rowless write, then delivers it to the replacement receiver
+before its first demand. It checks the same-version keys-only reply and
+the absence of old run-only metadata from both SQLite and the restarted source.
+
+The [public mutation audit](oracle-reviews/2026-11-30-p6-public-mutation-audit.md)
+checks the source receipt and metadata after a failed gap pull or omitted
+optional sync control. It also checks the exposed authoritative base after
+retired-demand deletion and the public rows after a delayed same-term
+notice around reset. The controlled validation campaign constructs and
+measures the optional metadata API cases for bounded reads, targeted
+notices, and full peer reloads. The native SQLite campaign checks the
+triggering notice's metadata after real storage fallback and named
+metadata on a retained hydration seed. The follow-up also measures source
+and provider promise settlement after reentrant cleanup or reload, fresh
+preload while retired work is gated, and source acceptance after a cache
+rotation. The controlled and native SQLite row-key cases compare
+retirement of a storage read and its next sync run. The controlled
+provider schedules do not establish native multi-tab timing.
+
+The [targeted review](oracle-reviews/2026-11-30-p6-public-mutation-audit.md#targeted-review-of-cb7a23a23)
+adds detailed and rejected gap controls that check the earlier source
+publication. A named metadata reread compares equal and changed values and
+clears against a later seed. An older deletion and a legacy notice use the
+newer durable metadata over a prior source write. The controlled retirement
+property holds a gap reply, claim renewal, or position read across cleanup
+or reload and compares fresh source acceptance. The resume property checks
+ordinary fulfillment even when its public rows already agree.
+
+The [remaining-anchor review](oracle-reviews/2026-11-30-p6-public-mutation-audit.md#public-guarantees-in-the-46-remaining-results)
+checks the next contiguous notice while replay is held, the live notice
+after an older certified prefix, and an equal durable read with a named
+rowless set. Its native recovery histories preserve a named set through
+an unrelated later write, a metadata-free creation, and another reread.
+They also apply a newer same-key named edit when the scoped replay covers
+that cut. The controlled receiver crosses position and snapshot provider
+capabilities, active filters, retired demand, and expired or missing
+replay evidence. Public row and receipt comparisons detect failures from
+broken reply routing. A controlled lifetime test stops obsolete replay
+before it can renew the replacement claim.
+The [provider-work follow-up](oracle-reviews/2026-11-30-p6-public-mutation-audit.md#five-outstanding-anchors)
+also checks that a keys-only gap reuses the complete retired-demand read
+or asks for the position without materializing extra rows. It varies the
+provider's capabilities and judges work at the provider interface. The
+same follow-up checks that a scoped notice refreshes the retained demand
+without applying its metadata, and that a targeted read leaves the public
+row alone while the source owns the next commit. The Chromium OPFS
+witnesses continue to exercise the real receiving path.
+The [follow-up after the first push](oracle-reviews/2026-11-30-p6-public-mutation-audit.md#follow-up-after-the-first-push)
+also judges the provider reads that may begin after cleanup, the
+subscription and source metadata after unchanged reconciliation, and
+the durable row when a targeted notice loses mutation order or contains
+an equal value from an earlier write. Its complete replay history
+observes removal of already visible rowless metadata.
+The paginated peer-notice property crosses a deletion and a metadata-only
+notice with limit, offset, and cursor demands. It checks the final public
+page, the source metadata, and whether the provider reread the page.
+Offset and cursor histories also check that an unchanged cached sibling
+can still accept a later DbClient seed after the page is reread.
+
+The peer position oracle now compares provider reads for a filtered limit,
+offset, and cursor with an already accepted out-of-filter row. It also checks
+a filter with an out-of-filter hydration seed. Those reads require no full
+validation. The suffix history applies a later rowless set to an unrelated
+key and checks that it remains absent from the receiving source's metadata.
+The scoped notice driver can start recovery while the notice waits to enter
+the storage scope. It compares the notice's acquisition and provider work
+before recovery can acquire demand itself.
+
+The paginated oracle also queues a second peer delete while the first
+reread is held. A fresh acquisition made before the next read starts waits
+and sees the newer page. The validation oracle compares the active index
+declarations with the provider's full-read context. Its unrelated delete
+history observes previously delivered rowless metadata for a key outside the
+read and the delivered notice.
+The position oracle also uses a managed provider that materializes rows only
+on request. The comparison checks the accepted row outside active demand
+after validation, along with its metadata.
+
+`persistence.eager-reset-during-startup-metadata` holds an eager startup read
+at an unscheduled provider while a reset publishes a new baseline. It checks
+that the source starts with the new cursor and source progress evidence. A
+reset after startup checks both baseline publications and the original source
+entry. The real Chromium OPFS FIFO receiver still checks scheduled startup.
+The on-demand startup stream property delivers a delayed notice after
+metadata-only startup. The source keeps the cleared metadata absent. The
+neighboring history applies a new notice at the next stream position.
+The managed startup property expires a claim during a held metadata
+snapshot. It checks the source's cursor and the claim used to request
+the startup index. A live-claim control uses the original cursor.
+The startup lifetime property returns a retired metadata read after a new
+run becomes ready. It compares the cursor at source entry and after the
+retired read returns.
+
+The eager reset recovery property starts scoped recovery from a Collection
+change callback or after the reset read. It observes whether the source
+can commit and publish a rebuild after recovery.
+The targeted row owner also compares complete delete notices at 127 and
+128 keys with a full reload. The named deletions publish while the
+provider read is held. The full reload waits for durable row evidence.
+The row metadata transport oracle judges the last effective write for
+each typed key. The native SQLite owner also checks an inline metadata
+clear on a retained row, including the delete operation in its replay.
+
+The peer replacement oracle also delivers an unrelated DbClient chunk
+between writes in an active replacement. It compares readiness, both
+replaced rows, and both seeds. The Collection open-write-intent oracle
+checks that the same rebase preserves a partial update's omitted field
+and still rejects a real source insert overtaken by a nested source write.
+
+The same peer replacement driver submits an upstream commit from the row
+key callback and after replacement. Both receipts owe the same visible and
+durable row. The Collection admission oracle checks key extraction, row
+metadata inside an open transaction, and settled rows and receipts. It
+covers retired controls, invalidated transactions, invalid keys, duplicate
+and equal inserts, and the development diagnostic for a reused row.
+
+The retired peer oracle checks delivery to the original coordinator
+subscription before and after cleanup, including during setup. It also
+reuses a request object after a peer callback reloads the Collection.
+Before the new storage scope opens, a repeated acquisition must wait.
+
+The staged metadata dependency oracle distinguishes passive reads,
+queued sets and deletes, and an open set or delete that hides a queued
+write from get or list. It compares successor receipts and durable
+metadata after the predecessor aborts.
+
+The reload-class witness registers its 29 fixed histories and its
+determinism check as 30 Vitest cases on real Chromium OPFS. The Playwright
+cases use the same browser driver, model, and reload comparison.
+
+The source claim property pauses renewal while a reload replaces the
+run. The old receipt rejects with `AbortError` whether the replacement
+starts or its cache claim fails. The replacement owns its exact startup
+error. The generated replay also expires a queued claim after its
+baseline read and checks the rejected receipt and the next durable write.
+
+`persistence.durable-resume-declarations` crosses reserved and unreserved
+source writes with and without a predecessor cursor. It checks the
+certified key set and the provider's durable row and cursor.
+`persistence.subset-handoff-receipt` checks that a subset load and a
+buffered source receipt share the same error when the row-key callback
+aborts application. Its successful control checks both receipts and
+the durable row. A partial update over a DbClient seed also preserves the
+fields the source did not write, including when SQLite had no seed row.
+
+The independent review adds controlled validation histories in which an
+unrelated notice refreshes a cache seed and a later DbClient chunk replaces
+it. The named and unknown-author neighbors establish source authority.
+Reentrant reload histories observe the replacement seed after the next
+bounded read. The native peer-order property compares a live notice and
+detailed replay with the receiving source and a fresh sync run. The
+native baseline property also observes recovery after a bare seed was
+deleted before reload, at the source receipt before gap recovery.
+
+P6 bug-class closeout (2026-11-28,
+[review record](oracle-reviews/2026-11-28-p6-metadata-bug-class.md)): auditing
+PR #2303's unreviewed commits (`60ace06b`, `12558a9d38`) closed three additional
+production defects in the same bug class across `src/persisted.ts` and
+`src/broadcast-coordinator.ts`:
+1. Named metadata-free peer row updates (`rowUpdate`, `rowMetadataMutations: []`)
+   no longer mark `runMetadataWriters` as `'peer'`, preserving D16 run-only
+   metadata and held `DbClient` seed metadata on controlled and native SQLite
+   receivers while unmasking differing stored metadata after an unknown-author
+   reload once a named notice ends a held seed (D13/D15/D18). Covered by
+   `peer row update keeps metadata` in
+   `sync-metadata-session.{persisted,sqlite}-missing-row-metadata` (39 states per
+   host) and `peer row update over a held seed` in `persisted-peers*`.
+2. Failed local `loadSubset` baseline recovery (`prependHydrationRows`) no
+   longer copies cached baseline metadata onto `baselineOperations` or
+   `openTransaction.rowMetadataWrites`, eliminating spurious
+   `rowMetadataMutations` and preserving seed authority (D4/D9/D18) for both
+   already-seeded and unhydrated cached rows (`seedBaselineMetadata`). Covered
+   by `sync-metadata-session.{persisted,sqlite}-read-hold-durability` and
+   `sync-metadata-write-work.test.ts`.
+   Both session campaigns also check the settled durable value across
+   unhydrated partial updates with an early seed, a late seed, or no seed.
+   A late seed that supplied no row leaves the durable merge base intact.
+   The controlled `sync-metadata-session.persisted-restart-seed-metadata`
+   campaign compares two runs of the same Collection with the same durable
+   adapter. After cleanup, a failed read recovers the cached row's metadata
+   beneath partial source updates regardless of a bare, metadata-bearing, or
+   absent seed in the old run. The mutant that skips clearing bare metadata
+   seed authority in core cleanup fails at the second run's release.
+3. Retired on-demand validation (`reloadActiveSubsetsUnsafe`,
+   `applyRowsToCollection`) now inspects
+   `collection._state.acceptedSyncedEntries()` rather than `collection.base`,
+   preventing core-held rows deleted or updated by peers while demand is retired
+   from resurrecting after the hold releases.
+   Covered by `sync-metadata-session.persisted-retired-demand-held-rows` (6
+   declared states, 8 runs per campaign). A cached row that changes during
+   an unknown-author read becomes a source row. A later equal reinsert
+   keeps its metadata. The unchanged cached row remains a seed, so a
+   fresh insert of the same value can still replace its metadata.
+   The controlled `persistence.accepted-row-validation` campaign also checks
+   that a complete durable read preserves an unchanged, locally confirmed
+   row's `$origin`, and that a peer rescan after empty demand retires receives
+   collection metadata with no row reads. Complete and bounded reads cross
+   row keys and limits, with changed-row and metadata-only controls. The
+   equality-skip mutant M2147 reports a remote origin. The empty-baseline
+   guard mutant M3328 records a full row read.
 
 Repaired counterexample, **META-CI-051-S001**: an enclosing update reads a
 cached row, an inner transaction deletes that row and sets its metadata while

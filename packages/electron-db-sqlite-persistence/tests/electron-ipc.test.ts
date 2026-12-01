@@ -985,6 +985,8 @@ describe(`electron sqlite persistence bridge`, () => {
     const setAppliedTransaction = metadataSetHarness.appliedTransactions[0]
     const setCommittedPayload = metadataSetHarness.committedPayloads[0]
 
+    // The storage transaction carries the metadata on the row mutation.
+    // The coordinator projects it into the notice's metadata list.
     expect({
       response:
         setResponse.ok === true
@@ -995,8 +997,6 @@ describe(`electron sqlite persistence bridge`, () => {
           : setResponse,
       appliedTransactionCount: metadataSetHarness.appliedTransactions.length,
       appliedMutation: setAppliedTransaction?.mutations[0],
-      appliedRowMetadataMutations:
-        setAppliedTransaction?.rowMetadataMutations ?? null,
       committedPayloadCount: metadataSetHarness.committedPayloads.length,
       committedType: setCommittedPayload?.type,
       committedRowMetadataMutations:
@@ -1017,13 +1017,6 @@ describe(`electron sqlite persistence bridge`, () => {
         metadataChanged: true,
         metadata: { source: `local`, revision: 2 },
       },
-      appliedRowMetadataMutations: [
-        {
-          type: `set`,
-          key: `todo-1`,
-          value: { source: `local`, revision: 2 },
-        },
-      ],
       committedPayloadCount: 1,
       committedType: `tx:committed`,
       committedRowMetadataMutations: [
@@ -1102,8 +1095,6 @@ describe(`electron sqlite persistence bridge`, () => {
           : deleteResponse,
       appliedTransactionCount: metadataDeleteHarness.appliedTransactions.length,
       appliedMutation: deleteAppliedTransaction?.mutations[0],
-      appliedRowMetadataMutations:
-        deleteAppliedTransaction?.rowMetadataMutations ?? null,
       committedPayloadCount: metadataDeleteHarness.committedPayloads.length,
       committedType: deleteCommittedPayload?.type,
       committedRowMetadataMutations:
@@ -1124,7 +1115,6 @@ describe(`electron sqlite persistence bridge`, () => {
         metadataChanged: true,
         metadata: undefined,
       },
-      appliedRowMetadataMutations: [{ type: `delete`, key: `todo-1` }],
       committedPayloadCount: 1,
       committedType: `tx:committed`,
       committedRowMetadataMutations: [{ type: `delete`, key: `todo-1` }],
