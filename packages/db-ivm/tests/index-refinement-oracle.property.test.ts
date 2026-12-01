@@ -43,7 +43,14 @@
  * concentrated histories so generated runs and constructed histories both
  * exercise small linear buckets (`small-bucket`, <= 2 entries), hash-promoted
  * buckets (`hash-promoted-bucket`, > 2 entries), and full drains without
- * promotion.
+ * promotion. Its constructed mixed-prefix history builds one key whose prefixes
+ * hold a promoted bucket beside a single value and a two-entry bucket
+ * (`mixed-prefix-bucket-promoted`), demotes one promoted prefix while another
+ * stays promoted (`promoted-prefix-demoted-beside-promoted`), and drains and
+ * refills the key (`mixed-prefix-key-refilled`). These states are read from
+ * each key's `get` result: a bucket is the entries that share a prefix, a
+ * bucket of three or more entries is promoted, and it stays promoted until it
+ * shrinks to one entry.
  *
  * Read-snapshot law (`ivm.index-get-snapshot`): `get` returns the entries
  * that the key holds at the call, and that array and its entries stay as they
@@ -53,7 +60,11 @@
  * which the caller changes the Index, the entry it changes, and whether it
  * removes that entry or raises its multiplicity. `get` is the only read of a
  * key's entries: the iterator methods that `main` had are gone, and `join`
- * reads `get` too.
+ * reads `get` too. The history also chooses how many prefixes the rows sit
+ * under (`spread`, one to three), so `get` concatenates several bucket lists,
+ * and whether the caller reads the key again after its change (`reread`). The
+ * law covers that second array too: it holds the entries the key holds after
+ * the change, and the first array stays as it was returned.
  *
  * Collision-safety law (`ivm.index-hash-collision`): two distinct values can
  * share a 32-bit digest. Each history runs under one of two digests. The
@@ -90,6 +101,20 @@
  * history with neither kind of value never throws. The history mixes ordinary,
  * cyclic, and deep values in any order, so a rejection happens at promotion
  * and inside a bucket that is already promoted.
+ *
+ * Throwing-append observation (`ivm.index-append-rejection`): `join` appends a
+ * whole delta `Index` with `append`, which calls `addValue` once per delta
+ * entry, so a rejected entry can arrive after applied ones. No law in the
+ * repository promises what a throwing `append` leaves behind: atomicity is an
+ * internal invariant of the Index, not a public guarantee (maintainer decision,
+ * 2026-11-30), and `ivm.index-atomic-promotion` covers one `addValue` only. The
+ * property records the state after each `append` and judges only what the
+ * multiset contract already promises. A non-throwing append adds the whole
+ * delta. A throwing append changes no entry outside the delta, leaves each delta
+ * entry at its prior or fully applied multiplicity, and leaves `has` and
+ * presence equal to the entries it holds. Which delta entries stay applied is a
+ * proposed law that this file does not decide. The `measured` states count the
+ * outcomes that the current code produces.
  *
  * Production driver: a fresh `Index` receives each addition through
  * `addValue`, `ivm.index-update-work` also exercises `append`, and
@@ -318,6 +343,58 @@ function indexExpectations(
   return expected
 }
 
+// Mixed-prefix storage reach, read from one key's `get` result after each
+// addition. A bucket is the entries under one prefix; unprefixed values form
+// one bucket. A bucket of three or more entries is promoted, it stays promoted
+// while it holds two or more, and one entry demotes it. A key whose buckets
+// hold a promoted, a single, and a two-entry bucket at once is mixed.
+type MixedPrefixEvent =
+  | `mixed-prefix-bucket-promoted`
+  | `promoted-prefix-demoted-beside-promoted`
+  | `mixed-prefix-key-refilled`
+
+type MixedPrefixReach = {
+  promoted: Set<string>
+  wasMixed: boolean
+  drained: boolean
+}
+
+function trackMixedPrefixes(
+  reach: MixedPrefixReach,
+  entries: ReadonlyArray<[Value, number]>,
+): Array<MixedPrefixEvent> {
+  const events: Array<MixedPrefixEvent> = []
+  const counts = new Map<string, number>()
+  for (const [value] of entries) {
+    const bucket = Array.isArray(value)
+      ? scalarIdentity(value[0])
+      : `unprefixed`
+    counts.set(bucket, (counts.get(bucket) ?? 0) + 1)
+  }
+  const sizes = [...counts.values()]
+  if (sizes.some((n) => n >= 3) && sizes.includes(1) && sizes.includes(2)) {
+    events.push(`mixed-prefix-bucket-promoted`)
+    reach.wasMixed = true
+  }
+  for (const [bucket, n] of counts) if (n >= 3) reach.promoted.add(bucket)
+  for (const bucket of [...reach.promoted]) {
+    const n = counts.get(bucket) ?? 0
+    if (n === 0) reach.promoted.delete(bucket)
+    else if (n === 1) {
+      reach.promoted.delete(bucket)
+      const stays = [...reach.promoted].some((o) => (counts.get(o) ?? 0) >= 2)
+      if (stays) events.push(`promoted-prefix-demoted-beside-promoted`)
+    }
+  }
+  if (entries.length === 0) {
+    if (reach.wasMixed) reach.drained = true
+  } else if (reach.drained) {
+    events.push(`mixed-prefix-key-refilled`)
+    reach.drained = false
+  }
+  return events
+}
+
 // Record every public observation at its original per-addition cut, so later
 // index changes cannot rewrite it. Record duplicate
 // identities and zero-weight entries separately so consolidation bugs fail
@@ -334,6 +411,7 @@ function driveIndex(
   // allocates while it is built and while it adds, and pause the count while
   // the hashing module runs.
   const RealMap = Map
+  const sawMixed = new Set<MixedPrefixEvent>()
   let counting = false
   let mapAllocations = 0
   const paused =
@@ -378,6 +456,7 @@ function driveIndex(
         prefixIdentity: mode === `prefixIdentity`,
       })
       counting = false
+      const mixedReach = new RealMap<string, MixedPrefixReach>()
       for (const [step, addition] of additions.entries()) {
         counting = true
         index.addValue(addition.key, [addition.value, addition.multiplicity])
@@ -397,6 +476,14 @@ function driveIndex(
             values.set(id, (values.get(id) ?? 0) + multiplicity)
           }
           if (trackReach && mode === `structural`) {
+            const reach = mixedReach.get(key) ?? {
+              promoted: new Set<string>(),
+              wasMixed: false,
+              drained: false,
+            }
+            mixedReach.set(key, reach)
+            for (const event of trackMixedPrefixes(reach, rawEntries))
+              sawMixed.add(event)
             const perPrefix = new RealMap<string, number>()
             for (const [entryValue] of rawEntries) {
               const bucket = Array.isArray(entryValue)
@@ -426,6 +513,7 @@ function driveIndex(
     if (trackReach) {
       if (sawSmallBucket) observe(`reach`, `small-bucket`)
       if (sawPromotedBucket) observe(`reach`, `hash-promoted-bucket`)
+      for (const state of sawMixed) observe(`reach`, state)
     }
   }
 }
@@ -513,6 +601,38 @@ function buildSmallDrainedAdditions(
   ]
 }
 
+// One key whose prefixes are a string, a number, `NaN`, and a bigint. The
+// `a` and `1n` buckets promote; `1` stays single and `NaN` holds two entries
+// when the `a` bucket is promoted, so the key is mixed. Then `a` demotes to one
+// entry while `1n` stays promoted, the key drains, and it refills. Only `k2`
+// takes generated noise, as in the builders above.
+function buildMixedPrefixAdditions(
+  base: ReadonlyArray<Addition>,
+): Array<Addition> {
+  return [
+    ...base.slice(0, 2).map((item): Addition => ({ ...item, key: `k2` })),
+    add([`a`, 0], 1),
+    add([`a`, 1], 1),
+    add([`a`, 2], 1),
+    add([1, 0], 1),
+    add([Number.NaN, 0], 1),
+    add([Number.NaN, 1], 1),
+    add([BigInt(1), 0], 1),
+    add([BigInt(1), 1], 1),
+    add([BigInt(1), 2], 1),
+    add([`a`, 1], -1),
+    add([`a`, 2], -1),
+    add([1, 0], -1),
+    add([Number.NaN, 0], -1),
+    add([`a`, 0], -1),
+    add([Number.NaN, 1], -1),
+    add([BigInt(1), 0], -1),
+    add([BigInt(1), 1], -1),
+    add([BigInt(1), 2], -1),
+    add([`a`, 3], 1),
+  ]
+}
+
 const promotedBucketValueArb: fc.Arbitrary<Value> = fc.oneof(
   fc.tuple(
     fc.constantFrom<Prefix>(Number.NaN, 0, -0, 1, `1`, BigInt(1), `a`),
@@ -568,6 +688,17 @@ const promotedBucketArbitrary: fc.Arbitrary<Array<Addition>> = fc.oneof(
       ),
     ),
   },
+  // Several prefixes of different kinds in one key, so buckets promote beside
+  // singles and pairs and demote while others stay promoted.
+  {
+    weight: 1,
+    arbitrary: concentratedBucketArb(
+      fc.tuple(
+        fc.constantFrom<Prefix>(`a`, 1, Number.NaN, BigInt(1)),
+        fc.integer({ min: 0, max: 2 }),
+      ),
+    ),
+  },
 )
 
 // The direct-storage shortcut. `indexes.ts` promises a storage shortcut that
@@ -597,7 +728,38 @@ const promotionConstructed: ReadonlyArray<ConstructedHistory<Array<Addition>>> =
       enters: [`small-bucket`],
       build: (base) => buildSmallDrainedAdditions(base),
     },
+    {
+      name: `mixed prefixes: promoted, demoted beside promoted, drained, and refilled`,
+      enters: [
+        `mixed-prefix-bucket-promoted`,
+        `promoted-prefix-demoted-beside-promoted`,
+        `mixed-prefix-key-refilled`,
+      ],
+      build: (base) => buildMixedPrefixAdditions(base),
+    },
   ]
+
+// Corrupt the first or last `k1` cut that `select` accepts.
+function corruptIndexCut(
+  trace: ReadonlyArray<Observation>,
+  select: (snapshot: IndexSnapshot) => boolean,
+  mutate: (snapshot: IndexSnapshot) => IndexSnapshot,
+  pick: `first` | `last`,
+): Array<Observation> {
+  const selected = trace.flatMap((entry, index) =>
+    entry.checkpoint !== `reach` &&
+    entry.checkpoint.endsWith(` for k1`) &&
+    select(entry.value as IndexSnapshot)
+      ? [index]
+      : [],
+  )
+  const target = pick === `first` ? selected[0] : selected.at(-1)
+  return trace.map((entry, index) =>
+    index === target
+      ? { ...entry, value: mutate(entry.value as IndexSnapshot) }
+      : entry,
+  )
+}
 
 function corruptFirstIndexCut(
   trace: ReadonlyArray<Observation>,
@@ -1792,6 +1954,11 @@ type SnapshotHistory = {
   // The entry that the caller changes, by insertion position modulo `size`.
   target: number
   action: `remove` | `raise`
+  // With `prefixed`, the number of prefixes the rows sit under, so `get`
+  // concatenates that many bucket lists. Row i sits under prefix i modulo it.
+  spread: number
+  // The caller reads the key again with `get` after its change.
+  reread: boolean
 }
 
 const snapshotArbitrary: fc.Arbitrary<SnapshotHistory> = fc.record({
@@ -1801,7 +1968,13 @@ const snapshotArbitrary: fc.Arbitrary<SnapshotHistory> = fc.record({
   visit: fc.integer({ min: 0, max: 7 }),
   target: fc.integer({ min: 0, max: 7 }),
   action: fc.constantFrom(`remove` as const, `raise` as const),
+  spread: fc.integer({ min: 1, max: 3 }),
+  reread: fc.boolean(),
 })
+
+// A row, or a row under its bucket's prefix. The prefix is any string, since
+// `spread` builds `p0`, `p1`, and `p2`.
+type SnapshotValue = CollisionRow | [string, CollisionRow]
 
 type SnapshotCut = {
   // The `get` result as returned, before the walk, in its own order.
@@ -1811,6 +1984,8 @@ type SnapshotCut = {
   // The same array, read again after the walk, in order.
   after: Array<[string, number]>
   entries: Array<[string, number]>
+  // The key read again after the change, when the history rereads it.
+  reread: Array<[string, number]> | null
 }
 
 type SnapshotExpected = {
@@ -1851,14 +2026,19 @@ function driveSnapshot(
   const spy = vi.spyOn(hashing, `hash`)
   if (history.collide) spy.mockReturnValue(7)
   try {
-    const index = new Index<string, CollisionValue>()
-    const project = ([value, mult]: [CollisionValue, number]): [
+    const index = new Index<string, SnapshotValue>()
+    const project = ([value, mult]: [SnapshotValue, number]): [
       string,
       number,
     ] => [Array.isArray(value) ? value[1].id : value.id, mult]
+    // A bucket is the rows under one prefix; `get` lists each bucket in turn.
+    const bucketOf = (value: SnapshotValue): string =>
+      Array.isArray(value) ? value[0] : ``
     const values = Array.from({ length: history.size }, (_, i) => {
       const row: CollisionRow = { id: `item-${i}`, value: i }
-      return (history.prefixed ? [`p`, row] : row) satisfies CollisionValue
+      return (
+        history.prefixed ? [`p${i % history.spread}`, row] : row
+      ) satisfies SnapshotValue
     })
     for (const value of values) index.addValue(`k1`, [value, 1])
 
@@ -1867,6 +2047,7 @@ function driveSnapshot(
     const read = index.get(`k1`)
     const returned = read.map(project)
     const walked: Array<[string, number]> = []
+    let reread: Array<[string, number]> | null = null
     for (let position = 0; position < read.length; position++) {
       walked.push(project(read[position]!))
       if (position !== visit) continue
@@ -1877,10 +2058,24 @@ function driveSnapshot(
           : walked.some(([id]) => id === targetId)
             ? `earlier`
             : `later`
+      // The change lands in another bucket than the walked entry's.
+      const otherBucket =
+        history.prefixed && bucketOf(read[position]![0]) !== bucketOf(target)
       if (history.action === `remove`)
         observe(`reach`, `removes-${relation}-entry`)
       else if (relation === `later`) observe(`reach`, `raises-later-entry`)
+      if (otherBucket)
+        observe(
+          `reach`,
+          history.action === `remove`
+            ? `removes-other-prefix-entry`
+            : `raises-other-prefix-entry`,
+        )
       index.addValue(`k1`, [target, history.action === `remove` ? -1 : 1])
+      if (history.reread) {
+        reread = index.get(`k1`).map(project).sort(byLabel)
+        observe(`reach`, `reread-after-change`)
+      }
     }
 
     observe(`after walk`, {
@@ -1888,11 +2083,14 @@ function driveSnapshot(
       walked,
       after: read.map(project),
       entries: index.get(`k1`).map(project).sort(byLabel),
+      reread,
     } satisfies SnapshotCut)
     observe(
       `reach`,
       history.size <= 2 ? `small-bucket-read` : `promoted-bucket-read`,
     )
+    if (history.prefixed && history.spread >= 2 && history.size >= 2)
+      observe(`reach`, `multi-bucket-read`)
     // A bucket of two never hashes, so only a promoted bucket reads colliding
     // storage.
     if (history.collide && history.size >= 3)
@@ -1931,7 +2129,16 @@ function checkSnapshot(
         `summed multiplicities`,
         actual.entries,
         expected.entries,
-      )
+      ) ??
+      // A reread after the change holds the entries that the change left.
+      (actual.reread === null
+        ? undefined
+        : differs(
+            checkpoint,
+            `summed multiplicities`,
+            actual.reread,
+            expected.entries,
+          ))
     if (mismatch) return mismatch
   }
   return pass
@@ -1948,6 +2155,7 @@ const snapshotConstructed: ReadonlyArray<ConstructedHistory<SnapshotHistory>> =
       enters: [`small-bucket-read`, `removes-current-entry`],
       build: (history) => ({
         ...history,
+        spread: 1,
         size: 2,
         visit: history.visit % 2,
         target: history.visit % 2,
@@ -1961,6 +2169,7 @@ const snapshotConstructed: ReadonlyArray<ConstructedHistory<SnapshotHistory>> =
         const size = 3 + (history.size % 6)
         return {
           ...history,
+          spread: 1,
           size,
           collide: false,
           visit: history.visit % size,
@@ -1980,6 +2189,7 @@ const snapshotConstructed: ReadonlyArray<ConstructedHistory<SnapshotHistory>> =
         const size = 3 + (history.size % 6)
         return {
           ...history,
+          spread: 1,
           size,
           collide: true,
           visit: history.visit % size,
@@ -1996,6 +2206,7 @@ const snapshotConstructed: ReadonlyArray<ConstructedHistory<SnapshotHistory>> =
         const visit = 1 + (history.visit % (size - 1))
         return {
           ...history,
+          spread: 1,
           size,
           visit,
           target: history.target % visit,
@@ -2011,6 +2222,7 @@ const snapshotConstructed: ReadonlyArray<ConstructedHistory<SnapshotHistory>> =
         const visit = history.visit % (size - 1)
         return {
           ...history,
+          spread: 1,
           size,
           visit,
           target: visit + 1 + (history.target % (size - 1 - visit)),
@@ -2026,6 +2238,7 @@ const snapshotConstructed: ReadonlyArray<ConstructedHistory<SnapshotHistory>> =
         const visit = history.visit % (size - 1)
         return {
           ...history,
+          spread: 1,
           size,
           visit,
           target: visit + 1 + (history.target % (size - 1 - visit)),
@@ -2033,7 +2246,329 @@ const snapshotConstructed: ReadonlyArray<ConstructedHistory<SnapshotHistory>> =
         }
       },
     },
+    // With two prefixes, `get` lists the rows of prefix p0 (rows 0 and 2) and
+    // then of p1 (rows 1 and 3), so the first walked entry is row 0. Row 1 is
+    // then in another bucket, which the walk reaches next.
+    {
+      name: `entry removed from another prefix bucket, then reread`,
+      enters: [
+        `multi-bucket-read`,
+        `removes-other-prefix-entry`,
+        `reread-after-change`,
+      ],
+      build: (history) => ({
+        ...history,
+        prefixed: true,
+        spread: 2,
+        size: 4,
+        collide: false,
+        visit: 0,
+        target: 1,
+        action: `remove`,
+        reread: true,
+      }),
+    },
+    {
+      name: `entry raised in another prefix bucket during the walk`,
+      enters: [`multi-bucket-read`, `raises-other-prefix-entry`],
+      build: (history) => ({
+        ...history,
+        prefixed: true,
+        spread: 2,
+        size: 4,
+        collide: false,
+        visit: 0,
+        target: 1,
+        action: `raise`,
+        reread: false,
+      }),
+    },
+    // Promoted buckets: each prefix holds four rows, so the first walked row
+    // (row 0, prefix p0) and the removed row (row 1, prefix p1) sit in buckets
+    // that are both promoted.
+    {
+      name: `entry removed from another promoted prefix bucket`,
+      enters: [
+        `multi-bucket-read`,
+        `promoted-bucket-read`,
+        `removes-other-prefix-entry`,
+      ],
+      build: (history) => ({
+        ...history,
+        prefixed: true,
+        spread: 2,
+        size: 8,
+        collide: false,
+        visit: 0,
+        target: 1,
+        action: `remove`,
+        reread: false,
+      }),
+    },
+    // Three prefixes: the walk lists p0 (rows 0 and 3), p1 (rows 1 and 4), and
+    // p2 (rows 2 and 5). The first walked row is row 0 and the removed row,
+    // row 2, is in the third bucket.
+    {
+      name: `three prefixes: entry removed from a third bucket`,
+      enters: [`multi-bucket-read`, `removes-other-prefix-entry`],
+      build: (history) => ({
+        ...history,
+        prefixed: true,
+        spread: 3,
+        size: 6,
+        collide: false,
+        visit: 0,
+        target: 2,
+        action: `remove`,
+        reread: false,
+      }),
+    },
   ]
+
+// ---------------------------------------------------------------------------
+// Throwing append, `ivm.index-append-rejection`. `join` appends a delta Index,
+// and `Index.append` calls `addValue` for each delta entry in the order that
+// `get` returns the delta. A rejected entry can therefore arrive after applied
+// ones, and the state that a throwing append leaves is measured here.
+// ---------------------------------------------------------------------------
+
+type AppendHistory = {
+  prefixed: boolean
+  // Rows that the key holds before the append.
+  target: Array<AtomicStep>
+  // One or two delta entries, in the order the delta holds them.
+  delta: Array<AtomicStep>
+}
+
+const appendStep = (id: number, kind: AtomicKind): AtomicStep => ({
+  id,
+  kind,
+  multiplicity: 1,
+})
+
+const appendArbitrary: fc.Arbitrary<AppendHistory> = fc.record({
+  prefixed: fc.boolean(),
+  target: fc.array(
+    fc.record({
+      id: fc.integer({ min: 0, max: 5 }),
+      kind: fc.constant<AtomicKind>(`row`),
+      multiplicity: fc.constantFrom(-1, 1, 2),
+    }),
+    { maxLength: 4 },
+  ),
+  delta: fc.array(
+    fc.record({
+      id: fc.integer({ min: 0, max: 5 }),
+      kind: fc.constantFrom<AtomicKind>(`row`, `cyclic`, `deep`),
+      multiplicity: fc.constantFrom(-2, -1, 1, 2),
+    }),
+    { minLength: 1, maxLength: 2 },
+  ),
+})
+
+type AppendCut = {
+  // The name of the thrown error, or null when the append returned.
+  threw: string | null
+  before: Array<[string, number]>
+  // The delta's labels in the order that `get` returned them.
+  deltaOrder: Array<string>
+  entries: Array<[string, number]>
+  has: boolean
+  presence: IndexPresence
+}
+
+type AppendExpected = {
+  before: Map<string, number>
+  delta: Map<string, number>
+  // The entries after a full append: the target plus the whole delta.
+  applied: Array<[string, number]>
+  // A throw is legal only when the delta holds a value that `hash` rejects.
+  mayThrow: boolean
+}
+
+// The model sums each side by label, as the multiset contract does. It says
+// nothing about which delta entries a throwing append applies.
+function sumByLabel(steps: ReadonlyArray<AtomicStep>): Map<string, number> {
+  const sums = new Map<string, number>()
+  for (const step of steps) {
+    const label = atomicStepLabel(step)
+    const sum = (sums.get(label) ?? 0) + step.multiplicity
+    if (sum === 0) sums.delete(label)
+    else sums.set(label, sum)
+  }
+  return sums
+}
+
+function expectedAppend(history: AppendHistory): AppendExpected {
+  const before = sumByLabel(history.target)
+  const delta = sumByLabel(history.delta)
+  const applied = new Map(before)
+  for (const [label, mult] of delta) {
+    const sum = (applied.get(label) ?? 0) + mult
+    if (sum === 0) applied.delete(label)
+    else applied.set(label, sum)
+  }
+  return {
+    before,
+    delta,
+    applied: [...applied].sort(byLabel),
+    mayThrow: history.delta.some((step) => step.kind !== `row`),
+  }
+}
+
+function appendValue(step: AtomicStep, prefixed: boolean): AtomicValue {
+  const row = makeAtomicRow(step)
+  return prefixed ? [`p`, row] : row
+}
+
+// The target and the delta are built with `addValue`. The delta holds at most
+// two entries, so building it never promotes a bucket and never hashes.
+function driveAppend(
+  history: AppendHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const target = new Index<string, AtomicValue>()
+  for (const step of history.target)
+    target.addValue(`k1`, [
+      appendValue(step, history.prefixed),
+      step.multiplicity,
+    ])
+  const delta = new Index<string, AtomicValue>()
+  for (const step of history.delta)
+    delta.addValue(`k1`, [
+      appendValue(step, history.prefixed),
+      step.multiplicity,
+    ])
+  const before = projectAtomicEntries(target.get(`k1`))
+  const deltaOrder = delta.get(`k1`).map(([value]) => atomicValueLabel(value))
+
+  let threw: string | null = null
+  try {
+    target.append(delta)
+  } catch (error) {
+    threw = error instanceof Error ? error.name : `not an Error`
+  }
+  const entries = projectAtomicEntries(target.get(`k1`))
+  observe(`after append`, {
+    threw,
+    before,
+    deltaOrder,
+    entries,
+    has: target.has(`k1`),
+    presence: {
+      hasPresence: target.hasPresence(`k1`),
+      consolidatedMultiplicity: target.getConsolidatedMultiplicity(`k1`),
+      inPresenceKeys: new Set(target.getPresenceKeys()).has(`k1`),
+    },
+  } satisfies AppendCut)
+
+  // Measured outcome: whether a throwing append kept any delta entry.
+  const beforeSums = new Map(before)
+  const afterSums = new Map(entries)
+  const keptDelta = deltaOrder.some(
+    (label) => (afterSums.get(label) ?? 0) !== (beforeSums.get(label) ?? 0),
+  )
+  if (threw !== null)
+    observe(
+      `reach`,
+      keptDelta
+        ? `rejected-append-keeps-delta-entry`
+        : `rejected-append-keeps-no-delta-entry`,
+    )
+  const firstRejected = deltaOrder.findIndex((label) => !ordinary(label))
+  if (threw !== null && firstRejected > 0)
+    observe(`reach`, `throw-after-ordinary-delta-entry`)
+  if (
+    threw !== null &&
+    firstRejected === 0 &&
+    deltaOrder.slice(1).some(ordinary)
+  )
+    observe(`reach`, `throw-before-ordinary-delta-entry`)
+  if (threw === null && deltaOrder.every(ordinary))
+    observe(`reach`, `ordinary-append-applies-delta`)
+}
+
+// The laws that the multiset contract promises after a throwing append, not
+// the ones it leaves open. Each entry label is either held before or in the
+// delta; a label outside the delta keeps its prior multiplicity; a delta label
+// is at its prior or its fully applied multiplicity. Presence and `has` follow
+// the entries that `get` returns.
+function checkAppend(
+  _history: AppendHistory,
+  trace: ReadonlyArray<Observation>,
+  expected: AppendExpected,
+): Verdict {
+  for (const { checkpoint, value } of trace) {
+    if (checkpoint === `reach`) continue
+    const actual = value as AppendCut
+    const got = new Map(actual.entries)
+    const labels = new Set([
+      ...expected.before.keys(),
+      ...expected.delta.keys(),
+    ])
+    const lawHolds =
+      [...got.keys()].every((label) => labels.has(label)) &&
+      [...labels].every((label) => {
+        const current = got.get(label) ?? 0
+        const prior = expected.before.get(label) ?? 0
+        const delta = expected.delta.get(label) ?? 0
+        return current === prior || (delta !== 0 && current === prior + delta)
+      })
+    const sum = actual.entries.reduce((total, [, mult]) => total + mult, 0)
+    const mismatch =
+      differs(
+        checkpoint,
+        `no spurious rejection`,
+        actual.threw !== null && !expected.mayThrow,
+        false,
+      ) ??
+      differs(
+        checkpoint,
+        `hash boundary error`,
+        actual.threw === null ||
+          actual.threw === `TypeError` ||
+          actual.threw === `RangeError`,
+        true,
+      ) ??
+      (actual.threw === null
+        ? differs(
+            checkpoint,
+            `appended multiset`,
+            actual.entries,
+            expected.applied,
+          )
+        : differs(
+            checkpoint,
+            `append entries from before or delta`,
+            lawHolds,
+            true,
+          )) ??
+      differs(
+        checkpoint,
+        `append presence consistency`,
+        actual.has,
+        actual.entries.length > 0,
+      ) ??
+      differs(checkpoint, `append presence consistency`, actual.presence, {
+        hasPresence: sum !== 0,
+        consolidatedMultiplicity: sum,
+        inPresenceKeys: sum !== 0,
+      } satisfies IndexPresence)
+    if (mismatch) return mismatch
+  }
+  return pass
+}
+
+function corruptAppendCut(
+  trace: ReadonlyArray<Observation>,
+  mutate: (cut: AppendCut) => AppendCut,
+): Array<Observation> {
+  return trace.map((entry) =>
+    entry.checkpoint === `after append`
+      ? { ...entry, value: mutate(entry.value as AppendCut) }
+      : entry,
+  )
+}
 
 // ---------------------------------------------------------------------------
 // Campaigns. The fixed and random campaigns run the same property, grammar,
@@ -2083,7 +2618,13 @@ describe(`Index refinement oracle`, () => {
       arbitrary: promotedBucketArbitrary,
       runs: 100,
       fixedSeeds: [20261127],
-      states: [`small-bucket`, `hash-promoted-bucket`],
+      states: [
+        `small-bucket`,
+        `hash-promoted-bucket`,
+        `mixed-prefix-bucket-promoted`,
+        `promoted-prefix-demoted-beside-promoted`,
+        `mixed-prefix-key-refilled`,
+      ],
       constructed: promotionConstructed,
     },
     // The cost law for the direct-storage shortcut, explained above.
@@ -2145,6 +2686,54 @@ describe(`Index refinement oracle`, () => {
               inPresenceKeys: !snap.presence.inPresenceKeys,
             },
           })),
+      },
+      {
+        name: `rejects a mixed-prefix get that drops an entry of a promoted prefix`,
+        law: `summed multiplicities`,
+        history: {
+          constructed: `mixed prefixes: promoted, demoted beside promoted, drained, and refilled`,
+        },
+        corrupt: (trace) =>
+          corruptIndexCut(
+            trace,
+            (snap) => snap.values.size >= 6,
+            (snap) => ({
+              ...snap,
+              values: new Map([...snap.values].slice(1)),
+            }),
+            `first`,
+          ),
+      },
+      {
+        name: `rejects a stale presence key after a mixed key drains`,
+        law: `consolidated presence`,
+        history: {
+          constructed: `mixed prefixes: promoted, demoted beside promoted, drained, and refilled`,
+        },
+        corrupt: (trace) =>
+          corruptIndexCut(
+            trace,
+            (snap) => snap.values.size === 0 && !snap.has,
+            (snap) => ({
+              ...snap,
+              presence: { ...snap.presence, inPresenceKeys: true },
+            }),
+            `last`,
+          ),
+      },
+      {
+        name: `rejects a refilled mixed key reported as absent`,
+        law: `key presence`,
+        history: {
+          constructed: `mixed prefixes: promoted, demoted beside promoted, drained, and refilled`,
+        },
+        corrupt: (trace) =>
+          corruptIndexCut(
+            trace,
+            (snap) => snap.has,
+            (snap) => ({ ...snap, has: false }),
+            `last`,
+          ),
       },
     ],
   })
@@ -2997,6 +3586,10 @@ describe(`Index refinement oracle`, () => {
         `removes-earlier-entry`,
         `removes-later-entry`,
         `raises-later-entry`,
+        `multi-bucket-read`,
+        `removes-other-prefix-entry`,
+        `raises-other-prefix-entry`,
+        `reread-after-change`,
       ],
       constructed: snapshotConstructed,
     },
@@ -3056,6 +3649,177 @@ describe(`Index refinement oracle`, () => {
                 }
               : entry,
           ),
+      },
+      {
+        name: `rejects a reread get whose result shows the removed entry`,
+        law: `summed multiplicities`,
+        history: {
+          constructed: `entry removed from another prefix bucket, then reread`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after walk`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SnapshotCut),
+                    reread: (entry.value as SnapshotCut).returned,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a first get result that changed under a reread from another bucket`,
+        law: `stable get result`,
+        history: {
+          constructed: `entry removed from another prefix bucket, then reread`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after walk`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SnapshotCut),
+                    after: (entry.value as SnapshotCut).after.map(
+                      ([label, mult]): [string, number] => [label, mult + 1],
+                    ),
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a get after a raise in another prefix bucket that shows the old multiplicity`,
+        law: `summed multiplicities`,
+        history: {
+          constructed: `entry raised in another prefix bucket during the walk`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after walk`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SnapshotCut),
+                    entries: (entry.value as SnapshotCut).entries.map(
+                      ([label]): [string, number] => [label, 1],
+                    ),
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  // A throwing `append` is judged only on what the multiset contract promises;
+  // see the header for the undecided part.
+  oracleProperty({
+    id: `ivm.index-append-rejection`,
+    law: {
+      statement: `After Index.append, get, has, and presence agree with each other. A non-throwing append adds every delta entry. A throwing append changes no entry outside the delta and leaves each delta entry at its prior or its fully applied multiplicity; which delta entries stay applied is not decided.`,
+      authority: `Consolidated multiset and presence contract (the Index header: presence tracks the non-zero sum of multiplicities per key); atomicity is an internal invariant of the Index, not a public guarantee (maintainer decision, 2026-11-30); hash.ts rejects cyclic values with a TypeError and deep values with a RangeError.`,
+      limits: `One key, a target of up to four ordinary rows, and a delta of one or two entries that are each ordinary, cyclic, or deep. The delta is built without promotion, so only the target's promotion can reject. Covers Index.append only, not join or reduce. The outcome of a throwing append is measured, not judged.`,
+    },
+    owns: [
+      `src/indexes.ts#Index.append`,
+      `src/indexes.ts#Index.addValue`,
+      `src/indexes.ts#Index.get`,
+      `src/indexes.ts#Index.has`,
+    ],
+    histories: {
+      arbitrary: appendArbitrary,
+      runs: 50,
+      fixedSeeds: [20261203],
+      states: [
+        `throw-after-ordinary-delta-entry`,
+        `throw-before-ordinary-delta-entry`,
+        `ordinary-append-applies-delta`,
+      ],
+      measured: [
+        `rejected-append-keeps-delta-entry`,
+        `rejected-append-keeps-no-delta-entry`,
+      ],
+      constructed: [
+        {
+          name: `ordinary delta entry precedes a rejected entry at promotion`,
+          enters: [`throw-after-ordinary-delta-entry`],
+          build: (history) => ({
+            prefixed: history.prefixed,
+            target: [appendStep(0, `row`), appendStep(1, `row`)],
+            delta: [appendStep(2, `row`), appendStep(3, `cyclic`)],
+          }),
+        },
+        {
+          name: `rejected delta entry precedes an ordinary one at promotion`,
+          enters: [`throw-before-ordinary-delta-entry`],
+          build: (history) => ({
+            prefixed: history.prefixed,
+            target: [appendStep(0, `row`), appendStep(1, `row`)],
+            delta: [appendStep(3, `cyclic`), appendStep(2, `row`)],
+          }),
+        },
+        {
+          name: `ordinary append applies every delta entry`,
+          enters: [`ordinary-append-applies-delta`],
+          build: (history) => ({
+            prefixed: history.prefixed,
+            target: [appendStep(0, `row`), appendStep(1, `row`)],
+            delta: [appendStep(2, `row`), appendStep(3, `row`)],
+          }),
+        },
+      ],
+    },
+    model: expectedAppend,
+    driver: driveAppend,
+    check: checkAppend,
+    calibrations: [
+      {
+        name: `rejects a throwing append that loses an entry it held`,
+        law: `append entries from before or delta`,
+        history: {
+          constructed: `ordinary delta entry precedes a rejected entry at promotion`,
+        },
+        corrupt: (trace) =>
+          corruptAppendCut(trace, (cut) => ({
+            ...cut,
+            entries: cut.entries.slice(1),
+          })),
+      },
+      {
+        name: `rejects a throwing append that adds an entry outside the delta`,
+        law: `append entries from before or delta`,
+        history: {
+          constructed: `ordinary delta entry precedes a rejected entry at promotion`,
+        },
+        corrupt: (trace) =>
+          corruptAppendCut(trace, (cut) => ({
+            ...cut,
+            entries: [...cut.entries, [`ghost-9`, 1]],
+          })),
+      },
+      {
+        name: `rejects a presence key out of step with the entries after a throwing append`,
+        law: `append presence consistency`,
+        history: {
+          constructed: `ordinary delta entry precedes a rejected entry at promotion`,
+        },
+        corrupt: (trace) =>
+          corruptAppendCut(trace, (cut) => ({ ...cut, has: !cut.has })),
+      },
+      {
+        name: `rejects a non-throwing append that drops a delta entry`,
+        law: `appended multiset`,
+        history: {
+          constructed: `ordinary append applies every delta entry`,
+        },
+        corrupt: (trace) =>
+          corruptAppendCut(trace, (cut) => ({
+            ...cut,
+            entries: cut.entries.slice(1),
+          })),
       },
     ],
   })
