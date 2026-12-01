@@ -37,6 +37,30 @@ describe(`synchronous initial settlement refinement`, () => {
       ),
     ).toThrow()
   })
+
+  it(`allows only empty loading on cold unindexed on-demand first tick`, () => {
+    expect(() =>
+      assertInitialSettlementObservation(
+        expectedInitialSettlementObservation(`promise`),
+        `synchronous`,
+        { allowColdLoaderAsync: true },
+      ),
+    ).not.toThrow()
+    expect(() =>
+      assertInitialSettlementObservation(
+        { rows: [1], status: `loading` },
+        `synchronous`,
+        { allowColdLoaderAsync: true },
+      ),
+    ).toThrow()
+    expect(() =>
+      assertInitialSettlementObservation(
+        expectedInitialSettlementObservation(`synchronous`),
+        `promise`,
+        { allowColdLoaderAsync: true },
+      ),
+    ).toThrow()
+  })
 })
 
 describe(`ordered lifecycle product`, () => {

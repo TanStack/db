@@ -1,0 +1,42 @@
+[
+  {
+    "id": "review-zero-limit",
+    "source": "src/collection/change-events.ts",
+    "find": "return rows.slice(0, limit).map(({ key }) => key)",
+    "replace": "return rows.slice(0, limit || undefined).map(({ key }) => key)",
+    "intent": "treat zero limit as unlimited",
+    "author": "cursor_grammar_audit"
+  },
+  {
+    "id": "review-wrong-leading-path",
+    "source": "src/collection/change-events.ts",
+    "find": "readPath(row, expression.path, true)",
+    "replace": "readPath(row, expression.path[0] === `observed` ? [`column0`] : expression.path, true)",
+    "intent": "read a redundant or absent root alias instead of the authored getter",
+    "author": "cursor_integrity_audit"
+  },
+  {
+    "id": "review-entering-update",
+    "source": "src/collection/change-events.ts",
+    "find": "originalCallback(filteredChanges)",
+    "replace": "originalCallback(filteredChanges.map(change => change.type === `insert` ? {...change, type: `update` as const} : change))",
+    "intent": "publish update where an entering row requires insert",
+    "author": "where_oracle_audit"
+  },
+  {
+    "id": "review-comparator-group",
+    "source": "src/indexes/btree-index.ts",
+    "find": "      return this.getExactBucket(value)\n",
+    "replace": "      return this.valueMap.get(normalizeValue(value))?.keys\n",
+    "intent": "borrow a comparator group instead of its exact-equality bucket",
+    "author": "oracle_boundary_audit"
+  },
+  {
+    "id": "review-stale-bucket",
+    "source": "src/indexes/btree-index.ts",
+    "find": "      return this.getExactBucket(value)\n",
+    "replace": "      const previous = Reflect.get(this, `__reviewBuckets`) as Map<unknown, KeyBucket<TKey>> | undefined\n      const cache = previous ?? new Map<unknown, KeyBucket<TKey>>()\n      if (!previous) Reflect.set(this, `__reviewBuckets`, cache)\n      if (!cache.has(value)) {\n        const current = this.getExactBucket(value)\n        if (current) cache.set(value, new Set(current.keys()))\n      }\n      return cache.get(value)\n",
+    "intent": "reuse the first copied equality bucket after writes",
+    "author": "where_oracle_audit"
+  }
+]

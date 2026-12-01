@@ -3,6 +3,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 import { defineConfig } from 'vitest/config'
+import { distTestFiles } from './scripts/dist-test-files.mjs'
 import { assertDbDistFresh } from './scripts/assert-dist-fresh.mjs'
 import type { Plugin } from 'vite'
 
@@ -65,13 +66,6 @@ export default defineConfig({
     // Chosen for coverage of the modules with the most renamed members. They
     // do not read private members directly, which would test the rename map
     // instead of behavior. About 9 seconds in total.
-    include: [
-      `query/ordered-source-loader-state-oracle.test.ts`,
-      `query/ordered-source-loader-state.test.ts`,
-      `live-query-observer.test.ts`,
-      `query/includes-publication-oracle.test.ts`,
-      `query/bucket-facade-adapter.test.ts`,
-      `collection-subscription.test.ts`,
-    ],
+    include: distTestFiles,
   },
 })

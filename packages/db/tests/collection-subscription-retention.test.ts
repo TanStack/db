@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { createDeferred } from '../src/deferred.js'
-import { Func, PropRef, Value } from '../src/query/ir.js'
+import { Func, PropRef, Value } from '../src/query/public-ir.js'
 import { flushPromises } from './utils.js'
 import type { LoadSubsetOptions } from '../src/types.js'
 

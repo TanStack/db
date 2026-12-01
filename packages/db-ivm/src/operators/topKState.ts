@@ -1,6 +1,6 @@
-import { generateKeyBetween } from 'fractional-indexing'
 import { compareHashValues } from '../hashing/hash.js'
 import { binarySearch } from '../utils.js'
+import { generateKeyBetween } from './fractional-index.js'
 import type { MultiSet } from '../multiset.js'
 
 export type FractionalIndex = string

@@ -8,6 +8,7 @@ import {
   DuplicateKeyInBatchError,
   SyncNotInitializedError,
   UpdateOperationItemNotFoundError,
+  devBuild,
 } from './errors'
 import type { QueryClient } from '@tanstack/query-core'
 import type {
@@ -377,7 +378,9 @@ export function createWriteUtils<
       const existingBatch = activeBatchContexts.get(ctx)
       if (existingBatch) {
         throw new Error(
-          `Cannot nest writeBatch calls. Complete the current batch before starting a new one.`,
+          devBuild() && process.env.NODE_ENV !== `production`
+            ? `Cannot nest writeBatch calls. Complete the current batch before starting a new one.`
+            : `Nested writeBatch`,
         )
       }
 
@@ -412,7 +415,9 @@ export function createWriteUtils<
           // Rejecting the batch can also reject an async callback awaiting it.
           void Promise.resolve(result).catch(() => undefined)
           throw new Error(
-            `writeBatch does not support async callbacks. The callback must be synchronous.`,
+            devBuild() && process.env.NODE_ENV !== `production`
+              ? `writeBatch does not support async callbacks. The callback must be synchronous.`
+              : `Async writeBatch`,
           )
         }
 

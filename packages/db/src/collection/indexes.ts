@@ -3,241 +3,20 @@ import {
   toExpression,
 } from '../query/builder/ref-proxy'
 import { CollectionConfigurationError } from '../errors'
-import { isTemporal } from '../utils'
-import { builtInIndexResolverNames } from '../indexes/base-index'
+import {
+  getIndexRuntimeFromConstructor,
+  getIndexRuntimeFromReader,
+} from '../indexes/index-runtime'
 import { codedMessage, devBuild } from '../error-message'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import type { BaseIndex, IndexConstructor } from '../indexes/base-index'
+import type { IndexRuntime } from '../indexes/index-runtime'
 import type { ChangeMessage } from '../types'
 import type { IndexOptions } from '../indexes/index-options'
 import type { SingleRowRefProxy } from '../query/builder/ref-proxy'
 import type { CollectionLifecycleManager } from './lifecycle'
 import type { CollectionStateManager } from './state'
-import type { BasicExpression } from '../query/ir'
-import type {
-  CollectionEventsManager,
-  CollectionIndexMetadata,
-  CollectionIndexResolverMetadata,
-  CollectionIndexSerializableValue,
-} from './events'
-
-const INDEX_SIGNATURE_VERSION = 1 as const
-
-function isNativeTemporalIndexValue(value: unknown): boolean {
-  if (!isTemporal(value)) return false
-  const prototype = Object.getPrototypeOf(value)
-  return prototype !== null && prototype !== Object.prototype
-}
-
-function compareStringsCodePoint(left: string, right: string): number {
-  if (left === right) {
-    return 0
-  }
-
-  return left < right ? -1 : 1
-}
-
-function resolveResolverMetadata<TKey extends string | number>(
-  resolver: IndexConstructor<TKey>,
-): CollectionIndexResolverMetadata {
-  const name = builtInIndexResolverNames.get(resolver) ?? resolver.name
-  return {
-    kind: `constructor`,
-    ...(name ? { name } : {}),
-  }
-}
-
-function toSerializableIndexValue(
-  value: unknown,
-): CollectionIndexSerializableValue | undefined {
-  if (value == null) {
-    return value
-  }
-
-  switch (typeof value) {
-    case `string`:
-    case `boolean`:
-      return value
-    case `number`:
-      return Number.isFinite(value) ? value : null
-    case `bigint`:
-      return { __type: `bigint`, value: value.toString() }
-    case `function`:
-    case `symbol`:
-      // Function and symbol identity are process-local and not stable across runtimes.
-      // Dropping them keeps signatures deterministic; we may skip index reuse, which is acceptable.
-      return undefined
-    case `undefined`:
-      return undefined
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((entry) => toSerializableIndexValue(entry) ?? null)
-  }
-
-  if (isNativeTemporalIndexValue(value)) {
-    return {
-      __type: (value as { [Symbol.toStringTag]: string })[Symbol.toStringTag],
-      value: String(value),
-    }
-  }
-
-  if (value instanceof Date) {
-    return {
-      __type: `date`,
-      value: value.toISOString(),
-    }
-  }
-
-  if (value instanceof Set) {
-    const serializedValues = Array.from(value)
-      .map((entry) => toSerializableIndexValue(entry) ?? null)
-      .sort((a, b) =>
-        compareStringsCodePoint(
-          stableStringifyCollectionIndexValue(a),
-          stableStringifyCollectionIndexValue(b),
-        ),
-      )
-    return {
-      __type: `set`,
-      values: serializedValues,
-    }
-  }
-
-  if (value instanceof Map) {
-    const serializedEntries = Array.from(value.entries())
-      .map(([mapKey, mapValue]) => ({
-        key: toSerializableIndexValue(mapKey) ?? null,
-        value: toSerializableIndexValue(mapValue) ?? null,
-      }))
-      .sort((a, b) =>
-        compareStringsCodePoint(
-          stableStringifyCollectionIndexValue(a.key),
-          stableStringifyCollectionIndexValue(b.key),
-        ),
-      )
-
-    return {
-      __type: `map`,
-      entries: serializedEntries,
-    }
-  }
-
-  if (value instanceof RegExp) {
-    return {
-      __type: `regexp`,
-      value: value.toString(),
-    }
-  }
-
-  const serializedObject: Record<string, CollectionIndexSerializableValue> = {}
-  const entries = Object.entries(value as Record<string, unknown>).sort(
-    ([leftKey], [rightKey]) => compareStringsCodePoint(leftKey, rightKey),
-  )
-
-  for (const [key, entryValue] of entries) {
-    const serializedEntry = toSerializableIndexValue(entryValue)
-    if (serializedEntry !== undefined) {
-      serializedObject[key] = serializedEntry
-    }
-  }
-
-  // Escape ordinary tagged records so they cannot impersonate native signatures.
-  return Object.hasOwn(serializedObject, `__type`)
-    ? { __type: `object`, value: serializedObject }
-    : serializedObject
-}
-
-function stableStringifyCollectionIndexValue(
-  value: CollectionIndexSerializableValue,
-): string {
-  if (value === null) {
-    return `null`
-  }
-
-  if (Array.isArray(value)) {
-    return `[${value.map(stableStringifyCollectionIndexValue).join(`,`)}]`
-  }
-
-  if (typeof value !== `object`) {
-    return JSON.stringify(value)
-  }
-
-  const sortedKeys = Object.keys(value).sort((left, right) =>
-    compareStringsCodePoint(left, right),
-  )
-  const serializedEntries = sortedKeys.map(
-    (key) =>
-      `${JSON.stringify(key)}:${stableStringifyCollectionIndexValue(value[key]!)}`,
-  )
-  return `{${serializedEntries.join(`,`)}}`
-}
-
-function createCollectionIndexMetadata<TKey extends string | number>(
-  indexId: number,
-  expression: BasicExpression,
-  name: string | undefined,
-  resolver: IndexConstructor<TKey>,
-  options: unknown,
-): CollectionIndexMetadata {
-  const resolverMetadata = resolveResolverMetadata(resolver)
-  const serializedExpression = toSerializableIndexValue(expression) ?? null
-  const serializedOptions = toSerializableIndexValue(options)
-  // Each value is encoded once. Re-encoding would escape our own native tags.
-  const signature = stableStringifyCollectionIndexValue({
-    signatureVersion: INDEX_SIGNATURE_VERSION,
-    expression: serializedExpression,
-    options: serializedOptions ?? null,
-  })
-
-  return {
-    signatureVersion: INDEX_SIGNATURE_VERSION,
-    signature,
-    indexId,
-    name,
-    expression,
-    resolver: resolverMetadata,
-    ...(serializedOptions === undefined ? {} : { options: serializedOptions }),
-  }
-}
-
-function cloneSerializableIndexValue(
-  value: CollectionIndexSerializableValue,
-): CollectionIndexSerializableValue {
-  if (value === null || typeof value !== `object`) {
-    return value
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((entry) => cloneSerializableIndexValue(entry))
-  }
-
-  const cloned: Record<string, CollectionIndexSerializableValue> = {}
-  for (const [key, entryValue] of Object.entries(value)) {
-    cloned[key] = cloneSerializableIndexValue(entryValue)
-  }
-  return cloned
-}
-
-function cloneIndexExpressionValue(value: unknown): unknown {
-  // Immutable native values retain their slots; JSON/structuredClone erase them.
-  if (isNativeTemporalIndexValue(value)) return value
-  if (value instanceof Date) return new Date(value.getTime())
-  if (Array.isArray(value)) return value.map(cloneIndexExpressionValue)
-  if (value !== null && typeof value === `object`) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, entry]) => [
-        key,
-        cloneIndexExpressionValue(entry),
-      ]),
-    )
-  }
-  return value
-}
-
-function cloneExpression(expression: BasicExpression): BasicExpression {
-  return cloneIndexExpressionValue(expression) as BasicExpression
-}
+import type { CollectionEventsManager, CollectionIndexMetadata } from './events'
 
 export class CollectionIndexesManager<
   TOutput extends object = Record<string, unknown>,
@@ -249,6 +28,7 @@ export class CollectionIndexesManager<
   private state!: CollectionStateManager<TOutput, TKey, TSchema, TInput>
   private defaultIndexType: IndexConstructor<TKey> | undefined
   private events!: CollectionEventsManager
+  private indexRuntime: IndexRuntime | undefined
 
   public indexes = new Map<number, BaseIndex<TKey>>()
   public indexMetadata = new Map<number, CollectionIndexMetadata>()
@@ -313,19 +93,26 @@ export class CollectionIndexesManager<
       config.options,
     )
 
-    // Build with current data
-    index.build(this.state.entries())
-
-    this.indexes.set(indexId, index)
-
-    // Track metadata and emit event
-    const metadata = createCollectionIndexMetadata(
+    const runtime =
+      getIndexRuntimeFromConstructor(IndexType) ??
+      getIndexRuntimeFromReader(index)
+    if (!runtime)
+      throw new Error(
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Missing index runtime`
+          : codedMessage(263),
+      )
+    const metadata = runtime.createCollectionIndexMetadata(
       indexId,
       expression,
       config.name,
       IndexType,
       config.options,
     )
+    // Validate the capability before installing the index or publishing it.
+    index.build(this.state.entries())
+    this.indexes.set(indexId, index)
+    this.indexRuntime ??= runtime
     this.indexMetadata.set(indexId, metadata)
     this.events.emitIndexAdded(metadata)
 
@@ -367,16 +154,11 @@ export class CollectionIndexesManager<
    * before they attached lifecycle listeners.
    */
   public getIndexMetadataSnapshot(): Array<CollectionIndexMetadata> {
+    if (this.indexMetadata.size === 0 || !this.indexRuntime) return []
+    const clone = this.indexRuntime.cloneCollectionIndexMetadata
     return Array.from(this.indexMetadata.values())
       .sort((left, right) => left.indexId - right.indexId)
-      .map((metadata) => ({
-        ...metadata,
-        expression: cloneExpression(metadata.expression),
-        resolver: { ...metadata.resolver },
-        ...(metadata.options === undefined
-          ? {}
-          : { options: cloneSerializableIndexValue(metadata.options) }),
-      }))
+      .map(clone)
   }
 
   /**
