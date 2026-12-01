@@ -19,6 +19,7 @@ const targetNoticeStates = [
   `equal held hint`,
   `unseen row with demand`,
   `unseen row after retirement`,
+  `complete eager insert`,
 ] as const
 type TargetNotice = {
   state: (typeof targetNoticeStates)[number]
@@ -29,9 +30,9 @@ const heldTargetLaw = `a targeted peer notice validates the accepted row behind 
 oracleProperty<TargetNotice, unknown>({
   id: `persistence.targeted-notice-for-held-row`,
   law: {
-    statement: `A targeted notice whose row differs from a held accepted row must publish the complete durable row after the hold ends. An equal hint needs no new row read. An unseen row can enter active demand with every durable field even if its notice names only a patch. Retired demand leaves unseen rows unobserved and starts no read.`,
+    statement: `A targeted notice whose row differs from a held accepted row must publish the complete durable row after the hold ends. An equal hint needs no new row read. An unseen row can enter active demand with every durable field even if its notice names only a patch. Retired demand leaves unseen rows unobserved and starts no read. An eager receiver with a complete baseline can apply a contiguous, complete insert without another read.`,
     authority: `Sync metadata session decisions D11, D15, and D18. The persisted row is the authority for the complete effect of a targeted hint.`,
-    limits: `One on-demand receiver with an unbounded request and one contiguous peer notice. The held cases queue one source insert behind a local edit. The unseen row cases exercise active or retired demand and a sparse update hint.`,
+    limits: `One eager or on-demand receiver with an unbounded request and one contiguous peer notice. The held cases queue one source insert behind a local edit. The unseen row cases exercise active or retired demand and a sparse update hint.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.invalidateFromTargetedTxUnsafe`,
@@ -62,7 +63,8 @@ oracleProperty<TargetNotice, unknown>({
             detail: `Detail ${value}`,
           }
     return {
-      beforeRelease: admitted ? row : undefined,
+      beforeRelease:
+        admitted || state === `complete eager insert` ? row : undefined,
       afterRelease: row,
       reads: {
         snapshots: state === `different held hint` ? 1 : 0,
@@ -72,6 +74,7 @@ oracleProperty<TargetNotice, unknown>({
     }
   },
   driver: async ({ state, value }, observe) => {
+    const eager = state === `complete eager insert`
     const id = `held-target-${value}`
     const row = {
       id: `target`,
@@ -95,7 +98,7 @@ oracleProperty<TargetNotice, unknown>({
       persistedCollectionOptions<Todo, string>({
         id,
         getKey: (row) => row.id,
-        syncMode: `on-demand`,
+        syncMode: eager ? `eager` : `on-demand`,
         sync: {
           sync: (controls) => {
             source = controls
@@ -109,9 +112,13 @@ oracleProperty<TargetNotice, unknown>({
     try {
       const demand = {}
       collection.startSyncImmediate()
-      await collection._sync.loadSubset(demand)
-      if (state !== `unseen row with demand`)
-        collection._sync.unloadSubset(demand)
+      if (eager) {
+        await collection.stateWhenReady()
+      } else {
+        await collection._sync.loadSubset(demand)
+        if (state !== `unseen row with demand`)
+          collection._sync.unloadSubset(demand)
+      }
 
       const hold = held
         ? collection.insert({ id: `hold`, title: `Unrelated edit` })
@@ -131,7 +138,8 @@ oracleProperty<TargetNotice, unknown>({
       const before = counts()
       const durable =
         state === `equal held hint` ? row : { ...row, title: `Peer ${value}` }
-      const hinted = held ? durable : { id: durable.id, title: durable.title }
+      const hinted =
+        held || eager ? durable : { id: durable.id, title: durable.title }
       adapter.rows.set(row.id, durable)
       const last = adapter.applyCommittedTxCalls.at(-1)?.tx
       coordinator.emit(

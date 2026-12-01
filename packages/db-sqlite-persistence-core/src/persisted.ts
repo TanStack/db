@@ -5843,27 +5843,18 @@ class PersistedCollectionRuntime<
     const hasChangedAndDeletedKey = txCommitted.deletedKeys.some((key) =>
       changedKeys.has(key),
     )
-    // A row that held transactions write is ambiguous in the same way while
-    // consumers still see the earlier row, unless the notice carries exactly
-    // that row: a commit this tab already knows rereads nothing.
-    const hasChangedPublicKey = txCommitted.changedRows.some((row) => {
-      if (this.collection?.base.has(row.key as TKey)) return true
-      const held = this.collection?._state.getAcceptedSyncedRow(row.key as TKey)
-      return (
-        held !== undefined && !equalPersistedSnapshotValues(held, row.value)
-      )
-    })
-    const hasUnseenDemandedKey =
-      this.activeSubsets.size > 0 &&
-      txCommitted.changedRows.some(
-        (row) => !this.collection?.base.has(row.key as TKey),
-      )
-    if (
-      hasRepeatedChange ||
-      hasChangedAndDeletedKey ||
-      hasChangedPublicKey ||
-      (this.syncMode === `on-demand` && hasUnseenDemandedKey)
-    ) {
+    // Active on-demand queries need the durable result of every changed
+    // row. Otherwise only previously seen or differing held rows need it.
+    const needsChangedRowRead =
+      (this.syncMode === `on-demand` &&
+        this.activeSubsets.size > 0 &&
+        txCommitted.changedRows.length > 0) ||
+      txCommitted.changedRows.some(({ key, value }) => {
+        if (this.collection?.base.has(key as TKey)) return true
+        const held = this.collection?._state.getAcceptedSyncedRow(key as TKey)
+        return held !== undefined && !equalPersistedSnapshotValues(held, value)
+      })
+    if (hasRepeatedChange || hasChangedAndDeletedKey || needsChangedRowRead) {
       await reloadActiveSubsets()
       return
     }
@@ -6154,7 +6145,7 @@ class PersistedCollectionRuntime<
       // A peer reload can hold its persisted read past claim expiry. Its
       // rows and metadata cannot publish under the old generation. Recovery
       // needs this apply mutex, so start it only after this callback returns.
-      if (this.isScopedRecoveryPending()) return
+      // Renewal already skips a claim when scoped recovery has started.
       if (this.cacheGenerationClaim && !(await this.renewCacheClaim(adapter))) {
         this.scheduleCacheClaimRecovery(lifecycleGeneration)
         return

@@ -696,3 +696,24 @@ notice or load can unblock it. The fixed and random campaigns each
 reached the three new states five times. The focused sweep rejected M3509
 because the source receipt stayed pending. It retained all 23 prior page
 kills. The combined record leaves 39 open anchors.
+
+### One decision for changed rows
+
+An active on-demand request already reads the durable result for every
+changed row. A row in the public base triggered the earlier first scan.
+The later scan triggered the same read for an unseen row. The combined
+condition handles the active demand without either scan. Eager receivers
+still apply an unseen complete insert without another read. Receivers
+also check for a different accepted row behind a hold.
+
+A read can check its claim once through renewal and again at publication.
+Renewal already skips a claim when scoped recovery is pending. The
+publication guard remains necessary when recovery starts during renewal.
+
+The instrumented notice and reload methods each have three fewer
+candidates. The refactor eliminates four previously open anchors,
+including both from the redundant recovery check. At seed 2220047
+all 16 new or rewritten mutants and all 34 retained mutants in the
+focused selection failed law comparisons. All 3,022 SQLite tests and
+12 registered Chromium OPFS tests passed. The combined record leaves 35
+open anchors.
