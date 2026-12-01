@@ -173,18 +173,24 @@ export class CollectionConfigBuilder<
     // Only a query that was not running starts: a cleanup that ends it during
     // the reload cancels the reload, as the app ended it.
     const ended = query?.status === `idle` || query?.status === `cleaned-up`
-    // A reload of the query in flight is the one this call returns (R7), also
-    // once it settles while the sources reload: one already running (joined
-    // here without starting a run), or the recovery that their reload commit
-    // starts, so the caller gets that run's failure, also a crash.
+    // A reload of the query in flight is the one this call returns (R7). The
+    // sources still reload first (R9), but their outcomes are not the call's.
     const inFlight = query?._lifecycle.reloading
       ? query._lifecycle.beginReload()
       : undefined
+    const reloads = Promise.all(failed.map((collection) => collection.reload()))
+    if (inFlight)
+      return reloads.then(
+        () => inFlight,
+        () => inFlight,
+      )
     const recovery = this.recovery
-    await Promise.all(failed.map((collection) => collection.reload()))
+    await reloads
     // Its preload is what lets a live query start its sources.
     if (ended) return query.preload()
-    if (inFlight) return inFlight
+    // The recovery that the sources' reload commit started is a reload in
+    // flight too, also once its run has settled, so the caller gets that
+    // run's failure, also a crash.
     if (this.recovery !== recovery) return this.recovery
     // The query reloads itself after its sources when its own node shows an
     // error (a failed first load or a request error); a reload of it already
