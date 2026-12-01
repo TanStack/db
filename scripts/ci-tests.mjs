@@ -121,6 +121,7 @@ const packageJobs = {
     pkg(conformance, reference, `fixed`), // 261
     pkg(powersync), // 232
     pkg(query), // 220
+    pkg(`@tanstack/supabase-db-collection`),
     pkg(query, `tests/refetch-ordered-prefix-oracle.test.ts`), // 172
     pkg(electric), // 150
     pkg(powersync, baseline, `fixed`), // 48

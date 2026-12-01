@@ -17,24 +17,30 @@ beforeAll(async () => {
 afterAll(async () => {
   await browser?.close()
 }, 120000)
-registerPersistedDemandPeer(
-  `adapter.convex.persisted-demand-peer.chromium-opfs`,
-  async (history, id) => {
-    const active = browser
-    if (!active) throw new Error(`Peer browser did not start`)
-    return captureBrowserHistory(active, () =>
-      active.page.evaluate(
-        ({ input, collectionId }) =>
-          window.runAdapterPersistedDemandPeer(input, collectionId),
-        { input: history, collectionId: id },
-      ),
-    )
-  },
-  {
-    owns: [
-      `../convex-db-collection/src/options.ts#createConvexOptions`,
-      `../db-sqlite-persistence-core/src/persisted.ts`,
-    ],
-    path: `Actual Convex SDK in Chromium over controlled WebSocket input and closed/reopened worker/OPFS`,
-  },
-)
+const sources = {
+  'adapter.convex.persisted-demand-peer.chromium-opfs': `convex`,
+  'adapter.supabase.persisted-demand-peer.chromium-opfs': `supabase`,
+} as const
+for (const [property, source] of Object.entries(sources))
+  registerPersistedDemandPeer(
+    property,
+    async (history, id) => {
+      const active = browser
+      if (!active) throw new Error(`Peer browser did not start`)
+      return captureBrowserHistory(active, () =>
+        active.page.evaluate(
+          ({ name, input, collectionId }) =>
+            window.runAdapterPersistedDemandPeer(name, input, collectionId),
+          { name: source, input: history, collectionId: id },
+        ),
+      )
+    },
+    {
+      owns: [
+        `../convex-db-collection/src/options.ts#createConvexOptions`,
+        `../supabase-db-collection/src/db.ts#supabaseCollectionOptions`,
+        `../db-sqlite-persistence-core/src/persisted.ts`,
+      ],
+      path: `Actual adapter SDK in Chromium over controlled provider delivery and closed/reopened worker/OPFS`,
+    },
+  )

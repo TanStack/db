@@ -88,3 +88,28 @@ test(`complete source results replace persisted rows across OPFS startup`, async
   )
   expect(busyResponses).toBe(2)
 })
+
+test(`Supabase replaces persisted rows across OPFS startup`, async ({
+  page,
+}) => {
+  test.setTimeout(240_000)
+  const errors: Array<string> = []
+  page.on(`pageerror`, (error) => errors.push(error.message))
+  await page.goto(
+    `/e2e/persisted-startup-conformance.opfs.html?adapter=supabase`,
+  )
+  await page.waitForFunction(
+    () => window.__persistedStartupConformance !== undefined,
+  )
+  const result = await page.evaluate(
+    () => window.__persistedStartupConformance!,
+  )
+  expect(result.error).toBeUndefined()
+  expect(result.results).toHaveLength(queryStartupHistories.length)
+  expect(new Set(result.results.map(({ adapter }) => adapter))).toEqual(
+    new Set([`supabase`]),
+  )
+  expect(result.results.flatMap(({ violations }) => violations)).toEqual([])
+  expect(result.artifacts).toEqual([])
+  expect(errors).toEqual([])
+})
