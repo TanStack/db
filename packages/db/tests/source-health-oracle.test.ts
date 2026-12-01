@@ -6063,12 +6063,18 @@ function expectedOnDemandRecovery(
 /**
  * Waits for a recovery driver's step, but at most one macrotask: every
  * adapter here settles within microtasks, so a step that has not settled by
- * then never will. The driver goes on to its observations, which show the
- * step's missing effect, and to its cleanup, instead of hanging until the
- * deadline with its fixture still running.
+ * then never will. Such a step throws, which fails the history at once and
+ * still runs the driver's cleanup, instead of hanging until the deadline
+ * with its fixture still running. A step may fulfill or reject.
  */
 async function settleWithin(step: Promise<unknown> | undefined): Promise<void> {
-  await Promise.race([step?.catch(() => undefined), flushPromises()])
+  let settled = step === undefined
+  void step?.then(
+    () => (settled = true),
+    () => (settled = true),
+  )
+  await flushPromises()
+  if (!settled) throw new Error(`a recovery driver's step did not settle`)
 }
 
 /**
