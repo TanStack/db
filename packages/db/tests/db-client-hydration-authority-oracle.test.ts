@@ -1040,7 +1040,7 @@ oracleProperty<WriteAdmission, unknown>({
     const invalidated = cut === `write after transaction invalidation`
     const retired = cut === `write after source retirement`
     const writesMetadata = cut === `update after explicit metadata`
-    const metadata = writesMetadata ? `pending` : `first open`
+    const metadata = writesMetadata ? `pending` : { source: `first open` }
     return {
       attemptedKeyReads: invalidated || retired ? 0 : 1,
       attemptedWrite:
@@ -1119,9 +1119,8 @@ oracleProperty<WriteAdmission, unknown>({
       source.begin()
       source.write({
         type: `insert`,
-        key: `target`,
         value: baseline,
-        metadata: `first open`,
+        metadata: { source: `first open` },
       })
       await source.commit()
 
@@ -1129,13 +1128,11 @@ oracleProperty<WriteAdmission, unknown>({
       if (cut === `write after transaction invalidation`) {
         source.write({
           type: `insert`,
-          key: `taken`,
           value: { id: `taken`, rank },
         })
         source.begin()
         source.write({
           type: `update`,
-          key: `taken`,
           value: { id: `taken`, rank: rank + 1 },
         })
         await source.commit()
@@ -1178,7 +1175,6 @@ oracleProperty<WriteAdmission, unknown>({
       source.begin()
       source.write({
         type: `insert`,
-        key: `sibling`,
         value: { id: `sibling`, rank },
       })
       await source.commit()
