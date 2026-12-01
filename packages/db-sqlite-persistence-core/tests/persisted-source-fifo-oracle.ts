@@ -604,11 +604,15 @@ export function registerSourceClaimBoundaryOracle({
     `expired`,
     `expired-during-baseline`,
     `queued-expired-during-baseline`,
+    `queued-expired-after-baseline`,
     `queued-recovery-pending`,
     `recovery-pending`,
     `recovery-during-renewal`,
     `ordinary-recovery-during-renewal`,
+    `ordinary-reload-during-renewal`,
+    `ordinary-reload-fails-during-renewal`,
     `ordinary-recovery-after-renewal`,
+    `ordinary-recovery-after-refused-renewal`,
     `ordinary-expired-after-renewal`,
     `ordinary-expired-after-live-check`,
     `ordinary-expired-at-turn`,
@@ -647,9 +651,9 @@ export function registerSourceClaimBoundaryOracle({
     id: property,
     owns,
     law: {
-      statement: `A source commit applies only under current sync-run and cache-claim authority at the application boundary, after all awaited admission work. Lost claims and pending recovery reject old work; live-claim read failures remain terminal.`,
+      statement: `A source commit applies only under current sync-run and cache-claim authority at the application boundary, after all awaited admission work. Lost claims and pending recovery reject old work. A retired receipt rejects as an abort even when the replacement run fails or the provider delays renewal of the old cache. Live-claim read failures remain terminal.`,
       authority: `README cache retention; glossary persisted cache claim; issue-2056-cache-eviction-design; oracle-coverage Electric recovery demand and scoped persisted restore; persisted-durability-model-oracle expectAbortGraphObservation same-key abort law.`,
-      limits: `One sync run and deterministic host clock across ordinary commits, successful-hydration diverted commits, and failed-demand queued replay; one-to-three partial successors. Live controls repeat one key; independent cancellation preserves usability, and the two-or-three-successor dependent pending-recovery cut preserves the abort-graph owner's same-key fail-stop law. Recovery also begins during an awaited renewal. No multi-tab delivery or native mobile host. Read counts are diagnostics; no universal performance budget.`,
+      limits: `One live sync run, with optional successful or failed reload during a held renewal, and a deterministic host clock across ordinary commits, successful-hydration diverted commits, and failed-demand queued replay; one-to-three partial successors. Live controls repeat one key; independent cancellation preserves usability, and the two-or-three-successor dependent pending-recovery cut preserves the abort-graph owner's same-key fail-stop law. Recovery also begins during an awaited renewal or when the provider refuses renewal before the local clock expires. No multi-tab delivery or native mobile host. Read counts are diagnostics; no universal performance budget.`,
     },
     histories: {
       arbitrary,
@@ -661,62 +665,57 @@ export function registerSourceClaimBoundaryOracle({
     resolve: (history) => ({ history }),
     // Claim loss removes the old base; an ordinary live result preserves the
     // cached row's unseen field. An I/O failure revokes no claim and crashes.
-    model: ({ history }) => ({
-      cut: history.cut,
-      reached: true,
-      requestLocalReadFailed: history.cut.startsWith(`queued-`),
-      rotations:
-        history.cut.includes(`expired`) || history.cut.includes(`recovery`)
-          ? 1
-          : 0,
-      outcomes: Array.from({ length: history.successors }, () => ({
-        status: history.cut === `live` ? `fulfilled` : `rejected`,
-        name:
-          history.cut === `live`
+    model: ({ history }) => {
+      const crashed =
+        history.cut === `live-read-error` ||
+        history.cut === `dependent-recovery-pending` ||
+        history.cut === `ordinary-reload-fails-during-renewal`
+      return {
+        cut: history.cut,
+        reached: true,
+        requestLocalReadFailed: history.cut.startsWith(`queued-`),
+        waitsForRetiredRenewal: false,
+        rotations:
+          history.cut.includes(`expired`) || history.cut.includes(`recovery`)
+            ? 1
+            : 0,
+        outcomes: Array.from({ length: history.successors }, () => ({
+          status: history.cut === `live` ? `fulfilled` : `rejected`,
+          name:
+            history.cut === `live`
+              ? null
+              : history.cut === `live-read-error`
+                ? `Error`
+                : `AbortError`,
+          sameReadError: history.cut === `live-read-error`,
+        })),
+        status: crashed ? `crashed` : `ready`,
+        shared:
+          history.cut.includes(`expired`) ||
+          history.cut.includes(`recovery`) ||
+          history.cut.startsWith(`ordinary-reload-`)
             ? null
-            : history.cut === `live-read-error`
-              ? `Error`
-              : `AbortError`,
-        sameReadError: history.cut === `live-read-error`,
-      })),
-      status:
-        history.cut === `live-read-error` ||
-        history.cut === `dependent-recovery-pending`
-          ? `crashed`
-          : `ready`,
-      shared:
-        history.cut.includes(`expired`) || history.cut.includes(`recovery`)
-          ? null
-          : {
-              id: `shared`,
-              title:
-                history.cut === `live`
-                  ? `${history.title}/${history.successors - 1}`
-                  : `cached`,
-              detail: `unseen durable field`,
-            },
-      next:
-        history.cut === `live-read-error` ||
-        history.cut === `dependent-recovery-pending`
-          ? `not-admitted`
-          : `fulfilled`,
-      nextStatus:
-        history.cut === `live-read-error` ||
-        history.cut === `dependent-recovery-pending`
-          ? `crashed`
-          : `ready`,
-      nextRows:
-        history.cut === `live-read-error` ||
-        history.cut === `dependent-recovery-pending`
+            : {
+                id: `shared`,
+                title:
+                  history.cut === `live`
+                    ? `${history.title}/${history.successors - 1}`
+                    : `cached`,
+                detail: `unseen durable field`,
+              },
+        next: crashed ? `not-admitted` : `fulfilled`,
+        nextStatus: crashed ? `crashed` : `ready`,
+        nextRows: crashed
           ? { public: null, durable: null, currentTarget: null }
           : {
               public: { id: `next`, title: `next` },
               durable: { id: `next`, title: `next` },
               currentTarget: true,
             },
-      cleanupErrors: [],
-      browserErrors: [],
-    }),
+        cleanupErrors: [],
+        browserErrors: [],
+      }
+    },
     driver: async ({ history }, observe) => {
       const result = await (run
         ? run(history)
