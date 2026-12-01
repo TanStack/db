@@ -21,7 +21,7 @@ import { SUPABASE_KEY, SUPABASE_URL } from './test.utils'
 // which is the path these tests exercise end to end against a mocked PostgREST.
 //
 // NOTE — two kinds of `<col>=eq.<boundary>` reads appear below:
-//   1. Boundary probe: core's `OrderedSourceLoader.loadBoundary()` issues
+//   1. Boundary probe: core's `OrderedSourceLoader` boundary load issues
 //      `requestSnapshot({ where: eq(col, boundary) })` — where only, no order,
 //      no limit — to settle the peek row that decides `hasNextPage`. The adapter
 //      renders it `select=*&<col>=eq.<b>`.
@@ -32,7 +32,7 @@ import { SUPABASE_KEY, SUPABASE_URL } from './test.utils'
 // In the window path these overlap: the boundary probe already pulls the full
 // tie class before the `whereCurrent` read runs, so the tie class is fetched
 // twice. The adapter must still emit `whereCurrent` — it honors the cursor
-// contract and cannot assume the boundary probe ran (`loadBoundary` skips when
+// contract and cannot assume the boundary probe ran (the boundary load skips when
 // the boundary value is unchanged, falls back to a full-source load for
 // non-keyset orders, and never runs for `loadSubset({ cursor })` calls outside
 // the window path). Collapsing the duplication is core's call, not the adapter's.
@@ -124,7 +124,7 @@ describe('live infinite query (windowed) pagination', () => {
     // plus core's boundary probe — no keyset cursor (`gt`) and no offset yet.
     expect(getSearches(mockFetch)).toEqual([
       'select=*&order=id.asc.nullsfirst&limit=3', // window + 1 peek row
-      'select=*&id=eq.3', // boundary probe (loadBoundary) settles the peek
+      'select=*&id=eq.3', // boundary probe settles the peek
     ])
   })
 
@@ -149,7 +149,7 @@ describe('live infinite query (windowed) pagination', () => {
     // with no offset re-skipping rows. No request carries an offset.
     expect(getSearches(mockFetch)).toEqual([
       'select=*&order=id.asc.nullsfirst&limit=3', // page 1: window + 1 peek row
-      'select=*&id=eq.3', // boundary probe (loadBoundary) settles the peek
+      'select=*&id=eq.3', // boundary probe settles the peek
       'select=*&order=id.asc.nullsfirst&id=eq.3', // page 2: whereCurrent tie read
       'select=*&order=id.asc.nullsfirst&limit=2&id=gt.3', // page 2: whereFrom keyset read
       'select=*&id=eq.5', // boundary probe for the next peek
@@ -187,7 +187,7 @@ describe('live infinite query (windowed) pagination', () => {
     // because it honors the cursor contract.)
     expect(getSearches(mockFetch)).toEqual([
       'select=*&order=rank.asc.nullsfirst&limit=3', // page 1: window + 1 peek row
-      'select=*&rank=eq.20', // boundary probe (loadBoundary): full tie class
+      'select=*&rank=eq.20', // boundary probe: full tie class
       'select=*&order=rank.asc.nullsfirst&rank=eq.20', // page 2: whereCurrent tie read
       'select=*&order=rank.asc.nullsfirst&limit=1&rank=gt.20', // page 2: whereFrom keyset read
       'select=*&rank=eq.30', // boundary probe for the next peek
