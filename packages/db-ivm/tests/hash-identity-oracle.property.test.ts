@@ -1,29 +1,29 @@
-import { Temporal } from 'temporal-polyfill'
 import { describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
-import {
-  equalHashValues,
-  hash,
-  registerOpaqueHash,
-} from '../src/hashing/hash.js'
+import { hash, registerOpaqueHash } from '../src/hashing/hash.js'
 import {
   differs,
   oracleProperty,
   pass,
 } from '../../db/tests/oracle-property.js'
+// The values module imports `hash.js` before the colliding copy is built: the
+// support module resets the module registry under a replayed random tape, so
+// a later first import of `hash.js` would get colliding markers too.
+import { MODULES, realize } from './hash-identity-values.js'
 import { colliding } from './hash-collision-support.js'
 import {
-  SENTINEL,
-  SYMBOLS,
-  TEMPORALS,
   identity,
   nodes,
   num,
   pairArb,
-  primitiveArb,
 } from './hash-identity-grammar-oracle.js'
-import type { Pair, RefKind, Spec } from './hash-identity-grammar-oracle.js'
-import type { ConstructedHistory, Observation, Verdict  } from '../../db/tests/oracle-property.js'
+import type { Pair, Spec } from './hash-identity-grammar-oracle.js'
+import type { Module } from './hash-identity-values.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  Verdict,
+} from '../../db/tests/oracle-property.js'
 
 /**
  * # Which values share D2 value identity?
@@ -32,9 +32,11 @@ import type { ConstructedHistory, Observation, Verdict  } from '../../db/tests/o
  * without a digest (`topKBatch` uses it to cancel a retraction against its
  * replacement). Both use D2 value identity:
  *
- * 1. **Primitives** compare by value. `-0` equals `0`, `NaN` equals `NaN`,
- *    and a bigint differs from the number with the same text. Symbols compare
- *    by identity.
+ * 1. **Primitives** compare by value. `-0` equals `0`, `NaN` equals `NaN`
+ *    (every NaN, including one whose payload bits are not the canonical
+ *    pattern: engines keep such bits through a Float64 view, and the hash
+ *    normalizes them), and a bigint differs from the number with the same
+ *    text. Symbols compare by identity.
  * 2. **Reference leaves** compare by identity: functions, handles registered
  *    with `registerOpaqueHash`, `File` values, and binary values of more than
  *    128 bytes.
@@ -59,7 +61,8 @@ import type { ConstructedHistory, Observation, Verdict  } from '../../db/tests/o
  * - Equal identities have equal hashes. Distinct identities may have the same
  *   32-bit digest; `equalHashValues` must still distinguish them.
  * - For cyclic values, `equalHashValues` follows the same rules and `hash`
- *   throws a `TypeError`.
+ *   throws a `TypeError` (`ivm.hash-identity-cycles`, in its own file:
+ *   hash-identity-cycles-oracle.property.test.ts, see below).
  * - Type identity does not depend on random hash values. Every law above also
  *   runs in a second copy of the module whose initialization draws are all
  *   equal, so every type marker has the same hash number.
@@ -108,10 +111,15 @@ import type { ConstructedHistory, Observation, Verdict  } from '../../db/tests/o
  * - `ivm.hash-caps` holds the two caps at their boundary; `hash-work.test.ts`
  *   keeps the ordinary examples. The work bound compares site counts with
  *   the shipped code's, not with a cap.
- * - A design that drops the pair memo or the frame pop of `compareHashValues`
- *   loops forever on a cyclic pair; no law observes a loop that never
- *   returns. Those mutants can only time out (allowance pending, see the
- *   coverage map).
+ * - A design that drops the pair memo of `compareHashValues` loops forever on
+ *   a cyclic pair, so the cyclic property lives in its own file
+ *   (hash-identity-cycles-oracle.property.test.ts): a test file that hangs
+ *   records no verdict, and the acyclic properties here still record the
+ *   work bound that a lost memo fails. A design that never pops a frame reads
+ *   the own property named `undefined` after a body's last key;
+ *   hash-identity-hidden-oracle.property.test.ts gives both sides a hidden
+ *   property of that name with different values, so that design returns a
+ *   wrong answer and fails `equality` instead of hanging.
  * - Map and Set order sensitivity and ignored Map/Set properties are current
  *   behavior. No contract promises them.
  * - Getters and proxies are outside the grammar.
@@ -127,217 +135,13 @@ import type { ConstructedHistory, Observation, Verdict  } from '../../db/tests/o
 // Value specs, the identity model (`identity`, `canon`), and the grammar
 // (`pairArb`, with its near-miss mutations) live in
 // hash-identity-grammar-oracle.ts. Their fixed-seed census is in
-// hash-identity-grammar.test.ts. The driver and checks below stay here.
-
-// Reference leaves are shared by both sides of a pair: equal ids are the same
-// object, and different ids are different objects with the same contents.
-const refs = new Map<string, object>()
-function refObject(kind: RefKind, id: number): object {
-  const name = `${kind}:${id}`
-  let value = refs.get(name)
-  if (value === undefined) {
-    if (kind === `fn`) value = () => 0
-    else if (kind === `file`) value = new File([`x`], `f.txt`)
-    else if (kind === `bigbin`) value = new Uint8Array(200)
-    else {
-      value = { state: 1 }
-      registerOpaqueHash(value)
-      colliding.registerOpaqueHash(value)
-    }
-    refs.set(name, value)
-  }
-  return value
-}
-
-// ---------------------------------------------------------------------------
-// Realization. Each side is built as fresh objects. `seed` varies property
-// order, prototypes, hidden properties, carriers, and signed zero; none of
-// them changes the identity.
-
-function realize(spec: Spec, seed: number): unknown {
-  let state = seed >>> 0 || 1
-  const coin = () => {
-    state ^= state << 13
-    state ^= state >>> 17
-    state ^= state << 5
-    return (state >>> 0) % 2 === 1
-  }
-  const ancestors: Array<object> = []
-  const shared = new Map<number, unknown>()
-
-  function build(node: Spec): unknown {
-    switch (node.k) {
-      case `num`:
-        return node.v === 0 && coin() ? -0 : node.v
-      case `str`:
-      case `bool`:
-      case `big`:
-        return node.v
-      case `null`:
-        return null
-      case `undef`:
-        return undefined
-      case `sym`:
-        return SYMBOLS[node.id]
-      case `ref`:
-        return refObject(node.kind, node.id)
-      case `date`:
-        return new Date(node.t)
-      case `bin`:
-        return coin() ? Buffer.from(node.bytes) : new Uint8Array(node.bytes)
-      case `temporal`: {
-        const [type, text] = TEMPORALS[node.i]!
-        return (Temporal[type] as { from: (text: string) => unknown }).from(
-          text,
-        )
-      }
-      case `regex`: {
-        const value = new RegExp(node.source, node.flags)
-        value.lastIndex = node.lastIndex
-        return container(value, () => {
-          if (node.p) Object.assign(value, { p: build(node.p) })
-        })
-      }
-      case `array`: {
-        const value: Array<unknown> = []
-        value.length = node.items.length
-        return container(value, () => {
-          node.items.forEach((item, index) => {
-            if (item !== null) value[index] = build(item)
-          })
-          if (node.p) Object.assign(value, { p: build(node.p) })
-        })
-      }
-      case `twice`: {
-        const first = build(node.child)
-        return [first, coin() ? first : build(node.child)]
-      }
-      case `shared`: {
-        if (!shared.has(node.id)) shared.set(node.id, build(node.child))
-        return shared.get(node.id)
-      }
-      case `map`: {
-        const value = new Map<unknown, unknown>()
-        return container(value, () => {
-          for (const [key, child] of node.entries)
-            value.set(build(key), build(child))
-          if (coin()) Object.assign(value, { extra: 1 })
-        })
-      }
-      case `set`: {
-        const value = new Set<unknown>()
-        return container(value, () => {
-          for (const item of node.items) value.add(build(item))
-          if (coin()) Object.assign(value, { extra: 1 })
-        })
-      }
-      case `obj`: {
-        const value: Record<PropertyKey, unknown> = coin()
-          ? Object.create(coin() ? null : Carrier.prototype)
-          : {}
-        return container(value, () => {
-          const entries = coin() ? [...node.entries].reverse() : node.entries
-          for (const [key, child] of entries) value[key] = build(child)
-          // Either insertion order: the hash must sort symbol keys by identity.
-          const syms = coin() ? [...node.syms].reverse() : node.syms
-          for (const [id, child] of syms) value[SYMBOLS[id]!] = build(child)
-          // A hidden property is invisible to identity whatever its name. The
-          // name `undefined` is the one a comparison that reads one key past
-          // the end of a key list would look up, so it is in the grammar.
-          if (coin())
-            Object.defineProperty(value, coin() ? `hidden` : `undefined`, {
-              value: coin(),
-            })
-        })
-      }
-      case `back`:
-        return ancestors[ancestors.length - node.up]
-    }
-  }
-  function container<T extends object>(value: T, fill: () => void): T {
-    ancestors.push(value)
-    fill()
-    ancestors.pop()
-    return value
-  }
-  return build(spec)
-}
-
-class Carrier {}
-
-// ---------------------------------------------------------------------------
-// Cyclic histories. A back edge points at a container ancestor. The unequal
-// side replaces one primitive leaf with SENTINEL, which no pool value equals.
-
-type CyclicPair = { spec: Spec; changed: Spec; seeds: [number, number] }
-
-const cyclicArb: fc.Arbitrary<CyclicPair> = fc
-  .tuple(
-    fc.constantFrom(`array`, `map`, `set`, `obj`),
-    fc.array(fc.oneof(primitiveArb, fc.constant(null)), {
-      minLength: 1,
-      maxLength: 3,
-    }),
-    fc.nat(2),
-    fc.nat(),
-    fc.nat(),
-  )
-  .map(([kind, leaves, depth, left, right]) => {
-    // A chain of containers `depth + 1` deep, with a back edge from the
-    // innermost container to one of its ancestors.
-    const up = (left % (depth + 1)) + 1
-    const children = (inner: Array<Spec>): Spec =>
-      kind === `array`
-        ? { k: `array`, items: inner }
-        : kind === `map`
-          ? {
-              k: `map`,
-              entries: inner.map((child, i) => [
-                { k: `str`, v: `k${i}` },
-                child,
-              ]),
-            }
-          : kind === `set`
-            ? { k: `set`, items: inner }
-            : {
-                k: `obj`,
-                entries: inner.map((child, i) => [`k${i}`, child]),
-                syms: [],
-              }
-    const leafSpecs = leaves.map((leaf) => leaf ?? num(1))
-    let spec = children([...leafSpecs, { k: `back`, up }])
-    for (let level = 0; level < depth; level++) spec = children([spec])
-    const [, replace] = nodes(spec).find(
-      ([node]) =>
-        node.k !== `back` &&
-        node.k !== `array` &&
-        node.k !== `set` &&
-        node.k !== `map` &&
-        node.k !== `obj`,
-    )!
-    return {
-      spec,
-      changed: replace({ k: `str`, v: SENTINEL }),
-      seeds: [left, right] as [number, number],
-    }
-  })
+// hash-identity-grammar.test.ts. Realization of a spec as a value, and the two
+// hash modules under test, live in hash-identity-values.ts, shared with the
+// cyclic oracle (hash-identity-cycles-oracle.property.test.ts). The driver and
+// checks below stay here.
 
 // ---------------------------------------------------------------------------
 // Production driver and refinement checks.
-
-type Module = {
-  name: string
-  hash: (value: unknown) => number
-  equalHashValues: (left: unknown, right: unknown) => boolean
-}
-const MODULES: ReadonlyArray<Module> = [
-  { name: `native`, hash, equalHashValues },
-  {
-    name: `colliding markers`,
-    hash: colliding.hash,
-    equalHashValues: colliding.equalHashValues,
-  },
-]
 
 type PairPlan = { pair: Pair; seeds: [number, number] }
 type Observe = (checkpoint: string, value: unknown) => void
@@ -460,60 +264,6 @@ function checkPair(
   return pass
 }
 
-function driveCyclicPair(
-  { spec, changed, seeds }: CyclicPair,
-  observe: Observe,
-): void {
-  const left = realize(spec, seeds[0])
-  const same = realize(spec, seeds[1])
-  const other = realize(changed, seeds[1])
-  for (const module of MODULES) {
-    observe(`${module.name} equality`, {
-      kind: `equality`,
-      actual: module.equalHashValues(left, same),
-    })
-    observe(`${module.name} inequality`, {
-      kind: `inequality`,
-      actual: module.equalHashValues(left, other),
-    })
-    // A thrown TypeError is an observation promised by this cyclic-value law.
-    // Only this hash call is captured; realization and equality errors escape.
-    let rejection = false
-    try {
-      module.hash(left)
-    } catch (error) {
-      rejection =
-        error instanceof TypeError &&
-        error.message === `Cannot hash cyclic structural values`
-    }
-    observe(`${module.name} cycle rejection`, {
-      kind: `cycle rejection`,
-      actual: rejection,
-    })
-  }
-}
-
-function expectedCyclicPair() {
-  return { equality: true, inequality: false, [`cycle rejection`]: true }
-}
-function checkCyclicPair(
-  _plan: CyclicPair,
-  trace: ReadonlyArray<Observation>,
-  expected: ReturnType<typeof expectedCyclicPair>,
-): Verdict {
-  for (const { checkpoint, value } of trace) {
-    const actual = value as { kind: keyof typeof expected; actual: unknown }
-    const mismatch = differs(
-      checkpoint,
-      actual.kind,
-      actual.actual,
-      expected[actual.kind],
-    )
-    if (mismatch) return mismatch
-  }
-  return pass
-}
-
 // The model is `identity` (and its encoding `canon`): equal identities must
 // share a verdict and hash. The grammar `pairArb` is calibrated below.
 // What this oracle owns: the gap report judges these entries, and their
@@ -570,23 +320,6 @@ describe(`hash identity oracle`, () => {
     ],
   })
   oracleProperty({
-    id: `ivm.hash-identity-cycles`,
-    law: {
-      statement: `Constructed equal cyclic values compare equal, the changed cyclic value differs, and hashing rejects with the existing cyclic-structural-value TypeError.`,
-      authority: `The existing cyclic value-identity contract documented above.`,
-      limits: `The original array/Map/Set/object cyclic spec and leaf-replacement grammar; no arbitrary graph-shape claim is added.`,
-    },
-    owns: [
-      `src/hashing/hash.ts#hash`,
-      `src/hashing/hash.ts#equalHashValues`,
-      `src/hashing/hash.ts#registerOpaqueHash`,
-    ],
-    histories: { arbitrary: cyclicArb, runs: 300, fixedSeeds: [2026930] },
-    model: expectedCyclicPair,
-    driver: driveCyclicPair,
-    check: checkCyclicPair,
-  })
-  oracleProperty({
     id: `ivm.hash-identity-shared`,
     law: {
       statement: `A pair of equal DAG values whose shared row is met again under a second parent compares equal, hashes equal, completes, and does no more work than the shipped memo of compared pairs allows.`,
@@ -631,15 +364,19 @@ describe(`hash identity oracle`, () => {
   // The caps of structural hashing, at their boundary. Each nested array is
   // one structural level, the root the first, so 768 levels hash and 769
   // throw. The root array's length header and each element count one unit
-  // of work, so 999,999 elements hash and 1,000,000 throw.
-  type CapHistory = { cap: `depth` | `work`; past: boolean }
+  // of work, so 999,999 elements hash and 1,000,000 throw. The depth cap
+  // counts the objects on the path from the root, not the objects hashed, so
+  // a wide value of 2,000 sibling objects hashes (`width`).
+  type CapHistory = { cap: `depth` | `work` | `width`; past: boolean }
   const capHistories: Array<CapHistory> = [
+    { cap: `width`, past: false },
     { cap: `depth`, past: false },
     { cap: `depth`, past: true },
     { cap: `work`, past: false },
     { cap: `work`, past: true },
   ]
   function capValue({ cap, past }: CapHistory): unknown {
+    if (cap === `width`) return Array.from({ length: 2000 }, () => ({}))
     if (cap === `depth`) {
       let value: unknown = 0
       for (let level = 0; level < 768 + (past ? 1 : 0); level++) value = [value]
@@ -679,11 +416,12 @@ describe(`hash identity oracle`, () => {
     law: {
       statement: `A value at the structural depth cap or the structural work cap hashes; one step past either is rejected with a RangeError that names the cap.`,
       authority: `hash.ts MAX_STRUCTURAL_HASH_DEPTH (768) and MAX_STRUCTURAL_HASH_WORK (1,000,000), implementation parameters of the hashing module; hash-work.test.ts keeps the ordinary examples.`,
-      limits: `Nested arrays for depth and a flat array of numbers for work; other shapes reach the caps through the same counters.`,
+      limits: `Nested arrays for depth, a flat array of numbers for work, and a flat array of empty objects for width; other shapes reach the caps through the same counters.`,
     },
     owns: [`src/hashing/hash.ts#hash`],
     histories: capHistories,
-    label: ({ cap, past }) => `${cap} cap${past ? `, one past` : ``}`,
+    label: ({ cap, past }) =>
+      cap === `width` ? `wide value` : `${cap} cap${past ? `, one past` : ``}`,
     model: expectedCap,
     driver: driveCap,
     check: checkCap,
@@ -695,6 +433,88 @@ describe(`hash identity oracle`, () => {
           plan.past
             ? trace.map((entry) => ({ ...entry, value: null }))
             : undefined,
+      },
+    ],
+  })
+
+  // A reference leaf hashes by an id drawn from a module counter, mixed with a
+  // random constant so that the id's bytes never equal a small integer's. The
+  // law behind it is work: a function and the number of its id must not share
+  // a hashed bucket. Each kind gets a fresh leaf, hashed twice (stable) and
+  // compared with every integer from 0 to 4,095 (the counter stays below that
+  // within one test file).
+  type ReferenceKind = `fn` | `handle` | `file` | `bigbin`
+  function freshReferenceLeaf(kind: ReferenceKind): object {
+    if (kind === `fn`) return () => 1
+    if (kind === `file`) return new File([`y`], `g.txt`)
+    if (kind === `bigbin`) return new Uint8Array(200)
+    const handle = { state: 2 }
+    registerOpaqueHash(handle)
+    return handle
+  }
+  const INTEGERS_CHECKED = 4096
+  function driveReferenceLeaf(kind: ReferenceKind, observe: Observe): void {
+    const leaf = freshReferenceLeaf(kind)
+    const digest = hash(leaf)
+    observe(`${kind}: stable`, {
+      kind: `reference hash stable`,
+      actual: hash(leaf) === digest,
+    })
+    let collision: number | null = null
+    for (let k = 0; k < INTEGERS_CHECKED && collision === null; k++)
+      if (hash(k) === digest) collision = k
+    observe(`${kind}: apart from integers`, {
+      kind: `reference leaves hash apart from integers`,
+      actual: collision,
+    })
+  }
+  oracleProperty({
+    id: `ivm.hash-reference-leaves`,
+    law: {
+      statement: `A fresh reference leaf hashes the same twice, and its digest equals no integer's from 0 to 4,095.`,
+      authority: `Rule 2 above (reference leaves compare by identity) and work counting as a law (maintainer decision, 2026-11-30): a leaf must not share a bucket with the number of its id.`,
+      limits: `Four leaf kinds and the first 4,096 integers; a module counter past that is outside this history.`,
+    },
+    owns: [
+      `src/hashing/hash.ts#hash`,
+      `src/hashing/hash.ts#registerOpaqueHash`,
+    ],
+    histories: [`fn`, `handle`, `file`, `bigbin`] as Array<ReferenceKind>,
+    label: (kind) => kind,
+    model: () => ({
+      [`reference hash stable`]: true,
+      [`reference leaves hash apart from integers`]: null,
+    }),
+    driver: driveReferenceLeaf,
+    check: (_kind, trace, expected) => {
+      for (const { checkpoint, value } of trace) {
+        const actual = value as { kind: keyof typeof expected; actual: unknown }
+        const mismatch = differs(
+          checkpoint,
+          actual.kind,
+          actual.actual,
+          expected[actual.kind],
+        )
+        if (mismatch) return mismatch
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects a leaf that hashes like an integer`,
+        law: `reference leaves hash apart from integers`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint.endsWith(`apart from integers`)
+              ? {
+                  ...entry,
+                  value: {
+                    kind: `reference leaves hash apart from integers`,
+                    actual: 1,
+                  },
+                }
+              : entry,
+          ),
       },
     ],
   })
@@ -775,6 +595,9 @@ describe(`hash identity oracle`, () => {
       { k: `bin`, bytes: Array.from({ length: 128 }, (_, i) => i) },
       { k: `bin`, bytes: Array.from({ length: 128 }, (_, i) => i) },
     ],
+    // `null` leaves the stream untouched and `undefined` writes its marker;
+    // the two must hash apart (`digests apart`).
+    [`null differs from undefined`, { k: `null` }, { k: `undef` }],
     [
       `a hole differs from undefined`,
       { k: `array`, items: [null, num(1)] },

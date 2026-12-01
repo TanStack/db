@@ -1,6 +1,10 @@
 import { describe, expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
-import { equalHashValues, structuralIdentity } from '../src/hashing/hash.js'
+import {
+  equalHashValues,
+  registerOpaqueHash,
+  structuralIdentity,
+} from '../src/hashing/hash.js'
 import {
   differs,
   oracleProperty,
@@ -20,13 +24,21 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
  *    never cancel.
  * 2. Values that share a defined identity are equal. Otherwise different
  *    contributions merge.
- * 3. A flat row has a defined identity: a primitive, or an array, object,
- *    Map, or Set whose members are primitives, Dates, RegExps with a numeric
- *    `lastIndex`, or small binary values, with no enumerable symbol key.
- *    groupBy's bypass of hashing is owed to such rows; an identity that
- *    returns undefined for them is sound and hashes every contribution.
- *    Work counting is a law (maintainer decision, 2026-11-30). Deeper or
- *    symbol-keyed values are promised nothing: the identity may decline them.
+ * 3. An eligible value has a defined identity: a primitive, or a container
+ *    nested less than the depth cap whose members are eligible, with no
+ *    enumerable symbol key, no reference leaf (a function, a registered
+ *    handle, a `File`, a binary value over 128 bytes), and no RegExp with a
+ *    NaN `lastIndex`. groupBy's bypass of hashing is owed to such rows; an
+ *    identity that returns undefined for them is sound and hashes every
+ *    contribution. Work counting is a law (maintainer decision, 2026-11-30).
+ * 4. An ineligible value has none. The depth cap (`MAX_IDENTITY_DEPTH`, 4 in
+ *    hash.ts) is an implementation parameter named here with its authority,
+ *    as the Index oracle names its promotion thresholds: it bounds the work
+ *    and the recursion of the identity, including on a cyclic value, so a
+ *    container at nesting depth 4 or deeper, and everything that holds one,
+ *    gets no identity, and reference leaves and NaN headers get none at any
+ *    depth. A design that returns a string there compares by an identity
+ *    whose size is not bounded, or by one that two unequal references share.
  *
  * Every call completes (`completion`): a throw from `equalHashValues` or
  * `structuralIdentity` is observed as its text and fails, so a design that
@@ -42,21 +54,26 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
  * a sanity check also compares it with `equalHashValues`.
  *
  * Histories: equal pairs use one comparable spec or two spellings of the same
- * nested arrays. Their builds vary array subclasses, object prototypes, key order,
+ * nested arrays. Reference leaves (`ref`: a function, a registered handle, or a
+ * 200-byte binary value) are shared by id across both sides, so one id is one
+ * object and two ids are two objects that D2 tells apart by reference. A
+ * `cycle` is an array that holds itself; two of them are equal under D2, as is
+ * an array that only wraps one (the unfolding is the same), and the depth cap
+ * ends the identity's recursion on them. Their builds vary array subclasses, object prototypes, key order,
  * and non-enumerable symbols; D2 identity ignores those differences.
  * Independent pairs use two specs. Strings and keys include every separator
  * the identity uses and digits, so an encoding that loses where one part
  * ends fails law 2. Values include distinct symbols with the same description,
  * enumerable symbol keys, Dates (also invalid), RegExps with numeric
  * `lastIndex`, Maps and Sets with zero to two entries, arrays with an
- * enumerable non-index field, small binary values, holes, and nesting deeper
- * than the identity's depth cap.
+ * enumerable non-index field, small binary values, holes, reference leaves,
+ * self-holding arrays, and nesting at and past the identity's depth cap.
  * Fixed pairs cover distinct symbols with the same description, and different
  * object kinds with the same body. Hand-written collision pairs are ordinary
  * tests in structural-identity.test.ts. Fixed representation witnesses verify that the driver reaches each
  * prototype, key-order, and hidden-symbol variant it claims. The depth cap
- * bounds work and recursion, including on a cyclic value;
- * it does not decide equality, so raising it changes no law here.
+ * does not decide equality; law 4 names its value, so changing it changes
+ * law 4 and nothing else here.
  * Both generated pair grammars run fixed and fresh-seed campaigns. A replay
  * seed and path select the requested property without running the fixed one.
  */
@@ -72,6 +89,10 @@ type Spec =
   | { k: `set`; values: Array<Spec> }
   | { k: `binary`; bytes: Array<number> }
   | { k: `deep`; depth: number; v: Spec }
+  // A reference leaf: one object per id, shared by both sides of a pair.
+  | { k: `ref`; kind: `fn` | `handle` | `bigbin`; id: number }
+  // An array that holds itself.
+  | { k: `cycle` }
 
 const SYMBOL = Symbol(`s`)
 const ENUMERABLE_SYMBOL = Symbol(`enumerable`)
@@ -163,8 +184,38 @@ const specArbitrary = fc.letrec<{ spec: Spec }>((tie) => ({
       depth: fc.integer({ min: 3, max: 6 }),
       v: tie(`spec`),
     }),
+    fc.record({
+      k: fc.constant(`ref` as const),
+      kind: fc.constantFrom(
+        `fn` as const,
+        `handle` as const,
+        `bigbin` as const,
+      ),
+      id: fc.nat(1),
+    }),
+    fc.record({ k: fc.constant(`cycle` as const) }),
   ),
 })).spec
+
+// Reference leaves by id: equal ids are one object, so a pair that names the
+// same id is equal by reference, and two ids are two objects whose contents
+// D2 never reads. A handle is registered with `registerOpaqueHash`, as a
+// mutable row handle is before it enters a structural value.
+const REFS = new Map<string, object>()
+function refObject(kind: `fn` | `handle` | `bigbin`, id: number): object {
+  const name = `${kind}:${id}`
+  let value = REFS.get(name)
+  if (value === undefined) {
+    if (kind === `fn`) value = () => id
+    else if (kind === `bigbin`) value = new Uint8Array(200)
+    else {
+      value = { state: id }
+      registerOpaqueHash(value)
+    }
+    REFS.set(name, value)
+  }
+  return value
+}
 
 // Distinct RegExp instances with a NaN lastIndex are not equal, even when
 // built from one spec. This grammar check does not consult the normal-form
@@ -272,6 +323,13 @@ function build(spec: Spec, vary: () => boolean): unknown {
       for (let level = 0; level < spec.depth; level++) value = [value]
       return value
     }
+    case `ref`:
+      return refObject(spec.kind, spec.id)
+    case `cycle`: {
+      const array: Array<unknown> = vary() ? new Sub() : []
+      array[0] = array
+      return array
+    }
   }
 }
 
@@ -306,6 +364,10 @@ function normal(spec: Spec): string | undefined {
     case `array`: {
       const items = parts(spec.items)
       if (items === undefined) return undefined
+      // A self-holding array is its own infinite unfolding, so D2 cannot tell
+      // it from an array that only wraps one: both are `[[[...]]]` forever.
+      if (items.length === 1 && items[0] === CYCLE && spec.extra === undefined)
+        return CYCLE
       const base = `array:${JSON.stringify(items)}`
       if (spec.extra === undefined) return base
       const extra = normal(spec.extra)
@@ -350,14 +412,22 @@ function normal(spec: Spec): string | undefined {
     case `deep`: {
       // `deep` is model shorthand for repeated single-element arrays.
       let value = normal(spec.v)
-      if (value === undefined) return undefined
+      if (value === undefined || value === CYCLE) return value
       for (let level = 0; level < spec.depth; level++) {
         value = `array:${JSON.stringify([value])}`
       }
       return value
     }
+    case `ref`:
+      // Equal only to the same object.
+      return `ref:${spec.kind}:${spec.id}`
+    case `cycle`:
+      // Every self-holding array equals every other: D2 closes the cycle at
+      // the pair it has already compared.
+      return CYCLE
   }
 }
+const CYCLE = `cycle:array`
 
 type AgreementPlan = {
   leftSpec: Spec
@@ -366,47 +436,74 @@ type AgreementPlan = {
   right: unknown
 }
 
-// Law 3's domain. An atom is a member that needs no nesting of its own; a
-// flat row is an atom or one container of atoms. A NaN `lastIndex` is outside
-// it: D2 compares that header with `===`, so no identity can stand for it.
-function atom(spec: Spec): boolean {
+// Laws 3 and 4: whether a value built from `spec`, placed at nesting depth
+// `depth` (0 at the root), has a defined identity. The depth cap is 4
+// (hash.ts MAX_IDENTITY_DEPTH): a container at depth 4 or deeper has none,
+// and the depth of a member follows how D2 reads the container. A Map is read
+// as its list of [key, value] pairs, so a pair sits one level below the Map
+// and a value two below; a Set is read as its list of values, and this
+// grammar builds its second member as a [1, value] array. A primitive has an
+// identity at any depth; `null` is one. A reference leaf, a self-holding
+// array (the cap ends its recursion), an enumerable symbol key, and a NaN
+// `lastIndex` have none.
+const IDENTITY_DEPTH_CAP = 4
+function identityDefined(spec: Spec, depth = 0): boolean {
+  const within = depth < IDENTITY_DEPTH_CAP
+  const member = (child: Spec | null, at: number) =>
+    child === null || identityDefined(child, at)
   switch (spec.k) {
     case `leaf`:
     case `text`:
+      return true
+    case `ref`:
+    case `cycle`:
+      return false
     case `date`:
     case `binary`:
-      return true
+      return within
     case `regexp`:
-      return !Number.isNaN(spec.lastIndex)
-    default:
-      return false
-  }
-}
-function flat(spec: Spec): boolean {
-  switch (spec.k) {
+      return within && !Number.isNaN(spec.lastIndex)
     case `array`:
       return (
-        spec.items.every((item) => item === null || atom(item)) &&
-        (spec.extra === undefined || atom(spec.extra))
+        within &&
+        spec.items.every((item) => member(item, depth + 1)) &&
+        member(spec.extra ?? null, depth + 1)
       )
     case `object`:
       return (
+        within &&
         spec.symbol === undefined &&
-        spec.entries.every(([, value]) => atom(value))
+        spec.entries.every(([, value]) => member(value, depth + 1))
       )
     case `map`:
+      return (
+        within &&
+        (spec.values.length === 0 || depth + 1 < IDENTITY_DEPTH_CAP) &&
+        spec.values.every((value) => member(value, depth + 2))
+      )
     case `set`:
-      return spec.values.every(atom)
-    default:
-      return atom(spec)
+      return (
+        within &&
+        spec.values.every((value, index) =>
+          index === 0
+            ? member(value, depth + 1)
+            : depth + 1 < IDENTITY_DEPTH_CAP && member(value, depth + 2),
+        )
+      )
+    case `deep`:
+      return (
+        depth + spec.depth - 1 < IDENTITY_DEPTH_CAP &&
+        member(spec.v, depth + spec.depth)
+      )
   }
 }
 
-type Agreement = { equal: boolean; flat: [left: boolean, right: boolean] }
+type Agreement = { equal: boolean; defined: [left: boolean, right: boolean] }
 
 // Normal forms decide value identity independently of production. The original
 // reference-equality exception also permits a value to agree with itself.
-// `flat` names the sides that law 3 promises an identity.
+// `defined` names the sides that law 3 promises an identity; law 4 denies the
+// others one.
 function expectedAgreement({
   leftSpec,
   rightSpec,
@@ -418,7 +515,7 @@ function expectedAgreement({
     equal:
       left === right ||
       (leftNormal !== undefined && leftNormal === normal(rightSpec)),
-    flat: [flat(leftSpec), flat(rightSpec)],
+    defined: [identityDefined(leftSpec), identityDefined(rightSpec)],
   }
 }
 
@@ -472,22 +569,22 @@ function checkAgreement(
             true,
           )
         : undefined) ??
-      (expected.flat[0]
-        ? differs(
-            checkpoint,
-            `flat rows get an identity`,
-            leftIdentity !== undefined,
-            true,
-          )
-        : undefined) ??
-      (expected.flat[1]
-        ? differs(
-            checkpoint,
-            `flat rows get an identity`,
-            rightIdentity !== undefined,
-            true,
-          )
-        : undefined)
+      differs(
+        checkpoint,
+        expected.defined[0]
+          ? `eligible values get an identity`
+          : `ineligible values get none`,
+        leftIdentity !== undefined,
+        expected.defined[0],
+      ) ??
+      differs(
+        checkpoint,
+        expected.defined[1]
+          ? `eligible values get an identity`
+          : `ineligible values get none`,
+        rightIdentity !== undefined,
+        expected.defined[1],
+      )
     if (mismatch) return mismatch
   }
   return pass
@@ -541,6 +638,37 @@ const independentFixedHistories = (
       `distinct symbols with the same description`,
       { k: `leaf`, i: 10 },
       { k: `leaf`, i: 11 },
+    ],
+    [
+      `two functions`,
+      { k: `ref`, kind: `fn`, id: 0 },
+      { k: `ref`, kind: `fn`, id: 1 },
+    ],
+    [
+      `one function twice`,
+      { k: `ref`, kind: `fn`, id: 0 },
+      { k: `ref`, kind: `fn`, id: 0 },
+    ],
+    [
+      `two 200-byte binary values`,
+      { k: `ref`, kind: `bigbin`, id: 0 },
+      { k: `ref`, kind: `bigbin`, id: 1 },
+    ],
+    [
+      `two registered handles in rows`,
+      { k: `object`, entries: [[`h`, { k: `ref`, kind: `handle`, id: 0 }]] },
+      { k: `object`, entries: [[`h`, { k: `ref`, kind: `handle`, id: 1 }]] },
+    ],
+    [`two self-holding arrays`, { k: `cycle` }, { k: `cycle` }],
+    [
+      `an object at the depth cap and one above it`,
+      { k: `deep`, depth: 4, v: { k: `object`, entries: [] } },
+      { k: `deep`, depth: 3, v: { k: `object`, entries: [] } },
+    ],
+    [
+      `a Map whose values sit at the depth cap`,
+      { k: `deep`, depth: 2, v: { k: `map`, values: [{ k: `date`, t: 0 }] } },
+      { k: `deep`, depth: 1, v: { k: `map`, values: [{ k: `date`, t: 0 }] } },
     ],
     [
       `a Map and Set with the same entry body`,
@@ -705,8 +833,8 @@ describe(`structuralIdentity`, () => {
   oracleProperty({
     id: `structural-identity.equal-representations`,
     law: {
-      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a flat row has a defined identity.`,
-      authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the flat-row identity.`,
+      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf, enumerable symbol key, or NaN lastIndex.`,
+      authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the eligible-value identity; hash.ts MAX_IDENTITY_DEPTH (4) as the named implementation parameter of law 4.`,
       limits: `The original equal-spec grammar and sixty-four representation decisions; no additional value domain or mutation cut is introduced.`,
     },
     // What this oracle owns: the gap report judges these entries, and their
@@ -744,8 +872,8 @@ describe(`structuralIdentity`, () => {
   oracleProperty({
     id: `structural-identity.independent-values`,
     law: {
-      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a flat row has a defined identity.`,
-      authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the flat-row identity.`,
+      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf, enumerable symbol key, or NaN lastIndex.`,
+      authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the eligible-value identity; hash.ts MAX_IDENTITY_DEPTH (4) as the named implementation parameter of law 4.`,
       limits: `The original independent-spec grammar with plain representations; no additional value domain or mutation cut is introduced.`,
     },
     owns: [
@@ -785,29 +913,50 @@ describe(`structuralIdentity`, () => {
           })),
       },
       {
-        name: `rejects an undefined identity for a flat row`,
-        law: `flat rows get an identity`,
-        // Both flat sides lose their identity, so an equal pair still agrees
-        // under law 1 and only law 3 can reject the corruption.
+        name: `rejects an undefined identity for an eligible value`,
+        law: `eligible values get an identity`,
+        // Both eligible sides lose their identity, so an equal pair still
+        // agrees under law 1 and only law 3 can reject the corruption.
         corrupt: (trace, plan) =>
-          flat(plan.leftSpec)
+          identityDefined(plan.leftSpec)
             ? trace.map((entry) => ({
                 ...entry,
                 value: {
                   ...(entry.value as Record<string, unknown>),
                   leftIdentity: undefined,
-                  ...(flat(plan.rightSpec) ? { rightIdentity: undefined } : {}),
+                  ...(identityDefined(plan.rightSpec)
+                    ? { rightIdentity: undefined }
+                    : {}),
                 },
               }))
             : undefined,
+      },
+      {
+        name: `rejects a defined identity for an ineligible value`,
+        law: `ineligible values get none`,
+        // Both ineligible sides get one string, so an equal pair still agrees
+        // under laws 1 and 2 and only law 4 can reject the corruption.
+        corrupt: (trace, plan) =>
+          identityDefined(plan.leftSpec)
+            ? undefined
+            : trace.map((entry) => ({
+                ...entry,
+                value: {
+                  ...(entry.value as Record<string, unknown>),
+                  leftIdentity: `{:0:`,
+                  ...(identityDefined(plan.rightSpec)
+                    ? {}
+                    : { rightIdentity: `{:0:` }),
+                },
+              })),
       },
     ],
   })
   oracleProperty({
     id: `structural-identity.representation-fixed`,
     law: {
-      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a flat row has a defined identity.`,
-      authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the flat-row identity.`,
+      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf, enumerable symbol key, or NaN lastIndex.`,
+      authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the eligible-value identity; hash.ts MAX_IDENTITY_DEPTH (4) as the named implementation parameter of law 4.`,
       limits: `Named array-subclass, class-instance, and null-prototype representations of two specs; no additional value domain or mutation cut is introduced.`,
     },
     owns: [
@@ -835,8 +984,8 @@ describe(`structuralIdentity`, () => {
   oracleProperty({
     id: `structural-identity.independent-values-fixed`,
     law: {
-      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a flat row has a defined identity.`,
-      authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the flat-row identity.`,
+      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf, enumerable symbol key, or NaN lastIndex.`,
+      authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the eligible-value identity; hash.ts MAX_IDENTITY_DEPTH (4) as the named implementation parameter of law 4.`,
       limits: `Named counterexamples with plain representations that the independent-spec arbitrary cannot take back; each replays through the same resolve, driver, model, and check.`,
     },
     owns: [

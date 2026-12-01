@@ -3371,10 +3371,14 @@ describe(`Index refinement oracle`, () => {
       authority: `D2 value identity (glossary.md, hash-identity-oracle.property.test.ts), D2 Index storage collision defect (oracle-coverage.md), and work counting as a law of the Index (maintainer decision, 2026-11-30).`,
       limits: `Up to 16 signed additions of 10 distinct object payloads and fresh NaN-lastIndex RegExp rows (one shared id, so one hash under the real digest) under a forced constant digest or under the unreplaced hash with one colliding pair. A get result under later changes to the Index is covered by ivm.index-get-snapshot.`,
     },
+    // The driver builds a real D2 join graph, so this property owns the
+    // `join` builder: its graph guard and its wiring are judged here by
+    // `cross-graph join rejected` and the rejection cut.
     owns: [
       `src/indexes.ts#Index.addValue`,
       `src/indexes.ts#Index.get`,
       `src/indexes.ts#Index.has`,
+      `src/operators/join.ts#join`,
     ],
     histories: {
       arbitrary: collisionArbitrary,
