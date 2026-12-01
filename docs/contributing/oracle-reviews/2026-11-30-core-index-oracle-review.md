@@ -152,34 +152,29 @@ Local experiment artifacts are `/tmp/2502-evaluate-final-green.log`,
 The append-only raw-review ledger is retained outside the repository at
 `/tmp/2502-parallel-oracle-review-ledger.md`.
 
-## Gap-runner baseline repair
+## Gap-runner evidence remains incomplete
 
-The original selected gap run was provisional: its instrumented WHERE baseline
-failed before mutation with `Cannot read properties of undefined (reading
-'add')`. The cursor baseline and normal Vitest passed. The old reports remain
-at `/tmp/2502-evaluate-gap-{final,diagnostic}` and are not mutation evidence.
+The pinned, unmodified gap runner's instrumented WHERE baseline fails before
+mutation with `Cannot read properties of undefined (reading 'add')`. The cursor
+baseline and normal Vitest pass. The reports remain at
+`/tmp/2502-evaluate-gap-{final,diagnostic}`. Their provisional mutation results
+do not establish closure.
 
-The cause was the framework's `value-undefined` instrumentation of a call used
-as a receiver through a TypeScript non-null assertion:
+An investigation traced the throw to instrumentation of
+`group.buckets?.get(exact)!.add(key)`. A local tool patch produced passing
+baselines and five mutant rejections, but changing the validator was outside
+the authorized task. The maintainer rejected that approach. Draft
+[TanStack/oracles#308](https://github.com/TanStack/oracles/pull/308) is closed.
+The defects are reported separately in
+[issue #309](https://github.com/TanStack/oracles/issues/309) (optional-chain
+instrumentation) and [issue #310](https://github.com/TanStack/oracles/issues/310)
+(quadratic reach indexing). Tool changes require a separate maintainer decision.
+The dependency patch and its lockfile/configuration changes are removed. Results from that
+modified validator are withdrawn as PR gap-closure evidence.
 
-```ts
-group.buckets?.get(exact)!.add(key)
-```
-
-Its wrapper ended the optional chain before `.add`, introducing a throw when
-`buckets` was absent. The repair follows a call through expression wrappers
-before deciding whether the call is a receiver or callee. It preserves the
-original source text, including parentheses that can legally end a chain.
-The upstream framework owner now generates wrapper depth, wrapper kind and
-property/element/call/method continuations. Its original-source execution is
-independent of the instrumenter's AST decisions. Nullish receivers establish
-the failure; present receivers and parenthesized forms are nearby controls.
-
-The framework fixes are [upstream in TanStack/oracles#308](https://github.com/TanStack/oracles/pull/308)
-and carried here as a pnpm patch on the existing oracle-tool version. No package version, production source or product expectation changes.
-The committed lockfile records the patch hash, and a frozen install applies it.
-The config and five authored mutants now live in this repository, so this
-command needs no scratch files or separate framework checkout:
+The independent direct-source mutant experiments above remain separate
+sensitivity evidence. They do not establish a clean audit with the pinned
+validator. The committed config and authored mutants retain a reproducer:
 
 ```sh
 pnpm gap-report --package packages/db \
@@ -191,27 +186,22 @@ pnpm gap-report --package packages/db \
   --out /tmp/core-index-scans-gap-report
 ```
 
-Final installed-tool result: both instrumented baselines pass (76 cursor and
-29 WHERE tests), no nondeterministic tests, five authored mutants killed on
-reproducible routes, zero crashes, zero unowned warnings and zero gaps. This
-closes the selected review-mutant audit and its baseline blocker. It remains a
-selected five-mutant audit, not an exhaustive generated-mutant search.
-The final executed report is `/tmp/2502-gap-installed-final/summary.md` with structured
-results beside it. The normal five-file run still passes all 623 tests.
+The eight oracle repairs remain in place. A fresh run with the restored,
+unmodified tool again passes the 76-test cursor baseline and fails the WHERE
+baseline before mutation. Its provisional report credits three mutants and
+leaves two BTree mutants not judged. This is not a clean audit. Artifacts are
+`/tmp/2502-unmodified-tool-gap/summary.md` and `results.json`.
+The normal five-file run still passes all 623 tests, and source typechecking
+passes with the unmodified dependency.
 
-The broader framework validation also found quadratic reach-list copying after
-its 33,406-test baseline passed. The tool now appends to fresh internal lists.
-Its existing classification oracle passes 282 tests before and after, and kills
-a mutant that drops earlier reaching tests. A supplemental 2,000-row/four-site
-probe reduces measured array-element iteration from 8,010,000 to 14,000 while
-retaining every key. This is a deterministic work measurement, not an elapsed
-DB performance claim. The dependency patch includes both framework fixes.
+The automated gap audit is incomplete until the unmodified approved validator
+can judge the WHERE baseline.
 
 ## Loss audit and reviewer assessment
 
 Raw findings: eight. Dispositions: eight `fixed-now`; zero `confirmed-open`,
 `stale`, `refuted`, `accepted-design`, `design-decision` or `duplicate` findings.
-The separate gap-runner evidence problem is repaired and the selected audit passes. No product-law decision
+The separate gap-runner evidence problem remains open. No product-law decision
 or maintainer allowance was used to close a finding.
 
 The raw reviews also examined these hypotheses without promoting them to bugs:
