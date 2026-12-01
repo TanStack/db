@@ -4,10 +4,12 @@ import {
   createFilterFunctionFromExpression,
   currentStateAsChanges,
 } from '../src/collection/change-events.js'
-import { Func, PropRef, Value } from '../src/query/ir.js'
+import { IR } from '../src/index.js'
 import { DEFAULT_COMPARE_OPTIONS } from '../src/utils.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
 import type { SyncConfig } from '../src/types.js'
+
+const { Func, PropRef, Value } = IR
 
 interface TestUser {
   id: string

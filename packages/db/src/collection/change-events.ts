@@ -1,14 +1,12 @@
+import { compileSingleRowExpression } from '../query/compiler/public-evaluators.js'
+import { toBooleanPredicate } from '../query/compiler/evaluators.js'
 import {
-  compileSingleRowExpression,
-  toBooleanPredicate,
-} from '../query/compiler/evaluators.js'
-import {
-  findIndexForField,
-  optimizeExpressionWithIndexes,
+  ensureCollectionIndexForField,
+  findCollectionIndex,
+  optimizeCollectionExpression,
   supportsOrderedIndexStructure,
   supportsOrderedRange,
-} from '../utils/index-optimization.js'
-import { ensureIndexForField } from '../indexes/auto-index.js'
+} from '../indexes/index-runtime.js'
 import { getPropRefPropertyPath } from '../query/ir.js'
 import {
   equalityConjunct,
@@ -178,7 +176,7 @@ export function currentStateAsChanges<
     collectFilteredResults(createFilterFunctionFromExpression(expression))
   try {
     // Try to optimize the query using indexes
-    const optimizationResult = optimizeExpressionWithIndexes(
+    const optimizationResult = optimizeCollectionExpression(
       expression,
       collection,
     )
@@ -299,7 +297,7 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
       const compareOpts = buildCompareOptions(clause, collection)
 
       // Ensure index exists for this field
-      ensureIndexForField(
+      ensureCollectionIndexForField(
         fieldPath[0]!,
         fieldPath,
         collection as CollectionImpl<T, TKey>,
@@ -308,7 +306,7 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
       )
 
       // Find the index
-      const index = findIndexForField(
+      const index = findCollectionIndex(
         collection,
         fieldPath,
         compareOpts,

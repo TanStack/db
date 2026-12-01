@@ -16,12 +16,14 @@
  */
 
 import { DEFAULT_COMPARE_OPTIONS } from '../utils.js'
+import { ReverseIndex } from '../indexes/reverse-index.js'
+import { hasVirtualPropPath } from '../virtual-props.js'
 import {
   readExactBucket,
   reversedRangeOperation,
-} from '../indexes/base-index.js'
-import { ReverseIndex } from '../indexes/reverse-index.js'
-import { hasVirtualPropPath } from '../virtual-props.js'
+  supportsOrderedIndexStructure,
+  supportsOrderedRange,
+} from '../indexes/index-runtime.js'
 import { makeComparator } from './comparison.js'
 import type { CompareOptions } from '../query/builder/types.js'
 import type {
@@ -32,6 +34,8 @@ import type {
 import type { RangeQueryOptions } from '../indexes/btree-index.js'
 import type { BasicExpression } from '../query/ir.js'
 import type { CollectionLike } from '../types.js'
+
+export { supportsOrderedIndexStructure, supportsOrderedRange }
 
 /**
  * Result of index-based query optimization
@@ -51,22 +55,6 @@ export interface OptimizationResult<TKey> {
 type IndexedMatch<TKey> = {
   matchingKeys: KeyBucket<TKey>
   isExact: boolean
-}
-
-/** Static capability; a mixed current value domain can still disable ordering. */
-export function supportsOrderedIndexStructure<TKey extends string | number>(
-  index: IndexReader<TKey>,
-): boolean {
-  return index.supports(`gt`) && index.supportsRangeOptimization
-}
-
-/** Whether an index can serve a bounded ordered source read now. */
-export function supportsOrderedRange<TKey extends string | number>(
-  index: IndexReader<TKey>,
-): boolean {
-  return (
-    supportsOrderedIndexStructure(index) && !!index.supportsOrderOptimization
-  )
 }
 
 /** Finds the first usable index matching a field path and comparison options. */

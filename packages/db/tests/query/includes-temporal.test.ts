@@ -992,6 +992,7 @@ async function expectDemandChurnPreservesCoverage(
   })
   const controller = new SubsetDemandController()
   const plan: LazyDemandPlan = {
+    SubsetDemandController,
     id: `churn-consolidation`,
     path: [`postId`],
     collectionId: collection.id,
@@ -1214,6 +1215,7 @@ function expectContradictoryReplacementStartCrashes(): void {
   } as unknown as CollectionSubscription
   const controller = new SubsetDemandController()
   const plan: LazyDemandPlan = {
+    SubsetDemandController,
     id: `contradictory-replacement-start`,
     path: [`postId`],
     collectionId: `contradictory-replacement-start`,
@@ -1370,6 +1372,7 @@ async function expectFailedDemandRetriesSameCoverage(): Promise<void> {
   })
   const controller = new SubsetDemandController()
   const plan: LazyDemandPlan = {
+    SubsetDemandController,
     id: `same-coverage-retry`,
     path: [`postId`],
     collectionId: comments.id,
