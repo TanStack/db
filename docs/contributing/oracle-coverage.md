@@ -8684,7 +8684,20 @@ released replacement changes nothing. The ordered-window oracle gained
 several two-row provider pages, so the law is that the window holds `limit`
 distinct tied rows, whichever the provider ranks first; the pages of a
 non-total order must agree. The query function no longer guards request
-metadata that Query Collection installs on every query it runs. The earlier
+metadata that Query Collection installs on every query it runs. Targeted
+reruns after these fills kill the pending-channel release and the metadata
+guard, so the closing census stands at 495 killed and 42 gaps of 537. The
+paging mutants that remain can only over-apply the key order or discard the
+first page early, never omit the key order, so no receiver can see them. An
+experiment on the query key answers one question and opens another:
+with the cursor terms removed from the subset key, every ordered-window
+unit still passes, including the tied and mixed continuations whose two
+pages then share one key. Either Query Collection keeps both windows' rows
+under one key, and the terms are unnecessary, or the collision bites only
+under a path these histories do not take, such as a cache eviction or a
+refetch. The terms stay until a Query Collection ownership history with two
+concurrent windows of one subset decides it; the adapter cannot tell from
+its side. The earlier
 `transport-reconnect` declaration is withdrawn: for Supabase a socket loss
 and a retried attempt are the same `CHANNEL_ERROR`, and RECON-1 would have
 required the outage to stay out of health. Changes committed while the
