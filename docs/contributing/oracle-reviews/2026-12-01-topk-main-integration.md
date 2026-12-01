@@ -389,3 +389,20 @@ TypeScript transpilation is identical JavaScript (SHA-256
 Only that erased parameter spelling differs from the benchmarked source. The
 publication source digest is `5c8b80f22b07e4c4f9c7bc3d34531a2db1a2f61544cdc6fe969ed4841f2569a7`.
 No runtime result or mutation decision changed with this lint repair.
+
+
+## Publication verification at 1db00938c
+
+The pre-commit style check also sorted imports in groupedTopKWithFractionalIndex
+and orderBy. This corrects the preceding statement that only an erased type
+parameter changed. A controlled before/after source bundle is byte-identical,
+SHA-256 `3230d7b28c35fde108bf1f7c524408df629aad3105e072aac0b29bac754ccfb4`.
+The exact shipped-size command was rerun on this commit: package -139/-147,
+complete typical app -19/-54 gzip/Brotli bytes, unchanged from the measured
+implementation. Final source SHA-256 is `a2c950128a1deb881189ea294a5d1ade670a90e7570ae88ffe07356badbe4140`.
+The source functions and stable mutation keys are unchanged by import sorting.
+
+This record judges implementation commit `1db00938cdc11f8d58f032d69c6b27926b877d35`
+and the same production source in the following documentation-only commit.
+The known collision and the anchored choices above remain open. CI success
+will not grant those decisions or establish merge readiness by itself.
