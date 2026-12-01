@@ -768,3 +768,13 @@ Both campaigns reach five constructed histories per overlap. At
 `059e10b26`, the focused run at seed 2220047 rejected M3492, M3494,
 M3497, and M3499 at the receipt comparison. Eleven focused tests
 passed. Sixteen anchors remain open on this inventory.
+
+### Validation asks the managed provider for rows
+
+The position oracle lets its managed provider return metadata alone when a
+resume read omits the row request. An active filter still owes validation of
+an accepted outside row, including that row's metadata. The fixed and random
+campaigns reach the managed filtered validation with five constructed
+histories each. All 149 position checks passed at seed 2220047. Dropping the
+explicit row request (M3372) failed the receiver comparison because the
+outside row disappeared. Fifteen anchors remain open on this inventory.

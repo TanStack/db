@@ -5925,6 +5925,9 @@ and sees the newer page. The validation oracle compares the active index
 declarations with the provider's full-read context. Its unrelated delete
 history observes previously delivered rowless metadata for a key outside the
 read and the delivered notice.
+The position oracle also uses a managed provider that materializes rows only
+on request. The comparison checks the accepted row outside active demand
+after validation, along with its metadata.
 
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces

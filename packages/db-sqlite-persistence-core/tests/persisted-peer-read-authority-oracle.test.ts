@@ -2719,7 +2719,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
   law: {
     statement: `A keys-only gap keeps a delivered rowless metadata set until a later durable delete supersedes it. The suffix settles that named key. It does not publish a set or a clear from an undelivered write to an unrelated, out-of-scope row. A row previously accepted outside active demand stays visible until a durable delete, and the active read wins if that row enters demand after validation. A bounded filtered read and an unconfirmed seed outside a filter do not require full validation. A validation snapshot renews the provider usage of active indexes. Reuse a complete retired-demand snapshot for its position. Otherwise use the stream position operation when available, or read a resume snapshot without rows. Ask the provider for available replay when the read sees a later position. The receiver stays ready and its source can commit.`,
     authority: `PersistenceAdapter capability contract, the Chromium OPFS reload work contract, sync metadata session decisions D11 and D16, and the Collection's applied receipt.`,
-    limits: `Controlled on-demand provider, a complete or filtered validation, and one later delete. An accepted row outside the active predicate can be deleted before validation or enter demand after validation. Replay can supply a complete suffix, provide only partial information, or include another write after the active read. The paginated histories compare their demanded row and provider work. Row retention outside that page stays outside their comparison.`,
+    limits: `Controlled on-demand provider, a complete or filtered validation, and one later delete. The managed provider needs an explicit request to materialize rows. An accepted row outside the active predicate can be deleted before validation or enter demand after validation. Replay can supply a complete suffix, provide only partial information, or include another write after the active read. The paginated histories compare their demanded row and provider work. Row retention outside that page stays outside their comparison.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`,
@@ -2869,15 +2869,12 @@ oracleProperty<PositionHistory, PositionOutcome>({
     const indexUses: Array<ReadonlyArray<string>> = []
     const loadResumeSnapshot = adapter.loadResumeSnapshot
     adapter.loadResumeSnapshot = (actual, context) => {
-      if (providerReads.gap && indexed && context?.includeRows !== false)
+      const includeRows = context?.includeRows ?? !managed
+      if (providerReads.gap && indexed && includeRows)
         indexUses.push(context?.requiredIndexSignatures ?? [])
       if (providerReads.gap)
-        reads.push(
-          context?.includeRows === false
-            ? `snapshot without rows`
-            : `snapshot with rows`,
-        )
-      return loadResumeSnapshot(actual, context)
+        reads.push(includeRows ? `snapshot with rows` : `snapshot without rows`)
+      return loadResumeSnapshot(actual, { ...context, includeRows })
     }
     const validateTarget = (actual: typeof target, claimId?: string) => {
       const resolved = resolvePersistedStorageTarget(actual, claimId)
