@@ -2940,6 +2940,7 @@ class PersistedCollectionRuntime<
   ): Promise<boolean> {
     const claimId = this.cacheGenerationClaim?.claimId
     const storageCollectionId = this.storageCollectionId
+    const resetSequence = this.resetSequence
     const snapshot = await adapter.loadResumeSnapshot(
       this.storageTargetFor(storageCollectionId, claimId),
       {
@@ -2953,7 +2954,12 @@ class PersistedCollectionRuntime<
     if (claimId && !(await this.renewCacheClaim(adapter))) return false
     if (lifecycleGeneration !== this.lifecycleGeneration) return false
     if (claimId !== this.cacheGenerationClaim?.claimId) return false
-    if (storageCollectionId !== this.storageCollectionId) return false
+    // A reset can publish while an unscheduled provider still owes this read.
+    if (
+      storageCollectionId !== this.storageCollectionId ||
+      resetSequence !== this.resetSequence
+    )
+      return false
     this.persistedResumeGeneration = this.getResumeSnapshotGeneration(snapshot)
     this.persistedKeySetEvidence = snapshot.keySet
     this.sourceProgressCompatible = snapshot.sourceProgressCompatible

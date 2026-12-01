@@ -3114,6 +3114,188 @@ describe(`persistedCollectionOptions`, () => {
       ),
   })
 
+  // Source startup receives the cursor for the epoch it actually enters.
+  // An unscheduled provider can return a snapshot taken before a reset
+  // after the new epoch has already published its eager baseline.
+  const startupResetCuts = [
+    `reset while startup reads metadata`,
+    `reset after startup`,
+  ] as const
+  type StartupResetHistory = {
+    cut: (typeof startupResetCuts)[number]
+    value: number
+  }
+  const startupResetLaw = `a source cannot start from a retired reset epoch's cursor`
+
+  oracleProperty<StartupResetHistory, unknown>({
+    id: `persistence.eager-reset-during-startup-metadata`,
+    law: {
+      statement: `When a reset publishes while initial metadata is still being read, eager startup uses the new epoch's rows, cursor, and source progress evidence. A reset after source startup also publishes its own rows and cursor.`,
+      authority: `Sync metadata session decisions D15, D19 and D20. The persisted restore and reset epoch contracts in the project glossary.`,
+      limits: `An eager unscheduled adapter and one Collection reset. The scope overlap occurs before any initial baseline demand. The recorder sees the row after reset rebases its stream and the metadata the source reads when it starts.`,
+    },
+    owns: [
+      `src/persisted.ts#PersistedCollectionRuntime.loadStartupMetadataInternal`,
+      `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        cut: fc.constantFrom(...startupResetCuts),
+        value: fc.integer({ min: 1, max: 100 }),
+      }),
+      fixedSeeds: [2_220_078],
+      runs: 8,
+      states: startupResetCuts,
+      constructed: startupResetCuts.map((cut) => ({
+        name: cut,
+        enters: [cut],
+        build: (history) => ({ ...history, cut }),
+      })),
+    },
+    model: ({ cut, value }) => ({
+      startup: `ready`,
+      beforeReset: cut === `reset after startup` ? `Before ${value}` : undefined,
+      afterReset: `After ${value}`,
+      afterStartup: `After ${value}`,
+      sourceCursor:
+        cut === `reset while startup reads metadata` ? value + 1 : value,
+      sourceProgressCompatible: cut === `reset while startup reads metadata`,
+      liveCursor: value + 1,
+    }),
+    driver: async ({ cut, value }, observe) => {
+      const overlaps = cut === `reset while startup reads metadata`
+      const id = `eager-startup-reset-${value}`
+      const adapter = {
+        ...createRecordingAdapter([{ id: `row`, title: `Before ${value}` }]),
+        supportsSourceProgress: true,
+      }
+      adapter.collectionMetadata.set(`cursor`, value)
+      const coordinator = createCoordinatorHarness()
+      const startupEntered = createEventGate()
+      const releaseStartup = createEventGate()
+      const resetRebased = createEventGate()
+      const repeatedRead = createEventGate()
+      const releaseRepeatedRead = createEventGate()
+      const read = adapter.loadResumeSnapshot
+      let epoch = 0
+      let holdStartup = overlaps
+      let readCount = 0
+      adapter.loadResumeSnapshot = async (target, context) => {
+        // The fixture has one reset and no other durable changes. End an
+        // idle retry loop at a provider boundary so the oracle can judge it.
+        if (++readCount > 8) {
+          repeatedRead.resolve()
+          await releaseRepeatedRead.promise
+        }
+        const capturedEpoch = epoch
+        const snapshot = await read(target, context)
+        if (context?.includeRows === false) {
+          if (holdStartup) {
+            holdStartup = false
+            startupEntered.resolve()
+            await releaseStartup.promise
+          } else if (capturedEpoch === 1) resetRebased.resolve()
+        }
+        return {
+          ...snapshot,
+          resetEpoch: capturedEpoch,
+          sourceProgressCompatible: capturedEpoch === 1,
+        }
+      }
+      let source: TodoSyncParams | undefined
+      let sourceCursor: unknown
+      let sourceProgressCompatible: boolean | undefined
+      const collection = createCollection(
+        persistedCollectionOptions<Todo, string>({
+          id,
+          getKey: (row) => row.id,
+          persistence: { adapter, coordinator },
+          sync: {
+            sync: (controls) => {
+              source = controls
+              sourceCursor = controls.metadata?.collection.get(`cursor`)
+              sourceProgressCompatible =
+                controls.metadata?.persistence?.resumeSnapshot.getSourceProgressCompatible?.()
+              controls.markReady()
+            },
+          },
+        }),
+      )
+      const startup = Promise.race([
+        collection.preload().then(
+          () => `ready` as const,
+          () => `failed` as const,
+        ),
+        repeatedRead.promise.then(() => `pending` as const),
+      ])
+      let beforeReset: string | undefined
+      const report = (result: Awaited<typeof startup>, afterReset?: string) =>
+        observe(`source after reset startup`, {
+          startup: result,
+          beforeReset,
+          afterReset,
+          afterStartup: collection.base.get(`row`)?.title,
+          sourceCursor,
+          sourceProgressCompatible,
+          liveCursor: source?.metadata?.collection.get(`cursor`),
+        })
+      try {
+        if (overlaps) {
+          const entered = await atPersistedOracleCheckpoint(
+            Promise.race([
+              startupEntered.promise.then(() => true),
+              startup.then(() => false),
+            ]),
+            `startup captured metadata or settled`,
+          )
+          if (!entered) return report(await startup)
+        } else {
+          const result = await startup
+          if (result !== `ready`) return report(result)
+          beforeReset = collection.base.get(`row`)?.title
+        }
+        adapter.rows.set(`row`, { id: `row`, title: `After ${value}` })
+        adapter.collectionMetadata.set(`cursor`, value + 1)
+        epoch = 1
+        coordinator.emit(
+          { type: `collection:reset`, schemaVersion: 2, resetEpoch: 1 },
+          undefined,
+          id,
+        )
+        await atPersistedOracleCheckpoint(
+          resetRebased.promise,
+          `reset rebased its stream`,
+        )
+        await flushAsyncWork()
+        const afterReset = collection.base.get(`row`)?.title
+        releaseStartup.resolve()
+        const result = await startup
+        observe(`reset startup reached`, cut)
+        report(result, afterReset)
+      } finally {
+        releaseStartup.resolve()
+        const cleanup = collection.cleanup()
+        releaseRepeatedRead.resolve()
+        await cleanup
+      }
+    },
+    reached: (_, trace) =>
+      trace.flatMap(({ checkpoint, value }) =>
+        checkpoint === `reset startup reached`
+          ? [value as StartupResetHistory[`cut`]]
+          : [],
+      ),
+    check: (_, trace, expected) =>
+      differs(
+        `source after reset startup`,
+        startupResetLaw,
+        trace.find(
+          ({ checkpoint }) => checkpoint === `source after reset startup`,
+        )?.value,
+        expected,
+      ) ?? pass,
+  })
+
   // Law: a small peer delta must lead to the same demand-scoped public rows as
   // the committed durable relation. The wire value is a partial source patch,
   // so its omitted predicate and payload fields are not evidence of absence.

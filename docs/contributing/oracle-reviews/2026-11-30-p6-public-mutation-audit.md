@@ -778,3 +778,31 @@ campaigns reach the managed filtered validation with five constructed
 histories each. All 149 position checks passed at seed 2220047. Dropping the
 explicit row request (M3372) failed the receiver comparison because the
 outside row disappeared. Fifteen anchors remain open on this inventory.
+
+### An eager reset overtakes startup metadata
+
+An unscheduled provider can return a pre-reset startup snapshot after the
+receiver has already applied the new epoch. D15, D19, and D20 bind the
+startup source to the current persisted rows and metadata. Startup now
+discards a snapshot across a reset and retries through its existing
+admission path.
+
+The startup oracle places the reset both during and after the first
+metadata read. Each campaign reaches each cut with five constructed
+histories. It compares the baseline rows, the source's cursor and source
+progress evidence when the source enters, and the live cursor after the
+reset. It records rejected startup and repeated reads of stable storage.
+The pre-fix `76b605354` fails four comparisons at the overlapping cut.
+After the fix, 22 focused tests and 2,517 tests in the affected SQLite
+suites passed. The fixed-seed Chromium OPFS FIFO receiver passed six tests
+both before and after the fix. The broader Playwright startup witness
+passed its first profile on the parent and reached its 600-second deadline
+while repeating the composition in that profile.
+
+At seed 2220047 the oracle rejects dropping the reset fence, accepting a
+stale read, and both variants that skip restoring the eager baseline
+(M3341 and M3344 on the earlier inventory). The separate function-wide
+audit judges 53 startup metadata candidates. The main run rejected 27;
+the initial-baseline comparison then rejected one more. Twenty-five
+anchors in the startup function remain open. Thirteen anchors remain
+open from the original inventory.

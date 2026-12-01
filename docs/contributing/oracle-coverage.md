@@ -5929,6 +5929,12 @@ The position oracle also uses a managed provider that materializes rows only
 on request. The comparison checks the accepted row outside active demand
 after validation, along with its metadata.
 
+`persistence.eager-reset-during-startup-metadata` holds an eager startup read
+at an unscheduled provider while a reset publishes a new baseline. It checks
+that the source starts with the new cursor and source progress evidence. A
+reset after startup checks both baseline publications and the original source
+entry. The real Chromium OPFS FIFO receiver still checks scheduled startup.
+
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces
 it. The named and unknown-author neighbors establish source authority.
