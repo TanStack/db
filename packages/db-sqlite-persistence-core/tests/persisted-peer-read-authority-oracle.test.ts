@@ -978,8 +978,8 @@ const pageNoticeLaw = `a paginated demand reflects its durable page after a row 
 oracleProperty<PageNotice, unknown>({
   id: `persistence.paged-peer-notice-window`,
   law: {
-    statement: `A row deletion can shift an active persisted page. Read the requested page again before publishing the result. A metadata-only notice leaves the page unchanged and publishes its named metadata without another page read.`,
-    authority: `LoadSubsetOptions pagination and sync metadata decisions D11 and D16. The persisted follower contract reloads a paginated subset after a row invalidation.`,
+    statement: `A row deletion can shift an active persisted page. Read the requested page again before publishing the result. An unchanged cached sibling can still accept a later seed. A metadata-only notice leaves the page unchanged and publishes its named metadata without another page read.`,
+    authority: `LoadSubsetOptions pagination and sync metadata decisions D4, D11, D15 and D16. The persisted follower contract reloads a paginated subset after a row invalidation.`,
     limits: `One active on-demand page with a controlled provider. The cursor includes rows after a stable boundary. The deletion is the only durable row change.`,
   },
   owns: [
@@ -1016,6 +1016,7 @@ oracleProperty<PageNotice, unknown>({
               : [`1`, `2`, `3`],
       pageReads: deleted ? 1 : 0,
       metadata: deleted ? undefined : { peer: value },
+      afterSeed: deleted && page !== `limit` ? `Seed ${value}` : undefined,
     }
   },
   driver: async ({ page, notice, value }, observe) => {
@@ -1046,21 +1047,24 @@ oracleProperty<PageNotice, unknown>({
       )
     }
     const coordinator = createCoordinatorHarness()
+    const client = new DbClient()
     let source!: TodoSyncParams
-    const collection = createCollection(
-      persistedCollectionOptions<Todo, string>({
-        id,
-        getKey: (row) => row.id,
-        syncMode: `on-demand`,
-        sync: {
-          sync: (controls) => {
-            source = controls
-            source.markReady()
-            return { loadSubset: () => true }
+    const collection = client.collection(
+      collectionOptions(
+        persistedCollectionOptions<Todo, string>({
+          id,
+          getKey: (row) => row.id,
+          syncMode: `on-demand`,
+          sync: {
+            sync: (controls) => {
+              source = controls
+              source.markReady()
+              return { loadSubset: () => true }
+            },
           },
-        },
-        persistence: { adapter, coordinator },
-      }),
+          persistence: { adapter, coordinator },
+        }),
+      ),
     )
     try {
       collection.startSyncImmediate()
@@ -1086,15 +1090,32 @@ oracleProperty<PageNotice, unknown>({
         id,
       )
       await flushAsyncWork()
-      observe(`page after the notice`, {
+      const afterNotice = {
         keys: [...collection.base.keys()].sort(),
         pageReads: adapter.loadSubsetCalls.length - before,
         metadata: source.metadata?.row.get(`rowless`),
+      }
+      let afterSeed: string | undefined
+      if (deleted && page !== `limit`) {
+        client.hydrate({
+          collections: [
+            {
+              collectionId: id,
+              rows: [{ key: `3`, value: { id: `3`, title: `Seed ${value}` } }],
+            },
+          ],
+        })
+        await flushAsyncWork()
+        afterSeed = collection.base.get(`3`)?.title
+      }
+      observe(`page after the notice`, {
+        ...afterNotice,
+        afterSeed,
       })
       if (before > 0)
         observe(`page notice route`, pageNoticeState({ page, notice }))
     } finally {
-      await collection.cleanup()
+      await client.cleanup()
     }
   },
   reached: (_, trace) =>

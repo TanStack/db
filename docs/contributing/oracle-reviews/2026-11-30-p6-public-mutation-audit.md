@@ -595,5 +595,8 @@ notices preserve the page and publish their named metadata without a page
 read.
 
 The focused run at seed 2220047 rejected seven more open variants at the
-row, metadata, or provider-read comparison. The demand replay flag at
-M3206 remains open. The combined reports leave 85 unresolved candidates.
+row, metadata, or provider-read comparison. A subsequent seed for the
+unchanged sibling in the offset or cursor page must still replace that
+cached row. Treating its reread as a reset instead makes the row refuse
+the seed. The rerun rejects M3206 at that comparison and retains the
+seven earlier kills. The combined reports leave 84 unresolved candidates.

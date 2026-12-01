@@ -5907,6 +5907,8 @@ observes removal of already visible rowless metadata.
 The paginated peer-notice property crosses a deletion and a metadata-only
 notice with limit, offset, and cursor demands. It checks the final public
 page, the source metadata, and whether the provider reread the page.
+Offset and cursor histories also check that an unchanged cached sibling
+can still accept a later DbClient seed after the page is reread.
 
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces
