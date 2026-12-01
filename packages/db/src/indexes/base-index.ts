@@ -22,7 +22,11 @@ import {
   cloneCollectionIndexMetadata,
   createCollectionIndexMetadata,
 } from './index-metadata.js'
-import { INDEX_RUNTIME, builtInIndexResolverNames } from './index-runtime.js'
+import {
+  INDEX_RUNTIME,
+  builtInIndexResolverNames,
+  readExactBucket,
+} from './index-runtime.js'
 import type { IndexRuntime } from './index-runtime.js'
 import type { CompiledSingleRowExpression } from '../query/compiler/evaluators.js'
 import type { RangeQueryOptions } from './btree-index.js'
@@ -58,7 +62,9 @@ export const IndexOperation = comparisonFunctions
 
 export { indexableOperations } from '../query/builder/functions.js'
 
-export { builtInIndexResolverNames }
+export { builtInIndexResolverNames, readExactBucket }
+export { reversedRangeOperation } from './index-runtime.js'
+export type { RangeOperation } from './index-runtime.js'
 
 const baseIndexRuntime: IndexRuntime = {
   findIndexForField,
@@ -82,6 +88,8 @@ export interface IndexComparisonOptions {
   compareOptions?: CompareOptions
 }
 
+export type KeyBucket<TKey> = Pick<Set<TKey>, `keys` | `has`>
+
 /** The read-side surface consumers use on a resolved (possibly reversed) index. */
 export type IndexReader<TKey extends string | number = string | number> = Pick<
   IndexInterface<TKey>,
@@ -94,6 +102,7 @@ export type IndexReader<TKey extends string | number = string | number> = Pick<
   | `supportsRangeOptimization`
   | `supportsOrderOptimization`
   | `canOptimizeRangeFor`
+  | typeof readExactBucket
 >
 
 export interface IndexInterface<
@@ -108,6 +117,7 @@ export interface IndexInterface<
 
   lookup: (operation: IndexOperation, value: any) => Set<TKey>
 
+  [readExactBucket]?: (value: unknown) => KeyBucket<TKey> | undefined
   equalityLookup: (value: any) => Set<TKey>
   inArrayLookup: (values: Array<any>) => Set<TKey>
 

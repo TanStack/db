@@ -1,7 +1,12 @@
 import { compareKeys } from '@tanstack/db-ivm'
-import { INDEX_RUNTIME } from './index-runtime.js'
+import { INDEX_RUNTIME, reversedRangeOperation } from './index-runtime.js'
 import type { IndexRuntime } from './index-runtime.js'
-import type { IndexInterface, IndexOperation, IndexReader } from './base-index'
+import type {
+  IndexInterface,
+  IndexOperation,
+  IndexReader,
+  RangeOperation,
+} from './base-index'
 import type { RangeQueryOptions } from './btree-index'
 
 export class ReverseIndex<
@@ -31,16 +36,9 @@ export class ReverseIndex<
   // Define the reversed operations
 
   lookup(operation: IndexOperation, value: any): Set<TKey> {
-    const reverseOperation =
-      operation === `gt`
-        ? `lt`
-        : operation === `gte`
-          ? `lte`
-          : operation === `lt`
-            ? `gt`
-            : operation === `lte`
-              ? `gte`
-              : operation
+    const reverseOperation = Object.hasOwn(reversedRangeOperation, operation)
+      ? reversedRangeOperation[operation as RangeOperation]
+      : operation
     return this.originalIndex.lookup(reverseOperation, value)
   }
 

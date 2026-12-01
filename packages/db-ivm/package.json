@@ -20,6 +20,7 @@
   ],
   "scripts": {
     "build": "vite build",
+    "test:build": "node ../../scripts/check-built-package.mjs",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",

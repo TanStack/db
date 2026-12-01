@@ -30,6 +30,17 @@ import type { OrderedSourceLoader } from '../query/live/ordered-source-loader.js
 
 export const INDEX_RUNTIME = Symbol(`tanstack_db_index_runtime`)
 
+/** Internal access to an exact bucket for synchronous index intersections. */
+export const readExactBucket = Symbol()
+
+export const reversedRangeOperation = {
+  gt: `lt`,
+  gte: `lte`,
+  lt: `gt`,
+  lte: `gte`,
+} as const
+export type RangeOperation = keyof typeof reversedRangeOperation
+
 export const builtInIndexResolverNames = new WeakMap<object, string>()
 
 export interface IndexRuntime {

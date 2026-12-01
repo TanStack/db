@@ -20,6 +20,7 @@
   ],
   "scripts": {
     "build": "vite build",
+    "test:build": "node ../../scripts/check-built-package.mjs --profile node16 --exclude-entrypoints ./wa-sqlite.wasm ./opfs-worker.js",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",

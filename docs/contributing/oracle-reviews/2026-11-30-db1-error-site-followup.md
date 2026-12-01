@@ -86,3 +86,34 @@ The repair saves another 61 raw eager-app bytes compared with the published
 revision. It exceeds the requested 4,096-byte reduction by 113 bytes.
 Test inventories, frozen catalogs, generated error documentation, and this
 record are separate from shipped app bytes.
+
+## Integration with indexed scans
+
+Before merging, `main` advanced from `d3aec600e` to `777ead861`, which includes
+the indexed-scan changes from PR #2502. The integration keeps both sets of
+coverage-map evidence. `ReverseIndex` retains its runtime capability forwarding
+and adopts the shared reversed-range operation table. Index optimization keeps
+the new exact-bucket representation while using the capability helpers already
+separated into `index-runtime.ts`. Import-cycle lint also exposed a new path
+from those shared primitives back through `BaseIndex`. Their definitions now
+live in `index-runtime.ts`, with their original `base-index.ts` exports retained.
+This keeps one exact-bucket symbol and removes the cycle without changing the
+lookup protocol. No oracle law, comparison, or run budget changes for this
+integration.
+
+The combined tree passes the existing owners and receiving paths:
+
+- Core index, reverse-index, cursor, WHERE publication, cold IR, ordered startup,
+  error sites, and operator separation: 1,454 tests across thirteen files.
+- Query DB cold IR, cold sync, ownership settlement, and retention housekeeping:
+  217 tests across six files, including the configured type checks.
+- Distribution: 1,176 tests across seven files.
+- Core TypeScript, changed-oracle lint, mangle validation, minified public API,
+  and production error erasure pass. The latter still checks 268 literals in
+  ESM and CommonJS development/production bundles.
+
+These are integration checks of unchanged accepted contracts. The earlier RED
+and mutant experiments remain historical; this merge does not claim new kills.
+The combined app measures 256,383 raw, 83,008 gzip, and 73,598 Brotli bytes under
+the same exact-checkpoint command. Savings are 4,355 raw, 1,240 gzip, and 454
+Brotli bytes. Lazy output is 37,840 raw, 13,729 gzip, and 12,586 Brotli bytes.
