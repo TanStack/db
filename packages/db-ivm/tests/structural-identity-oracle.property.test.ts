@@ -64,8 +64,10 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
  * Independent pairs use two specs. Strings and keys include every separator
  * the identity uses and digits, so an encoding that loses where one part
  * ends fails law 2. Values include distinct symbols with the same description,
- * enumerable symbol keys, Dates (also invalid), RegExps with numeric
- * `lastIndex`, Maps and Sets with zero to two entries, arrays with an
+ * enumerable symbol keys, Dates (also invalid), RegExps with a numeric or a
+ * reference-leaf `lastIndex` (a header that D2 compares with `===`, so a
+ * reference header equals only itself and gets no identity), Maps and Sets
+ * with zero to two entries, arrays with an
  * enumerable non-index field, small binary values, holes, reference leaves,
  * self-holding arrays, and nesting at and past the identity's depth cap.
  * Fixed pairs cover distinct symbols with the same description, and different
@@ -78,19 +80,23 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
  * seed and path select the requested property without running the fixed one.
  */
 
+type RefSpec = { k: `ref`; kind: `fn` | `handle` | `bigbin`; id: number }
+
 type Spec =
   | { k: `leaf`; i: number }
   | { k: `text`; s: string }
   | { k: `array`; items: Array<Spec | null>; extra?: Spec }
   | { k: `object`; entries: Array<[string, Spec]>; symbol?: Spec }
   | { k: `date`; t: number }
-  | { k: `regexp`; flags: string; lastIndex: number }
+  // A `lastIndex` is a header that D2 compares with `===`: a number, or a
+  // reference leaf that equals only itself.
+  | { k: `regexp`; flags: string; lastIndex: number | RefSpec }
   | { k: `map`; values: Array<Spec> }
   | { k: `set`; values: Array<Spec> }
   | { k: `binary`; bytes: Array<number> }
   | { k: `deep`; depth: number; v: Spec }
   // A reference leaf: one object per id, shared by both sides of a pair.
-  | { k: `ref`; kind: `fn` | `handle` | `bigbin`; id: number }
+  | RefSpec
   // An array that holds itself.
   | { k: `cycle` }
 
@@ -118,6 +124,12 @@ const textArbitrary = fc.string({
 
 class Sub extends Array<unknown> {}
 class Instance {}
+
+const refArbitrary: fc.Arbitrary<RefSpec> = fc.record({
+  k: fc.constant(`ref` as const),
+  kind: fc.constantFrom(`fn` as const, `handle` as const, `bigbin` as const),
+  id: fc.nat(1),
+})
 
 const specArbitrary = fc.letrec<{ spec: Spec }>((tie) => ({
   spec: fc.oneof(
@@ -165,7 +177,10 @@ const specArbitrary = fc.letrec<{ spec: Spec }>((tie) => ({
     fc.record({
       k: fc.constant(`regexp` as const),
       flags: fc.constantFrom(``, `g`),
-      lastIndex: fc.constantFrom(0, 1, Number.NaN),
+      lastIndex: fc.oneof(
+        { weight: 3, arbitrary: fc.constantFrom(0, 1, Number.NaN) },
+        refArbitrary,
+      ),
     }),
     fc.record({
       k: fc.constant(`map` as const),
@@ -184,15 +199,7 @@ const specArbitrary = fc.letrec<{ spec: Spec }>((tie) => ({
       depth: fc.integer({ min: 3, max: 6 }),
       v: tie(`spec`),
     }),
-    fc.record({
-      k: fc.constant(`ref` as const),
-      kind: fc.constantFrom(
-        `fn` as const,
-        `handle` as const,
-        `bigbin` as const,
-      ),
-      id: fc.nat(1),
-    }),
+    refArbitrary,
     fc.record({ k: fc.constant(`cycle` as const) }),
   ),
 })).spec
@@ -223,7 +230,7 @@ function refObject(kind: `fn` | `handle` | `bigbin`, id: number): object {
 function containsNaNRegExp(spec: Spec): boolean {
   switch (spec.k) {
     case `regexp`:
-      return Number.isNaN(spec.lastIndex)
+      return typeof spec.lastIndex === `number` && Number.isNaN(spec.lastIndex)
     case `array`:
       return (
         spec.items.some((item) => item !== null && containsNaNRegExp(item)) ||
@@ -298,7 +305,10 @@ function build(spec: Spec, vary: () => boolean): unknown {
       return new Date(spec.t)
     case `regexp`: {
       const regexp = new RegExp(`a`, spec.flags)
-      regexp.lastIndex = spec.lastIndex
+      regexp.lastIndex =
+        typeof spec.lastIndex === `number`
+          ? spec.lastIndex
+          : (refObject(spec.lastIndex.kind, spec.lastIndex.id) as never)
       return regexp
     }
     case `map`:
@@ -391,6 +401,10 @@ function normal(spec: Spec): string | undefined {
     case `date`:
       return `date:${Number.isNaN(spec.t) ? `invalid` : spec.t}`
     case `regexp`:
+      // A reference header equals only the same object, which both sides of
+      // a pair share by id.
+      if (typeof spec.lastIndex !== `number`)
+        return `regexp:${spec.flags}:${normal(spec.lastIndex)}`
       return Number.isNaN(spec.lastIndex)
         ? undefined
         : `regexp:${spec.flags}:${spec.lastIndex}`
@@ -462,7 +476,11 @@ function identityDefined(spec: Spec, depth = 0): boolean {
     case `binary`:
       return within
     case `regexp`:
-      return within && !Number.isNaN(spec.lastIndex)
+      return (
+        within &&
+        typeof spec.lastIndex === `number` &&
+        !Number.isNaN(spec.lastIndex)
+      )
     case `array`:
       return (
         within &&
@@ -833,7 +851,7 @@ describe(`structuralIdentity`, () => {
   oracleProperty({
     id: `structural-identity.equal-representations`,
     law: {
-      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf, enumerable symbol key, or NaN lastIndex.`,
+      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf (as a member or as a RegExp lastIndex header), enumerable symbol key, or NaN lastIndex.`,
       authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the eligible-value identity; hash.ts MAX_IDENTITY_DEPTH (4) as the named implementation parameter of law 4.`,
       limits: `The original equal-spec grammar and sixty-four representation decisions; no additional value domain or mutation cut is introduced.`,
     },
@@ -872,7 +890,7 @@ describe(`structuralIdentity`, () => {
   oracleProperty({
     id: `structural-identity.independent-values`,
     law: {
-      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf, enumerable symbol key, or NaN lastIndex.`,
+      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf (as a member or as a RegExp lastIndex header), enumerable symbol key, or NaN lastIndex.`,
       authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the eligible-value identity; hash.ts MAX_IDENTITY_DEPTH (4) as the named implementation parameter of law 4.`,
       limits: `The original independent-spec grammar with plain representations; no additional value domain or mutation cut is introduced.`,
     },
@@ -955,7 +973,7 @@ describe(`structuralIdentity`, () => {
   oracleProperty({
     id: `structural-identity.representation-fixed`,
     law: {
-      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf, enumerable symbol key, or NaN lastIndex.`,
+      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf (as a member or as a RegExp lastIndex header), enumerable symbol key, or NaN lastIndex.`,
       authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the eligible-value identity; hash.ts MAX_IDENTITY_DEPTH (4) as the named implementation parameter of law 4.`,
       limits: `Named array-subclass, class-instance, and null-prototype representations of two specs; no additional value domain or mutation cut is introduced.`,
     },
@@ -984,7 +1002,7 @@ describe(`structuralIdentity`, () => {
   oracleProperty({
     id: `structural-identity.independent-values-fixed`,
     law: {
-      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf, enumerable symbol key, or NaN lastIndex.`,
+      statement: `D2 equality agrees with the independent normal-form model, structural identity preserves equality while every shared defined identity denotes equal values, and a value has a defined identity exactly when it is eligible: within the depth cap, with no reference leaf (as a member or as a RegExp lastIndex header), enumerable symbol key, or NaN lastIndex.`,
       authority: `The existing structural-identity law documented above; work counting as a law (maintainer decision, 2026-11-30) for the eligible-value identity; hash.ts MAX_IDENTITY_DEPTH (4) as the named implementation parameter of law 4.`,
       limits: `Named counterexamples with plain representations that the independent-spec arbitrary cannot take back; each replays through the same resolve, driver, model, and check.`,
     },

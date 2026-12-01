@@ -117,14 +117,26 @@ function driveCyclicPair(
   const same = realize(spec, seeds[1])
   const other = realize(changed, seeds[1])
   for (const module of MODULES) {
-    observe(`${module.name} equality`, {
-      kind: `equality`,
-      actual: module.equalHashValues(left, same),
-    })
-    observe(`${module.name} inequality`, {
-      kind: `inequality`,
-      actual: module.equalHashValues(left, other),
-    })
+    // A throw from equality is observed under `completion`, like the acyclic
+    // driver's; only the hash call below is promised to throw.
+    try {
+      observe(`${module.name} equality`, {
+        kind: `equality`,
+        actual: module.equalHashValues(left, same),
+      })
+      observe(`${module.name} inequality`, {
+        kind: `inequality`,
+        actual: module.equalHashValues(left, other),
+      })
+    } catch (error) {
+      observe(`${module.name} completion`, {
+        kind: `completion`,
+        actual:
+          error instanceof Error
+            ? `${error.name}: ${error.message}`
+            : String(error),
+      })
+    }
     // A thrown TypeError is an observation promised by this cyclic-value law.
     // Only this hash call is captured; realization and equality errors escape.
     let rejection = false
@@ -143,7 +155,12 @@ function driveCyclicPair(
 }
 
 function expectedCyclicPair() {
-  return { equality: true, inequality: false, [`cycle rejection`]: true }
+  return {
+    equality: true,
+    inequality: false,
+    [`cycle rejection`]: true,
+    completion: true,
+  }
 }
 function checkCyclicPair(
   _plan: CyclicPair,

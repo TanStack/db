@@ -8,15 +8,15 @@
  *
  * **Single value**: `IndexMap['key'] → [value, multiplicity]` (no hashing needed)
  *
- * **Several unprefixed values**: Direct ValueMap (avoids NO_PREFIX lookup)
+ * **Several unprefixed values**: Direct ValueMap (no prefix level)
  * ```
  * IndexMap['key'] → ValueMap
  * ```
  *
  * **Values with prefixes**: a PrefixMap keyed by each value's prefix (no
- * hashing). Unprefixed values beside them share the NO_PREFIX key.
+ * hashing). Unprefixed values beside them share the `undefined` key.
  * ```
- * IndexMap['key'] → PrefixMap { 'prefix1' → [value1, mult1], NO_PREFIX → ValueMap{...} }
+ * IndexMap['key'] → PrefixMap { 'prefix1' → [value1, mult1], undefined → ValueMap{...} }
  * ```
  *
  * **Several values per prefix**: ValueMap within PrefixMap

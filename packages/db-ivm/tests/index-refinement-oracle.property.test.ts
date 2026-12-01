@@ -2793,7 +2793,7 @@ describe(`Index refinement oracle`, () => {
     id: `ivm.index-bucket-promotion`,
     law: {
       statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, across small linear buckets, hash-promoted buckets, and drains to empty; an Index allocates two Maps when built and one more only when a third distinct value promotes a bucket.`,
-      authority: `Existing Index multiset and prefixIdentity contract documented above; memory use is a law of the Index (maintainer decision, 2026-11-30).`,
+      authority: `Existing Index multiset and prefixIdentity contract documented above; memory use is a law of the Index (maintainer decision, 2026-11-30). The promotion threshold (3 distinct values) and demotion threshold (1) are implementation parameters of indexes.ts that the model names, as the hash caps are for hash.ts; a design that moves them changes this law's expected counts, not the contract.`,
       limits: `Up to twenty-four signed additions (including zero multiplicity) with sixteen distinct payloads per prefix or unprefixed key; hash collisions are covered by ivm.index-hash-collision, and a get result under later changes to the Index by ivm.index-get-snapshot. The memory law counts Map allocations of the Index alone and leaves out the Maps the hashing module allocates and the PrefixMap, which extends the Map that was global at module load.`,
     },
     owns: [
@@ -3368,7 +3368,7 @@ describe(`Index refinement oracle`, () => {
     id: `ivm.index-hash-collision`,
     law: {
       statement: `Under 32-bit hash collisions, forced by a constant digest and real between a birthday-searched pair of rows, Index, D2 reduce, and D2 join keep distinct structural values separate on both sides of promotion, cancel equal values, and emit each reduce summary and join row at its signed multiplicity; each addition hashes nothing while the bucket holds at most two values, every value once at the promotion, and its own value once in a promoted bucket, which stays promoted until one value remains.`,
-      authority: `D2 value identity (glossary.md, hash-identity-oracle.property.test.ts), D2 Index storage collision defect (oracle-coverage.md), and work counting as a law of the Index (maintainer decision, 2026-11-30).`,
+      authority: `D2 value identity (glossary.md, hash-identity-oracle.property.test.ts), D2 Index storage collision defect (oracle-coverage.md), and work counting as a law of the Index (maintainer decision, 2026-11-30). The hash counts 0, 3, and 1 follow the same named thresholds (promote at 3 distinct values, demote at 1), implementation parameters of indexes.ts`,
       limits: `Up to 16 signed additions of 10 distinct object payloads and fresh NaN-lastIndex RegExp rows (one shared id, so one hash under the real digest) under a forced constant digest or under the unreplaced hash with one colliding pair. A get result under later changes to the Index is covered by ivm.index-get-snapshot.`,
     },
     // The driver builds a real D2 join graph, so this property owns the

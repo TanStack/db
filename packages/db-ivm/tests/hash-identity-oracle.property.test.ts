@@ -75,8 +75,14 @@ import type {
  *   promised in general, and a chance collision has odds of one in 2^32 per
  *   unequal pair; the law is the work law behind it: distinct rows must not
  *   share a hashed bucket because the hash ignored one of their parts (work
- *   counting is a law, maintainer decision 2026-11-30). The fixed campaign is
- *   deterministic, so a collision there is a finding, not noise.
+ *   counting is a law, maintainer decision 2026-11-30). The native module's
+ *   markers are drawn at import, so a digest is not repeatable across
+ *   processes and a chance collision is noise in both campaigns; the fixed
+ *   witnesses below hold the deterministic collisions that a dropped marker
+ *   or separator makes, which no seed can hide: keys and string values are
+ *   framed alike, so the `KEY` separator and the `NULL` marker are what keep
+ *   `{a: 0, b: 0}` apart from one key that swallows the next, and
+ *   `{a: null, b: null}` apart from `{a: 'b'}`.
  * - Hash caps (`hash caps`, `ivm.hash-caps`): a value at the structural depth
  *   cap or the structural work cap hashes; one step past either is rejected
  *   with a RangeError that names the cap (hash.ts constants, 768 and
@@ -279,7 +285,7 @@ describe(`hash identity oracle`, () => {
   oracleProperty({
     id: `ivm.hash-identity`,
     law: {
-      statement: `D2 equality is symmetric and agrees with independent value identity; equal identities have equal hashes under native and colliding-marker modules. Every call completes, and no test evaluates more sites than the shipped code's work bound allows.`,
+      statement: `D2 equality is symmetric and agrees with independent value identity; equal identities have equal hashes under native and colliding-marker modules, and different identities have different native digests. Every call completes, and no test evaluates more sites than the shipped code's work bound (a ratchet against its site counts, judged under the gap report) allows.`,
       authority: `The existing nine value-identity rules documented above; work counting as a law (maintainer decision, 2026-11-30).`,
       limits: `The original bounded recursive value-spec grammar, mutations and realization seeds; collision freedom is not promised. The work bound judges only under the gap report.`,
     },
@@ -598,6 +604,40 @@ describe(`hash identity oracle`, () => {
     // `null` leaves the stream untouched and `undefined` writes its marker;
     // the two must hash apart (`digests apart`).
     [`null differs from undefined`, { k: `null` }, { k: `undef` }],
+    // Keys and string values are framed alike, so the `KEY` separator and the
+    // `NULL` marker are what keep two null-valued keys apart from one key whose
+    // value is the other key's name (`digests apart`).
+    [
+      `two null-valued keys differ from a key whose value is the other key`,
+      {
+        k: `obj`,
+        entries: [
+          [`a`, { k: `null` }],
+          [`b`, { k: `null` }],
+        ],
+        syms: [],
+      },
+      { k: `obj`, entries: [[`a`, { k: `str`, v: `b` }]], syms: [] },
+    ],
+    // Without the separator one key's content can take the next key's place
+    // in the stream: two keys with equal values against one key whose name and
+    // value run the two together.
+    [
+      `two keys differ from one key that swallows the next`,
+      {
+        k: `obj`,
+        entries: [
+          [`a`, { k: `num`, v: 0 }],
+          [`b`, { k: `num`, v: 0 }],
+        ],
+        syms: [],
+      },
+      {
+        k: `obj`,
+        entries: [[`a\0\0\0\0`, { k: `str`, v: `b\0\0\0\0` }]],
+        syms: [],
+      },
+    ],
     [
       `a hole differs from undefined`,
       { k: `array`, items: [null, num(1)] },
@@ -799,7 +839,7 @@ describe(`hash identity oracle`, () => {
   oracleProperty({
     id: `ivm.hash-identity-fixed`,
     law: {
-      statement: `D2 equality is symmetric and agrees with independent value identity; equal identities have equal hashes under native and colliding-marker modules. Every call completes, and no test evaluates more sites than the shipped code's work bound allows.`,
+      statement: `D2 equality is symmetric and agrees with independent value identity; equal identities have equal hashes under native and colliding-marker modules, and different identities have different native digests. Every call completes, and no test evaluates more sites than the shipped code's work bound (a ratchet against its site counts, judged under the gap report) allows.`,
       authority: `The existing nine value-identity rules documented above; work counting as a law (maintainer decision, 2026-11-30).`,
       limits: `Named witnesses for rules that a wrong design would plausibly break, which the chained pair grammar cannot take back; each is replayed under its former realization seeds through the same driver, model, and check. The work bound judges only under the gap report.`,
     },
