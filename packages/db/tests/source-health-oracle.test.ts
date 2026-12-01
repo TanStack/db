@@ -5938,25 +5938,42 @@ describe(`on-demand demand grammar`, () => {
  * The history grammar is a finite product, run whole: where the source's
  * reload marks ready (inside `sync()`, or just after `reload()` returns), who
  * reloads (the source, or the first query), how many queries read the
- * source (one or two), whether their loads after the reload succeed or
- * fail, and how the source's first sync run fails: it calls `fail()` inside
- * `sync()`, or it rejects every load and calls `fail()` once the queries
- * show their failed requests. Each load writes row 1 when it succeeds.
+ * source (one or two), whether their loads after the reload succeed, fail,
+ * or crash the query, and how the source's first sync run fails: it calls
+ * `fail()` inside `sync()`, or it rejects every load and calls `fail()` once
+ * the queries show their failed requests. Each load writes row 1 when it
+ * succeeds. A load that crashes writes row 2, which the queries' select
+ * throws on, inside the load call, so the query's new run crashes before
+ * the reload's caller resumes. Last, the app either does nothing more or
+ * reloads the first query once its recovery has settled, with every later
+ * load succeeding.
  *
  * The model: once the preloads settle, the source and every query show
  * `error` with no rows. Once the reload and every load have settled, the
- * source is `ready`, every reload promise has settled, and no load is left
- * at the adapter. Each query is `ready` with row 1 when its load succeeded;
+ * source is `ready`, no load is left at the adapter, and the reload promise
+ * has settled. Each query is `ready` with row 1 when its load succeeded;
  * when it failed, its new run's first load failed with its own request, so
- * it shows `error` with no rows. The driver settles loads in rounds until
- * none is pending (at most five), and the check compares both checkpoints.
+ * it shows `error` with no rows; when the select threw, it is `crashed` with
+ * no rows. The source's reload fulfills once the source is ready. A query's
+ * reload fulfills when the query's new run succeeds and rejects when it
+ * fails (the error-handling guide: "If the new run fails, ... the `reload()`
+ * promise rejects"). The recovery the source's commit started is the reload
+ * in flight that the query's reload returns (R7), so when that run crashes,
+ * the query's reload rejects with the crash's own error, not with the error
+ * for a reload of an already crashed Collection. A later reload of the
+ * first query is the app's own (R9): it starts a new run when the query
+ * shows an error, so a query whose load failed becomes `ready` with row 1;
+ * a ready query stays as it is, a crashed one stays `crashed`, and the other
+ * query keeps what it showed. The driver settles loads in rounds until none
+ * is pending (at most five), and the check compares every checkpoint.
  */
 type OnDemandRecoveryHistory = {
   readyAt: `inside-sync` | `after-sync`
   via: `source` | `query`
   queries: 1 | 2
-  loads: `succeed` | `fail`
+  loads: `succeed` | `fail` | `crash`
   firstRun: `fails in sync` | `fails after the requests`
+  then: `nothing` | `the first query reloads`
 }
 type OnDemandRecoveryView = {
   source: string
@@ -5964,16 +5981,28 @@ type OnDemandRecoveryView = {
 }
 type OnDemandRecoveryExpected = {
   failed: OnDemandRecoveryView
-  settled: OnDemandRecoveryView & { reloadSettled: boolean; pending: number }
+  settled: OnDemandRecoveryView & {
+    reload: `fulfilled` | `rejected` | `rejected with the crash` | `pending`
+    pending: number
+  }
+  retried: OnDemandRecoveryView | undefined
 }
 const onDemandRecoveryHistories: ReadonlyArray<OnDemandRecoveryHistory> = (
   [`inside-sync`, `after-sync`] as const
 ).flatMap((readyAt) =>
   ([`source`, `query`] as const).flatMap((via) =>
     ([1, 2] as const).flatMap((queries) =>
-      ([`succeed`, `fail`] as const).flatMap((loads) =>
-        ([`fails in sync`, `fails after the requests`] as const).map(
-          (firstRun) => ({ readyAt, via, queries, loads, firstRun }),
+      ([`succeed`, `fail`, `crash`] as const).flatMap((loads) =>
+        ([`fails in sync`, `fails after the requests`] as const).flatMap(
+          (firstRun) =>
+            ([`nothing`, `the first query reloads`] as const).map((then) => ({
+              readyAt,
+              via,
+              queries,
+              loads,
+              firstRun,
+              then,
+            })),
         ),
       ),
     ),
@@ -5984,6 +6013,7 @@ const onDemandRecoveryStates = [
   `a source's reload commits after its sync() returns`,
   `a query's reload recovers its peer`,
   `a source fails its first load after the query's request failed`,
+  `a query's own reload follows its settled recovery`,
 ] as const
 
 function expectedOnDemandRecovery(
@@ -5991,16 +6021,35 @@ function expectedOnDemandRecovery(
 ): OnDemandRecoveryExpected {
   const each = <T>(value: T) =>
     Array.from({ length: history.queries }, () => value)
+  const recovered = {
+    succeed: { status: `ready`, rows: [1] },
+    fail: { status: `error`, rows: [] },
+    crash: { status: `crashed`, rows: [] },
+  }[history.loads]
+  const [, ...peers] = each(recovered)
   return {
     failed: { source: `error`, queries: each({ status: `error`, rows: [] }) },
+    retried:
+      history.then === `nothing`
+        ? undefined
+        : {
+            source: `ready`,
+            queries: [
+              history.loads === `crash`
+                ? recovered
+                : { status: `ready`, rows: [1] },
+              ...peers,
+            ],
+          },
     settled: {
       source: `ready`,
-      queries: each(
-        history.loads === `succeed`
-          ? { status: `ready`, rows: [1] }
-          : { status: `error`, rows: [] },
-      ),
-      reloadSettled: true,
+      queries: each(recovered),
+      reload:
+        history.via === `source` || history.loads === `succeed`
+          ? `fulfilled`
+          : history.loads === `fail`
+            ? `rejected`
+            : `rejected with the crash`,
       pending: 0,
     },
   }
@@ -6008,8 +6057,9 @@ function expectedOnDemandRecovery(
 
 /**
  * The recovery drivers' production path: an on-demand source with `count`
- * filtered queries over it. Each sync run calls `syncRun` with its number
- * and parameters, and serves its loads with the loader that call returns.
+ * filtered queries over it, whose select throws on row 2. Each sync run
+ * calls `syncRun` with its number and parameters, and serves its loads with
+ * the loader that call returns.
  * `run` silences the queries' error logs while the history runs, and then
  * cleans up every query and the source.
  */
@@ -6033,7 +6083,13 @@ function onDemandRecoveryFixture(
   })
   const queries = Array.from({ length: count }, () =>
     createLiveQueryCollection((q) =>
-      q.from({ row: source }).where(({ row }) => eq(row.parentId, 1)),
+      q
+        .from({ row: source })
+        .where(({ row }) => eq(row.parentId, 1))
+        .fn.select(({ row }) => {
+          if (row.id === 2) throw new Error(`select threw`)
+          return row
+        }),
     ),
   )
   return {
@@ -6066,12 +6122,19 @@ async function runOnDemandRecovery(
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
   const pending: Array<ReturnType<typeof createDeferred<void>>> = []
+  let loads = history.loads
   const fixture = onDemandRecoveryFixture(history.queries, (run, next) => {
     if (run === 1 && history.firstRun === `fails in sync`)
       next.fail(new Error(`first load failed`))
     else if (run > 1 && history.readyAt === `inside-sync`) next.markReady()
     return () => {
       if (run === 1) return Promise.reject(new Error(`request failed`))
+      if (loads === `crash`) {
+        next.begin()
+        next.write({ type: `insert`, value: { id: 2, parentId: 1 } })
+        next.commit()
+        return true
+      }
       const load = createDeferred<void>()
       pending.push(load)
       return load.promise.then(() => {
@@ -6099,11 +6162,17 @@ async function runOnDemandRecovery(
     await Promise.allSettled(queries.map((query) => query.preload()))
     await flushPromises()
     observe(`failed`, view())
-    let reloadSettled = false
-    const settles = () => (reloadSettled = true)
+    let reloaded: OnDemandRecoveryExpected[`settled`][`reload`] = `pending`
     const reload =
       history.via === `source` ? source.reload() : queries[0]!.reload()
-    reload.then(settles, settles)
+    reload.then(
+      () => (reloaded = `fulfilled`),
+      (error: unknown) =>
+        (reloaded =
+          error instanceof Error && error.message === `select threw`
+            ? `rejected with the crash`
+            : `rejected`),
+    )
     if (source.status === `ready`)
       observe(`reach`, `a source's reload commits inside its sync()`)
     if (history.readyAt === `after-sync`) {
@@ -6112,13 +6181,7 @@ async function runOnDemandRecovery(
       if (before === `error` && source.status === `ready`)
         observe(`reach`, `a source's reload commits after its sync() returns`)
     }
-    await flushPromises()
-    for (let round = 0; round < 5 && pending.length > 0; round++) {
-      for (const load of pending.splice(0))
-        if (history.loads === `succeed`) load.resolve()
-        else load.reject(new Error(`load failed`))
-      await flushPromises()
-    }
+    await settleLoads()
     const settled = view()
     if (
       history.via === `query` &&
@@ -6126,25 +6189,47 @@ async function runOnDemandRecovery(
       settled.queries[0]?.status === `ready`
     )
       observe(`reach`, `a query's reload recovers its peer`)
-    observe(`settled`, { ...settled, reloadSettled, pending: pending.length })
+    observe(`settled`, {
+      ...settled,
+      reload: reloaded,
+      pending: pending.length,
+    })
+    if (history.then === `nothing`) return
+    loads = `succeed`
+    if (settled.queries[0]?.status === `error`)
+      observe(`reach`, `a query's own reload follows its settled recovery`)
+    const retry = queries[0]!.reload().catch(() => undefined)
+    await settleLoads()
+    await retry
+    observe(`retried`, view())
   })
+
+  async function settleLoads(): Promise<void> {
+    await flushPromises()
+    for (let round = 0; round < 5 && pending.length > 0; round++) {
+      for (const load of pending.splice(0))
+        if (loads === `succeed`) load.resolve()
+        else load.reject(new Error(`load failed`))
+      await flushPromises()
+    }
+  }
 }
 
 describe(`source failure and health oracle: recovery with an on-demand source`, () => {
   oracleProperty<OnDemandRecoveryHistory, OnDemandRecoveryExpected>({
     id: `source-health.on-demand-recovery`,
     law: {
-      statement: `A live query whose first load failed with an on-demand source's reloads itself once the source's reload commits, also inside the source's sync() and also after the query's own request failed first, and its new run loads its data; every query over the source recovers whichever consumer reloaded.`,
-      authority: `RULES R9 and the TLA+ model's NewQ (decision F1 (b)), stated in this file's opening prose and ARCHITECTURE law 16.`,
-      limits: `One on-demand source with a filtered query; the source fails inside its first sync() or after rejecting the first requests; every later load settles the same way; no window, join, or cleanup.`,
+      statement: `A live query whose first load failed with an on-demand source's reloads itself once the source's reload commits, also inside the source's sync() and also after the query's own request failed first, and its new run loads its data; every query over the source recovers whichever consumer reloaded, and a query's reload settles as that recovery's run does, also when the run crashes.`,
+      authority: `RULES R9 and R7 (a reload in flight returns its promise), the TLA+ model's NewQ (decision F1 (b)), and the error-handling guide's reload section, stated in this file's opening prose and ARCHITECTURE law 16.`,
+      limits: `One on-demand source with a filtered query whose select can throw; the source fails inside its first sync() or after rejecting the first requests; every later load settles the same way; no window, join, or cleanup.`,
     },
     owns: [`src/query/live/collection-config-builder.ts`],
     histories: {
       enumerated: onDemandRecoveryHistories,
       states: onDemandRecoveryStates,
     },
-    label: ({ readyAt, via, queries, loads, firstRun }) =>
-      `first run ${firstRun}, ready ${readyAt}, ${via} reloads, ${queries} queries, loads ${loads}`,
+    label: ({ readyAt, via, queries, loads, firstRun, then }) =>
+      `first run ${firstRun}, ready ${readyAt}, ${via} reloads, ${queries} queries, loads ${loads}, then ${then}`,
     model: (history) => expectedOnDemandRecovery(history),
     driver: (history, observe) =>
       withDeadline(runOnDemandRecovery(history, observe)),
@@ -6163,6 +6248,12 @@ describe(`source failure and health oracle: recovery with an on-demand source`, 
           `every query over the source recovers with it`,
           at(`settled`),
           expected.settled,
+        ) ??
+        differs(
+          `retried`,
+          `the query's own later reload starts a new run`,
+          at(`retried`),
+          expected.retried,
         ) ??
         pass
       )
@@ -6209,9 +6300,11 @@ describe(`source failure and health oracle: recovery with an on-demand source`, 
  * new run saw no request. After a source cleanup, the source is `ready`,
  * every query has ended its run with no rows, and the source's last run saw
  * one request per query: the queries' demand, which the source's reload
- * re-issues (R7). The model does not decide between `error` and `crashed`
- * there (NewQ shows `crashed`; production keeps a failed query's `error`),
- * so the driver shows either as `ended`.
+ * re-issues (R7). A ready query over a source that the app cleans up is
+ * `crashed`, as NewQ shows. For a query whose first load had
+ * failed, the model does not decide between `error` and `crashed` (NewQ
+ * shows `crashed`; production keeps a failed query's `error`), so the
+ * driver shows either as `ended` for that boundary only.
  */
 type RecoveryBoundaryHistory = {
   boundary:
@@ -6250,7 +6343,7 @@ function expectedRecoveryBoundary(
     'own request': `error`,
     'cleanup at the commit': `cleaned-up`,
     'source cleanup': `ended`,
-    'source cleanup after ready': `ended`,
+    'source cleanup after ready': `crashed`,
   }[history.boundary]
   return {
     source: `ready`,
@@ -6285,15 +6378,15 @@ async function runRecoveryBoundary(
     }
   })
   const { source, queries } = fixture
-  // The model does not decide between `error` and `crashed` for a query
-  // whose source was cleaned up.
+  // The model does not decide between `error` and `crashed` for a failed
+  // query whose source was cleaned up.
   const view = (): RecoveryBoundaryView => {
     const { queries: shown, ...rest } = fixture.view()
     return {
       ...rest,
       queries: shown.map(({ status, rows }) => ({
         status:
-          history.boundary.startsWith(`source cleanup`) &&
+          history.boundary === `source cleanup` &&
           (status === `error` || status === `crashed`)
             ? `ended`
             : status,
@@ -6379,7 +6472,7 @@ describe(`source failure and health oracle: recovery boundaries`, () => {
     law: {
       statement: `A live query recovers with its sources only when its first load failed with a source's and only in that sync run: a query whose own request failed keeps its error through a change of its source's health, a query cleaned up at its source's reload commit stays cleaned up, and a source cleaned up under the query ends its recovery.`,
       authority: `RULES R9 (its last sentences) and I5, the TLA+ model's NewQ for a cleaned-up source, and this file's opening prose; ARCHITECTURE law 16.`,
-      limits: `One on-demand source with one or two filtered queries; the health change is a failure reason that clears; the cleanups run from the source's health:change; the model does not decide between error and crashed for a query whose source was cleaned up.`,
+      limits: `One on-demand source with one or two filtered queries; the health change is a failure reason that clears; the cleanups run from the source's health:change; the model does not decide between error and crashed for a failed query whose source was cleaned up.`,
     },
     owns: [`src/query/live/collection-config-builder.ts`],
     histories: {
