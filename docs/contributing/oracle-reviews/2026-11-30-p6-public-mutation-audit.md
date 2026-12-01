@@ -819,3 +819,24 @@ five histories per cut.
 At seed 2220047 the two focused startup properties passed 22 tests.
 Dropping the startup stream observation (M1196) failed the comparison
 on the delayed value. Twenty-four anchors in that function remain open.
+
+### Remove duplicate checks from peer reload
+
+Gap recovery already enters through a current-lifecycle check. It also
+checks the lifecycle after the replay and its claim renewal. The fallback
+now uses those checks and sends active acquisitions through the remote
+ensure function that owns source admission.
+
+A validation read uses its claim-bound storage target. The managed
+provider checks that target and accepts the same required row and index
+request without a second copy of the claim. Active demand merges rows
+outside its predicate only when the validation read ran. Retired demand
+applies validation to accepted rows through its separate path.
+
+These changes account for six original open anchors. At seed 2220047
+the remaining request and merge variants fail at the provider or
+receiver comparisons. The registered Chromium oracle passed its 30
+reload histories before and after the change. The retained Playwright
+reload and cache-claim witnesses passed three checks. The SQLite
+affected suites passed 2,551 tests during this refactor. Seven original
+anchors remain open.

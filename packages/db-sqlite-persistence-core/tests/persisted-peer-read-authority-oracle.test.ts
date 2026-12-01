@@ -2867,15 +2867,6 @@ oracleProperty<PositionHistory, PositionOutcome>({
     const providerReads = { gap: false, replay: false }
     const reads: Array<PositionRead> = []
     const indexUses: Array<ReadonlyArray<string>> = []
-    const loadResumeSnapshot = adapter.loadResumeSnapshot
-    adapter.loadResumeSnapshot = (actual, context) => {
-      const includeRows = context?.includeRows ?? !managed
-      if (providerReads.gap && indexed && includeRows)
-        indexUses.push(context?.requiredIndexSignatures ?? [])
-      if (providerReads.gap)
-        reads.push(includeRows ? `snapshot with rows` : `snapshot without rows`)
-      return loadResumeSnapshot(actual, { ...context, includeRows })
-    }
     const validateTarget = (actual: typeof target, claimId?: string) => {
       const resolved = resolvePersistedStorageTarget(actual, claimId)
       if (
@@ -2883,6 +2874,16 @@ oracleProperty<PositionHistory, PositionOutcome>({
         resolved.claimId !== (managed ? id : undefined)
       )
         throw new Error(`The provider cannot read a different storage target`)
+    }
+    const loadResumeSnapshot = adapter.loadResumeSnapshot
+    adapter.loadResumeSnapshot = (actual, context) => {
+      validateTarget(actual, context?.cacheGenerationClaimId)
+      const includeRows = context?.includeRows ?? !managed
+      if (providerReads.gap && indexed && includeRows)
+        indexUses.push(context?.requiredIndexSignatures ?? [])
+      if (providerReads.gap)
+        reads.push(includeRows ? `snapshot with rows` : `snapshot without rows`)
+      return loadResumeSnapshot(actual, { ...context, includeRows })
     }
     if (provider === `stream position`) {
       adapter.getStreamPosition = (actual, context) => {

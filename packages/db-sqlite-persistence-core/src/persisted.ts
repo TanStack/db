@@ -5545,7 +5545,6 @@ class PersistedCollectionRuntime<
     lifecycleGeneration: number,
     trigger: TxCommitted,
   ): Promise<true | undefined> {
-    if (lifecycleGeneration !== this.lifecycleGeneration) return
     // Gap recovery waits for a reserved commit before it asks the leader. It
     // is a hydration cycle only from the point where it will change rows
     // (maintainer decision on PR #2265): after pullSince answers, and before
@@ -5632,7 +5631,6 @@ class PersistedCollectionRuntime<
       }
     }
 
-    if (lifecycleGeneration !== this.lifecycleGeneration) return
     // A gap is not a schema reset. Replace the durable snapshot in one
     // publication so readers never see an empty intermediate Collection.
     // The missed notices named no keys, so every stored row may be this
@@ -5646,10 +5644,8 @@ class PersistedCollectionRuntime<
       this.latestRowVersion,
     )
 
-    if (this.mode === `sync-present`) {
-      for (const options of this.activeSubsets.values()) {
-        this.queueRemoteSubsetEnsure(options)
-      }
+    for (const options of this.activeSubsets.values()) {
+      this.queueRemoteSubsetEnsure(options)
     }
     return true
   }
@@ -6054,7 +6050,6 @@ class PersistedCollectionRuntime<
           ? await adapter.loadResumeSnapshot(this.storageTargetFor(), {
               requiredIndexSignatures: this.getRequiredIndexSignatures(),
               includeRows: true,
-              cacheGenerationClaimId: this.cacheGenerationClaim?.claimId,
             })
           : undefined
         collectionMetadata = validationSnapshot
@@ -6071,7 +6066,7 @@ class PersistedCollectionRuntime<
             })
           }
         }
-        if (outsideDemandKeys.length > 0 && validationSnapshot) {
+        if (hasActiveDemand && validationSnapshot) {
           const durableRows = new Map(
             validationSnapshot.rows.map((row) => [row.key, row]),
           )
