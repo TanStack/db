@@ -2302,10 +2302,10 @@ it are visible in the follower; if applying the owner's commit fails here, the
 load rejects and the follower's source enters error. The single-runtime
 `persistence.follower-remote-demand` property and the follower generation-notice
 cells in db-sqlite-persistence-core/tests/persisted-oracle.test.ts own the
-runtime mechanism with a coordinator double. The generation-notice cells are
-fixed histories: their rotation cell is a fixed history that fails under the known limit
-#2139, and the fix adds their generated campaign back. This production path is their
-receiving witness
+runtime mechanism with a coordinator double. The fresh rotated follower has
+separate receiving oracles in follower-rotation-node-oracle.test.ts and
+follower-rotation-opfs-oracle.test.ts. This production path is a receiving witness
+for the other placements
 across the real boundary: two tabs, each with its own real
 BrowserCollectionCoordinator over Node's real BroadcastChannel and Web Locks,
 and one real SQLite file opened by both tabs.

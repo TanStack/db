@@ -8,6 +8,12 @@ export const properties: ReadonlyArray<string> = [
   `electron.ipc-readiness`,
   `electron.follower-settlement`,
   `sqlite-reload.class.electron-app`,
+  `persistence.atomic-subset-reload-electron`,
+  `persistence.atomic-subset-reload-node`,
+  `persistence.atomic-subset-reload-opfs`,
+  `persistence.atomic-subset-reload-retirement-node`,
+  `persistence.atomic-subset-reload-retirement-opfs`,
+  `persistence.atomic-subset-reload-retirement-electron`,
   `sqlite-persistence.typed-value-reopen`,
   `sqlite-persistence.native-temporal-query`,
   `persisted-demand-coverage.cell`,
@@ -21,6 +27,7 @@ export const properties: ReadonlyArray<string> = [
   `persisted-demand-coverage.release-sweep`,
   `sync-metadata-session.persisted-fixed`,
   `sync-metadata-session.sqlite-seed-reinsert-reload-replay`,
+  `sync-metadata-session.sqlite-peer-notices`,
   `browser.shared-driver-fairness.neutral`,
   `browser.shared-driver-fairness.persist-storm`,
   `browser.shared-driver-fairness.persist-first`,
@@ -54,6 +61,19 @@ export const properties: ReadonlyArray<string> = [
   `persistence.targeted-partial-transition`,
   `persistence.targeted-seed-replacement`,
   `persistence.targeted-same-key-order`,
+  `persistence.follower-rotation-node`,
+  `persistence.follower-rotation-opfs`,
+  `persistence.follower-opfs-contention`,
+  `persistence.follower-generation-notice`,
+  `persistence.follower-reply-rotation`,
+  `persistence.follower-reply-renewal`,
+  `persistence.follower-failed-claim-expiry`,
+  `persistence.persisted-read-notice-settlement`,
+  `persistence.follower-retirement`,
+  `persistence.raw-replay-publication`,
+  `persistence.follower-deferred-application`,
+  `persistence.follower-restart-handoff`,
+  `persistence.follower-reacquisition-errors`,
   `persistence.rotated-reacquisition`,
   `persistence.rotated-reacquisition-fixed`,
   `persistence.on-demand-evidence-baseline`,
@@ -67,6 +87,31 @@ export const properties: ReadonlyArray<string> = [
 
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
+    `db-sqlite-persistence-core/tests/atomic-subset-reload-node-oracle.test.ts`,
+    `persistence`,
+    `atomic-subset-reload-node atomic-subset-reload-retirement-node`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/atomic-subset-reload-oracle.browser.test.ts`,
+    `persistence`,
+    `atomic-subset-reload-opfs atomic-subset-reload-retirement-opfs`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/collection-public-snapshot-persisted-oracle.test.ts`,
+    `persistence`,
+    `raw-replay-publication`,
+  ],
+  [
+    `browser-db-sqlite-persistence/tests/follower-rotation-node-oracle.test.ts`,
+    `persistence`,
+    `follower-rotation-node`,
+  ],
+  [
+    `browser-db-sqlite-persistence/tests/follower-rotation-opfs-oracle.test.ts`,
+    `persistence`,
+    `follower-rotation-opfs follower-opfs-contention`,
+  ],
+  [
     `db-sqlite-persistence-core/tests/sync-metadata-session-persisted-oracle.test.ts`,
     `sync-metadata-session`,
     `persisted-fixed`,
@@ -74,7 +119,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-seed-reinsert-reload-replay`,
+    `sqlite-seed-reinsert-reload-replay sqlite-peer-notices`,
   ],
   [
     `browser-db-sqlite-persistence/tests/opfs-open-outcome-oracle.test.ts`,
@@ -90,6 +135,11 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
     `electron-db-sqlite-persistence/tests/reload-class-oracle.electron.e2e.test.ts`,
     `sqlite-reload`,
     `class.electron-app`,
+  ],
+  [
+    `electron-db-sqlite-persistence/tests/atomic-subset-reload-oracle.electron.e2e.test.ts`,
+    `persistence`,
+    `atomic-subset-reload-electron atomic-subset-reload-retirement-electron`,
   ],
   [
     `db-sqlite-persistence-core/tests/sqlite-temporal-value-oracle.test.ts`,
@@ -130,6 +180,6 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
     `persistence`,
-    `hydration-boundary-commit hydration-straddle-fifo hydration-straddle-abort buffered-abort-readiness queued-hydration-publication durable-row-shape targeted-partial-transition targeted-seed-replacement targeted-same-key-order rotated-reacquisition rotated-reacquisition-fixed on-demand-evidence-baseline on-demand-evidence-force-reload persisted-read-row-algebra persisted-read-re-reserve persisted-read-reservation hydration-source-routing buffered-receipt-causal-replay`,
+    `hydration-boundary-commit hydration-straddle-fifo hydration-straddle-abort buffered-abort-readiness queued-hydration-publication durable-row-shape targeted-partial-transition targeted-seed-replacement targeted-same-key-order follower-generation-notice follower-reply-rotation follower-reply-renewal follower-failed-claim-expiry follower-retirement follower-deferred-application follower-restart-handoff follower-reacquisition-errors rotated-reacquisition rotated-reacquisition-fixed on-demand-evidence-baseline on-demand-evidence-force-reload persisted-read-row-algebra persisted-read-re-reserve persisted-read-reservation persisted-read-notice-settlement hydration-source-routing buffered-receipt-causal-replay`,
   ],
 ]

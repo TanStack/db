@@ -3,12 +3,14 @@ import {
   NoPendingSyncTransactionWriteError,
   SYNC_PERSISTENCE_PROTOCOL,
   SYNC_PERSISTENCE_VERSION,
+  SYNC_SOURCE_POSITION_CHANGED,
   SyncTransactionAbortedError,
   collectionOptionsClaim,
   compileSingleRowExpression,
   deepEquals,
   equalPersistedSnapshotValues,
   getLoadSubsetDemandKey,
+  loadSubsetsAfterTruncate,
   reportUncaught,
   safeRandomUUID,
   syncWriteNamesWholeRow,
@@ -60,6 +62,7 @@ import type {
   SyncPersistenceCapabilityV1,
   SyncPersistenceKeySetEvidence,
   SyncPersistenceScanOptions,
+  SyncPersistenceSourcePrefix,
   UpdateMutationFnParams,
   UtilsRecord,
 } from '@tanstack/db'
@@ -336,6 +339,7 @@ export type ReplayableTxDelta<
 > = {
   txId: string
   latestRowVersion: number
+  sourceProgress?: PersistedTx[`sourceProgress`]
   changedRows: Array<{ key: TKey; value: T }>
   deletedKeys: Array<TKey>
   rowMetadataMutations: Array<PersistedRowMetadataMutation<TKey>>
@@ -479,7 +483,11 @@ export type PersistedTx<
   /** Claim authorizing this transaction's persisted cache generation. */
   cacheGenerationClaimId?: string
   truncate?: boolean
-  sourceProgress?: { key: string; previous: string | undefined }
+  sourceProgress?: {
+    key: string
+    previous: string | undefined
+    guard?: boolean
+  }
   mutations: Array<
     | {
         type: `insert`
@@ -519,6 +527,11 @@ export const SQLITE_DRIVER_SHARED_LOGICAL_SCHEDULING_KEY = Symbol.for(
 export interface PersistenceAdapter {
   /** Implements PersistedTx.sourceProgress under the durable writer lock. */
   readonly supportsSourceProgress?: boolean
+  readonly supportsSourceProgressAdmission?: boolean
+  hasAppliedSourcePrefix?: (
+    target: PersistedStorageTarget,
+    prefix: SyncPersistenceSourcePrefix,
+  ) => Promise<boolean>
   loadSubset: (
     target: PersistedStorageTarget,
     options: LoadSubsetOptions,
@@ -556,6 +569,16 @@ export interface PersistenceAdapter {
     latestRowVersion: number
     resetEpoch: number
   }>
+  /** Read demanded subsets and retained keys at one durable position. */
+  loadSubsetsSnapshot?: (
+    target: PersistedStorageTarget,
+    options: {
+      subsets: ReadonlyArray<LoadSubsetOptions>
+      rowKeys: ReadonlyArray<string | number>
+      requiredIndexSignatures?: ReadonlyArray<string>
+      cacheGenerationClaimId?: string
+    },
+  ) => ReturnType<HydrationPersistenceAdapter[`loadResumeSnapshot`]>
   applyCommittedTx: (
     target: PersistedStorageTarget,
     tx: PersistedTx,
@@ -1315,7 +1338,8 @@ type BufferedSyncTransaction<T extends object, TKey extends string | number> = {
   prependHydrationRows: (
     rows: Array<{ key: TKey; value: T; metadata?: unknown }>,
   ) => void
-  applyToCollection: () => SyncAppliedReceipt
+  captureSeedBases?: () => void
+  applyToCollection: (durablyAccepted?: boolean) => SyncAppliedReceipt
   shouldFailStopOnAbort?: () => boolean
   resolveApplied?: () => void
   rejectApplied?: (error: unknown) => void
@@ -1630,6 +1654,10 @@ class PersistedCollectionRuntime<
   >()
   private readonly scopedRefreshes = new Map<LoadSubsetOptions, string>()
   /** A retained demand may use fresh physical request data after rotation. */
+  private readonly remoteSubsetLoadWaits = new WeakMap<
+    LoadSubsetOptions,
+    { storageId: string; supersede: () => void }
+  >()
   private readonly rotatedAcquisitions = new Map<
     LoadSubsetOptions,
     LoadSubsetOptions
@@ -1703,6 +1731,8 @@ class PersistedCollectionRuntime<
     ((keys: Iterable<TKey> | undefined) => void) | undefined
   private internalApplyKeys: Set<TKey> | undefined
   private appliedReceiptSequence = 0
+  private peerNoticeReceipt:
+    { sequence: number; receipt: Promise<void> } | undefined
   private syncErrorReported = false
   private reportedSyncError: unknown
   // The failures reported for remote requests, until one succeeds.
@@ -1723,6 +1753,21 @@ class PersistedCollectionRuntime<
   private sourceTruncateGeneration = 0
   /** Durable rows cannot replace source rows during scoped recovery. */
   private scopedRecovery = false
+  // Notices wait until this recovery decides whether the fresh follower
+  // generation has authority. Superseding recovery releases the old waiters.
+  private reacquisition:
+    | {
+        done: Promise<void>
+        failure?: { error: unknown; demand?: LoadSubsetOptions }
+        finish: (failure?: {
+          error: unknown
+          demand?: LoadSubsetOptions
+        }) => void
+        retire?: (options: LoadSubsetOptions) => void
+        disposeRetirement?: () => void
+        rotatedStorageId?: string
+      }
+    | undefined
   private scopedRecoveryPending = false
   private scopedRecoverySequence = 0
   private recoverQueuedAfterLocalLoadFailure = false
@@ -1739,6 +1784,10 @@ class PersistedCollectionRuntime<
   // A metadata-only resume snapshot can advance latestRowVersion without
   // publishing rows. Gap checks must use the last publicly applied version.
   private publicRowVersion = 0
+  private startupRowVersion = 0
+  // Local commits beyond a gap can already be accepted here when their
+  // journal entries return through the coordinator.
+  private readonly sourceCommitsBeyondGap = new Map<string, number>()
   // A reset does not label later tx notifications with their reset epoch.
   // Old-term payloads must be checked against durable rows even after a new term.
   private resetTermFence: number | undefined
@@ -2121,12 +2170,18 @@ class PersistedCollectionRuntime<
   private ensureRemoteSubset(
     options: LoadSubsetOptions,
     storageId = this.storageCollectionId,
+    isDemandRetained?: () => boolean,
   ): Promise<void> {
-    const lifecycleGeneration = this.lifecycleGeneration
+    // This sequence advances on both scoped recovery and lifecycle replacement.
+    const recoverySequence = this.scopedRecoverySequence
     return this.persistence.coordinator
       .requestEnsureRemoteSubset(storageId, options)
       .then(() => {
-        if (lifecycleGeneration !== this.lifecycleGeneration) return
+        if (
+          recoverySequence !== this.scopedRecoverySequence ||
+          isDemandRetained?.() === false
+        )
+          return
         try {
           for (const error of this.remoteErrors.splice(0))
             this.collection?._lifecycle.reportHealthy(error)
@@ -2134,6 +2189,67 @@ class PersistedCollectionRuntime<
           // A sync adapter that already stopped takes no further report.
         }
       })
+  }
+
+  // A load can reach the rotated route before recovery dispatches its
+  // retained demands. Share that exact generation's ensure in both paths.
+  private ensureRotatedRemoteSubset(
+    options: LoadSubsetOptions,
+    ownerOptions: LoadSubsetOptions,
+  ): Promise<void> {
+    let ensure = this.rotatedEnsures.get(options)
+    if (!ensure) {
+      ensure = this.ensureRemoteSubset(
+        options,
+        this.storageCollectionId,
+        () => !this.isAbandonedDemand(ownerOptions),
+      )
+      this.rotatedEnsures.set(options, ensure)
+    }
+    return ensure
+  }
+
+  // The caller retains its demand across a rotation. Its transport may
+  // remain pending after a fresh elected owner takes over that demand.
+  private async waitForRemoteSubset(
+    options: LoadSubsetOptions,
+    request: () => Promise<void>,
+  ): Promise<void> {
+    let supersede!: () => void
+    const superseded = new Promise<void>((resolve) => {
+      supersede = resolve
+    })
+    const wait = { storageId: this.storageCollectionId, supersede }
+    this.remoteSubsetLoadWaits.set(options, wait)
+    try {
+      const result = request().catch(async (error: unknown) => {
+        // Follow the current owner's applied result before replacing an old
+        // error. Recovery that keeps this route or makes it local still owes
+        // the caller its error; the outer wait retains its original receipt cut.
+        if (
+          this.reacquisition &&
+          (this.scopedRecoveryPending ||
+            wait.storageId !== this.storageCollectionId) &&
+          !options.signal?.aborted &&
+          this.activeSubsets.get(this.getSubsetKey(options)) === options
+        ) {
+          await this.applyLeaderCommitsBeforeReply(
+            options,
+            this.appliedReceiptSequence,
+          )
+          if (
+            wait.storageId !== this.storageCollectionId &&
+            !this.persistence.coordinator.isLeader(this.storageCollectionId)
+          )
+            return
+        }
+        throw error
+      })
+      await Promise.race([result, superseded])
+    } finally {
+      if (this.remoteSubsetLoadWaits.get(options) === wait)
+        this.remoteSubsetLoadWaits.delete(options)
+    }
   }
 
   registerRemoteSubsetOwner(owner: RemoteSubsetOwner): void {
@@ -2178,33 +2294,72 @@ class PersistedCollectionRuntime<
   // An ensure reply settles a follower's load (law 7). A source's loadSubset
   // must await every commit receipt that establishes its result, so the
   // leader broadcasts those commits before it replies on the same channel.
-  // They are already queued on the apply mutex; settle after they show here.
+  // A notice can be accepted while optimism still holds its rows. Capture
+  // the peer receipt at the end of the flush, then wait outside the mutex.
   private async applyLeaderCommitsBeforeReply(
     options: LoadSubsetOptions,
+    appliedCursor: number,
   ): Promise<void> {
+    const flush = () =>
+      this.applyMutex.run(async () => {
+        await this.flushQueuedTxCommittedUnsafe()
+        return this.peerNoticeReceipt
+      })
     try {
-      // Commits kept while the claim was expired apply after it is active.
-      if (this.hasExpiredCacheClaim() || this.cacheClaimRecovery) {
-        await this.ensureCacheClaimActive()
-      }
-      await this.applyMutex.run(() => this.flushQueuedTxCommittedUnsafe())
-      // A broadcast whose reload waits for a reserved commit has not applied
-      // yet, so the load waits with it, including when the reservation ends
-      // before this check. Notices behind a head that does not wait arrived
-      // after this flush and are not the owner's.
       for (;;) {
-        const head = this.queuedTxCommitted[0]
-        if (!head?.waitsForReservedCommit) break
-        const reservation = this.waitForReservedCommit?.()
-        await reservation
-        await this.applyMutex.run(() => this.flushQueuedTxCommittedUnsafe())
-        // With no reservation left, a head still queued is held by other work,
-        // such as a claim recovery, which flushes it.
-        if (
-          this.queuedTxCommitted[0] === head &&
-          !this.waitForReservedCommit?.()
-        )
-          break
+        // Claim recovery can itself start reacquisition. Check its completion
+        // after renewal, including when this reply first discovers claim loss.
+        if (this.hasExpiredCacheClaim() || this.cacheClaimRecovery) {
+          await this.ensureCacheClaimActive()
+        }
+        const reacquisition = this.reacquisition
+        if (reacquisition) {
+          await reacquisition.done
+          const failure = reacquisition.failure
+          if (
+            this.reacquisition === reacquisition &&
+            this.scopedRecovery &&
+            failure
+          ) {
+            if (!failure.demand || !this.isAbandonedDemand(failure.demand))
+              throw failure.error
+            // Retirement already queued reconsideration. Wait for it before
+            // trusting the cache or reporting another retained failure.
+            await this.applyMutex.run(() => {})
+          }
+          continue
+        }
+        let application = await flush()
+        // A broadcast whose reload waits for a reserved commit has not applied
+        // yet, so the load waits with it, including when the reservation ends
+        // before this check. Notices behind a head that does not wait arrived
+        // after this flush and are not the owner's.
+        for (;;) {
+          const head = this.queuedTxCommitted[0]
+          if (!head?.waitsForReservedCommit) break
+          const reservation = this.waitForReservedCommit?.()
+          await reservation
+          application = await flush()
+          // With no reservation left, a head still queued is held by other work,
+          // such as a claim recovery, which flushes it.
+          if (
+            this.queuedTxCommitted[0] === head &&
+            !this.waitForReservedCommit?.()
+          )
+            break
+        }
+        // The claim can expire while the apply turn waits. Admit it here,
+        // then flush again against the renewed or replaced storage route.
+        if (this.hasExpiredCacheClaim() || this.cacheClaimRecovery) {
+          await this.ensureCacheClaimActive()
+          continue
+        }
+        if (!this.reacquisition) {
+          const recoverySequence = this.scopedRecoverySequence
+          if (application && application.sequence > appliedCursor)
+            await application.receipt
+          if (recoverySequence === this.scopedRecoverySequence) break
+        }
       }
       // A broadcast that failed to apply made the runtime terminal; its rows
       // are not visible, so the load must not settle successfully.
@@ -2213,7 +2368,8 @@ class PersistedCollectionRuntime<
       // A terminal runtime releases the acquisition the owner granted the
       // load. Otherwise, as after a failed ensure, the demand retries.
       if (this.getCurrentTerminalFailure()) this.unloadSubset(options)
-      else this.queueRemoteSubsetEnsure(options)
+      else if (!this.reacquisition?.failure)
+        this.queueRemoteSubsetEnsure(options)
       throw error
     }
   }
@@ -2644,6 +2800,77 @@ class PersistedCollectionRuntime<
     return this.persistence.adapter.supportsSourceProgress === true
   }
 
+  supportsSourceProgressAdmission(): boolean {
+    return this.persistence.adapter.supportsSourceProgressAdmission === true
+  }
+
+  async readSourceProgress(key: string, restore?: boolean) {
+    const read = (adapter: HydrationPersistenceAdapter) =>
+      adapter.loadResumeSnapshot(this.storageTargetFor(), {
+        includeRows: restore === true,
+      })
+    const generation = this.lifecycleGeneration
+    const snapshot = restore
+      ? await this.runHydrationTurn(() =>
+          this.runInHydrationScope(async (adapter) => {
+            this.beginHydrationCycle()
+            const baseline = await read(adapter)
+            if (generation !== this.lifecycleGeneration) return baseline
+            // A continuation can skip every change before its token. Restore
+            // the rows from the same SQLite read that returned that token.
+            const rows = baseline.rows as Array<{
+              key: TKey
+              value: T
+              metadata?: unknown
+            }>
+            this.peerWritesUnknown = true
+            this.keysKnownSincePeerWrites.clear()
+            const byKey = new Map(rows.map((row) => [row.key, row]))
+            if (
+              !this.matchesCollectionSnapshot(
+                byKey,
+                baseline.collectionMetadata,
+              )
+            )
+              await this.acceptPeerNoticeReceipt(
+                this.replaceCollectionSnapshot(
+                  rows,
+                  baseline.collectionMetadata,
+                  false,
+                ),
+              )
+            if (generation === this.lifecycleGeneration) {
+              this.observeStreamPosition(
+                baseline.latestTerm,
+                baseline.latestSeq,
+                baseline.latestRowVersion,
+              )
+              this.advancePublicRowVersion(baseline.latestRowVersion)
+            }
+            return baseline
+          }),
+        )
+      : await read(this.persistence.adapter)
+    const token = snapshot.collectionMetadata.find(
+      (entry) => entry.key === key,
+    )?.value
+    return {
+      token: typeof token === `string` ? token : undefined,
+      compatible:
+        snapshot.sourceProgressCompatible === true &&
+        snapshot.keySet?.status === `consistent`,
+    }
+  }
+
+  hasAppliedSourcePrefix(prefix: SyncPersistenceSourcePrefix<TKey>) {
+    return (
+      this.persistence.adapter.hasAppliedSourcePrefix?.(
+        this.storageTargetFor(),
+        prefix,
+      ) ?? Promise.resolve(false)
+    )
+  }
+
   getSourceProgressCompatible(): boolean | undefined {
     return this.sourceProgressCompatible
   }
@@ -2654,6 +2881,35 @@ class PersistedCollectionRuntime<
 
   hasRotatedStartupCacheGeneration(): boolean {
     return this.startupCacheGenerationRotated
+  }
+
+  private openReacquisition(): NonNullable<typeof this.reacquisition> {
+    const previous = this.reacquisition
+    let resolve!: () => void
+    const reacquisition: NonNullable<typeof this.reacquisition> = {
+      done: new Promise<void>((done) => {
+        resolve = done
+      }),
+      finish: (failure) => {
+        if (failure && this.reacquisition !== reacquisition) return
+        reacquisition.failure = failure
+        if (!failure) {
+          if (this.reacquisition === reacquisition)
+            this.reacquisition = undefined
+          reacquisition.disposeRetirement?.()
+        }
+        resolve()
+      },
+    }
+    this.reacquisition = reacquisition
+    previous?.finish()
+    return reacquisition
+  }
+
+  private isAbandonedDemand(options: LoadSubsetOptions): boolean {
+    return (
+      options.signal?.aborted === true || !this.rotatedAcquisitions.has(options)
+    )
   }
 
   async startScopedRecovery(resetMetadata?: {
@@ -2668,6 +2924,7 @@ class PersistedCollectionRuntime<
     this.scopedRecovery = true
     this.scopedRecoveryPending = true
     const recoverySequence = ++this.scopedRecoverySequence
+    const reacquisition = this.openReacquisition()
     this.hydratedDemands.clear()
     this.resetSequence++
     let resolveCacheRotated: (() => void) | undefined
@@ -2684,7 +2941,8 @@ class PersistedCollectionRuntime<
         sourceRestart = Promise.resolve(restartSource(cacheRotated))
         void sourceRestart.catch(() => undefined)
       }
-      await this.applyMutex.run(async () => {
+      const rotatedGeneration = await this.applyMutex.run(async () => {
+        let generationRotated = false
         this.throwIfLifecycleReplaced(lifecycleGeneration)
         const claim = this.cacheGenerationClaim
         if (claim && this.persistence.adapter.rotateCacheGeneration) {
@@ -2726,15 +2984,20 @@ class PersistedCollectionRuntime<
           this.coordinatorUnsubscribe?.()
           this.coordinatorUnsubscribe = null
           this.cacheGenerationClaim = rotated
+          reacquisition.rotatedStorageId = rotated.storageCollectionId
+          generationRotated = true
           this.latestTerm = 0
           this.latestSeq = 0
           this.latestRowVersion = 0
           this.publicRowVersion = 0
+          this.startupRowVersion = 0
+          this.sourceCommitsBeyondGap.clear()
           this.resetTermFence = undefined
           this.localTerm = 1
           this.localSeq = 0
           this.localRowVersion = 0
           this.queuedTxCommitted.length = 0
+          this.peerNoticeReceipt = undefined
           this.persistedResumeGeneration = undefined
           this.persistedKeySetEvidence = { status: `incompatible` }
           this.resumeCertificationPromise = null
@@ -2794,7 +3057,24 @@ class PersistedCollectionRuntime<
               completedIndexes,
             )
           }
+          if (
+            generationRotated &&
+            recoverySequence === this.scopedRecoverySequence &&
+            this.canRouteRemoteDemandThroughCoordinator() &&
+            !this.persistence.coordinator.isLeader(this.storageCollectionId)
+          ) {
+            for (const options of this.activeSubsets.values()) {
+              const waiting = this.remoteSubsetLoadWaits.get(options)
+              if (
+                waiting &&
+                !this.isAbandonedDemand(options) &&
+                waiting.storageId !== this.storageCollectionId
+              )
+                waiting.supersede()
+            }
+          }
         }
+        return generationRotated
       })
       this.throwIfLifecycleReplaced(lifecycleGeneration)
       resolveCacheRotated?.()
@@ -2808,22 +3088,114 @@ class PersistedCollectionRuntime<
       // A newer rotation owns reacquisition of the active demands. Dispatching
       // them from this older recovery would fetch against its pending cache.
       if (recoverySequence !== this.scopedRecoverySequence) return
+      // Only a fresh follower generation contains exclusively the elected
+      // owner's evidence. Old caches and leader recoveries remain quarantined.
+      const followsLeader =
+        rotatedGeneration &&
+        this.canRouteRemoteDemandThroughCoordinator() &&
+        !this.persistence.coordinator.isLeader(this.storageCollectionId)
+      const reacquiring: Array<{
+        options: LoadSubsetOptions
+        ensure: Promise<void>
+      }> = []
       for (const options of this.activeSubsets.values()) {
         if (options.signal?.aborted) continue
         const rotatedOptions = this.rotatedAcquisitions.get(options)
         if (rotatedOptions) {
-          const ensure = this.ensureRemoteSubset(rotatedOptions)
-          this.rotatedEnsures.set(options, ensure)
-          void ensure.catch((error) =>
-            this.reportSyncError(error, `remote`, lifecycleGeneration),
+          const ensure = this.ensureRotatedRemoteSubset(rotatedOptions, options)
+          reacquiring.push({ options, ensure })
+          const waiting = this.remoteSubsetLoadWaits.get(options)
+          if (
+            followsLeader &&
+            waiting &&
+            waiting.storageId !== this.storageCollectionId
           )
-        } else {
+            waiting.supersede()
+          void ensure.catch((error) => {
+            if (
+              recoverySequence === this.scopedRecoverySequence &&
+              !this.isAbandonedDemand(options)
+            )
+              this.reportSyncError(error, `remote`, lifecycleGeneration)
+          })
+        } else if (!followsLeader) {
           this.refreshScopedSubsets()
           break
         }
+        // Demand admitted after a fresh cache bound starts on that route.
+        // Its own load awaits application. It has no old acquisition to replace.
       }
+      // A released demand owes no result even if its coordinator promise
+      // ignores cancellation. Retire that obligation independently of transport.
+      // A rejection keeps quarantine only while its demand is retained.
+      // Keep the retirement listeners until the generation earns trust or
+      // retires, even after its original caller received the rejection.
+      const retirements = new Map<LoadSubsetOptions, () => void>()
+      let outcomes: Array<PromiseSettledResult<void>> | undefined
+      const reconsider = (results: Array<PromiseSettledResult<void>>) =>
+        this.applyMutex
+          .run(async () => {
+            if (this.reacquisition !== reacquisition) return
+            const failedIndex = results.findIndex(
+              (result, index) =>
+                result.status === `rejected` &&
+                !this.isAbandonedDemand(reacquiring[index]!.options),
+            )
+            const rejected = results[failedIndex]
+            const failure =
+              rejected?.status === `rejected`
+                ? {
+                    error: rejected.reason,
+                    demand: reacquiring[failedIndex]!.options,
+                  }
+                : undefined
+            if (followsLeader && !failure) this.scopedRecovery = false
+            reacquisition.finish(failure)
+            await this.flushQueuedTxCommittedUnsafe()
+          })
+          .catch((error) =>
+            this.markTerminalFailure(error, lifecycleGeneration),
+          )
+      const retire = (options: LoadSubsetOptions) => {
+        const end = retirements.get(options)
+        if (!end) return
+        retirements.delete(options)
+        end()
+        const key = this.getSubsetKey(options)
+        if (options.signal?.aborted && this.activeSubsets.get(key) === options)
+          this.activeSubsets.delete(key)
+        if (outcomes) void reconsider(outcomes)
+      }
+      reacquisition.retire = retire
+      reacquisition.disposeRetirement = () => {
+        for (const end of retirements.values()) end()
+        retirements.clear()
+      }
+      const settled = followsLeader
+        ? Promise.allSettled(
+            reacquiring.map(({ options, ensure }) => {
+              let release!: () => void
+              const retirement = new Promise<void>((resolve) => {
+                release = resolve
+              })
+              const abort = () => retire(options)
+              retirements.set(options, () => {
+                options.signal?.removeEventListener(`abort`, abort)
+                release()
+              })
+              options.signal?.addEventListener(`abort`, abort, { once: true })
+              if (this.isAbandonedDemand(options)) retire(options)
+              return Promise.race([ensure, retirement])
+            }),
+          )
+        : Promise.resolve([])
+      void settled.then((results) => {
+        outcomes = results
+        return reconsider(results)
+      })
     } catch (error) {
       rejectCacheRotated?.(error)
+      reacquisition.finish({ error })
       throw this.markTerminalFailure(error, lifecycleGeneration)
     }
   }
@@ -2929,6 +3301,7 @@ class PersistedCollectionRuntime<
     if (claimId !== this.cacheGenerationClaim?.claimId) return false
     if (storageCollectionId !== this.storageCollectionId) return false
     this.persistedResumeGeneration = this.getResumeSnapshotGeneration(snapshot)
+    this.startupRowVersion = snapshot.latestRowVersion
     this.persistedKeySetEvidence = snapshot.keySet
     this.sourceProgressCompatible = snapshot.sourceProgressCompatible
     this.observeStreamPosition(
@@ -2941,18 +3314,6 @@ class PersistedCollectionRuntime<
     )
     await whenSyncAccepted(applied)
     return true
-  }
-
-  private async loadCollectionMetadataSnapshot(
-    adapter: HydrationPersistenceAdapter,
-  ): Promise<Array<{ key: string; value: unknown }>> {
-    if (!adapter.loadCollectionMetadata) {
-      return []
-    }
-
-    return adapter.loadCollectionMetadata(this.storageTargetFor(), {
-      cacheGenerationClaimId: this.cacheGenerationClaim?.claimId,
-    })
   }
 
   private replaceCollectionMetadataSnapshot(
@@ -3008,6 +3369,15 @@ class PersistedCollectionRuntime<
     // Wire admission failures are permanent input errors, not transport retries.
     if (routeRemoteDemandDuringHydration) validateRemoteSubsetOptions(options)
     this.activeSubsets.set(subsetKey, options)
+    // Core replaced this retained subscription's physical acquisition when
+    // the rotation truncated its rows. Count that replacement in the same
+    // elected-owner recovery, and let its caller share the acquisition.
+    if (
+      loadSubsetsAfterTruncate.has(options) &&
+      this.reacquisition?.rotatedStorageId === this.storageCollectionId &&
+      !this.persistence.coordinator.isLeader(this.storageCollectionId)
+    )
+      this.rotatedAcquisitions.set(options, { ...options, refetch: true })
     // An aborted demand is not active, even while it waits for its turn.
     const retireAbortedDemand = () => {
       if (this.activeSubsets.get(subsetKey) === options) {
@@ -3077,9 +3447,11 @@ class PersistedCollectionRuntime<
           this.activeSubsets.get(subsetKey) === options &&
           !options.signal?.aborted
         ) {
-          await (this.rotatedEnsures.get(options) ??
-            this.ensureRemoteSubset(rotatedOptions))
-          await this.applyLeaderCommitsBeforeReply(options)
+          await this.waitForRemoteSubset(options, () =>
+            this.ensureRotatedRemoteSubset(rotatedOptions, options),
+          )
+          if (lifecycleGeneration === this.lifecycleGeneration)
+            await this.applyLeaderCommitsBeforeReply(options, appliedCursor)
         }
         return
       }
@@ -3117,8 +3489,18 @@ class PersistedCollectionRuntime<
 
     if (this.canRouteRemoteDemandThroughCoordinator()) {
       try {
-        await this.ensureRemoteSubset(
-          this.rotatedAcquisitions.get(options) ?? options,
+        const rotatedOptions = this.rotatedAcquisitions.get(options)
+        await this.waitForRemoteSubset(options, () =>
+          rotatedOptions && this.reacquisition
+            ? this.ensureRotatedRemoteSubset(rotatedOptions, options)
+            : this.ensureRemoteSubset(
+                rotatedOptions ?? options,
+                this.storageCollectionId,
+                () =>
+                  !options.signal?.aborted &&
+                  this.activeSubsets.get(subsetKey) === options &&
+                  isDemandRetained?.() !== false,
+              ),
         )
       } catch (error) {
         if (
@@ -3131,10 +3513,11 @@ class PersistedCollectionRuntime<
           this.pendingRemoteSubsetEnsures.delete(this.getSubsetKey(options))
           throw error
         }
-        this.queueRemoteSubsetEnsure(options)
+        if (!this.reacquisition) this.queueRemoteSubsetEnsure(options)
         throw error
       }
-      await this.applyLeaderCommitsBeforeReply(options)
+      if (lifecycleGeneration === this.lifecycleGeneration)
+        await this.applyLeaderCommitsBeforeReply(options, appliedCursor)
       return
     }
 
@@ -3349,8 +3732,10 @@ class PersistedCollectionRuntime<
     const subsetKey = this.getSubsetKey(options)
     this.activeSubsets.delete(subsetKey)
     this.pendingRemoteSubsetEnsures.delete(subsetKey)
+    this.remoteSubsetLoadWaits.delete(options)
     const remoteOptions = this.rotatedAcquisitions.get(options) ?? options
     this.rotatedAcquisitions.delete(options)
+    this.reacquisition?.retire?.(options)
     const demandKey = getLoadSubsetDemandKey(options)
     const stillActive = Array.from(this.activeSubsets.values()).some(
       (active) => getLoadSubsetDemandKey(active) === demandKey,
@@ -3644,10 +4029,16 @@ class PersistedCollectionRuntime<
     this.scopedRecovery = false
     this.scopedRecoveryPending = false
     this.scopedRecoverySequence++
+    this.reacquisition?.disposeRetirement?.()
+    this.reacquisition?.finish({ error: new SyncTransactionAbortedError() })
+    this.reacquisition = undefined
+    this.peerNoticeReceipt = undefined
     this.recoverQueuedAfterLocalLoadFailure = false
     this.persistedReadiness?.set({ status: `loading` })
     this.startupSettled = false
     this.publicRowVersion = 0
+    this.startupRowVersion = 0
+    this.sourceCommitsBeyondGap.clear()
     this.resetTermFence = undefined
     this.hydratedDemands.clear()
     this.startupMetadataPromise = null
@@ -3848,11 +4239,14 @@ class PersistedCollectionRuntime<
   private loadSubsetRowsUnsafe(
     options: LoadSubsetOptions,
     adapter: HydrationPersistenceAdapter,
+    target?: PersistedStorageTarget,
   ): Promise<Array<{ key: TKey; value: T; metadata?: unknown }>> {
     if (this.scopedRecovery) return Promise.resolve([])
-    return adapter.loadSubset(this.storageTargetFor(), options, {
+    const storageTarget = target ?? this.storageTargetFor()
+    return adapter.loadSubset(storageTarget, options, {
       requiredIndexSignatures: this.getRequiredIndexSignatures(),
-      cacheGenerationClaimId: this.cacheGenerationClaim?.claimId,
+      cacheGenerationClaimId:
+        storageTarget.kind === `managed` ? storageTarget.claimId : undefined,
     }) as Promise<Array<{ key: TKey; value: T; metadata?: unknown }>>
   }
 
@@ -3972,10 +4366,7 @@ class PersistedCollectionRuntime<
           const applied = this.applyRowsToCollection(rows, validationRows)
           await whenSyncAccepted(applied)
           if (boundRowVersion !== undefined) {
-            this.publicRowVersion = Math.max(
-              this.publicRowVersion,
-              boundRowVersion,
-            )
+            this.advancePublicRowVersion(boundRowVersion)
           }
         }
       } finally {
@@ -4201,6 +4592,7 @@ class PersistedCollectionRuntime<
     rows: Array<{ key: TKey; value: T; metadata?: unknown }>,
     validationRows?: Array<{ key: TKey; value: T; metadata?: unknown }>,
     collectionMetadata?: Array<{ key: string; value: unknown }>,
+    clearedMetadataKeys?: ReadonlyArray<TKey>,
   ): SyncAppliedReceipt {
     if (
       !this.syncControls.begin ||
@@ -4244,6 +4636,8 @@ class PersistedCollectionRuntime<
             this.writeStoredMetadata(key, durable.metadata)
         }
       }
+      for (const key of clearedMetadataKeys ?? [])
+        this.writeStoredMetadata(key, undefined)
       for (const row of readRows) this.writeStoredRow(row, held.has(row.key))
       if (collectionMetadata)
         this.applyCollectionMetadataSnapshot(collectionMetadata)
@@ -4319,6 +4713,7 @@ class PersistedCollectionRuntime<
     rows: Array<{ key: TKey; value: T; metadata?: unknown }>,
     collectionMetadata: Array<{ key: string; value: unknown }>,
     replayDemand: boolean,
+    clearedMetadataKeys?: ReadonlyArray<TKey>,
   ): SyncAppliedReceipt {
     if (
       !this.syncControls.begin ||
@@ -4392,6 +4787,8 @@ class PersistedCollectionRuntime<
       if (truncate) this.syncControls.truncate?.()
       for (const key of dropped)
         this.syncControls.write?.({ type: `delete`, key })
+      for (const key of clearedMetadataKeys ?? [])
+        this.writeStoredMetadata(key, undefined)
       for (const value of seedRows)
         if (value !== undefined)
           this.syncControls.write?.({
@@ -4542,13 +4939,22 @@ class PersistedCollectionRuntime<
     )
       return { applied: false }
     const abortedBeforeApplication = transaction.signal?.aborted === true
+    const guarded = transaction.sourceProgress?.guard === true
     let abortedDuringApplication = false
     let applicationReturned = false
 
     try {
+      if (guarded && !abortedBeforeApplication) {
+        transaction.captureSeedBases?.()
+        await this.persistAndBroadcastExternalSyncTransactionUnsafe(
+          transaction,
+          scopedAdapter,
+        )
+        this.throwIfLifecycleReplaced(transaction.lifecycleGeneration)
+      }
       const applied = transaction.internal
         ? this.withInternalApply(transaction.applyToCollection)
-        : transaction.applyToCollection()
+        : transaction.applyToCollection(guarded && !abortedBeforeApplication)
       applicationReturned = true
       abortedDuringApplication = transaction.signal?.aborted === true
       // Inside the apply mutex, internal work waits only for acceptance: a
@@ -4564,7 +4970,7 @@ class PersistedCollectionRuntime<
         await applied
       this.throwIfLifecycleReplaced(transaction.lifecycleGeneration)
 
-      if (!transaction.internal) {
+      if (!transaction.internal && !guarded) {
         await this.persistAndBroadcastExternalSyncTransactionUnsafe(
           transaction,
           scopedAdapter,
@@ -4573,6 +4979,14 @@ class PersistedCollectionRuntime<
       transaction.resolveApplied?.()
       return { applied: true }
     } catch (error) {
+      if (
+        error instanceof PersistedCollectionDurabilityError &&
+        error.code === SYNC_SOURCE_POSITION_CHANGED
+      ) {
+        if (!transaction.rejectApplied) throw error
+        transaction.rejectApplied(error)
+        return { applied: false }
+      }
       if (!applicationReturned) {
         abortedDuringApplication = transaction.signal?.aborted === true
       }
@@ -4684,7 +5098,7 @@ class PersistedCollectionRuntime<
         }
         throw error
       }
-      this.recordDurableSourceCommit(transaction, reconciled.committed)
+      this.recordDurableSourceCommit(transaction, tx.txId, reconciled.committed)
       return
     }
     if (!response.ok) {
@@ -4703,7 +5117,7 @@ class PersistedCollectionRuntime<
         `failed to apply external sync transaction through coordinator: ${response.error}`,
       )
     }
-    this.recordDurableSourceCommit(transaction, {
+    this.recordDurableSourceCommit(transaction, tx.txId, {
       term: response.term,
       seq: response.seq,
       rowVersion: response.latestRowVersion,
@@ -4712,12 +5126,15 @@ class PersistedCollectionRuntime<
 
   private recordDurableSourceCommit(
     transaction: BufferedSyncTransaction<T, TKey>,
+    txId: string,
     position: { term: number; seq: number; rowVersion: number },
   ): void {
     if (transaction.lifecycleGeneration !== this.lifecycleGeneration) return
     this.observeStreamPosition(position.term, position.seq, position.rowVersion)
     if (position.rowVersion === this.publicRowVersion + 1) {
-      this.publicRowVersion = position.rowVersion
+      this.advancePublicRowVersion(position.rowVersion)
+    } else if (position.rowVersion > this.publicRowVersion) {
+      this.sourceCommitsBeyondGap.set(txId, position.rowVersion)
     }
     if (
       transaction.expectedResumeGenerationOwner ===
@@ -4730,6 +5147,14 @@ class PersistedCollectionRuntime<
         latestSeq: position.seq,
         latestRowVersion: position.rowVersion,
       }
+    }
+  }
+
+  private advancePublicRowVersion(rowVersion: number): void {
+    if (rowVersion <= this.publicRowVersion) return
+    this.publicRowVersion = rowVersion
+    for (const [txId, version] of this.sourceCommitsBeyondGap) {
+      if (version <= rowVersion) this.sourceCommitsBeyondGap.delete(txId)
     }
   }
 
@@ -5254,7 +5679,7 @@ class PersistedCollectionRuntime<
       })
       if (claimExpired) {
         this.scheduleCacheClaimRecovery(lifecycleGeneration)
-      } else if (!this.isHydratingNow()) {
+      } else if (!this.isHydratingNow() && !this.reacquisition) {
         void this.applyMutex
           .run(() => this.flushQueuedTxCommittedUnsafe())
           .catch((error) => {
@@ -5280,7 +5705,7 @@ class PersistedCollectionRuntime<
         lifecycleGeneration,
         storageCollectionId: message.collectionId,
       })
-      if (!this.isHydratingNow()) {
+      if (!this.isHydratingNow() && !this.reacquisition) {
         void this.applyMutex
           .run(() => this.flushQueuedTxCommittedUnsafe())
           .catch((error) => {
@@ -5303,6 +5728,8 @@ class PersistedCollectionRuntime<
         // Reloaded rows and the later position-only read are separate
         // cuts. Zero is the conservative public version in the new epoch.
         this.publicRowVersion = 0
+        this.startupRowVersion = 0
+        this.sourceCommitsBeyondGap.clear()
         this.resetTermFence = this.latestTerm
       }
     })
@@ -5310,6 +5737,7 @@ class PersistedCollectionRuntime<
 
   private async flushQueuedTxCommittedUnsafe(): Promise<void> {
     while (this.queuedTxCommitted.length > 0) {
+      if (this.reacquisition) return
       // Claim recovery flushes the queue once the generation is decided.
       if (this.hasExpiredCacheClaim()) {
         this.scheduleCacheClaimRecovery(this.lifecycleGeneration)
@@ -5382,10 +5810,7 @@ class PersistedCollectionRuntime<
           txCommitted.seq,
           txCommitted.latestRowVersion,
         )
-        this.publicRowVersion = Math.max(
-          this.publicRowVersion,
-          txCommitted.latestRowVersion,
-        )
+        this.advancePublicRowVersion(txCommitted.latestRowVersion)
         await this.flushQueuedTxCommittedUnsafe()
       }
       return
@@ -5423,10 +5848,7 @@ class PersistedCollectionRuntime<
       this.persistence.adapter,
     )
     if (lifecycleGeneration === this.lifecycleGeneration) {
-      this.publicRowVersion = Math.max(
-        this.publicRowVersion,
-        txCommitted.latestRowVersion,
-      )
+      this.advancePublicRowVersion(txCommitted.latestRowVersion)
       await this.flushQueuedTxCommittedUnsafe()
     }
   }
@@ -5503,10 +5925,7 @@ class PersistedCollectionRuntime<
             await this.runInHydrationScope((adapter) =>
               this.reloadUnknownWritesUnsafe(adapter, false, true),
             )
-            this.publicRowVersion = Math.max(
-              this.publicRowVersion,
-              pullResponse.latestRowVersion,
-            )
+            this.advancePublicRowVersion(pullResponse.latestRowVersion)
             return true
           }
           const deltas = pullResponse.deltas
@@ -5514,16 +5933,54 @@ class PersistedCollectionRuntime<
             await this.runInHydrationScope((adapter) =>
               this.reloadUnknownWritesUnsafe(adapter, false, true),
             )
-            this.publicRowVersion = Math.max(
-              this.publicRowVersion,
-              pullResponse.latestRowVersion,
-            )
+            this.advancePublicRowVersion(pullResponse.latestRowVersion)
             return true
           }
 
           await this.runInHydrationScope(async (adapter) => {
-            for (const delta of deltas) {
+            if (lifecycleGeneration !== this.lifecycleGeneration) return
+            const currentRunDeltas = deltas.filter(
+              (delta) => delta.latestRowVersion > this.startupRowVersion,
+            )
+            if (adapter.loadSubsetsSnapshot && !this.scopedRecovery) {
+              let sawPeerWrite = false
+              const namedDeletes = new Set<TKey>()
+              for (const delta of currentRunDeltas) {
+                for (const { key } of delta.changedRows)
+                  namedDeletes.delete(key as TKey)
+                if (this.sourceCommitsBeyondGap.has(delta.txId)) {
+                  // An earlier peer write can change this key's authority.
+                  // A later local commit restores it only for metadata the
+                  // source explicitly wrote, including while a row was absent.
+                  this.noteRunWrites(
+                    [],
+                    delta.rowMetadataMutations.map(({ key }) => key as TKey),
+                    false,
+                  )
+                } else {
+                  sawPeerWrite = true
+                  this.recordNamedPeerWrites(delta)
+                  for (const key of delta.deletedKeys)
+                    namedDeletes.add(key as TKey)
+                }
+              }
+              if (!sawPeerWrite) return
+              // The journal identifies writes. Publish their authoritative
+              // result from one SQLite read. Replaying an older delete after
+              // a read of newer rows would undo an already visible result.
+              await this.reloadActiveSubsetsUnsafe(
+                adapter,
+                true,
+                false,
+                false,
+                true,
+                { rowVersion: pullResponse.latestRowVersion, namedDeletes },
+              )
+              return
+            }
+            for (const delta of currentRunDeltas) {
               if (lifecycleGeneration !== this.lifecycleGeneration) return
+              if (this.sourceCommitsBeyondGap.has(delta.txId)) continue
               await this.invalidateFromCommittedTxUnsafe(
                 {
                   type: `tx:committed`,
@@ -5544,10 +6001,8 @@ class PersistedCollectionRuntime<
               if (lifecycleGeneration !== this.lifecycleGeneration) return
             }
           })
-          this.publicRowVersion = Math.max(
-            this.publicRowVersion,
-            pullResponse.latestRowVersion,
-          )
+          if (lifecycleGeneration !== this.lifecycleGeneration) return false
+          this.advancePublicRowVersion(pullResponse.latestRowVersion)
           return true
         }
       }
@@ -5561,10 +6016,8 @@ class PersistedCollectionRuntime<
     await this.runInHydrationScope((adapter) =>
       this.reloadUnknownWritesUnsafe(adapter),
     )
-    this.publicRowVersion = Math.max(
-      this.publicRowVersion,
-      this.latestRowVersion,
-    )
+    if (lifecycleGeneration !== this.lifecycleGeneration) return false
+    this.advancePublicRowVersion(this.latestRowVersion)
 
     if (this.mode === `sync-present`) {
       for (const options of this.activeSubsets.values()) {
@@ -5609,6 +6062,21 @@ class PersistedCollectionRuntime<
             )
         })
     }
+  }
+
+  private acceptPeerNoticeReceipt(
+    receipt: SyncAppliedReceipt,
+  ): SyncAppliedReceipt {
+    // Core publishes accepted transactions in order. The latest pending peer
+    // receipt covers the earlier notices in the same flush; local source
+    // receipts do not become dependencies of the owner reply.
+    if (receipt !== true) {
+      this.peerNoticeReceipt = {
+        sequence: this.appliedReceiptSequence,
+        receipt,
+      }
+    }
+    return whenSyncAccepted(receipt)
   }
 
   private async truncateAndReloadUnsafe(
@@ -5660,7 +6128,7 @@ class PersistedCollectionRuntime<
         this.syncControls.truncate?.()
         return this.syncControls.commit?.() ?? true
       })
-      await whenSyncAccepted(applied)
+      await this.acceptPeerNoticeReceipt(applied)
     }
 
     if (lifecycleGeneration !== this.lifecycleGeneration) return
@@ -5675,27 +6143,30 @@ class PersistedCollectionRuntime<
     )
   }
 
+  private recordNamedPeerWrites(
+    notice: Pick<
+      Extract<TxCommitted, { requiresFullReload: false }>,
+      `changedRows` | `deletedKeys` | `rowMetadataMutations`
+    >,
+  ): void {
+    // A peer's row comes with its metadata (decision 11).
+    for (const key of [
+      ...notice.changedRows.map((row) => row.key),
+      ...notice.deletedKeys,
+    ]) {
+      this.runWrittenKeys.add(key as TKey)
+      this.runMetadataWriters.set(key as TKey, `peer`)
+    }
+    for (const { key } of notice.rowMetadataMutations ?? [])
+      this.runMetadataWriters.set(key as TKey, `peer`)
+  }
+
   private async invalidateFromCommittedTxUnsafe(
     txCommitted: TxCommitted,
     adapter: HydrationPersistenceAdapter,
     continuesHydrationCycle = false,
   ): Promise<void> {
-    if (!txCommitted.requiresFullReload) {
-      for (const key of [
-        ...txCommitted.changedRows.map((row) => row.key),
-        ...txCommitted.deletedKeys,
-      ])
-        this.runWrittenKeys.add(key as TKey)
-      // A peer's row comes with its metadata (decision 11).
-      for (const key of [
-        ...txCommitted.changedRows.map((row) => row.key),
-        ...txCommitted.deletedKeys,
-        ...(txCommitted.rowMetadataMutations ?? []).map(
-          (mutation) => mutation.key,
-        ),
-      ])
-        this.runMetadataWriters.set(key as TKey, `peer`)
-    }
+    if (!txCommitted.requiresFullReload) this.recordNamedPeerWrites(txCommitted)
     if (this.scopedRecovery) {
       if (txCommitted.requiresFullReload) this.runWritesUnknown = true
       this.refreshScopedSubsets()
@@ -5845,7 +6316,7 @@ class PersistedCollectionRuntime<
 
       return this.syncControls.commit?.() ?? true
     })
-    await whenSyncAccepted(applied)
+    await this.acceptPeerNoticeReceipt(applied)
   }
 
   /**
@@ -5876,6 +6347,7 @@ class PersistedCollectionRuntime<
     replayDemand = false,
     // A reset's reload continues the cycle its truncate began.
     continuesHydrationCycle = false,
+    journal?: { rowVersion: number; namedDeletes: ReadonlySet<TKey> },
   ): Promise<void> {
     if (this.scopedRecovery) {
       this.refreshScopedSubsets()
@@ -5915,47 +6387,83 @@ class PersistedCollectionRuntime<
     this.hydratingGeneration = lifecycleGeneration
     try {
       const mergedRows = new Map<TKey, { value: T; metadata?: unknown }>()
-      let validationSnapshot:
-        Awaited<ReturnType<typeof adapter.loadResumeSnapshot>> | undefined
+      let durableSnapshot: Awaited<
+        ReturnType<typeof adapter.loadResumeSnapshot>
+      >
       let collectionMetadata: Array<{ key: string; value: unknown }> = []
       try {
-        validationSnapshot =
-          (activeSubsetOptions.length === 0 || outsideDemandKeys.length > 0) &&
-          this.collection?.base.size
-            ? await adapter.loadResumeSnapshot(this.storageTargetFor(), {
-                requiredIndexSignatures: this.getRequiredIndexSignatures(),
-                includeRows: true,
-                cacheGenerationClaimId: this.cacheGenerationClaim?.claimId,
-              })
-            : undefined
-        collectionMetadata = validationSnapshot
-          ? validationSnapshot.collectionMetadata
-          : await this.loadCollectionMetadataSnapshot(adapter)
-        if (lifecycleGeneration !== this.lifecycleGeneration) return
-        for (const options of activeSubsetOptions) {
-          const subsetRows = await this.loadSubsetRowsUnsafe(options, adapter)
+        // A certificate is meaningful only within one storage target/claim.
+        // Recovery cannot substitute a different generation between these reads.
+        const target = this.storageTargetFor()
+        const readSubsets = adapter.loadSubsetsSnapshot
+        for (;;) {
           if (lifecycleGeneration !== this.lifecycleGeneration) return
-          for (const row of subsetRows) {
-            mergedRows.set(row.key, {
-              value: row.value,
-              metadata: row.metadata,
-            })
+          mergedRows.clear()
+          const context = {
+            requiredIndexSignatures: this.getRequiredIndexSignatures(),
+            cacheGenerationClaimId:
+              target.kind === `managed` ? target.claimId : undefined,
           }
-        }
-        if (outsideDemandKeys.length > 0 && validationSnapshot) {
-          const durableRows = new Map(
-            validationSnapshot.rows.map((row) => [row.key, row]),
-          )
-          for (const key of outsideDemandKeys) {
-            if (mergedRows.has(key)) continue
-            const row = durableRows.get(key)
-            if (row) {
-              mergedRows.set(key, {
+          durableSnapshot = readSubsets
+            ? await readSubsets.call(adapter, target, {
+                subsets: activeSubsetOptions,
+                rowKeys: outsideDemandKeys,
+                ...context,
+              })
+            : await adapter.loadResumeSnapshot(target, {
+                ...context,
+                includeRows: outsideDemandKeys.length > 0,
+                rowKeys: outsideDemandKeys,
+              })
+          collectionMetadata = durableSnapshot.collectionMetadata
+          if (lifecycleGeneration !== this.lifecycleGeneration) return
+          if (readSubsets) {
+            for (const row of durableSnapshot.rows) {
+              mergedRows.set(row.key as TKey, {
                 value: row.value as T,
                 metadata: row.metadata,
               })
             }
+            break
           }
+          for (const options of activeSubsetOptions) {
+            const subsetRows = await this.loadSubsetRowsUnsafe(
+              options,
+              adapter,
+              target,
+            )
+            if (lifecycleGeneration !== this.lifecycleGeneration) return
+            for (const row of subsetRows) {
+              mergedRows.set(row.key, {
+                value: row.value,
+                metadata: row.metadata,
+              })
+            }
+          }
+          const durableRows = new Map(
+            durableSnapshot.rows.map((row) => [row.key, row]),
+          )
+          for (const key of outsideDemandKeys) {
+            if (mergedRows.has(key)) continue
+            const row = durableRows.get(key)
+            if (!row) continue
+            mergedRows.set(key, {
+              value: row.value as T,
+              metadata: row.metadata,
+            })
+          }
+          // Legacy adapters already certify atomic metadata and row versions.
+          // No intervening write/reset means all bounded reads share that cut.
+          // A changed certificate discards the whole attempt, including metadata.
+          const after = await adapter.loadResumeSnapshot(target, {
+            ...context,
+            includeRows: false,
+          })
+          if (
+            durableSnapshot.latestRowVersion === after.latestRowVersion &&
+            durableSnapshot.resetEpoch === after.resetEpoch
+          )
+            break
         }
       } catch (error) {
         // Recovery may have started while the adapter read was awaited.
@@ -5985,23 +6493,42 @@ class PersistedCollectionRuntime<
       )
         return
 
+      if (journal && durableSnapshot.latestRowVersion > journal.rowVersion) {
+        // The snapshot includes peer writes newer than the journal reply.
+        // The receiver has no per-key authority for those newer writes.
+        this.peerWritesUnknown = true
+        this.keysKnownSincePeerWrites.clear()
+      }
+
+      // A named delete clears source metadata even if this Collection never
+      // held the row. Include that change in the same snapshot publication.
+      const clearedMetadataKeys = journal
+        ? Array.from(journal.namedDeletes).filter(
+            (key) =>
+              !mergedRows.has(key) &&
+              !this.keepsMetadata(key) &&
+              this.syncControls.metadata?.row.get(key) !== undefined,
+          )
+        : []
       if (activeSubsetOptions.length === 0) {
         // Retired demand does not hide already public rows. Validate only
         // those keys; do not publish unrelated durable rows without demand.
-        await whenSyncAccepted(
+        await this.acceptPeerNoticeReceipt(
           this.applyRowsToCollection(
             [],
-            (validationSnapshot?.rows ?? []) as Array<{
+            durableSnapshot.rows as Array<{
               key: TKey
               value: T
               metadata?: unknown
             }>,
             collectionMetadata,
+            clearedMetadataKeys,
           ),
         )
       } else if (
         // Equal public rows do not republish.
         !skipUnchangedReplace ||
+        clearedMetadataKeys.length > 0 ||
         !this.matchesCollectionSnapshot(mergedRows, collectionMetadata)
       ) {
         const rows = Array.from(mergedRows, ([key, row]) => ({
@@ -6013,8 +6540,15 @@ class PersistedCollectionRuntime<
           rows,
           collectionMetadata,
           replayDemand,
+          clearedMetadataKeys,
         )
-        await whenSyncAccepted(applied)
+        await this.acceptPeerNoticeReceipt(applied)
+      }
+      if (lifecycleGeneration === this.lifecycleGeneration) {
+        // The SQLite read establishes publication through this row version.
+        // The coordinator term and sequence still come from the journal reply
+        // and subsequent notices.
+        this.advancePublicRowVersion(durableSnapshot.latestRowVersion)
       }
     } finally {
       if (
@@ -6638,6 +7172,15 @@ function createWrappedSyncConfig<
         void rejected.catch(() => undefined)
         return rejected
       }
+      const captureSeedBases = (transaction: OpenSyncTransaction<T, TKey>) => {
+        if (!transaction.seedBases) return
+        for (const key of transaction.operationKeys)
+          if (runtime.holdsHydrationSeed(key))
+            transaction.seedBases.set(
+              key,
+              params.collection._state.getAcceptedSyncedRow(key),
+            )
+      }
       const applyTransactionToCollection = (
         transaction: OpenSyncTransaction<T, TKey>,
         signal?: AbortSignal,
@@ -6651,14 +7194,7 @@ function createWrappedSyncConfig<
           params.begin(transaction.beginOptions)
           if (transaction.truncateOptions)
             params.truncate(transaction.truncateOptions)
-          if (transaction.seedBases) {
-            for (const key of transaction.operationKeys)
-              if (runtime.holdsHydrationSeed(key))
-                transaction.seedBases.set(
-                  key,
-                  params.collection._state.getAcceptedSyncedRow(key),
-                )
-          }
+          captureSeedBases(transaction)
           transaction.operations.forEach((operation) => {
             if (operation.type === `delete`) {
               params.write({ type: `delete`, key: operation.key })
@@ -6825,6 +7361,12 @@ function createWrappedSyncConfig<
             openTransaction.expectedResumeGenerationOwner =
               runtime.getResumeGenerationOwner()
           },
+          ...(runtime.supportsSourceProgressAdmission()
+            ? {
+                readSourceProgress: (key: string, restore?: boolean) =>
+                  runtime.readSourceProgress(key, restore),
+              }
+            : {}),
           ...(runtime.supportsSourceProgress()
             ? {
                 expectSourceProgress: (
@@ -6841,6 +7383,12 @@ function createWrappedSyncConfig<
                 },
                 getSourceProgressCompatible: () =>
                   runtime.getSourceProgressCompatible(),
+                hasAppliedSourcePrefix: (
+                  prefix: SyncPersistenceSourcePrefix<TKey>,
+                ) =>
+                  startupState.cleanedUp
+                    ? Promise.resolve(false)
+                    : runtime.hasAppliedSourcePrefix(prefix),
               }
             : {}),
         },
@@ -7234,8 +7782,12 @@ function createWrappedSyncConfig<
                 }
               }
             },
-            applyToCollection: () =>
-              applyTransactionToCollection(openTransaction, signal),
+            captureSeedBases: () => captureSeedBases(openTransaction),
+            applyToCollection: (durablyAccepted = false) =>
+              applyTransactionToCollection(
+                openTransaction,
+                durablyAccepted ? undefined : signal,
+              ),
             shouldFailStopOnAbort: () => openTransaction.hasDependentSuccessor,
           }
           openTransaction.signal = signal
@@ -7378,6 +7930,18 @@ function createWrappedSyncConfig<
                   if (active())
                     metadata.persistence.resumeSnapshot.expectCurrentCommit()
                 },
+                ...(metadata.persistence.resumeSnapshot.readSourceProgress
+                  ? {
+                      readSourceProgress: (key: string, restore?: boolean) =>
+                        active()
+                          ? metadata.persistence.resumeSnapshot
+                              .readSourceProgress!(key, restore)
+                          : Promise.resolve({
+                              token: undefined,
+                              compatible: false,
+                            }),
+                    }
+                  : {}),
                 ...(metadata.persistence.resumeSnapshot.expectSourceProgress
                   ? {
                       expectSourceProgress: (
@@ -7392,6 +7956,14 @@ function createWrappedSyncConfig<
                         active()
                           ? metadata.persistence.resumeSnapshot.getSourceProgressCompatible?.()
                           : undefined,
+                      hasAppliedSourcePrefix: (
+                        prefix: SyncPersistenceSourcePrefix<TKey>,
+                      ) =>
+                        (active()
+                          ? metadata.persistence.resumeSnapshot.hasAppliedSourcePrefix?.(
+                              prefix,
+                            )
+                          : undefined) ?? Promise.resolve(false),
                     }
                   : {}),
               },

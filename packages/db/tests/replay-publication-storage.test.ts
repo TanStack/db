@@ -210,7 +210,7 @@ describe(`Replay publication storage`, () => {
     ])
   })
 
-  it(`direct: one replacement batch, healthy peers, late demand joins the barrier`, async () => {
+  it(`publishes raw replay transactions while the query peer retains its complete result`, async () => {
     return withReplayResources(async (resources) => {
       const s = makeSource(`probe-direct`)
       resources.sources.push(() => s.source.cleanup())
@@ -255,8 +255,14 @@ describe(`Replay publication storage`, () => {
       expect(completion).toBeInstanceOf(Promise)
       await flushPromises()
       expect(sub.status).toBe(`loadingSubset`)
-      // No flash of missing content for the direct subscriber.
-      expect(batches).toEqual([])
+      expect(batches[0]).toEqual([
+        [`delete`, 1, 1],
+        [`delete`, 2, 1],
+      ])
+      expect(batches.slice(1).flat().sort()).toEqual([
+        [`insert`, 1, 2],
+        [`insert`, 2, 2],
+      ])
       // The query peer keeps its last complete result behind its own barrier.
       expect(peerLive.get(2)?.version).toBe(1)
       // The demand-free peer saw the truncate deletes and the reloads.
@@ -269,24 +275,19 @@ describe(`Replay publication storage`, () => {
         ].sort(),
       )
 
-      // Reentrant acquisition while the replay is open joins the barrier.
+      // A request made during replay still has its own applied transaction.
       sub.requestSnapshot({ where: eq(idRef(), 3), optimizedOnly: false })
-      expect(batches).toEqual([])
+      expect(batches.at(-1)).toEqual([[`insert`, 3, 2]])
+      const beforeCompletion = [...batches]
       const retention = replayStates(s.source)
-      expect(retention).toContainEqual({ delegated: false, privateRows: 3 })
-      expect(retention.filter((r) => r.delegated)).toHaveLength(1)
+      expect(retention).toContainEqual({ delegated: false, privateRows: null })
       expectDelegatedStorageAbsent(retention)
 
       hold.resolve()
       await flushPromises()
       await completion
       expect(sub.status).toBe(`ready`)
-      expect(batches).toHaveLength(1)
-      expect(batches[0]!.sort()).toEqual([
-        [`insert`, 3, 2],
-        [`update`, 1, 2],
-        [`update`, 2, 2],
-      ])
+      expect(batches).toEqual(beforeCompletion)
       expect(peerLive.get(2)?.version).toBe(2)
       expect(replayStates(s.source)).toEqual([])
 
@@ -298,7 +299,7 @@ describe(`Replay publication storage`, () => {
     })
   })
 
-  it(`direct: releasing the last demand during replay retires it and publishes its rows; re-acquisition reconciles`, async () => {
+  it(`retires the last demand without republishing its applied rows and allows reacquisition`, async () => {
     return withReplayResources(async (resources) => {
       const s = makeSource(`probe-release`)
       resources.sources.push(() => s.source.cleanup())
@@ -329,18 +330,17 @@ describe(`Replay publication storage`, () => {
       await flushPromises()
       expect(sub.status).toBe(`loadingSubset`)
       expect(s.source.get(1)?.version).toBe(2)
-      expect(visible.get(1)).toBe(1)
+      expect(visible.get(1)).toBe(2)
+      expect(batches.at(-1)).toEqual([[`insert`, 1, 2]])
+      const beforeRelease = [...batches]
 
       sub.releaseSnapshot(where)
       const [outcome] = await settled
-      // The retired replay published its rows, so its replacement resolves.
       expect(outcome.status).toBe(`fulfilled`)
       expect(sub.status).toBe(`ready`)
       expect(sub.hasPendingTruncateReplacement).toBe(false)
-      // Nothing can complete the retired replay, and its attempt did not
-      // fail, so it publishes the row the source replaced during it.
       expect(visible.get(1)).toBe(2)
-      expect(batches.at(-1)).toEqual([[`update`, 1, 2]])
+      expect(batches).toEqual(beforeRelease)
       expect(replayStates(s.source)).toEqual([])
 
       // Late settlement of the released transport changes nothing.
@@ -348,6 +348,7 @@ describe(`Replay publication storage`, () => {
       await flushPromises()
       expect(visible.get(1)).toBe(2)
       expect(sub.status).toBe(`ready`)
+      expect(batches).toEqual(beforeRelease)
 
       // Re-acquiring reconciles the row against the source.
       s.setHold(undefined)

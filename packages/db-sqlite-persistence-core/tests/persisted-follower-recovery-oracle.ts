@@ -1,9 +1,8 @@
 /**
- * The follower generation-notice, remote-demand, and rotated-reacquisition
- * drivers and models of persisted-oracle.test.ts, with their histories. Owns
- * nothing and registers no tests: the oracle runs the histories that
- * production satisfies, and persisted-known-defects.test.ts runs the known
- * limit #2139 witnesses through the same drivers.
+ * The follower generation-notice and remote-demand drivers and models of
+ * persisted-oracle.test.ts. This module registers no tests. The notice and remote-demand histories run through these shared
+ * drivers; the retained-demand model and its receiving drivers live alongside
+ * them.
  */
 import { expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
@@ -18,6 +17,7 @@ import { oracleAssertion } from '../../db/tests/oracle-assertion-adapter'
 import {
   atPersistedOracleCheckpoint,
   cleanupPersistedOracle,
+  createCoordinatorHarness,
   createDeferred,
   createFollowerTab,
   expectExactSnapshot,
@@ -27,14 +27,24 @@ import {
   within,
 } from './persisted-support'
 import { expectedScopedSnapshot } from './persisted-durability-model-oracle'
+import {
+  expectedReacquisition,
+  expectedRetainedFollowerCaller,
+  followerCallerViolations,
+  followerReacquisitionViolations,
+} from './follower-rotation-oracle'
+import type {
+  FollowerCallerObservation,
+  ReacquisitionObservation,
+  RotatedReacquisitionHistory,
+} from './follower-rotation-oracle'
 import type {
   PersistedCollectionCoordinator,
-  PersistedStorageTarget,
   PersistenceAdapter,
   ProtocolEnvelope,
   TxCommitted,
 } from '../src'
-import type { LoadSubsetOptions, SyncConfig } from '@tanstack/db'
+import type { LoadSubsetOptions } from '@tanstack/db'
 import type {
   FollowerRemoteDemandHistory,
   FollowerRow,
@@ -80,8 +90,6 @@ import type {
  * ensure log at quiescence. The coordinator is a controlled double of an
  * elected owner; it does not prove the browser transport.
  *
- * Known limit (#2139): production does not end a rotated follower's scoped
- * recovery, so this production path's cells are fixed histories that fail until it does.
  */
 export type FollowerGenerationNoticeHistory = {
   ownerCommit: `before-rotation` | `after-rotation`
@@ -97,13 +105,16 @@ export type FollowerGenerationNoticeHistory = {
   // reload. Each must publish the same rows once recovery ends.
   noticeShape?: `plain` | `gap` | `reconciliation`
 }
-export const assertFollowerGenerationNoticeHistory = async ({
-  ownerCommit,
-  later,
-  ownerRead,
-  readFailsAsRotationStarts = false,
-  noticeShape = `plain`,
-}: FollowerGenerationNoticeHistory): Promise<void> => {
+export const assertFollowerGenerationNoticeHistory = async (
+  {
+    ownerCommit,
+    later,
+    ownerRead,
+    readFailsAsRotationStarts = false,
+    noticeShape = `plain`,
+  }: FollowerGenerationNoticeHistory,
+  reached?: () => void,
+): Promise<void> => {
   const readFailure = new Error(`owner update read failed`)
   let failNextRead = false
   let holdNextRead:
@@ -346,6 +357,7 @@ export const assertFollowerGenerationNoticeHistory = async ({
       ),
       `reacquisition reached the owner`,
     )
+    reached?.()
     await settled(`reacquisition notices processed`)
     // Answering the owner's notice with another refetch would make the
     // owner commit again, and the follower would refetch forever.
@@ -441,8 +453,31 @@ export const expectedFollowerRemoteDemand = (
   }
 }
 
+// Both the remote-demand and reserved-notice production drivers judge the
+// same public settlement cuts with this comparison and the model above.
+type FollowerAppliedSettlementProjection = {
+  settled?: boolean
+  outcome?: string
+  rows: Array<string> | undefined
+  status?: string
+  releases?: number
+}
+export function assertFollowerAppliedSettlement(
+  checkpoint: string,
+  actual: FollowerAppliedSettlementProjection,
+  expected:
+    | FollowerAppliedSettlementProjection
+    | ReadonlyArray<FollowerAppliedSettlementProjection>,
+): void {
+  oracleAssertion(checkpoint, () => {
+    if (Array.isArray(expected)) expect(expected).toContainEqual(actual)
+    else expect(actual).toEqual(expected)
+  })
+}
+
 export const assertFollowerRemoteDemandHistory = async (
   history: FollowerRemoteDemandHistory,
+  reachedRotatedEnsure?: () => void,
 ) => {
   const expected = expectedFollowerRemoteDemand(history)
   const errors = vi.spyOn(console, `error`).mockImplementation(() => {})
@@ -454,6 +489,7 @@ export const assertFollowerRemoteDemandHistory = async (
     )
   const query = groupQuery(`a`)
   const other = groupQuery(`b`)
+  let rotatedEnsureReached = false
   try {
     // The consumer's observation: its outcome, and the demanded rows it
     // sees when it settles.
@@ -500,15 +536,57 @@ export const assertFollowerRemoteDemandHistory = async (
       await new Promise((resolve) => setTimeout(resolve, 0))
       tab.releaseOtherHydration()
     }
+    if (history.renewal === `rotates-after-flush`) {
+      await atPersistedOracleCheckpoint(
+        tab.flushScopeHeld,
+        `the old owner's durable apply scope is held after its live-claim read`,
+      )
+      // The reply has returned while the real adapter scope holds the apply
+      // turn. Expire only after that task boundary: entry admission saw a live
+      // claim, and the next owner has supplied no result for the new one.
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      tab.expireAndReleaseFlush()
+      await flushAsyncWork()
+      oracleAssertion(
+        `expiry after the flush cannot settle the old result`,
+        () =>
+          expect({
+            settled: seen.outcome !== `pending`,
+            rows: seen.rows,
+          }).toEqual(expected.whileApplyHeld),
+      )
+    }
+    if (
+      history.renewal === `rotates-at-reply` ||
+      history.renewal === `rotates-after-flush`
+    ) {
+      await atPersistedOracleCheckpoint(
+        tab.rotatedEnsureStarted,
+        `claim rotates inside follower reply wait`,
+      )
+      rotatedEnsureReached = true
+      await flushAsyncWork()
+      oracleAssertion(`fresh owner acquisition held during reply wait`, () =>
+        expect({
+          settled: seen.outcome !== `pending`,
+          rows: seen.rows,
+        }).toEqual(expected.whileApplyHeld),
+      )
+      tab.releaseRotatedEnsure()
+    }
     const applyStarted = await within(tab.applyReadStarted)
     await new Promise((resolve) => setTimeout(resolve, 0))
     // Checkpoint: the owner has replied, but its row has not applied here.
-    oracleAssertion('existing comparison at 4037', () =>
-      expect({
-        applyStarted,
+    oracleAssertion(`the owner's establishing read started`, () =>
+      expect(applyStarted).toBe(true),
+    )
+    assertFollowerAppliedSettlement(
+      'existing comparison at 4037',
+      {
         settled: seen.outcome !== `pending`,
         rows: seen.rows,
-      }).toEqual({ applyStarted: true, ...expected.whileApplyHeld }),
+      },
+      expected.whileApplyHeld,
     )
 
     tab.releaseApply()
@@ -516,8 +594,9 @@ export const assertFollowerRemoteDemandHistory = async (
     await new Promise((resolve) => setTimeout(resolve, 0))
     // Checkpoint: the apply settled.
     const releasesAtSettle = tab.releases()
-    oracleAssertion('existing comparison at 4048', () =>
-      expect({
+    assertFollowerAppliedSettlement(
+      'existing comparison at 4048',
+      {
         outcome: seen.outcome,
         rows: seen.rows,
         ...(`releases` in expected.settled
@@ -534,7 +613,8 @@ export const assertFollowerRemoteDemandHistory = async (
                   ? `${query.status}/${tab.source.status}`
                   : tab.source.status
                 : tab.source.status,
-      }).toEqual({
+      },
+      {
         outcome: expected.settled.outcome,
         rows: expected.settled.rows,
         ...(`releases` in expected.settled
@@ -545,9 +625,14 @@ export const assertFollowerRemoteDemandHistory = async (
           history.consumer === `live-query`
             ? `crashed/crashed`
             : expected.settled.status,
-      }),
+      },
     )
+    if (rotatedEnsureReached) reachedRotatedEnsure?.()
   } finally {
+    tab.releaseFlushScope()
+    tab.releaseRotatedEnsure()
+    tab.releaseApply()
+    tab.releaseOtherHydration()
     await query.cleanup()
     await other.cleanup()
     await tab.source.cleanup()
@@ -566,457 +651,326 @@ export const followerRemoteDemandHistories: Array<FollowerRemoteDemandHistory> =
       })),
     ),
   )
-// Scoped recovery means durable rows cannot replace source rows. Owner
-// evidence is an exception only in a rotated generation, which holds
-// nothing but the owner's writes. Without a managed generation the old
-// durable cache stays in place, so the model predicts that an owner notice
-// during that recovery republishes none of the untrusted durable rows.
+
 /**
- * After a cache rotation, a follower reacquires every active demand into
- * the new generation through the owner. The owner commits each demand's
- * rows into that generation and broadcasts them before it replies, so the
- * follower holds those notices. Scoped recovery may end only once every
- * reacquisition has succeeded: before that, the new generation is still
- * incomplete and its durable rows have no authority. Starting scoped
- * recovery withdraws the old generation's rows.
- *
- * The independent model knows each demand's row version per generation:
- * the owner wrote version 1 into the old generation and writes version 2
- * into the new one when it reacquires the demand. Until every
- * reacquisition has settled, neither demand shows a row. If all succeed,
- * both show the new generation's rows, including an owner update that
- * arrived while the reacquisitions were settling. If any fails, the
- * follower stays in scoped recovery, shows no row from the incomplete
- * generation, and the source reports the failure as soon as that
- * reacquisition settles. A reacquisition is a remote request, so the
- * failure is the ready source's failure reason (`reportError()`: the source
- * keeps syncing), never a crash; a crash is only for local storage or an
- * internal invariant (glossary "crash"; maintainer decision for PR #2168).
- *
- * A demand that the caller releases or aborts while it reacquires no longer
- * needs the new generation's rows: its aborted ensure is neither a failure
- * nor a reported error, and the other demands decide the outcome. Releasing
- * it twice changes nothing. A load that fails on its own still counts as a
- * failure even though the failed load gives up its demand.
- *
- * A new demand loaded while the reacquisitions are in flight settles only
- * once they all have: with the rows of the new generation if recovery
- * ended, or rejected if it did not. Its own ensure answering early does not
- * make its held rows visible.
- *
- * Only a recovery that rotated can end this way. A recovery that keeps the
- * old generation, or one in which this node is the leader, leaves scoped
- * recovery in place, and a newer rotation supersedes an older one's
- * reacquisition.
- *
- * Known limit (#2139): production does not yet end scoped recovery after a
- * rotation, so the histories in which recovery should end, or in which a
- * new demand waits for it, are fixed histories that fail.
- *
- * Limits. A failed reacquisition is not retried; the follower stays in
- * scoped recovery until a later recovery rotates again.
- *
- * The grammar crosses the order in which two demands' reacquisitions
- * settle, whether the owner updates demand a's row (version 3) between
- * the first and last settlement, which reacquisitions fail or are released,
- * and whether a new demand loads during reacquisition. Separate cells start
- * rotation from two reads that find the claim lost, supersede reacquisition
- * by a rotation as leader, and recover without rotating. The driver
- * observes the rows, the new load's outcome, and the source status after
- * every settlement, plus the ensure count, which a refetch loop would
- * exceed.
+ * A renewal error is not evidence that the claim was lost. The current load
+ * returns that error, keeps the owner's acquisition, and leaves its already
+ * applied rows available. A successful renewal settles with the same rows.
+ * Authority: the LoadSubsetFn failure contract and the cache-claim contract in
+ * persisted-cache-claims.test.ts, "keeps a follower's demand when a renewal
+ * fails transiently at its reply". This projection observes a direct caller;
+ * it does not constrain a retry timer or count private turns.
  */
-export type RotatedReacquisitionHistory = {
-  order: [`a`, `b`] | [`b`, `a`]
-  noticeBetween: boolean
-  // Which reacquisitions fail. `released` means demand b is released
-  // while it reacquires, so its ensure aborts; that is not a failure.
-  fails: `none` | `a` | `b` | `both` | `released`
-  // A new demand, c, loads while the reacquisitions are in flight.
-  newDemand?: boolean
-  // While reacquisition is in flight, the node is elected leader and a
-  // second rotation supersedes the first; it then follows again, and a new
-  // demand c loads. With nothing reacquiring, the node stays in scoped
-  // recovery: held notices must still be handled, not queued forever.
-  supersededAsLeader?: boolean
-  // How rotation starts: the source asks for scoped recovery after both
-  // demands loaded, or both demands' first reads are in flight when the
-  // cache claim is found lost.
-  trigger?: `source` | `claim-lost-during-reads`
+export type FollowerReplyRenewalHistory = {
+  renewal: `fails-at-reply` | `renews-at-reply`
+  group: `a` | `b`
 }
-export type VersionedRow = { id: string; group: string; v: number }
-export type ReacquisitionObservation = {
-  rows: Record<`a` | `b` | `c`, number | undefined>
-  // The new demand's load, when the history has one.
-  newLoad?: `pending` | `fulfilled` | `rejected`
-  // `retrying`: ready, with a failure reason.
-  status: `crashed` | `retrying` | `healthy`
-}
-export const expectedReacquisition = (
-  history: RotatedReacquisitionHistory,
-  settled: number,
-): ReacquisitionObservation => {
-  const fails = (group: `a` | `b`) =>
-    history.fails === group || history.fails === `both`
-  const allSettled = settled === 2
-  const ended = allSettled && !fails(`a`) && !fails(`b`)
-  // A failed reacquisition is reported when it settles, and the next
-  // remote request that succeeds clears it (maintainer decision: a coarse
-  // clear). A released demand's aborted ensure is neither.
-  let failed = false
-  for (const group of history.order.slice(0, settled))
-    if (fails(group)) failed = true
-    else if (!(group === `b` && history.fails === `released`)) failed = false
-  return {
-    rows: ended
-      ? {
-          a: history.noticeBetween ? 3 : 2,
-          // A released demand's held notice still applies once recovery
-          // ends; the new generation's rows are trusted then.
-          b: 2,
-          c: history.newDemand ? 2 : undefined,
-        }
-      : { a: undefined, b: undefined, c: undefined },
-    ...(history.newDemand
-      ? {
-          newLoad: !allSettled
-            ? (`pending` as const)
-            : ended
-              ? (`fulfilled` as const)
-              : (`rejected` as const),
-        }
-      : {}),
-    status: failed ? `retrying` : `healthy`,
+
+export const expectedFollowerReplyRenewal = (
+  history: FollowerReplyRenewalHistory,
+  renewalFailure: Error,
+) => ({
+  outcome: history.renewal === `fails-at-reply` ? `rejected` : `fulfilled`,
+  error: history.renewal === `fails-at-reply` ? renewalFailure : undefined,
+  rows: [`remote`],
+  releases: 0,
+  crashed: false,
+})
+
+export const assertFollowerReplyRenewal = async (
+  history: FollowerReplyRenewalHistory,
+  reached?: () => void,
+) => {
+  const tab = createFollowerTab({
+    placement: `direct`,
+    apply: `ok`,
+    consumer: `load`,
+    demandGroup: history.group,
+    renewal: history.renewal,
+  })
+  const errors = vi.spyOn(console, `error`).mockImplementation(() => {})
+  const warnings = vi.spyOn(console, `warn`).mockImplementation(() => {})
+  let primaryFailure = false
+  try {
+    tab.releaseApply()
+    const outcome = await Promise.resolve(
+      tab.source._sync.loadSubset({
+        where: new IR.Func(`eq`, [
+          new IR.PropRef([`group`]),
+          new IR.Value(history.group),
+        ]),
+      }),
+    ).then(
+      () => ({ outcome: `fulfilled`, error: undefined }),
+      (error: unknown) => ({ outcome: `rejected`, error }),
+    )
+    oracleAssertion(`the reply renewal determines the current caller`, () =>
+      expect({
+        ...outcome,
+        rows: Array.from(tab.source.values()).map((row) => row.id),
+        releases: tab.releases(),
+        crashed: tab.source.status === `crashed`,
+      }).toEqual(expectedFollowerReplyRenewal(history, tab.renewalFailure)),
+    )
+    reached?.()
+  } catch (error) {
+    primaryFailure = true
+    throw error
+  } finally {
+    await cleanupPersistedOracle(
+      [
+        () => tab.source.cleanup(),
+        () => errors.mockRestore(),
+        () => warnings.mockRestore(),
+      ],
+      primaryFailure,
+    )
   }
 }
 
-export const assertRotatedReacquisition = async (
-  history: RotatedReacquisitionHistory,
+export type FollowerFailedClaimExpiryHistory = {
+  failedGroup: `a` | `b`
+  currentResult: `resolve` | `reject`
+}
+
+/**
+ * A failed reacquisition belongs to its cache generation. Once its claim is
+ * lost, a later load follows the elected owner's current acquisition; that
+ * caller cannot receive the retired generation's error. The existing follower
+ * model supplies both caller settlement and the final rows/health judgment.
+ * Authority: #2139's retained-demand and generation rules, #2128's applied
+ * settlement, and the glossary's persisted cache claim. This controlled driver
+ * starts one failed recovery, then expires the claim at a distinct demand's
+ * ensure reply. Version 4 is the model's second-rotation owner version.
+ */
+export const assertFollowerFailedClaimExpiry = async (
+  history: FollowerFailedClaimExpiryHistory,
+  reached?: () => void,
 ) => {
-  const errors = vi.spyOn(console, `error`).mockImplementation(() => {})
-  const warnings = vi.spyOn(console, `warn`).mockImplementation(() => {})
-  const oldStorageId = `reacquire-old`
-  const newStorageId = `reacquire-new`
-  const durable = new Map<string, Map<string, VersionedRow>>([
-    [oldStorageId, new Map()],
-    [newStorageId, new Map()],
-  ])
-  let subscriber: ((message: ProtocolEnvelope<unknown>) => void) | undefined
-  const seqs = new Map<string, number>()
-  const ownerCommits = (storageId: string, row: VersionedRow) => {
-    const seq = (seqs.get(storageId) ?? 0) + 1
-    seqs.set(storageId, seq)
-    durable.get(storageId)!.set(row.id, row)
-    const payload: TxCommitted = {
-      type: `tx:committed`,
-      term: 1,
-      seq,
-      txId: `owner-${storageId}-${seq}`,
-      latestRowVersion: seq,
-      requiresFullReload: false,
-      changedRows: [{ key: row.id, value: row }],
-      deletedKeys: [],
-    }
-    subscriber?.({
-      v: 1,
-      dbName: `test-db`,
-      collectionId: storageId,
-      senderId: `owner`,
-      ts: Date.now(),
-      payload,
-    })
-  }
-  type Reply = {
-    resolve: () => void
-    reject: (error: unknown) => void
-  }
-  const replies = new Map<string, Reply>()
-  let ensures = 0
-  let cEnsures = 0
-  const groupOf = (options: LoadSubsetOptions) => {
-    const where = options.where as IR.Func | undefined
-    const value = where?.args[1] as IR.Value | undefined
-    return value?.value as `a` | `b` | `c` | undefined
-  }
-  const duringReads = history.trigger === `claim-lost-during-reads`
-  const firstReads = createDeferred()
-  let reads = 0
+  type Row = { id: string; group: `a` | `b`; v: number }
+  const otherGroup = history.failedGroup === `a` ? `b` : `a`
+  const oldError = new Error(`retained acquisition in the retired cache failed`)
+  const currentError = new Error(`current elected owner failed`)
+  const currentReplies = new Map<
+    `a` | `b`,
+    { resolve: () => void; reject: (error: unknown) => void }
+  >()
+  const currentEnsuresStarted = createDeferred()
+  let now = 1_000_000
+  let generation = 0
   let claimLost = false
-  const adapter = {
-    loadSubset: async (
-      target: PersistedStorageTarget,
-    ): Promise<Array<{ key: string; value: VersionedRow }>> => {
-      if (duringReads && ++reads <= 2) {
-        await firstReads.promise
-        claimLost = true
-      }
-      return Array.from(
-        durable.get(recordedStorageId(target))!.values(),
-        (value) => ({ key: value.id, value: { ...value } }),
-      )
-    },
+  let sequence = 0
+  const storageId = () => `failed-claim-cache-${generation}`
+  const durable = new Map<string, Row>()
+  const coordinator = createCoordinatorHarness()
+  coordinator.isLeader = () => false
+  const groupOf = (options: LoadSubsetOptions): `a` | `b` => {
+    const value = (options.where as IR.Func).args[1] as IR.Value
+    return value.value as `a` | `b`
+  }
+  const adapter: PersistenceAdapter = {
+    getCacheGenerationNow: () => now,
     claimCacheGeneration: async () => ({
-      storageCollectionId: oldStorageId,
-      claimId: `reacquire-claim`,
-      expiresAtMs: Date.now() + 60_000,
+      storageCollectionId: storageId(),
+      claimId: `failed-claim-${generation}`,
+      expiresAtMs: now + 10_000,
     }),
     renewCacheGenerationClaim: async () =>
-      claimLost ? undefined : Date.now() + 60_000,
+      claimLost ? undefined : now + 10_000,
     rotateCacheGeneration: async () => {
+      generation++
+      sequence = 0
       claimLost = false
+      durable.clear()
       return {
-        storageCollectionId: newStorageId,
-        claimId: `reacquire-claim-2`,
-        expiresAtMs: Date.now() + 60_000,
+        storageCollectionId: storageId(),
+        claimId: `failed-claim-${generation}`,
+        expiresAtMs: now + 10_000,
       }
     },
     releaseCacheGenerationClaim: async () => {},
-    loadResumeSnapshot: () =>
-      Promise.resolve({
-        rows: [],
-        keySet: { status: `consistent` },
-        collectionMetadata: [],
-        latestTerm: 0,
-        latestSeq: 0,
-        latestRowVersion: 0,
-        resetEpoch: 0,
-      }),
+    loadSubset: async (_target, options) =>
+      [...durable.values()]
+        .filter((row) => row.group === groupOf(options))
+        .map((value) => ({ key: value.id, value: { ...value } })),
+    loadResumeSnapshot: async () => ({
+      rows: [],
+      keySet: { status: `consistent` },
+      collectionMetadata: [],
+      latestTerm: 0,
+      latestSeq: 0,
+      latestRowVersion: 0,
+      resetEpoch: 0,
+    }),
     applyCommittedTx: async () => {},
     ensureIndex: async () => {},
-  } as unknown as PersistenceAdapter
-  let leader = false
-  const coordinator = {
-    getNodeId: () => `follower`,
-    subscribe: (
-      _collectionId: string,
-      onMessage: (message: ProtocolEnvelope<unknown>) => void,
-    ) => {
-      subscriber = onMessage
-      return () => {
-        subscriber = undefined
-      }
-    },
-    publish: () => {},
-    isLeader: () => leader,
-    ensureLeadership: async () => {},
-    requestEnsurePersistedIndex: async () => {},
-    // The owner commits the demand's row into the requesting generation
-    // and broadcasts it before it replies. In the new generation the
-    // driver releases the reply; a later refetch finds nothing new.
-    requestEnsureRemoteSubset: (
-      storageId: string,
-      options: LoadSubsetOptions,
-    ) => {
-      ensures++
-      const group = groupOf(options)
-      if (!group) return Promise.resolve()
-      if (storageId === oldStorageId) {
-        ownerCommits(oldStorageId, { id: `${group}-row`, group, v: 1 })
-        return Promise.resolve()
-      }
-      if (group === `c`) cEnsures++
-      if (replies.has(group) || (group === `c` && cEnsures > 1))
-        return Promise.resolve()
-      ownerCommits(newStorageId, { id: `${group}-row`, group, v: 2 })
-      // The new demand's ensure answers at once; the follower must still
-      // hold its rows until reacquisition ends.
-      if (group === `c`) return Promise.resolve()
-      return new Promise<void>((resolve, reject) => {
-        replies.set(group, { resolve, reject })
-      })
-    },
-    requestReleaseRemoteSubset: async () => {},
-    registerRemoteSubsetOwner: () => () => {},
-    requestApplyCommittedTx: (_collectionId: string, tx: TxCommitted) =>
-      Promise.resolve({
-        type: `rpc:applyCommittedTx:res`,
-        rpcId: tx.txId,
-        ok: true,
-        term: tx.term,
-        seq: tx.seq,
-        latestRowVersion: tx.seq,
-      }),
-    pullSince: (storageId: string) =>
-      Promise.resolve({
-        type: `rpc:pullSince:res`,
-        rpcId: `reacquire-pull`,
-        ok: true,
-        latestTerm: 1,
-        latestSeq: seqs.get(storageId) ?? 0,
-        latestRowVersion: seqs.get(storageId) ?? 0,
-        requiresFullReload: true,
-        changedKeys: [],
+  }
+  coordinator.requestEnsureRemoteSubset = async (_storageId, options) => {
+    const group = groupOf(options)
+    if (generation === 2 && currentReplies.has(group)) return
+    if (generation === 1) {
+      if (group === history.failedGroup) throw oldError
+      // The prior failure remains retained when a different demand obtains
+      // an empty successful reply. Only the new generation can judge it.
+      now += 20_000
+      claimLost = true
+      return
+    }
+    const value: Row = {
+      id: `${group}-row`,
+      group,
+      v: generation === 0 ? 1 : 4,
+    }
+    durable.set(value.id, value)
+    sequence++
+    coordinator.emit(
+      {
+        type: `tx:committed`,
+        term: 1,
+        seq: sequence,
+        txId: `failed-claim-owner-${generation}-${sequence}`,
+        latestRowVersion: sequence,
+        requiresFullReload: false,
+        changedRows: [{ key: value.id, value }],
         deletedKeys: [],
-      }),
-  } as unknown as PersistedCollectionCoordinator
-  let sourceParams: SyncConfig<VersionedRow, string>[`sync`] extends (
-    params: infer P,
-  ) => unknown
-    ? P
-    : never
+      },
+      `elected-owner`,
+      storageId(),
+    )
+    if (generation === 2) {
+      await new Promise<void>((resolve, reject) => {
+        currentReplies.set(group, { resolve, reject })
+        if (currentReplies.size === 2) currentEnsuresStarted.resolve()
+      })
+    }
+  }
+  let recover: (() => Promise<void>) | undefined
   const source = createCollection(
-    persistedCollectionOptions<VersionedRow, string>({
-      id: `follower-reacquire-${Math.random().toString(36).slice(2)}`,
+    persistedCollectionOptions<Row, string>({
+      id: `failed-claim-expiry-${Math.random().toString(36).slice(2)}`,
       getKey: (row) => row.id,
-      persistence: { adapter, coordinator },
       syncMode: `on-demand`,
+      persistence: { adapter, coordinator },
       sync: {
         sync: (params) => {
-          sourceParams = params
-          // A ready source: only a ready Collection can carry the failed
-          // reacquisition as its failure reason.
+          recover = params.metadata?.persistence?.startScopedRecovery
           params.markReady()
           return {
-            loadSubset: () => Promise.resolve(),
+            loadSubset: async () => {},
             restartAfterScopedRecovery: () => {},
           }
         },
       },
     }),
   )
-  source.startSyncImmediate()
-  let newLoad: `pending` | `fulfilled` | `rejected` = `pending`
+  const demand = (group: `a` | `b`): LoadSubsetOptions => ({
+    where: new IR.Func(`eq`, [new IR.PropRef([`group`]), new IR.Value(group)]),
+  })
   const observe = (): ReacquisitionObservation => ({
     rows: {
       a: source.get(`a-row`)?.v,
       b: source.get(`b-row`)?.v,
-      c: source.get(`c-row`)?.v,
+      c: undefined,
     },
-    ...(history.newDemand ? { newLoad } : {}),
     status:
       source.status === `crashed`
         ? `crashed`
-        : source.health.failureReason
-          ? `retrying`
-          : `healthy`,
+        : source.health.error
+          ? `stopped`
+          : source.health.failureReason
+            ? `retrying`
+            : `healthy`,
   })
-  const turn = () => new Promise((resolve) => setTimeout(resolve, 0))
-  const settle = async () => {
-    for (let i = 0; i < 8; i++) await turn()
+  const modelHistory: RotatedReacquisitionHistory = {
+    order: [history.failedGroup, otherGroup] as [`a`, `b`] | [`b`, `a`],
+    noticeBetween: false,
+    fails: history.currentResult === `reject` ? otherGroup : (`none` as const),
+    supersededResult: `resolve` as const,
   }
-  const demand = (group: `a` | `b` | `c`): LoadSubsetOptions => ({
-    where: new IR.Func(`eq`, [new IR.PropRef([`group`]), new IR.Value(group)]),
-  })
-  const demands = { a: demand(`a`), b: demand(`b`), c: demand(`c`) }
-  const load = (group: `a` | `b` | `c`) =>
-    source._sync.loadSubset(demands[group])
+  let caller: FollowerCallerObservation = { outcome: `pending` }
+  const errors = vi.spyOn(console, `error`).mockImplementation(() => {})
+  const warnings = vi.spyOn(console, `warn`).mockImplementation(() => {})
+  let primaryFailure = false
   try {
-    if (duringReads) {
-      // Both first reads are in flight when the claim is found lost.
-      void Promise.resolve(load(`a`)).catch(() => undefined)
-      void Promise.resolve(load(`b`)).catch(() => undefined)
-      await settle()
-      firstReads.resolve()
-    } else {
-      for (const group of [`a`, `b`] as const) await load(group)
-      await settle()
-      oracleAssertion('existing comparison at 4476', () =>
-        expect(observe().rows).toEqual({ a: 1, b: 1 }),
-      )
-      void sourceParams!.metadata!.persistence!.startScopedRecovery!()
-    }
-    await vi.waitFor(
-      () =>
-        oracleAssertion('existing comparison at 4479', () =>
-          expect(replies.size).toBe(2),
-        ),
-      { timeout: 2_000 },
+    source.startSyncImmediate()
+    await source._sync.loadSubset(demand(history.failedGroup))
+    if (!recover) throw new Error(`Missing persisted recovery control`)
+    await recover()
+    await flushAsyncWork()
+    oracleAssertion(`the first failed reacquisition is retained`, () =>
+      expect(
+        source.health.failureReason?.errors.map(({ cause }) => cause),
+      ).toContain(oldError),
     )
-    await settle()
-    if (history.newDemand) {
-      void Promise.resolve(load(`c`)).then(
-        () => (newLoad = `fulfilled`),
-        () => (newLoad = `rejected`),
-      )
-    }
-    if (history.fails === `released`) {
-      // Releasing the same demand twice must be idempotent.
-      source._sync.unloadSubset(demands.b)
-      source._sync.unloadSubset(demands.b)
-    }
-    await settle()
-    // Checkpoint: both reacquisitions are in flight.
-    oracleAssertion('existing comparison at 4494', () =>
-      expect(observe()).toEqual(expectedReacquisition(history, 0)),
-    )
-    if (history.supersededAsLeader) {
-      leader = true
-      await sourceParams!.metadata!.persistence!.startScopedRecovery!()
-      await settle()
-      leader = false
-      let outcome: `pending` | `fulfilled` | `rejected` = `pending`
-      void Promise.resolve(load(`c`)).then(
-        () => (outcome = `fulfilled`),
-        () => (outcome = `rejected`),
-      )
-      await settle()
-      // Checkpoint: the superseded reacquisition no longer holds notices.
-      // The node stays in scoped recovery with nothing reacquiring, so the
-      // owner's notice for c is handled by one refetch instead of waiting
-      // in the queue forever; the untrusted generation shows no row.
-      oracleAssertion('existing comparison at 4510', () =>
-        expect({ outcome, cEnsures, c: source.get(`c-row`)?.v }).toEqual({
+    const load = Promise.resolve(
+      source._sync.loadSubset(demand(otherGroup)),
+    ).then(
+      () => {
+        caller = {
           outcome: `fulfilled`,
-          cEnsures: 2,
-          c: undefined,
-        }),
-      )
-      for (const reply of replies.values()) reply.resolve()
-      return
-    }
-    for (const [index, group] of history.order.entries()) {
-      if (index === 1 && history.noticeBetween) {
-        ownerCommits(newStorageId, { id: `a-row`, group: `a`, v: 3 })
-        await settle()
-      }
-      if (history.fails === `released` && group === `b`) {
-        const aborted = new Error(`released`)
-        aborted.name = `AbortError`
-        replies.get(group)!.reject(aborted)
-      } else if (history.fails === group || history.fails === `both`)
-        replies.get(group)!.reject(new Error(`reacquire ${group} failed`))
-      else replies.get(group)!.resolve()
-      await settle()
-      // Checkpoint: after each settlement.
-      oracleAssertion('existing comparison at 4532', () =>
-        expect(observe()).toEqual(expectedReacquisition(history, index + 1)),
-      )
-    }
-    // Two acquisitions and two reacquisitions, a new demand's ensure, plus
-    // one refresh per held notice when recovery stays; a refetch loop
-    // exceeds the bound.
-    oracleAssertion('existing comparison at 4537', () =>
-      expect(ensures).toBeLessThanOrEqual(16),
+          visibleVersion: source.get(`${otherGroup}-row`)?.v,
+        }
+      },
+      (error: unknown) => {
+        caller = { outcome: `rejected`, error }
+      },
     )
+    await flushAsyncWork()
+    oracleAssertion(`expiry retires the prior reacquisition's error`, () =>
+      expect(
+        followerCallerViolations(
+          caller,
+          expectedRetainedFollowerCaller(
+            expectedReacquisition(modelHistory, 0),
+            otherGroup,
+          ),
+        ),
+      ).toEqual([]),
+    )
+    await atPersistedOracleCheckpoint(
+      currentEnsuresStarted.promise,
+      `both retained demands reach the current elected owner`,
+    )
+    currentReplies.get(history.failedGroup)!.resolve()
+    if (history.currentResult === `reject`)
+      currentReplies.get(otherGroup)!.reject(currentError)
+    else currentReplies.get(otherGroup)!.resolve()
+    await atPersistedOracleCheckpoint(load, `current load settles`)
+    await flushAsyncWork()
+    const expected = expectedReacquisition(modelHistory, 2)
+    oracleAssertion(
+      `only the current acquisition settles the new caller`,
+      () => {
+        expect(followerReacquisitionViolations(observe(), expected)).toEqual([])
+        expect(
+          followerCallerViolations(
+            caller,
+            expectedRetainedFollowerCaller(
+              expected,
+              otherGroup,
+              history.currentResult === `reject`
+                ? { error: currentError }
+                : undefined,
+            ),
+          ),
+        ).toEqual([])
+      },
+    )
+    reached?.()
+  } catch (error) {
+    primaryFailure = true
+    throw error
   } finally {
-    await source.cleanup()
-    errors.mockRestore()
-    warnings.mockRestore()
+    await cleanupPersistedOracle(
+      [
+        () => {
+          for (const reply of currentReplies.values()) reply.resolve()
+        },
+        () => source.cleanup(),
+        () => errors.mockRestore(),
+        () => warnings.mockRestore(),
+      ],
+      primaryFailure,
+    )
   }
 }
-
-export const rotatedReacquisitionHistories: Array<RotatedReacquisitionHistory> =
-  (
-    [
-      [`a`, `b`],
-      [`b`, `a`],
-    ] as const
-  ).flatMap((order) =>
-    [false, true].flatMap((noticeBetween) =>
-      ([`none`, `a`, `b`, `both`, `released`] as const).flatMap((fails) =>
-        [false, true].map((newDemand) => ({
-          order: [...order],
-          noticeBetween,
-          fails,
-          newDemand,
-        })),
-      ),
-    ),
-  )
-// Known limit: see #2139. Recovery never ends today, so the histories in
-// which it should end, or in which a new demand must wait for it, fail.
-export const reacquisitionLimit = ({
-  fails,
-  newDemand,
-}: RotatedReacquisitionHistory) =>
-  newDemand === true || fails === `none` || fails === `released`

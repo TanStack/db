@@ -16,12 +16,16 @@
  * notice and waits for SQL/message quiescence before the shared comparison.
  * Neither this driver nor the peer invents an expected metadata value.
  *
- * Limits: one process, one SQLite database, two Collections of one ID, no
- * transport loss or leadership turnover, and core holds only. This is a real
- * SQLite/coordinator receiving witness, not a Chromium OPFS or Electron claim.
+ * The gap histories withhold notices at the receiver subscription. A later
+ * real notice exposes the gap in durable transactions.
+ *
+ * Limits: one process, one SQLite database, two Collections of one ID, one
+ * or two dropped notices, no leadership turnover, and core holds only.
  */
 import { DatabaseSync } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
 import { DbClient, collectionOptions, whenSyncAccepted } from '@tanstack/db'
+import { createDeferred } from '../../db/src/deferred'
 import { BrowserCollectionCoordinator } from '../../browser-db-sqlite-persistence/src/browser-coordinator'
 import {
   absentMarker,
@@ -43,6 +47,7 @@ import type {
   RecoveryPhase,
 } from '../../db/tests/sync-metadata-recovery-oracle'
 import type { SyncConfig } from '@tanstack/db'
+import type { TxCommitted } from '../src/persisted'
 import type {
   ReceiptState,
   SessionGrammar,
@@ -50,6 +55,7 @@ import type {
 
 type Row = { id: number; v: unknown }
 type Actions = Parameters<SyncConfig<Row, number>[`sync`]>[0]
+const cachedBeforeStartVersion = 1
 let run = 0
 
 /**
@@ -59,6 +65,8 @@ let run = 0
  */
 export async function createSQLiteDriver(
   productionPath: SessionGrammar,
+  peerLeader?: 0 | 1,
+  pullSinceReloadThreshold?: number,
 ): Promise<RecoveryDriver> {
   const database = new DatabaseSync(`:memory:`)
   const { driver, drained, dispose } = createMetadataSQLiteDriver(database)
@@ -66,8 +74,8 @@ export async function createSQLiteDriver(
     value: {},
   })
   const adapters = [
-    new SQLiteCorePersistenceAdapter({ driver }),
-    new SQLiteCorePersistenceAdapter({ driver }),
+    new SQLiteCorePersistenceAdapter({ driver, pullSinceReloadThreshold }),
+    new SQLiteCorePersistenceAdapter({ driver, pullSinceReloadThreshold }),
   ]
   const id = `metadata-items`
   const seedClaim = productionPath.onDemand
@@ -81,7 +89,7 @@ export async function createSQLiteDriver(
     txId: `cached`,
     term: 1,
     seq: 1,
-    rowVersion: 1,
+    rowVersion: cachedBeforeStartVersion,
     cacheGenerationClaimId: seedClaim?.claimId,
     mutations: [{ type: `insert`, key: 1, value: cachedRow }],
     rowMetadataMutations: [{ type: `set`, key: 1, value: cachedMetadata }],
@@ -111,17 +119,61 @@ export async function createSQLiteDriver(
       await heldRecovery.gate
     }
   }
+  const replayResponses: Array<Array<string> | null> = []
+  const durableReplays: Array<Array<string> | null> = []
+  for (const adapter of adapters) {
+    const pull = adapter.pullSince.bind(adapter)
+    adapter.pullSince = async (...args) => {
+      const result = await pull(...args)
+      durableReplays.push(
+        result.requiresFullReload
+          ? null
+          : result.deltas.map(({ txId }) => txId),
+      )
+      return result
+    }
+  }
   const pullSince = coordinators[0]!.pullSince.bind(coordinators[0])
   coordinators[0]!.pullSince = async (...args) => {
     const response = await pullSince(...args)
-    if (response.ok && (response.requiresFullReload || !response.deltas)) {
-      recorder.delivered({
-        type: `unknown-storage-observation`,
-        fromRowVersion: args[1],
-        latestRowVersion: response.latestRowVersion,
-      })
+    if (
+      heldRecovery &&
+      pullSinceReloadThreshold === 0 &&
+      response.ok &&
+      !response.requiresFullReload
+    )
+      throw new Error(`the recovery schedule expected an unnamed response`)
+    const crossesCachedVersion = args[1] < cachedBeforeStartVersion
+    const deltas =
+      response.ok && !response.requiresFullReload ? response.deltas : undefined
+    const deltaIds = deltas?.map(({ txId }) => txId)
+    if (response.ok && (crossesCachedVersion || deltas === undefined)) {
+      // The fixture authored the cached row before either source started.
+      // A complete journal identifies the cached entry as older than this
+      // run. Its presence does not make the named current-run suffix unknown.
+      const journalIncludesCachedStartup =
+        crossesCachedVersion &&
+        response.latestRowVersion > cachedBeforeStartVersion &&
+        deltaIds !== undefined &&
+        deltaIds.includes(`cached`) &&
+        deltas?.at(-1)?.latestRowVersion === response.latestRowVersion &&
+        durableReplays.some((ids) => isDeepStrictEqual(ids, deltaIds))
+      recorder.delivered(
+        {
+          type: journalIncludesCachedStartup
+            ? `cached-startup-journal`
+            : `unknown-storage-observation`,
+          fromRowVersion: args[1],
+          latestRowVersion: response.latestRowVersion,
+          ...(journalIncludesCachedStartup
+            ? { journalIncludesCachedStartup: true }
+            : {}),
+        },
+        journalIncludesCachedStartup,
+      )
       await boundary(`response`)
     }
+    if (response.ok) replayResponses.push(deltaIds ?? null)
     return response
   }
   const hydrate = adapters[0]!.runInHydrationScope.bind(adapters[0])
@@ -129,17 +181,24 @@ export async function createSQLiteDriver(
     hydrate(async (adapter) =>
       recorder.hydrate(async (read) => {
         const recovery = recorder.pendingCount() > 0
+        const observeRows = async <T>(load: () => Promise<T>): Promise<T> => {
+          if (recovery) await boundary(`read`)
+          const rows = await load()
+          read()
+          // Hold the captured rows before the wrapper receives and applies
+          // them, while the SQLite hydration scope still owns admission.
+          if (recovery) await boundary(`application`)
+          return rows
+        }
+        const loadSubsetsSnapshot = adapter.loadSubsetsSnapshot?.bind(adapter)
         return task({
           ...adapter,
-          loadSubset: async (...args) => {
-            if (recovery) await boundary(`read`)
-            const rows = await adapter.loadSubset(...args)
-            read()
-            // Hold the captured rows before the wrapper receives and applies
-            // them, while the SQLite hydration scope still owns admission.
-            if (recovery) await boundary(`application`)
-            return rows
-          },
+          loadSubset: (...args) =>
+            observeRows(() => adapter.loadSubset(...args)),
+          ...(loadSubsetsSnapshot && {
+            loadSubsetsSnapshot: (...args) =>
+              observeRows(() => loadSubsetsSnapshot(...args)),
+          }),
         })
       }),
     )
@@ -155,6 +214,10 @@ export async function createSQLiteDriver(
     }
   }
   let lastPeerTxId: string | undefined
+  let dropNextPeerNotice = false
+  let droppedPeerTxId: string | undefined
+  let stagedPeerInsertId: string | undefined
+  const droppedNotices = new Set<string>()
   const sourceTransactions: Array<{ txId: string; reload: boolean }> = []
   const sourceApply = coordinators[0]!.requestApplyCommittedTx.bind(
     coordinators[0],
@@ -172,11 +235,29 @@ export async function createSQLiteDriver(
   )
   coordinators[1]!.requestApplyCommittedTx = (...args) => {
     lastPeerTxId = args[1].txId
+    if (dropNextPeerNotice) {
+      droppedPeerTxId = lastPeerTxId
+      dropNextPeerNotice = false
+    }
     peerSubmitted?.()
     peerSubmitted = undefined
     return peerApply(...args)
   }
-  const notices: Array<{ reload: boolean; txId: string }> = []
+  const subscribeReceiver = coordinators[0]!.subscribe.bind(coordinators[0])
+  coordinators[0]!.subscribe = (collectionId, callback) =>
+    subscribeReceiver(collectionId, (message) => {
+      const payload = message.payload as { type: string; txId?: string }
+      if (
+        payload.type === `tx:committed` &&
+        droppedPeerTxId !== undefined &&
+        payload.txId === droppedPeerTxId
+      ) {
+        droppedNotices.add(droppedPeerTxId)
+        return
+      }
+      callback(message)
+    })
+  const notices: Array<TxCommitted> = []
   const noticeWaiters = new Set<() => void>()
   const actions: Array<Actions> = []
   let durableRows: ReadonlyArray<{
@@ -184,20 +265,14 @@ export async function createSQLiteDriver(
     value: unknown
     metadata?: unknown
   }> = []
-  const stopNotices = coordinators[0]!.subscribe(storageId, (message) => {
-    const payload = message.payload as {
-      type: string
-      txId: string
-      requiresFullReload?: boolean
-    }
-    if (payload.type === `tx:committed`) {
-      notices.push({
-        reload: payload.requiresFullReload === true,
-        txId: payload.txId,
-      })
-      for (const wake of noticeWaiters) wake()
-    }
-  })
+  const watchNotices = () =>
+    subscribeReceiver(storageId, (message) => {
+      const payload = message.payload as { type: string }
+      if (payload.type === `tx:committed`) {
+        notices.push(message.payload as TxCommitted)
+        for (const wake of noticeWaiters) wake()
+      }
+    })
   let sourceStopped = false
   const quiesce = async () => {
     // Each empty source commit enters the wrapper after already delivered
@@ -241,7 +316,10 @@ export async function createSQLiteDriver(
         if (
           !notices
             .slice(after)
-            .some((entry) => entry.reload === reload && entry.txId === txId)
+            .some(
+              (entry) =>
+                entry.requiresFullReload === reload && entry.txId === txId,
+            )
         )
           return
         clearTimeout(timer)
@@ -253,6 +331,7 @@ export async function createSQLiteDriver(
     })
   let resolveMutation: (() => void) | undefined
   const clients = [new DbClient(), new DbClient()]
+  const sourceEntered = clients.map(() => createDeferred<void>())
   const collections = clients.map((client, index) =>
     client.collection(
       collectionOptions(
@@ -266,6 +345,7 @@ export async function createSQLiteDriver(
             rowUpdateMode: productionPath.fullRows ? `full` : `partial`,
             sync: (sync) => {
               actions[index] = sync
+              sourceEntered[index]!.resolve()
               sync.begin()
               sync.commit()
               sync.markReady()
@@ -288,7 +368,18 @@ export async function createSQLiteDriver(
   )
   // These direct source histories have no live query to start on-demand sync.
   // Start both sources before a follower can route its first demand to its peer.
-  for (const current of collections) current.startSyncImmediate()
+  let stopNotices: () => void
+  if (peerLeader === undefined) {
+    stopNotices = watchNotices()
+    for (const current of collections) current.startSyncImmediate()
+  } else {
+    collections[peerLeader]!.startSyncImmediate()
+    await sourceEntered[peerLeader]!.promise
+    await coordinators[peerLeader]!.ensureLeadership(storageId)
+    collections[1 - peerLeader]!.startSyncImmediate()
+    await sourceEntered[1 - peerLeader]!.promise
+    stopNotices = watchNotices()
+  }
   if (!productionPath.onDemand)
     await Promise.all(collections.map((collection) => collection.preload()))
   const demands = collections.map(() => ({}))
@@ -335,6 +426,20 @@ export async function createSQLiteDriver(
   const rowMetadata = (value: unknown) =>
     value === undefined ? {} : { metadata: value as Record<string, unknown> }
   return {
+    peerReplica:
+      peerLeader === undefined
+        ? undefined
+        : () => ({
+            rows: Object.fromEntries(
+              [1, 2].map((key) => [key, read(collections[1]!.base.get(key))]),
+            ),
+            rowMetadata: Object.fromEntries(
+              [1, 2].map((key) => [
+                key,
+                read(actions[1]!.metadata!.row.get(key)),
+              ]),
+            ),
+          }),
     holdRecovery: (phase) => {
       if (heldRecovery) throw new Error(`a recovery hold is already armed`)
       recoveryEvents.length = 0
@@ -446,10 +551,19 @@ export async function createSQLiteDriver(
           },
         ],
       }),
-    peer: async (key, notice, value, meta) => {
+    peer: async (key, notice, value, meta, _rewrites, gap) => {
       await quiesce()
       const before = notices.length
+      const replayBefore = replayResponses.length
+      const durableReplayBefore = durableReplays.length
       const peer = actions[1]!
+      if (
+        peerLeader !== undefined &&
+        !coordinators[peerLeader]!.isLeader(storageId)
+      )
+        throw new Error(
+          `The real coordinator did not keep the authored leader role`,
+        )
       if (notice === `reload`) {
         const rows = await adapters[1]!.loadSubset(target, {})
         peer.begin({ snapshot: true })
@@ -462,6 +576,7 @@ export async function createSQLiteDriver(
             })
       } else if (
         notice === `row` ||
+        notice === `partial` ||
         notice === `metadata` ||
         notice === `delete`
       )
@@ -474,25 +589,84 @@ export async function createSQLiteDriver(
       else if (notice === `delete`) peer.write({ type: `delete`, key })
       else
         peer.write({
-          type: `insert`,
+          type: notice === `partial` ? `update` : `insert`,
           value: value as Row,
           ...rowMetadata(meta),
         })
+      const metadataBeforeGap = metadata.row.get(key)
+      dropNextPeerNotice = Boolean(gap)
       await peer.commit()
       if (!lastPeerTxId)
         throw new Error(`the peer issued no durable transaction`)
-      await awaitNotice(before, notice === `reload`, lastPeerTxId)
+      const authoredId = lastPeerTxId
+      await awaitNotice(before, notice === `reload`, authoredId)
       await quiesce()
-      if (
-        !notices
-          .slice(before)
-          .some((entry) => entry.reload === (notice === `reload`))
-      )
-        throw new Error(
-          `the real coordinator did not deliver the ${notice} notice`,
+      const first = notices
+        .slice(before)
+        .find(({ txId }) => txId === authoredId)!
+      if (notice === `partial`) {
+        const patch = first.requiresFullReload
+          ? undefined
+          : first.changedRows.find((row) => row.key === key)?.value
+        if (!patch || !isDeepStrictEqual(patch, value))
+          throw new Error(
+            `the real notice omitted the authored partial update: ${JSON.stringify({ patch, value })}`,
+          )
+        console.info(
+          `SQLITE_METADATA_PARTIAL ${JSON.stringify({ key, txId: authoredId, wireFields: Object.keys(patch).sort() })}`,
         )
+      }
+      if (gap) {
+        if (!droppedNotices.has(authoredId))
+          throw new Error(
+            `the native receiver did not encounter the notice gate`,
+          )
+        if (!isDeepStrictEqual(metadata.row.get(key), metadataBeforeGap))
+          throw new Error(`the receiver applied the peer write before delivery`)
+        if (gap === `before-same-key-replacement`) {
+          if (notice === `row`) {
+            if (collection.base.has(key))
+              throw new Error(`the receiver published the withheld peer row`)
+            stagedPeerInsertId = authoredId
+          }
+          return
+        }
+        const other = key === 1 ? 2 : 1
+        peer.begin()
+        peer.metadata!.row.set(
+          other,
+          gap === `unchanged-marker`
+            ? durableRows.find((row) => row.key === other)?.metadata
+            : meta,
+        )
+        await peer.commit()
+        const exposingId = lastPeerTxId
+        if (!exposingId || exposingId === authoredId)
+          throw new Error(`the real peer issued no second durable transaction`)
+        await awaitNotice(before, false, exposingId)
+        await quiesce()
+        const hasOrderedWrites = (ids: Array<string> | null) => {
+          const missed = ids?.indexOf(authoredId) ?? -1
+          if (!ids || missed === -1 || ids.indexOf(exposingId) <= missed)
+            return false
+          if (stagedPeerInsertId === undefined) return true
+          const inserted = ids.indexOf(stagedPeerInsertId)
+          return inserted >= 0 && inserted < missed
+        }
+        const available = durableReplays.slice(durableReplayBefore)
+        const received = replayResponses.slice(replayBefore)
+        if (!available.some(hasOrderedWrites))
+          throw new Error(`SQLite did not supply the ordered durable writes`)
+        if (!received.some(hasOrderedWrites))
+          throw new Error(
+            `no coordinator replay supplied the ordered named writes`,
+          )
+        console.info(
+          `SQLITE_METADATA_GAP ${JSON.stringify({ missed: authoredId, next: exposingId, durable: available, received })}`,
+        )
+      }
       console.info(
-        `SQLITE_METADATA_NOTICE ${JSON.stringify({ lane: productionPath.name, notice, received: notices.length - before })}`,
+        `SQLITE_METADATA_NOTICE ${JSON.stringify({ lane: productionPath.name, notice, gap: gap === true, peerIsLeader: coordinators[1]!.isLeader(storageId), received: notices.length - before })}`,
       )
     },
     observe: () => ({
@@ -548,6 +722,7 @@ export async function createSQLiteDriver(
         for (const [index, current] of collections.entries())
           current._sync.unloadSubset(demands[index]!)
       await quiesce()
+      if (peerLeader !== undefined) coordinators[1 - peerLeader]!.dispose()
       await Promise.all(collections.map((current) => current.cleanup()))
       stopNotices()
       for (const coordinator of coordinators) coordinator.dispose()

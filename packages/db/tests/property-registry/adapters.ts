@@ -4,6 +4,9 @@
 import type { ConvertedOwnerGroup } from './index.js'
 
 export const properties: ReadonlyArray<string> = [
+  `query-db.collection-public-snapshot`,
+  `query-db.collection-live-and-raw-replay`,
+  `query-db.collection-live-replay`,
   // query-db-collection (refetch)
   `query-db.refetch-ordered-prefix-fixed`,
   `query-db.refetch-ordered-prefix-cases`,
@@ -54,6 +57,11 @@ export const properties: ReadonlyArray<string> = [
 ]
 
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
+  [
+    `query-db-collection/tests/collection-publication-query-oracle.test.ts`,
+    `query-db`,
+    `collection-public-snapshot collection-live-replay collection-live-and-raw-replay`,
+  ],
   // query-db-collection (refetch)
   [
     `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,

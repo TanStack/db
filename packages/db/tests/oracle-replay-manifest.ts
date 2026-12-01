@@ -649,6 +649,11 @@ const ownerGroups: ReadonlyArray<
     `request-order-fixed`,
   ],
   [
+    `browser-db-sqlite-persistence/e2e/opfs-request-order-oracle.browser.test.ts`,
+    `opfs`,
+    `request-order-chromium`,
+  ],
+  [
     `db-sqlite-persistence-core/tests/persisted-readiness-oracle.test.ts`,
     `persisted-readiness`,
     `history`,
@@ -1326,7 +1331,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/collection-subscription-lifecycle-history-oracle.property.test.ts`,
     `subscription-lifecycle`,
-    `history-statistics async-history constructed-history sync-history demand-change`,
+    `history-statistics async-history constructed-history sync-history demand-change release-return callback-boundary restart-callback-demand loader-quiescence`,
   ],
   [
     `db/tests/source-health-oracle.test.ts`,
@@ -1577,9 +1582,44 @@ const ownerGroups: ReadonlyArray<
     `class`,
   ],
   [
+    `browser-db-sqlite-persistence/tests/electric-source-delivery-sdk-oracle.test.ts`,
+    `browser`,
+    `electric-source-delivery-sdk electric-reset-delivery-sdk`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/electric-source-delivery-sdk-oracle.browser.test.ts`,
+    `browser`,
+    `electric-source-delivery-sdk.opfs electric-reset-delivery-sdk.opfs`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/electric-covered-delivery-oracle.browser.test.ts`,
+    `browser`,
+    `electric-covered-delivery.postgres-opfs`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/electric-interleaved-delivery-oracle.browser.test.ts`,
+    `browser`,
+    `electric-interleaved-source-publication.opfs`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/electric-source-prefix-oracle.browser.test.ts`,
+    `browser`,
+    `electric-source-prefix.postgres-opfs`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/eager-reload-peer-publication-oracle.test.ts`,
+    `persistence`,
+    `eager-reload-peer-publication`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/scoped-recovery-peer-publication-oracle.test.ts`,
+    `persistence`,
+    `scoped-recovery-peer-publication`,
+  ],
+  [
     `browser-db-sqlite-persistence/tests/multi-tab-electric-oracle.test.ts`,
     `browser`,
-    `multi-tab-reserved-history electric-source-prefix`,
+    `multi-tab-reserved-history electric-source-prefix electric-interleaved-source-publication electric-overlap-recovery-baseline electric-recovery-notices electric-retired-fetch-health electric-resumed-partial-after-peer-delete`,
   ],
   [
     `electron-db-sqlite-persistence/tests/reload-class-oracle.test.ts`,
@@ -1840,7 +1880,7 @@ const ownerGroups: ReadonlyArray<
   [
     `browser-db-sqlite-persistence/tests/opfs-request-order-oracle.test.ts`,
     `opfs`,
-    `request-order`,
+    `request-order step-busy`,
   ],
   [
     `db-ivm/tests/hash-failure-retry-oracle.property.test.ts`,
@@ -2480,6 +2520,7 @@ const reseededProperties = new Set<string>()
 // Keep their literal registry names here; the owner groups still supply their
 // receiving files and any shared source module.
 const enumeratedProperties = new Set([
+  `browser.electric-source-prefix.postgres-opfs`,
   `evaluators.cold-public-ir`,
   `sqlite-persistence.cold-received-predicate`,
   `query-db.ownership.sync-start-refusal`,
@@ -2660,6 +2701,11 @@ function directReplayTestName(property: string): string | undefined {
   if (enumeratedProperties.has(property))
     return `${property.replace(/[.*+?^${}()|[\]\\]/g, `\\$&`)} > `
   if (
+    property === `persistence.eager-reload-peer-publication` ||
+    property === `persistence.scoped-recovery-peer-publication`
+  )
+    return `${property.replaceAll(`.`, `\\.`)} > random seed`
+  if (
     property.startsWith(`sqlite-persistence.source-publication.`) ||
     property.startsWith(`sqlite-persistence.source-claim-boundary.`) ||
     property === `sqlite-persistence.source-fifo-order.node-sqlite` ||
@@ -2719,6 +2765,17 @@ function directReplayTestName(property: string): string | undefined {
     [
       `browser.shared-driver-fairness`,
       `browser.electric-source-prefix`,
+      `browser.electric-interleaved-source-publication`,
+      `browser.electric-interleaved-source-publication.opfs`,
+      `browser.electric-overlap-recovery-baseline`,
+      `browser.electric-source-delivery-sdk`,
+      `browser.electric-source-delivery-sdk.opfs`,
+      `browser.electric-reset-delivery-sdk`,
+      `browser.electric-reset-delivery-sdk.opfs`,
+      `browser.electric-covered-delivery.postgres-opfs`,
+      `browser.electric-recovery-notices`,
+      `browser.electric-retired-fetch-health`,
+      `browser.electric-resumed-partial-after-peer-delete`,
       `browser.multi-tab-reserved-history`,
     ].includes(property)
   )
@@ -2816,6 +2873,22 @@ const outsideReplayConfigs = new Map([
  * runs only under its own config.
  */
 const ownerReplayConfigs = new Map([
+  [
+    `packages/browser-db-sqlite-persistence/e2e/electric-covered-delivery-oracle.browser.test.ts`,
+    `vitest.electric-oracles.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/e2e/electric-interleaved-delivery-oracle.browser.test.ts`,
+    `vitest.electric-oracles.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/e2e/electric-source-prefix-oracle.browser.test.ts`,
+    `vitest.electric-oracles.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/e2e/electric-source-delivery-sdk-oracle.browser.test.ts`,
+    `vitest.adapter-oracles.config.ts`,
+  ],
   [
     `packages/rxdb-db-collection/tests/mutation-source-batch-oracle.browser.test.ts`,
     `vitest.browser-oracles.config.ts`,
@@ -2919,6 +2992,18 @@ const ownerReplayConfigs = new Map([
   [
     `packages/electron-db-sqlite-persistence/tests/reload-class-oracle.electron.e2e.test.ts`,
     `vitest.e2e.config.ts`,
+  ],
+  [
+    `packages/electron-db-sqlite-persistence/tests/atomic-subset-reload-oracle.electron.e2e.test.ts`,
+    `vitest.e2e.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/tests/follower-rotation-opfs-oracle.test.ts`,
+    `vitest.adapter-oracles.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/e2e/atomic-subset-reload-oracle.browser.test.ts`,
+    `vitest.adapter-oracles.config.ts`,
   ],
   [
     `packages/browser-db-sqlite-persistence/e2e/query-scope-omission-oracle.browser.test.ts`,

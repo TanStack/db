@@ -218,26 +218,25 @@ describe(`loadSubset replay refinement`, () => {
         // Cleanup may change row metadata without changing the public data.
         for (const publication of publications)
           expect(publication).toEqual(initial)
+        publications.length = 0
 
         operations.begin()
         operations.write({ type: `insert`, value: replacement[0]! })
         await operations.commit()
         await flushPromises()
         expect(rows(source.toArray)).toEqual(replacement)
-        expect(read()).toEqual(initial)
-        expect(readEvents()).toEqual(initial)
-        for (const publication of publications)
-          expect(publication).toEqual(initial)
+        const expected = live ? initial : replacement
+        expect(read()).toEqual(expected)
+        expect(readEvents()).toEqual(expected)
+        expect(publications).toEqual(live ? [] : [replacement])
         publications.length = 0
 
         if (outcome === `resolve`) pending.resolve()
         else pending.reject(new Error(`restart failed`))
         await flushPromises()
-        const publishes = consumer === `direct` && outcome === `resolve`
-        const expected = publishes ? replacement : initial
         expect(read()).toEqual(expected)
         expect(readEvents()).toEqual(expected)
-        expect(publications).toEqual(publishes ? [replacement] : [])
+        expect(publications).toEqual([])
         if (live) expect(live.status).toBe(`crashed`)
       } catch (error) {
         primaryFailure = { error }

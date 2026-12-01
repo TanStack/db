@@ -11,6 +11,8 @@ import {
 import type { PluginOption } from 'vite'
 import type { Page } from '@playwright/test'
 
+const repositoryRoot = resolve(import.meta.dirname, `../../..`)
+
 function assertBrowserStartup(errors: ReadonlyArray<string>) {
   if (!errors.length) return
   const failures = errors.map((message) => new Error(message))
@@ -28,8 +30,10 @@ export async function startAdapterChromium({
   ready = `runTrailBaseHydration`,
   allow = [] as Array<string>,
   plugins = [] as Array<PluginOption>,
+  port = 0,
+  root = repositoryRoot,
 } = {}) {
-  const root = resolve(import.meta.dirname, `../../..`)
+  const entryPath = entry.split(`?`)[0]!
   // A cached optimizer graph from another entry can discover dependencies only
   // after navigation and request a reload. Histories disable reloads, so each
   // host must build its own entry's graph before it starts recording.
@@ -40,7 +44,7 @@ export async function startAdapterChromium({
     server = await createServer({
       cacheDir,
       configFile: resolve(
-        root,
+        repositoryRoot,
         `packages/browser-db-sqlite-persistence/vite.opfs.config.ts`,
       ),
       root,
@@ -59,24 +63,25 @@ export async function startAdapterChromium({
       // projects elsewhere in the repository.
       optimizeDeps: {
         entries: [
-          entry.startsWith(`/@fs/`)
-            ? entry.slice(4)
-            : resolve(root, `.${entry}`),
+          entryPath.startsWith(`/@fs/`)
+            ? entryPath.slice(4)
+            : resolve(root, `.${entryPath}`),
         ],
       },
       resolve: {
         alias: {
           '@tanstack/query-core': resolve(
-            root,
+            repositoryRoot,
             `packages/query-db-collection/node_modules/@tanstack/query-core`,
           ),
         },
       },
       server: {
         host: `127.0.0.1`,
-        port: 0,
+        port,
+        strictPort: true,
         hmr: false,
-        fs: { allow: [root, ...allow] },
+        fs: { allow: [repositoryRoot, ...allow] },
         headers: {
           'Cross-Origin-Opener-Policy': `same-origin`,
           'Cross-Origin-Embedder-Policy': `require-corp`,

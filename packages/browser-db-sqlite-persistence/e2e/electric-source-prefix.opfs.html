@@ -5,6 +5,16 @@
     <title>Electric source prefix receiving driver</title>
   </head>
   <body>
-    <script type="module" src="./electric-source-prefix.opfs.ts"></script>
+    <script type="module">
+      if (new URLSearchParams(location.search).has('receiver')) {
+        window.electricSourcePrefixReceiverReady = true
+      } else {
+        try {
+          await import('./electric-source-prefix.opfs.ts')
+        } catch (error) {
+          window.__electricSourcePrefixFailure = String(error)
+        }
+      }
+    </script>
   </body>
 </html>

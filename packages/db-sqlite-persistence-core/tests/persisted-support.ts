@@ -1438,20 +1438,26 @@ export const assertGenerationNoticeHistory = async ({
  * loss: the load rejects as after a failed ensure, and the demand stays
  * active and retries instead of releasing the owner's acquisition.
  *
- * Known limit (#2139): a rotated follower never ends scoped recovery, so the
- * owner's row never becomes visible in the rotated placement. Its cells are
- * fixed histories that fail, and the generated histories omit that placement. A
- * rotation that starts while a load waits for the owner's commits is also
- * outside this history grammar and tracked there.
+ * The reply-rotation grammar starts claim loss before the reply caller enters
+ * its apply wait, or after the owner's durable read and claim validation while
+ * the adapter scope still holds the apply turn. Both cuts owe a fresh-owner
+ * result before the load settles. The separate retained-failure grammar in
+ * persisted-follower-recovery-oracle.ts covers admission that must supersede an
+ * older failed reacquisition before that failure can decide the new caller.
  */
 export type FollowerRemoteDemandHistory = {
   placement: `direct` | `queued` | `rotated` | `expired`
   apply: `ok` | `fails`
   // A live query over the demand, or the follower's load itself.
   consumer: `live-query` | `load`
+  demandGroup?: `a` | `b`
   // The owner's row applies, then the claim lapses before the reply and
   // the follower's first renewal fails transiently.
-  renewal?: `fails-at-reply`
+  renewal?:
+    | `fails-at-reply`
+    | `renews-at-reply`
+    | `rotates-at-reply`
+    | `rotates-after-flush`
 }
 
 export type FollowerRow = { id: string; group: string }
@@ -1465,21 +1471,35 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
   let reads = 0
   let storageId = `follower-demand-cache-1`
   let loseClaim = false
+  const expiresAfterFlush = history.renewal === `rotates-after-flush`
+  const replyRotation =
+    history.renewal === `rotates-at-reply` || expiresAfterFlush
   const claim = () => ({
     storageCollectionId: storageId,
     claimId: `follower-demand-claim`,
-    expiresAtMs: Date.now() + 10_000,
+    expiresAtMs: (replyRotation ? now : Date.now()) + 10_000,
   })
-  const rotated = history.placement === `rotated`
+  const rotatedReply = createDeferred()
+  const rotatedEnsureStarted = createDeferred()
+  const flushScopeHeld = createDeferred()
+  const releaseFlushScope = createDeferred()
+  let flushScopeWasHeld = false
+  const rotated = history.placement === `rotated` || replyRotation
   const expiring = history.placement === `expired`
   const renewalFailsAtReply = history.renewal === `fails-at-reply`
+  const renewalAtReply =
+    renewalFailsAtReply || history.renewal === `renews-at-reply`
   let failRenewal = false
+  const renewalFailure = new Error(`transient renewal failure`)
   let now = 1_000_000
   const adapter: PersistenceAdapter = {
     loadSubset: async () => {
       const read = ++reads
       const snapshot = durable.slice()
-      if (snapshot.some((row) => row.id === `remote`)) {
+      if (
+        snapshot.some((row) => row.id === `remote`) &&
+        !(expiresAfterFlush && storageId === `follower-demand-cache-1`)
+      ) {
         applyReadStarted.resolve()
         await applyRead.promise
         if (history.apply === `fails`) throw new Error(`apply read failed`)
@@ -1487,7 +1507,7 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
         otherHydrationStarted.resolve()
         await otherHydration.promise
       }
-      if (rotated && read === 1) loseClaim = true
+      if (rotated && !replyRotation && read === 1) loseClaim = true
       return snapshot.map((value) => ({ key: value.id, value }))
     },
     ...(expiring
@@ -1506,7 +1526,7 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
           releaseCacheGenerationClaim: async () => {},
         }
       : {}),
-    ...(renewalFailsAtReply
+    ...(renewalAtReply
       ? {
           getCacheGenerationNow: () => now,
           claimCacheGeneration: async () => ({
@@ -1518,7 +1538,7 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
           renewCacheGenerationClaim: async () => {
             if (failRenewal) {
               failRenewal = false
-              throw new Error(`transient renewal failure`)
+              throw renewalFailure
             }
             return now + 10_000
           },
@@ -1530,12 +1550,14 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
       : {}),
     ...(rotated
       ? {
+          ...(replyRotation ? { getCacheGenerationNow: () => now } : {}),
           claimCacheGeneration: async () => claim(),
           renewCacheGenerationClaim: async () =>
-            loseClaim ? undefined : Date.now() + 10_000,
+            loseClaim ? undefined : (replyRotation ? now : Date.now()) + 10_000,
           rotateCacheGeneration: async () => {
             loseClaim = false
             storageId = `follower-demand-cache-2`
+            durable.length = 0
             return claim()
           },
           releaseCacheGenerationClaim: async () => {},
@@ -1554,6 +1576,25 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
     applyCommittedTx: async () => {},
     ensureIndex: async () => {},
   } as PersistenceAdapter
+  if (expiresAfterFlush) {
+    // The durable read and its claim validation finish under a live claim.
+    // Keep the actual adapter scope open while the reply caller waits for
+    // its apply turn. Expiry at scope release is later than every read check,
+    // so only admission after the flush can decide this generation.
+    adapter.runInHydrationScope = async (task) => {
+      const result = await task(adapter)
+      if (
+        !flushScopeWasHeld &&
+        storageId === `follower-demand-cache-1` &&
+        durable.some((row) => row.id === `remote`)
+      ) {
+        flushScopeWasHeld = true
+        flushScopeHeld.resolve()
+        await releaseFlushScope.promise
+      }
+      return result
+    }
+  }
   let subscriber: ((message: ProtocolEnvelope<unknown>) => void) | undefined
   let ensures = 0
   let releases = 0
@@ -1573,12 +1614,21 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
     // The owner commits once, broadcasts, then replies; later ensures find
     // nothing new.
     requestEnsureRemoteSubset: async (collectionId) => {
-      if (++ensures > 1 && !resetPending) return
+      ++ensures
+      // The first reply arrives at claim expiry. Let the replacement owner
+      // commit into the fresh cache before releasing its result.
+      if (history.renewal === `rotates-at-reply` && ensures === 1) {
+        now += 20_000
+        loseClaim = true
+        return
+      }
+      if (ensures > 1 && !resetPending && !(replyRotation && ensures === 2))
+        return
       resetPending = false
       if (history.placement === `queued`) await otherHydrationStarted.promise
       // The follower's claim lapses before the owner's notice reaches it.
       if (expiring) now += 20_000
-      const value = { id: `remote`, group: `a` }
+      const value = { id: `remote`, group: history.demandGroup ?? `a` }
       durable.push(value)
       const payload: TxCommitted = {
         type: `tx:committed`,
@@ -1598,12 +1648,16 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
         ts: Date.now(),
         payload,
       })
-      if (renewalFailsAtReply) {
+      if (replyRotation && ensures === 2) {
+        rotatedEnsureStarted.resolve()
+        await rotatedReply.promise
+      }
+      if (renewalAtReply && ensures === 1) {
         // Let the owner's row apply here before the claim lapses.
         for (let i = 0; i < 5; i++)
           await new Promise((resolve) => setTimeout(resolve, 0))
         now += 20_000
-        failRenewal = true
+        failRenewal = renewalFailsAtReply
       }
     },
     // Rotation legitimately releases the previous generation's
@@ -1651,6 +1705,16 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
   source.startSyncImmediate()
   return {
     source,
+    renewalFailure,
+    flushScopeHeld: flushScopeHeld.promise,
+    expireAndReleaseFlush: () => {
+      now += 20_000
+      loseClaim = true
+      releaseFlushScope.resolve()
+    },
+    releaseFlushScope: () => releaseFlushScope.resolve(),
+    rotatedEnsureStarted: rotatedEnsureStarted.promise,
+    releaseRotatedEnsure: () => rotatedReply.resolve(),
     applyReadStarted: applyReadStarted.promise,
     otherHydrationStarted: otherHydrationStarted.promise,
     releaseApply: () => applyRead.resolve(),

@@ -112,9 +112,10 @@ it.each(cases)(
         unloads.filter((options) => options === released.options),
       ).toHaveLength(1)
       expect(collection.has(1)).toBe(!evict)
+      const expected = evict ? [rows[1]] : rows
+      expect([...visible.values()]).toEqual(expected)
+      expect(publications - beforeRelease).toBe(Number(evict))
       if (replay !== `none`) {
-        expect([...visible.values()]).toEqual(rows)
-        expect(publications).toBe(beforeRelease)
         const failure = new Error(`peer replay failed`)
         if (replay === `failure`) loads[3]!.deferred.reject(failure)
         else loads[3]!.deferred.resolve()
@@ -123,12 +124,8 @@ it.each(cases)(
           replay === `failure` ? failure : undefined,
         )
       }
-      expect([...visible.values()]).toEqual(
-        evict && replay !== `failure` ? [rows[1]] : rows,
-      )
-      expect(publications - beforeRelease).toBe(
-        Number(evict && replay !== `failure`),
-      )
+      expect([...visible.values()]).toEqual(expected)
+      expect(publications - beforeRelease).toBe(Number(evict))
       expect(subscription.status).toBe(`ready`)
     } finally {
       releaseTarget = false
