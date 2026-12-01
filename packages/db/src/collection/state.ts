@@ -32,8 +32,8 @@ type PendingSyncOperation<
   T extends object,
   TKey extends string | number,
 > = OptimisticChangeMessage<T, TKey> & {
-  /** Preserve adapter intent when queue changes require reclassification. */
-  originalSyncType?: `insert`
+  /** An adapter insert or an already-judged whole-row update. */
+  originalSyncType?: `insert` | `update`
   /** A partial update admitted against a row must not become an upsert. */
 }
 
@@ -967,7 +967,7 @@ export class CollectionStateManager<
   private mergesOverRow(operation: PendingSyncOperation<TOutput, TKey>) {
     return (
       operation.type === `update` &&
-      operation.originalSyncType !== `insert` &&
+      operation.originalSyncType === undefined &&
       (this.config.sync.rowUpdateMode || `partial`) === `partial`
     )
   }

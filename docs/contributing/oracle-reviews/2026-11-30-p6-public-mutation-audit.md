@@ -932,3 +932,30 @@ managed cache. The inline acceptance call keeps its row-visibility
 contract.
 
 The final startup sweep `003a65d75569` rejected all 27 candidates.
+
+### A hydration chunk during a peer replacement
+
+A peer replacement can name whole rows the source already owns. A
+DbClient chunk for an unrelated key can commit between two writes in
+that replacement. The chunk must leave the pending whole-row writes
+intact. An ordinary partial write still merges, and an open source
+insert still rejects if a nested source write claims its key with a
+different row. The sync metadata decisions on row intent and seed
+authority, and the Collection contract on duplicate source inserts,
+govern these cases.
+
+The SQLite property constructs the during-replacement and after-replacement
+cuts five times each in each campaign. On the parent production code,
+both campaigns produced a crashed Collection where the model expected
+ready status and two updated rows. Four checks failed. The direct
+Collection model constructs whole-row updates, partial updates, and
+source inserts five times each in each campaign. It compares the
+receipt, row, and hydration seed after the open transaction settles.
+
+The repair retains the original intent through core's projection rebuild.
+All 1,092 tests in five SQLite suites and 249 tests in three Collection
+suites passed. The 30 registered real Chromium reload cases passed.
+The seed-2220047 sweep c0d67efd2f62 rejected all seven
+variants in the whole-row merge decision. Run 1c99b7bbd26e rejected
+an authored mutant that restored the old insert classification. The
+surrounding sync write callback has a separate mutation inventory.

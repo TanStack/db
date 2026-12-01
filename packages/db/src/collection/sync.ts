@@ -42,10 +42,7 @@ import type { LiveQueryCollectionUtils } from '../query/live/collection-config-b
 import type { Deferred } from '../deferred'
 
 /**
- * Internal marker on a sync write: an update that names the whole row, as an
- * insert does. The persisted wrapper hands an insert it already judged this
- * way. It is not part of the public sync API.
- *
+ * Internal marker for a whole-row update the wrapping sync has already judged.
  * @internal
  */
 export const syncWriteNamesWholeRow: unique symbol = Symbol()
@@ -349,24 +346,24 @@ export class CollectionSyncManager<
             }
 
             // An insert names the whole row, so it replaces the row even as
-            // an update. A wrapping sync that judged its insert already marks
-            // it as such an update: its metadata then changes only through
-            // the wrapper's own writes.
+            // an update. A wrapping sync can also name the whole row without
+            // asking core to judge it as an insert during a projection rebuild.
             const message = {
               ...messageWithOptionalKey,
               type: messageType,
               key,
               originalSyncType:
-                messageWithOptionalKey.type === `insert` ||
-                (
-                  messageWithOptionalKey as {
-                    [syncWriteNamesWholeRow]?: true
-                  }
-                )[syncWriteNamesWholeRow]
+                messageWithOptionalKey.type === `insert`
                   ? (`insert` as const)
-                  : undefined,
+                  : (
+                      messageWithOptionalKey as {
+                        [syncWriteNamesWholeRow]?: true
+                      }
+                    )[syncWriteNamesWholeRow]
+                    ? (`update` as const)
+                    : undefined,
             } as OptimisticChangeMessage<TOutput, TKey> & {
-              originalSyncType?: `insert`
+              originalSyncType?: `insert` | `update`
             }
             pendingTransaction.operations.push(message)
             this.state.stagePendingSyncOperation(

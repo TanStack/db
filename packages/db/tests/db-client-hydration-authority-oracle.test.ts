@@ -1,9 +1,13 @@
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
-import { DbClient, collectionOptions } from '../src'
-import { oracleProperty } from './oracle-config'
-import { pass, violation } from './oracle-property'
+import {
+  DbClient,
+  DuplicateKeySyncError,
+  collectionOptions,
+  syncWriteNamesWholeRow,
+} from '../src'
+import { differs, oracleProperty, pass, violation } from './oracle-property'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -843,4 +847,147 @@ oracleProperty<
     trace.flatMap(({ checkpoint, value }) =>
       checkpoint === `seed after truncate acceptance` ? [value as string] : [],
     ),
+})
+
+// Replaying an open transaction must preserve an already judged whole-row
+// update. A partial update instead merges. A real open insert still checks
+// for a duplicate when a nested source transaction supplies its key.
+const openWriteIntents = [
+  `whole-row update`,
+  `partial update`,
+  `source insert`,
+] as const
+type OpenWriteIntent = {
+  intent: (typeof openWriteIntents)[number]
+  rank: number
+}
+type IntentRow = { id: string; rank: number; detail?: string }
+const intentRebaseLaw = `projection rebase preserves each pending write's intent`
+
+oracleProperty<OpenWriteIntent, unknown>({
+  id: `db-client-hydration.open-write-intent`,
+  law: {
+    statement: `A queued rebase preserves whole-row and partial updates. A real source insert still rejects if an accepted nested transaction has written a different value for its key.`,
+    authority: `Sync metadata D5 and D18, and the Collection contract on duplicate source inserts and accepted sync transactions.`,
+    limits: `One Collection, one open transaction, and one unrelated DbClient seed or nested source update.`,
+  },
+  owns: [
+    `src/collection/state.ts#CollectionStateManager.mergesOverRow`,
+    `src/collection/sync.ts#write`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      intent: fc.constantFrom(...openWriteIntents),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_086],
+    runs: 8,
+    states: openWriteIntents,
+    constructed: openWriteIntents.map((intent) => ({
+      name: intent,
+      enters: [intent],
+      build: (history) => ({ ...history, intent }),
+    })),
+  },
+  model: ({ intent, rank }) => ({
+    receipt: intent === `source insert` ? `duplicate key` : `applied`,
+    row:
+      intent === `source insert`
+        ? { id: `inserted`, rank: rank + 1 }
+        : {
+            id: `target`,
+            rank,
+            ...(intent === `partial update` ? { detail: `before` } : {}),
+          },
+    seed: intent === `source insert` ? undefined : { id: `seed`, rank },
+  }),
+  driver: async ({ intent, rank }, observe) => {
+    const client = new DbClient()
+    const id = `open-write-intent-${rank}`
+    let source!: Parameters<SyncConfig<IntentRow, string>[`sync`]>[0]
+    const collection = client.collection(
+      collectionOptions({
+        id,
+        getKey: (row: IntentRow) => row.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            source.markReady()
+          },
+        },
+      }),
+    )
+    try {
+      await collection.preload()
+      source.begin()
+      source.write({
+        type: `insert`,
+        value: { id: `target`, rank: 0, detail: `before` },
+      })
+      await source.commit()
+
+      source.begin()
+      if (intent === `source insert`) {
+        source.write({ type: `insert`, value: { id: `inserted`, rank } })
+        source.begin()
+        source.write({
+          type: `update`,
+          value: { id: `inserted`, rank: rank + 1 },
+        })
+        await source.commit()
+      } else {
+        const write: ChangeMessage<IntentRow, string> & {
+          [syncWriteNamesWholeRow]?: true
+        } = {
+          type: `update`,
+          key: `target`,
+          value: { id: `target`, rank },
+          ...(intent === `whole-row update`
+            ? { [syncWriteNamesWholeRow]: true }
+            : {}),
+        }
+        source.write(write)
+        client.hydrate({
+          collections: [
+            {
+              collectionId: id,
+              rows: [{ key: `seed`, value: { id: `seed`, rank } }],
+            },
+          ],
+        })
+      }
+      let receipt = `applied`
+      try {
+        await source.commit()
+      } catch (error) {
+        receipt =
+          error instanceof DuplicateKeySyncError
+            ? `duplicate key`
+            : error instanceof Error
+              ? error.name
+              : String(error)
+      }
+      observe(`write intent reached`, intent)
+      observe(`rebased write`, {
+        receipt,
+        row: collection.base.get(
+          intent === `source insert` ? `inserted` : `target`,
+        ),
+        seed: collection.base.get(`seed`),
+      })
+    } finally {
+      await client.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `write intent reached` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `rebased write`,
+      intentRebaseLaw,
+      trace.find(({ checkpoint }) => checkpoint === `rebased write`)?.value,
+      expected,
+    ) ?? pass,
 })

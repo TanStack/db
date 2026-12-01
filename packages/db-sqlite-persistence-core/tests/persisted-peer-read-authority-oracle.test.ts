@@ -3296,3 +3296,164 @@ oracleProperty<PositionHistory, PositionOutcome>({
     ) ??
     pass,
 })
+
+// An unrelated hydration chunk can be accepted while a held peer replacement
+// is writing its second row. The storage read already judged each whole-row
+// write. The new chunk neither invalidates those writes nor fills in fields
+// that the durable replacement omitted.
+const peerReplacementSeedCuts = [
+  `during peer replacement`,
+  `after peer replacement`,
+] as const
+type PeerReplacementSeed = {
+  cut: (typeof peerReplacementSeedCuts)[number]
+  rank: number
+}
+const peerReplacementSeedLaw = `unrelated hydration preserves accepted peer replacement`
+
+oracleProperty<PeerReplacementSeed, unknown>({
+  id: `persistence.peer-replacement-with-reentrant-seed`,
+  law: {
+    statement: `An unrelated hydration chunk can be accepted during a peer replacement. The already judged whole-row writes still replace their rows and remove any fields they omit. The Collection remains ready and publishes the new rows and both seeds.`,
+    authority: `Sync metadata decisions D18 and D20, and the Collection's hydrated row and authoritative replacement contracts.`,
+    limits: `Controlled on-demand receiver and one unbounded active request. Two keys already belong to the source. One getter accepts a new unrelated seed while the replacement has staged its first row.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.replaceCollectionSnapshot`,
+    `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      cut: fc.constantFrom(...peerReplacementSeedCuts),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_085],
+    runs: 8,
+    states: peerReplacementSeedCuts,
+    fixed: [
+      {
+        name: `an unrelated seed commits between two whole-row writes`,
+        history: { cut: `during peer replacement`, rank: 1 },
+      },
+    ],
+    constructed: peerReplacementSeedCuts.map((cut) => ({
+      name: cut,
+      enters: [cut],
+      build: (history) => ({ ...history, cut }),
+    })),
+  },
+  model: ({ rank }) => ({
+    status: `ready`,
+    rows: [
+      { id: `a`, title: `Peer A ${rank}` },
+      { id: `b`, title: `Peer B ${rank}` },
+      { id: `first-seed`, title: `first-seed` },
+      { id: `second-seed`, title: `second-seed` },
+    ],
+  }),
+  driver: async ({ cut, rank }, observe) => {
+    const id = `replacement-with-seed-${rank}`
+    const adapter = createRecordingAdapter([
+      { id: `a`, title: `Old A`, detail: `Former value` },
+      { id: `b`, title: `Old B` },
+    ])
+    const coordinator = createCoordinatorHarness()
+    const acknowledge = coordinator.requestApplyCommittedTx
+    coordinator.requestApplyCommittedTx = async (collectionId, tx) => {
+      await adapter.applyCommittedTx({ kind: `eager`, collectionId }, tx)
+      return acknowledge(collectionId, tx)
+    }
+    const client = new DbClient()
+    const seed = (key: string) =>
+      client.hydrate({
+        collections: [
+          { collectionId: id, rows: [{ key, value: { id: key, title: key } }] },
+        ],
+      })
+    let source!: TodoSyncParams
+    const rows = [
+      { id: `a`, title: `Peer A ${rank}` },
+      { id: `b`, title: `Peer B ${rank}` },
+    ]
+    const acceptSecondSeed = () => {
+      seed(`second-seed`)
+      observe(`peer replacement seed reached`, cut)
+    }
+    let onReplacement =
+      cut === `during peer replacement` ? acceptSecondSeed : undefined
+    const collection = client.collection(
+      collectionOptions(
+        persistedCollectionOptions<Todo, string>({
+          id,
+          syncMode: `on-demand`,
+          getKey: ({ id: key, title }) => {
+            if (title === rows[1]!.title) {
+              const accept = onReplacement
+              onReplacement = undefined
+              accept?.()
+            }
+            return key
+          },
+          sync: {
+            sync: (controls) => {
+              source = controls
+              controls.markReady()
+              return { loadSubset: () => true }
+            },
+          },
+          persistence: { adapter, coordinator },
+        }),
+      ),
+    )
+    try {
+      collection.startSyncImmediate()
+      await collection.stateWhenReady()
+      await collection._sync.loadSubset({})
+      source.begin()
+      source.write({ type: `update`, value: { id: `a`, title: `Confirmed A` } })
+      source.write({ type: `update`, value: { id: `b`, title: `Confirmed B` } })
+      await source.commit()
+      const prior = adapter.applyCommittedTxCalls.at(-1)!.tx
+      seed(`first-seed`)
+      for (const row of rows) adapter.rows.set(row.id, row)
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          term: prior.term,
+          seq: prior.seq + 1,
+          latestRowVersion: prior.rowVersion + 1,
+          txId: `peer-write`,
+          requiresFullReload: false,
+          changedRows: rows.map((value) => ({ key: value.id, value })),
+          deletedKeys: [],
+          rowMetadataMutations: [],
+        },
+        undefined,
+        id,
+      )
+      await flushAsyncWork()
+      if (cut === `after peer replacement`) acceptSecondSeed()
+      observe(`peer replacement with a seed`, {
+        status: collection.status,
+        rows: [...collection.base.values()].sort((a, b) =>
+          a.id.localeCompare(b.id),
+        ),
+      })
+    } finally {
+      await client.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `peer replacement seed reached` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `peer replacement with a seed`,
+      peerReplacementSeedLaw,
+      trace.find(
+        ({ checkpoint }) => checkpoint === `peer replacement with a seed`,
+      )?.value,
+      expected,
+    ) ?? pass,
+})

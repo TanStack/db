@@ -5973,6 +5973,12 @@ The row metadata transport oracle judges the last effective write for
 each typed key. The native SQLite owner also checks an inline metadata
 clear on a retained row, including the delete operation in its replay.
 
+The peer replacement oracle also delivers an unrelated DbClient chunk
+between writes in an active replacement. It compares readiness, both
+replaced rows, and both seeds. The Collection open-write-intent oracle
+checks that the same rebase preserves a partial update's omitted field
+and still rejects a real source insert overtaken by a nested source write.
+
 The reload-class witness now also registers each of its 30 fixed histories
 as a Vitest case on real Chromium OPFS. Both entry points use the same
 browser driver, model, and reload comparison.
