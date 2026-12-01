@@ -106,7 +106,8 @@ const packageJobs = {
   ],
   // The collection jobs are the partition that `scripts/ci-partition.py`
   // proposed from the seconds in `scripts/ci-partition.json`: each entry's
-  // worse time in TanStack/db runs 46671298841 and 46706089577. About 1,750
+  // worse time in TanStack/db runs 46671298841 and 46706089577 (the
+  // measurements file also holds run 46719044453's). About 1,750
   // entry-seconds per job, so about 440 seconds of tests with four at a
   // time, with at most five native PowerSync entries in one job (they ran up
   // to twice as long when four shared a runner). Four jobs are bound by one
@@ -184,77 +185,78 @@ const packageJobs = {
   'lint-rules': [scripts(`publish-http-oracle.property.test.js`), scripts()],
   'lint-scope': [scripts(lintScope)],
   // The E2E workflow's adapter oracle browser receivers, one Chromium at a
-  // time, from the same solver: about 1,610 seconds each (the worse time in
-  // TanStack/db runs 46558374659 and 46706089328). The remainder entry runs
-  // eight light receivers and every new one; a receiver that joins the
-  // config lands there until the next rebalance. The three heaviest
-  // receivers run in their parts.
+  // time, from the same solver: about 1,700 seconds each (the worst time in
+  // TanStack/db runs 46558374659, 46706089328 and 46719044453). The
+  // remainder entry runs seven light receivers and every new one; a receiver
+  // that joins the config lands there until the next rebalance. The two
+  // heaviest receivers run in their parts.
   'adapter-browser-1': [
-    receiver(`e2e/powersync-direct-persisted-subsets-oracle.browser.test.ts`), // 971
-    receiver(
-      `e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
-      `other`,
-    ), // 382
-    receiver(`e2e/query-rejected-write-cutoff-oracle.browser.test.ts`), // 91
-    receiver(`e2e/powersync-direct-persisted-demand-oracle.browser.test.ts`), // 76
-    receiver(`e2e/resume-row-projection-oracle.browser.test.ts`), // 48
-    receiver(`e2e/adapter-persisted-demand-acceptance-oracle.browser.test.ts`), // 26
-    receiver(`e2e/powersync-direct-startup-ownership-oracle.browser.test.ts`), // 19
-  ],
-  'adapter-browser-2': [
-    receiver(`e2e/native-powersync-hooks-oracle.browser.test.ts`), // 744
-    receiver(`e2e/powersync-direct-eager-source-oracle.browser.test.ts`), // 338
-    receiver(`tests/persisted-baseline-lifecycle-oracle.test.ts`), // 317
-    receiver(`tests/trailbase-eager-live-source-oracle.test.ts`), // 105
-    receiver(`e2e/powersync-direct-subsets-oracle.browser.test.ts`), // 99
-    receiver(`tests/trailbase-browser-fidelity.test.ts`), // 6
-    receiver(`e2e/powersync-direct-mutation-oracle.browser.test.ts`), // 4
-  ],
-  'adapter-browser-3': [
-    receiver(
-      `e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
-      `fixed`,
-    ), // 632
-    receiver(`e2e/query-persisted-direct-ownership-oracle.browser.test.ts`), // 374
-    receiver(
-      `e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
-      `random`,
-    ), // 275
-    receiver(`tests/trailbase-hydration-oracle.test.ts`), // 161
-    receiver(`e2e/native-powersync-initial-receipt-oracle.browser.test.ts`), // 126
-    receiver(`e2e/query-cross-adapter-oracle.browser.test.ts`), // 42
-    receiver(`e2e/query-immediate-cache-oracle.browser.test.ts`), // 3
-  ],
-  'adapter-browser-4': [
-    receiver(`e2e/persisted-source-fifo-oracle.browser.test.ts`, `fixed`), // 643
-    receiver(`e2e/persisted-source-fifo-oracle.browser.test.ts`, `random`), // 643
-    receiver(
-      `e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
-      `fixed`,
-    ), // 232
-    receiver(`e2e/powersync-direct-decode-oracle.browser.test.ts`), // 86
-    receiver(`tests/query-rejected-write-cutoff-browser-fidelity.test.ts`), // 9
-  ],
-  'adapter-browser-5': [
-    receiver(), // 1156: eight receivers of 23 to 382 seconds
-    receiver(`e2e/persisted-source-fifo-oracle.browser.test.ts`, `other`), // 456
-  ],
-  'adapter-browser-6': [
-    receiver(
-      `e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
-      `random`,
-    ), // 745
     receiver(
       `e2e/powersync-direct-cursor-persisted-demand-oracle.browser.test.ts`,
     ), // 478
+    receiver(`e2e/powersync-direct-eager-source-oracle.browser.test.ts`), // 341
+    receiver(
+      `e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
+      `fixed`,
+    ), // 277
     receiver(
       `e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
       `other`,
     ), // 168
-    receiver(`e2e/query-scope-omission-oracle.browser.test.ts`), // 108
-    receiver(`e2e/adapter-persisted-demand-peer-oracle.browser.test.ts`), // 62
-    receiver(`e2e/powersync-direct-persisted-receipt-oracle.browser.test.ts`), // 36
-    receiver(`tests/opfs-fixture-cleanup.test.ts`), // 15
+    receiver(`tests/native-browser-context-oracle.test.ts`), // 136
+    receiver(`tests/trailbase-eager-live-source-oracle.test.ts`), // 106
+    receiver(`e2e/powersync-direct-subsets-oracle.browser.test.ts`), // 99
+    receiver(`e2e/powersync-direct-decode-oracle.browser.test.ts`), // 92
+  ],
+  'adapter-browser-2': [
+    receiver(`e2e/powersync-direct-persisted-subsets-oracle.browser.test.ts`), // 971
+    receiver(
+      `e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
+      `fixed`,
+    ), // 632
+    receiver(`e2e/powersync-direct-eager-oracle.browser.test.ts`), // 45
+    receiver(`e2e/powersync-direct-startup-oracle.browser.test.ts`), // 23
+    receiver(`tests/opfs-fixture-cleanup.test.ts`), // 17
+    receiver(`tests/trailbase-browser-fidelity.test.ts`), // 6
+    receiver(`e2e/query-immediate-cache-oracle.browser.test.ts`), // 3
+  ],
+  'adapter-browser-3': [
+    receiver(`e2e/persisted-source-fifo-oracle.browser.test.ts`, `random`), // 695
+    receiver(
+      `e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
+      `other`,
+    ), // 386
+    receiver(), // 616: seven receivers of 11 to 137 seconds
+  ],
+  'adapter-browser-4': [
+    receiver(`e2e/persisted-source-fifo-oracle.browser.test.ts`, `fixed`), // 699
+    receiver(`e2e/adapter-persisted-demand-oracle.browser.test.ts`), // 382
+    receiver(`tests/persisted-baseline-lifecycle-oracle.test.ts`), // 317
+    receiver(
+      `e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
+      `random`,
+    ), // 275
+    receiver(`e2e/powersync-direct-startup-ownership-oracle.browser.test.ts`), // 19
+    receiver(`e2e/powersync-direct-mutation-oracle.browser.test.ts`), // 5
+  ],
+  'adapter-browser-5': [
+    receiver(
+      `e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
+      `random`,
+    ), // 745
+    receiver(`e2e/native-powersync-hooks-oracle.browser.test.ts`), // 744
+    receiver(`e2e/powersync-direct-persisted-demand-oracle.browser.test.ts`), // 77
+    receiver(`e2e/resume-row-projection-oracle.browser.test.ts`), // 48
+    receiver(`e2e/query-cross-adapter-oracle.browser.test.ts`), // 48
+    receiver(`e2e/powersync-direct-request-boundary-oracle.browser.test.ts`), // 35
+  ],
+  'adapter-browser-6': [
+    receiver(`e2e/persisted-source-fifo-oracle.browser.test.ts`, `other`), // 776
+    receiver(`e2e/query-persisted-direct-ownership-oracle.browser.test.ts`), // 374
+    receiver(`e2e/native-powersync-union-oracle.browser.test.ts`), // 265
+    receiver(`tests/trailbase-hydration-oracle.test.ts`), // 161
+    receiver(`e2e/query-rejected-write-cutoff-oracle.browser.test.ts`), // 91
+    receiver(`e2e/adapter-persisted-demand-acceptance-oracle.browser.test.ts`), // 29
   ],
 }
 

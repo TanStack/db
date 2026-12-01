@@ -19,7 +19,7 @@
       },
       {
         "name": "pkg(conformance)",
-        "seconds": 348,
+        "seconds": 420,
         "typecheck": "conformance"
       },
       {
@@ -29,12 +29,12 @@
       },
       {
         "name": "pkg(powersync, liveSource, other)",
-        "seconds": 223,
+        "seconds": 255,
         "heavy": true
       },
       {
         "name": "pkg(powersync, liveSource, fixed)",
-        "seconds": 307,
+        "seconds": 384,
         "heavy": true
       },
       {
@@ -44,12 +44,12 @@
       },
       {
         "name": "pkg(powersync, startup, fixed)",
-        "seconds": 166,
+        "seconds": 174,
         "heavy": true
       },
       {
         "name": "pkg(powersync, startup, other)",
-        "seconds": 535,
+        "seconds": 617,
         "heavy": true
       },
       {
@@ -74,7 +74,7 @@
       },
       {
         "name": "pkg(powersync, baseline, fixed)",
-        "seconds": 81,
+        "seconds": 83,
         "heavy": true
       },
       {
@@ -90,9 +90,9 @@
       },
       {
         "name": "pkg(powersync, batchDecode)",
-        "seconds": 1463,
+        "seconds": 1702,
         "parts": {
-          "fixed": 431,
+          "fixed": 670,
           "random": 594,
           "other": 438
         },
@@ -100,10 +100,10 @@
       },
       {
         "name": "pkg(powersync, batchDecodeMutations)",
-        "seconds": 475,
+        "seconds": 647,
         "parts": {
           "fixed": 157,
-          "random": 130,
+          "random": 302,
           "other": 188
         },
         "heavy": true
@@ -120,11 +120,11 @@
       },
       {
         "name": "pkg(powersync, hookLifecycle)",
-        "seconds": 645,
+        "seconds": 835,
         "heavy": true,
         "parts": {
-          "fixed": 258,
-          "random": 129,
+          "fixed": 311,
+          "random": 266,
           "other": 258
         }
       },
@@ -147,7 +147,7 @@
       },
       {
         "name": "pkg(electric, crossAdapterReceipt)",
-        "seconds": 434
+        "seconds": 527
       },
       {
         "name": "pkg(electric)",
@@ -165,16 +165,16 @@
       },
       {
         "name": "pkg(trailbase)",
-        "seconds": 355,
+        "seconds": 436,
         "typecheck": "trailbase"
       },
       {
         "name": "pkg(rxdb, persistedInitialReceipt)",
-        "seconds": 256
+        "seconds": 471
       },
       {
         "name": "pkg(rxdb)",
-        "seconds": 314,
+        "seconds": 438,
         "typecheck": "rxdb"
       },
       {
@@ -184,7 +184,7 @@
       },
       {
         "name": "pkg(query, refetchOrderedPrefix)",
-        "seconds": 193
+        "seconds": 195
       },
       {
         "name": "pkg(e2e)",
@@ -199,7 +199,7 @@
       },
       {
         "name": "pkg(direct, tests/on-demand-streams-persisted-conformance-oracle.property.test.ts)",
-        "seconds": 151,
+        "seconds": 157,
         "heavy": true
       },
       {
@@ -209,7 +209,7 @@
       },
       {
         "name": "pkg(direct, tests/persisted-initial-receipt-oracle.property.test.ts)",
-        "seconds": 97,
+        "seconds": 100,
         "heavy": true
       },
       {
@@ -219,7 +219,7 @@
       },
       {
         "name": "pkg(direct, liveSource, fixed)",
-        "seconds": 39,
+        "seconds": 40,
         "heavy": true
       },
       {
@@ -238,29 +238,29 @@
     "entries": [
       {
         "name": "receiver(e2e/native-powersync-batch-decode-oracle.browser.test.ts)",
-        "seconds": 1759,
+        "seconds": 1763,
         "parts": {
           "fixed": 632,
           "random": 745,
-          "other": 382
+          "other": 386
         }
       },
       {
         "name": "receiver(e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts)",
-        "seconds": 675,
+        "seconds": 720,
         "parts": {
-          "fixed": 232,
+          "fixed": 277,
           "random": 275,
           "other": 168
         }
       },
       {
         "name": "receiver(e2e/persisted-source-fifo-oracle.browser.test.ts)",
-        "seconds": 1742,
+        "seconds": 2170,
         "parts": {
-          "fixed": 643,
-          "random": 643,
-          "other": 456
+          "fixed": 699,
+          "random": 695,
+          "other": 776
         }
       },
       {
@@ -285,7 +285,7 @@
       },
       {
         "name": "receiver(e2e/powersync-direct-eager-source-oracle.browser.test.ts)",
-        "seconds": 338
+        "seconds": 341
       },
       {
         "name": "receiver(tests/persisted-baseline-lifecycle-oracle.test.ts)",
@@ -321,7 +321,7 @@
       },
       {
         "name": "receiver(tests/trailbase-eager-live-source-oracle.test.ts)",
-        "seconds": 105
+        "seconds": 106
       },
       {
         "name": "receiver(e2e/powersync-direct-subsets-oracle.browser.test.ts)",
@@ -333,15 +333,15 @@
       },
       {
         "name": "receiver(e2e/powersync-direct-decode-oracle.browser.test.ts)",
-        "seconds": 86
+        "seconds": 92
       },
       {
         "name": "receiver(e2e/powersync-direct-persisted-demand-oracle.browser.test.ts)",
-        "seconds": 76
+        "seconds": 77
       },
       {
         "name": "receiver(e2e/adapter-persisted-demand-peer-oracle.browser.test.ts)",
-        "seconds": 62
+        "seconds": 64
       },
       {
         "name": "receiver(e2e/resume-row-projection-oracle.browser.test.ts)",
@@ -353,11 +353,11 @@
       },
       {
         "name": "receiver(e2e/query-cross-adapter-oracle.browser.test.ts)",
-        "seconds": 42
+        "seconds": 48
       },
       {
         "name": "receiver(e2e/powersync-direct-persisted-receipt-oracle.browser.test.ts)",
-        "seconds": 36
+        "seconds": 37
       },
       {
         "name": "receiver(e2e/powersync-direct-request-boundary-oracle.browser.test.ts)",
@@ -365,7 +365,7 @@
       },
       {
         "name": "receiver(e2e/adapter-persisted-demand-acceptance-oracle.browser.test.ts)",
-        "seconds": 26
+        "seconds": 29
       },
       {
         "name": "receiver(e2e/powersync-direct-startup-oracle.browser.test.ts)",
@@ -377,11 +377,11 @@
       },
       {
         "name": "receiver(tests/opfs-fixture-cleanup.test.ts)",
-        "seconds": 15
+        "seconds": 17
       },
       {
         "name": "receiver(tests/query-rejected-write-cutoff-browser-fidelity.test.ts)",
-        "seconds": 9
+        "seconds": 11
       },
       {
         "name": "receiver(tests/trailbase-browser-fidelity.test.ts)",
@@ -389,7 +389,7 @@
       },
       {
         "name": "receiver(e2e/powersync-direct-mutation-oracle.browser.test.ts)",
-        "seconds": 4
+        "seconds": 5
       },
       {
         "name": "receiver(e2e/query-immediate-cache-oracle.browser.test.ts)",
