@@ -921,3 +921,14 @@ spelling and explicit writes that override inline writes. All 46
 transport and native receiving checks passed. Sweep `0c71a9d1e984`
 rejected all 33 candidates in the transport functions and the resolver
 call. Four peer anchors remain open from the original inventory.
+
+### Preserve startup acceptance before cache rotation
+
+The initial admission refactor dropped the startup metadata acceptance
+wait. The real Chromium generation-rotation history hit its deadline
+twice. Restoring the wait completed the same history in 4.5 seconds.
+Startup uses the accepted receipt before the source can rotate the
+managed cache. The inline acceptance call keeps its row-visibility
+contract.
+
+The final startup sweep `003a65d75569` rejected all 27 candidates.

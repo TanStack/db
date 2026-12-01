@@ -2965,9 +2965,9 @@ class PersistedCollectionRuntime<
         snapshot.latestSeq,
         snapshot.latestRowVersion,
       )
-      // Core accepts this metadata-only commit synchronously. The source
-      // can read the accepted metadata while publication is held.
-      void this.replaceCollectionMetadataSnapshot(snapshot.collectionMetadata)
+      await whenSyncAccepted(
+        this.replaceCollectionMetadataSnapshot(snapshot.collectionMetadata),
+      )
     }
     return admitted
   }
