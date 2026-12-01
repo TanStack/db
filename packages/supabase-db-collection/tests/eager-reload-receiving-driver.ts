@@ -3,6 +3,7 @@ import { QueryClient } from '@tanstack/query-core'
 import { z } from 'zod'
 import { observeEagerReload } from '../../db-adapter-conformance/tests/eager-reload-driver'
 import { supabaseCollectionOptions } from '../src/index'
+import { createDeferred } from '../../db/src/deferred'
 import { makeChannel } from './eager-receiving-driver'
 import type {
   EagerGateAdapter,
@@ -15,7 +16,7 @@ const schema = z.object({ id: z.string(), value: z.number() })
 let nextClient = 0
 
 export function controlledRead() {
-  let answer = Promise.withResolvers<() => Response>()
+  let answer = createDeferred<() => Response>()
   let failures = 0
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
@@ -54,7 +55,7 @@ export function controlledRead() {
       }) as unknown as EagerReloadSDK[`options`]
     },
     hold() {
-      answer = Promise.withResolvers<() => Response>()
+      answer = createDeferred<() => Response>()
     },
     deliver(rows: Array<StartupRow>) {
       answer.resolve(() =>

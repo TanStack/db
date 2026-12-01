@@ -2,6 +2,7 @@
  * QueryObserver deliver the actual initial rows, including empty results. */
 import { createCollection } from '@tanstack/db'
 import { startupRows } from '../../db-adapter-conformance/tests/persisted-startup-oracle'
+import { createDeferred } from '../../db/src/deferred'
 import { controlledRead } from './eager-reload-receiving-driver'
 import type {
   InitialReceiptHistory,
@@ -16,8 +17,8 @@ export async function observeSupabaseInitialReceipt(
   const provider = controlledRead()
   const options = provider.options(`receipt_rows`)
   const sync = options.sync.sync
-  const receipt = Promise.withResolvers<void>()
-  const reached = Promise.withResolvers<void>()
+  const receipt = createDeferred<void>()
+  const reached = createDeferred<void>()
   let apply: (() => Promise<void>) | undefined
   let pending = false
   let applied = false

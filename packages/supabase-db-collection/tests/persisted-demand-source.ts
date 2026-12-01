@@ -7,6 +7,7 @@ import { QueryClient } from '@tanstack/query-core'
 import { z } from 'zod'
 import { persistedCollectionOptions } from '../../db-sqlite-persistence-core/src'
 import { supabaseCollectionOptions } from '../src/index'
+import { createDeferred } from '../../db/src/deferred'
 import { makeChannel } from './eager-receiving-driver'
 import type { CollectionConfig } from '@tanstack/db'
 import type {
@@ -80,7 +81,7 @@ export const supabasePersistedDemandSource: DemandReceivingFactory = async (
       queries: { retry: false, staleTime: Infinity, gcTime: Infinity },
     },
   })
-  let responseGate = Promise.withResolvers<void>()
+  let responseGate = createDeferred<void>()
   let rows: ReadonlyArray<DemandRow> = []
   let answered = false
   let refusing = false
@@ -200,7 +201,7 @@ export const supabasePersistedDemandSource: DemandReceivingFactory = async (
     async hold() {
       await barrier()
       answered = false
-      responseGate = Promise.withResolvers<void>()
+      responseGate = createDeferred<void>()
     },
     async dispose() {
       refusing = true
