@@ -5962,9 +5962,10 @@ describe(`on-demand demand grammar`, () => {
  * the query's reload rejects with the crash's own error, not with the error
  * for a reload of an already crashed Collection. A later reload of the
  * first query is the app's own (R9): it starts a new run when the query
- * shows an error, so a query whose load failed becomes `ready` with row 1;
- * a ready query stays as it is, a crashed one stays `crashed`, and the other
- * query keeps what it showed. The driver settles loads in rounds until none
+ * shows an error, so a query whose load failed becomes `ready` with row 1
+ * and its reload fulfills; a ready query stays as it is and its reload
+ * fulfills; a crashed one stays `crashed` and its reload rejects (R7); the
+ * other query keeps what it showed. The driver settles loads in rounds until none
  * is pending (at most five), and the check compares every checkpoint.
  */
 type OnDemandRecoveryHistory = {
@@ -5985,7 +5986,8 @@ type OnDemandRecoveryExpected = {
     reload: `fulfilled` | `rejected` | `rejected with the crash` | `pending`
     pending: number
   }
-  retried: OnDemandRecoveryView | undefined
+  retried:
+    (OnDemandRecoveryView & { reload: `fulfilled` | `rejected` }) | undefined
 }
 const onDemandRecoveryHistories: ReadonlyArray<OnDemandRecoveryHistory> = (
   [`inside-sync`, `after-sync`] as const
@@ -6040,6 +6042,7 @@ function expectedOnDemandRecovery(
                 : { status: `ready`, rows: [1] },
               ...peers,
             ],
+            reload: history.loads === `crash` ? `rejected` : `fulfilled`,
           },
     settled: {
       source: `ready`,
@@ -6198,10 +6201,12 @@ async function runOnDemandRecovery(
     loads = `succeed`
     if (settled.queries[0]?.status === `error`)
       observe(`reach`, `a query's own reload follows its settled recovery`)
-    const retry = queries[0]!.reload().catch(() => undefined)
+    const retry = queries[0]!.reload().then(
+      () => `fulfilled` as const,
+      () => `rejected` as const,
+    )
     await settleLoads()
-    await retry
-    observe(`retried`, view())
+    observe(`retried`, { ...view(), reload: await retry })
   })
 
   async function settleLoads(): Promise<void> {
@@ -6493,6 +6498,167 @@ describe(`source failure and health oracle: recovery boundaries`, () => {
   })
 })
 
+/**
+ * Law (RULES R7 and R9): a query's `reload()` called while the query's
+ * reload is in flight returns that reload's promise, also when that reload
+ * settles before the call's own source reloads return. The recovery that a
+ * source's reload commit starts is such a reload. So the call starts no
+ * second run of the query, and its caller gets the recovery's outcome.
+ *
+ * The production path joins an on-demand source A to an eager source B.
+ * A fails its first load inside `sync()`, while B still loads its first
+ * ready. A's reload marks ready, which starts each query's recovery; the
+ * recovery's new run asks A for its data once (A serves every load at
+ * once) and then waits for B. The app then calls the first query's
+ * `reload()`.
+ *
+ * The history grammar is a finite product, run whole: how many queries read
+ * the sources (one or two), whether B then fails its first load or marks
+ * ready, and whether B does so in a microtask queued just before the call,
+ * so the recovery settles before the call's source reloads return, or just
+ * after the call.
+ *
+ * The model: B decides every recovery. When B fails, every query shows
+ * `error` and the call rejects; when B marks ready, every query is `ready`
+ * and the call fulfills. A has seen one request per query, the recovery's
+ * own: no second run of the first query asks again.
+ */
+type RecoveryJoinHistory = {
+  queries: 1 | 2
+  b: `fails` | `marks ready`
+  at: `before the call resumes` | `after the call`
+}
+type RecoveryJoinView = {
+  queries: Array<string>
+  reload: `fulfilled` | `rejected` | `pending`
+  requests: number
+}
+const recoveryJoinHistories: ReadonlyArray<RecoveryJoinHistory> = (
+  [1, 2] as const
+).flatMap((queries) =>
+  ([`fails`, `marks ready`] as const).flatMap((b) =>
+    ([`before the call resumes`, `after the call`] as const).map((at) => ({
+      queries,
+      b,
+      at,
+    })),
+  ),
+)
+const recoveryJoinStates = [
+  `a query's reload joins its recovery in flight`,
+] as const
+
+function expectedRecoveryJoin(history: RecoveryJoinHistory): RecoveryJoinView {
+  return {
+    queries: Array.from({ length: history.queries }, () =>
+      history.b === `fails` ? `error` : `ready`,
+    ),
+    reload: history.b === `fails` ? `rejected` : `fulfilled`,
+    requests: history.queries,
+  }
+}
+
+async function runRecoveryJoin(
+  history: RecoveryJoinHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  let runsA = 0
+  let requests = 0
+  let paramsB!: SyncParams
+  const a = createCollection<Row, number>({
+    id: `health-join-a-${Math.random().toString(36).slice(2)}`,
+    getKey: (row) => row.id,
+    syncMode: `on-demand`,
+    gcTime: 0,
+    sync: {
+      sync: (next) => {
+        if (++runsA === 1) next.fail(new Error(`A failed its first load`))
+        else next.markReady()
+        return {
+          loadSubset: () => {
+            requests++
+            return true
+          },
+        }
+      },
+    },
+  })
+  const b = createCollection<Row, number>({
+    id: `health-join-b-${Math.random().toString(36).slice(2)}`,
+    getKey: (row) => row.id,
+    gcTime: 0,
+    sync: { sync: (next) => void (paramsB = next) },
+  })
+  const queries = Array.from({ length: history.queries }, () =>
+    createLiveQueryCollection((q) =>
+      q.from({ a }).join({ b }, ({ a, b }) => eq(a.id, b.id)),
+    ),
+  )
+  const settleB = () => {
+    if (history.b === `fails`)
+      paramsB.fail(new Error(`B failed its first load`))
+    else paramsB.markReady()
+  }
+  const consoleError = console.error
+  console.error = () => {}
+  try {
+    await Promise.allSettled(queries.map((query) => query.preload()))
+    await a.reload()
+    await flushPromises()
+    if (
+      queries.every(
+        (query) => query.status === `error` && query._lifecycle.reloading,
+      )
+    )
+      observe(`reach`, `a query's reload joins its recovery in flight`)
+    let reloaded: RecoveryJoinView[`reload`] = `pending`
+    if (history.at === `before the call resumes`) queueMicrotask(settleB)
+    const reload = queries[0]!.reload().then(
+      () => (reloaded = `fulfilled`),
+      () => (reloaded = `rejected`),
+    )
+    if (history.at === `after the call`) queueMicrotask(settleB)
+    await reload
+    await flushPromises()
+    observe(`settled`, {
+      queries: queries.map(({ status }) => status),
+      reload: reloaded,
+      requests,
+    })
+  } finally {
+    console.error = consoleError
+    for (const query of queries) await query.cleanup()
+    await a.cleanup()
+    await b.cleanup()
+  }
+}
+
+describe(`source failure and health oracle: a reload joins the recovery`, () => {
+  oracleProperty<RecoveryJoinHistory, RecoveryJoinView>({
+    id: `source-health.recovery-join`,
+    law: {
+      statement: `A query's reload() called while its recovery is in flight returns that recovery, also when it settles before the call's source reloads return: the call starts no second run, and its caller gets the recovery's outcome.`,
+      authority: `RULES R7 (a reload in flight returns its promise) and R9, stated in this file's opening prose and ARCHITECTURE law 16.`,
+      limits: `An on-demand source joined to an eager source that still loads its first ready; one or two queries; the eager source settles its first load just before or just after the call; A serves every load at once.`,
+    },
+    owns: [`src/query/live/collection-config-builder.ts`],
+    histories: {
+      enumerated: recoveryJoinHistories,
+      states: recoveryJoinStates,
+    },
+    label: ({ queries, b, at }) => `${queries} queries, B ${b} ${at}`,
+    model: (history) => expectedRecoveryJoin(history),
+    driver: (history, observe) =>
+      withDeadline(runRecoveryJoin(history, observe)),
+    check: (_history, observations, expected) =>
+      differs(
+        `settled`,
+        `a reload in flight is the one the call returns`,
+        observations.find(({ checkpoint }) => checkpoint === `settled`)?.value,
+        expected,
+      ) ?? pass,
+  })
+})
 // ---------------------------------------------------------------------------
 // Lazy join demand grammar
 // ---------------------------------------------------------------------------

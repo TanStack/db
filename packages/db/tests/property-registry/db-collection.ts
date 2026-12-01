@@ -22,6 +22,7 @@ export const properties: ReadonlyArray<string> = [
   `source-health.lazy-demand-fixed`,
   `source-health.on-demand-recovery`,
   `source-health.recovery-boundaries`,
+  `source-health.recovery-join`,
   // section: lifecycle
   `subscription-lifecycle.cleaned-restart-demand`,
   `subscription-lifecycle.parked-reload-demand`,
@@ -109,7 +110,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/source-health-oracle.test.ts`,
     `source-health`,
-    `history-fixed overlap on-demand-reload on-demand-fixed lazy-demand-fixed on-demand-recovery recovery-boundaries`,
+    `history-fixed overlap on-demand-reload on-demand-fixed lazy-demand-fixed on-demand-recovery recovery-boundaries recovery-join`,
   ],
   // section: lifecycle
   [

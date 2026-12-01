@@ -1966,7 +1966,8 @@ every row before the top-K (a recorded limit).
     through a reload (RULES R9; the TLA+ model's NewQ, decision F1 (b);
     #2482). A query whose first load failed only through its own request
     waits for its own reload, and a source's cleanup under the query ends
-    the recovery: nothing recovers the query in place after it. After initial-query readiness, only `crashed` propagates: a query cannot keep
+    the recovery with its sources: after it, only the query's own reload
+    starts it again. After initial-query readiness, only `crashed` propagates: a query cannot keep
     serving rows from a Collection that cannot serve reads. Every other
     problem after initial-query readiness, including an on-demand source
     whose own first load fails then, leaves the query's status and rows

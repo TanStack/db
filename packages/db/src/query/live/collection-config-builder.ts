@@ -139,9 +139,7 @@ export class CollectionConfigBuilder<
   // or a `final` source cleanup under the query, waits for the query's own
   // reload. A crash ends the sync run itself.
   private failedRun: `sources` | `request` | `final` | undefined
-  // The query's reload that its sources' recovery started (R9). The query's
-  // own reload() returns it as the reload in flight (R7), also once its run
-  // has already crashed, so the caller gets that run's failure.
+  // The query's reload that its sources' recovery started (R9).
   private recovery: Promise<void> | undefined
   private lastSubsetError: unknown | undefined
   // The query's own reload: its new run publishes nothing until its graph
@@ -175,10 +173,18 @@ export class CollectionConfigBuilder<
     // Only a query that was not running starts: a cleanup that ends it during
     // the reload cancels the reload, as the app ended it.
     const ended = query?.status === `idle` || query?.status === `cleaned-up`
+    // A reload of the query in flight is the one this call returns (R7), also
+    // once it settles while the sources reload: one already running (joined
+    // here without starting a run), or the recovery that their reload commit
+    // starts, so the caller gets that run's failure, also a crash.
+    const inFlight = query?._lifecycle.reloading
+      ? query._lifecycle.beginReload()
+      : undefined
     const recovery = this.recovery
     await Promise.all(failed.map((collection) => collection.reload()))
     // Its preload is what lets a live query start its sources.
     if (ended) return query.preload()
+    if (inFlight) return inFlight
     if (this.recovery !== recovery) return this.recovery
     // The query reloads itself after its sources when its own node shows an
     // error (a failed first load or a request error); a reload of it already
