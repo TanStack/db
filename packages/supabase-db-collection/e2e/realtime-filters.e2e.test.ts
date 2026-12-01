@@ -52,7 +52,7 @@ for (const value of QUOTED_NAMES) {
         .where(({ row }) => eq(row.name, value))
         .select(({ row }) => ({ id: row.id, name: row.name })),
     )
-    const cleanup = await startFilteredRealtime(ctx, live)
+    const cleanup = await startFilteredRealtime(ctx, [live])
     try {
       const { error } = await other
         .from('users')
@@ -107,7 +107,7 @@ for (const c of COMPARISONS) {
         })
         .select(({ row }) => ({ id: row.id })),
     )
-    const cleanup = await startFilteredRealtime(ctx, live)
+    const cleanup = await startFilteredRealtime(ctx, [live])
     try {
       // The excluded row commits first; the matching row commits after it, so
       // its delivery is a later checkpoint than any delivery of the excluded
@@ -149,7 +149,7 @@ test('realtime filter neq (boolean) delivers only non-matching-value rows', asyn
       .where(({ row }) => not(eq(row.active, true)))
       .select(({ row }) => ({ id: row.id, active: row.active })),
   )
-  const cleanup = await startFilteredRealtime(ctx, live)
+  const cleanup = await startFilteredRealtime(ctx, [live])
   try {
     const { error } = await other
       .from('users')
@@ -181,7 +181,7 @@ test('realtime filter not.gt (negated comparison) is accepted server-side', asyn
       .where(({ row }) => not(gt(row.id, 100)))
       .select(({ row }) => ({ id: row.id })),
   )
-  const cleanup = await startFilteredRealtime(ctx, live)
+  const cleanup = await startFilteredRealtime(ctx, [live])
   try {
     const { error } = await other
       .from('users')
@@ -210,7 +210,7 @@ test('realtime filter in.(...) is accepted and matches list members', async ({
       .where(({ row }) => inArray(row.id, [301, 302]))
       .select(({ row }) => ({ id: row.id })),
   )
-  const cleanup = await startFilteredRealtime(ctx, live)
+  const cleanup = await startFilteredRealtime(ctx, [live])
   try {
     const { error } = await other
       .from('users')
@@ -237,7 +237,7 @@ test('realtime filter not.in excludes list members', async ({ other }) => {
       .where(({ row }) => not(inArray(row.id, [301])))
       .select(({ row }) => ({ id: row.id })),
   )
-  const cleanup = await startFilteredRealtime(ctx, live)
+  const cleanup = await startFilteredRealtime(ctx, [live])
   try {
     const { error } = await other
       .from('users')
@@ -270,7 +270,7 @@ test('realtime filter not.is.null is accepted and delivers rows', async ({
       .where(({ row }) => not(isNull(row.name)))
       .select(({ row }) => ({ id: row.id })),
   )
-  const cleanup = await startFilteredRealtime(ctx, live)
+  const cleanup = await startFilteredRealtime(ctx, [live])
   try {
     const { error } = await other
       .from('users')
@@ -297,7 +297,7 @@ test('realtime filter accepts a 100-member in.(...) list', async ({
       .where(({ row }) => inArray(row.id, ids))
       .select(({ row }) => ({ id: row.id })),
   )
-  const cleanup = await startFilteredRealtime(ctx, live)
+  const cleanup = await startFilteredRealtime(ctx, [live])
   try {
     const { error } = await other
       .from('users')
@@ -330,7 +330,7 @@ test('realtime filter with two AND-ed conditions is accepted and evaluated', asy
       .where(({ row }) => and(gt(row.id, 300), lt(row.id, 500)))
       .select(({ row }) => ({ id: row.id })),
   )
-  const cleanup = await startFilteredRealtime(ctx, live)
+  const cleanup = await startFilteredRealtime(ctx, [live])
   try {
     const { error } = await other
       .from('users')
@@ -365,7 +365,7 @@ test('UPDATE moving a row out of the filter window keeps it fresh', async ({
       .where(({ row }) => eq(row.active, true))
       .select(({ row }) => ({ id: row.id, active: row.active })),
   )
-  const cleanup = await startFilteredRealtime(ctx, live)
+  const cleanup = await startFilteredRealtime(ctx, [live])
   const aliceInBase = () => ctx.collection.toArray.find((r) => r.id === 1)
   try {
     // Seed: only Alice (id 1) is active, so she is synced into the base.
@@ -402,7 +402,7 @@ test('UPDATE moving a row into the filter window delivers it', async ({
       .where(({ row }) => eq(row.active, true))
       .select(({ row }) => ({ id: row.id })),
   )
-  const cleanup = await startFilteredRealtime(ctx, live)
+  const cleanup = await startFilteredRealtime(ctx, [live])
   try {
     // Seed: Bob (id 2) is inactive, so he starts outside the window.
     await vi.waitFor(
@@ -436,7 +436,7 @@ test('DELETE is delivered even while a server-side filter is active', async ({
       .where(({ row }) => eq(row.active, true))
       .select(({ row }) => ({ id: row.id })),
   )
-  const cleanup = await startFilteredRealtime(ctx, live)
+  const cleanup = await startFilteredRealtime(ctx, [live])
   const aliceInBase = () => ctx.collection.toArray.some((r) => r.id === 1)
   try {
     await vi.waitFor(() => expect(aliceInBase()).toBe(true), WAIT)
@@ -468,7 +468,7 @@ test('two filtered live queries over one collection stay isolated', async ({
       .where(({ row }) => eq(row.id, 302))
       .select(({ row }) => ({ id: row.id })),
   )
-  const cleanup = await startFilteredRealtime(ctx, liveX, liveY)
+  const cleanup = await startFilteredRealtime(ctx, [liveX, liveY])
   try {
     const { error } = await other
       .from('users')
@@ -498,7 +498,7 @@ test('an unsupported WHERE falls back to catch-all but still syncs', async ({
       .where(({ row }) => or(eq(row.name, 'Xavier'), eq(row.name, 'Yolanda')))
       .select(({ row }) => ({ id: row.id, name: row.name })),
   )
-  const cleanup = await startFilteredRealtime(ctx, live)
+  const cleanup = await startFilteredRealtime(ctx, [live], { filtered: false })
   try {
     const { error } = await other
       .from('users')
