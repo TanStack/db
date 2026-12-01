@@ -96,8 +96,8 @@ export const attachSupabaseListeners = <
   tableName: string,
   collection: Collection<T, TKey>,
   filters: URLSearchParams = new URLSearchParams(),
-  conversions: ColumnConversions = {},
-  health?: ChannelHealth,
+  conversions: ColumnConversions,
+  health: ChannelHealth,
 ): RealtimeSubscription => {
   const channel = supabase.channel(topic)
 
@@ -174,20 +174,25 @@ export const attachSupabaseListeners = <
   })
 
   // After the join, realtime-js keeps the channel and rejoins it on its own
-  // when the socket drops or a rejoin fails; each failure reaches this callback
-  // as CHANNEL_ERROR and the rejoin as SUBSCRIBED again. The outage is reported
-  // to the sync run's health while it lasts (HEALTH-1, HEALTH-2).
+  // when the socket drops or a rejoin fails; each failed attempt reaches this
+  // callback as CHANNEL_ERROR with its error or as TIMED_OUT without one, and
+  // the rejoin as SUBSCRIBED again. Every attempt is reported to the sync
+  // run's health while the outage lasts (HEALTH-1, HEALTH-2).
   let joined = false
   const outage = new Set<unknown>()
   channel.subscribe((status, error) => {
     if (joined) {
-      if (status === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR) {
-        const cause: unknown = error ?? new Error(`Realtime channel error`)
-        outage.add(cause)
-        health?.reportError(cause)
-      } else if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
-        for (const cause of outage) health?.reportHealthy(cause)
+      if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
+        for (const cause of outage) health.reportHealthy(cause)
         outage.clear()
+      } else if (status !== REALTIME_SUBSCRIBE_STATES.CLOSED) {
+        const cause: unknown =
+          error ??
+          new Error(
+            `Realtime channel ${status.toLowerCase().replace('_', ' ')}`,
+          )
+        outage.add(cause)
+        health.reportError(cause)
       }
       return
     }

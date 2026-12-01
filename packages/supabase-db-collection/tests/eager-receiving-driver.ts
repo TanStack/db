@@ -43,7 +43,14 @@ export function makeChannel() {
       return this
     },
     report(state: string, error?: Error) {
-      status?.(state, error)
+      // realtime-js dispatches the status from a socket message; a callback
+      // that throws there is an uncaught error, which this records as a
+      // detached rejection for HEALTH-5.
+      try {
+        status?.(state, error)
+      } catch (error) {
+        void Promise.reject(error)
+      }
     },
     registrations: () => listeners.map(({ registration }) => registration),
     deliver(event: Event, payload: unknown) {
@@ -63,6 +70,8 @@ const schema = z.object({
 })
 
 let nextClient = 0
+/** Injected failures reported as a rejoin timeout, by the oracle's index. */
+const timedOutFailures = new Set<number>()
 
 export const supabaseEagerDriver: EagerLiveSourceDriver = {
   adapter: `Supabase`,
@@ -74,13 +83,18 @@ export const supabaseEagerDriver: EagerLiveSourceDriver = {
   // delivery, so a delivery clears the reported outage.
   capabilities: new Set([`retry-policy`]),
   retryReportAfter: 1,
-  transientVariants: [`channel error`],
+  // A rejoin can also time out; realtime-js then reports TIMED_OUT with no
+  // error, and the adapter reports an error of its own for the attempt.
+  transientVariants: [`channel error`, `timed out`],
   changeCommits: `per-change`,
   valueKinds: jsonValueKinds,
   matchesFailure: (reported, failure) =>
     reported instanceof Error &&
-    /^conformance (?:provider|transient) failure \d+$/.test(reported.message) &&
-    reported.message.endsWith(` ${failure}`),
+    (timedOutFailures.has(failure)
+      ? reported.message === `Realtime channel timed out`
+      : /^conformance (?:provider|transient) failure \d+$/.test(
+          reported.message,
+        ) && reported.message.endsWith(` ${failure}`)),
   // Query Collection's public failure path also emits this diagnostic.
   declaredDiagnostic: (level, [message, error]) =>
     level === `error` &&
@@ -97,6 +111,8 @@ export function createSupabaseEagerFixture(
   tableName = `rows`,
   realtime = true,
 ): EagerLiveSourceFixture {
+  // The oracle numbers injected failures from zero in every history.
+  timedOutFailures.clear()
   const channels: Array<{
     channel: ReturnType<typeof makeChannel>
     releases: number
@@ -180,10 +196,15 @@ export function createSupabaseEagerFixture(
       // A failed attempt is what realtime-js reports to the open channels on
       // a socket loss or failed rejoin: `CHANNEL_ERROR` with the error.
       // Bindings stay attached, as realtime-js keeps them.
-      transientFailure: (error) => {
+      transientFailure: (error, variant) => {
         errored = true
+        const index = Number(error.message.split(` `).at(-1))
+        if (variant === 1) timedOutFailures.add(index)
+        else timedOutFailures.delete(index)
         for (const { channel, releases } of channels)
-          if (releases === 0) channel.report(`CHANNEL_ERROR`, error)
+          if (releases === 0)
+            if (variant === 1) channel.report(`TIMED_OUT`)
+            else channel.report(`CHANNEL_ERROR`, error)
       },
       deliverChanges(changes) {
         for (const { channel, releases } of channels) {

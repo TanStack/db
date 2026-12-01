@@ -8648,7 +8648,14 @@ fail: an adapter that never reports fails HEALTH-1 in 84 units; one that
 never clears on the rejoin fails HEALTH-2 in 64; one that reports before
 ready throws core's readiness assertion in 9. A first version that reported
 only the first error of an outage failed two units whose outage began
-before ready and continued after it. The earlier
+before ready and continued after it. The driver then gained a second failed
+attempt kind: realtime-js reports a rejoin that times out as `TIMED_OUT`
+with no error. On production that reported only `CHANNEL_ERROR`, 71 units
+failed HEALTH-1; the adapter now reports every failed attempt after the
+join, with an error of its own for a timeout, and the receiver's channel
+surfaces a callback that throws as a detached rejection, so a health report
+that throws fails HEALTH-5 instead of crashing the driver. Both hosts pass
+with 110 Node and 271 Chromium units. The earlier
 `transport-reconnect` declaration is withdrawn: for Supabase a socket loss
 and a retried attempt are the same `CHANNEL_ERROR`, and RECON-1 would have
 required the outage to stay out of health. Changes committed while the
