@@ -51,7 +51,7 @@ export const isSynced = <T extends object, TKey extends string | number>(
  * {@link isSynced} check and the write landing. The row is gone either way.
  * Retiring the sync run also cancels any direct write still queued for it.
  */
-const ignoreCancelledWrite = (error: unknown) => {
+export const ignoreCancelledWrite = (error: unknown) => {
   if (
     error instanceof SyncTransactionAbortedError ||
     error instanceof UpdateOperationItemNotFoundError ||

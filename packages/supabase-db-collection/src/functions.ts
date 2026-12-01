@@ -1,4 +1,3 @@
-import { DeleteOperationItemNotFoundError } from '@tanstack/query-db-collection'
 import {
   cursorCurrentToSearch,
   cursorWhereFromToSearch,
@@ -9,7 +8,7 @@ import {
   subsetParamsToSearch,
 } from './postgrest-filters'
 import { postgrestRequest } from './postgrest-request'
-import { isSynced } from './realtime'
+import { ignoreCancelledWrite } from './realtime'
 import { parseRow, serializeRow, usesParsedColumn } from './row-conversions'
 import type { ColumnConversions } from './row-conversions'
 import type {
@@ -495,22 +494,12 @@ export const supabaseOnDelete = async <TItem extends object>(
       })
 
       // The data has been deleted and confirmed by the server, so we can write
-      // it to the collection — unless Realtime already echoed the delete, in
-      // which case the synced row is gone and writing again would throw.
-      const key = collection.getKeyFromItem(mutation.original)
-      if (!isSynced(collection, key)) {
-        return
-      }
-      try {
-        await collection.utils.writeDelete(key)
-      } catch (error) {
-        // Direct writes are applied asynchronously, so a Realtime echo can
-        // remove the row between the check above and this write being applied.
-        // The row is gone either way, so the delete is already confirmed.
-        if (!(error instanceof DeleteOperationItemNotFoundError)) {
-          throw error
-        }
-      }
+      // it to the collection. A Realtime echo of the delete is held behind this
+      // persisting mutation and can land first; the row is gone either way, so
+      // the delete is confirmed.
+      await collection.utils
+        .writeDelete(collection.getKeyFromItem(mutation.original))
+        .catch(ignoreCancelledWrite)
     }),
   )
 }

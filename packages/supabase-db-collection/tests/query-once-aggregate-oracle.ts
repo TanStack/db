@@ -410,6 +410,21 @@ export const conversions = {
 export interface QueryOnceReceiver {
   seed: (rows: ReadonlyArray<SeedRow>) => Promise<void>
   client: () => { supabase: SupabaseClient; requests: Array<URL> }
+  /**
+   * A controlled PostgREST can hold its responses: while armed, every read
+   * stays pending until `release`, and a read whose signal aborts rejects as
+   * fetch does. The local stack cannot, so the cancellation state is declared
+   * only for receivers that supply this.
+   */
+  hold?: {
+    /** Hold every read after the next `after` served reads. */
+    arm: (after: number) => void
+    pending: () => number
+    signals: () => Array<AbortSignal | undefined>
+    /** Answer the oldest held read with a server error. */
+    fail: () => void
+    release: () => void
+  }
 }
 
 export function makeRowsCollection(

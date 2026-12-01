@@ -8946,15 +8946,37 @@ test of the server subset, which the parsed-order test implies because a
 cursor compares the order's columns; and two row-conversion unit tests
 dropped the `select` from their expected write URLs. The second sweep ran
 205 mutants: 159 killed, 0 crashed, 46 gaps. The remaining gaps fall into
-three groups that need new histories rather than fidelity: cancellation of
-an in-flight paged or chunked load, whose abort plumbing no history exercises
-because the controlled PostgREST answers at once; the cursor and offset
-parts of the subset query key, whose distinctness only two concurrent
-windows of one subset could show; and the key-order and page-boundary
-details of offset paging, which the two-row cap and total orders make
-indistinguishable in rows. Explicit request methods and signal arguments
-that the client defaults, and the widest-page URL estimate, are equivalent
-under these receivers.
+three groups that need new histories rather than fidelity. The controlled
+PostgREST can now hold its responses after a generated number of served
+reads, and the ordered-window oracle declares two states for receivers that
+supply the hold. In `cancelled oversized load`, an oversized membership load
+is split into chunk requests, the Collection is cleaned up while some are
+held, and the law requires every held request's signal to be aborted, the
+Collection `cleaned-up`, no request after the release, and no detached
+rejection. In `failed oversized chunk`, the receiver answers one held chunk
+request with a server error while its siblings are held; the load must
+reject, every sibling's signal must be aborted, and nothing follows the
+release. In `cancelled keyset continuation`, a window ordered by a tied score
+loads its first page, then its continuation's tie read and keyset read are
+held while the Collection is cleaned up; both signals must abort. Current
+production passes all three. The mutants that drop a request's signal, the
+abort of siblings on a chunk failure, or the caller's abort listener fail
+these states. The remaining abort-plumbing flags are the pre-aborted-signal
+branch, which Query Collection never reaches because it does not start a
+load with an aborted signal; the `once` option and the listener removal
+after settlement, which are housekeeping with no public effect; they stay
+open as equivalent under the receivers. The delete
+handler's synced-store guard was dead: while the handler runs, its own
+mutation is persisting, so a Realtime echo's direct delete is held until
+settlement and the row is still synced when the handler checks; the write
+now reuses the Realtime module's `ignoreCancelledWrite`, which treats the
+row's absence as the confirmation it is. The two remaining groups are the
+cursor and offset parts of the subset query key, whose distinctness only two
+concurrent windows of one subset could show, and the key-order and
+page-boundary details of offset paging, which the two-row cap and total
+orders make indistinguishable in rows. Explicit request methods and signal
+arguments that the client defaults, and the widest-page URL estimate, are
+equivalent under these receivers.
 
 The filtered ordered-window oracle also moved into a shared module,
 `tests/ordered-window-oracle.ts`, that the local-stack e2e receiver and the

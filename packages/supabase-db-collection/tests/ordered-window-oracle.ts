@@ -32,7 +32,11 @@ import fc from 'fast-check'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { supabaseQueryFn } from '../src/functions'
 import { conversions, makeRowsCollection } from './query-once-aggregate-oracle'
-import type { QueryOnceReceiver, SeedRow } from './query-once-aggregate-oracle'
+import type {
+  QueryOnceReceiver,
+  RowsCollection,
+  SeedRow,
+} from './query-once-aggregate-oracle'
 
 const convertedCursorStates = [
   `converted cursor`,
@@ -53,20 +57,195 @@ const windowStates = [
   `mixed order continuation`,
   ...convertedCursorStates,
 ] as const
-const windowHistory = fc.record({
-  beforeMatch: fc.integer({ min: 2, max: 7 }),
-  hits: fc.integer({ min: 1, max: 4 }),
-  limit: fc.integer({ min: 1, max: 4 }),
-  extraMembers: fc.integer({ min: 720, max: 770 }),
-  predicate: fc.constantFrom(...windowStates),
-})
-type WindowHistory =
-  typeof windowHistory extends fc.Arbitrary<infer T> ? T : never
+// Cleanup of the Collection aborts the sync run's in-flight loads: the
+// request signals abort, and a response that arrives afterwards publishes
+// nothing and issues no further request. Only a receiver that can hold its
+// responses reaches this state (`QueryOnceReceiver.hold`).
+// A chunk whose request fails aborts its sibling requests, and the load
+// rejects with no partial rows.
+const CANCELLED = `cancelled oversized load`
+const FAILED_CHUNK = `failed oversized chunk`
+// A keyset continuation reads the boundary ties and the rows past them; a
+// cleanup while those reads are held aborts both.
+const CANCELLED_CONTINUATION = `cancelled keyset continuation`
+const heldStates = [CANCELLED, FAILED_CHUNK, CANCELLED_CONTINUATION] as const
+const isHeld = (predicate: Predicate): boolean =>
+  heldStates.some((state) => state === predicate)
+type Predicate = (typeof windowStates)[number] | (typeof heldStates)[number]
+interface WindowHistory {
+  beforeMatch: number
+  hits: number
+  limit: number
+  extraMembers: number
+  predicate: Predicate
+  /** Reads the receiver answers before it starts holding (held states). */
+  holdAfter: number
+}
+const windowHistoryOver = (predicates: ReadonlyArray<Predicate>) =>
+  fc.record({
+    beforeMatch: fc.integer({ min: 2, max: 7 }),
+    hits: fc.integer({ min: 1, max: 4 }),
+    limit: fc.integer({ min: 1, max: 4 }),
+    extraMembers: fc.integer({ min: 720, max: 770 }),
+    predicate: fc.constantFrom(...predicates),
+    holdAfter: fc.integer({ min: 0, max: 2 }),
+  }) as fc.Arbitrary<WindowHistory>
+type Cancellation = {
+  held: boolean
+  allAborted: boolean
+  status: string | null
+  loadSettled: `fulfilled` | `rejected` | null
+  requestsAfterRelease: number
+  detached: Array<string>
+}
 
 function usesConvertedCursor(
-  predicate: WindowHistory[`predicate`],
+  predicate: Predicate,
 ): predicate is (typeof convertedCursorStates)[number] {
   return convertedCursorStates.some((state) => state === predicate)
+}
+
+/**
+ * Starts an oversized membership load, which the adapter splits into several
+ * chunk requests, with the receiver holding every response. Once a request is
+ * held, the Collection is cleaned up. Every held request's signal must be
+ * aborted by then; releasing the responses afterwards must publish nothing,
+ * issue no further request, and leave no detached rejection.
+ */
+async function cancelHeldLoad(
+  receiver: QueryOnceReceiver,
+  collection: RowsCollection,
+  requests: Array<URL>,
+  matchingIds: Array<number>,
+  extraMembers: number,
+  limit: number,
+  holdAfter: number,
+  failChunk: boolean,
+): Promise<Cancellation> {
+  const hold = receiver.hold!
+  const detached: Array<string> = []
+  const record = (error: unknown) => detached.push(String(error))
+  process.on(`unhandledRejection`, record)
+  // A failing chunk needs a sibling in flight: hold from the first read, so
+  // every chunk's first request is held at once. Fillers match no row, so a
+  // chunk rarely needs a second page.
+  hold.arm(failChunk ? 0 : holdAfter)
+  const fillers = Array.from(
+    { length: extraMembers },
+    (_, index) => 100_000_000 + index,
+  )
+  const live = createLiveQueryCollection((q) =>
+    q
+      .from({ row: collection })
+      .where(({ row }) => inArray(row.id, [...matchingIds, ...fillers]))
+      .orderBy(({ row }) => row.id)
+      .limit(limit),
+  )
+  let loadSettled: Cancellation[`loadSettled`] = null
+  const load = live.preload().then(
+    () => {
+      loadSettled = `fulfilled`
+    },
+    () => {
+      loadSettled = `rejected`
+    },
+  )
+  try {
+    // The chunks load concurrently; wait for more than one request to be held
+    // when one of them is to fail, so a sibling is in flight to abort.
+    const needed = failChunk ? 2 : 1
+    for (let turn = 0; hold.pending() < needed && turn < 50; turn++)
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    const held = hold.pending() >= needed
+    if (failChunk) {
+      hold.fail()
+      await load
+    } else {
+      await live.cleanup()
+      await collection.cleanup()
+    }
+    const signals = hold.signals()
+    const allAborted =
+      signals.length > 0 && signals.every((signal) => signal?.aborted === true)
+    const before = requests.length
+    hold.release()
+    await load
+    for (let turn = 0; turn < 5; turn++)
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    return {
+      held,
+      allAborted,
+      status: failChunk ? null : collection.status,
+      loadSettled: failChunk ? loadSettled : null,
+      requestsAfterRelease: requests.length - before,
+      detached,
+    }
+  } finally {
+    if (failChunk) await live.cleanup()
+    process.off(`unhandledRejection`, record)
+  }
+}
+
+/**
+ * Loads the first page of a window ordered by a tied score, then holds the
+ * continuation's reads (the boundary ties and the rows past them) and cleans
+ * the Collection up while they are held. Every held request's signal must be
+ * aborted; the release must publish nothing and issue no further request.
+ */
+async function cancelHeldContinuation(
+  receiver: QueryOnceReceiver,
+  collection: RowsCollection,
+  requests: Array<URL>,
+  limit: number,
+  holdAfter: number,
+): Promise<Cancellation> {
+  const hold = receiver.hold!
+  const detached: Array<string> = []
+  const record = (error: unknown) => detached.push(String(error))
+  process.on(`unhandledRejection`, record)
+  const live = createLiveQueryCollection((q) =>
+    q
+      .from({ row: collection })
+      .orderBy(({ row }) => row.score)
+      .limit(limit),
+  )
+  const window = createLiveQueryWindowController(live, { pageSize: limit })
+  const unsubscribe = window.subscribe(() => {})
+  try {
+    await window.preload()
+    // The continuation issues the tie read and the keyset read together, so
+    // at most one of them can be answered before the hold starts.
+    hold.arm(Math.min(holdAfter, 1))
+    const next = window.fetchNextPage().then(
+      () => undefined,
+      () => undefined,
+    )
+    for (let turn = 0; hold.pending() === 0 && turn < 50; turn++)
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    const held = hold.pending() > 0
+    unsubscribe()
+    window.dispose()
+    await live.cleanup()
+    await collection.cleanup()
+    const signals = hold.signals()
+    const allAborted =
+      signals.length > 0 && signals.every((signal) => signal?.aborted === true)
+    const before = requests.length
+    hold.release()
+    await next
+    for (let turn = 0; turn < 5; turn++)
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    return {
+      held,
+      allAborted,
+      status: collection.status,
+      loadSettled: null,
+      requestsAfterRelease: requests.length - before,
+      detached,
+    }
+  } finally {
+    process.off(`unhandledRejection`, record)
+  }
 }
 
 /**
@@ -84,6 +263,10 @@ export function registerOrderedWindowOracle({
   limits: string
   receiver: QueryOnceReceiver
 }): void {
+  const predicates: ReadonlyArray<Predicate> = receiver.hold
+    ? [...windowStates, ...heldStates]
+    : windowStates
+  const windowHistory = windowHistoryOver(predicates)
   oracleProperty({
     id,
     owns,
@@ -97,13 +280,13 @@ export function registerOrderedWindowOracle({
       runs: 16,
       fixedSeeds: [2413],
       states: [
-        ...windowStates,
+        ...predicates,
         `page past provider cap`,
         `expanded converted window`,
         `native cursor past a tie group`,
       ],
       constructed: [
-        ...windowStates.map((predicate) => ({
+        ...predicates.map((predicate) => ({
           name: predicate,
           enters: [predicate],
           build: (input: WindowHistory) => ({ ...input, predicate }),
@@ -142,6 +325,24 @@ export function registerOrderedWindowOracle({
       ],
     },
     model: ({ beforeMatch, hits, limit, predicate }) => {
+      if (isHeld(predicate)) {
+        const failed = predicate === FAILED_CHUNK
+        const cancellation: Cancellation = {
+          held: true,
+          allAborted: true,
+          status: failed ? null : `cleaned-up`,
+          loadSettled: failed ? `rejected` : null,
+          requestsAfterRelease: 0,
+          detached: [],
+        }
+        return {
+          initial: null,
+          settled: null,
+          isolatedCursor: null,
+          convertedCursorRows: null,
+          cancellation,
+        }
+      }
       if (usesConvertedCursor(predicate)) {
         // The cursor owes both spellings of the boundary and the first limit
         // later rows. Extras are available for local filtering and ordering.
@@ -160,6 +361,7 @@ export function registerOrderedWindowOracle({
                   id: start + index,
                   amount: index < 2 ? boundary : boundary + (index - 1) * step,
                 })),
+          cancellation: null,
         }
       }
       if (predicate === `mixed order continuation`) {
@@ -179,6 +381,7 @@ export function registerOrderedWindowOracle({
               return { id, amount: position === limit ? 9 : 10 + position }
             })
             .sort((a, b) => a.id - b.id),
+          cancellation: null,
         }
       }
       if (
@@ -200,6 +403,7 @@ export function registerOrderedWindowOracle({
               : null,
           isolatedCursor: ids,
           convertedCursorRows: null,
+          cancellation: null,
         }
       }
       // In the lexical text range, uppercase Z precedes lowercase a under
@@ -225,13 +429,16 @@ export function registerOrderedWindowOracle({
         ),
         isolatedCursor: null,
         convertedCursorRows: null,
+        cancellation: null,
       }
     },
     driver: async (
-      { beforeMatch, hits, limit, predicate, extraMembers },
+      { beforeMatch, hits, limit, predicate, extraMembers, holdAfter },
       observe,
     ) => {
       const tied = predicate === `tied native continuation`
+      // The held continuation reads the same tied rows.
+      const tiedRows = tied || predicate === CANCELLED_CONTINUATION
       const nativeDescending = predicate === `descending native cursor`
       const convertedCursor = usesConvertedCursor(predicate)
       const convertedDescending = predicate === `descending converted cursor`
@@ -256,7 +463,7 @@ export function registerOrderedWindowOracle({
             ? cursorAmounts.length
             : mixed
               ? 2 * (limit + 1)
-              : tied || nativeDescending
+              : tiedRows || nativeDescending
                 ? 2 * limit + 1
                 : beforeMatch + hits,
         },
@@ -288,7 +495,7 @@ export function registerOrderedWindowOracle({
             ? i <= limit
               ? 20
               : 10
-            : tied || nativeDescending
+            : tiedRows || nativeDescending
               ? i <= limit
                 ? 20
                 : nativeDescending
@@ -306,6 +513,31 @@ export function registerOrderedWindowOracle({
       )
       try {
         const matchingIds = rows.slice(beforeMatch).map(({ id }) => id)
+        if (isHeld(predicate)) {
+          observe(
+            `cancelled load`,
+            predicate === CANCELLED_CONTINUATION
+              ? await cancelHeldContinuation(
+                  receiver,
+                  collection,
+                  requests,
+                  limit,
+                  holdAfter,
+                )
+              : await cancelHeldLoad(
+                  receiver,
+                  collection,
+                  requests,
+                  matchingIds,
+                  extraMembers,
+                  limit,
+                  holdAfter,
+                  predicate === FAILED_CHUNK,
+                ),
+          )
+          observe(`reach`, predicate)
+          return
+        }
         const readContinuation = async () => {
           const live = createLiveQueryCollection((q) => {
             const source = q.from({ row: collection })
@@ -406,6 +638,9 @@ export function registerOrderedWindowOracle({
                         .where(({ row }) => lt(row.label, `a`))
                         .orderBy(({ row }) => row.id)
                         .limit(limit)
+                    default:
+                      // The held and cursor predicates returned above.
+                      throw new Error(`no window query for ${predicate}`)
                   }
                 })
         if (tied || nativeDescending || convertedCursor || mixed) {
@@ -541,6 +776,19 @@ export function registerOrderedWindowOracle({
       }
     },
     check: ({ predicate, limit }, trace, expected) => {
+      if (expected.cancellation) {
+        const actual = trace.find(
+          ({ checkpoint }) => checkpoint === `cancelled load`,
+        )?.value
+        return JSON.stringify(actual) === JSON.stringify(expected.cancellation)
+          ? pass
+          : violation(
+              `cancelled load`,
+              `cleanup did not cancel the in-flight load`,
+              `cleanup cancels in-flight loads`,
+              { actual, expected: expected.cancellation },
+            )
+      }
       const loadFailure = trace.find(
         ({ checkpoint }) => checkpoint === `load failure`,
       )

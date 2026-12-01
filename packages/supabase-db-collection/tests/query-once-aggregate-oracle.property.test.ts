@@ -406,13 +406,70 @@ function respond(rows: ReadonlyArray<Wire>, url: URL): Response {
   })
 }
 
+/** Responses the controlled PostgREST is holding, with their request signals. */
+const holding = {
+  armed: false,
+  /** Reads served up to this count still answer at once. */
+  armAt: 0,
+  pending: [] as Array<{
+    signal?: AbortSignal
+    settle: (response: Response) => void
+    response: Response
+  }>,
+}
+const hold = {
+  arm: (after: number) => {
+    holding.armed = true
+    holding.armAt = served + after
+  },
+  pending: () => holding.pending.length,
+  signals: () => holding.pending.map(({ signal }) => signal),
+  fail: () => {
+    holding.pending
+      .shift()
+      ?.settle(
+        Response.json(
+          {
+            code: `XX000`,
+            message: `internal error`,
+            details: null,
+            hint: null,
+          },
+          { status: 500 },
+        ),
+      )
+  },
+  release: () => {
+    holding.armed = false
+    for (const { settle, response } of holding.pending.splice(0))
+      settle(response)
+  },
+}
+
 function controlledPostgrest(rows: ReadonlyArray<Wire>): typeof fetch {
   return (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input))
     try {
       if ((init?.method ?? `GET`) !== `GET`)
         throw failure(`PGRST100`, `only GET is controlled`)
-      return Promise.resolve(respond(rows, url))
+      const response = respond(rows, url)
+      if (!holding.armed || served <= holding.armAt)
+        return Promise.resolve(response)
+      // A held read settles on release or failure, or rejects when its
+      // signal aborts, as fetch does.
+      return new Promise<Response>((resolve, reject) => {
+        const signal = init?.signal ?? undefined
+        holding.pending.push({ signal, settle: resolve, response })
+        signal?.addEventListener(
+          `abort`,
+          () =>
+            reject(
+              (signal.reason as unknown) ??
+                new DOMException(`The operation was aborted.`, `AbortError`),
+            ),
+          { once: true },
+        )
+      })
     } catch (error) {
       const { code, message } =
         error instanceof PostgrestFailure
@@ -436,6 +493,7 @@ let table: ReadonlyArray<Wire> = []
 let serial = 0
 
 const controlledReceiver = {
+  hold,
   seed: (rows: ReadonlyArray<SeedRow>) => {
     table = rows.map((row) => ({ ...row }))
     return Promise.resolve()
