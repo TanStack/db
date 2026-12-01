@@ -57,6 +57,7 @@ export const properties: ReadonlyArray<string> = [
   `persistence.same-term-notice-after-reset`,
   `persistence.eager-reset-during-startup-metadata`,
   `persistence.startup-stream-fences-peer-metadata`,
+  `persistence.reset-recovery-releases-source`,
   `persistence.bounded-read-source-authority-during-hold`,
   `persistence.covered-metadata-from-newer-read`,
   `persistence.gap-trigger-across-provider-positions`,
@@ -182,6 +183,11 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
     `db-sqlite-persistence-core/tests/persisted-targeted-row-authority-oracle.test.ts`,
     `persistence`,
     `targeted-notice-for-held-row`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/persisted-reset-recovery-oracle.test.ts`,
+    `persistence`,
+    `reset-recovery-releases-source`,
   ],
   [
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,

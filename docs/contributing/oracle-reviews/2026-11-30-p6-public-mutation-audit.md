@@ -840,3 +840,17 @@ reload histories before and after the change. The retained Playwright
 reload and cache-claim witnesses passed three checks. The SQLite
 affected suites passed 2,551 tests during this refactor. Seven original
 anchors remain open.
+
+### A reset callback starts scoped recovery
+
+An eager reset can publish its truncate before it reads new rows. When
+that publication starts scoped recovery, the reset leaves the read
+to recovery. The source must be able to commit its authoritative rebuild
+after recovery settles. A context left over from an earlier peer reload
+would strand that receipt.
+
+The fixed and random campaigns construct the callback and after-read cuts
+five times each. All 11 checks passed. At seed 2220047 the new property
+rejected M3488, which skips retiring the previous read context, and M3483
+and M3486, which can strand the next reset. The comparison observes the
+source receipt and row. Six anchors remain from the original inventory.

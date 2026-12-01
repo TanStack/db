@@ -34,6 +34,7 @@ const config = defineConfig({
         `tests/persisted-targeted-row-authority-oracle.test.ts`,
         `tests/persisted-retired-peer-work-oracle.test.ts`,
         `tests/persisted-reload-replacement-oracle.test.ts`,
+        `tests/persisted-reset-recovery-oracle.test.ts`,
         `tests/persisted-readiness-oracle.test.ts`,
         `tests/persisted-sync-problem-oracle.test.ts`,
         `tests/sqlite-resume-snapshot-oracle.test.ts`,

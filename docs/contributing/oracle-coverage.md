@@ -5957,6 +5957,10 @@ The on-demand startup stream property delivers a delayed notice after
 metadata-only startup. The source keeps the cleared metadata absent. The
 neighboring history applies a new notice at the next stream position.
 
+The eager reset recovery property starts scoped recovery from a Collection
+change callback or after the reset read. It observes whether the source
+can commit and publish a rebuild after recovery.
+
 The reload-class witness now also registers each of its 30 fixed histories
 as a Vitest case on real Chromium OPFS. Both entry points use the same
 browser driver, model, and reload comparison.
