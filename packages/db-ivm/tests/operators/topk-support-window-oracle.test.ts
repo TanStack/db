@@ -708,12 +708,12 @@ describe.each([
           (_, i) => 100 + 2 * i + (i >= 5 ? 2 + 2 * (count % 3) : 0),
         )
         recorder.at(`initial batch`)
-        const initialKeys = keysFor(initial)
-        if (batch(initialKeys, []) === false) return
+        const initialBatchKeys = keysFor(initial)
+        if (batch(initialBatchKeys, []) === false) return
         observe(`reach`, `load empty window`)
         recorder.record(
           `monotone initial load comparison budget`,
-          comparisons <= initialKeys.length * 2,
+          comparisons <= initialBatchKeys.length * 2,
           true,
         )
         recorder.at(`small mixed batch`)
