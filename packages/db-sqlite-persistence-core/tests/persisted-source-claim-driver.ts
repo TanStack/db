@@ -23,6 +23,7 @@ export type SourceClaimCut =
   | `recovery-during-renewal`
   | `ordinary-recovery-during-renewal`
   | `ordinary-recovery-after-renewal`
+  | `ordinary-recovery-after-refused-renewal`
   | `ordinary-expired-after-renewal`
   | `ordinary-expired-after-live-check`
   | `ordinary-expired-at-turn`
@@ -101,6 +102,7 @@ export async function runSourceClaimHistory(
   let now = 1_000_000
   const ttl = 120_000
   let measuring = false
+  let refusedRenewal = false
   const store = await open(
     `source-claim-${++sequence}`,
     [{ id: `shared`, title: `cached`, detail: `unseen durable field` }],
@@ -183,6 +185,14 @@ export async function runSourceClaimHistory(
     renewCacheGenerationClaim:
       scope.renewCacheGenerationClaim &&
       (async (...args) => {
+        if (
+          measuring &&
+          !refusedRenewal &&
+          history.cut === `ordinary-recovery-after-refused-renewal`
+        ) {
+          refusedRenewal = true
+          return undefined
+        }
         const expiration = await scope.renewCacheGenerationClaim!(...args)
         if (
           measuring &&
@@ -444,7 +454,9 @@ export async function runSourceClaimHistory(
         (history.cut !== `ordinary-recovery-after-renewal` ||
           continuation.recoveryBeforeApplication) &&
         (!history.cut.startsWith(`ordinary-expired-after-`) ||
-          continuation.expiryBeforeApplication),
+          continuation.expiryBeforeApplication) &&
+        (history.cut !== `ordinary-recovery-after-refused-renewal` ||
+          refusedRenewal),
       requestLocalReadFailed: premise.requestLocalReadFailed,
       baselineReads,
       rotations,

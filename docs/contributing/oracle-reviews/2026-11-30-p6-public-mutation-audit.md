@@ -1057,3 +1057,22 @@ controls passed. The fixed implementation passes 31 tests, including
 the neighboring ordinary abort and supersession cases. The
 seed-2220047 sweep c1b5b4a8d6a6 rejected all 24 variants of the list and
 dependency check.
+
+### Isolate Chromium receiving histories
+
+The full reload suite timed out at generation rotation when histories
+shared a Chromium context. Fresh standalone Chromium runs reproduced
+the law at both published revisions 7c1b62c89 and 4073e50f1 in under four
+seconds. The receiving runner now closes each context before starting
+the next history. It preserves the real worker, OPFS database, and
+shared comparison. All 30 Vitest reload checks passed in isolated
+contexts, including the generation-rotation and determinism checks.
+
+The Playwright witness registers every original fixed history as its own
+test with the same page driver. All 29 Playwright histories passed.
+Chromium source receiving properties
+also retain context cleanup errors in their public comparisons. The
+refused-renewal history runs against the recording provider, native SQLite,
+and Chromium Worker OPFS. The driver has the provider refuse renewal while
+the wrapper's local clock still sees a live claim. It checks the rejected
+receipt and the next durable write in the replacement generation.

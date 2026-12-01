@@ -6,10 +6,7 @@ import {
   fixedReloadHistories,
 } from '../../db-sqlite-persistence-core/tests/reload-class-oracle'
 import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
-import {
-  captureBrowserHistory,
-  startAdapterChromium,
-} from '../tests/adapter-chromium-host'
+import { startAdapterChromium } from '../tests/adapter-chromium-host'
 
 let browser: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
 
@@ -42,8 +39,9 @@ oracleProperty({
   driver: async (history, observe) => {
     const host = browser
     if (!host) throw new Error(`Chromium reload receiving host did not start`)
-    const result = await captureBrowserHistory(host, async () => ({
-      violations: await host.page.evaluate(
+    const result = await host.captureFreshHistory(async (page) => ({
+      cleanupErrors: [],
+      violations: await page.evaluate(
         (input) => window.runReloadClassHistory!(input),
         history,
       ),
@@ -55,7 +53,7 @@ oracleProperty({
       `reload comparison`,
       `real OPFS reload preserves rows and respects the work budget`,
       trace.find(({ checkpoint }) => checkpoint === `reload comparison`)?.value,
-      { violations: [], browserErrors: [] },
+      { violations: [], browserErrors: [], cleanupErrors: [] },
     ) ?? pass,
   timeout: 120_000,
 })
