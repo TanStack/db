@@ -1013,3 +1013,31 @@ checks, including the constructed and generated histories in both
 campaigns. The two reentry properties and the held-seed property pass
 all 37 checks on production. Together these observations reject all
 36 current Collection write variants.
+
+### Subscription delivery and the retired reload tail
+
+A notice belongs to the sync run that subscribed. A transport can retain
+an in-flight delivery across cleanup and reattachment. Processing a
+synchronous delivery also waits until the subscription succeeds. An
+unsuccessful setup never starts provider replay.
+
+The old receiver started replay after cleanup, after reattachment, and
+during failed subscription setup. Its generated comparison failed
+eight checks. Both campaigns now construct all five delivery cuts five
+times each. The active delivery and successful setup controls still
+start replay. The replacement subscription keeps receiving notices.
+Capturing the admitted Collection removes the two optional accesses
+from the targeted receiver.
+
+A retired local-only reload can also warm a fresh acquisition that
+reuses its exact request object. The original lifetime mutant made it
+settle synchronously before its new storage scope opened. The oracle
+gates that scope, compares the acquisition's return value, then checks
+the settled row. Both campaigns construct reload from the key callback
+and after peer publication five times each.
+
+The two receiving suites pass all 184 checks. The main seed-2220047
+sweep 304b0f84210c rejected 17 of 19 variants. The complementary
+4c7c57b14a43 run rejected both remaining targeted row variants and
+confirmed the retired reload fence. All 112 anchors in the original
+inventory are closed. The separate upstream source audit stays open.

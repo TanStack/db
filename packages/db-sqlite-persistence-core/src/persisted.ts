@@ -5280,12 +5280,27 @@ class PersistedCollectionRuntime<
       this.persistence.adapter,
       this.cacheGenerationClaim?.claimId,
     )
-    this.coordinatorUnsubscribe = this.persistence.coordinator.subscribe(
-      this.storageCollectionId,
-      (message) => {
-        this.onCoordinatorMessage(message)
-      },
-    )
+    const lifecycleGeneration = this.lifecycleGeneration
+    // A synchronous provider can deliver before subscribe returns. Start
+    // processing only after successful setup, in that same delivery order.
+    const pending: Array<ProtocolEnvelope<unknown>> = []
+    let unsubscribe: (() => void) | undefined
+    let deliver = (message: ProtocolEnvelope<unknown>): void => {
+      pending.push(message)
+    }
+    try {
+      unsubscribe = this.persistence.coordinator.subscribe(
+        this.storageCollectionId,
+        (message) => deliver(message),
+      )
+    } finally {
+      deliver = (message) => {
+        if (unsubscribe && lifecycleGeneration === this.lifecycleGeneration)
+          this.onCoordinatorMessage(message)
+      }
+    }
+    this.coordinatorUnsubscribe = unsubscribe
+    pending.forEach(deliver)
   }
 
   private onCoordinatorMessage(message: ProtocolEnvelope<unknown>): void {
@@ -5777,6 +5792,8 @@ class PersistedCollectionRuntime<
     adapter: HydrationPersistenceAdapter,
     continuesHydrationCycle = false,
   ): Promise<void> {
+    // The notice and each replay delta were admitted for a bound Collection.
+    const collection = this.collection!
     const lifecycleGeneration = this.lifecycleGeneration
     this.noteNamedPeerWrites(txCommitted)
     if (this.scopedRecovery) {
@@ -5831,8 +5848,8 @@ class PersistedCollectionRuntime<
         this.activeSubsets.size > 0 &&
         txCommitted.changedRows.length > 0) ||
       txCommitted.changedRows.some(({ key, value }) => {
-        if (this.collection?.base.has(key as TKey)) return true
-        const held = this.collection?._state.getAcceptedSyncedRow(key as TKey)
+        if (collection.base.has(key as TKey)) return true
+        const held = collection._state.getAcceptedSyncedRow(key as TKey)
         return held !== undefined && !equalPersistedSnapshotValues(held, value)
       })
     if (hasRepeatedChange || hasChangedAndDeletedKey || needsChangedRowRead) {

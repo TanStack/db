@@ -5986,6 +5986,11 @@ metadata inside an open transaction, and settled rows and receipts. It
 covers retired controls, invalidated transactions, invalid keys, duplicate
 and equal inserts, and the development diagnostic for a reused row.
 
+The retired peer oracle checks delivery to the original coordinator
+subscription before and after cleanup, including during setup. It also
+reuses a request object after a peer callback reloads the Collection.
+Before the new storage scope opens, a repeated acquisition must wait.
+
 The reload-class witness now also registers each of its 30 fixed histories
 as a Vitest case on real Chromium OPFS. Both entry points use the same
 browser driver, model, and reload comparison.

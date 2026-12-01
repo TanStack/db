@@ -21,6 +21,7 @@ import type {
   HydrationPersistenceAdapter,
   PersistedStorageTarget,
 } from '../src'
+import type { ProtocolEnvelope } from '../src/persisted'
 import type { Todo, TodoSyncParams } from './persisted-support'
 
 const cuts = [`targeted scope admission`, `rejected replay reply`] as const
@@ -1091,4 +1092,304 @@ oracleProperty({
     trace.flatMap(({ checkpoint, value }) =>
       checkpoint === `reached` ? [value as string] : [],
     ),
+})
+
+// A transport can dispatch a notice before it unregisters its callback.
+// The callback still belongs to the subscription that received it. A
+// rejection during subscribe also ends the work that subscription started.
+const deliveryCuts = [
+  `live subscription`,
+  `delivery after cleanup`,
+  `delivery after reattachment`,
+  `subscription succeeds after dispatch`,
+  `subscription fails after dispatch`,
+] as const
+type DeliveryCut = { cut: (typeof deliveryCuts)[number]; version: number }
+const deliveryLaw = `retired subscriptions start no peer replay`
+
+oracleProperty<DeliveryCut, unknown>({
+  id: `persistence.peer-delivery-belongs-to-its-subscription`,
+  law: {
+    statement: `A notice dispatched to a coordinator subscription can start replay while that subscription is live. Delayed delivery after cleanup or reattachment starts no replay. A notice delivered during setup starts replay only after setup succeeds. The replacement subscription can still receive notices.`,
+    authority: `The Collection cleanup and sync-run contracts in the project glossary and the persistence provider's subscription boundary.`,
+    limits: `A controlled eager receiver. One valid gap notice dispatched while a subscription is live, then delivered before cleanup, after cleanup, after reattachment, or during successful or failed subscription setup.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.attachCoordinatorSubscription`,
+    `src/persisted.ts#PersistedCollectionRuntime.processCommittedTxUnsafe`,
+    `src/persisted.ts#PersistedCollectionRuntime.invalidateFromTargetedTxUnsafe`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      cut: fc.constantFrom(...deliveryCuts),
+      version: fc.integer({ min: 2, max: 100 }),
+    }),
+    fixedSeeds: [2_220_090],
+    runs: 8,
+    states: deliveryCuts,
+    constructed: deliveryCuts.map((cut) => ({
+      name: cut,
+      enters: [cut],
+      build: (history) => ({ ...history, cut }),
+    })),
+  },
+  model: ({ cut }) => ({
+    setup: cut === `subscription fails after dispatch` ? `failed` : `ready`,
+    deliveredReplay:
+      cut === `live subscription` ||
+      cut === `subscription succeeds after dispatch`
+        ? 1
+        : 0,
+    replayDuringSetup: 0,
+    nextReplay: cut === `delivery after reattachment` ? 1 : 0,
+  }),
+  driver: async ({ cut, version }, observe) => {
+    const id = `peer-subscription-${version}`
+    const coordinator = createCoordinatorHarness()
+    const adapter = createRecordingAdapter()
+    const onMessage: Array<(message: ProtocolEnvelope<unknown>) => void> = []
+    const payload = {
+      type: `tx:committed`,
+      txId: `gap-notice`,
+      term: 1,
+      seq: version,
+      latestRowVersion: version,
+      requiresFullReload: true,
+    }
+    const message: ProtocolEnvelope<unknown> = {
+      v: 1,
+      dbName: `test-db`,
+      collectionId: id,
+      senderId: `peer`,
+      ts: 0,
+      payload,
+    }
+
+    let replayDuringSetup = 0
+    const subscribe = coordinator.subscribe
+    coordinator.subscribe = (storageId, deliver) => {
+      onMessage.push(deliver)
+      if (
+        cut === `subscription succeeds after dispatch` ||
+        cut === `subscription fails after dispatch`
+      ) {
+        deliver(message)
+        replayDuringSetup = coordinator.pullSinceCalls
+      }
+      if (cut === `subscription fails after dispatch`)
+        throw new Error(`subscription failed during setup`)
+      return subscribe(storageId, deliver)
+    }
+    coordinator.setPullSinceResponse({
+      type: `rpc:pullSince:res`,
+      rpcId: `pending-peer-replay`,
+      ok: true,
+      latestTerm: 1,
+      latestSeq: version,
+      latestRowVersion: version,
+      requiresFullReload: true,
+    })
+
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id,
+        getKey: (row) => row.id,
+        sync: { sync: (source) => source.markReady() },
+        persistence: { adapter, coordinator },
+      }),
+    )
+    try {
+      const setup = await collection.preload().then(
+        () => `ready`,
+        () => `failed`,
+      )
+      const dispatch = onMessage[0]
+      if (
+        cut === `delivery after cleanup` ||
+        cut === `delivery after reattachment`
+      )
+        await collection.cleanup()
+      if (cut === `delivery after reattachment`) await collection.preload()
+      if (cut !== `subscription succeeds after dispatch`) dispatch?.(message)
+      await flushAsyncWork()
+      const deliveredReplay = coordinator.pullSinceCalls
+
+      if (cut === `delivery after reattachment`) {
+        coordinator.emit(payload, message.senderId, id)
+        await flushAsyncWork()
+      }
+      observe(`subscription delivery reached`, cut)
+      observe(`peer replay after delivery`, {
+        setup,
+        deliveredReplay,
+        replayDuringSetup,
+        nextReplay: coordinator.pullSinceCalls - deliveredReplay,
+      })
+    } finally {
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `subscription delivery reached` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `peer replay after delivery`,
+      deliveryLaw,
+      trace.find(
+        ({ checkpoint }) => checkpoint === `peer replay after delivery`,
+      )?.value,
+      expected,
+    ) ?? pass,
+})
+
+// A new run can acquire the same request object while the old peer read
+// unwinds. Only the new run's own read can make that request synchronous.
+const retainedRequestCuts = [
+  `reload from the peer row callback`,
+  `reload after peer publication`,
+] as const
+type RetainedRequest = {
+  cut: (typeof retainedRequestCuts)[number]
+  rank: number
+}
+const retainedRequestLaw = `a retired reload cannot warm new demand`
+
+oracleProperty<RetainedRequest, unknown>({
+  id: `persistence.retired-reload-cannot-warm-new-demand`,
+  law: {
+    statement: `A fresh acquisition of the same demand waits for its own storage read. The old peer reload cannot make a repeated acquisition settle synchronously before that fresh read.`,
+    authority: `The Collection cleanup, sync-run, and acquisition contracts in the project glossary and the persistence read admission law.`,
+    limits: `A local-only on-demand Collection, one reused request object, and an unscheduled provider. Gate the fresh acquisition at the storage scope before hydration starts.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`,
+    `src/persisted.ts#PersistedCollectionRuntime.loadHydratedSubset`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      cut: fc.constantFrom(...retainedRequestCuts),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_091],
+    runs: 8,
+    states: retainedRequestCuts,
+    constructed: retainedRequestCuts.map((cut) => ({
+      name: cut,
+      enters: [cut],
+      build: (history) => ({ ...history, cut }),
+    })),
+  },
+  model: ({ rank }) => ({
+    laterLoadIsSynchronous: false,
+    finalRow: { id: `a`, title: `Peer row ${rank}` },
+  }),
+  driver: async ({ cut, rank }, observe) => {
+    const id = `retired-reload-tail-${rank}`
+    const options = {}
+    const coordinator = createCoordinatorHarness()
+    const adapter = createRecordingAdapter([{ id: `a`, title: `Old row` }])
+    const reloadEntered = createEventGate()
+    const freshScopeEntered = createEventGate()
+    const releaseFreshScope = createEventGate()
+    const value = { id: `a`, title: `Peer row ${rank}` }
+    let reloading = false
+    let reload: Promise<void> | undefined
+    let replacementScopes = 0
+    const acquisitions: Array<true | Promise<void>> = []
+    adapter.isHydrationScopeScheduled = () => false
+    adapter.runInHydrationScope = async (run) => {
+      // The restarted local-only Collection takes one startup scope. The
+      // first requested subset waits at the next scope, before hydration.
+      if (reloading && ++replacementScopes === 2) {
+        freshScopeEntered.resolve()
+        await releaseFreshScope.promise
+      }
+      return run(adapter)
+    }
+    const startReplacement = () => {
+      reloading = true
+      reload = collection.reload()
+      acquisitions.push(collection._sync.loadSubset(options))
+      reloadEntered.resolve()
+    }
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id,
+        syncMode: `on-demand`,
+        getKey: (row) => {
+          if (
+            !reloading &&
+            cut === `reload from the peer row callback` &&
+            row.title === value.title
+          )
+            startReplacement()
+          return row.id
+        },
+        persistence: { adapter, coordinator },
+      }),
+    )
+    try {
+      collection.startSyncImmediate()
+      await collection.stateWhenReady()
+      await collection._sync.loadSubset(options)
+      adapter.rows.set(value.id, value)
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          txId: `peer-row`,
+          term: 1,
+          seq: 1,
+          latestRowVersion: 1,
+          changedRows: [{ key: value.id, value }],
+          deletedKeys: [],
+          rowMetadataMutations: [],
+          requiresFullReload: false,
+        },
+        undefined,
+        id,
+      )
+      if (cut === `reload after peer publication`) {
+        await flushAsyncWork()
+        startReplacement()
+      }
+      await atPersistedOracleCheckpoint(
+        reloadEntered.promise,
+        `fresh run started`,
+      )
+      await atPersistedOracleCheckpoint(
+        freshScopeEntered.promise,
+        `fresh acquisition has not reached storage`,
+      )
+      await flushAsyncWork()
+      const laterLoad = collection._sync.loadSubset(options)
+      acquisitions.push(laterLoad)
+      observe(`retired reload demand reached`, cut)
+      releaseFreshScope.resolve()
+      await Promise.all([reload, ...acquisitions])
+      observe(`fresh demand's receipt and final row`, {
+        laterLoadIsSynchronous: laterLoad === true,
+        finalRow: collection.base.get(value.id),
+      })
+    } finally {
+      releaseFreshScope.resolve()
+      await collection.cleanup()
+      await Promise.allSettled([reload, ...acquisitions])
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `retired reload demand reached` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `fresh demand's receipt and final row`,
+      retainedRequestLaw,
+      trace.find(
+        ({ checkpoint }) =>
+          checkpoint === `fresh demand's receipt and final row`,
+      )?.value,
+      expected,
+    ) ?? pass,
 })

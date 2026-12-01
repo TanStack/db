@@ -82,6 +82,8 @@ export const properties: ReadonlyArray<string> = [
   `persistence.restarted-receiver-accepts-current-notice`,
   `persistence.peer-replay-publishes-row-outcome`,
   `persistence.retired-peer-work-leaves-fresh-preload-unblocked`,
+  `persistence.peer-delivery-belongs-to-its-subscription`,
+  `persistence.retired-reload-cannot-warm-new-demand`,
   `persistence.retired-replay-cannot-hold-fresh-source-commit`,
   `persistence.resume-baseline-cleanup-settlement`,
   `persistence.reconciliation-scope-cleanup-settlement`,
@@ -169,7 +171,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db-sqlite-persistence-core/tests/persisted-retired-peer-work-oracle.test.ts`,
     `persistence`,
-    `retired-peer-work-leaves-fresh-preload-unblocked retired-replay-cannot-hold-fresh-source-commit resume-baseline-cleanup-settlement reconciliation-scope-cleanup-settlement`,
+    `retired-peer-work-leaves-fresh-preload-unblocked peer-delivery-belongs-to-its-subscription retired-reload-cannot-warm-new-demand retired-replay-cannot-hold-fresh-source-commit resume-baseline-cleanup-settlement reconciliation-scope-cleanup-settlement`,
   ],
   [
     `db-sqlite-persistence-core/tests/persisted-peer-read-authority-oracle.test.ts`,
