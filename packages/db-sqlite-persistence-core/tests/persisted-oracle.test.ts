@@ -3154,7 +3154,8 @@ describe(`persistedCollectionOptions`, () => {
     },
     model: ({ cut, value }) => ({
       startup: `ready`,
-      beforeReset: cut === `reset after startup` ? `Before ${value}` : undefined,
+      beforeReset:
+        cut === `reset after startup` ? `Before ${value}` : undefined,
       afterReset: `After ${value}`,
       afterStartup: `After ${value}`,
       sourceCursor:
@@ -3291,6 +3292,120 @@ describe(`persistedCollectionOptions`, () => {
         startupResetLaw,
         trace.find(
           ({ checkpoint }) => checkpoint === `source after reset startup`,
+        )?.value,
+        expected,
+      ) ?? pass,
+  })
+
+  // An on-demand source can start with metadata evidence and no loaded row.
+  // A delayed notice from before that evidence must still recover from
+  // current durable state. It cannot reopen a cleared rowless metadata key.
+  const startupPositionCuts = [
+    `earlier term notice`,
+    `next term notice`,
+  ] as const
+  const startupPositionLaw = `startup stream evidence fences delayed notices`
+  type StartupPositionHistory = {
+    cut: (typeof startupPositionCuts)[number]
+    rank: number
+  }
+  oracleProperty<StartupPositionHistory, { rank: number } | undefined>({
+    id: `persistence.startup-stream-fences-peer-metadata`,
+    law: {
+      statement: `A source that has read only its startup metadata rejects a delayed rowless set that a later durable delete already cleared. It applies a new rowless set at the next stream position.`,
+      authority: `Sync metadata session decisions D11 and D15, and the glossary on the publicly applied row version.`,
+      limits: `An unmanaged on-demand Collection, no row demand, and one delayed or current notice. The older notice has no replay capability.`,
+    },
+    owns: [
+      `src/persisted.ts#PersistedCollectionRuntime.loadStartupMetadataInternal`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        cut: fc.constantFrom(...startupPositionCuts),
+        rank: fc.integer({ min: 1, max: 100 }),
+      }),
+      fixedSeeds: [2_220_079],
+      runs: 8,
+      states: startupPositionCuts,
+      constructed: startupPositionCuts.map((cut) => ({
+        name: cut,
+        enters: [cut],
+        build: (history) => ({ ...history, cut }),
+      })),
+    },
+    model: ({ cut, rank }) =>
+      cut === `next term notice` ? { rank } : undefined,
+    driver: async ({ cut, rank }, observe) => {
+      const delayed = cut === `earlier term notice`
+      const id = `startup-notice-${rank}`
+      const adapter = createRecordingAdapter()
+      const coordinator = createCoordinatorHarness()
+      delete coordinator.pullSince
+      const read = adapter.loadResumeSnapshot
+      adapter.loadResumeSnapshot = async (target, options) => ({
+        ...(await read(target, options)),
+        latestTerm: 2,
+        latestSeq: 0,
+        latestRowVersion: delayed ? 2 : 0,
+      })
+      let source!: TodoSyncParams
+      const collection = createCollection(
+        persistedCollectionOptions<Todo, string>({
+          id,
+          syncMode: `on-demand`,
+          getKey: (row) => row.id,
+          persistence: { adapter, coordinator },
+          sync: {
+            sync: (controls) => {
+              source = controls
+              source.markReady()
+            },
+          },
+        }),
+      )
+      try {
+        collection.startSyncImmediate()
+        await collection.stateWhenReady()
+        coordinator.emit(
+          {
+            type: `tx:committed`,
+            txId: `rowless-set-${rank}`,
+            term: delayed ? 1 : 3,
+            seq: 1,
+            latestRowVersion: 1,
+            requiresFullReload: false,
+            changedRows: [],
+            deletedKeys: [],
+            rowMetadataMutations: [
+              { type: `set`, key: `rowless`, value: { rank } },
+            ],
+          },
+          undefined,
+          id,
+        )
+        await flushAsyncWork()
+        observe(`startup notice reached`, cut)
+        observe(
+          `rowless metadata after startup notice`,
+          source.metadata?.row.get(`rowless`),
+        )
+      } finally {
+        await collection.cleanup()
+      }
+    },
+    reached: (_, trace) =>
+      trace.flatMap(({ checkpoint, value }) =>
+        checkpoint === `startup notice reached`
+          ? [value as (typeof startupPositionCuts)[number]]
+          : [],
+      ),
+    check: (_, trace, expected) =>
+      differs(
+        `rowless metadata after startup notice`,
+        startupPositionLaw,
+        trace.find(
+          ({ checkpoint }) =>
+            checkpoint === `rowless metadata after startup notice`,
         )?.value,
         expected,
       ) ?? pass,

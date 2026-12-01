@@ -806,3 +806,16 @@ audit judges 53 startup metadata candidates. The main run rejected 27;
 the initial-baseline comparison then rejected one more. Twenty-five
 anchors in the startup function remain open. Thirteen anchors remain
 open from the original inventory.
+
+### Metadata-only startup observes the durable stream position
+
+An on-demand source starts after its metadata read with no active row
+demand. A delayed earlier-term notice names a rowless value that a
+later durable delete cleared. The receiver leaves the metadata absent.
+The neighboring history delivers the next current notice and checks
+that its named value appears. The fixed and random campaigns construct
+five histories per cut.
+
+At seed 2220047 the two focused startup properties passed 22 tests.
+Dropping the startup stream observation (M1196) failed the comparison
+on the delayed value. Twenty-four anchors in that function remain open.

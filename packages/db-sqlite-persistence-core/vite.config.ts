@@ -31,6 +31,7 @@ const config = defineConfig({
         `tests/persisted-peer-claim-admission-oracle.test.ts`,
         `tests/persisted-peer-gap-demand-oracle.test.ts`,
         `tests/persisted-peer-read-authority-oracle.test.ts`,
+        `tests/persisted-targeted-row-authority-oracle.test.ts`,
         `tests/persisted-retired-peer-work-oracle.test.ts`,
         `tests/persisted-reload-replacement-oracle.test.ts`,
         `tests/persisted-readiness-oracle.test.ts`,
