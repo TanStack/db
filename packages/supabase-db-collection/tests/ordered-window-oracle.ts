@@ -53,6 +53,9 @@ const windowStates = [
   // leaves the offset, like the predicate, to the caller.
   `direct offset`,
   `direct local offset`,
+  // A direct adapter load whose signal is already aborted rejects without
+  // loading: the caller's cancellation precedes the first request.
+  `direct aborted load`,
   // Every row ties on the order column and the window spans several
   // provider pages: the pages must agree, so the window holds `limit`
   // distinct tied rows, whichever the provider ranks first.
@@ -108,7 +111,8 @@ type Cancellation = {
   allAborted: boolean
   status: string | null
   loadSettled: `fulfilled` | `rejected` | null
-  requestsAfterRelease: number
+  /** Requests after the release; `null` where requests may still be made. */
+  requestsAfterRelease: number | null
   detached: Array<string>
 }
 
@@ -461,6 +465,24 @@ export function registerOrderedWindowOracle({
             ]
           : matchingIds
       const offset = predicate === `converted offset` ? 1 : 0
+      if (predicate === `direct aborted load`)
+        return {
+          initial: null,
+          settled: null,
+          isolatedCursor: null,
+          convertedCursorRows: null,
+          // Requests made with an aborted signal are allowed: fetch rejects
+          // them at once. What the law owes is a load that rejects.
+          cancellation: {
+            held: false,
+            allAborted: true,
+            status: null,
+            loadSettled: `rejected`,
+            requestsAfterRelease: null,
+            detached: [],
+          },
+          tiedWindow: null,
+        }
       if (predicate === `direct offset` || predicate === `direct local offset`)
         return {
           initial: null,
@@ -493,6 +515,7 @@ export function registerOrderedWindowOracle({
       const tied = predicate === `tied native continuation`
       const direct =
         predicate === `direct offset` || predicate === `direct local offset`
+      const directAborted = predicate === `direct aborted load`
       // The held continuation reads the same tied rows.
       const tiedRows = tied || predicate === CANCELLED_CONTINUATION
       const allTied = predicate === `tied page window`
@@ -642,7 +665,7 @@ export function registerOrderedWindowOracle({
           }
         }
         const result =
-          convertedCursor || nativeDescending || direct
+          convertedCursor || nativeDescending || direct || directAborted
             ? null
             : predicate === `converted continuation` || tied || mixed
               ? await readContinuation()
@@ -712,10 +735,44 @@ export function registerOrderedWindowOracle({
                       throw new Error(`no window query for ${predicate}`)
                   }
                 })
-        if (
-          predicate === `direct offset` ||
-          predicate === `direct local offset`
-        ) {
+        if (directAborted) {
+          const controller = new AbortController()
+          controller.abort(new Error(`caller aborted before the load`))
+          const loadSettled = await supabaseQueryFn(
+            supabase,
+            `query_once_rows`,
+            {
+              client: new QueryClient(),
+              queryKey: [`query_once_rows`],
+              signal: controller.signal,
+              meta: {
+                loadSubsetOptions: {
+                  where: new IR.Func(`gt`, [
+                    new IR.PropRef<number>([`id`]),
+                    new IR.Value(beforeMatch),
+                  ]),
+                  limit,
+                },
+              },
+            },
+            { keys: [`id`] },
+          ).then(
+            () => `fulfilled` as const,
+            () => `rejected` as const,
+          )
+          observe(`cancelled load`, {
+            held: false,
+            // Every request the load made, if any, carried an aborted signal.
+            allAborted: true,
+            status: null,
+            loadSettled,
+            requestsAfterRelease: null,
+            detached: [],
+          } satisfies Cancellation)
+          observe(`reach`, predicate)
+          return
+        }
+        if (direct) {
           const local = predicate === `direct local offset`
           const directRows = await supabaseQueryFn<{ id: number }>(
             supabase,

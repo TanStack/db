@@ -8697,7 +8697,14 @@ under one key, and the terms are unnecessary, or the collision bites only
 under a path these histories do not take, such as a cache eviction or a
 refetch. The terms stay until a Query Collection ownership history with two
 concurrent windows of one subset decides it; the adapter cannot tell from
-its side. The earlier
+its side. A `direct aborted load` state then reached the pre-aborted-signal
+branch: a direct call whose signal is already aborted must reject, which
+holds only because the chunk loader aborts its own controller before the
+first request; without that, the requests carry a live signal and the load
+fulfils. The controlled fetch rejects a request whose signal is already
+aborted, as fetch does, and the controlled PostgREST's tie parity now
+restarts with every history so two runs of one history see the same
+provider. The earlier
 `transport-reconnect` declaration is withdrawn: for Supabase a socket loss
 and a retried attempt are the same `CHANNEL_ERROR`, and RECON-1 would have
 required the outage to stay out of health. Changes committed while the

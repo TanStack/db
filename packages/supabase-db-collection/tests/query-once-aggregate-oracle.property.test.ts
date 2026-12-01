@@ -425,19 +425,17 @@ const hold = {
   pending: () => holding.pending.length,
   signals: () => holding.pending.map(({ signal }) => signal),
   fail: () => {
-    holding.pending
-      .shift()
-      ?.settle(
-        Response.json(
-          {
-            code: `XX000`,
-            message: `internal error`,
-            details: null,
-            hint: null,
-          },
-          { status: 500 },
-        ),
-      )
+    holding.pending.shift()?.settle(
+      Response.json(
+        {
+          code: `XX000`,
+          message: `internal error`,
+          details: null,
+          hint: null,
+        },
+        { status: 500 },
+      ),
+    )
   },
   release: () => {
     holding.armed = false
@@ -449,6 +447,12 @@ const hold = {
 function controlledPostgrest(rows: ReadonlyArray<Wire>): typeof fetch {
   return (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input))
+    // fetch rejects at once for a signal that is already aborted.
+    if (init?.signal?.aborted)
+      return Promise.reject(
+        (init.signal.reason as unknown) ??
+          new DOMException(`The operation was aborted.`, `AbortError`),
+      )
     try {
       if ((init?.method ?? `GET`) !== `GET`)
         throw failure(`PGRST100`, `only GET is controlled`)
@@ -496,6 +500,9 @@ const controlledReceiver = {
   hold,
   seed: (rows: ReadonlyArray<SeedRow>) => {
     table = rows.map((row) => ({ ...row }))
+    // Tie order depends on the count of served reads; a history starts at
+    // zero so that two runs of it see the same provider.
+    served = 0
     return Promise.resolve()
   },
   client: () => {
