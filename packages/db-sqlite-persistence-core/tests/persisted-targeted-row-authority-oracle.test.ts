@@ -190,3 +190,139 @@ oracleProperty<TargetNotice, unknown>({
       expected,
     ) ?? pass,
 })
+
+// A complete list of deletes can publish while SQLite's next read is held.
+// A full-reload notice carries no such evidence, so it waits for that read.
+const deletionEnvelopes = [
+  `below the targeted capacity`,
+  `at the targeted capacity`,
+  `full reload`,
+] as const
+type DeletionEnvelope = {
+  envelope: (typeof deletionEnvelopes)[number]
+  rank: number
+}
+const deletionPublicationLaw = `named deletes do not wait for a redundant read`
+
+oracleProperty<DeletionEnvelope, unknown>({
+  id: `persistence.targeted-deletes-at-capacity`,
+  law: {
+    statement: `An eager receiver publishes a contiguous notice with only named deletes while its next provider read is held. A full reload publishes its durable rows after that read.`,
+    authority: `The exact targeted envelope and bounded reload work contracts. The sender uses a targeted envelope for up to 128 deleted keys.`,
+    limits: `Eager Collection, one contiguous delete-only or full-reload notice, and controlled storage. All deleted keys were public. The unrelated row stays visible.`,
+  },
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.invalidateFromTargetedTxUnsafe`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      envelope: fc.constantFrom(...deletionEnvelopes),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_081],
+    runs: 8,
+    states: deletionEnvelopes,
+    constructed: deletionEnvelopes.map((envelope) => ({
+      name: envelope,
+      enters: [envelope],
+      build: (history) => ({ ...history, envelope }),
+    })),
+  },
+  model: ({ envelope, rank }) => ({
+    beforeRead: {
+      namedRow: envelope === `full reload` ? `Row ${rank}` : undefined,
+      enteredRead: envelope === `full reload`,
+    },
+    afterRead: [`Kept ${rank}`],
+  }),
+  driver: async ({ envelope, rank }, observe) => {
+    const id = `targeted-capacity-${rank}`
+    const count =
+      envelope === `below the targeted capacity`
+        ? 127
+        : envelope === `at the targeted capacity`
+          ? 128
+          : 129
+    const rows = Array.from({ length: count }, (_, index) => ({
+      id: `row-${index}`,
+      title: `Row ${rank}`,
+    }))
+    const adapter = createRecordingAdapter([
+      ...rows,
+      { id: `kept`, title: `Kept ${rank}` },
+    ])
+    const coordinator = createCoordinatorHarness()
+    const releaseRead = createEventGate()
+    let holdRead = false
+    let enteredRead = false
+    const readMetadata = adapter.loadCollectionMetadata
+    if (!readMetadata) throw new Error(`Expected provider metadata read`)
+    adapter.loadCollectionMetadata = async (...args) => {
+      if (holdRead) {
+        enteredRead = true
+        await releaseRead.promise
+      }
+      return readMetadata(...args)
+    }
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id,
+        getKey: (row) => row.id,
+        persistence: { adapter, coordinator },
+        sync: { sync: ({ markReady }) => markReady() },
+      }),
+    )
+    try {
+      await collection.preload()
+      for (const row of rows) adapter.rows.delete(row.id)
+      holdRead = true
+      coordinator.emit(
+        {
+          type: `tx:committed`,
+          term: 1,
+          seq: 1,
+          latestRowVersion: 1,
+          txId: `deletion-envelope`,
+          ...(envelope === `full reload`
+            ? { requiresFullReload: true }
+            : {
+                requiresFullReload: false,
+                changedRows: [],
+                deletedKeys: rows.map(({ id }) => id),
+                rowMetadataMutations: [],
+              }),
+        },
+        undefined,
+        id,
+      )
+      await flushAsyncWork()
+      const beforeRead = {
+        namedRow: collection.base.get(`row-0`)?.title,
+        enteredRead,
+      }
+      holdRead = false
+      releaseRead.resolve()
+      await flushAsyncWork()
+      observe(`delete envelope reached`, envelope)
+      observe(`delete envelope result`, {
+        beforeRead,
+        afterRead: [...collection.base.values()].map(({ title }) => title),
+      })
+    } finally {
+      releaseRead.resolve()
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `delete envelope reached` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `delete envelope result`,
+      deletionPublicationLaw,
+      trace.find(({ checkpoint }) => checkpoint === `delete envelope result`)
+        ?.value,
+      expected,
+    ) ?? pass,
+})

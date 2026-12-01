@@ -64,6 +64,7 @@ export const properties: ReadonlyArray<string> = [
   `persistence.paged-peer-notice-window`,
   `persistence.gap-fallback-retains-demand`,
   `persistence.targeted-notice-for-held-row`,
+  `persistence.targeted-deletes-at-capacity`,
   `persistence.peer-reload-claim-admission`,
   `persistence.peer-reload-overlaps-replacement-baseline`,
   `persistence.scoped-notice-refreshes-demand`,
@@ -182,7 +183,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db-sqlite-persistence-core/tests/persisted-targeted-row-authority-oracle.test.ts`,
     `persistence`,
-    `targeted-notice-for-held-row`,
+    `targeted-notice-for-held-row targeted-deletes-at-capacity`,
   ],
   [
     `db-sqlite-persistence-core/tests/persisted-reset-recovery-oracle.test.ts`,

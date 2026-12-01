@@ -5960,6 +5960,9 @@ neighboring history applies a new notice at the next stream position.
 The eager reset recovery property starts scoped recovery from a Collection
 change callback or after the reset read. It observes whether the source
 can commit and publish a rebuild after recovery.
+The targeted row owner also compares complete delete notices at 127 and
+128 keys with a full reload. The named deletions publish while the
+provider read is held. The full reload waits for durable row evidence.
 
 The reload-class witness now also registers each of its 30 fixed histories
 as a Vitest case on real Chromium OPFS. Both entry points use the same

@@ -854,3 +854,16 @@ five times each. All 11 checks passed. At seed 2220047 the new property
 rejected M3488, which skips retiring the previous read context, and M3483
 and M3486, which can strand the next reset. The comparison observes the
 source receipt and row. Six anchors remain from the original inventory.
+
+### A complete delete notice at capacity
+
+The sender's targeted envelope can name 128 deletes. Those names supply
+all the row evidence for a contiguous delete-only notice. A receiver
+applies the deletes while an unrelated provider read would block. The
+full-reload control waits for its provider read.
+
+Both campaigns construct the 127-key, 128-key, and full-reload cuts five
+times each. The oracle rejects treating a 128-key targeted notice as a
+full reload (M3211 in the earlier inventory, M3204 in the current one).
+The targeted and reset-recovery suites passed 45 checks at seed 2220047.
+Five anchors remain open from the original inventory.
