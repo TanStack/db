@@ -1,4 +1,6 @@
 import { fc } from '@fast-check/vitest'
+import { createCollection } from '@tanstack/db'
+import { persistedCollectionOptions } from '../src'
 import {
   constructRegime,
   historyRegimes,
@@ -24,7 +26,12 @@ import {
   seedReinsertReloadReplay,
   sessionHistoryArbitrary,
 } from '../../db/tests/sync-metadata-session-oracle'
-import { oracleProperty, violation } from '../../db/tests/oracle-property'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-property'
 import { createPersistedDriver } from './sync-metadata-session-persisted-driver'
 import {
   registerKeptMetadataDurabilityProperty,
@@ -38,11 +45,17 @@ import {
   observeSessionRun,
   sessionRunCalibrations,
 } from './sync-metadata-session-runs'
+import {
+  atPersistedOracleCheckpoint,
+  createEventGate,
+  createRecordingAdapter,
+} from './persisted-support'
 import type {
   ConstructedRegime,
   SessionAction,
   SessionGrammar,
 } from '../../db/tests/sync-metadata-session-oracle'
+import type { Todo, TodoSyncParams } from './persisted-support'
 import type { OwedSessionRun, SessionRun } from './sync-metadata-session-runs'
 
 /**
@@ -1385,4 +1398,219 @@ oracleProperty({
   check: (_plan, observations, owed) =>
     checkSessionRuns(observations, owed, { constructive: false }),
   timeout: 240_000,
+})
+
+// The source can read queued metadata with or without an open transaction.
+// An open write also takes precedence over a queued write of the same key.
+const dependencyCuts = [
+  `passive read before abort`,
+  `read inside successor`,
+  `read queued set from list`,
+  `read queued delete from list`,
+  `list excludes queued key`,
+  `set before get`,
+  `set before list`,
+  `delete before list`,
+] as const
+type MetadataDependency = { cut: (typeof dependencyCuts)[number]; rank: number }
+const dependencyLaw = `a transaction depends only on staged metadata it reads`
+
+oracleProperty<MetadataDependency, unknown>({
+  id: `sync-metadata-session.persisted-staged-dependency`,
+  law: {
+    statement: `A successor that uses a queued metadata value rejects when that writer aborts before acceptance. A passive read or an open write that replaces the queued value leaves the successor independent. Collection metadata get and list see the same replacement. List includes settled entries and returns no entries after the source retires.`,
+    authority: `Sync metadata session decisions on the source's staged view and the abandonment of a write used by a later transaction.`,
+    limits: `One controlled receiver, one held durable write, and one queued collection metadata write followed by a successor.`,
+  },
+  owns: [
+    `src/persisted.ts#markPendingMetadataDependency`,
+    `src/persisted.ts#readStagedMetadata`,
+    `src/persisted.ts#list`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      cut: fc.constantFrom(...dependencyCuts),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_092],
+    runs: 8,
+    states: dependencyCuts,
+    constructed: dependencyCuts.map((cut) => ({
+      name: cut,
+      enters: [cut],
+      build: (history) => ({ ...history, cut }),
+    })),
+  },
+  model: ({ cut, rank }) => {
+    const dependent =
+      cut === `read inside successor` || cut.startsWith(`read queued`)
+    const ownSet = cut === `set before get` || cut === `set before list`
+    const queuedDelete = cut === `read queued delete from list`
+    const stored = ownSet
+      ? `Replacement ${rank}`
+      : queuedDelete
+        ? `Stored`
+        : undefined
+    const readsQueuedSet =
+      cut === `passive read before abort` || (dependent && !queuedDelete)
+    const read = readsQueuedSet ? `Queued ${rank}` : ownSet ? stored : undefined
+    const row = dependent
+      ? undefined
+      : {
+          id: `next`,
+          title:
+            cut === `passive read before abort`
+              ? `Independent`
+              : (read ?? `Absent`),
+        }
+    return {
+      read,
+      baseList: [
+        { key: `base`, value: `Stable` },
+        ...(queuedDelete ? [{ key: `shared`, value: `Stored` }] : []),
+      ],
+      retiredList: [],
+      predecessor: `AbortError`,
+      successor: dependent ? `same rejection` : `fulfilled`,
+      visible: row,
+      durable: row,
+      stored,
+      status: dependent ? `crashed` : `ready`,
+    }
+  },
+  driver: async ({ cut, rank }, observe) => {
+    const adapter = createRecordingAdapter()
+    adapter.collectionMetadata.set(`base`, `Stable`)
+    const queuedDelete = cut === `read queued delete from list`
+    if (queuedDelete) adapter.collectionMetadata.set(`shared`, `Stored`)
+    const apply = adapter.applyCommittedTx.bind(adapter)
+    const firstWrite = createEventGate()
+    const release = createEventGate()
+    let first = true
+    adapter.applyCommittedTx = async (...args) => {
+      if (first) {
+        first = false
+        firstWrite.resolve()
+        await release.promise
+      }
+      await apply(...args)
+    }
+    let source!: TodoSyncParams
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: `staged-dependency-${rank}`,
+        getKey: (row) => row.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            controls.markReady()
+          },
+        },
+        persistence: { adapter },
+      }),
+    )
+    const abort = new AbortController()
+    const receipts: Array<Promise<void>> = []
+    const receive = (signal?: AbortSignal) => {
+      const receipt = Promise.resolve(source.commit(signal)).then(
+        () => undefined,
+      )
+      void receipt.catch(() => undefined)
+      receipts.push(receipt)
+      return receipt
+    }
+    try {
+      await collection.preload()
+      source.begin()
+      source.write({
+        type: `insert`,
+        value: { id: `gate`, title: `Durability gate` },
+      })
+      const gate = receive()
+      await atPersistedOracleCheckpoint(
+        firstWrite.promise,
+        `first write reached storage`,
+      )
+
+      const metadata = source.metadata!.collection
+      const baseList = metadata.list()
+      source.begin()
+      if (queuedDelete) metadata.delete(`shared`)
+      else metadata.set(`shared`, `Queued ${rank}`)
+      const predecessor = receive(abort.signal)
+
+      const passive = cut === `passive read before abort`
+      if (!passive) source.begin()
+      if (cut === `set before get` || cut === `set before list`)
+        metadata.set(`shared`, `Replacement ${rank}`)
+      if (cut === `delete before list`) metadata.delete(`shared`)
+      const read =
+        cut === `list excludes queued key`
+          ? metadata.list(`other`).at(0)?.value
+          : cut.endsWith(`list`)
+            ? metadata.list(`shared`).at(0)?.value
+            : metadata.get(`shared`)
+      if (passive) source.begin()
+      source.write({
+        type: `insert`,
+        value: {
+          id: `next`,
+          title: passive ? `Independent` : String(read ?? `Absent`),
+        },
+      })
+      const successor = receive()
+      abort.abort()
+      release.resolve()
+      await gate
+      const [before, after] = await Promise.allSettled([predecessor, successor])
+      observe(`staged metadata dependency reached`, cut)
+      const outcome = {
+        read,
+        baseList,
+        predecessor:
+          before.status === `rejected` && before.reason instanceof Error
+            ? before.reason.name
+            : before.status,
+        successor:
+          after.status === `rejected` &&
+          before.status === `rejected` &&
+          after.reason === before.reason
+            ? `same rejection`
+            : after.status,
+        visible: collection.base.get(`next`),
+        durable: adapter.rows.get(`next`),
+        stored: adapter.collectionMetadata.get(`shared`),
+        status: collection.status,
+      }
+      await collection.cleanup()
+      observe(`staged metadata dependency settlement`, {
+        ...outcome,
+        retiredList: metadata.list(),
+      })
+    } catch (error) {
+      observe(`staged metadata dependency settlement`, {
+        readFailure: error instanceof Error ? error.name : String(error),
+      })
+    } finally {
+      release.resolve()
+      await Promise.allSettled(receipts)
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `staged metadata dependency reached`
+        ? [value as string]
+        : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `staged metadata dependency settlement`,
+      dependencyLaw,
+      trace.find(
+        ({ checkpoint }) =>
+          checkpoint === `staged metadata dependency settlement`,
+      )?.value,
+      expected,
+    ) ?? pass,
 })

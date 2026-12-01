@@ -1041,3 +1041,19 @@ sweep 304b0f84210c rejected 17 of 19 variants. The complementary
 4c7c57b14a43 run rejected both remaining targeted row variants and
 confirmed the retired reload fence. All 112 anchors in the original
 inventory are closed. The separate upstream source audit stays open.
+
+### List depends on the metadata it returns
+
+A source transaction can overwrite a queued collection metadata value
+before it reads the list. That read must depend on the open write.
+Aborting the queued writer still rejects a transaction that read its
+value or its deletion. A passive or excluded-prefix read creates no
+dependency.
+
+Both campaigns construct these cuts five times each. The old list
+marked the hidden queued write. The generated oracle failed six checks
+for a set or delete in the open transaction. The get and passive-read
+controls passed. The fixed implementation passes 31 tests, including
+the neighboring ordinary abort and supersession cases. The
+seed-2220047 sweep c1b5b4a8d6a6 rejected all 24 variants of the list and
+dependency check.

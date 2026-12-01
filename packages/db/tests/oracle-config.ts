@@ -869,6 +869,7 @@ const staticOracleProperties = [
   `sync-metadata-session.sqlite-seed-reinsert-reload`,
   `sync-metadata-session.persisted-kept-metadata-durability`,
   `sync-metadata-session.persisted-queued-metadata-repair`,
+  `sync-metadata-session.persisted-staged-dependency`,
   `sync-metadata-session.persisted-read-hold-durability`,
   `sync-metadata-session.persisted-observed-peer-metadata`,
   `sync-metadata-session.persisted-restart-seed-metadata`,

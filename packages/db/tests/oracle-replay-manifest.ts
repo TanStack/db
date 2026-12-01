@@ -1952,7 +1952,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-persisted-oracle.test.ts`,
     `sync-metadata-session`,
-    `persisted-flat persisted-nested persisted-seeds persisted-conflicts persisted-cached persisted-nested-seeds persisted-reads persisted-reads-seeds persisted-peers persisted-peers-full persisted-peers-on-demand persisted-seed-reinsert-reload persisted-kept-metadata-durability persisted-queued-metadata-repair persisted-read-hold-durability persisted-observed-peer-metadata persisted-restart-seed-metadata persisted-retired-demand-held-rows`,
+    `persisted-flat persisted-nested persisted-seeds persisted-conflicts persisted-cached persisted-nested-seeds persisted-reads persisted-reads-seeds persisted-peers persisted-peers-full persisted-peers-on-demand persisted-seed-reinsert-reload persisted-kept-metadata-durability persisted-queued-metadata-repair persisted-staged-dependency persisted-read-hold-durability persisted-observed-peer-metadata persisted-restart-seed-metadata persisted-retired-demand-held-rows`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-oracle.test.ts`,
@@ -2655,6 +2655,7 @@ const nativeSyncMetadataProperties = new Set(
     `persisted-seed-reinsert-reload`,
     `persisted-kept-metadata-durability`,
     `persisted-queued-metadata-repair`,
+    `persisted-staged-dependency`,
     `persisted-nested`,
     `persisted-seeds`,
     `persisted-cached`,

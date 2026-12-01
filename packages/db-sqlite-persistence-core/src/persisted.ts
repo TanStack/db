@@ -7268,7 +7268,6 @@ function createWrappedSyncConfig<
                   )
                 },
                 list: (prefix?: string) => {
-                  if (startupState.cleanedUp) return []
                   const merged = new Map(
                     params
                       .metadata!.collection.list()
@@ -7289,16 +7288,19 @@ function createWrappedSyncConfig<
                       applyMetadataWrite(merged, key, metadataWrite)
                     }
                   }
-                  for (const owner of new Set(pendingOwners.values())) {
-                    markPendingMetadataDependency(owner)
-                  }
                   for (const transaction of transactionStack) {
                     for (const [
                       key,
                       metadataWrite,
                     ] of transaction.collectionMetadataWrites) {
+                      pendingOwners.delete(key)
                       applyMetadataWrite(merged, key, metadataWrite)
                     }
+                  }
+                  // Depend only on pending writes that still decide this
+                  // list, including deletes that keep a matching key absent.
+                  for (const owner of new Set(pendingOwners.values())) {
+                    markPendingMetadataDependency(owner)
                   }
 
                   return Array.from(merged.entries())

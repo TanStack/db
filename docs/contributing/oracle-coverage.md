@@ -5991,6 +5991,11 @@ subscription before and after cleanup, including during setup. It also
 reuses a request object after a peer callback reloads the Collection.
 Before the new storage scope opens, a repeated acquisition must wait.
 
+The staged metadata dependency oracle distinguishes passive reads,
+queued sets and deletes, and an open set or delete that hides a queued
+write from get or list. It compares successor receipts and durable
+metadata after the predecessor aborts.
+
 The reload-class witness now also registers each of its 30 fixed histories
 as a Vitest case on real Chromium OPFS. Both entry points use the same
 browser driver, model, and reload comparison.
