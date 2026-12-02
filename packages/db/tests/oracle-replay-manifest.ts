@@ -1615,7 +1615,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/where-predicate-publication-oracle.property.test.ts`,
     `where-predicate`,
-    `publication`,
+    `publication cold-indexed-work`,
   ],
   [
     `db/tests/query/custom-index-order-selection-oracle.test.ts`,
@@ -2309,6 +2309,7 @@ const replayTestNames = new Map([
     `load-subset.rejected-waiter`,
     `bucket-facade.rollback-history`,
     `where-predicate.publication`,
+    `where-predicate.cold-indexed-work`,
     `cold-join.reconciliation`,
     `cold-join.compound`,
     `ir-identity.canonical-expressions`,

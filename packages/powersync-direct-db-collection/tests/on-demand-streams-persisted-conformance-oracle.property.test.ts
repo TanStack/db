@@ -13,6 +13,7 @@ registerOnDemandStreamsConformance(
   `adapter.powersync-direct.on-demand-streams.persisted-controlled`,
   persistedDirectOnDemandStreamsAdapter(() => createStartupHost(`controlled`)),
   {
+    persisted: true,
     owns: [
       `src/index.ts#powerSyncCollectionOptions`,
       `src/subsets.ts#createSubsetHandlers`,
@@ -24,6 +25,7 @@ registerOnDemandStreamsConformance(
   `adapter.powersync-direct.on-demand-streams.persisted-node-sqlite`,
   persistedDirectOnDemandStreamsAdapter(() => createStartupHost(`node-sqlite`)),
   {
+    persisted: true,
     owns: [
       `src/index.ts#powerSyncCollectionOptions`,
       `src/subsets.ts#createSubsetHandlers`,

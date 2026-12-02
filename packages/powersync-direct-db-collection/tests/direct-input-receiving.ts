@@ -30,9 +30,15 @@ type InputWork = {
 
 export function createDirectInputLedger({
   storageResponseDelay = () => 0,
+  receiveStorageResponse,
 }: {
   /** A controlled host-latency probe; normal forwarding supplies zero. */
   storageResponseDelay?: () => number
+  receiveStorageResponse?: (
+    method: string,
+    args: ReadonlyArray<unknown>,
+    result: unknown,
+  ) => unknown
 } = {}) {
   const work: Array<InputWork> = []
   let revision = 0
@@ -84,7 +90,14 @@ export function createDirectInputLedger({
           return new Proxy(method, {
             apply(_method, _receiver, args: Array<unknown>) {
               return observe(`storage`, String(key), () => {
-                const result: unknown = Reflect.apply(method, target, args)
+                const adapterResult: unknown = Reflect.apply(
+                  method,
+                  target,
+                  args,
+                )
+                const result = receiveStorageResponse
+                  ? receiveStorageResponse(String(key), args, adapterResult)
+                  : adapterResult
                 const delay = storageResponseDelay()
                 if (!(result instanceof Promise) || delay === 0) return result
                 // This explicit fault-control delays only delivery of the real

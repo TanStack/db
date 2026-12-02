@@ -20,6 +20,8 @@ import {
   withOracleCleanup,
 } from '../../db/tests/oracle-cleanup'
 import { streamRows } from './on-demand-streams-oracle'
+import { settlementPremiseViolations } from './on-demand-settlement-premise-oracle'
+import type { SettlementPremise } from './on-demand-settlement-premise-oracle'
 import type { HealthReportCounts } from './health-report-handoff'
 import type {
   StreamConnectionInput,
@@ -42,7 +44,24 @@ import type {
   StreamRow,
 } from './on-demand-streams-oracle'
 
+// The cold replay neighbor changes the receiving schedule only. The product
+// model continues to judge the identical cold input.
+export type OnDemandStreamsReceivingHistory = OnDemandStreamsHistory & {
+  coldReplay?: true
+}
+export type OnDemandStreamsReceivingState =
+  | OnDemandStreamsState
+  | `cold-error-before-application`
+  | `cold-replacement-before-error`
+
 export type OnDemandStreamsSource = {
+  settlement?: {
+    recordHeld: () => void
+    report: () => SettlementPremise
+    waitForColdRetirement: () => Promise<void>
+    confirmsColdSuccessorFailure: (failure: unknown) => boolean
+    releaseStorageResponse: () => void
+  }
   options: Pick<
     CollectionConfig<StreamRow, string>,
     `id` | `getKey` | `sync` | `syncMode`
@@ -74,14 +93,15 @@ export type OnDemandStreamsSource = {
 }
 export type OnDemandStreamsAdapter = {
   open: (
-    h: OnDemandStreamsHistory,
+    h: OnDemandStreamsReceivingHistory,
     id: string,
     controls: { onSubscriptions: (options: LoadSubsetOptions) => void },
   ) => OnDemandStreamsSource | Promise<OnDemandStreamsSource>
 }
 export type OnDemandStreamsResult = {
   cuts: Array<StreamCut>
-  reached: Array<OnDemandStreamsState>
+  reached: Array<OnDemandStreamsReceivingState>
+  settlementPremise?: SettlementPremise
   cleanupErrors?: ReadonlyArray<string>
   healthHandoffs?: Array<HealthReportCounts & { checkpoint: string }>
   emptyMappingBoundary?: `provider-wait` | `load-admission`
@@ -106,7 +126,7 @@ export async function untilOnDemandStream(
 
 export async function observeOnDemandStreams(
   adapter: OnDemandStreamsAdapter,
-  h: OnDemandStreamsHistory,
+  h: OnDemandStreamsReceivingHistory,
   id: string,
   failed: ReadonlyArray<string>,
 ): Promise<OnDemandStreamsResult> {
@@ -174,11 +194,13 @@ export async function observeOnDemandStreams(
   > = {}
   const outcomes: Partial<Record<StreamOwner, QueryOutcome>> = {}
   const rejections: Partial<Record<StreamOwner, StreamRejection>> = {}
+  let leftFailure: unknown
   const pending: Partial<Record<StreamOwner, Promise<void>>> = {}
   let releaseMutation = () => {}
   let mutation: ReturnType<typeof createTransaction> | undefined
   const cuts: Array<StreamCut> = []
-  const reached: Array<OnDemandStreamsState> = []
+  const reached: Array<OnDemandStreamsReceivingState> = []
+  let settlementPremise: SettlementPremise | undefined
   const healthHandoffs: Array<HealthReportCounts & { checkpoint: string }> = []
   let request: StreamCut[`request`]
   let requestSubscription:
@@ -260,6 +282,7 @@ export async function observeOnDemandStreams(
       (error: unknown) => {
         outcomes[owner] = `rejected`
         rejections[owner] = provider.describeFailure(error)
+        if (owner === `left`) leftFailure = error
       },
     )
   }
@@ -568,30 +591,40 @@ export async function observeOnDemandStreams(
           reached.push(`stream-error-before-sync`)
         record(`failed-initial-load`)
       } else {
-        const waits = provider.fulfilledProviderWaits()
         await provider.deliver(streamRows(h), [], 0)
         await Promise.all(
           receipts.map((entry) => whenSyncAccepted(entry.receipt)),
         )
         if (h.kind === `settlement` && h.timing === `before-application`) {
-          await untilOnDemandStream(
-            () =>
-              provider.fulfilledProviderWaits() > waits &&
-              receipts.some((entry) => !entry.settled),
-            `provider synchronization fulfilled while a committed receipt is held`,
-          )
+          const settlement = provider.settlement
+          if (!settlement)
+            throw new Error(
+              `The before-application receiver must record its establishing scope`,
+            )
+          if (h.coldReplay) {
+            await settlement.waitForColdRetirement()
+          } else {
+            settlement.recordHeld()
+          }
           record(`receipt-held`)
-          const errors = provider.deliveredErrors()
           await provider.deliver([], failed, 1)
-          if (
-            provider.deliveredErrors() > errors &&
-            receipts.some((entry) => !entry.settled)
-          )
-            reached.push(`stream-error-before-application`)
+          if (!h.coldReplay) {
+            settlementPremise = settlement.report()
+            if (!settlementPremiseViolations(settlementPremise).length) {
+              reached.push(`stream-error-before-application`)
+              if (!h.baseline) reached.push(`cold-error-before-application`)
+            }
+          }
+          settlement.releaseStorageResponse()
           releaseMutation()
           await mutation!.when(`settled`)
           await provider.receiveAppliedWork?.()
           await finished(`left`)
+          if (
+            h.coldReplay &&
+            settlement.confirmsColdSuccessorFailure(leftFailure)
+          )
+            reached.push(`cold-replacement-before-error`)
           if (receiveHealthReports)
             await receiveHealthReports(`failed-visible-load`)
           record(`failed-visible-load`)
@@ -661,6 +694,7 @@ export async function observeOnDemandStreams(
       completed = {
         cuts,
         reached,
+        ...(settlementPremise ? { settlementPremise } : {}),
         ...(healthHandoffs.length ? { healthHandoffs } : {}),
         ...(h.kind === `mapper` && h.operation === `empty`
           ? { emptyMappingBoundary: provider.emptyMappingCut }
@@ -680,6 +714,7 @@ export async function observeOnDemandStreams(
       }
       return completed
     }, [
+      () => provider.settlement?.releaseStorageResponse(),
       () => releaseMutation(),
       () => requestSubscription?.unsubscribe(),
       () => queries.left?.cleanup(),

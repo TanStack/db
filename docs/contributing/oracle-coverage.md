@@ -10410,7 +10410,14 @@ comparator-equal groups of 16 to 96 members, representative and peer writes,
 unchanged exact values, and moves to the same or a different comparator
 position. It counts unrelated membership visits against the same native
 point write. Copying an existing BasicIndex bucket fails the work comparison
-even when both published snapshots match.
+even when both published snapshots match. Installation histories also reuse a
+privately retired representative key while its former peers remain, then retire
+those peers. Both built-ins vary group width, retirement order, exact-value
+shape and numeric/NaN key identity. The same row-table comparison checks this
+installed continuation; a bound calibration removes its first snapshot. This
+adds row sensitivity to a stale preparation-time representative iterator, while
+the existing canonical-layout point-work owner already rejects that operator
+under the same-history work law.
 The same primary index owner adds `index-update.prepared-repeated-work` with
 synchronous generated histories for repeated exact-bucket adds, distinct order
 slots, existing exact destinations, comparator-equal exact-bucket swaps, and
@@ -10804,6 +10811,17 @@ throw causes and coherent readiness orderings, within its stated finite domain.
 A provider-confirmed cache eviction may end dormant coverage;
 it is not evidence that every evicted row was remotely deleted.
 
+The before-application receiver binds the SDK acquisition that consumed the
+authored success checkpoint to its establishing source receipt. Reach requires
+that the same synchronized lease receive the authored error with its receipt
+still pending. The cold persisted construction holds an actual preceding
+storage response through that error. The confirmed-empty history uses its
+ordinary application hold, and the unwrapped cold history can receive the
+error on the synchronized successor to replacement. A separate cold persisted
+construction lets the initial replacement apply before the error and checks
+the genuine successor's rejection. The cold fixed product input and the
+confirmed-empty donor keep the shared product model and comparison.
+
 **Request-fixture correction (2026-11-23):** the earlier deferred SDK-event
 dependency was based on an invalid same-response subscription-error history.
 The service resolves subscription arguments once per HTTP request. A transient
@@ -11012,6 +11030,37 @@ Full mutation inventories and concrete framework cases remain explicit in the
 review. No passing selection establishes arbitrary callback programs, every
 provider, or universal scheduling coverage.
 
+
+### Open source row representation gaps
+
+The source/input/publication judgments run through
+`db/tests/query/virtual-row-fields-input-oracle.test.ts` and
+`db/tests/query/virtual-row-fields-oracle.test.ts`. They own computed metadata at
+actual Collection row roots. Raw source rows with authored `$key`, `$origin`,
+`$hasPendingWrites` or `$collectionId` can currently replace computed metadata;
+initially matching metadata can also become stale through optimism. Node and
+Chromium histories reproduce this through seven source ingress paths. A raw
+row with key 10 and authored `$key: 999` is the smallest distinction. The
+existing source-fact model rejects it. Plain rows and genuinely compiled
+whole-source forwarding are required passing neighbors. The repair remains
+open; payload fields must remain intact at raw source and index boundaries.
+An own non-enumerable ordinary field is also readable in the raw base and index
+but missing from `get`, IR input and subscriber payloads. The public
+`WithVirtualProps<TOutput>` surface adds metadata to the row's readable fields;
+plain-record field fidelity, including stable accessors and symbol keys, needs
+its own generated receiving dimension. This remains open under the same
+source/input/publication owners.
+
+The primary index-update owner also owns consistent expression inputs through
+source application. An index built over a non-enumerable ordinary field can
+reject a later source update, delete or truncate because its prior row was
+enriched into a different representation before index preparation. The same
+histories with an ordinary enumerable field pass. Node and Chromium reach 72
+declared state combinations, with 32 intended source-application failures and
+40 controls. Ordinary optimistic admission and settlement are passing
+neighbors. Raw prior rows and their separately recorded virtual attribution,
+including buffered message composition, need a shared receiving witness. This
+gap remains open under `db/tests/index-update-oracle.property.test.ts`.
 
 ### Open ordered-refetch continuation counterexample
 
@@ -11409,6 +11458,21 @@ independent Kleene result. These checkpoints distinguish an incorrect exact
 bucket from full-scan fallback and from stale membership after writes. A mutant that supplies an
 empty bucket for a matching B-tree equality conjunct fails both generated
 campaigns and the fixed matching-row history.
+
+The same owner adds `where-predicate.cold-indexed-work`. Each history uses the
+existing scalar-row grammar and Kleene model, creates a fresh public DbClient
+Collection with initialData seeds and gcTime zero, registers an ordinary
+BTreeIndex, then compares ordinary and indexed-only snapshots for a repeated
+equality conjunction. Matching and nonmatching anchors make the required cold
+proper-subset state reachable on every generated history. A bound calibration
+removes only the indexed result. Public Collection size is compared with the
+authored seed count, and a second bound control drops the guaranteed nonmatching
+seed so correct filtered keys cannot fabricate the proper-subset premise. With
+no sync startup, subscription retention
+clock, real-clock override or private-storage observation, the existing
+2026-11-12 same-history work law rejects five original guard/borrow omissions
+that preserved rows but did more deterministic source work. It does not add
+an elapsed-time, arbitrary custom-index, memory or absolute complexity law.
 
 
 ## Core indexed snapshot oracle review (2026-11-30)

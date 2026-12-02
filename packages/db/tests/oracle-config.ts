@@ -868,6 +868,7 @@ const staticOracleProperties = [
   `query-identity.compiled-output`,
   `query-identity.equality-partition`,
   `where-predicate.publication`,
+  `where-predicate.cold-indexed-work`,
   `join-result-key.pairs`,
   `join-result-key.whole-source`,
   `join-result-key.whole-source-matrix`,

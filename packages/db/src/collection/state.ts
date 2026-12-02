@@ -1523,51 +1523,75 @@ export class CollectionStateManager<
       orderedRows.restoreOrder()
     } else if (indexes) {
       const { keys } = batchKeys
-      const copyRows = <T>(values: ReadonlyMap<TKey, T>): Map<TKey, T> => {
-        if (truncate) return new Map(values)
-        const selected = new Map<TKey, T>()
-        for (const key of keys)
-          if (values.has(key)) selected.set(key, values.get(key)!)
-        return selected
-      }
-      const copyKeys = (values: ReadonlySet<TKey>): Set<TKey> =>
-        truncate
-          ? new Set(values)
-          : new Set([...keys].filter((key) => values.has(key)))
-      const syncedData =
-        truncate || prepareOrder
-          ? this.syncedData.fork()
-          : new SortedMap<TKey, TOutput>()
-      if (!truncate && !prepareOrder)
-        for (const key of keys) {
-          const row = this.syncedData.get(key)
-          if (row !== undefined) syncedData.set(key, row)
+      const operation =
+        transactions.length === 1 && transactions[0]!.operations.length === 1
+          ? transactions[0]!.operations[0]
+          : undefined
+      const operationKey = operation?.key as TKey
+      if (
+        ordinary &&
+        !truncate &&
+        !prepareOrder &&
+        operation?.type === `insert` &&
+        keys.size === 1 &&
+        this.transactions.size === 0 &&
+        this.heldOptimisticRows.size === 0 &&
+        this.optimisticUpserts.size === 0 &&
+        this.optimisticDeletes.size === 0 &&
+        !this.syncedData.has(operationKey) &&
+        this.preSyncVisibleState.get(operationKey) === undefined
+      ) {
+        // The authored row is the only visible change when its key was absent.
+        preview = [
+          { type: `insert`, key: operationKey, value: operation.value },
+        ]
+      } else {
+        const copyRows = <T>(values: ReadonlyMap<TKey, T>): Map<TKey, T> => {
+          if (truncate) return new Map(values)
+          const selected = new Map<TKey, T>()
+          for (const key of keys)
+            if (values.has(key)) selected.set(key, values.get(key)!)
+          return selected
         }
-      // A replacement compares every prior row. Other batches compare only
-      // their written keys. The index preview writes only its row projection.
-      // Sync metadata and hydration authority belong to application.
-      const draft = Object.assign(Object.create(this), {
-        syncedData,
-        rowOrigins: copyRows(this.rowOrigins),
-        pendingLocalChanges: copyKeys(this.pendingLocalChanges),
-        pendingLocalOrigins: copyKeys(this.pendingLocalOrigins),
-        optimisticUpserts: copyRows(this.optimisticUpserts),
-        optimisticDeletes: copyKeys(this.optimisticDeletes),
-        heldOptimisticRows: copyRows(this.heldOptimisticRows),
-        preSyncVisibleState: new Map(this.preSyncVisibleState),
-        virtualPropsCache: new Map(),
-      }) as this
-      const events = draft.applySyncRows(
-        transactions,
-        truncate,
-        batchKeys,
-        `preview`,
-      )
-      if (prepareOrder) {
-        syncedData.restoreOrder()
-        orderedRows = syncedData
+        const copyKeys = (values: ReadonlySet<TKey>): Set<TKey> =>
+          truncate
+            ? new Set(values)
+            : new Set([...keys].filter((key) => values.has(key)))
+        const syncedData =
+          truncate || prepareOrder
+            ? this.syncedData.fork()
+            : new SortedMap<TKey, TOutput>()
+        if (!truncate && !prepareOrder)
+          for (const key of keys) {
+            const row = this.syncedData.get(key)
+            if (row !== undefined) syncedData.set(key, row)
+          }
+        // A replacement compares every prior row. Other batches compare only
+        // their written keys. The index preview writes only its row projection.
+        // Sync metadata and hydration authority belong to application.
+        const draft = Object.assign(Object.create(this), {
+          syncedData,
+          rowOrigins: copyRows(this.rowOrigins),
+          pendingLocalChanges: copyKeys(this.pendingLocalChanges),
+          pendingLocalOrigins: copyKeys(this.pendingLocalOrigins),
+          optimisticUpserts: copyRows(this.optimisticUpserts),
+          optimisticDeletes: copyKeys(this.optimisticDeletes),
+          heldOptimisticRows: copyRows(this.heldOptimisticRows),
+          preSyncVisibleState: new Map(this.preSyncVisibleState),
+          virtualPropsCache: new Map(),
+        }) as this
+        preview = draft.applySyncRows(
+          transactions,
+          truncate,
+          batchKeys,
+          `preview`,
+        )
+        if (prepareOrder) {
+          syncedData.restoreOrder()
+          orderedRows = syncedData
+        }
       }
-      preview = events
+      const events = preview
       if (events.length) {
         // A hold can invalidate the row projection without changing what a
         // particular index has to prepare. Its callback already ran.

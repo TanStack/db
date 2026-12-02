@@ -2474,7 +2474,7 @@ oracleProperty({
   law: {
     statement: pointWriteLaw,
     authority: `ARCHITECTURE.md, Coherent publication, governs retained reads. The BasicIndex and BTreeIndex point-write paths for existing groups establish the control for membership work.`,
-    limits: `One measured BasicIndex or BTreeIndex point write with 16 to 96 members in one comparator-equal group and two other groups, plus unmeasured private group retirement/reuse histories. Private and retained handles are read after each private action, retained snapshots are read in preparation comparators, and installation may occur after the first point action, representative retirement, complete group drain or the complete sequence. Continuation is direct or separately prepared. Counts yielded unrelated keys from observed native iterators during measured preparation and installation. This structural check does not bound elapsed time or arbitrary custom-index work.`,
+    limits: `One measured BasicIndex or BTreeIndex point write with 16 to 96 members in one comparator-equal group and two other groups, plus unmeasured private group retirement/reuse histories. Private and retained handles are read after each private action, retained snapshots are read in preparation comparators, and installation may occur after the first point action, representative retirement (including reuse before peer retirement), complete group drain or the complete sequence. Continuation is direct or separately prepared. Counts yielded unrelated keys from observed native iterators during measured preparation and installation. This structural check does not bound elapsed time or arbitrary custom-index work.`,
   },
   owns: [
     `src/indexes/basic-index.ts`,
@@ -2497,6 +2497,10 @@ oracleProperty({
         ['point', 'representative', 'drained'].map(
           (cut) => `${index}: publish after ${cut} with prepared continuation`,
         ),
+      ),
+      ...['BasicIndex', 'BTreeIndex'].map(
+        (index) =>
+          `${index}: installed representative reuse before peer retirement`,
       ),
       ...['BasicIndex', 'BTreeIndex'].map(
         (index) => `${index}: retained snapshot in preparation comparator`,
@@ -2541,6 +2545,23 @@ oracleProperty({
           }),
         ),
       ),
+      ...(['BasicIndex', 'BTreeIndex'] as const).map((index) => ({
+        name: `${index}: installed representative reuse before peer retirement`,
+        enters: [
+          `${index}: installed representative reuse before peer retirement`,
+        ],
+        build: (history: PointWriteHistory): PointWriteHistory => ({
+          ...history,
+          scenario: pointWriteCases.find(
+            (candidate) =>
+              candidate.index === index &&
+              candidate.position === 'representative' &&
+              candidate.change === 'same exact value',
+          )!,
+          installation: 'representative reuse',
+          prepareContinuation: false,
+        }),
+      })),
       ...(['BasicIndex', 'BTreeIndex'] as const).map((index) => ({
         name: `${index}: retained snapshot in preparation comparator`,
         enters: [`${index}: retained snapshot in preparation comparator`],
@@ -2674,6 +2695,8 @@ oracleProperty({
             order?: Array<number | 'NaN'>
           }
           callbackReads?: Array<unknown>
+          installed?: { order: Array<number | 'NaN'> }
+          continued?: Array<{ order: Array<number | 'NaN'> }>
         }
       | undefined
     return work &&
@@ -2682,9 +2705,27 @@ oracleProperty({
       ? [
           scenario.name,
           `${scenario.index}: private ${singleExact ? 'single' : 'mixed'} exact group`,
-          ...(prepareContinuation && installation && installation !== 'complete'
+          ...(prepareContinuation &&
+          installation &&
+          installation !== 'complete' &&
+          installation !== 'representative reuse'
             ? [
                 `${scenario.index}: publish after ${installation} with prepared continuation`,
+              ]
+            : []),
+          ...(installation === 'representative reuse' &&
+          !prepareContinuation &&
+          !storage.installed?.order.includes(
+            keyKind === 'NaN' ? 'NaN' : 1000,
+          ) &&
+          storage.continued
+            ?.at(0)
+            ?.order.includes(keyKind === 'NaN' ? 'NaN' : 1000) &&
+          storage.continued
+            .at(width - 1)
+            ?.order.includes(keyKind === 'NaN' ? 'NaN' : 1000)
+            ? [
+                `${scenario.index}: installed representative reuse before peer retirement`,
               ]
             : []),
           ...(storage.callbackReads?.length
@@ -2750,6 +2791,29 @@ oracleProperty({
           },
         }
   },
+  calibrations: [
+    {
+      name: `rejects a missing installed-key continuation snapshot`,
+      law: `Private prepared index rows refine their authored row Map while retained rows stay installed`,
+      difference: `private group ownership, retained isolation or installed continuation differs from the row table`,
+      history: {
+        constructed: `BTreeIndex: installed representative reuse before peer retirement`,
+      },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (
+            observation.checkpoint !==
+            'private group ownership and installation'
+          )
+            return observation
+          const value = observation.value as { continued: Array<unknown> }
+          return {
+            ...observation,
+            value: { ...value, continued: value.continued.slice(1) },
+          }
+        }),
+    },
+  ],
 })
 
 oracleProperty({

@@ -451,7 +451,8 @@ export type PreparedPointHistory = {
   width: number
   laterOffset: number
   singleExact: boolean
-  installation?: 'point' | 'representative' | 'drained' | 'complete'
+  installation?:
+    'point' | 'representative' | 'representative reuse' | 'drained' | 'complete'
   prepareContinuation?: boolean
   keyKind?: 'number' | 'NaN'
 }
@@ -463,6 +464,7 @@ export const preparedPointArbitrary = fc.record({
   installation: fc.constantFrom(
     'point',
     'representative',
+    'representative reuse',
     'drained',
     'complete',
   ),
@@ -595,6 +597,11 @@ function preparedPointStorage(history: PreparedPointHistory) {
   record({ type: 'add', key: peer, value: 11 })
   remove(1000)
   const representativeCut = actions.length
+  // Reusing the retired key before its peers retire distinguishes an installed
+  // group from an iterator that still remembers the preparation's deletions.
+  // The row table judges only public membership, order and live operands.
+  if (history.installation === 'representative reuse')
+    record({ type: 'add', key: 1000, value: 10 })
   const other = Array.from(
     { length: history.width - 1 },
     (_, key) => 1001 + key,
@@ -620,7 +627,8 @@ function preparedPointStorage(history: PreparedPointHistory) {
   const privateCount =
     history.installation === 'point'
       ? 1
-      : history.installation === 'representative'
+      : history.installation === 'representative' ||
+          history.installation === 'representative reuse'
         ? representativeCut
         : history.installation === 'drained'
           ? drainedCut
