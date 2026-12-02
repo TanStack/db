@@ -1970,7 +1970,16 @@ every row before the top-K (a recorded limit).
     Nothing recovers it in place; only cleanup, which discards all state,
     leaves it. A live query takes its sources'
     worst status until its initial-query readiness (`crashed` over `error`
-    over `loading`). After it, only `crashed` propagates: a query cannot keep
+    over `loading`). A query whose first load failed with a source's starts
+    its own reload once no source has a failure: no source shows `error` or
+    a node `error`. While the query reads a source, the source loses both
+    only through its reload's commit, so the query recovers with its
+    sources, whichever consumer reloaded them, and still leaves `error` only
+    through a reload (RULES R9; the TLA+ model's NewQ, decision F1 (b);
+    #2482). A query whose first load failed only through its own request
+    waits for its own reload, and a source's cleanup under the query ends
+    the recovery with its sources: after it, only the query's own reload
+    starts it again. After initial-query readiness, only `crashed` propagates: a query cannot keep
     serving rows from a Collection that cannot serve reads. Every other
     problem after initial-query readiness, including an on-demand source
     whose own first load fails then, leaves the query's status and rows
