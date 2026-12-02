@@ -1788,7 +1788,7 @@ const ownerGroups: ReadonlyArray<
   [
     `electric-db-collection/tests/electric-oracle.property.test.ts`,
     `electric`,
-    `adapter-failure-policy design-convergence durable-prefix initial-tagged-move-outs invalid-resume-partition metadata-merge-complete-state process-grammar source-ledger-calibration publication-before-persistence queued-presence-order resume-metadata-merge retry-decision subset-request-row-validity synthetic-batch-partition valid-batch-partition`,
+    `adapter-failure-policy design-convergence durable-prefix initial-tagged-move-outs invalid-resume-partition metadata-merge-complete-state process-grammar source-ledger-calibration publication-before-persistence queued-presence-order resume-metadata-merge retry-decision retry-renewed-hold subset-request-row-validity synthetic-batch-partition valid-batch-partition`,
   ],
   [
     `electric-db-collection/tests/pg-serializer-oracle.property.test.ts`,
