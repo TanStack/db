@@ -8142,7 +8142,9 @@ guide's Suspense contract, hook JSDoc, the shared conformance contract's retry
 progress and exclusive output laws, and the established cleanup/request recovery
 contract examples.
 
-Fixed and fresh campaigns generate source fail/sync-fail/sync-crash/crash/abandon (including synchronous compile-time terminal statuses with source-only cleanup), pending rerenders,
+Fixed and fresh campaigns generate source
+fail/sync-fail/sync-crash/crash/abandon (including synchronous compile-time
+terminal statuses with source-only cleanup), pending rerenders,
 boundary reset/root remount, retired rejection, successful peers, and source
 failure after readiness. Derived/keyed queries run without a client, with a
 provider, and with an explicit client. Supplied Collections receive query-only

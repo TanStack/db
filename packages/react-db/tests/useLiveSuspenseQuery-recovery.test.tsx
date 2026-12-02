@@ -246,17 +246,21 @@ describe(`SuspenseBinding synchronous terminal status during compile()`, () => {
     const hash = getStableValueHash([`sync-cleaned-up`], `queryKey`)
     const input = { query: (q: any) => q.from({ person: source }) }
 
+    const asSuspense = (
+      collection: unknown,
+    ): NonNullable<ReturnType<SuspenseBinding[`resolve`]>> =>
+      collection as NonNullable<ReturnType<SuspenseBinding[`resolve`]>>
+
     const firstBinding = new SuspenseBinding()
-    const resolvedFirst = firstBinding.resolve(input, hash, client, () => stale)
+    const resolvedFirst = firstBinding.resolve(input, hash, client, () =>
+      asSuspense(stale),
+    )
     expect(resolvedFirst).toBe(stale)
 
     // Because stale was already cleaned-up, it must not stay pinned in the cache
     const secondBinding = new SuspenseBinding()
-    const resolvedSecond = secondBinding.resolve(
-      input,
-      hash,
-      client,
-      () => fresh,
+    const resolvedSecond = secondBinding.resolve(input, hash, client, () =>
+      asSuspense(fresh),
     )
     expect(resolvedSecond).toBe(fresh)
 
@@ -297,23 +301,28 @@ describe(`SuspenseBinding synchronous terminal status during compile()`, () => {
       const hash = getStableValueHash([`sync-${mode}`], `queryKey`)
       const input = { query: (q: any) => q.from({ person: source }) }
 
+      const asSuspense = (
+        collection: unknown,
+      ): NonNullable<ReturnType<SuspenseBinding[`resolve`]>> =>
+        collection as NonNullable<ReturnType<SuspenseBinding[`resolve`]>>
+
       const firstBinding = new SuspenseBinding()
-      expect(firstBinding.resolve(input, hash, client, () => failed)).toBe(
-        failed,
-      )
+      expect(
+        firstBinding.resolve(input, hash, client, () => asSuspense(failed)),
+      ).toBe(failed)
 
       // Same-turn immediate retry still sees the cached failed collection
       const immediateRetry = new SuspenseBinding()
-      expect(immediateRetry.resolve(input, hash, client, () => fresh)).toBe(
-        failed,
-      )
+      expect(
+        immediateRetry.resolve(input, hash, client, () => asSuspense(fresh)),
+      ).toBe(failed)
 
       // After the current turn, the failed entry is released and a retry compiles fresh
       await new Promise<void>((resolve) => setTimeout(resolve, 0))
       const nextTurnRetry = new SuspenseBinding()
-      expect(nextTurnRetry.resolve(input, hash, client, () => fresh)).toBe(
-        fresh,
-      )
+      expect(
+        nextTurnRetry.resolve(input, hash, client, () => asSuspense(fresh)),
+      ).toBe(fresh)
 
       nextTurnRetry.claim()?.()
       await failed.cleanup()
