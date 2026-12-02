@@ -85,11 +85,19 @@ export function compileEq(
 
 function compileComparison(
   compiledArgs: Array<FuncArgEvaluator>,
+  func: Func,
   isGt: boolean,
   allowEq: boolean,
 ): FuncArgEvaluator {
   const argA = compiledArgs[0]!
   const argB = compiledArgs[1]!
+  const collation = func.collation
+  const order = collation
+    ? (a: any, b: any) =>
+        typeof a === `string` && typeof b === `string`
+          ? collation.compare(a, b)
+          : compareValues(a, b)
+    : compareValues
   return (data) => {
     const a = argA(data)
     const b = argB(data)
@@ -101,7 +109,7 @@ function compileComparison(
         ? isUnorderable(primary)
         : isUnorderable(primary) && !isUnorderable(secondary)
     }
-    const cmp = compareValues(a, b)
+    const cmp = order(a, b)
     return cmp === 0 ? allowEq : isGt ? cmp > 0 : cmp < 0
   }
 }
@@ -362,10 +370,14 @@ const builtInFuncCompilers = {
   array: (args: Array<FuncArgEvaluator>) => (data: unknown) =>
     args.map((evaluate) => evaluate(data)),
   eq: compileEq,
-  gt: (args: Array<FuncArgEvaluator>) => compileComparison(args, true, false),
-  gte: (args: Array<FuncArgEvaluator>) => compileComparison(args, true, true),
-  lt: (args: Array<FuncArgEvaluator>) => compileComparison(args, false, false),
-  lte: (args: Array<FuncArgEvaluator>) => compileComparison(args, false, true),
+  gt: (args: Array<FuncArgEvaluator>, func: Func) =>
+    compileComparison(args, func, true, false),
+  gte: (args: Array<FuncArgEvaluator>, func: Func) =>
+    compileComparison(args, func, true, true),
+  lt: (args: Array<FuncArgEvaluator>, func: Func) =>
+    compileComparison(args, func, false, false),
+  lte: (args: Array<FuncArgEvaluator>, func: Func) =>
+    compileComparison(args, func, false, true),
   and: (args: Array<FuncArgEvaluator>) => compileLogical(args, false),
   or: (args: Array<FuncArgEvaluator>) => compileLogical(args, true),
   not: compileNot,

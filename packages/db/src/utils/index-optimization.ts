@@ -239,7 +239,13 @@ function optimizeQueryRecursive<T extends object, TKey extends string | number>(
 }
 
 function comparisonOperands(expression: BasicExpression) {
-  if (expression.type !== `func` || expression.args.length !== 2) return
+  // A collated comparison orders strings unlike any index range
+  if (
+    expression.type !== `func` ||
+    expression.args.length !== 2 ||
+    expression.collation
+  )
+    return
   const left = expression.args[0]!
   const right = expression.args[1]!
   if (left.type === `ref` && right.type === `val`) {
