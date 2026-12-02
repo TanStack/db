@@ -28,13 +28,12 @@ export class ReduceOperator<K, V1, V2> extends UnaryOperator<[K, V1], [K, V2]> {
   #f: (values: Array<[V1, number]>) => Array<[V2, number]>
 
   constructor(
-    id: number,
     inputA: DifferenceStreamReader<[K, V1]>,
     output: DifferenceStreamWriter<[K, V2]>,
     f: (values: Array<[V1, number]>) => Array<[V2, number]>,
     options?: ReduceOptions,
   ) {
-    super(id, inputA, output)
+    super(inputA, output)
     this.#index = new Index<K, V1>({ ...options, trackPresence: false })
     this.#f = f
   }

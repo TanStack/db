@@ -74,13 +74,12 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
   #mode: JoinType
 
   constructor(
-    id: number,
     inputA: DifferenceStreamReader<[K, V1]>,
     inputB: DifferenceStreamReader<[K, V2]>,
     output: DifferenceStreamWriter<any>,
     mode: JoinType = `inner`,
   ) {
-    super(id, inputA, inputB, output)
+    super(inputA, inputB, output)
     this.#mode = mode
   }
 

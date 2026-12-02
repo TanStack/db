@@ -2,6 +2,29 @@ import { beforeEach, describe, expect, test } from 'vitest'
 import { Index } from '../src/indexes.js'
 
 describe(`Index`, () => {
+  // Two RegExp values are equal when their source, flags, and lastIndex are
+  // equal under `===`, so a NaN lastIndex makes every instance its own value,
+  // while their hashes agree. The Index must follow the equality, not the
+  // hash, in a small bucket and in a promoted one alike.
+  test(`keeps separate NaN-lastIndex RegExps distinct and merges equal ones`, () => {
+    const withLastIndex = (lastIndex: number) =>
+      Object.assign(/same/g, { lastIndex })
+    const nanIndex = new Index<string, RegExp>()
+    for (let i = 0; i < 4; i++) nanIndex.addValue(`re`, [withLastIndex(NaN), 1])
+    expect(nanIndex.get(`re`)).toHaveLength(4)
+
+    const finiteIndex = new Index<string, RegExp>()
+    finiteIndex.addValue(`re`, [withLastIndex(1), 1])
+    finiteIndex.addValue(`re`, [withLastIndex(2), 1])
+    finiteIndex.addValue(`re`, [withLastIndex(1), 1])
+    expect(
+      finiteIndex.get(`re`).map(([re, mult]) => [re.lastIndex, mult]),
+    ).toEqual([
+      [1, 2],
+      [2, 1],
+    ])
+  })
+
   test(`an index built without presence throws when presence is read`, () => {
     const index = new Index<string, number>({ trackPresence: false })
     index.addValue(`k`, [1, 1])

@@ -1,8 +1,7 @@
 /**
  * Public map, concat and join factories admit valid streams into their source
- * D2 graph. This owner checks construction through pipe, the returned builder's
- * graph, and the numeric IDs exposed when the graph receives its operators.
- * Binary factories reject streams from different graphs.
+ * D2 graph. This owner checks construction through pipe and the returned
+ * builder's graph. Binary factories reject streams from different graphs.
  *
  * ```ts
  * left.pipe(map(value => value)) // → a builder on left.graph
@@ -10,39 +9,36 @@
  * left.pipe(join(right))         // → a builder on left.graph, when graphs match
  * left.pipe(concat(otherGraphInput)) // → throws, when graphs differ
  * left.pipe(join(otherGraphInput))   // → throws, when graphs differ
- * graph.addOperator(operator)   // → operator.id is a number
  * ```
- * A weighted-output oracle cannot distinguish a missing operator ID, and a
- * factory that throws before returning can bypass its output checkpoint. These
- * are construction observations: no source rows need to flow to observe them.
+ * A factory that throws before returning can bypass a weighted-output
+ * oracle's output checkpoint. These construction observations require no
+ * source rows to flow.
  *
  * The exported PipedOperator/IStreamBuilder signatures promise a returned
- * builder. D2 factory examples place that builder on the input graph. Exported
- * Operator, UnaryOperator and BinaryOperator constructors expose id:number;
- * ID2.getNextOperatorId likewise returns number. This owner preserves those
- * pre-existing promises without fixing ID values, sequences or error wording.
+ * builder. D2 factory examples place that builder on the input graph.
+ * Operator IDs were removed in PR #2488; they are not an observation.
  * Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-01: combining streams
  * from different graphs is a programming error and must throw; valid graph
  * operations must return without crashing.
  *
- * The model reads only the chosen source and peer graph identities. A history makes one through
- * eight map/concat/join calls across two independent, unfinalized D2 graphs.
+ * The model reads only the chosen source and peer graph identities. A history
+ * makes one through eight map/concat/join calls across two independent,
+ * unfinalized D2 graphs.
  * Binary calls choose streams on the same or different graphs. Constructed
  * histories retain each valid factory prefix and add binary rejections between
- * valid neighbors, so factory coverage does not
- * depend on the random campaign drawing a particular kind. Every constructed
+ * valid neighbors, so factory coverage does not depend on the random campaign
+ * drawing a particular kind. Every constructed
  * output carries its required state into the shared check, including fresh
  * constructed objects sampled inside generated campaigns.
  *
- * The real D2 subclass forwards every addOperator call and records only public
- * id types. The driver observes completion and the returned graph identity at
- * each pipe return, recording exceptions as data. Three checks judge those
+ * The driver observes completion and the returned graph identity at
+ * each pipe return, recording exceptions as data. Two checks judge those
  * observations independently; weighted relation semantics stay with the
  * incrementalization owner. This oracle does not promise registration counts,
- * numeric ID sequencing, finalization, scheduling, or callback dispatch. The
- * source-graph and ID judgments apply to valid same-graph calls. Rejected
- * calls promise an exception; partial registration and ID consumption are not
- * observed. Valid neighboring calls still follow the construction contract.
+ * finalization, scheduling, or callback dispatch. The source-graph judgment
+ * applies to valid same-graph calls. Rejected calls promise an exception;
+ * partial registration is not observed. Valid neighboring calls still follow
+ * the construction contract.
  */
 import fc from 'fast-check'
 import { D2 } from '../src/d2.js'
@@ -63,7 +59,6 @@ type History = Array<Action>
 type FactoryObservation = {
   completed: boolean
   graph?: number
-  idTypes?: Array<string>
   error?: string
 }
 type ExpectedConstruction = { graph: number; admitted: boolean }
@@ -147,17 +142,6 @@ const constructed = [
   })),
 ]
 
-// Recording through public addOperator keeps the real graph and constructor
-// path. No private queue, operator array or generated ID counter is inspected.
-class RecordingD2 extends D2 {
-  idTypes: Array<string> = []
-
-  override addOperator(operator: Parameters<D2[`addOperator`]>[0]): void {
-    this.idTypes.push(typeof operator.id)
-    super.addOperator(operator)
-  }
-}
-
 function construct(
   factory: Factory,
   left: IStreamBuilder<[number, number]>,
@@ -177,13 +161,12 @@ function driveFactories(
   history: History,
   observe: (checkpoint: string, value: unknown) => void,
 ): void {
-  const graphs = [new RecordingD2(), new RecordingD2()]
+  const graphs = [new D2(), new D2()]
   let previousRejection: Action | undefined
   for (const [step, action] of history.entries()) {
     const checkpoint = `after factory ${step}`
     try {
       const graph = graphs[action.graph]!
-      const registrations = graph.idTypes.length
       const output = construct(
         action.factory,
         graph.newInput<[number, number]>(),
@@ -192,7 +175,6 @@ function driveFactories(
       observe(checkpoint, {
         completed: true,
         graph: graphs.findIndex((candidate) => candidate === output.graph),
-        idTypes: graph.idTypes.slice(registrations),
       })
       observe(`reach`, `${action.factory} admitted`)
       if (
@@ -219,7 +201,7 @@ function driveFactories(
   }
 }
 
-type Judgment = `admission` | `graph` | `ids`
+type Judgment = `admission` | `graph`
 function checkFactories(
   history: History,
   trace: ReadonlyArray<Observation>,
@@ -237,7 +219,7 @@ function checkFactories(
   for (const [step, { checkpoint, value }] of checkpoints.entries()) {
     const actual = value as FactoryObservation
     const model = expected[step]!
-    // The graph and ID laws govern valid construction. The admission law
+    // The graph law governs valid construction. The admission law
     // separately judges every invalid call; its errors carry no return fields.
     if (judgment !== `admission` && !model.admitted) continue
     const mismatch =
@@ -250,20 +232,12 @@ function checkFactories(
             actual.completed,
             model.admitted,
           )
-        : judgment === `graph`
-          ? differs(
-              checkpoint,
-              `factory source graph`,
-              actual.graph,
-              model.graph,
-            )
-          : differs(
-              checkpoint,
-              `registered numeric operator IDs`,
-              actual.idTypes !== undefined &&
-                actual.idTypes.every((type) => type === `number`),
-              true,
-            )
+        : differs(
+            checkpoint,
+            `factory source graph`,
+            actual.graph,
+            model.graph,
+          )
     if (mismatch) return mismatch
   }
   const reached = new Set(
@@ -407,46 +381,6 @@ oracleProperty({
                 value: {
                   ...(entry.value as FactoryObservation),
                   graph: 1 - history[0]!.graph,
-                },
-              }
-            : entry,
-        ),
-    },
-  ],
-})
-
-oracleProperty({
-  ...campaign,
-  id: `ivm.factory-operator-id`,
-  law: {
-    statement: `Every operator registered by an admitted map, concat or join factory has a numeric ID.`,
-    authority: `Exported Operator, UnaryOperator and BinaryOperator public id:number constructor declarations and ID2.getNextOperatorId:()=>number.`,
-    limits: `Same-graph factory construction only. ID values, sequencing and registration counts are not prescribed.`,
-  },
-  owns: [
-    `src/operators/map.ts#map`,
-    `src/operators/concat.ts#concat`,
-    `src/operators/join.ts#join`,
-    `src/unary-operator.ts#unaryOperator`,
-    `src/unary-operator.ts#binaryOperator`,
-  ],
-  check: (history, trace, expected) =>
-    checkFactories(history, trace, expected, `ids`),
-  calibrations: [
-    requiredReachCalibration,
-    ...rejectedReachCalibrations,
-    {
-      name: `rejects a missing numeric operator ID`,
-      law: `registered numeric operator IDs`,
-      history: { constructed: `join before generated factories` },
-      corrupt: (trace) =>
-        trace.map((entry) =>
-          entry.checkpoint === `after factory 0`
-            ? {
-                ...entry,
-                value: {
-                  ...(entry.value as FactoryObservation),
-                  idTypes: [`undefined`],
                 },
               }
             : entry,

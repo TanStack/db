@@ -43,6 +43,6 @@ export function groupedTopKWithFractionalIndex<
     comparator,
     options as ConstructorParameters<
       typeof GroupedTopKWithFractionalIndexOperator<K, T, Sort>
-    >[4],
+    >[3],
   )
 }

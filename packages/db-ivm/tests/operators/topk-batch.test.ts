@@ -174,7 +174,6 @@ it(`requires compatible constructor sort keys and grouped options`, () => {
   const input = graph.newInput<[number, Row]>()
   const writer = new DifferenceStreamWriter<[number, [Row, string]]>()
   new TopKWithFractionalIndexOperator<number, Row>(
-    0,
     input.connectReader(),
     writer,
     (a, b) => a.score - b.score,
@@ -182,7 +181,6 @@ it(`requires compatible constructor sort keys and grouped options`, () => {
     { valueExtractor: (row) => row.score },
   )
   new GroupedTopKWithFractionalIndexOperator<number, Row>(
-    1,
     input.connectReader(),
     writer,
     (a, b) => a.score - b.score,
@@ -190,14 +188,12 @@ it(`requires compatible constructor sort keys and grouped options`, () => {
     {},
   )
   new TopKWithFractionalIndexOperator<number, Row, number>(
-    2,
     input.connectReader(),
     writer,
     (a, b) => a - b,
     { valueExtractor: (row) => row.score },
   )
   new GroupedTopKWithFractionalIndexOperator<number, Row, number>(
-    3,
     input.connectReader(),
     writer,
     (a, b) => a - b,

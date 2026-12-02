@@ -42,7 +42,6 @@ export class TopKWithFractionalIndexOperator<
   #shared: TopKShared<K, T>
 
   constructor(
-    id: number,
     inputA: DifferenceStreamReader<[K, T]>,
     output: DifferenceStreamWriter<[K, IndexedValue<T>]>,
     comparator: (a: Sort, b: Sort) => number,
@@ -52,7 +51,7 @@ export class TopKWithFractionalIndexOperator<
     /** @internal Grouped options read their limit before their offset. */
     limit?: number,
   ) {
-    super(id, inputA, output)
+    super(inputA, output)
     this.#groupKeyFn = groupKeyFn
     this.#shared = {
       offset: options.offset ?? 0,
@@ -143,7 +142,6 @@ export class GroupedTopKWithFractionalIndexOperator<
   Sort = T,
 > extends TopKWithFractionalIndexOperator<K, T, Sort> {
   constructor(
-    id: number,
     input: DifferenceStreamReader<[K, T]>,
     output: DifferenceStreamWriter<[K, IndexedValue<T>]>,
     comparator: (a: Sort, b: Sort) => number,
@@ -152,7 +150,6 @@ export class GroupedTopKWithFractionalIndexOperator<
     },
   ) {
     super(
-      id,
       input,
       output,
       comparator,

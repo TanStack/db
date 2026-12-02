@@ -11,7 +11,6 @@ import type { IStreamBuilder, PipedOperator } from './types.js'
 // inheritance and run/inner dispatch.
 export function unaryOperator<T, U, Args extends Array<unknown>>(
   Operator: new (
-    id: number,
     input: DifferenceStreamReader<T>,
     output: DifferenceStreamWriter<U>,
     ...args: Args
@@ -24,12 +23,7 @@ export function unaryOperator<T, U, Args extends Array<unknown>>(
       new DifferenceStreamWriter<U>(),
     )
     stream.graph.addOperator(
-      new Operator(
-        stream.graph.getNextOperatorId(),
-        stream.connectReader(),
-        output.writer,
-        ...args,
-      ),
+      new Operator(stream.connectReader(), output.writer, ...args),
     )
     return output
   }
@@ -39,7 +33,6 @@ export function unaryOperator<T, U, Args extends Array<unknown>>(
 // constructors and error messages on their respective public entry points.
 export function binaryOperator<A, B, U, Args extends Array<unknown>>(
   Operator: new (
-    id: number,
     inputA: DifferenceStreamReader<A>,
     inputB: DifferenceStreamReader<B>,
     output: DifferenceStreamWriter<U>,
@@ -58,7 +51,6 @@ export function binaryOperator<A, B, U, Args extends Array<unknown>>(
     )
     stream.graph.addOperator(
       new Operator(
-        stream.graph.getNextOperatorId(),
         stream.connectReader(),
         other.connectReader(),
         output.writer,
