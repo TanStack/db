@@ -259,12 +259,13 @@ describe(`Query Collections`, () => {
     })
     collection.utils.commit()
 
+    // A publication reaches a reader one microtask after its commit, so the
+    // changed value is what the wait is on; the size did not change.
     await waitFor(() => {
-      expect(rendered.result.state.size).toBe(2)
-    })
-    expect(rendered.result.state.get(`4`)).toMatchObject({
-      id: `4`,
-      name: `Kyle Doe 2`,
+      expect(rendered.result.state.get(`4`)).toMatchObject({
+        id: `4`,
+        name: `Kyle Doe 2`,
+      })
     })
 
     expect(rendered.result().length).toBe(2)

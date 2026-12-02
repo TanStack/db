@@ -711,6 +711,12 @@ oracleProperty({
   },
   owns: [`src/useLiveQuery.ts#useLiveQuery`, `src/row-view.ts#createRowView`],
   histories: [...visibilityHistories()],
+  // A cost law (maintainer decision, 2026-11-12): the key-list comparison,
+  // the field read and the descriptor lookup keep shortcuts that change no
+  // observation. Under the gap report, a mutant that makes a test of this
+  // property do more than this multiple of its unmodified site evaluations
+  // fails under `work bound`.
+  work: { ratio: 1.03 },
   driver: (history: Parameters<typeof runVisibilityHistory>[0], observe) =>
     recordAssertionJudgment(
       `solid.descriptor-visibility`,
@@ -1206,9 +1212,13 @@ async function runGraphHistory(
         return useLiveQuery(() => source)
       })
       resources.defer(() => query.collection.cleanup())
+      // The gap capture renders whatever a matcher receives, and a shared
+      // graph rendered as a tree has 2^(depth + 1) - 1 nodes, past any budget
+      // that counts its containers; so the matcher takes the length, never
+      // the array that holds the graph.
       await waitFor(() =>
-        oracleAssertion(`expect(query()).toHaveLength(1)`, () =>
-          expect(query()).toHaveLength(1),
+        oracleAssertion(`expect(query().length).toBe(1)`, () =>
+          expect(query().length).toBe(1),
         ),
       )
       compareGraph(
