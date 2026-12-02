@@ -36,6 +36,7 @@
  *   `fixtures/error-site-messages.json`, with its code: the literal text and
  *   the interpolated expressions, independent of formatting. The same
  *   expressions in the same scope give the same message for every input.
+ *   A retired site keeps its published code and docs link for earlier builds.
  *   Descriptor error 113 follows the same missing-client condition from source
  *   construction to query consumption; its new template is framework-neutral.
  *   Cache conflict 234 also names getKey/schema options after the maintainer's
@@ -58,9 +59,10 @@
  * public package entry exports, wherever it is defined, constructed directly
  * under `vi.stubEnv('NODE_ENV', ...)`. Errors that production code builds
  * elsewhere reach users through the same constructors. For error sites, the
- * observation is the source itself, read by `error-sites-oracle.ts`: a site cannot be
- * constructed alone, and the shared `codedMessage` is checked through the
- * classes.
+ * observation is ordinarily the source itself, read by `error-sites-oracle.ts`.
+ * Site 266 additionally reaches its real createIndex rejection on root and
+ * facade Collections, sharing its frozen message model with a native browser
+ * receiver. Its runtime mode guard is preserved in that browser bundle.
  *
  * Limits: the sample inputs per class, and a fixed set of hostile inputs
  * substituted one argument at a time. Messages a caller passes to a base class
@@ -91,6 +93,11 @@ import {
   sitesPath,
 } from './production-error-messages-docs-oracle'
 
+import {
+  errorDocsUrl as docsUrl,
+  modelErrorSiteMessage,
+} from './production-error-site-oracle.js'
+
 const testsDirectory = dirname(fileURLToPath(import.meta.url))
 const devMessages: Record<string, Array<string>> = JSON.parse(
   readFileSync(resolve(testsDirectory, `fixtures/error-messages.json`), `utf8`),
@@ -99,7 +106,6 @@ const developmentOnlyPath = resolve(
   testsDirectory,
   `fixtures/development-only-messages.json`,
 )
-const docsUrl = `https://tanstack.com/db/latest/docs/errors`
 
 /** The production line, as the decision states it. */
 const productionLine = new RegExp(
@@ -425,6 +431,7 @@ describe(`production error messages`, () => {
         template: string
         literals: Array<string>
         kind?: `warning`
+        retired?: true
       }
     > = JSON.parse(readFileSync(sitesPath, `utf8`))
 
@@ -452,7 +459,11 @@ describe(`production error messages`, () => {
         ]),
       )
       expect(sites.coded).toHaveLength(Object.keys(current).length)
-      expect(current).toEqual(frozen)
+      expect(current).toEqual(
+        Object.fromEntries(
+          Object.entries(frozen).filter(([, site]) => !site.retired),
+        ),
+      )
     }
 
     function expectShowableValuesPassed(): void {
@@ -529,7 +540,11 @@ describe(`production error messages`, () => {
         readFileSync(codesPath, `utf8`),
       )
       const classCodes = new Set(Object.values(codes))
-      expect(sites.coded.filter(({ code }) => classCodes.has(code))).toEqual([])
+      expect(
+        Object.keys(frozen)
+          .map(Number)
+          .filter((code) => classCodes.has(code)),
+      ).toEqual([])
     }
 
     const siteChecks: ReadonlyArray<readonly [string, () => void]> = [
@@ -581,9 +596,6 @@ describe(`production error messages`, () => {
 
   // The frozen site catalog supplies the development text. The same runtime
   // console boundary receives the documented code line in production.
-  const effectConsoleSites: Record<string, { template: string }> = JSON.parse(
-    readFileSync(sitesPath, `utf8`),
-  )
   const effectConsoleHistories = (
     [`development`, `production`] as const
   ).flatMap((mode) =>
@@ -610,10 +622,7 @@ describe(`production error messages`, () => {
     label: ({ mode, handler, asynchronous, onErrorThrows }) =>
       `${mode} ${asynchronous ? `asynchronous` : `synchronous`} ${handler} failure ${onErrorThrows ? `with an onError failure` : `without onError`}`,
     model: ({ mode, onErrorThrows }) => {
-      const message = (code: number) =>
-        mode === `development`
-          ? effectConsoleSites[code]!.template
-          : `TanStack DB error ${code}: ${docsUrl}#error-${code}`
+      const message = (code: number) => modelErrorSiteMessage(mode, code)
       return onErrorThrows
         ? [
             [message(224), `onError failure`],

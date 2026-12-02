@@ -13,19 +13,24 @@ export function compareKeysReversed(
  * @param sortedArray The sorted array to search in
  * @param value The value to find the position for
  * @param compareFn Comparison function to use for ordering
+ * @param removedIndex A slot to exclude when planning a replacement
  * @returns The index where the value should be inserted to maintain order
  */
 export function findInsertPositionInArray<T>(
   sortedArray: Array<T>,
   value: T,
   compareFn: (a: T, b: T) => number,
+  removedIndex = sortedArray.length,
 ): number {
   let left = 0
-  let right = sortedArray.length
+  let right = sortedArray.length - Number(removedIndex < sortedArray.length)
 
   while (left < right) {
     const mid = Math.floor((left + right) / 2)
-    const comparison = compareFn(sortedArray[mid]!, value)
+    const comparison = compareFn(
+      sortedArray[mid < removedIndex ? mid : mid + 1]!,
+      value,
+    )
 
     if (comparison < 0) {
       left = mid + 1

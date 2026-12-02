@@ -4,10 +4,15 @@ import {
 } from '../query/builder/ref-proxy'
 import { CollectionConfigurationError } from '../errors'
 import {
+  builtInIndexResolverNames,
   getIndexRuntimeFromConstructor,
   getIndexRuntimeFromReader,
 } from '../indexes/index-runtime'
 import { codedMessage, devBuild } from '../error-message'
+import {
+  FACADE_INDEX_PREPARATION,
+  LIVE_QUERY_INTERNAL,
+} from '../query/live/internal.js'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import type { BaseIndex, IndexConstructor } from '../indexes/base-index'
 import type { IndexRuntime } from '../indexes/index-runtime'
@@ -17,6 +22,12 @@ import type { SingleRowRefProxy } from '../query/builder/ref-proxy'
 import type { CollectionLifecycleManager } from './lifecycle'
 import type { CollectionStateManager } from './state'
 import type { CollectionEventsManager, CollectionIndexMetadata } from './events'
+
+export type PreparedIndexUpdates<TKey extends string | number> = {
+  plans: Map<BaseIndex<TKey>, ReturnType<BaseIndex<TKey>[`preparePublication`]>>
+  isCurrent: () => boolean
+  install: () => void
+}
 
 export class CollectionIndexesManager<
   TOutput extends object = Record<string, unknown>,
@@ -28,6 +39,7 @@ export class CollectionIndexesManager<
   private state!: CollectionStateManager<TOutput, TKey, TSchema, TInput>
   private defaultIndexType: IndexConstructor<TKey> | undefined
   private events!: CollectionEventsManager
+  private syncIndexChanges?: Array<ChangeMessage<TOutput, TKey>>
   private indexRuntime: IndexRuntime | undefined
 
   public indexes = new Map<number, BaseIndex<TKey>>()
@@ -93,6 +105,13 @@ export class CollectionIndexesManager<
       config.options,
     )
 
+    const utils = this.state.config.utils
+    if (
+      utils &&
+      (LIVE_QUERY_INTERNAL in utils || FACADE_INDEX_PREPARATION in utils)
+    )
+      index.assertCanPreparePublication()
+
     const runtime =
       getIndexRuntimeFromConstructor(IndexType) ??
       getIndexRuntimeFromReader(index)
@@ -109,8 +128,14 @@ export class CollectionIndexesManager<
       IndexType,
       config.options,
     )
-    // Validate the capability before installing the index or publishing it.
-    index.build(this.state.entries())
+    // An index registered from a comparison joins the pending publication.
+    // It starts with the same snapshot as the already registered indexes.
+    const changes = this.syncIndexChanges
+    index.build(
+      changes
+        ? this.entriesBeforeSync(changes)
+        : this.state.entries(builtInIndexResolverNames.has(IndexType)),
+    )
     this.indexes.set(indexId, index)
     this.indexRuntime ??= runtime
     this.indexMetadata.set(indexId, metadata)
@@ -165,31 +190,136 @@ export class CollectionIndexesManager<
    * Updates all indexes when the collection changes
    */
   public updateIndexes(changes: Array<ChangeMessage<TOutput, TKey>>): void {
+    for (const index of this.indexes.values()) this.writeIndex(index, changes)
+  }
+
+  public hasPrivateSyncIndexes(): boolean {
+    for (const index of this.indexes.values())
+      if (builtInIndexResolverNames.has(index.constructor)) return true
+    return false
+  }
+
+  /** Keep successful built-in writes private until the whole sync batch can install. */
+  public applySyncIndexes(
+    changes: Array<ChangeMessage<TOutput, TKey>>,
+    plans: PreparedIndexUpdates<TKey>[`plans`] = new Map(),
+  ): void {
+    if (this.indexes.size === 0) return
+    this.syncIndexChanges = changes
     try {
-      for (const index of this.indexes.values()) {
-        for (const change of changes) {
-          switch (change.type) {
-            case `insert`:
-              index.add(change.key, change.value)
-              break
-            case `update`:
-              if (change.previousValue) {
-                index.update(change.key, change.previousValue, change.value)
-              } else {
-                index.add(change.key, change.value)
-              }
-              break
-            case `delete`:
-              index.remove(change.key, change.value)
-              break
-          }
+      const legacy = new Set<BaseIndex<TKey>>()
+      const hasDraft = (index: BaseIndex<TKey>) =>
+        builtInIndexResolverNames.has(index.constructor)
+      do {
+        // Visiting the live registration map includes indexes created by
+        // these comparisons. The existing handle remains the eventual target.
+        for (const index of this.indexes.values()) {
+          if (hasDraft(index) && !plans.get(index)?.isCurrent())
+            plans.set(index, this.prepareIndexWrite(index, changes))
         }
+        // Legacy source indexes keep their live write methods. A reentrant
+        // write or registration can make a built-in plan need another pass.
+        for (const index of this.indexes.values()) {
+          if (hasDraft(index) || legacy.has(index)) continue
+          this.writeIndex(index, changes)
+          legacy.add(index)
+        }
+      } while (
+        [...this.indexes.values()].some(
+          (index) => !legacy.has(index) && !plans.get(index)?.isCurrent(),
+        )
+      )
+      for (const [index, plan] of plans)
+        if (this.indexes.get(index.id) === index) plan.install()
+    } finally {
+      this.syncIndexChanges = undefined
+    }
+  }
+
+  /** Reverse the first change to each key of this unpublished batch. */
+  private *entriesBeforeSync(
+    changes: Array<ChangeMessage<TOutput, TKey>>,
+  ): IterableIterator<[TKey, TOutput]> {
+    const priorRows = new Map<TKey, TOutput | undefined>()
+    for (const change of changes) {
+      if (priorRows.has(change.key)) continue
+      priorRows.set(
+        change.key,
+        change.type === `delete` ? change.value : change.previousValue,
+      )
+    }
+    for (const [key, row] of this.state.entries()) {
+      if (!priorRows.has(key)) yield [key, row]
+      else {
+        const prior = priorRows.get(key)
+        priorRows.delete(key)
+        if (prior !== undefined) yield [key, prior]
       }
-    } catch (error) {
-      // Callers have written rows that are not yet published. Crash the
-      // collection instead of leaving it usable with unpublished rows.
-      this.lifecycle.crash(error)
-      throw error
+    }
+    for (const [key, row] of priorRows) if (row !== undefined) yield [key, row]
+  }
+
+  /** Prepare index changes while reads still use the installed index. */
+  public prepareUpdates(
+    changes: Array<ChangeMessage<TOutput, TKey>>,
+    previous?: PreparedIndexUpdates<TKey>,
+    builtInsOnly = false,
+  ): PreparedIndexUpdates<TKey> {
+    const plans: PreparedIndexUpdates<TKey>[`plans`] = new Map()
+    const needsPlan = (index: BaseIndex<TKey>) =>
+      !builtInsOnly || builtInIndexResolverNames.has(index.constructor)
+    for (const index of [...this.indexes.values()]) {
+      if (!needsPlan(index)) continue
+      const prior = previous?.plans.get(index)
+      plans.set(
+        index,
+        prior?.isCurrent() ? prior : this.prepareIndexWrite(index, changes),
+      )
+    }
+    return {
+      plans,
+      isCurrent: () => {
+        let count = 0
+        for (const index of this.indexes.values()) {
+          if (!needsPlan(index)) continue
+          if (!plans.get(index)?.isCurrent()) return false
+          count++
+        }
+        return count === plans.size
+      },
+      install: () => {
+        for (const plan of plans.values()) plan.install()
+      },
+    }
+  }
+
+  private prepareIndexWrite(
+    index: BaseIndex<TKey>,
+    changes: Array<ChangeMessage<TOutput, TKey>>,
+  ) {
+    return index.preparePublication((draft) => this.writeIndex(draft, changes))
+  }
+
+  private writeIndex(
+    index: BaseIndex<TKey>,
+    changes: Array<ChangeMessage<TOutput, TKey>>,
+  ): void {
+    for (const change of changes) {
+      switch (change.type) {
+        case `insert`:
+          index.add(change.key, change.value)
+          break
+        case `update`:
+          if (change.previousValue) {
+            index.update(change.key, change.previousValue, change.value)
+          } else {
+            index.add(change.key, change.value)
+          }
+          break
+        case `delete`:
+          index.remove(change.key, change.value)
+          break
+      }
     }
   }
 
@@ -197,6 +327,7 @@ export class CollectionIndexesManager<
    * Clean up indexes
    */
   public cleanup(): void {
+    this.syncIndexChanges = undefined
     this.indexes.clear()
     this.indexMetadata.clear()
   }

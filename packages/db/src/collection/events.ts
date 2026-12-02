@@ -145,6 +145,10 @@ export class CollectionEventsManager extends EventEmitter<AllCollectionEvents> {
     this.collection = deps.collection
   }
 
+  hasTruncateListeners(): boolean {
+    return this.hasListeners(`truncate`)
+  }
+
   /**
    * Emit an event to all listeners
    * Public API for emitting collection events

@@ -50,7 +50,7 @@ export class D2 implements ID2 {
     return this.#operators.some((op) => op.hasPendingWork())
   }
 
-  run(): void {
+  run(shouldPause?: () => boolean): void {
     if (!this.#finalized) {
       throw new Error(`Graph not finalized`)
     }
@@ -63,6 +63,7 @@ export class D2 implements ID2 {
       for (const op of this.#operators) {
         if (op.hasPendingWork()) {
           op.run()
+          if (shouldPause?.()) return
           ran = true
         }
       }

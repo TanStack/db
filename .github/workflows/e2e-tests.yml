@@ -168,6 +168,11 @@ jobs:
         working-directory: packages/db
         run: pnpm test:collection-gc:browser
 
+      - name: Run Query DB answer progress browser oracles
+        if: matrix.group == 'browser'
+        working-directory: packages/db
+        run: pnpm test:query-db-progress:browser
+
       - name: Upload IndexedDB oracle evidence
         if: always() && matrix.group == 'browser'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -177,6 +182,7 @@ jobs:
             packages/db/test-results/indexed-db/
             packages/db/test-results/collection-gc/
             packages/db/test-results/oracles/
+            packages/db/test-results/query-db-progress/
           retention-days: 7
 
       - name: Run Browser SQLite OPFS fairness E2E tests

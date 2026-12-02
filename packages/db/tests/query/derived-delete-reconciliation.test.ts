@@ -35,6 +35,7 @@ describe(`derived updates beneath optimistic deletes`, () => {
         ): (typeof collection._state.pendingSyncedTransactions)[number] => ({
           committed,
           applicationStarted: false,
+          appliedSuccessfully: false,
           layoutChanged: false,
           operations: [],
           rowMetadataWrites: new Map(),

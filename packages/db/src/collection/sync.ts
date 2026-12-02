@@ -10,6 +10,7 @@ import {
   NoPendingSyncTransactionWriteError,
   SyncCleanupError,
   SyncRowReusedWithoutPreviousValueError,
+  SyncTransactionAbortedError,
   SyncTransactionAlreadyCommittedError,
   SyncTransactionAlreadyCommittedWriteError,
 } from '../errors'
@@ -31,11 +32,17 @@ import type {
   LoadSubsetOptions,
   LoadSubsetRequestResult,
   OptimisticChangeMessage,
+  SyncBeginOptions,
   SyncConfigRes,
   SyncMetadataApi,
+  SyncPublicationIdentity,
 } from '../types'
 import type { CollectionImpl } from './index.js'
-import type { CollectionStateManager, PendingMetadataWrite } from './state'
+import type {
+  CollectionStateManager,
+  PendingMetadataWrite,
+  StageSyncApplication,
+} from './state'
 import type { CollectionLifecycleManager } from './lifecycle'
 import type { CollectionEventsManager } from './events.js'
 import type { LiveQueryCollectionUtils } from '../query/live/collection-config-builder.js'
@@ -46,6 +53,11 @@ import type { Deferred } from '../deferred'
  * @internal
  */
 export const syncWriteNamesWholeRow: unique symbol = Symbol()
+
+type SyncApplication = {
+  layoutChanged?: boolean
+  stage?: StageSyncApplication
+}
 
 type DeferredLoadSubset = {
   options: LoadSubsetOptions
@@ -85,6 +97,7 @@ export class CollectionSyncManager<
   private config!: CollectionConfig<TOutput, TKey, TSchema, any>
   private id: string
   private syncMode: `eager` | `on-demand`
+  private applications?: WeakMap<SyncPublicationIdentity, SyncApplication>
   // Development only: each written row object's fields when it was written.
   private writtenRows: WeakMap<object, Record<string, unknown>> | undefined
 
@@ -192,6 +205,16 @@ export class CollectionSyncManager<
     this.getActivePendingSyncTransaction().layoutChanged = true
   }
 
+  /** Give one sync transaction ownership of this graph publication. */
+  public createPublicationIdentity(
+    application: SyncApplication,
+  ): SyncPublicationIdentity {
+    const identity = {} as SyncPublicationIdentity
+    const applications = (this.applications ??= new WeakMap())
+    applications.set(identity, application)
+    return identity
+  }
+
   /**
    * Start the sync process for this collection
    * This is called when the collection is first accessed or preloaded
@@ -210,7 +233,7 @@ export class CollectionSyncManager<
       return
     }
 
-    const syncCallbackEpoch = ++this.syncCallbackEpoch
+    const syncCallbackEpoch = this.invalidateSyncCallbacks()
     this.lifecycle.setStatus(`loading`)
     if (syncCallbackEpoch !== this.syncCallbackEpoch) return
     const readyFailure = this.enterSync(syncCallbackEpoch)
@@ -244,7 +267,7 @@ export class CollectionSyncManager<
     // detaches subscription demand. A cleanup one of them runs ends the
     // reload with its run, so the epoch is set before any of them, and it is
     // checked once they have all run.
-    const syncCallbackEpoch = ++this.syncCallbackEpoch
+    const syncCallbackEpoch = this.invalidateSyncCallbacks()
     const reload = this.lifecycle.beginReload()
     // A retired run whose cleanup fails broke the adapter contract.
     void this.retireSyncRun().catch((error: unknown) =>
@@ -265,6 +288,11 @@ export class CollectionSyncManager<
     return reload
   }
 
+  private invalidateSyncCallbacks(): number {
+    this.state.retireRawTruncateRegistration()
+    return ++this.syncCallbackEpoch
+  }
+
   /**
    * Run the sync function. A sync function that throws crashes the run and
    * rethrows; a ready callback that throws while it runs is returned.
@@ -280,7 +308,7 @@ export class CollectionSyncManager<
       const syncRes = normalizeSyncFnResult(
         this.config.sync.sync({
           collection: this.collection,
-          begin: (options) => {
+          begin: (options?: SyncBeginOptions) => {
             if (!isCurrentSync()) return
             const applied = createDeferred<void>()
             // A source may ignore a stream receipt. Keep cancellation from
@@ -293,7 +321,9 @@ export class CollectionSyncManager<
             this.state.pendingSyncedTransactions.push({
               committed: false,
               applicationStarted: false,
+              appliedSuccessfully: false,
               layoutChanged: false,
+              publication: options?.publication,
               operations: [],
               rowMetadataWrites: new Map(),
               explicitRowMetadataWrites: new Map(),
@@ -383,26 +413,87 @@ export class CollectionSyncManager<
               throw new SyncTransactionAlreadyCommittedError()
             }
 
-            if (
-              signal?.aborted ||
-              pendingTransaction.invalidationError !== undefined
-            ) {
+            const publication = pendingTransaction.publication
+            const application =
+              publication && this.applications?.get(publication)
+            if (publication && application)
+              this.applications?.delete(publication)
+            pendingTransaction.publication = undefined
+
+            const initialInvalidation = pendingTransaction.invalidationError
+            if (signal?.aborted || initialInvalidation !== undefined) {
               this.state.cancelPendingSyncedTransaction(
                 pendingTransaction,
-                signal?.aborted
-                  ? undefined
-                  : pendingTransaction.invalidationError,
+                signal?.aborted ? undefined : initialInvalidation,
               )
               return pendingTransaction.applied.promise
             }
+            if (
+              signal &&
+              this.state.holdTruncateAnswer(signal, pendingTransaction)
+            )
+              return pendingTransaction.applied.promise
 
+            pendingTransaction.layoutChanged ||=
+              application?.layoutChanged ?? false
+            const stage = application?.stage
+            if (stage) {
+              try {
+                // A wrapping sync can forward a younger graph offer after
+                // the root crashed while applying an older one.
+                if (this.lifecycle.status === `crashed`)
+                  throw this.lifecycle.getSyncError()
+                pendingTransaction.prepareApplication = stage(
+                  this.state.willDeferSyncApplication() ||
+                    this.state.hasHeldSyncTransaction(),
+                  this.state.resumeSyncApplication,
+                  () => !this.state.hasPersistingTransaction(),
+                )
+              } catch (error) {
+                if (isCurrentSync()) {
+                  this.state.cancelPendingSyncedTransaction(
+                    pendingTransaction,
+                    error,
+                  )
+                  throw error
+                }
+              }
+              // A facade can retire this run from its index callback before
+              // the root has accepted the transaction.
+              if (!isCurrentSync()) {
+                pendingTransaction.prepareApplication?.discard?.()
+                pendingTransaction.applied.reject(
+                  new SyncTransactionAbortedError(),
+                )
+                return pendingTransaction.applied.promise
+              }
+              // Preparation can run index code. It can abort this signal or
+              // accept a competing transaction that invalidates the open write.
+              if (
+                signal?.aborted ||
+                pendingTransaction.invalidationError !== undefined
+              ) {
+                try {
+                  pendingTransaction.prepareApplication?.discard?.()
+                } finally {
+                  this.state.cancelPendingSyncedTransaction(
+                    pendingTransaction,
+                    signal?.aborted
+                      ? undefined
+                      : pendingTransaction.invalidationError,
+                  )
+                }
+                return pendingTransaction.applied.promise
+              }
+            }
             pendingTransaction.committed = true
-            // An accepted transaction always applies in commit order. Core
-            // accepts it now; the receipt resolves when it is visible. One
+            // Core accepts the transaction now. The receipt resolves when it
+            // applies in commit order. One
             // held by a persisting optimistic transaction becomes visible when
             // that transaction settles.
             this.state.acceptSyncTransaction(pendingTransaction)
-            if (!pendingTransaction.applied.isPending()) return true
+            // A publication callback can retire this run after it applied.
+            if (pendingTransaction.appliedSuccessfully) return true
             return withAcceptedReceipt(pendingTransaction.applied.promise, true)
           },
           markReady: () => {
@@ -883,6 +974,12 @@ export class CollectionSyncManager<
     // caused by a superseding physical window.
     this.activeLoadSubsetOperation = operation
     this.loadSubsetOperations.add(operation)
+    // Older accepted writes can still gate the window's publication even if
+    // this move produces no root changes. Their existing receipts own that wait.
+    for (const transaction of this.state.pendingSyncedTransactions) {
+      if (transaction.committed)
+        this.trackLoadSubsetOperationPromise(transaction.applied.promise)
+    }
     return {
       wait: () => this.waitForLoadSubsetOperation(operation),
       cancel: () => {
@@ -999,6 +1096,11 @@ export class CollectionSyncManager<
     void promise.then(finish, finish)
   }
 
+  /** @internal Authority fence for retained sync callbacks. */
+  public getSyncCallbackEpoch(): number {
+    return this.syncCallbackEpoch
+  }
+
   /** @internal Generation fence for subscription-owned async work. */
   public getSyncRunGeneration(): number {
     return this.syncRunGeneration
@@ -1048,6 +1150,7 @@ export class CollectionSyncManager<
     loadSubset: NonNullable<typeof this.syncLoadSubsetFn>,
     options: LoadSubsetOptions,
   ): LoadSubsetRequestResult {
+    if (options.signal) this.state.recordSubsetAcquisition(options.signal)
     this.loadSubsetDepth++
     try {
       return loadSubset(options)
@@ -1154,6 +1257,7 @@ export class CollectionSyncManager<
    */
   private retireSyncRun(): Promise<void> {
     this.syncRunGeneration++
+    this.applications = undefined
     this.state.discardOpenSyncTransactions()
     const cleanup = this.syncCleanupFn
     this.syncCleanupFn = null
@@ -1174,22 +1278,27 @@ export class CollectionSyncManager<
     if (wasLoadingSubset) {
       this.emitLoadingSubsetChange(false)
     }
+    this.rejectLoadSubsetOperations(() => new LoadSubsetOperationAbortedError())
+    const deferredLoadSubsets = this.deferredLoadSubsets
+    this.deferredLoadSubsets = []
+    for (const request of deferredLoadSubsets) {
+      request.deferred.reject(new LoadSubsetOperationAbortedError())
+    }
+  }
+
+  /** Reject unfinished operations without interrupting accepted sync writes. */
+  public rejectLoadSubsetOperations(failure: () => unknown): void {
     this.activeLoadSubsetOperation = undefined
     for (const operation of this.loadSubsetOperations) {
       if (!operation.completed) {
         operation.completed = true
         operation.pending.clear()
         operation.hasError = true
-        operation.error = new LoadSubsetOperationAbortedError()
+        operation.error = failure()
         operation.deferred?.reject(operation.error)
       }
     }
     this.loadSubsetOperations.clear()
-    const deferredLoadSubsets = this.deferredLoadSubsets
-    this.deferredLoadSubsets = []
-    for (const request of deferredLoadSubsets) {
-      request.deferred.reject(new LoadSubsetOperationAbortedError())
-    }
   }
 
   public cleanup(): true | Promise<void>
@@ -1199,8 +1308,9 @@ export class CollectionSyncManager<
   ): boolean | Promise<void> {
     // Invalidate callbacks retained by asynchronous work from this sync run
     // before invoking adapter cleanup or allowing a new sync run to start.
-    ++this.syncCallbackEpoch
+    this.invalidateSyncCallbacks()
     this.syncRunGeneration++
+    this.applications = undefined
     this.rejectPreload?.(new CollectionPreloadAbortedError())
     const cleanup = this.syncCleanupFn
     this.syncCleanupFn = null

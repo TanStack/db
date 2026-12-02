@@ -17,6 +17,11 @@ import type { CollectionImpl } from './index.js'
 import type { CollectionStateManager } from './state.js'
 import type { WithVirtualProps } from '../virtual-props.js'
 
+type PublishingChanges<T extends object, TKey extends string | number> = {
+  changes: Array<ChangeMessage<T, TKey>>
+  parent?: PublishingChanges<T, TKey>
+}
+
 export type PublicationDeferral = {
   publish: () => void
   discard: () => void
@@ -53,6 +58,11 @@ export class CollectionChangesManager<
         }>
       }
     | undefined
+  // Nested publication supersedes only its keys in an unfinished outer batch.
+  private publishingChanges?: PublishingChanges<
+    WithVirtualProps<TOutput, TKey>,
+    TKey
+  >
   private layoutChangeListeners = new Set<() => void>()
   // Whether this Collection has had a subscriber or a preload in its current
   // sync run. A live-query Collection defers acquisition on its own source
@@ -272,19 +282,53 @@ export class CollectionChangesManager<
     // graphs run. This keeps repeated aliases and sibling subqueries coherent.
     const layoutListeners = [...this.layoutChangeListeners]
     const subscriptions = [...this.changeSubscriptions]
-    withPublicationContext(() => {
-      const callbacks: Array<() => void> = subscriptions.map(
-        (subscription) => () => subscription.emitEvents(enrichedEvents),
-      )
-      if (rawEvents.length === 0) {
-        callbacks.unshift(...layoutListeners)
+    const publication = {
+      changes: enrichedEvents,
+      parent: this.publishingChanges,
+    }
+    if (publication.parent) {
+      const keys = new Set(enrichedEvents.map(({ key }) => key))
+      for (
+        let parent:
+          PublishingChanges<WithVirtualProps<TOutput, TKey>, TKey> | undefined =
+          publication.parent;
+        parent;
+        parent = parent.parent
+      ) {
+        parent.changes = parent.changes.filter(({ key }) => !keys.has(key))
       }
-      try {
-        runAllCallbacks(callbacks)
-      } catch (error) {
-        recordPublicationError(error)
-      }
-    })
+    }
+    this.publishingChanges = publication
+    try {
+      withPublicationContext(() => {
+        const current = () => this.publishingChanges === publication
+        const callbacks: Array<() => void> = subscriptions.map(
+          (subscription) => () => {
+            if (
+              current() &&
+              (publication.changes.length > 0 || rawEvents.length === 0)
+            ) {
+              subscription.emitEvents(publication.changes)
+            }
+          },
+        )
+        if (rawEvents.length === 0) {
+          callbacks.unshift(
+            ...layoutListeners.map((listener) => () => {
+              if (current()) listener()
+            }),
+          )
+        }
+        try {
+          runAllCallbacks(callbacks)
+        } catch (error) {
+          recordPublicationError(error)
+        }
+      })
+    } finally {
+      if (this.publishingChanges === publication)
+        this.publishingChanges = publication.parent
+    }
   }
 
   /** Subscribe to layout-only publications. Internal observer channel. */
@@ -521,6 +565,8 @@ export class CollectionChangesManager<
     // Cleanup clears visible state without publishing row changes. Detached
     // consumers may miss every status transition before an empty restart.
     this.stateRevision++
+    // Reload keeps applied rows; cleanup retires their pending delivery.
+    this.publishingChanges = undefined
     this.batchedEvents = []
     this.shouldBatchEvents = false
     if (this.deferral) this.deferral.publications.length = 0

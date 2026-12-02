@@ -33,13 +33,17 @@
  * optimistic inserts. The generated grammar keeps its existing size limits.
  * Constructed conjunction histories move members in and out before snapshots.
  *
- * Every history uses an unindexed Collection, BasicIndex, BTreeIndex, and a
- * built-in BTreeIndex whose custom comparator groups non-null values together.
+ * Every history uses an unindexed Collection, BasicIndex, BTreeIndex, a
+ * built-in BTreeIndex whose custom comparator groups non-null values together,
+ * and a BTree subclass that translates stored keys through its public reads.
  * Comparator-group order never changes exact WHERE equality. Each path checks
  * live queries, initial/noninitial subscribers and peer filters; direct and
  * eligible optimized-only snapshots run after subscription and every write.
  * Calibrations reject wrong event types, stale snapshots, comparator-peer leaks
- * and omitted constructed receiving paths.
+ * and omitted constructed receiving paths. A separate cold snapshot property
+ * materializes public initialData seeds through DbClient without sync startup
+ * or subscriptions. It checks the same Kleene membership model and the adopted
+ * 2026-11-12 same-history work law for ordinary BTree equality conjuncts.
  *
  * This controlled-source oracle does not establish real-provider scheduling,
  * IN/range/LIKE semantics, structural/Temporal/binary values, joins, ordering,
@@ -47,6 +51,7 @@
  * optimistic and lifecycle oracle owners judge those separate contracts.
  */
 import { describe, expect } from 'vitest'
+import { DbClient, collectionOptions } from '../../src/client.js'
 import { createCollection } from '../../src/collection/index.js'
 import { BasicIndex } from '../../src/indexes/basic-index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
@@ -59,7 +64,9 @@ import {
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
 import { oracleProperty } from '../oracle-config.js'
+import { differs, pass } from '../oracle-property.js'
 import { mockSyncCollectionOptions, withOracleCleanup } from '../utils.js'
+import { TranslatingBTreeIndex } from './translating-btree-index.js'
 import {
   MISSING,
   fieldEq,
@@ -85,6 +92,7 @@ import type {
   Row,
 } from './where-predicate-support.js'
 import type { BasicExpression } from '../../src/query/ir.js'
+import type { IndexConstructor } from '../../src/indexes/base-index.js'
 import type {
   History,
   ModelRow,
@@ -176,17 +184,24 @@ type Fault =
   | `entering-update`
   | `stale-snapshot`
   | `comparator-peer`
+  | `untranslated-key`
   | `missing-state:${string}`
 type IndexPath = {
   name: string
-  indexType?: typeof BasicIndex | typeof BTreeIndex
+  indexType?: IndexConstructor<string>
   grouped?: boolean
+  translated?: boolean
 }
 const indexPaths: Array<IndexPath> = [
   { name: `scan` },
   { name: `BasicIndex`, indexType: BasicIndex },
   { name: `BTreeIndex`, indexType: BTreeIndex },
   { name: `BTreeIndex comparator group`, indexType: BTreeIndex, grouped: true },
+  {
+    name: `BTreeIndex translated keys`,
+    indexType: TranslatingBTreeIndex,
+    translated: true,
+  },
 ]
 const transitionState = (path: IndexPath) =>
   `${path.name} conjunction snapshots after membership changes`
@@ -403,6 +418,8 @@ async function observeHistory(
         if (peer) keys = [...new Set([...keys, peer.id])]
       }
       if (!initialSnapshots.has(consumer)) initialSnapshots.set(consumer, keys)
+      if (fault === `untranslated-key` && path.translated)
+        keys = keys.map((key) => `:${key}`)
       record(checkpoint, consumer, keys)
       if (
         checkpoint !== `after subscribe` &&
@@ -563,7 +580,7 @@ async function runHistory(
 }
 
 // The check is `runHistory`: it runs each generated history unindexed, with a
-// BasicIndex, and with ordinary/custom-comparator BTreeIndex paths. It compares
+// BasicIndex, and ordinary/custom-comparator/translating BTreeIndex paths. It compares
 // callback types and every consumer's key set with independent expectations
 // after each checkpoint. The model is `expectedTruth`, the Kleene
 // evaluator, and `expectedVisible`, which adds the touched-row rule for a
@@ -613,7 +630,7 @@ const namedFixedHistories = new Map(
 
 // Every construction changes one matching and one nonmatching row in the
 // same transaction. Generated values, extra rows, and later transactions vary;
-// all four receiving paths must observe this crossing, including exact buckets
+// all receiving paths must observe this crossing, including exact buckets
 // inside a custom comparator's single non-null ordering group.
 function constructTransition(history: History): History {
   const values =
@@ -643,6 +660,79 @@ function constructTransition(history: History): History {
 }
 const transitionConstruction = `a generated equality conjunction changes membership before snapshots`
 
+// A public hydration seed supplies cold rows without starting a sync run or
+// subscription retention clock. The scalar inputs come from the same history
+// grammar; the two anchors guarantee a nonempty proper equality subset. This
+// receiving path judges the same Kleene membership model and the existing
+// same-history work law, without observing borrowed storage or method identity.
+function coldSnapshotInput(history: History): {
+  rows: Array<{ id: string; v: FieldValue }>
+  predicate: Predicate
+} {
+  const values =
+    history.kind === `changes` ? history.rows : history.rows.map(({ v }) => v)
+  const target =
+    values.find(
+      (value) =>
+        value !== null &&
+        literalValues.some((literal) => Object.is(literal, value)),
+    ) ?? `a`
+  const other =
+    typeof target === `boolean` ? !target : target === `a` ? `b` : `a`
+  const seededValues: Array<FieldValue> = [target, other, ...values]
+  return {
+    rows: seededValues.map((v, at) => ({ id: `r${at}`, v })),
+    predicate: {
+      kind: `and`,
+      args: [fieldEq(target), fieldEq(target)],
+    } as Predicate,
+  }
+}
+const coldSnapshotCheckpoint = `cold indexed conjunction`
+const coldSnapshotState = `BTreeIndex cold snapshot matches a proper equality subset`
+const coldSnapshotLaw = `Cold indexed snapshots return exactly the TRUE rows and preserve the existing same-history work savings.`
+
+// Read public cardinality as well as filtered keys: a missing nonmatching seed
+// would otherwise preserve both snapshots and fabricate the proper-subset reach.
+async function driveColdSnapshot(
+  history: History,
+  observe: (checkpoint: string, value: unknown) => void,
+  omitNonmatchingSeed = false,
+): Promise<void> {
+  const { rows, predicate } = coldSnapshotInput(history)
+  const client = new DbClient()
+  const collection = client.collection(
+    collectionOptions<Row, string>({
+      id: `cold-where-publication`,
+      getKey: (row) => row.id,
+      gcTime: 0,
+      sync: { sync() {} },
+    }),
+    {
+      initialData: rows
+        .filter(({ id }) => !omitNonmatchingSeed || id !== `r1`)
+        .map(({ id, v }) => sourceRow(id, v)),
+    },
+  )
+  await withOracleCleanup(() => {
+    collection.createIndex((row) => row.v, { indexType: BTreeIndex })
+    const snapshot = (optimizedOnly: boolean) =>
+      collection
+        .currentStateAsChanges({
+          where: irPredicate(predicate),
+          optimizedOnly,
+        })
+        ?.map(({ key }) => String(key))
+        .sort()
+    observe(coldSnapshotCheckpoint, {
+      direct: snapshot(false),
+      indexed: snapshot(true),
+      total: collection.size,
+    })
+    return Promise.resolve()
+  }, [() => collection.cleanup()])
+}
+
 describe(`WHERE predicate publication oracle`, () => {
   // Keep the independent Kleene model and compare every receiving path. The adapter records data and retains assertion
   // diagnostics separately; setup and cleanup errors remain driver errors.
@@ -651,7 +741,7 @@ describe(`WHERE predicate publication oracle`, () => {
     law: {
       statement: `Filtered consumers publish exactly the TRUE rows and their entry/update/exit messages; snapshots reflect that predicate after subscription and each source transaction.`,
       authority: `The SQL three-valued filtering and subscription contract stated at the start of this owner.`,
-      limits: `The bounded predicate and source-transaction grammar on scan, BasicIndex, BTreeIndex and custom comparator-group BTree paths; callback type/key and snapshot membership, without cleanup or restart histories.`,
+      limits: `The bounded predicate and source-transaction grammar on scan, BasicIndex, BTreeIndex, custom comparator-group and translating BTree subclass paths; callback type/key and snapshot membership, without cleanup or restart histories.`,
     },
     owns: [
       'src/collection/index.ts#createCollection',
@@ -711,6 +801,7 @@ describe(`WHERE predicate publication oracle`, () => {
           `entering-update`,
           `stale-snapshot`,
           `comparator-peer`,
+          `untranslated-key`,
           ...transitionStates.map((state) => `missing-state:${state}` as const),
         ] as const
       ).map((fault) => ({
@@ -725,6 +816,86 @@ describe(`WHERE predicate publication oracle`, () => {
             runHistory(plan.history, observe, fault),
           ),
       })),
+    ],
+  })
+
+  oracleProperty({
+    id: `where-predicate.cold-indexed-work`,
+    law: {
+      statement: coldSnapshotLaw,
+      authority: `The SQL WHERE contract stated at the start of this owner; relative site work follows the maintainer decision on 2026-11-12.`,
+      limits: `Cold DbClient initialData seeds from the existing bounded scalar-row grammar, one ordinary BTreeIndex, repeated indexed equality conjuncts, and ordinary/indexed-only current snapshots. No sync run, subscription, changes, elapsed-time or arbitrary custom-index work claim.`,
+    },
+    owns: [
+      'src/indexes/btree-index.ts#BTreeIndex.[readExactBucket]',
+      'src/utils/index-optimization.ts#optimizeExpressionWithIndexes',
+    ],
+    work: { ratio: 1 },
+    histories: {
+      arbitrary: historyArbitrary,
+      runs: 80,
+      fixedSeeds: [44_500_301],
+      states: [coldSnapshotState],
+      constructed: [
+        {
+          name: `a cold equality conjunction keeps matching and nonmatching seeds`,
+          enters: [coldSnapshotState],
+          build: (history: History) => history,
+        },
+      ],
+    },
+    model: (history) => {
+      const { rows, predicate } = coldSnapshotInput(history)
+      const modelRows = new Map(
+        rows.map((row) => [row.id, settledModelRow(row.id, row.v)]),
+      )
+      const keys = expectedVisible(predicate, modelRows)
+      return { direct: keys, indexed: keys, total: rows.length }
+    },
+    driver: driveColdSnapshot,
+    reached: (_history, trace) => {
+      const value = trace.find(
+        ({ checkpoint }) => checkpoint === coldSnapshotCheckpoint,
+      )?.value as { indexed?: Array<string>; total?: number } | undefined
+      return value?.indexed &&
+        value.indexed.length > 0 &&
+        value.indexed.length < (value.total ?? 0)
+        ? [coldSnapshotState]
+        : []
+    },
+    check: (_history, trace, expected) =>
+      differs(
+        coldSnapshotCheckpoint,
+        coldSnapshotLaw,
+        trace.find(({ checkpoint }) => checkpoint === coldSnapshotCheckpoint)
+          ?.value,
+        expected,
+      ) ?? pass,
+    calibrations: [
+      {
+        name: `rejects an omitted nonmatching cold seed`,
+        law: coldSnapshotLaw,
+        history: {
+          constructed: `a cold equality conjunction keeps matching and nonmatching seeds`,
+        },
+        driver: (history, observe) => driveColdSnapshot(history, observe, true),
+      },
+      {
+        name: `rejects a missing cold indexed snapshot`,
+        law: coldSnapshotLaw,
+        history: {
+          constructed: `a cold equality conjunction keeps matching and nonmatching seeds`,
+        },
+        corrupt: (trace) =>
+          trace.map((observation) =>
+            observation.checkpoint === coldSnapshotCheckpoint
+              ? {
+                  ...observation,
+                  value: { ...(observation.value as object), indexed: [] },
+                }
+              : observation,
+          ),
+      },
     ],
   })
 

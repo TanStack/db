@@ -8,7 +8,10 @@ import {
   configureOracles,
   validateOraclePropertyRegistry,
 } from '@tanstack/oracles'
-import { convertedProperties } from './property-registry/index.js'
+import {
+  convertedProperties,
+  generatedProperties,
+} from './property-registry/index.js'
 
 export * from '@tanstack/oracles'
 
@@ -362,6 +365,8 @@ const staticOracleProperties = [
   `query-db.refetch-ordered-prefix`,
   `query-db.refetch-held-page-end`,
   `query-db.refetch-held-report`,
+  `query-db.refetch-ordered-report-application`,
+  `query-db.refetch-applied-report-held-source`,
   `query-db.reload-housekeeping`,
   `query-db.failing-queries`,
   `query-db.startup-resources`,
@@ -768,6 +773,10 @@ const staticOracleProperties = [
   `documented-mutations.query`,
   `documented-mutations.electric`,
   `query-db.ownership.reacquisition`,
+  `query-db.ownership.full-source-lease`,
+  `query-db.ownership.full-source-application`,
+  `query-db.ownership.full-source-retention`,
+  `query-db.ownership.full-source-observer-fault`,
   `query-db.ownership.startup-retirement`,
   `query-db.ownership.cold-startup-retirement`,
   `query-db.ownership.published-owners`,
@@ -780,6 +789,7 @@ const staticOracleProperties = [
   `query-db.ownership.handler-failure`,
   `query-db.ownership.empty-result`,
   `query-db.ownership.reentrant-receipt`,
+  `query-db.ownership.subset-applied-settlement`,
   `query-db.ownership.invalid-result`,
   `query-db.ownership.deferred-result`,
   `query-db.ownership.deferred-cleanup`,
@@ -829,6 +839,7 @@ const staticOracleProperties = [
   `collection-state.accepted-snapshot.during-delete`,
   `collection-state.accepted-snapshot.after-rollback`,
   `collection-state.change-event-history`,
+  `collection-state.filtered-deferred-causal`,
   `collection-state.eager-index-history`,
   `collection-state.optimistic-history`,
   `collection-state.optimistic-history-partial`,
@@ -858,6 +869,7 @@ const staticOracleProperties = [
   `query-identity.compiled-output`,
   `query-identity.equality-partition`,
   `where-predicate.publication`,
+  `where-predicate.cold-indexed-work`,
   `join-result-key.pairs`,
   `join-result-key.whole-source`,
   `join-result-key.whole-source-matrix`,
@@ -868,6 +880,9 @@ const staticOracleProperties = [
   `local-storage.peers`,
   `local-storage.write-order`,
   `live-query-observer.hydration-terminal`,
+  `live-query-observer.collection-cleanup-reentry`,
+  `live-query-observer.collection-optimistic-reentry`,
+  `live-query-observer.collection-layout-reentry`,
   `optimistic-history.core`,
   `derived-publication.membership-work`,
   `derived-publication.membership-work-fixed`,
@@ -1165,6 +1180,7 @@ export const registeredOracleProperties = validateOraclePropertyRegistry([
   ...paginationMatrixProperties,
   ...includesMatrixProperties,
   ...convertedProperties,
+  ...generatedProperties,
 ])
 
 /**

@@ -28,9 +28,9 @@ This architecture covers:
 - coherent publication to public Collections;
 - the boundaries with query-db ownership and physical query planning.
 
-The applied-settlement receipt described below is its only new public boundary
-contract. Optimistic transactions are another source of weighted input changes;
-they do not have a separate routing model.
+The public sync boundary carries the applied receipt and the sync publication
+identity described below. Optimistic transactions enter the same graph as
+other weighted input changes.
 
 ## One relational graph
 
@@ -1018,10 +1018,11 @@ through, which would end that subscription's truncate replay.
 Every sync `commit()` returns an applied receipt: `true` when that
 transaction's writes and events are already visible, or a promise when the
 transaction is parked in the causal queue. Commit accepts the transaction, and
-an accepted transaction always applies in commit order. The promise resolves
-only after the writes and events become visible. It rejects with `AbortError`
-only if its signal aborted before acceptance or collection cleanup abandons
-the transaction; a later abort cannot withdraw its rows. A source discards a
+accepted transactions apply in commit order. Preparation failure in a required
+facade crashes the root and rejects its unapplied receipts with the original
+cause. The promise resolves only after the writes and events become visible.
+A signal aborted before acceptance or cleanup that abandons the transaction
+rejects it with `AbortError`. A later abort cannot withdraw its rows. A source discards a
 stale page by checking the signal before `commit()`, and rejects a load whose
 caller aborted with `AbortError` once its accepted rows apply. The receipt also carries its
 acceptance moment for handler-facing writes and Collection readiness
@@ -1145,7 +1146,9 @@ refetch.) A window that needs a row
 past the page, such as one whose page
 holds rows a joined filter rejects, still repairs. So does any loader while
 its source holds accepted sync rows back, as behind a persisting optimistic
-transaction: the visible rows then predate the refetch. Core reissues the
+transaction: the loader does not use visible rows to prove the current prefix
+while that work is held. A report can describe an earlier applied answer while
+a later sync transaction is held. Core reissues the
 ordered prefix from the start with the query predicate, order terms, and
 `limit = offset + limit`; the transport `offset` is omitted because this
 acquisition starts at the provider's source prefix. It then reacquires the
@@ -1444,6 +1447,10 @@ have advanced, so core does not try to reconstruct the old window over that
 new state. A later successful retry publishes the coherent replacement. A
 superseding window also waits for older source work that still gates
 publication; it does not report success until its own chosen window is visible.
+A new move joins every accepted root write that still owes application,
+including when the move produces no root changes of its own. A source replay
+failure can end its graph wait while those root writes remain queued. Their
+application receipts still gate a later move after recovery.
 A joined demand already pending when the move begins is part of this operation
 if it blocks the ordered continuation. Retiring that demand releases its
 participant; a later failure from the obsolete request cannot fail the move.
@@ -1466,18 +1473,35 @@ Window-operation generations stay monotonic across cleanup and restart, so a
 late rejection from an abandoned sync run cannot reset the replacement sync
 run's requested window.
 A window move started during an active source replay waits for that replay and
-applies only after its replacement is complete. A failed replay rejects the
-move without advancing the reported window. A replay that a newer truncate or
-the retirement of its last demand discards did not fail, even though its
-completion rejects with `AbortError`: the move waits for any replay that still
-holds publication and then applies. If a replay it waits on fails, the move
-rejects with that replay's own error, its earliest failure that still decides
-it (maintainer decision). When a replay it waits on is discarded and
-the query's or a source's sync run changed meanwhile, as a reload changes it,
-the move rejects with that replay's `AbortError`. The move compares the sync
-runs only when a replay it waits on rejects, so a reload of another source
-whose replay it does not wait on leaves the move to apply. Replay completion callbacks carry
-their sync-run identity and become no-ops after cleanup or restart.
+applies only after its replacement is complete. A replay that begins while
+the move waits adds its own barrier. A failed replay rejects the move without
+advancing the reported window. A newer truncate can replace the current
+attempt while its completion is pending. A move waiting on that completion
+gets the replacement attempt's verdict. When core discards the replay barrier,
+as when the last demand retires, its pending completion rejects with
+`AbortError`. The move waits for any remaining replay that still holds
+publication and then applies. If a
+replay it waits on fails, the move rejects with that replay's own error, its
+earliest failure that still decides it (maintainer decision). A failed replay
+can reject a move while an independent replay remains held. Once recovery
+replaces or retires that failure, a new move waits for current replay and
+graph work. It cannot inherit the retired failure from a graph turn that
+still owes publication.
+An older ordered load failure belongs to the operation that observed it.
+A new window that waits for an unrelated source replay can retry its
+ordered work when that replay and its graph turn complete.
+A waiter already observing a replay keeps that replay's failure even if a
+listener starts a replacement before the waiter resumes. A provider's
+`AbortError` on a held demand is a failure. The completion of a replay that
+core discards carries the discard verdict. A same-run discard releases that
+replay's barrier and preserves the verdicts of every other replay the move
+already awaits. If the sync run that owns a captured replay ends and discards
+it, the move rejects with that replay's `AbortError`. Reloading an unrelated
+source leaves the move to apply. When the live query's own sync run ends, its
+deferred move rejects even if the last replay has already published. Replay
+completion callbacks carry their sync-run identity and become no-ops after
+cleanup or restart. A window whose application has already completed
+settles independently of any window requested by the replacement run.
 Cleanup rejects the replay barrier, and therefore every window move waiting on
 it, with `AbortError`; no waiter may outlive the discarded subscription.
 Subscription-owned Promise observers carry the Collection's sync-run
@@ -1557,6 +1581,14 @@ its logical owner, but an owner whose current acquisition was aborted owes
 the replay nothing. Releasing the owner removes its work from readiness. Work
 started inside the current replay attempt holds publication until it
 settles or aborts.
+
+A raw truncate callback runs before the index verdict. A commit that
+forwards the signal of an acquisition predating the replacement stays
+unaccepted at that checkpoint. An applied replacement rejects that commit
+with `AbortError`. If index application fails, the receipt rejects with the
+original error. The earlier acquisition keeps its signal until retirement.
+Independent transactions follow their own admission against the queued
+replacement.
 
 A reload can replay a live subscription's demand without emitting a
 truncate. An ordered Effect resets its cursor when either replay starts.
@@ -1742,6 +1774,24 @@ parent. “Fully composed” means that every include field has its canonical va
 for the graph's current input state; it does not mean that asynchronous demand
 has settled.
 
+A source reload can start a replay that holds publication while an
+asynchronous demand change feeds cached rows back into the graph. Keep the
+demand and its cached row ownership. If graph work remains, finish the current
+operator and return control to the host so queued finite answers and their
+application can run. The resumed turn keeps the private graph and pending
+output, and publishes through the existing replay and window gates. A task
+belongs to the sync run that scheduled it. Cleanup or a terminal query error
+ends that turn and rejects its waiting window operation.
+An adapter truncate can replace the current replay attempt. If that attempt
+shares the publication hold started by a source reload, finite answer progress
+still applies until that hold ends.
+
+A window that waits for a resumed turn can proceed after that turn's completed
+root writes apply. A successful window move also waits for its own root applied
+receipt when a persisting transaction holds the write. A held receipt keeps the
+prior rows and settled window visible. Literal-true initial loading and normal
+synchronous graph work keep their existing observation cuts.
+
 ## Coherent publication
 
 D2 runs until the whole materialization graph has no pending synchronous work
@@ -1753,12 +1803,13 @@ For each scheduled graph turn:
 1. enqueue all currently committed input deltas into their D2 inputs;
 2. run D2 until it has no pending synchronous work;
 3. consolidate the already canonical final-output deltas;
-4. install child-facade state through normal Collection transactions while
-   deferring their subscriber delivery;
-5. apply direct root insert, update, and delete writes through one normal
-   Collection transaction;
-6. release the deferred child-facade events after every synchronous read can
-   see the complete root and facade state;
+4. prepare affected facade writes and the root's sync transaction against the
+   prior public snapshot;
+5. recheck application eligibility, reconcile independently authored writes
+   and newly registered indexes, and install every participant's rows and
+   indexes;
+6. deliver readiness and change callbacks over the complete root and facade
+   state, then settle the applied receipts;
 7. allow dependent live-query graphs to run through the existing
    transaction-scoped scheduler.
 
@@ -1768,6 +1819,118 @@ has already done that work.
 
 The public Collection is an output, never scratch state. Placeholder rows,
 in-place include repair, and forced secondary events are forbidden.
+
+An accepted root transaction can wait behind a persisting optimistic
+transaction. Keep the complete facade deltas with that root batch until it
+applies, including subsequent complete child-only graph output. Consolidate
+these deltas against the last published facade state. Install the facade rows
+before root subscriber delivery, then deliver both sets of changes in the
+same publication context.
+
+An independent root sync transaction can be accepted from a facade index
+callback while an older graph result is preparing. Its application follows
+acceptance order and keeps its own applied receipt.
+
+Application waits for the queues of the Collections the graph result writes.
+A persisting optimistic transaction on an affected facade holds the result
+until that facade can apply its writes. The root's applied receipt stays
+pending over that hold. The same rule covers child-only graph results, whether
+one facade changes or several change. Child-only output can publish
+immediately when its facade writes can apply and no root batch holds it.
+
+A facade reload can invalidate its sync callbacks before its replacement
+callbacks are installed. Keep required graph changes private across that
+interval, including first activation of an empty facade. The existing sync
+callback epoch distinguishes retired methods from current methods before
+reload health callbacks run. A new binding resumes the existing publication
+hold. Already accepted facade writes retain their application obligations.
+
+Graph snapshots follow the application eligibility of their root and affected
+facades. An ordinary source truncate keeps its synchronous clear checkpoint
+and can drain during persistence when its accepted prefix contains no
+coordinated graph result.
+If a facade index starts a persisting transaction on the root during
+preparation, the root's queue holds the graph result too.
+Older child-only output applies before a later root result or in the same
+publication. If it can apply while a newer root offer waits for acceptance,
+its publication uses the older result's rows. A failed earlier facade write
+rejects a later accepted root's application with the original cause.
+Use that write's applied receipt to determine its outcome. A later independent
+crash does not change a fulfilled receipt.
+
+An index can start a persisting mutation on any required Collection during
+preparation. It authors that mutation against the prior public snapshot.
+The independent optimistic change can publish while the graph result still
+waits. Reuse completed index preparation while its inputs and installed
+index storage stay the same.
+
+Collection comparison also runs while retained bases expose the prior
+snapshot. Prepare the resulting row order before installation and make that
+order visible with the rest of the graph.
+An immediately applicable child-only write on one unindexed facade can use
+ordinary sync application. The facade comparator reads only the adapter's
+order keys. Core checks acceptance before application and defers the events
+until the facade is ready to publish.
+
+Index preparation uses isolated storage. BasicIndex and BTreeIndex prepare
+their own storage while retained index handles continue to read installed
+data. A custom index whose own write methods change additional mutable
+storage supplies its private draft and installs it without calling
+application code. The installer only adopts prepared storage and must finish
+without throwing. The Collection updates the original index handle when it
+installs the graph result.
+
+A live-query Collection or its facade rejects a custom index with no private
+preparation at `createIndex()`. Rejection precedes the index build,
+registration metadata and `index:added` delivery. A source Collection
+can still register a custom index for its own sync writes.
+
+Until core accepts that transaction, its proposed root and facade deltas stay
+private and do not join any older accepted batch. If an offer can be retried
+after rejection before acceptance, retain its deltas ahead of newer graph
+output. A required facade that crashes during preparation cannot apply later
+in that run. A later dependent root application rejects with the original
+cause even when the earlier offer never reached acceptance.
+
+The live-query builder supplies a sync publication identity in
+`begin({ publication })`. A wrapping sync forwards that exact value with
+the transaction's begin options, including after a durable step. Core takes
+the identity once at commit. An independent root transaction with equal
+rows has its own publication. Core samples cancellation from the actual
+commit signal. Two transactions can share that signal and keep separate
+publication identities.
+Preparation before acceptance can run an index method that aborts the signal
+or commits a competing root snapshot. Recheck cancellation and admission
+after preparation. A rejected open transaction discards its private work.
+
+If preparation of a required facade fails while applying an accepted graph
+result, the root crashes with the original cause. Accepted transactions retain their
+acceptance, and each unapplied receipt rejects with that cause. Root and
+facade subscribers receive no successful publication for the failed group.
+Discard the private preparation before delivering crash status and health
+callbacks. The prior root and sibling rows remain available at that
+checkpoint, and independently authored optimistic writes retain their
+own lifetime. A failure during root index preparation follows this rule too.
+Source changes stay out of the crashed graph. A later buffered graph offer
+rejects with the crash cause before acceptance. Pending and later window
+requests reject with the same cause without offering new root output or
+moving the settled window. Only
+cleanup can retire the crashed run. A subscriber exception after rows apply
+leaves the application's receipt fulfilled. A throwing ready callback also
+leaves the installed rows and the applied receipt intact. Deliver readiness
+to every newly activated facade the graph still owns, then propagate the
+first callback error.
+
+A custom index installer that throws violates the installation contract.
+Discard the grouped change notifications and propagate the original error.
+If a required facade installer throws in a group with accepted root output,
+leave the root's prior rows installed, crash the root, and reject its
+unapplied receipts with that error. In a child-only group the failed facade
+crashes, the error propagates from the flush, and the root keeps its prior
+status. If the root's own installer throws after installing rows, the root
+crashes and rejects its unapplied receipts with the original error. A
+throwing installer can leave rows or custom index storage installed on the
+Collection it was installing.
 
 Classify root deltas against authoritative membership, including earlier queued
 sync writes, not the optimistic public view. An optimistic delete must not turn
@@ -1801,16 +1964,24 @@ queries must all observe the same fully materialized commit. The facade adapter
 may defer event delivery across its Collection transactions, but it must not
 defer state or index installation. Routing and identity remain inside D2.
 
-A failed flush is atomic. If a facade write or the root commit fails, every
-facade the flush wrote returns to its rows, order, and key mapping from before
-the flush, the facades it created are disposed, and no facade publishes an
-event or a layout revision. The child deltas that flush consumed stay pending
-with the builder's pending root rows, so the next successful flush publishes
-each of them exactly once. No graph output reaches the adapter between a flush
-and its rollback, because the flush runs inside the graph run; a rollback that
-finds new pending deltas is an invariant violation. It restores the facades and
-discards the deferred events first, so the facades keep delivering events, and
-then throws. A rollback after the adapter is cleaned up does nothing.
+A flush that fails before publication under the installation contract is
+atomic. Every facade the flush wrote returns to its prior rows, order, and
+key mapping. The flush disposes new facades and delivers no events or layout
+revisions. If the flush can retry, its consumed child deltas stay pending
+with any pending root rows. The next successful flush publishes them once.
+
+When index preparation crashes a facade during child-only application, discard
+the failed facade's pending deltas for a standalone write and the complete
+private result for a grouped write. Later child-only results that write or
+retire the failed facade report its original cause and follow the same rule.
+Independent child-only output can still publish.
+
+A callback that throws after application leaves the installed result and
+fulfilled receipt in place. No graph output reaches the adapter between a
+flush and its rollback, because the flush runs inside the graph run. A rollback
+that finds new pending deltas restores the facades, discards the deferred
+events, and then throws an invariant error. A rollback after the adapter is
+cleaned up does nothing.
 
 ## External boundaries
 

@@ -9,6 +9,7 @@ import type {
 import type {
   Collection,
   LoadSubsetOptions,
+  SyncAppliedReceipt,
   SyncConfig,
   SyncPersistenceCapabilityV1,
   getLoadSubsetDemandKey,
@@ -219,6 +220,13 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     ReturnType<typeof setTimeout>
   >()
   let invalidationTimer: ReturnType<typeof setTimeout> | undefined
+  const scheduleOrderedInvalidation = () => {
+    if (invalidationTimer !== undefined || !c.isSessionActive()) return
+    invalidationTimer = setTimeout(() => {
+      invalidationTimer = undefined
+      if (c.isSessionActive()) c.invalidateLoadedSubsets()
+    }, 0)
+  }
 
   const runMaintenance = (task: () => Promise<void>) => {
     maintenance = maintenance.then(task, task)
@@ -401,6 +409,7 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     query: AnyQuery,
     hashedQueryKey: string,
     rows: Array<Record<string, unknown>>,
+    applied: SyncAppliedReceipt,
   ) => {
     if (!c.isOnDemand) return
     const options = query.meta?.loadSubsetOptions
@@ -427,7 +436,6 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     }
     orderedPageResults.set(query, next)
     if (
-      invalidationTimer !== undefined ||
       c.acquisitionRefetches.has(hashedQueryKey) ||
       previous?.last === undefined
     )
@@ -446,10 +454,10 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
         )
       })
     if (endMovedEarlier || (previous.keys !== next.keys && hasLaterPage())) {
-      invalidationTimer = setTimeout(() => {
-        invalidationTimer = undefined
-        if (c.isSessionActive()) c.invalidateLoadedSubsets()
-      }, 0)
+      // Accepted page facts classify the change. Its applied receipt makes
+      // the change eligible to report and coalesce with other applied changes.
+      if (applied === true) scheduleOrderedInvalidation()
+      else void applied.then(scheduleOrderedInvalidation, () => undefined)
     }
   }
 

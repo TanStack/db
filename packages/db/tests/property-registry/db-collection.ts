@@ -97,6 +97,11 @@ export const properties: ReadonlyArray<string> = [
   `local-only.direct-write-fixed`,
 ]
 
+export const generatedProperties = [
+  `subscription-replay.reload-hold-origin`,
+  `db-client-hydration.truncate-authority`,
+]
+
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   // section: publication
   [
@@ -124,7 +129,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/collection-subscription-replay-oracle.property.test.ts`,
     `subscription-replay`,
-    `filtered-reentry completion-fixed`,
+    `filtered-reentry completion-fixed reload-hold-origin`,
   ],
   // section: state
   [
@@ -145,7 +150,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/db-client-hydration-authority-oracle.test.ts`,
     `db-client-hydration`,
-    `authority absent-seed-metadata interleaving`,
+    `authority truncate-authority absent-seed-metadata interleaving`,
   ],
   [
     `db/tests/collection-state-retention-oracle.property.test.ts`,

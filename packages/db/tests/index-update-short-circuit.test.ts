@@ -123,7 +123,7 @@ describe.each(indexTypes)(`%s add`, (_indexName, IndexType) => {
 })
 
 describe(`BasicIndex update bookkeeping`, () => {
-  it(`repairs indexed key membership after a failed removal`, () => {
+  it(`preserves counted membership when a failed removal skips the row`, () => {
     const index = new BasicIndex<string>(1, new PropRef([`value`]))
     index.add(`a`, { value: 1 })
     const itemWithThrowingValue = Object.defineProperty({}, `value`, {
@@ -139,8 +139,10 @@ describe(`BasicIndex update bookkeeping`, () => {
       warn.mockRestore()
     }
 
+    // Removal's warn-and-skip contract leaves the same keyed row present in
+    // exact lookup and count; an unchanged update must preserve that row.
     expect(index.lookup(`eq`, 1)).toEqual(new Set([`a`]))
-    expect(index.keyCount).toBe(0)
+    expect(index.keyCount).toBe(1)
 
     index.update(`a`, { value: 1 }, { value: 1 })
 

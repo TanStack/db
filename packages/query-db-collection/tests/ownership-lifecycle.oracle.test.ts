@@ -14,6 +14,8 @@
  * successful lease results. The complete finite grammars preserve all 101
  * prior histories without reducing a generated-run budget. Real QueryClient,
  * Collection, metadata and dehydrate/hydrate paths record the original cuts.
+ * The full-source lease ledger also follows broader and narrower grants,
+ * their provider work, the applied receipt, and a retained exact result.
  * Native SQLite and arbitrary transport retries are separate receiving paths.
  */
 import fc from 'fast-check'
@@ -52,6 +54,41 @@ import {
   runCleanups,
   shared,
 } from './ownership-lifecycle-support.js'
+import {
+  checkFullSourceLease,
+  fullSourceLeaseHistories,
+  fullSourceLeaseLaw,
+  modelFullSourceLease,
+  reachedFullSourceLease,
+} from './full-source-lease-oracle.js'
+import {
+  driveFullSourceLease,
+  driveHeldFull,
+} from './full-source-lease-driver.js'
+import {
+  checkHeldFull,
+  fullSourceApplicationHistories,
+  fullSourceApplicationLaw,
+  modelHeldFull,
+  reachedHeldFull,
+} from './full-source-application-oracle.js'
+import {
+  checkRetainedLease,
+  driveRetainedLease,
+  modelRetainedLease,
+  reachedRetainedLease,
+  retainedLeaseHistories,
+  retainedLeaseLaw,
+} from './full-source-retention-oracle.js'
+import { driveObserverFault } from './full-source-observer-fault.js'
+import {
+  checkObserverFault,
+  modelObserverFault,
+  observerDiagnosticLaw,
+  observerFaultHistories,
+  observerFaultLaw,
+  reachedObserverFault,
+} from './full-source-observer-fault-oracle.js'
 import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
 import type { Item, MetadataRecorder } from './ownership-lifecycle-support.js'
 import type { LoadSubsetOptions } from '@tanstack/db'
@@ -521,6 +558,20 @@ oracleProperty({
           return reacquiredFetch.promise
         return Promise.resolve([shared])
       })
+      // These valid leases establish the source for the held release. Record
+      // rejection before installing cleanup for a transaction that never began.
+      try {
+        await server.collection._sync.loadSubset(a)
+        if (history.peer) await server.collection._sync.loadSubset(c)
+      } catch (error) {
+        observe(
+          'initial leases acquired',
+          error instanceof Error ? error.name : typeof error,
+        )
+        return
+      }
+      observe('initial leases acquired', 'fulfilled')
+
       const blocker = { id: `blocker`, category: `local`, name: `Blocker` }
       const persistence = createDeferred<void>()
       const mutation = createTransaction({
@@ -532,8 +583,6 @@ oracleProperty({
         await mutation.when(`settled`).catch(() => undefined)
       })
 
-      await server.collection._sync.loadSubset(a)
-      if (history.peer) await server.collection._sync.loadSubset(c)
       mutation.mutate(() => server.collection.insert(blocker))
       server.collection._sync.unloadSubset(a)
       let reacquired: Promise<unknown> | undefined
@@ -596,6 +645,7 @@ oracleProperty({
     checkCuts(
       trace,
       [
+        { checkpoint: 'initial leases acquired', value: 'fulfilled' },
         { checkpoint: 'hydratedLoaded', value: expected.hydratedLoaded },
         { checkpoint: 'dehydratedOwners', value: expected.dehydratedOwners },
         { checkpoint: 'hydratedReleased', value: expected.hydratedReleased },
@@ -1636,4 +1686,132 @@ oracleProperty({
   },
   check: (_history, trace, expected) =>
     checkCuts(trace, expected, 'cold startup acquisition cancellation'),
+})
+
+oracleProperty({
+  id: 'query-db.ownership.full-source-lease',
+  law: fullSourceLeaseLaw,
+  owns: ['src/query-extensions.ts#createQueryExtensions'],
+  histories: fullSourceLeaseHistories,
+  model: modelFullSourceLease,
+  reached: reachedFullSourceLease,
+  driver: driveFullSourceLease,
+  check: checkFullSourceLease,
+  calibrations: [
+    {
+      name: 'the narrower lease takes an extra provider trip on full reuse',
+      law: fullSourceLeaseLaw.statement,
+      history: { constructed: 'static full reuse' },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'lease cut 2'
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  work: [{ scope: 'exact', identity: 'derived' }],
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+oracleProperty({
+  id: 'query-db.ownership.full-source-application',
+  law: fullSourceApplicationLaw,
+  owns: ['src/query-extensions.ts#createQueryExtensions'],
+  histories: fullSourceApplicationHistories,
+  model: modelHeldFull,
+  reached: reachedHeldFull,
+  driver: driveHeldFull,
+  check: checkHeldFull,
+  calibrations: [
+    {
+      name: 'the narrow receipt loses the newly applied row',
+      law: fullSourceApplicationLaw.statement,
+      history: { constructed: 'replacement full reply accepted and held' },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'narrow answer settled'
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), settlementRows: [] },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+oracleProperty({
+  id: 'query-db.ownership.full-source-retention',
+  law: retainedLeaseLaw,
+  owns: ['src/query-extensions.ts#createQueryExtensions'],
+  histories: retainedLeaseHistories,
+  model: modelRetainedLease,
+  reached: reachedRetainedLease,
+  driver: driveRetainedLease,
+  check: checkRetainedLease,
+  calibrations: [
+    {
+      name: 'the exact revalidation leaves its retention marker',
+      law: retainedLeaseLaw.statement,
+      history: { constructed: 'unchanged' },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'retained lease settled'
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), retentionPending: true },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+oracleProperty({
+  id: 'query-db.ownership.full-source-observer-fault',
+  law: observerFaultLaw,
+  owns: ['src/query-extensions.ts#createQueryExtensions'],
+  histories: observerFaultHistories,
+  model: modelObserverFault,
+  reached: reachedObserverFault,
+  driver: driveObserverFault,
+  check: checkObserverFault,
+  calibrations: [
+    {
+      name: 'a missing observer starts another acquisition',
+      law: observerFaultLaw.statement,
+      history: { enumerated: 5 },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'next acquisition'
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), established: 1 },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: 'a development diagnostic omits the lost observer explanation',
+      law: observerDiagnosticLaw,
+      history: { enumerated: 3 },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'next acquisition'
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  diagnostic: 'MissingObserver',
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

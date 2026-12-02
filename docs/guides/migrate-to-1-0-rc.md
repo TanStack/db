@@ -513,6 +513,22 @@ Use TanStack Query Core
 - With `rowUpdateMode: 'full'`, supply a complete replacement row. Persistence
   now replaces the stored row too, so fields omitted from an update no longer
   return after a restart. Use `partial` for updates that should merge fields.
+- When wrapping a sync configuration, forward its `begin()` options with
+  each transaction. If the wrapper builds its own options, copy the
+  `publication` value unchanged. It lets a live query publish root and facade
+  rows together, including when the wrapper buffers a transaction.
+
+### Custom indexes on live-query Collections
+
+Indexes on a live-query Collection or its Collection facade must
+prepare writes on isolated storage so retained index handles keep reading the
+prior rows until the graph publishes. `BasicIndex` and `BTreeIndex` supply
+this behavior. If a custom index owns extra state, implement
+`forkForPublication()` and `installPublicationDraft()` to prepare and install
+that state. The fork must isolate all writes, and installation must run
+without application callbacks. A direct `BaseIndex` subclass without private
+preparation raises `CollectionConfigurationError` from `createIndex()`.
+Ordinary source Collections still accept custom indexes without these hooks.
 
 See [For sync adapter authors](./error-handling.md#for-sync-adapter-authors)
 for an example and the full reload contract.

@@ -12,13 +12,10 @@ import {
   captureBrowserHistory,
   startAdapterChromium,
 } from '../tests/adapter-chromium-host'
-import type {
-  OnDemandStreamsHistory,
-  OnDemandStreamsState,
-  StreamCut,
-} from '../../db-adapter-conformance/tests/on-demand-streams-oracle'
+import type { OnDemandStreamsHistory } from '../../db-adapter-conformance/tests/on-demand-streams-oracle'
 
-type Result = { cuts: Array<StreamCut>; reached: Array<OnDemandStreamsState> }
+import type { OnDemandStreamsResult as Result } from '../../db-adapter-conformance/tests/on-demand-streams-driver'
+
 let browser: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
 beforeAll(async () => {
   browser = await startAdapterChromium({

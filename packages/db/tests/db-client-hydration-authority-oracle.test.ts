@@ -11,6 +11,12 @@ import {
 } from '../src'
 import { differs, oracleProperty, pass, violation } from './oracle-property'
 import {
+  dehydratedRows,
+  driveTruncateHydration,
+  observedRows,
+  rowData,
+} from './db-client-hydration-authority-driver.js'
+import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
   recordedAssertionJudgment,
@@ -18,10 +24,17 @@ import {
 import {
   adapterAction,
   cases,
+  checkTruncateHydration,
   hydrationRows,
   initialRows,
+  modelTruncateHydration,
+  reachedTruncateHydration,
   referenceRows,
   target,
+  truncateHydrationArbitrary,
+  truncateHydrationConstructed,
+  truncateHydrationLaw,
+  truncateHydrationStates,
 } from './db-client-hydration-authority-model-oracle.js'
 import type { Collection, SyncConfig } from '../src'
 import type { ChangeMessage } from '../src/types'
@@ -31,7 +44,6 @@ import type {
   HistoryAction,
   HydrationOrder,
   HydrationStage,
-  Metadata,
   ObservedRow,
   Row,
   RowUpdateMode,
@@ -97,19 +109,31 @@ import type {
  * mirror/public agreement. The change-message mirror carries no metadata, so
  * metadata is observed only through dehydration.
  *
+ * A second grammar submits a seed during an accepted source truncate's raw
+ * callback, from a change callback after acceptance, or
+ * after its applied receipt. The raw callback exposes the cleared applied
+ * base. The accepted truncate still has authority over the seed, including
+ * when a replacement comparison subsequently throws. The driver reads source
+ * row metadata immediately after submission and dehydrates after the verdict.
+ * The latter comparison checks the whole result after success and only the
+ * seed's effects after failure. The index rollback owner checks the rest of
+ * the snapshot after failure. Chromium runs the same history grammar, driver,
+ * model and comparison.
+ *
  * Fixed reference cases (not run against production) cover the equal
  * re-insert, clarification (b) in both arrival orders, a metadata-less latest
  * seed, and a metadata-only write held against a later seed. The reference
  * throws on an insert that differs from a row the source wrote; the grammar
  * never produces that history.
  *
- * Limits: this owner covers one or two immediately applied adapter
- * transactions, all of them on the target key, three keys, and at most two
- * hydration chunks. A source insert over a source-written row appears only in
- * the fixed reference cases. `initialData` carries no metadata. The
- * state-retention oracle and focused DbClient tests own queued transactions and
- * cancellation. This test does not establish provider transport order or a
- * later authoritative hydration epoch.
+ * The first grammar covers one or two immediately applied adapter
+ * transactions on the target key, three keys, and up to two hydration chunks.
+ * A source insert over a source-written row appears only in its fixed
+ * reference cases. `initialData` carries no metadata. The properties below
+ * also check held metadata, accepted truncates, projection of existing open
+ * writes, and admission of new writes. The state-retention oracle and
+ * focused DbClient tests own cancellation and other queued transaction paths.
+ * This owner covers one sync run and a controlled adapter.
  *
  * The reference fold `referenceRows`, its seeds and adapter actions, and the
  * bounded `cases` grammar are in db-client-hydration-authority-model-oracle.ts,
@@ -117,34 +141,6 @@ import type {
  */
 
 type SyncActions = Parameters<SyncConfig<Row, string>[`sync`]>[0]
-
-/** Row data fields only; collection virtual props such as `$hasPendingWrites` are not data. */
-function rowData(row: Row): Row {
-  return { id: row.id, name: row.name, seeded: row.seeded }
-}
-
-function observedRows(rows: Iterable<Row>): Array<Row> {
-  return [...rows]
-    .map(rowData)
-    .sort((left, right) => left.id.localeCompare(right.id))
-}
-
-/** Row data and metadata as `client.dehydrate()` reports them. */
-function dehydratedRows(
-  client: DbClient,
-  collectionId: string,
-): Array<ObservedRow> {
-  const chunk = client
-    .dehydrate()
-    .collections.find((item) => item.collectionId === collectionId)
-  return (chunk?.rows ?? [])
-    .map((row) => ({
-      id: String(row.key),
-      row: rowData(row.value as Row),
-      metadata: row.metadata as Metadata | undefined,
-    }))
-    .sort((left, right) => left.id.localeCompare(right.id))
-}
 
 function applyAdapterAction(
   sync: SyncActions,
@@ -335,6 +331,84 @@ describe(`DbClient hydration authority oracle`, () => {
       name: `keeps metadata absent when the latest seed names none, in production`,
     },
   ]
+  oracleProperty({
+    id: `db-client-hydration.truncate-authority`,
+    law: {
+      statement: truncateHydrationLaw,
+      authority: `D4 and D5 in the sync metadata session decisions, Initial Data in docs/guides/ssr.md, and the glossary's hydration seed and accepted sync transaction.`,
+      limits: `Eager DbClient source Collections in partial and full row modes. Existing and unseen seed keys, empty and nonempty source replacements, bare seeds and seeds with metadata, raw and ordinary change callbacks, and a BasicIndex comparator failure after the raw callback. A failing replacement's non-seed rows are judged by the index rollback oracle.`,
+    },
+    owns: [
+      `src/client.ts#createAdapterAuthorityLookups`,
+      `src/collection/state.ts#CollectionStateManager.announceOrdinaryTruncates`,
+    ],
+    histories: {
+      arbitrary: truncateHydrationArbitrary,
+      fixedSeeds: [2220052],
+      runs: 16,
+      states: truncateHydrationStates,
+      constructed: truncateHydrationConstructed,
+    },
+    model: modelTruncateHydration,
+    driver: driveTruncateHydration,
+    reached: reachedTruncateHydration,
+    check: checkTruncateHydration,
+    calibrations: [
+      {
+        name: `rejects a late seed row after an empty replacement`,
+        law: truncateHydrationLaw,
+        history: { constructed: truncateHydrationConstructed[0]!.name },
+        corrupt: (trace) =>
+          trace.map((observation) =>
+            observation.checkpoint === `dehydration after replacement verdict`
+              ? {
+                  ...observation,
+                  value: [
+                    {
+                      id: target,
+                      row: { id: target, name: `unexpected seed` },
+                    },
+                  ],
+                }
+              : observation,
+          ),
+      },
+      {
+        name: `rejects a constructed history that missed its seed submission cut`,
+        law: truncateHydrationLaw,
+        history: { constructed: truncateHydrationConstructed[0]!.name },
+        corrupt: (trace) =>
+          trace.filter(
+            ({ checkpoint }) => checkpoint !== `hydration seed submitted`,
+          ),
+      },
+      {
+        name: `rejects seed metadata visible only before replacement fails`,
+        law: truncateHydrationLaw,
+        history: { constructed: truncateHydrationConstructed.at(-1)!.name },
+        corrupt: (trace) =>
+          trace.map((observation) =>
+            observation.checkpoint === `seed metadata visible during submission`
+              ? { ...observation, value: true }
+              : observation,
+          ),
+      },
+      {
+        name: `rejects the comparator failure before the raw seed submission`,
+        law: truncateHydrationLaw,
+        history: { constructed: truncateHydrationConstructed.at(-1)!.name },
+        corrupt: (trace) => [
+          ...trace.filter(
+            ({ checkpoint }) => checkpoint === `replacement comparator invoked`,
+          ),
+          ...trace.filter(
+            ({ checkpoint }) => checkpoint !== `replacement comparator invoked`,
+          ),
+        ],
+      },
+    ],
+  })
+
   oracleProperty({
     id: `db-client-hydration.absent-seed-metadata`,
     law: {

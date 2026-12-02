@@ -11,15 +11,43 @@ import {
 } from '../../db/tests/query/ordered-comparison-oracle.js'
 import { settle } from './refetch-ordered-prefix-support'
 import {
+  caseArbitrary,
+  flip,
+  heldReportGuardArbitrary,
+  heldReportGuardBuilders,
+  holdExhaustionBuilders,
+  ids,
+  orderedRefetchFailedHistory,
   pageEndStructuralHistories,
   pageEndStructuralStates,
+  reportApplicationBuilders,
+  resolveRefetchCase,
+  resolveReportApplicationCase,
 } from './refetch-ordered-prefix-grammar-oracle'
 import {
   checkCase,
   expectedWindow,
+  heldExhaustionState,
   startRun,
   withDeadline,
 } from './refetch-ordered-prefix-driver-oracle'
+import {
+  callbackThrewAfterReportApplicationState,
+  checkHeldReportGuard,
+  checkOrderedReportApplication,
+  driveHeldReportGuard,
+  driveOrderedReportApplication,
+  heldReportGuardLaw,
+  heldReportGuardState,
+  modelHeldReportGuard,
+  modelOrderedReportApplication,
+  orderedReportApplicationLaw,
+  orderedReportApplicationState,
+  reachedHeldReportGuard,
+  reachedOrderedReportApplication,
+  rejectedReportApplicationState,
+  unheldReportGuardState,
+} from './refetch-ordered-prefix-report-oracle'
 import type {
   Case,
   Command,
@@ -85,8 +113,12 @@ import type {
  * `loadedSubsets:invalidated` event) start a bounded repair in every paging
  * ordered live query on the source, so they must be rare:
  * - A report needs a reason: some ordered request that was answered before
- *   changed its key membership or moved its end earlier in that step. Any
- *   step can meet it. A `loadSubset` call can acquire a released page whose
+ *   changed its key membership or moved its end earlier. The broad check
+ *   looks at changes in the current step and carries changes during a hold
+ *   until a report or release. It checks relevance across that interval.
+ *   The separate report application property observes the establishing
+ *   receipt and exposed base for a controlled first reanswer.
+ *   Any step can meet the relevance check. A `loadSubset` call can acquire a released page whose
  *   Query an invalidation marked stale; the call settles on the cached rows,
  *   and Query then refetches the page on its own, which is a refetch the
  *   loader must hear about.
@@ -106,8 +138,9 @@ import type {
  *   window whose rows are all in its own first page, as after an ordinary
  *   insert into a top-N list, starts no repair: rows the page left out sort
  *   after its end. Then the refetch sends only the refetched Queries. The
- *   loader can judge that only from visible rows: while a persisting
- *   optimistic transaction holds the refetched rows back, it repairs.
+ *   loader can judge that only from visible rows. The adapter reports
+ *   after its own changed answer applies. An independent later source write
+ *   can be held at delivery, and then the loader repairs conservatively.
  * Each request also carries a Query key that matches its own request data,
  * so a `queryFn` may read either one.
  *
@@ -192,89 +225,6 @@ import type {
 // row. Named fixed histories use the same commands in other orders. With one order
 // term, the fixture maps a generated rank to `rank * 100 + id`, so ranks stay
 // unique.
-const ids = fc.integer({ min: 0, max: 7 })
-const ranks = fc.integer({ min: 0, max: 5 })
-
-const flip: fc.Arbitrary<Command> = fc.record({
-  type: fc.constant(`flip` as const),
-  id: ids,
-})
-const flipOrObserve: fc.Arbitrary<Command> = fc.oneof(
-  { weight: 3, arbitrary: flip },
-  {
-    weight: 1,
-    arbitrary: fc.record({ type: fc.constant(`observe` as const), id: ids }),
-  },
-)
-const backendChange: fc.Arbitrary<Command> = fc.oneof(
-  {
-    weight: 3,
-    arbitrary: fc.record({
-      type: fc.constant(`upsert` as const),
-      id: ids,
-      rank: ranks,
-    }),
-  },
-  {
-    weight: 1,
-    arbitrary: fc.record({ type: fc.constant(`delete` as const), id: ids }),
-  },
-)
-
-const caseArbitrary: fc.Arbitrary<Case> = fc.record({
-  scenario: fc.record({
-    encoding: fc.constant(`cursor` as const),
-    functionKey: fc.boolean(),
-    terms: fc.constantFrom(1 as const, 2 as const),
-    orderKey: fc.constantFrom(`rank` as const, `label` as const),
-    // Page caps run in named fixed histories only; see the limits above.
-    pageCap: fc.constant(undefined),
-    limit: fc.integer({ min: 1, max: 3 }),
-    offset: fc.integer({ min: 0, max: 1 }),
-  }),
-  initial: fc.uniqueArray(
-    fc.record({ id: ids, rank: ranks, marked: fc.boolean() }),
-    { selector: (row) => row.id, minLength: 2, maxLength: 8 },
-  ),
-  history: fc
-    .array(
-      fc.tuple(
-        fc.array(flip, { maxLength: 3 }),
-        fc.array(backendChange, { minLength: 1, maxLength: 4 }),
-        fc.array(flipOrObserve, { maxLength: 2 }),
-        fc.option(fc.array(backendChange, { minLength: 1, maxLength: 3 })),
-        fc.option(
-          fc.record({
-            command: fc.record({
-              type: fc.constant(`hold` as const),
-              kind: fc.constantFrom(`update` as const, `delete` as const),
-              id: ids,
-            }),
-            from: fc.constantFrom(`start` as const, `refetch` as const),
-          }),
-          { freq: 3 },
-        ),
-      ),
-      { minLength: 1, maxLength: 3 },
-    )
-    .map((rounds) =>
-      rounds.flatMap(([before, changes, after, afterInvalidate, hold]) => [
-        ...(hold?.from === `start` ? [hold.command] : []),
-        ...before,
-        ...changes,
-        ...after,
-        // An invalidation, then backend changes that a later refetch must
-        // cover through the boundary proved before the invalidation.
-        ...(afterInvalidate
-          ? [{ type: `invalidate` as const }, ...afterInvalidate]
-          : []),
-        ...(hold?.from === `refetch` ? [hold.command] : []),
-        { type: `refetch` as const },
-        ...(hold ? [{ type: `release` as const }] : []),
-      ]),
-    ),
-})
-
 // A premise-directed grammar for the first-page skip under a hold. The skip
 // reads the local rows past the window's first page, and only another live
 // query keeps such rows loaded, so each round observes rows first. Every
@@ -1491,8 +1441,8 @@ describe(`query-db on-demand refetch keeps served ordered prefixes whole`, () =>
     timeout: 120_000,
   })
 
-  // The premise-directed campaign for the skip under a hold. Its reach
-  // witness requires refetches that report while a hold is running.
+  // The changed answer reaches the source while its rows are held. The
+  // adapter reports after application. The timing property checks that cut.
   describe(`generated refetch histories under a hold`, () => {
     let reachedReport = 0
     beforeEach(() => {
@@ -1507,7 +1457,7 @@ describe(`query-db on-demand refetch keeps served ordered prefixes whole`, () =>
         return
       expect(
         reachedReport,
-        `refetches that report during a hold`,
+        `held refetches that report by application`,
       ).toBeGreaterThan(0)
     })
     // Keep the original fixed 40-history campaign. Native registration also
@@ -1530,7 +1480,7 @@ describe(`query-db on-demand refetch keeps served ordered prefixes whole`, () =>
       driver: async (history, observe) =>
         observeComparison(history, observe, async () => {
           const observation = await withDeadline(checkCase(history))
-          if (observation.reachedReportDuringHold) reachedReport++
+          if (observation.reachedReportForHeldAnswer) reachedReport++
         }),
       check: (_history, _observations, verdict) => verdict,
       timeout: 120_000,
@@ -1565,17 +1515,43 @@ describe(`query-db on-demand refetch keeps served ordered prefixes whole`, () =>
     oracleProperty({
       id: property,
       law: {
-        statement: `After refetch and Query invalidation settle, the public window and source prefix match the current backend rows.`,
+        statement: `After refetch and Query invalidation settle, the public window and source prefix match the current backend rows. A settled unchanged refetch starts at most one first-page request for that window.`,
         authority: `LoadSubset contract and query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery.`,
         limits: `The existing controlled Query provider, bounded histories, and public window/source-prefix checkpoints; no new generator dimensions.`,
       },
       owns: [`src/query.ts#queryCollectionOptions`],
-      histories: { arbitrary: caseArbitrary, runs: 80, fixedSeeds: [20261013] },
+      histories: {
+        arbitrary: caseArbitrary,
+        runs: 80,
+        fixedSeeds: [20261013],
+        states: [heldExhaustionState],
+        constructed: holdExhaustionBuilders,
+        fixed: [
+          {
+            name: `unchanged refetch after deletion removed the last source row`,
+            history: orderedRefetchFailedHistory,
+          },
+        ],
+      },
+      resolve: resolveRefetchCase,
       model: (history, observations) =>
-        recordedComparison(history, observations),
+        recordedComparison(
+          history,
+          observations.filter(({ checkpoint }) => checkpoint !== `reach`),
+        ),
       driver: async (history, observe) =>
         observeComparison(history, observe, async () => {
-          const observation = await withDeadline(checkCase(history))
+          const heldExhaustion = { reached: false }
+          const observation = await withDeadline(
+            checkCase(history, (state) => {
+              heldExhaustion.reached = true
+              observe(`reach`, state)
+            }),
+          )
+          if (history.constructedHeldExhaustion && !heldExhaustion.reached)
+            throw new Error(
+              `constructed history missed the held-deletion refetch checkpoint`,
+            )
           for (const state of states)
             if (observation[state]) counts.set(state, counts.get(state)! + 1)
         }),
@@ -1583,4 +1559,52 @@ describe(`query-db on-demand refetch keeps served ordered prefixes whole`, () =>
       timeout: 120_000,
     })
   })
+})
+
+oracleProperty({
+  id: `query-db.refetch-ordered-report-application`,
+  law: {
+    statement: orderedReportApplicationLaw,
+    authority: `LoadSubsetFn in packages/db/src/types.ts and ARCHITECTURE.md, Ordered requests, continuation, and recovery.`,
+    limits: `A controlled first refetch deletes a loaded row while an optimistic transaction holds the accepted answer. The driver compares reports with the exposed base and the eventual receipt. Source index comparison and change callback faults exercise rejection and fulfillment respectively. These fault histories observe the actual adapter report without forwarding it to the core receiver. Result and work campaigns check settled windows separately.`,
+  },
+  owns: [`src/query.ts#queryCollectionOptions`],
+  histories: {
+    arbitrary: caseArbitrary,
+    runs: 8,
+    fixedSeeds: [20261201],
+    states: [
+      orderedReportApplicationState,
+      rejectedReportApplicationState,
+      callbackThrewAfterReportApplicationState,
+    ],
+    constructed: reportApplicationBuilders,
+  },
+  resolve: resolveReportApplicationCase,
+  model: modelOrderedReportApplication,
+  driver: driveOrderedReportApplication,
+  reached: (_history, observations) =>
+    reachedOrderedReportApplication(observations),
+  check: checkOrderedReportApplication,
+})
+
+oracleProperty({
+  id: `query-db.refetch-applied-report-held-source`,
+  law: {
+    statement: heldReportGuardLaw,
+    authority: `ARCHITECTURE.md, Ordered requests, continuation, and recovery.`,
+    limits: `An applied head replacement, one settled width-one window, and an optional later write on a different loaded row. The driver supplies one permitted invalidation at the public source boundary after observing the applied answer. The comparison checks core's choice of repair at delivery, independent of the adapter's automatic notifications.`,
+  },
+  owns: [`src/query.ts#queryCollectionOptions`],
+  histories: {
+    arbitrary: heldReportGuardArbitrary,
+    runs: 8,
+    fixedSeeds: [20261202],
+    states: [heldReportGuardState, unheldReportGuardState],
+    constructed: heldReportGuardBuilders,
+  },
+  model: modelHeldReportGuard,
+  driver: driveHeldReportGuard,
+  reached: (_history, observations) => reachedHeldReportGuard(observations),
+  check: checkHeldReportGuard,
 })

@@ -38,6 +38,7 @@ registerOnDemandStreamsConformance(
     )
   },
   {
+    persisted: true,
     owns: [
       `../powersync-direct-db-collection/src/index.ts#powerSyncCollectionOptions`,
       `../powersync-direct-db-collection/src/subsets.ts#createSubsetHandlers`,

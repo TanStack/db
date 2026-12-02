@@ -378,7 +378,9 @@ function createAdapterAuthorityLookups<TKey extends string | number>(
         }
       : undefined
   for (const transaction of [
-    ...state.pendingSyncedTransactions.filter((pending) => pending.committed),
+    ...state
+      .getPendingSyncTransactions()
+      .filter((pending) => pending.committed),
     ...state.getStagedSyncTransactions(),
   ]) {
     if (
@@ -1244,6 +1246,7 @@ export class DbClient {
       collection._state.acceptSyncTransaction({
         committed: true,
         applicationStarted: false,
+        appliedSuccessfully: false,
         layoutChanged: false,
         // A seed replaces any earlier seed of its row whole.
         operations: rows.map((row) => ({

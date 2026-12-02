@@ -238,18 +238,36 @@ export function createFilteredCallback<
 >(
   originalCallback: (changes: Array<ChangeMessage<T>>) => void,
   options: SubscribeChangesOptions<T, TKey>,
+  // A nested publication may supersede an undelivered transition. Classify
+  // membership from this subscription's set without rebasing raw updates.
+  previouslyPublished?: (key: string | number) => T | undefined,
 ): (changes: Array<ChangeMessage<T>>) => boolean {
   const filterFn = createFilterFunctionFromExpression(options.whereExpression!)
 
   return (changes: Array<ChangeMessage<T>>) => {
     const filteredChanges: Array<ChangeMessage<T>> = []
+    const changedKeys = new Set<string | number>()
 
     for (const change of changes) {
-      const matches = filterFn(change.value)
+      // Later transitions of the same deferred key already follow this batch's
+      // authored predecessor, rather than the subscription's entry snapshot.
+      const publishedValue = changedKeys.has(change.key)
+        ? undefined
+        : previouslyPublished?.(change.key)
+      changedKeys.add(change.key)
+      const value =
+        change.type === `delete`
+          ? (publishedValue ?? change.value)
+          : change.value
+      const matches = filterFn(value)
       if (change.type !== `update`) {
-        if (matches) filteredChanges.push(change)
+        if (matches) {
+          filteredChanges.push(
+            value === change.value ? change : { ...change, value },
+          )
+        }
       } else {
-        const previous = change.previousValue
+        const previous = publishedValue ?? change.previousValue
         const matchedBefore = previous && filterFn(previous)
         if (matches) {
           filteredChanges.push(

@@ -26,15 +26,13 @@
 /**
  * Mutable B+ tree used by BTreeIndex for sorted value buckets. Keys use the
  * supplied comparator, which must return a number that is not NaN; BTreeIndex
- * checks every comparator result. Point operations cost O(log size). This fork has
- * no copy-on-write sharing, cloning, optional-value storage, early-exit range
- * callbacks, or in-place range edits: only the operations BTreeIndex uses,
- * plus `has()` and the `get()` fallback that the Map oracle observes
- * (tests/btree-map-oracle.test.ts).
+ * checks every comparator result. Point operations cost O(log size).
+ * Forks between point writes share nodes until either version writes to them.
  * @author David Piepgrass
  */
 export class BTree<K = any, V = any> {
   private _root: BNode<K, V> = new BNode<K, V>()
+  private writeDepth = 0
   _size = 0
   _maxNodeSize: number
 
@@ -58,6 +56,21 @@ export class BTree<K = any, V = any> {
   /** Gets the number of key-value pairs in the tree. */
   get size() {
     return this._size
+  }
+
+  /** Fork the tree structure. Both versions retain their existing payload references. */
+  fork(): BTree<K, V> {
+    const draft = new BTree(this._compare, this._maxNodeSize)
+    if (this.writeDepth) {
+      // A comparison can fork after the point write has selected editable
+      // nodes. Those nodes must stay private to that in-progress write.
+      draft._root = this._root.snapshot()
+    } else {
+      this._root.shared = true
+      draft._root = this._root
+    }
+    draft._size = this._size
+    return draft
   }
 
   /** Releases the tree so that its size is 0. */
@@ -89,11 +102,17 @@ export class BTree<K = any, V = any> {
    * @description Computational complexity: O(log size)
    */
   set(key: K, value: V): boolean {
-    const result = this._root.set(key, value, this)
-    if (result === true || result === false) return result
-    // Root node has split, so create a new root node.
-    this._root = new BNodeInternal<K, V>([this._root, result])
-    return true
+    this.writeDepth++
+    try {
+      this._root = this._root.editable()
+      const result = this._root.set(key, value, this)
+      if (result === true || result === false) return result
+      // Root node has split, so create a new root node.
+      this._root = new BNodeInternal<K, V>([this._root, result])
+      return true
+    } finally {
+      this.writeDepth--
+    }
   }
 
   /**
@@ -102,17 +121,22 @@ export class BTree<K = any, V = any> {
    * @description Computational complexity: O(log size)
    */
   delete(key: K): boolean {
-    const size = this._size
-    let root = this._root
-    root.forRange(key, key, true, true, this)
-    // Collapse roots left with at most one child by the deletion.
-    while (root.keys.length <= 1 && !root.isLeaf) {
-      this._root = root =
-        root.keys.length === 0
-          ? new BNode<K, V>()
-          : (root as any as BNodeInternal<K, V>).children[0]!
+    this.writeDepth++
+    try {
+      const size = this._size
+      let root = (this._root = this._root.editable())
+      root.forRange(key, key, true, true, this)
+      // Collapse roots left with at most one child by the deletion.
+      while (root.keys.length <= 1 && !root.isLeaf) {
+        this._root = root =
+          root.keys.length === 0
+            ? new BNode<K, V>()
+            : (root as any as BNodeInternal<K, V>).children[0]!
+      }
+      return this._size !== size
+    } finally {
+      this.writeDepth--
     }
-    return this._size !== size
   }
 
   /** Gets the lowest key in the tree. Complexity: O(log size) */
@@ -169,6 +193,7 @@ class BNode<K, V> {
   // If this is an internal node, _keys[i] is the highest key in children[i].
   keys: Array<K>
   values: Array<V>
+  shared?: boolean
   get isLeaf() {
     return (this as any).children === undefined
   }
@@ -176,6 +201,16 @@ class BNode<K, V> {
   constructor(keys: Array<K> = [], values: Array<V> = []) {
     this.keys = keys
     this.values = values
+  }
+
+  editable(): BNode<K, V> {
+    return this.shared
+      ? new BNode(this.keys.slice(), this.values.slice())
+      : this
+  }
+
+  snapshot(): BNode<K, V> {
+    return new BNode(this.keys.slice(), this.values.slice())
   }
 
   // /////////////////////////////////////////////////////////////////////////
@@ -345,6 +380,19 @@ class BNodeInternal<K, V> extends BNode<K, V> {
     this.children = children
   }
 
+  override editable(): BNodeInternal<K, V> {
+    if (!this.shared) return this
+    for (const child of this.children) child.shared = true
+    return new BNodeInternal(this.children.slice(), this.keys.slice())
+  }
+
+  override snapshot(): BNodeInternal<K, V> {
+    return new BNodeInternal(
+      this.children.map((child) => child.snapshot()),
+      this.keys.slice(),
+    )
+  }
+
   minKey() {
     return this.children[0]!.minKey()
   }
@@ -399,7 +447,7 @@ class BNodeInternal<K, V> extends BNode<K, V> {
       max = tree._maxNodeSize,
       cmp = tree._compare
     let i = Math.min(this.indexOf(key, 0, cmp), c.length - 1)
-    const child = c[i]!
+    const child = (c[i] = c[i]!.editable())
 
     if (child.keys.length >= max) {
       // child is full; inserting anything else will cause a split.
@@ -413,6 +461,7 @@ class BNodeInternal<K, V> extends BNode<K, V> {
         (other = c[i - 1]!).keys.length < max &&
         cmp(child.keys[0]!, key) < 0
       ) {
+        other = c[i - 1] = other.editable()
         other.takeFromRight(child)
         this.keys[i - 1] = other.maxKey()!
       }
@@ -480,6 +529,7 @@ class BNodeInternal<K, V> extends BNode<K, V> {
       keys.length - 1,
     )
     for (; i <= iHigh; i++) {
+      if (deleteMode) children[i] = children[i]!.editable()
       children[i]!.forRange(low, high, includeHigh, deleteMode, tree, onFound)
       // Note: if children[i] is empty then keys[i]=undefined.
       //       This is an invalid state, but it is fixed below.
@@ -511,10 +561,11 @@ class BNodeInternal<K, V> extends BNode<K, V> {
       i + 1 < children.length &&
       children[i]!.keys.length + children[i + 1]!.keys.length <= maxSize
     ) {
-      children[i]!.mergeSibling(children[i + 1]!, maxSize)
+      const left = (children[i] = children[i]!.editable())
+      left.mergeSibling(children[i + 1]!, maxSize)
       children.splice(i + 1, 1)
       this.keys.splice(i + 1, 1)
-      this.keys[i] = children[i]!.maxKey()!
+      this.keys[i] = children[i].maxKey()!
     }
   }
 
@@ -526,6 +577,7 @@ class BNodeInternal<K, V> extends BNode<K, V> {
     const oldLength = this.keys.length
     this.keys.push.apply(this.keys, rhs.keys)
     const rhsChildren = (rhs as any as BNodeInternal<K, V>).children
+    if (rhs.shared) for (const child of rhsChildren) child.shared = true
     this.children.push.apply(this.children, rhsChildren)
 
     // If our children are themselves almost empty due to a mass-delete,

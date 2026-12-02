@@ -144,6 +144,7 @@ type TruncateReplayParticipant = {
 
 type TruncateReplayState = {
   syncRunGeneration: number
+  fromReload?: boolean
   publicationState: TruncatePublicationState
   /** Direct subscribers buffer the replacement here; delegated publication has no buffer. */
   privateRows: Map<string | number, object> | undefined
@@ -162,10 +163,15 @@ type TruncateReplayState = {
   completion: Deferred<void>
 }
 
-function createReplayCompletion(): Deferred<void> {
-  const completion = createDeferred<void>()
-  void completion.promise.catch(() => {})
-  return completion
+// A provider can return the same AbortError that core uses for cancellation.
+// Preserve the reason this particular replay ended independently of its error.
+const discardedTruncateReplays = new WeakMap<
+  Promise<void>,
+  `same-run` | `retired-run`
+>()
+
+export function getTruncateReplayDiscard(completion: Promise<void>) {
+  return discardedTruncateReplays.get(completion)
 }
 
 function cancelAcquisition(acquisition: SubsetAcquisitionRecord): void {
@@ -295,7 +301,9 @@ export class CollectionSubscription
 
     // Create a filtered callback if where clause is provided
     this.filteredCallback = options.whereExpression
-      ? createFilteredCallback(this.callback, options)
+      ? createFilteredCallback(this.callback, options, (key) =>
+          this.publishedRows.get(key),
+        )
       : (changes) => {
           this.callback(changes)
           return true
@@ -306,7 +314,11 @@ export class CollectionSubscription
     // reload's new run sends after the reload's replay began or settled: the
     // replacement deleted what that replay loaded.
     this.sourceListenerCleanups = [
-      this.collection.on(`truncate`, () => this.handleTruncate()),
+      this.collection.on(`truncate`, () => {
+        this.collection._state.afterTruncateApplies(() => {
+          if (!this.unsubscribed) this.handleTruncate()
+        })
+      }),
       this.collection._onCleanupStart(() => this.handleCollectionCleanup()),
       this.collection.on(`status:change`, ({ status }) => {
         if (status !== `loading` && status !== `ready`) return
@@ -480,7 +492,7 @@ export class CollectionSubscription
       open.pendingSetups++
       if (open.failed) {
         if (!open.completion.isPending())
-          open.completion = createReplayCompletion()
+          open.completion = this.createReplayCompletion()
         open.currentAttempt = { pendingCount: 0, setupComplete: false }
       }
     }
@@ -515,7 +527,7 @@ export class CollectionSubscription
     let replayState = this.truncateReplayState
     if (replayState) {
       if (!replayState.completion.isPending()) {
-        replayState.completion = createReplayCompletion()
+        replayState.completion = this.createReplayCompletion()
       }
       // Setup itself holds publication: adapter/status callbacks may reenter
       // before a request returns its promise and joins the pending set.
@@ -531,6 +543,9 @@ export class CollectionSubscription
       )
       this.truncateReplayState = replayState
     }
+    // A truncate replaces the attempt, but a reload's publication hold
+    // continues until the shared replay publishes or is discarded.
+    if (retired) replayState.fromReload = true
     const attempt = replayState.currentAttempt
     this.setStatus(`loadingSubset`)
 
@@ -593,9 +608,9 @@ export class CollectionSubscription
     if (waiting) {
       // A replay discarded by a later reload leaves the caller waiting for
       // that reload's replay; cleanup rejects waiting callers itself.
-      void replayState.completion.promise.then(waiting.resolve, (error) => {
-        if (!(error instanceof LoadSubsetOperationAbortedError))
-          waiting.reject(error)
+      const completion = replayState.completion.promise
+      void completion.then(waiting.resolve, (error) => {
+        if (!getTruncateReplayDiscard(completion)) waiting.reject(error)
       })
     }
 
@@ -894,7 +909,7 @@ export class CollectionSubscription
    * retires. The failed demand's retry joins it, so it cannot publish
    * without that demand's rows.
    */
-  failReplacement(error: Error): void {
+  failReplacement(error: Error, onFailure: () => void): void {
     if (this.truncateReplayState) return
     const replayState = this.createTruncateReplayState(() => new Map())
     replayState.pendingSetups = 0
@@ -902,6 +917,7 @@ export class CollectionSubscription
     replayState.completion.reject(error)
     this.truncateReplayState = replayState
     this.truncateReplacementPending = true
+    onFailure()
   }
 
   /**
@@ -933,6 +949,12 @@ export class CollectionSubscription
   private discardTruncateReplay(): void {
     const replayState = this.truncateReplayState
     if (replayState?.completion.isPending()) {
+      discardedTruncateReplays.set(
+        replayState.completion.promise,
+        this.isSyncRunGenerationCurrent(replayState.syncRunGeneration)
+          ? `same-run`
+          : `retired-run`,
+      )
       replayState.completion.reject(new LoadSubsetOperationAbortedError())
     }
     this.truncateReplayState = undefined
@@ -965,8 +987,17 @@ export class CollectionSubscription
       failures: new Map(),
       unloaded: new Set(),
       failed: false,
-      completion: createReplayCompletion(),
+      completion: this.createReplayCompletion(),
     }
+  }
+
+  private createReplayCompletion(): Deferred<void> {
+    const completion = createDeferred<void>()
+    void completion.promise.catch(() => {})
+    this.options.truncateReplayPublication?.observeCompletion?.(
+      completion.promise,
+    )
+    return completion
   }
 
   /** Start one attempt's demands, then release the setup hold on publication. */
@@ -1001,6 +1032,11 @@ export class CollectionSubscription
     return this.truncateReplacementPending
   }
 
+  /** Whether a source reload started the replay that holds publication. */
+  public get hasPendingReloadReplay(): boolean {
+    return this.truncateReplayState?.fromReload === true
+  }
+
   /** Whether the source accepted sync rows that are not yet visible. */
   public get hasHeldSyncTransaction(): boolean {
     return this.collection._hasHeldSyncTransaction()
@@ -1011,13 +1047,16 @@ export class CollectionSubscription
     return completion?.isPending() ? completion.promise : undefined
   }
 
-  public get hasFailedTruncateReplacement(): boolean {
+  /** The current replay's failure still holds its last published snapshot. */
+  public get failedTruncateReplacement(): Promise<void> | undefined {
     const completion = this.truncateReplayState?.completion
-    return (
+    if (
       this.truncateReplacementPending &&
       completion !== undefined &&
       !completion.isPending()
     )
+      return completion.promise
+    return undefined
   }
 
   setOrderByIndex(index: IndexReader<any>) {

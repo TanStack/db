@@ -2,6 +2,7 @@ import { fc } from '@fast-check/vitest'
 import { afterAll, beforeEach, describe, expect } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { createDeferred } from '../src/deferred.js'
+import { LoadSubsetOperationAbortedError } from '../src/errors.js'
 import { Func, PropRef, Value } from '../src/query/ir.js'
 import {
   abortReplayHistory,
@@ -18,6 +19,7 @@ import {
   lifecycleCommandArbitrary,
   lifecycleRowLabels,
   mixedAbortedRestartHistory,
+  parkedReloadDemandArbitrary,
   parkedReloadDemandCases,
   pendingSupersessionHistory,
   reduceLifecycle,
@@ -26,7 +28,7 @@ import {
   syncLifecycleHistoryArbitrary,
 } from './collection-subscription-lifecycle-grammar-oracle.js'
 import { flushPromises, withOracleCleanup } from './utils.js'
-import { oracleProperty } from './oracle-property.js'
+import { differs, oracleProperty, pass } from './oracle-property.js'
 import { subscriptionComparison } from './collection-subscription-property-registration.js'
 import {
   forwardAssertionJudgment,
@@ -50,6 +52,7 @@ import type {
   LifecycleResultEvent,
   LifecycleTraceEvent,
   LifecycleUnloadEvent,
+  ParkedReloadDemandCase,
 } from './collection-subscription-lifecycle-grammar-oracle.js'
 
 const { multiplier } = readOracleRunConfig()
@@ -244,23 +247,33 @@ describe(`demand created while its Collection is cleaned up`, () => {
 })
 
 /**
- * The driver of `parkedReloadDemandCases` (see the model in the lifecycle
- * grammar). A real on-demand Collection's first sync run calls `fail()`
- * before readiness, a direct subscription then requests a snapshot, which
- * parks, and `reload()` starts the run that `newRun` describes. Its adapter
- * counts every `loadSubset` and `unloadSubset` call and serves each load in
- * a later microtask. After the history settles, the counts, the parked
- * request's promise, and both statuses must match the model.
+ * A real on-demand Collection's first sync run fails before readiness. A
+ * direct subscription then requests a snapshot and captures its receipt.
+ * Observe the receipt before requestSnapshot's stack yields and before any
+ * load, with the replay's acquisition held,
+ * after an optional second reload cancels that acquisition, and just after
+ * the live replacement's answer. A later snapshot replays the same demand
+ * again, so observe the original receipt again after it applies. Every load
+ * records its physical signal, and both the error event and the receipt are
+ * compared with the exact Error object supplied by the current provider.
  */
 async function runParkedReloadDemandCase(
-  history: (typeof parkedReloadDemandCases)[number],
+  history: ParkedReloadDemandCase,
+  observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
-  const expected = expectedParkedReloadDemand(history)
   let syncRuns = 0
-  let loads = 0
+  const loads: Array<{
+    options: LoadSubsetOptions
+    finish: (error?: Error) => void
+  }> = []
   let unloads = 0
   let failFirstRun!: () => void
   let laterSnapshot: (() => void) | undefined
+  const providerFailure =
+    history.answer === `abort-error`
+      ? new LoadSubsetOperationAbortedError()
+      : new Error(`replacement provider failed`)
+  const errors: Array<`provider` | `other`> = []
   const collection = createCollection<{ id: string }>({
     id: `parked-reload-${history.newRun}`,
     getKey: ({ id }) => id,
@@ -284,10 +297,13 @@ async function runParkedReloadDemandCase(
             laterSnapshot = snapshot
         }
         return {
-          loadSubset: () => {
-            loads++
-            return Promise.resolve()
-          },
+          loadSubset: (options) =>
+            new Promise<void>((resolve, reject) => {
+              loads.push({
+                options,
+                finish: (error) => (error ? reject(error) : resolve()),
+              })
+            }),
           unloadSubset: () => {
             unloads++
           },
@@ -297,55 +313,164 @@ async function runParkedReloadDemandCase(
   })
   const subscription = collection.subscribeChanges(() => {}, {
     includeInitialState: false,
+    onLoadSubsetError: ({ error }) =>
+      errors.push(error === providerFailure ? `provider` : `other`),
   })
   await withOracleCleanup(async () => {
     collection.startSyncImmediate()
     failFirstRun()
     await flushPromises()
-    let result: `pending` | `fulfilled` | `rejected` = `pending`
+    let result:
+      `pending` | `fulfilled` | `provider-rejected` | `wrong-rejection` =
+      `pending`
+    const isPending = () => result === `pending`
+    let receiptReported = false
     subscription.requestSnapshot({
       onLoadSubsetResult: (returned) => {
+        receiptReported = returned instanceof Promise
         void Promise.resolve(returned).then(
           () => (result = `fulfilled`),
-          () => (result = `rejected`),
+          (error) =>
+            (result =
+              error === providerFailure
+                ? `provider-rejected`
+                : `wrong-rejection`),
         )
       },
     })
+    observe(`parked`, {
+      loads: loads.length,
+      pending: isPending(),
+      receiptReported,
+    })
     await flushPromises()
-    void collection.reload().catch(() => undefined)
+    await collection.reload()
     await flushPromises()
+    const first = loads[0]
+    const signalLive = () => loads.at(-1)?.options.signal?.aborted === false
+    observe(`held`, {
+      loads: loads.length,
+      pending: isPending(),
+      signalLive: signalLive(),
+    })
+    if (history.reloadHeldReplay) {
+      await collection.reload()
+      await flushPromises()
+      first?.finish(new LoadSubsetOperationAbortedError())
+      await flushPromises()
+      observe(`retired replay`, {
+        loads: loads.length,
+        pending: isPending(),
+        retiredAborted: first?.options.signal?.aborted,
+        signalLive: signalLive(),
+        errors: [...errors],
+      })
+    }
+    const liveSignal = signalLive()
+    loads
+      .at(-1)
+      ?.finish(history.answer === `success` ? undefined : providerFailure)
+    await flushPromises()
+    const settlement = () => ({
+      result,
+      errors: [...errors],
+      status: subscription.status,
+      collectionStatus: collection.status,
+    })
+    observe(`provider settlement`, {
+      ...settlement(),
+      liveSignal,
+      answer: history.answer,
+    })
     if (laterSnapshot) {
       laterSnapshot()
       await flushPromises()
+      loads.at(-1)?.finish()
+      await flushPromises()
     }
-    oracleAssertion(`lifecycle history comparison at 299`, () =>
-      expect({
-        loads,
-        unloads,
-        result,
-        status: subscription.status,
-        collectionStatus: collection.status,
-      }).toEqual(expected),
-    )
+    observe(`final`, { ...settlement(), loads: loads.length, unloads })
   }, [() => subscription.unsubscribe(), () => collection.cleanup()])
 }
 
 describe(`demand parked behind a failed first load across a reload`, () => {
+  const law = `The subscription reports the parked receipt synchronously, and it settles with the live replacement replay's outcome and exact failure.`
   oracleProperty({
     id: `subscription-lifecycle.parked-reload-demand`,
     law: {
-      statement: `A demand parked behind a failed first load is served by the reload's sync run exactly as the independent parked-reload model predicts.`,
-      authority: `Collection lifecycle and the lifecycle grammar's parkedReloadDemandCases model.`,
-      limits: `The four bounded new-run shapes after one failed first load.`,
+      statement: law,
+      authority: `Live-query ARCHITECTURE.md, Cleanup, restart, and detached waiters and Replay participants and failure.`,
+      limits: `One direct subscription and demand with up to two reloads after a failed first load. The provider serves a controlled promise and does not write rows.`,
     },
     owns: [`src/collection/subscription.ts`],
-    histories: parkedReloadDemandCases,
+    histories: {
+      arbitrary: parkedReloadDemandArbitrary,
+      runs: 24,
+      fixedSeeds: [20261124],
+      fixed: parkedReloadDemandCases.map((history) => ({
+        name: `new run: ${history.newRun}`,
+        history,
+      })),
+      states: [`success`, `error`, `abort-error`, `retired replay`],
+      constructed: [
+        {
+          name: `successful replacement`,
+          enters: [`success`],
+          build: (base) => ({ ...base, answer: `success` as const }),
+        },
+        {
+          name: `ordinary provider failure`,
+          enters: [`error`],
+          build: (base) => ({ ...base, answer: `error` as const }),
+        },
+        {
+          name: `provider AbortError`,
+          enters: [`abort-error`],
+          build: (base) => ({ ...base, answer: `abort-error` as const }),
+        },
+        {
+          name: `obsolete replay rejects after a second reload`,
+          enters: [`retired replay`],
+          build: (base) => ({
+            ...base,
+            answer: `success` as const,
+            reloadHeldReplay: true,
+          }),
+        },
+      ],
+    },
     label: ({ newRun }) => `new run: ${newRun}`,
-    ...subscriptionComparison<(typeof parkedReloadDemandCases)[number]>(
-      `subscription-lifecycle.parked-reload-demand`,
-      runParkedReloadDemandCase,
-    ),
-    check: forwardAssertionJudgment,
+    model: expectedParkedReloadDemand,
+    driver: runParkedReloadDemandCase,
+    reached: (_history, trace) =>
+      trace.flatMap(({ checkpoint, value }) => {
+        if (checkpoint === `provider settlement`) {
+          const cut = value as { liveSignal: boolean; answer: string }
+          return cut.liveSignal ? [cut.answer] : []
+        }
+        if (checkpoint === `retired replay`) {
+          const cut = value as { retiredAborted: boolean; signalLive: boolean }
+          return cut.retiredAborted && cut.signalLive ? [checkpoint] : []
+        }
+        return []
+      }),
+    check: (_history, trace, expected) =>
+      differs(`parked replay settlement`, law, trace, expected) ?? pass,
+    calibrations: [
+      {
+        name: `the parked receipt arrives after requestSnapshot returns`,
+        law,
+        history: { constructed: `successful replacement` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `parked`
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as object), receiptReported: false },
+                }
+              : entry,
+          ),
+      },
+    ],
   })
 })
 

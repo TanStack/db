@@ -4,6 +4,7 @@ import { differs, oracleProperty, pass } from '../oracle-config.js'
 import { withOracleCleanup } from '../oracle-cleanup.js'
 import { createDeferred } from '../../src/deferred.js'
 import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
+import type { Observation, Verdict } from '../oracle-config.js'
 
 /**
  * A failed required runtime is an initial acquisition failure. The ordered
@@ -192,7 +193,40 @@ oracleProperty({
  * not on test order or a production cache getter. The host below holds or
  * finishes the real module delivery before the subscription starts. Two rows
  * and literal/Promise adapter answers distinguish both sides of the cut.
+ * The same model and comparison judge call-return before the driver awaits
+ * preload: a missing synchronous publication can keep preload unfinished.
  */
+type InitialCutHistory = {
+  temperature: 'cold' | 'warm'
+  settlement: 'synchronous' | 'promise'
+}
+
+function modelInitialCut({ temperature, settlement }: InitialCutHistory) {
+  return {
+    immediate:
+      temperature === 'warm' && settlement === 'synchronous'
+        ? { rows: [1, 2], status: 'ready' }
+        : { rows: [], status: 'loading' },
+    settled: { rows: [1, 2], status: 'ready' },
+  }
+}
+
+function checkInitialCut(
+  trace: ReadonlyArray<Observation>,
+  expected: Partial<ReturnType<typeof modelInitialCut>>,
+): Verdict {
+  for (const [checkpoint, value] of Object.entries(expected)) {
+    const mismatch = differs(
+      checkpoint,
+      'initial ordered cut',
+      trace.find((entry) => entry.checkpoint === checkpoint)?.value,
+      value,
+    )
+    if (mismatch) return mismatch
+  }
+  return pass
+}
+
 oracleProperty({
   id: 'ordered-runtime.initial-cut',
   law: {
@@ -203,9 +237,12 @@ oracleProperty({
     limits:
       'One unindexed on-demand numeric source and a two-row ordered live query. Explicit cold and warm module delivery, literal or Promise acquisition, no window movement or repair.',
   },
+  // Initial graph admission determines this cut. File ownership includes the
+  // builder's field initializers, which have no method-level gap selector.
   owns: [
     'src/query/live/collection-subscriber.ts',
     'src/query/live/on-demand-runtime.ts',
+    'src/query/live/collection-config-builder.ts',
   ],
   histories: {
     enumerated: (['cold', 'warm'] as const).flatMap((temperature) =>
@@ -216,14 +253,9 @@ oracleProperty({
     ),
     states: ['cold loader', 'warm loader'],
   },
-  model: ({ temperature, settlement }) => ({
-    immediate:
-      temperature === 'warm' && settlement === 'synchronous'
-        ? { rows: [1, 2], status: 'ready' }
-        : { rows: [], status: 'loading' },
-    settled: { rows: [1, 2], status: 'ready' },
-  }),
-  async driver({ temperature, settlement }, observe) {
+  model: modelInitialCut,
+  async driver(history, observe) {
+    const { temperature, settlement } = history
     vi.resetModules()
     const { createCollection, createLiveQueryCollection } =
       await import('../../src/index.js')
@@ -280,10 +312,26 @@ oracleProperty({
       }
       observe('reach', deliveries.length > 0 ? 'warm loader' : 'cold loader')
       const preload = live.preload()
-      observe('immediate', {
-        rows: live.toArray.map((row) => row.id),
-        status: live.status,
-      })
+      // Cleanup after an immediate mismatch rejects this unfinished preload.
+      // Observe that rejection without replacing the recorded model mismatch.
+      void preload.catch(() => {})
+      const immediate = {
+        checkpoint: 'immediate',
+        value: {
+          rows: live.toArray.map((row) => row.id),
+          status: live.status,
+        },
+      }
+      observe(immediate.checkpoint, immediate.value)
+      // Judge the call-return cut before waiting for the work it can reject.
+      // The property's full check reports this same recorded violation.
+      if (
+        checkInitialCut([immediate], {
+          immediate: modelInitialCut(history).immediate,
+        }).kind === 'violation'
+      ) {
+        return
+      }
       deliver.resolve()
       await preload
       observe('settled', {
@@ -297,18 +345,7 @@ oracleProperty({
       await source.cleanup()
     }
   },
-  check(_history, trace, expected) {
-    for (const [checkpoint, value] of Object.entries(expected)) {
-      const mismatch = differs(
-        checkpoint,
-        'initial ordered cut',
-        trace.find((entry) => entry.checkpoint === checkpoint)?.value,
-        value,
-      )
-      if (mismatch) return mismatch
-    }
-    return pass
-  },
+  check: (_history, trace, expected) => checkInitialCut(trace, expected),
   calibrations: [
     {
       name: 'rejects asynchronous settlement with an available literal loader',
@@ -377,7 +414,7 @@ oracleProperty({
   },
   owns: [
     'src/query/live/collection-subscriber.ts',
-    'src/query/live/collection-config-builder.ts#setWindow',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
   ],
   histories: {
     enumerated: startupWindowHistories,

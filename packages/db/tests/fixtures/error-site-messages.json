@@ -391,7 +391,8 @@
   "147": {
     "file": "query/live/collection-config-builder.ts",
     "template": "Source recovery failed",
-    "literals": ["Source recovery failed"]
+    "literals": ["Source recovery failed"],
+    "retired": true
   },
   "148": {
     "file": "query/live/collection-config-builder.ts",
@@ -1013,5 +1014,25 @@
     "file": "query/compiler/index.ts",
     "template": "Missing parent routing runtime",
     "literals": ["Missing parent routing runtime"]
+  },
+  "266": {
+    "file": "indexes/base-index.ts",
+    "template": "An index used in a live-query publication must support private preparation",
+    "literals": [
+      "An index used in a live-query publication must support private preparation"
+    ]
+  },
+  "267": {
+    "file": "query/live/collection-config-builder.ts",
+    "template": "Live query Collection crashed",
+    "literals": ["Live query Collection crashed"]
+  },
+  "268": {
+    "file": "indexes/base-index.ts",
+    "template": "Index old value for key ${key} does not match its current membership",
+    "literals": [
+      "Index old value for key ",
+      " does not match its current membership"
+    ]
   }
 }

@@ -14,22 +14,42 @@
  * production path. The history resolves to a plan of concrete actions; the
  * driver records what production published and showed; the model owes, at
  * each checkpoint, the allowed cuts, rows, outcomes, receipts, and tracked
- * transactions. The seven observation mutants are calibrations.
+ * transactions. Observation mutants calibrate the shared check.
  *
  * Limits: the core grammar has no partial-update production path, schema default,
- * pending manual edit, external completion, rejected handler, reentrant drain,
- * or ordered source operations. Those dimensions are exercised by the owners
+ * standalone pending manual edit, external completion, rejected handler, or
+ * ordered source operations. It generates rollback from a disjoint source
+ * replacement's raw truncate callback and a temporary manual edit rolled back
+ * inside a source publication callback. Scope-adoption histories keep a
+ * confirmation queued through two settlements. Equal-order, same-key requests
+ * settle in authored order. Same-scope and disjoint-key histories also vary
+ * settlement order. Other reentrant source drains remain
+ * outside this grammar. The remaining dimensions are exercised by the owners
  * that still drive `runOptimisticHistory` with fixed histories (coverage map).
  */
+import { afterAll, beforeAll, vi } from 'vitest'
 import { oracleProperty } from './oracle-property.js'
 import {
   checkOptimisticHistory,
+  optimisticCallbackRollbackConstructions,
+  optimisticCallbackRollbackState,
+  optimisticDisjointScopeHoldState,
+  optimisticEqualOrderHoldState,
+  optimisticForeignHeldConstructions,
+  optimisticForeignHeldState,
   optimisticHistory,
   optimisticHistoryCalibrations,
   optimisticHistoryDriver,
   optimisticHistoryModel,
   optimisticHistoryReach,
   optimisticHistoryStates,
+  optimisticOrderedHoldState,
+  optimisticQueuedRollbackIndexConstructions,
+  optimisticQueuedRollbackIndexState,
+  optimisticScopeAdoptionCalibrations,
+  optimisticScopeAdoptionConstructions,
+  optimisticTruncateRollbackConstructions,
+  optimisticTruncateRollbackState,
   resolveOptimisticHistory,
 } from './optimistic-history-oracle.js'
 import type {
@@ -227,18 +247,54 @@ const cases: Array<{
 // src/transactions.ts and src/collection/state.ts by this file's generated
 // optimistic and sync histories.
 
+// These histories advance through explicit actions and microtasks. Startup
+// still reads the GC grace clock with gcTime Infinity; freeze both clocks so
+// the work bound measures production site evaluations independently of time.
+beforeAll(() => {
+  vi.useFakeTimers({ now: 0, toFake: ['Date', 'performance'] })
+})
+afterAll(() => vi.useRealTimers())
+
 oracleProperty({
+  // Empty publications must not traverse retained indexes. The gap report
+  // instruments Collection state and its receiving index manager together.
+  work: { ratio: 1 },
   id: `optimistic-history.core`,
   law: {
     statement: `Optimistic and sync histories expose the rows, publications, request outcomes, receipts, and tracked transactions that the optimistic-history model owes at every step.`,
-    authority: `packages/db/tests/optimistic-history-oracle.ts header (the optimistic and sync history contract); the public transaction contract for commit admission and terminal outcomes`,
-    limits: `The core grammar and production path only: no partial-update production path, schema default, pending manual edit, external completion, rejected handler, reentrant drain, ordered source operations, acknowledged handler write, or wrapping sync.`,
+    authority: `packages/db/tests/optimistic-history-oracle.ts header (the optimistic and sync history contract); packages/db/src/query/live/ARCHITECTURE.md (whole validated snapshots, held confirmations and transaction order); the public transaction contract for commit admission and terminal outcomes`,
+    limits: `The core grammar and production path only: same-key foreign Collection writes, forward settlement of equal-order client-scope requests on one unscoped key, same-scope and disjoint-key controls, rollback from a disjoint replacement's raw truncate callback, and temporary manual edit/rollback inside a source publication callback are generated. No tie preference for reverse settlement of equal-order same-key requests, partial-update production path, schema default, standalone pending manual edit, external completion, rejected handler, other reentrant drains, ordered source operations, acknowledged handler write, or wrapping sync.`,
   },
-  owns: [`src/transactions.ts`, `src/collection/state.ts`],
+  owns: [
+    `src/transactions.ts`,
+    `src/collection/state.ts`,
+    `src/collection/indexes.ts`,
+  ],
   histories: {
     arbitrary: optimisticHistory,
-    states: [],
-    measured: optimisticHistoryStates,
+    states: [
+      optimisticForeignHeldState,
+      optimisticTruncateRollbackState,
+      optimisticCallbackRollbackState,
+      optimisticQueuedRollbackIndexState,
+      optimisticEqualOrderHoldState,
+      optimisticOrderedHoldState,
+      optimisticDisjointScopeHoldState,
+    ],
+    constructed: [
+      ...optimisticForeignHeldConstructions,
+      ...optimisticTruncateRollbackConstructions,
+      ...optimisticCallbackRollbackConstructions,
+      ...optimisticQueuedRollbackIndexConstructions,
+      ...optimisticScopeAdoptionConstructions,
+    ].map(({ name, build }) => ({ name, enters: [name], build })),
+    measured: optimisticHistoryStates.filter(
+      (state) =>
+        state !== optimisticForeignHeldState &&
+        state !== optimisticTruncateRollbackState &&
+        state !== optimisticCallbackRollbackState &&
+        state !== optimisticQueuedRollbackIndexState,
+    ),
     runs: 100,
     fixedSeeds: [86103],
     fixed: cases.map(({ name, initial, steps }) => ({
@@ -251,5 +307,8 @@ oracleProperty({
   reached: optimisticHistoryReach,
   driver: optimisticHistoryDriver(),
   check: checkOptimisticHistory,
-  calibrations: optimisticHistoryCalibrations,
+  calibrations: [
+    ...optimisticHistoryCalibrations,
+    ...optimisticScopeAdoptionCalibrations,
+  ],
 })

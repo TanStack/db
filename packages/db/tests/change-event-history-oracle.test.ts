@@ -30,6 +30,17 @@ import {
   expectedRowsAfter,
   perKeyEventTrace,
 } from './change-event-history-model-oracle.js'
+import {
+  checkFilteredDeferred,
+  driveFilteredDeferred,
+  filteredDeferredArbitrary,
+  filteredDeferredCases,
+  filteredDeferredLaw,
+  filteredDeferredName,
+  modelFilteredDeferred,
+  reachedFilteredDeferred,
+} from './change-event-filtered-deferred-oracle.js'
+import type { FilteredDeferredHistory } from './change-event-filtered-deferred-oracle.js'
 import type {
   Key,
   Op,
@@ -72,6 +83,10 @@ import type { ChangeMessage, SyncConfig } from '../src/types'
  * sync history checks this by comparing one ordered trace per key, including
  * repeated changes and complete row values, while leaving cross-key
  * interleaving unconstrained.
+ * The filtered deferred grammar applies the same consumer-validity law to
+ * predicate departures and returns inside one callback. It checks complete
+ * causal row values and the real selected query, while leaving callback counts
+ * and callback-reentry raw before-images to their existing owners.
  *
  * About one generated history in four meets a second subscriber, registered
  * after the mirror, that throws while one operation publishes. A local-only
@@ -930,4 +945,89 @@ describe(`change-event history oracle`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+// The primary causal-message owner also judges predicate membership when two
+// same-key transitions share one deferred publication. The shared helper is
+// runner-independent so Chromium receives exactly the same comparison.
+oracleProperty({
+  id: 'collection-state.filtered-deferred-causal',
+  law: {
+    statement: filteredDeferredLaw,
+    authority:
+      'The change-message reconstruction and same-key causal-order laws in this owner header (#1901); each delivered insert is absent and update/delete present in the consumer.',
+    limits:
+      'Two eager source writes behind one publication deferral; all predicate memberships and final update/delete; one changed key and one untouched anchor; Node and Chromium, no callback reentry or framework mounts.',
+  },
+  owns: [
+    'src/collection/change-events.ts#createFilteredCallback',
+    'src/collection/subscription.ts#CollectionSubscription.emitEvents',
+    'src/collection/changes.ts#CollectionChangesManager.publishEvents',
+  ],
+  histories: {
+    arbitrary: filteredDeferredArbitrary,
+    fixedSeeds: [20261201],
+    runs: 12,
+    states: filteredDeferredCases.map(filteredDeferredName),
+    constructed: filteredDeferredCases.map((scenario) => ({
+      name: filteredDeferredName(scenario),
+      enters: [filteredDeferredName(scenario)],
+      build: (base: FilteredDeferredHistory) => ({ ...base, scenario }),
+    })),
+  },
+  model: modelFilteredDeferred,
+  driver: driveFilteredDeferred,
+  reached: reachedFilteredDeferred,
+  check: checkFilteredDeferred,
+  calibrations: [
+    {
+      name: 'rejects a second departure after the key left the consumer',
+      law: filteredDeferredLaw,
+      history: {
+        constructed: filteredDeferredName(
+          filteredDeferredCases.find(
+            (scenario) =>
+              !scenario.initial &&
+              scenario.middle &&
+              !scenario.final &&
+              !scenario.remove,
+          )!,
+        ),
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'filtered deferred'
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  batches: [
+                    ...(
+                      entry.value as {
+                        batches: Array<{
+                          phase: string
+                          changes: Array<unknown>
+                        }>
+                      }
+                    ).batches,
+                  ].map((batch) =>
+                    batch.phase === 'deferred'
+                      ? {
+                          ...batch,
+                          changes: [
+                            ...batch.changes,
+                            ...batch.changes.filter(
+                              (change) =>
+                                (change as { type: string }).type === 'delete',
+                            ),
+                          ],
+                        }
+                      : batch,
+                  ),
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

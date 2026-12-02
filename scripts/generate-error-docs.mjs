@@ -41,11 +41,14 @@ ${messages[name].map((message) => `\`\`\`text\n${message}\n\`\`\`\n`).join('\n')
 )
 
 const siteSections = Object.entries(sites).map(
-  ([code, { file, template, kind = 'error' }]) => `<a id="${kind}-${code}"></a>
+  ([
+    code,
+    { file, template, kind = 'error', retired },
+  ]) => `<a id="${kind}-${code}"></a>
 
 ## ${kind === 'warning' ? 'Warning' : 'Error'} ${code}: \`${file}\`
 
-Development builds show this message, with \`\${...}\` replaced by values:
+${retired ? 'Earlier releases used this message:' : 'Development builds show this message, with \`\${...}\` replaced by values:'}
 
 \`\`\`text
 ${template}
@@ -78,7 +81,7 @@ ${sections.join('\n')}
 
 These are plain \`Error\`, \`TypeError\`, \`RangeError\`, or
 \`AggregateError\` values, and \`console\` messages about runtime failures.
-Each heading names the source file under \`packages/db/src\` that writes it.
+Each heading names the source file under \`packages/db/src\` that wrote the message.
 
 ${siteSections.join('\n')}`
 

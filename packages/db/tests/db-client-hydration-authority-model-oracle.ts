@@ -1,8 +1,10 @@
 // The reference model and history grammar of the DbClient hydration
-// authority oracle, moved unchanged from
-// db-client-hydration-authority-oracle.test.ts so that the ordinary reference
-// tests in db-client-hydration-authority.test.ts can import them. The oracle's
-// opening comment states the law that `referenceRows` folds.
+// authority oracle. The ordinary reference tests and Chromium receiver also
+// import this module. The owning oracle's opening comment states the law that
+// `referenceRows` folds.
+
+import fc from 'fast-check'
+import type { Observation, Verdict } from './oracle-config.js'
 
 export type Row = { id: string; name: string; seeded?: string }
 export type Metadata = { source: string }
@@ -89,6 +91,207 @@ export const sameRow = (left: Row, right: Row): boolean =>
   left.id === right.id &&
   left.name === right.name &&
   left.seeded === right.seeded
+
+export const truncateHydrationLaw = `A hydration seed cannot supply a row or row metadata after a source truncate has been accepted, including from its raw truncate callback and when the replacement later fails.`
+
+const submissionCuts = [
+  `raw truncate`,
+  `change callback after acceptance`,
+  `after application`,
+  `raw truncate before index failure`,
+] as const
+const seedKeys = [target, newKey] as const
+type TruncateHydrationState = {
+  cut: (typeof submissionCuts)[number]
+  seedKey: (typeof seedKeys)[number]
+}
+export type TruncateHydrationHistory = TruncateHydrationState & {
+  value: number
+  replace: boolean
+  seedMetadata: boolean
+  rowUpdateMode: RowUpdateMode
+}
+
+export function truncateHydrationState({
+  cut,
+  seedKey,
+}: TruncateHydrationState): string {
+  return `${cut} for ${seedKey === target ? `an existing` : `an unseen`} key`
+}
+
+export const truncateHydrationArbitrary = fc.record({
+  cut: fc.constantFrom(...submissionCuts),
+  seedKey: fc.constantFrom(...seedKeys),
+  value: fc.integer({ min: -20, max: 20 }),
+  replace: fc.boolean(),
+  seedMetadata: fc.boolean(),
+  rowUpdateMode: fc.constantFrom(`partial` as const, `full` as const),
+})
+
+// Construct both an empty replacement and one that writes the seed's key.
+// In the latter, the row can stay correct while the seed leaks its metadata.
+export const truncateHydrationConstructed = submissionCuts.flatMap((cut) =>
+  seedKeys.flatMap((seedKey) =>
+    (cut === `raw truncate before index failure`
+      ? [{ replace: true, seedMetadata: true }]
+      : [
+          { replace: false, seedMetadata: true },
+          { replace: true, seedMetadata: true },
+          { replace: true, seedMetadata: false },
+        ]
+    ).map(({ replace, seedMetadata }) => {
+      const state = truncateHydrationState({ cut, seedKey })
+      return {
+        name: `${state} with ${replace ? `replacement rows` : `an empty replacement`} and ${seedMetadata ? `a metadata seed` : `a bare seed`}`,
+        enters: [state],
+        build: (history: TruncateHydrationHistory) => ({
+          ...history,
+          cut,
+          seedKey,
+          replace,
+          seedMetadata,
+        }),
+      }
+    }),
+  ),
+)
+
+export const truncateHydrationStates = submissionCuts.flatMap((cut) =>
+  seedKeys.map((seedKey) => truncateHydrationState({ cut, seedKey })),
+)
+
+export function truncateHydrationInputs(history: TruncateHydrationHistory) {
+  const fail = history.cut === `raw truncate before index failure`
+  const seed: SeedRow = {
+    value: { id: history.seedKey, name: `seed-${history.value}` },
+    ...(fail || history.seedMetadata
+      ? { metadata: { source: `seed-metadata-${history.value}` } }
+      : {}),
+  }
+  const replacement: Array<SeedRow> =
+    fail || history.replace
+      ? [
+          {
+            value: { id: history.seedKey, name: `replacement` },
+            metadata: { source: `adapter-metadata` },
+          },
+          { value: { id: peer, name: `replacement-peer` } },
+        ]
+      : []
+  return { fail, seed, replacement }
+}
+
+export function modelTruncateHydration(history: TruncateHydrationHistory) {
+  const { fail, seed, replacement } = truncateHydrationInputs(history)
+  const rows = referenceRows(
+    initialRows,
+    [
+      { kind: `adapter`, op: `truncate` },
+      ...replacement.map(({ value, metadata }) => ({
+        kind: `adapter` as const,
+        op: `insert` as const,
+        row: value,
+        metadata,
+      })),
+      { kind: `hydrate`, rows: [seed] },
+    ],
+    history.rowUpdateMode,
+  )
+  // The failure history judges D5's classification at arrival. Its final
+  // observation keeps only seed contributions, so it does not model the
+  // separate index rollback law or its effect on other objects.
+  return {
+    rows: truncateHydrationRows(history, rows),
+    baseDuringRawTruncate: fail || history.cut === `raw truncate` ? [] : null,
+    failedWithComparatorError: fail,
+    seedMetadataPresent: false,
+  }
+}
+
+function truncateHydrationRows(
+  history: TruncateHydrationHistory,
+  rows: ReadonlyArray<ObservedRow>,
+): ReadonlyArray<ObservedRow> {
+  const { fail, seed } = truncateHydrationInputs(history)
+  return fail
+    ? rows.filter(
+        ({ row, metadata }) =>
+          row.name === seed.value.name ||
+          metadata?.source === seed.metadata?.source,
+      )
+    : rows
+}
+
+function observation(trace: ReadonlyArray<Observation>, checkpoint: string) {
+  return trace.find((entry) => entry.checkpoint === checkpoint)?.value
+}
+
+export function reachedTruncateHydration(
+  history: TruncateHydrationHistory,
+  trace: ReadonlyArray<Observation>,
+): Array<string> {
+  const indexOf = (checkpoint: string) =>
+    trace.findIndex((entry) => entry.checkpoint === checkpoint)
+  const submitted = indexOf(`hydration seed submitted`)
+  if (trace[submitted]?.value !== truncateHydrationState(history)) return []
+  if (history.cut === `raw truncate before index failure`) {
+    const cleared = indexOf(`base seen in raw truncate`)
+    const metadata = indexOf(`seed metadata visible during submission`)
+    const compared = indexOf(`replacement comparator invoked`)
+    const failed = indexOf(`replacement failed with comparator error`)
+    if (
+      cleared < 0 ||
+      cleared >= submitted ||
+      submitted >= metadata ||
+      metadata >= compared ||
+      compared >= failed ||
+      trace[compared]?.value !== true
+    )
+      return []
+  }
+  return [truncateHydrationState(history)]
+}
+
+export function checkTruncateHydration(
+  history: TruncateHydrationHistory,
+  trace: ReadonlyArray<Observation>,
+  expected: ReturnType<typeof modelTruncateHydration>,
+): Verdict {
+  const state = truncateHydrationState(history)
+  if (!reachedTruncateHydration(history, trace).includes(state))
+    return {
+      kind: `violation`,
+      law: truncateHydrationLaw,
+      checkpoint: `hydration seed submitted`,
+      difference: `The history did not reach ${state}.`,
+    }
+  for (const [checkpoint, value] of [
+    [`base seen in raw truncate`, expected.baseDuringRawTruncate],
+    [`seed metadata visible during submission`, expected.seedMetadataPresent],
+    [
+      `replacement failed with comparator error`,
+      expected.failedWithComparatorError,
+    ],
+    [`seed metadata after replacement verdict`, expected.seedMetadataPresent],
+    [`dehydration after replacement verdict`, expected.rows],
+  ] as const) {
+    const recorded = observation(trace, checkpoint)
+    const actual =
+      checkpoint === `dehydration after replacement verdict` &&
+      Array.isArray(recorded)
+        ? truncateHydrationRows(history, recorded)
+        : recorded
+    if (JSON.stringify(actual) !== JSON.stringify(value))
+      return {
+        kind: `violation`,
+        law: truncateHydrationLaw,
+        checkpoint,
+        difference: `The source replacement and late hydration seed yielded a different observation.`,
+        values: { actual, expected: value },
+      }
+  }
+  return { kind: `pass` }
+}
 
 /**
  * Forward fold, key by key. A source write sets the written flag of each object

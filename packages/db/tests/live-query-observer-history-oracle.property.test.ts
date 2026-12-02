@@ -1,8 +1,28 @@
 import { fc } from '@fast-check/vitest'
-import { describe, expect, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, vi } from 'vitest'
 import { DbClient } from '../src/client.js'
 import { createCollection } from '../src/collection/index.js'
 import { createLiveQueryObserver } from '../src/live-query-observer.js'
+import {
+  checkCollectionReentry,
+  collectionReentryArbitrary,
+  collectionReentryLaw,
+  collectionReentryName,
+  driveCollectionReentry,
+  modelCollectionReentry,
+  optimisticReentryCases,
+  reachedCollectionReentry,
+} from './live-query-observer-collection-reentry-oracle.js'
+import {
+  checkLayoutReentry,
+  driveLayoutReentry,
+  layoutReentryArbitrary,
+  layoutReentryCases,
+  layoutReentryLaw,
+  layoutReentryName,
+  modelLayoutReentry,
+  reachedLayoutReentry,
+} from './live-query-observer-layout-reentry-oracle.js'
 import { finishHistory } from './observer-history-cleanup.js'
 import { withOracleCleanup } from './utils.js'
 import { differs, oracleProperty, pass } from './oracle-property.js'
@@ -13,6 +33,8 @@ import {
   recordedAssertionJudgment,
   rejectAt,
 } from './oracle-assertion-adapter.js'
+import type { LayoutReentryHistory } from './live-query-observer-layout-reentry-oracle.js'
+import type { CollectionReentryHistory } from './live-query-observer-collection-reentry-oracle.js'
 import type { Verdict } from './oracle-property.js'
 import type { ChangeMessage } from '../src/types.js'
 
@@ -1548,4 +1570,159 @@ describe(`LiveQueryObserver generated histories`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+// Collection reentry can happen before this observer sees an outer batch.
+// Its independent authored-row judgment preserves unrelated outer keys.
+describe('Collection reentry with a fixed clock', () => {
+  // These eager histories advance through explicit actions and microtasks.
+  // Startup reads the GC grace clock even with gcTime Infinity; freeze both
+  // clocks before tests begin so site-count work cannot follow real time.
+  beforeAll(() => {
+    vi.useFakeTimers({ now: 0, toFake: ['Date', 'performance'] })
+  })
+  afterAll(() => vi.useRealTimers())
+
+  oracleProperty({
+    work: { ratio: 1 },
+    id: 'live-query-observer.collection-optimistic-reentry',
+    law: {
+      statement: collectionReentryLaw,
+      authority:
+        'ARCHITECTURE.md Coherent publication and law 16 reload-keeps-rows; live-query-observer granular consumers and subscribed predicates converge from deltas alone; this owner FIFO publication/convergence contract.',
+      limits:
+        'Controlled eager source, live-query root and facade, one to four outer keys, an untouched anchor and one nested pending optimistic edit with rollback; all eight authored predicate membership triples and ready-only source reload inside/outside callback delivery. No provider or hydration claim.',
+    },
+    owns: [
+      'src/collection/changes.ts#CollectionChangesManager.publishEvents',
+      'src/collection/subscription.ts#CollectionSubscription.emitEvents',
+      'src/collection/change-events.ts#createFilteredCallback',
+      'src/live-query-observer.ts',
+    ],
+    histories: {
+      arbitrary: collectionReentryArbitrary(optimisticReentryCases),
+      fixedSeeds: [20261130],
+      runs: 12,
+      states: optimisticReentryCases.map(collectionReentryName),
+      constructed: optimisticReentryCases.map((scenario) => ({
+        name: collectionReentryName(scenario),
+        enters: [collectionReentryName(scenario)],
+        build: (base: CollectionReentryHistory) => ({ ...base, scenario }),
+      })),
+    },
+    model: modelCollectionReentry,
+    driver: driveCollectionReentry,
+    reached: reachedCollectionReentry,
+    check: checkCollectionReentry,
+    calibrations: [
+      {
+        name: 'rejects a stale filtered query beside a correct unfiltered result',
+        law: collectionReentryLaw,
+        history: {
+          constructed: collectionReentryName(
+            optimisticReentryCases.find(
+              ({ membership }) => membership?.join('') === 'falsetruetrue',
+            )!,
+          ),
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === 'after reentry'
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as object), filteredQuery: [] },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: 'rejects a stale downstream query despite a correct keyed consumer',
+        law: collectionReentryLaw,
+        history: {
+          constructed: collectionReentryName(optimisticReentryCases[0]!),
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === 'after reentry'
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as object), downstream: [] },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: 'rejects a lost outer peer after nested reentry',
+        law: collectionReentryLaw,
+        history: {
+          constructed: collectionReentryName(optimisticReentryCases[0]!),
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === 'after reentry'
+              ? { ...entry, value: { ...(entry.value as object), rows: [] } }
+              : entry,
+          ),
+      },
+    ],
+  })
+})
+
+// Rank-only output needs an ordered recorder and both receiving channels.
+oracleProperty({
+  id: 'live-query-observer.collection-layout-reentry',
+  law: {
+    statement: layoutReentryLaw,
+    authority:
+      'ARCHITECTURE.md Coherent publication and root layout publication; Collection._subscribeLayoutChanges documented internal observer channel; LiveQueryObserver ordered snapshot, stable snapshot identity, and cleanup contracts.',
+    limits:
+      'Two to four projected rows on an eager live-query root or owned facade; rank-only move, both observer modes/directions and three cleanup callback cuts. No provider, hydration, or framework mount.',
+  },
+  owns: [
+    'src/collection/changes.ts#CollectionChangesManager.publishEvents',
+    'src/collection/changes.ts#CollectionChangesManager.cleanup',
+    'src/live-query-observer.ts',
+  ],
+  histories: {
+    arbitrary: layoutReentryArbitrary,
+    fixedSeeds: [20261201],
+    runs: 12,
+    states: layoutReentryCases.map(layoutReentryName),
+    constructed: layoutReentryCases.map((scenario) => ({
+      name: layoutReentryName(scenario),
+      enters: [layoutReentryName(scenario)],
+      build: (base: LayoutReentryHistory) => ({ ...base, scenario }),
+    })),
+  },
+  model: modelLayoutReentry,
+  driver: driveLayoutReentry,
+  reached: reachedLayoutReentry,
+  check: checkLayoutReentry,
+  calibrations: [
+    {
+      name: 'rejects a missing layout channel despite correct observer snapshots',
+      law: layoutReentryLaw,
+      history: { constructed: layoutReentryName(layoutReentryCases[0]!) },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'layout reentry'
+            ? { ...entry, value: { ...(entry.value as object), channels: [] } }
+            : entry,
+        ),
+    },
+    {
+      name: 'rejects a layout construction that never moved a source rank',
+      law: layoutReentryLaw,
+      history: { constructed: layoutReentryName(layoutReentryCases[0]!) },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'layout reentry'
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), movedInSource: false },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

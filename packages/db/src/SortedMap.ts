@@ -1,4 +1,6 @@
 import { compareKeys } from '@tanstack/db-ivm'
+import { MapDraft } from './utils/map-draft.js'
+import type { MutableMap } from './utils/map-draft.js'
 
 /**
  * A Map implementation that keeps its entries sorted based on a comparator function
@@ -6,7 +8,7 @@ import { compareKeys } from '@tanstack/db-ivm'
  * @template TValue - The type of values in the map
  */
 export class SortedMap<TKey extends string | number, TValue> {
-  private map: Map<TKey, TValue>
+  private map: MutableMap<TKey, TValue>
   private sortedKeys: Array<TKey>
   private comparator: ((a: TValue, b: TValue) => number) | undefined
   // Keys set or deleted with deferOrder since the last restoreOrder. A dirty
@@ -23,6 +25,27 @@ export class SortedMap<TKey extends string | number, TValue> {
     this.map = new Map<TKey, TValue>()
     this.sortedKeys = []
     this.comparator = comparator
+  }
+
+  /** Copy the ordered storage without invoking the comparator. */
+  fork(): SortedMap<TKey, TValue> {
+    const draft = new SortedMap<TKey, TValue>(this.comparator)
+    draft.map = new MapDraft(this.map)
+    draft.sortedKeys = this.sortedKeys.slice()
+    draft.dirtyKeys = new Set(this.dirtyKeys)
+    return draft
+  }
+
+  /** Adopt rows and order that were already compared in private storage. */
+  installPrepared(draft: SortedMap<TKey, TValue>, replace: boolean): void {
+    ;(draft.map as MapDraft<TKey, TValue>).install()
+    if (replace) {
+      this.sortedKeys = draft.sortedKeys
+    } else {
+      this.sortedKeys.length = 0
+      for (const key of draft.sortedKeys) this.sortedKeys.push(key)
+    }
+    this.dirtyKeys.clear()
   }
 
   /**
@@ -207,6 +230,20 @@ export class SortedMap<TKey extends string | number, TValue> {
     this.map.clear()
     this.sortedKeys = []
     this.dirtyKeys.clear()
+  }
+
+  /** Exchange storage without comparing values or changing either handle. */
+  swapRows(
+    other = new SortedMap<TKey, TValue>(this.comparator),
+  ): SortedMap<TKey, TValue> {
+    const { map, sortedKeys, dirtyKeys } = this
+    this.map = other.map
+    this.sortedKeys = other.sortedKeys
+    this.dirtyKeys = other.dirtyKeys
+    other.map = map
+    other.sortedKeys = sortedKeys
+    other.dirtyKeys = dirtyKeys
+    return other
   }
 
   /**

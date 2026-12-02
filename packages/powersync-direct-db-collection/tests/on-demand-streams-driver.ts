@@ -18,6 +18,7 @@ import {
 } from '../../db-adapter-conformance/tests/on-demand-streams-oracle'
 import { OnDemandService } from './on-demand-service'
 import { createDirectInputLedger } from './direct-input-receiving'
+import { createOnDemandSettlementReceiving } from './on-demand-settlement-receiving'
 import type {
   OnDemandStreamsAdapter,
   OnDemandStreamsSource,
@@ -57,7 +58,17 @@ export function directOnDemandStreamsAdapter({
   return {
     open: async (h, id, controls) => {
       const service = new OnDemandService()
-      const input = createDirectInputLedger()
+      const settlement =
+        h.kind === `settlement` && h.timing === `before-application`
+          ? createOnDemandSettlementReceiving(
+              h,
+              wrap !== undefined,
+              h.coldReplay === true,
+            )
+          : undefined
+      const input = createDirectInputLedger({
+        receiveStorageResponse: settlement?.receiveStorageResponse,
+      })
       const client = new PowerSyncClient({
         endpoint: `http://localhost:8080`,
         getToken: () => `token`,
@@ -107,12 +118,14 @@ export function directOnDemandStreamsAdapter({
       const acquire = client.acquireStreams.bind(client)
       client.acquireStreams = (streams, options = {}) => {
         acquired++
+        const acquisition = settlement?.acquire()
         const actual = input.receiveStreamLease(
           acquire(streams, {
             ...options,
             onError: (error) => {
               errors++
               identities.add(error)
+              if (acquisition) settlement!.onError(acquisition, error)
               options.onError?.(error)
             },
           }),
@@ -125,6 +138,7 @@ export function directOnDemandStreamsAdapter({
         return {
           release: () => {
             streamLeases.delete(record)
+            if (acquisition) acquisition.released = true
             actual.release()
           },
           waitForSync: (signal) => {
@@ -132,6 +146,7 @@ export function directOnDemandStreamsAdapter({
             void wait.then(
               () => {
                 fulfilled++
+                if (acquisition) acquisition.synchronized = true
               },
               () => {},
             )
@@ -163,6 +178,7 @@ export function directOnDemandStreamsAdapter({
             mapperThrown = true
             throw mapperFailure
           }
+          settlement?.mapped(request)
           return relation[owner]
         },
       })
@@ -174,6 +190,7 @@ export function directOnDemandStreamsAdapter({
         failed: ReadonlyArray<string>,
         version: number,
       ) => {
+        settlement?.beginDelivery(version)
         await service.configure(failed, version)
         const before = errors
         const notifications = [...streamLeases].filter((lease) =>
@@ -218,13 +235,16 @@ export function directOnDemandStreamsAdapter({
         await Promise.resolve()
       }
       const upstream = options.sync
+      const sync = settlement
+        ? settlement.wrapSync(upstream.sync)
+        : upstream.sync
       const receivingOptions = {
         ...options,
         sync: {
           ...upstream,
           sync: (params: Parameters<typeof upstream.sync>[0]) => {
             ready = () => params.collection.status === `ready`
-            return upstream.sync({
+            return sync({
               ...params,
               commit: (signal) => input.receipt(params.commit(signal)),
             })
@@ -234,6 +254,7 @@ export function directOnDemandStreamsAdapter({
       const wrapped = await wrap?.(receivingOptions, h, id, input)
       return {
         options: wrapped?.options ?? receivingOptions,
+        settlement,
         deliver,
         receiveAppliedWork: () => receiveAppliedWork(),
         recover: async (rows) => {

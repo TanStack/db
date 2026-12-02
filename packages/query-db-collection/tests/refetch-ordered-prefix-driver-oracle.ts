@@ -11,13 +11,14 @@ import {
   getLoadSubsetDemandKey,
   isUndefined,
   not,
+  whenSyncAccepted,
 } from '@tanstack/db'
 import { QueryClient } from '@tanstack/query-core'
 import { rejectAt } from '../../db/tests/query/ordered-comparison-oracle.js'
 import { evaluateReferenceExpression } from '../../db/tests/reference-expression-oracle'
 import { queryCollectionOptions } from '../src/query'
 import { sameOrderedIds, settle } from './refetch-ordered-prefix-support'
-import type { LoadSubsetOptions, SyncConfig } from '@tanstack/db'
+import type { Collection, LoadSubsetOptions, SyncConfig } from '@tanstack/db'
 
 export type Item = { id: number; rank: number; label: string }
 export type Marker = { id: number; itemId: number }
@@ -157,13 +158,36 @@ export type Run = {
   holding: () => boolean
   // The source Collection's rows, which the coverage law checks.
   loadedRows: () => ReadonlyMap<number, Item>
+  exposedBaseHas: (id: number) => boolean
+  acceptedPendingApplications: () => number
   refetch: (opts?: { throwOnError?: boolean }) => Promise<unknown>
   cleanup: () => Promise<Array<unknown>>
 }
 
 let collectionSequence = 0
 
-export async function startRun(testCase: Case): Promise<Run> {
+// These public adapter observations bind a report to the source writes
+// that established its changed ordered answer.
+export type RefetchReportControls = {
+  observeSource?: (
+    source: Pick<Collection<Item>, 'base' | 'createIndex' | 'subscribeChanges'>,
+  ) => void
+  observeCommit?: (
+    deletedKeys: ReadonlyArray<number>,
+    applied: true | Promise<void>,
+  ) => void
+  routeReport?: (deliver: () => void, base: ReadonlyArray<number>) => void
+  invalidateSource?: () => void
+  holdSourceUpdate?: (id: number) => {
+    accepted: true | Promise<void>
+    applied: true | Promise<void>
+  }
+}
+
+export async function startRun(
+  testCase: Case,
+  reportControls?: RefetchReportControls,
+): Promise<Run> {
   const { scenario } = testCase
   const id = `refetch-ordered-prefix-${collectionSequence++}`
   // Letters alternate case, so locale and code-unit orders differ.
@@ -298,11 +322,57 @@ export async function startRun(testCase: Case): Promise<Run> {
     },
   })
   const acquisitions: Array<LoadSubsetOptions> = []
+  let acceptedPendingApplications = 0
+  let deletedKeys: Array<number> = []
   const sync = config.sync.sync
   config.sync = {
     ...config.sync,
     sync: (operations) => {
-      const handlers = sync(operations)
+      if (reportControls) {
+        reportControls.invalidateSource = () =>
+          operations.invalidateLoadedSubsets()
+        reportControls.holdSourceUpdate = (id) => {
+          const row = operations.collection.base.get(id)!
+          releaseHold = hold(`update`, id)
+          operations.begin()
+          operations.write({
+            type: `update`,
+            value: { ...row, label: `later held write` },
+          })
+          const applied = operations.commit()
+          return { applied, accepted: whenSyncAccepted(applied) }
+        }
+      }
+      const handlers = sync({
+        ...operations,
+        begin: (...args) => {
+          deletedKeys = []
+          operations.begin(...args)
+        },
+        write: (message) => {
+          if (reportControls?.observeCommit && message.type === `delete`) {
+            const key = `key` in message ? message.key : message.value.id
+            if (typeof key === `number`) deletedKeys.push(key)
+          }
+          operations.write(message)
+        },
+        commit: (...args) => {
+          const deletes = deletedKeys
+          const applied = operations.commit(...args)
+          if (applied !== true && whenSyncAccepted(applied) === true)
+            acceptedPendingApplications++
+          reportControls?.observeCommit?.(deletes, applied)
+          return applied
+        },
+        invalidateLoadedSubsets: () => {
+          if (reportControls?.routeReport) {
+            reportControls.routeReport(
+              () => operations.invalidateLoadedSubsets(),
+              Array.from(operations.collection.base.keys()) as Array<number>,
+            )
+          } else operations.invalidateLoadedSubsets()
+        },
+      })
       if (
         handlers === undefined ||
         typeof handlers === `function` ||
@@ -471,6 +541,7 @@ export async function startRun(testCase: Case): Promise<Run> {
 
   await window.preload()
   await settle()
+  reportControls?.observeSource?.(items)
   return {
     windowIds: () => window.toArray.map((row) => row.id),
     backend,
@@ -501,6 +572,8 @@ export async function startRun(testCase: Case): Promise<Run> {
     },
     holdUpdate: (rowId) => hold(`update`, rowId),
     holding: () => releaseHold !== undefined,
+    exposedBaseHas: (rowId) => items.base.has(rowId),
+    acceptedPendingApplications: () => acceptedPendingApplications,
     loadedRows: () =>
       new Map(
         items.toArray.map(({ id: rowId, rank, label }) => [
@@ -554,9 +627,9 @@ export type Observation = {
   // A refetch of a lagging provider while an optimistic write held sync rows
   // back.
   reachedLaggingRefetchDuringHold: boolean
-  // Such a refetch that also reported, so a loader may have judged the skip
-  // while the refetched rows were held back.
-  reachedReportDuringHold: boolean
+  // A changed ordered answer received while application was held produced
+  // a report by the time its optimistic transaction released.
+  reachedReportForHeldAnswer: boolean
   // A refetch that reported while the window was full: the loader then
   // judges whether its own first page still proves the window, and repairs
   // when a moved end leaves it unproven.
@@ -590,13 +663,18 @@ export function checkReports(
   }
 }
 
-export async function checkCase(testCase: Case): Promise<Observation> {
+export const heldExhaustionState = `unchanged refetch after a held deletion emptied the backend`
+
+export async function checkCase(
+  testCase: Case,
+  observeReach?: (state: string) => void,
+): Promise<Observation> {
   const run = await startRun(testCase)
   let reachedSameKeyEarlierEndDuringHold = false
   let reachedDeleteHeldGapReportAndRepair = false
   let reachedLaggingRefetchAfterContinuation = false
   let reachedLaggingRefetchDuringHold = false
-  let reachedReportDuringHold = false
+  let reachedReportForHeldAnswer = false
   let reachedReportOverFullWindow = false
   let primary: unknown
   const check = (checkpoint: string) => {
@@ -646,6 +724,22 @@ export async function checkCase(testCase: Case): Promise<Observation> {
   try {
     check(`after preload`)
     let providerCurrent = true
+    // The backend deletes its penultimate row, then Query invalidation
+    // leaves the last row in the exposed base. A later answer removes it
+    // while an optimistic delete keeps application held.
+    let revalidatedLastRow: number | undefined
+    let emptyAnswerAcceptedDuringHold = false
+    let emptyAnswerAppliedAfterRelease = false
+    // These controlled provider answers justify the report's relevance,
+    // not its application timing. Release may apply answers received
+    // earlier in the hold. This broad check keeps their raw changes until
+    // their report or release. A raw change is a relevance observation.
+    // This group does not attribute individual reports to receipts, rejected
+    // answers, or repair acquisitions. The focused timing law observes the
+    // actual receipt and exposed base for its one controlled reanswer.
+    let heldReportReasons = 0
+    let heldDeleteGap = false
+    let heldRefetch = false
     const history: Array<Command> = [...testCase.history, { type: `refetch` }]
     for (const [step, command] of history.entries()) {
       if (
@@ -662,31 +756,65 @@ export async function checkCase(testCase: Case): Promise<Observation> {
       const reportsBefore = run.reports()
       const reanswersBefore = run.changedReanswers()
       const sameKeyEndsBefore = run.sameKeyEarlierEnds()
+      const acceptedPendingApplicationsBefore =
+        run.acceptedPendingApplications()
       const gapsBefore = run.deleteHeldGaps()
       await run.apply(command)
-      if (
-        run.deleteHeldGaps() > gapsBefore &&
-        run.reports() > reportsBefore &&
-        run
-          .reportRequestOffsets()
-          .slice(reportsBefore)
-          .some((from) =>
-            run.acquisitions
-              .slice(from)
-              .some((request) => request.refetch === true),
-          )
-      ) {
-        reachedDeleteHeldGapReportAndRepair = true
+      if (observeReach) {
+        if (
+          command.type === `invalidate` &&
+          run.backend.size === 1 &&
+          !run.holding()
+        ) {
+          const lastId = run.backend.keys().next().value!
+          revalidatedLastRow = run.exposedBaseHas(lastId) ? lastId : undefined
+        }
+        if (
+          command.type === `refetch` &&
+          revalidatedLastRow !== undefined &&
+          run.backend.size === 0 &&
+          run.holding() &&
+          run.exposedBaseHas(revalidatedLastRow) &&
+          !run.loadedRows().has(revalidatedLastRow) &&
+          run.changedReanswers() > reanswersBefore &&
+          run.acceptedPendingApplications() > acceptedPendingApplicationsBefore
+        ) {
+          emptyAnswerAcceptedDuringHold = true
+        }
+        if (
+          command.type === `release` &&
+          emptyAnswerAcceptedDuringHold &&
+          revalidatedLastRow !== undefined &&
+          !run.holding() &&
+          !run.exposedBaseHas(revalidatedLastRow)
+        ) {
+          emptyAnswerAppliedAfterRelease = true
+        }
       }
-      if (run.holding() && run.sameKeyEarlierEnds() > sameKeyEndsBefore) {
+      const reports = run.reports() - reportsBefore
+      const changed = run.changedReanswers() - reanswersBefore
+      const deleteGap = run.deleteHeldGaps() > gapsBefore
+      const released = command.type === `release`
+      const held = run.holding()
+      const refetchedUnderHold =
+        command.type === `refetch` && held && changed > 0
+      if (held && run.sameKeyEarlierEnds() > sameKeyEndsBefore)
         reachedSameKeyEarlierEndDuringHold = true
-      }
-      if (
-        command.type === `refetch` &&
-        run.holding() &&
-        run.reports() > reportsBefore
-      ) {
-        reachedReportDuringHold = true
+      if (reports > 0) {
+        if (refetchedUnderHold || (released && heldRefetch))
+          reachedReportForHeldAnswer = true
+        if (
+          (deleteGap || (released && heldDeleteGap)) &&
+          run
+            .reportRequestOffsets()
+            .slice(reportsBefore)
+            .some((from) =>
+              run.acquisitions
+                .slice(from)
+                .some((request) => request.refetch === true),
+            )
+        )
+          reachedDeleteHeldGapReportAndRepair = true
       }
       if (
         command.type === `refetch` &&
@@ -697,10 +825,19 @@ export async function checkCase(testCase: Case): Promise<Observation> {
       }
       checkReports(
         command,
-        run.reports() - reportsBefore,
-        run.changedReanswers() - reanswersBefore,
+        reports,
+        changed + (released ? heldReportReasons : 0),
         `step ${step}`,
       )
+      if (reports > 0 || released) {
+        heldReportReasons = 0
+        heldDeleteGap = false
+        heldRefetch = false
+      } else if (held) {
+        heldReportReasons += changed
+        heldDeleteGap ||= deleteGap
+        heldRefetch ||= refetchedUnderHold
+      }
       if (command.type === `refetch` || command.type === `invalidate`) {
         checkNoNewFullSource(requestsBefore, `${command.type} at step ${step}`)
       }
@@ -746,6 +883,14 @@ export async function checkCase(testCase: Case): Promise<Observation> {
       // The backend is unchanged, so the loader starts no repair and every
       // first-page request comes from the refetch itself.
       const firstPages = firstPageRequests(requestsBefore)
+      if (
+        emptyAnswerAppliedAfterRelease &&
+        run.backend.size === 0 &&
+        !run.holding() &&
+        firstPages > 0
+      ) {
+        observeReach?.(heldExhaustionState)
+      }
       if (firstPages > 1) {
         rejectAt(
           `refetch-ordered-prefix-oracle.test.ts:1144`,
@@ -811,7 +956,7 @@ export async function checkCase(testCase: Case): Promise<Observation> {
     reachedDeleteHeldGapReportAndRepair,
     reachedLaggingRefetchAfterContinuation,
     reachedLaggingRefetchDuringHold,
-    reachedReportDuringHold,
+    reachedReportForHeldAnswer,
     reachedReportOverFullWindow,
     reports: run.reports(),
   }

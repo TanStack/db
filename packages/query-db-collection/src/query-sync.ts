@@ -1382,13 +1382,14 @@ export function startQuerySync(
 
       // Readiness counts accepted rows; the application, which settles a
       // subset load, waits for them to be visible.
-      const finishApplication = () => {
-        // Record the page only once its rows are accepted. A failed
-        // application keeps the previous page, so a retry still reports.
-        if (currentQuery) {
-          if (advancedRuntime)
-            ext?.recordOrderedPage(currentQuery, hashedQueryKey, newItemsArray)
-        }
+      const recordAcceptance = () => {
+        if (advancedRuntime && currentQuery)
+          ext?.recordOrderedPage(
+            currentQuery,
+            hashedQueryKey,
+            newItemsArray,
+            applied,
+          )
         removedRows.forEach((key) => {
           if (collection._state.getAcceptedSyncedRow(key) === undefined)
             acceptedRowPositions.delete(key)
@@ -1433,8 +1434,8 @@ export function startQuerySync(
         }
       }
       const accepted = whenSyncAccepted(applied)
-      if (accepted === true) finishApplication()
-      else void accepted.then(finishApplication, () => undefined)
+      if (accepted === true) recordAcceptance()
+      else void accepted.then(recordAcceptance, () => undefined)
       if (applied !== true) {
         return applied.then(() => undefined, failApplication)
       }

@@ -64,11 +64,13 @@ function distinctiveLiteral(message, source, avoid = ``) {
 const entries = [
   ...Object.keys(codes).map((name) => [name, messages[name][0], classSource]),
   ...(await Promise.all(
-    Object.entries(sites).map(async ([code, { file, literals }]) => [
-      `error ${code} (${file})`,
-      literals.join('\n'),
-      await readSource(file),
-    ]),
+    Object.entries(sites)
+      .filter(([, site]) => !site.retired)
+      .map(async ([code, { file, literals }]) => [
+        `error ${code} (${file})`,
+        literals.join('\n'),
+        await readSource(file),
+      ]),
   )),
 ]
 // These errors share all of their text with text that every build keeps, so no

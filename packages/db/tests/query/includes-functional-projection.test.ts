@@ -281,8 +281,14 @@ describe(`functional projection output compatibility`, () => {
         failureAt === `flush`
           ? vi
               .spyOn(BucketFacadeAdapter.prototype, `flush`)
-              .mockImplementation(function (this: BucketFacadeAdapter) {
-                const publication = originalFlush.call(this)
+              .mockImplementation(function (
+                this: BucketFacadeAdapter,
+                atomic?: true,
+              ) {
+                const publication = Reflect.apply(originalFlush, this, [
+                  atomic,
+                ]) as ReturnType<typeof originalFlush> | undefined
+                if (!publication) return publication
                 return {
                   ...publication,
                   prepare: () => {
@@ -293,7 +299,7 @@ describe(`functional projection output compatibility`, () => {
                     }
                   },
                 }
-              })
+              } as typeof originalFlush)
           : undefined
       const query = createLiveQueryCollection((q) => {
         const projected = q

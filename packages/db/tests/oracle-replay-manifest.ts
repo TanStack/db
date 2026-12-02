@@ -2,6 +2,7 @@ import { registeredOracleProperties } from './oracle-config.js'
 import {
   convertedOwners,
   convertedProperties,
+  generatedProperties,
 } from './property-registry/index.js'
 
 /**
@@ -1229,12 +1230,17 @@ const ownerGroups: ReadonlyArray<
   [
     `query-db-collection/tests/ownership-lifecycle.oracle.test.ts`,
     `query-db.ownership`,
-    `reacquisition startup-retirement cold-startup-retirement published-owners direct-lifetime direct-order overlap`,
+    `reacquisition startup-retirement cold-startup-retirement published-owners direct-lifetime direct-order overlap full-source-lease full-source-application full-source-retention full-source-observer-fault`,
   ],
   [
     `query-db-collection/tests/ownership-settlement.oracle.test.ts`,
     `query-db.ownership`,
     `application-failure cold-refetch sync-start-refusal handler-failure empty-result reentrant-receipt invalid-result deferred-result deferred-cleanup recovered-result eager-recovery retained-invalid overlapping-deferral independent-result`,
+  ],
+  [
+    `query-db-collection/tests/ownership-settlement.oracle.test.ts`,
+    `query-db.ownership`,
+    `subset-applied-settlement`,
   ],
   [
     `query-db-collection/tests/ownership-bottom.oracle.test.ts`,
@@ -1326,7 +1332,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/change-event-history-oracle.test.ts`,
     `collection-state`,
-    `change-event-history eager-index-history`,
+    `change-event-history eager-index-history filtered-deferred-causal`,
   ],
   [
     `db/tests/collection-metadata-publication-oracle.property.test.ts`,
@@ -1371,7 +1377,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/live-query-observer-history-oracle.property.test.ts`,
     `live-query-observer`,
-    `granular-history wholesale-history partial-attach release-failure hydration-error-timing`,
+    `granular-history wholesale-history partial-attach release-failure hydration-error-timing collection-optimistic-reentry collection-layout-reentry`,
   ],
   [
     `db-sqlite-persistence-core/tests/sqlite-resume-snapshot-oracle.test.ts`,
@@ -1516,7 +1522,7 @@ const ownerGroups: ReadonlyArray<
   [
     `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
     `query-db`,
-    `refetch-ordered-prefix refetch-held-page-end refetch-held-report`,
+    `refetch-ordered-prefix refetch-held-page-end refetch-held-report refetch-ordered-report-application refetch-applied-report-held-source`,
   ],
   [
     `db/tests/query/ordered-source-loader-state-oracle.test.ts`,
@@ -1609,7 +1615,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/where-predicate-publication-oracle.property.test.ts`,
     `where-predicate`,
-    `publication`,
+    `publication cold-indexed-work`,
   ],
   [
     `db/tests/query/custom-index-order-selection-oracle.test.ts`,
@@ -1656,7 +1662,25 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/bucket-facade-rollback-oracle.property.test.ts`,
     `bucket-facade`,
-    `rollback-history`,
+    `rollback-history point-rollback-work publication-lifecycle standalone-crash-cuts`,
+  ],
+  [
+    `db/tests/query/bucket-facade-rollback-oracle.property.test.ts`,
+    `bucket-facade`,
+    `failed-active-intervals`,
+    `db/tests/query/bucket-facade-failed-interval-oracle.ts`,
+  ],
+  [
+    `db/tests/query/bucket-facade-rollback-oracle.property.test.ts`,
+    `bucket-facade`,
+    `atomic-index-registration blocked-preparation rejected-offer-unwind`,
+    `db/tests/query/bucket-facade-preparation-oracle.ts`,
+  ],
+  [
+    `db/tests/query/bucket-facade-rollback-oracle.property.test.ts`,
+    `bucket-facade`,
+    `private-offer-retirement`,
+    `db/tests/query/bucket-facade-offer-oracle.ts`,
   ],
   [
     `db/tests/query/aggregate-select-oracle.property.test.ts`,
@@ -1691,7 +1715,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/live-query-observer-hydration-oracle.property.test.ts`,
     `live-query-observer`,
-    `hydration-terminal`,
+    `hydration-terminal collection-cleanup-reentry`,
   ],
   [
     `db/tests/notification-laws-oracle.test.ts`,
@@ -1924,7 +1948,7 @@ const ownerGroups: ReadonlyArray<
     `sqlite-persistence`,
     `boolean-arity`,
   ],
-  [`db/tests/btree-map-oracle.test.ts`, `btree-map`, `history`],
+  [`db/tests/btree-map-oracle.test.ts`, `btree-map`, `history fork`],
   [
     `db/tests/indexed-db/persistence-oracle.test.ts`,
     `indexeddb`,
@@ -2246,8 +2270,27 @@ export type OracleReplayManifestEntry = {
 // can select one cell without running the rest of the matrix.
 const replayTestNames = new Map([
   [`load-subset.joint-replay`, `load-subset\\.joint-replay > random seed`],
+  [
+    `query-db.ownership.subset-applied-settlement`,
+    `query-db\\.ownership\\.subset-applied-settlement > random seed`,
+  ],
+  ...[
+    `full-source-lease`,
+    `full-source-application`,
+    `full-source-retention`,
+  ].map(
+    (name) =>
+      [
+        `query-db.ownership.${name}`,
+        `query-db\\.ownership\\.${name} > random seed`,
+      ] as const,
+  ),
   [`evaluators.like`, `evaluators\\.like > random seed`],
   [`evaluators.in`, `evaluators\\.in > random seed`],
+  ...generatedProperties.map(
+    (property) =>
+      [property, `${property.replaceAll(`.`, `\\.`)} > random seed`] as const,
+  ),
   ...[
     `aggregate.select-shapes`,
     `aggregate.select-required`,
@@ -2256,6 +2299,9 @@ const replayTestNames = new Map([
     `pooled-live-query.late-cleanup`,
     `pooled-live-query.cleanup-admission`,
     `pooled-live-query.publication`,
+    `live-query-observer.collection-optimistic-reentry`,
+    `live-query-observer.collection-layout-reentry`,
+    `live-query-observer.collection-cleanup-reentry`,
     `join-result-key.pairs`,
     `join-result-key.whole-source`,
     `load-subset.exact-completion`,
@@ -2263,6 +2309,7 @@ const replayTestNames = new Map([
     `load-subset.rejected-waiter`,
     `bucket-facade.rollback-history`,
     `where-predicate.publication`,
+    `where-predicate.cold-indexed-work`,
     `cold-join.reconciliation`,
     `cold-join.compound`,
     `ir-identity.canonical-expressions`,
@@ -2440,6 +2487,14 @@ const replayTestNames = new Map([
   [
     `query-db.refetch-held-report`,
     `query-db\\.refetch-held-report > random seed`,
+  ],
+  [
+    `query-db.refetch-ordered-report-application`,
+    `query-db\\.refetch-ordered-report-application > random seed`,
+  ],
+  [
+    `query-db.refetch-applied-report-held-source`,
+    `query-db\\.refetch-applied-report-held-source > random seed`,
   ],
   [`svelte.client-window`, `svelte\\.client-window > random seed`],
   [
@@ -2677,6 +2732,7 @@ const enumeratedProperties = new Set([
   `query-db.failing-queries`,
   `collection-lifecycle.gc-retention-boundaries.electric-postgres`,
   `query-db.ownership.reacquisition`,
+  `query-db.ownership.full-source-observer-fault`,
   `query-db.ownership.published-owners`,
   `query-db.ownership.direct-lifetime`,
   `query-db.ownership.direct-order`,

@@ -59,6 +59,8 @@ export class CollectionLifecycleManager<
   public hasBeenReady = false
   public hasReceivedFirstCommit = false
   private readyFailureSink: ((failure: { error: unknown }) => void) | undefined
+  private crashNotifications: Array<() => void> | undefined
+  private crashObserver: ((error: unknown) => void) | undefined
   public onFirstReadyCallbacks: Array<() => void> = []
   private idleCallbackId: number | null = null
   // After the first ready, the sync adapter's problem is health tree detail:
@@ -182,12 +184,34 @@ export class CollectionLifecycleManager<
     this.status = newStatus
     beforeEmit?.()
 
-    // Emit event
-    const isCurrent = () => this.statusRevision === revision
-    this.events.emitStatusChange(newStatus, previousStatus, isCurrent)
-    // The status is part of the health tree. status:change fires first, and
-    // the tree is already current when either event fires.
-    if (isCurrent()) this.events.emitHealthChange()
+    const notify = () => {
+      const isCurrent = () => this.statusRevision === revision
+      if (!isCurrent()) return
+      this.events.emitStatusChange(newStatus, previousStatus, isCurrent)
+      // The status is part of the health tree. status:change fires first, and
+      // the tree is already current when either event fires.
+      if (isCurrent()) this.events.emitHealthChange()
+    }
+    if (newStatus === `crashed` && this.crashNotifications)
+      this.crashNotifications.push(notify)
+    else notify()
+  }
+
+  /** Let a coherent group restore its other Collections before notification. */
+  public deferCrashNotifications(notifications: Array<() => void>): () => void {
+    const previous = this.crashNotifications
+    this.crashNotifications = notifications
+    return () => {
+      this.crashNotifications = previous
+    }
+  }
+
+  /** Retire internal work before public crash callbacks can start more. */
+  public onCrash(callback: (error: unknown) => void): () => void {
+    this.crashObserver = callback
+    return () => {
+      if (this.crashObserver === callback) this.crashObserver = undefined
+    }
   }
 
   /**
@@ -422,7 +446,7 @@ export class CollectionLifecycleManager<
     // the tree.
     this.endReload(error)
     this.statusError = problemOf([describeProblem(error)])
-    this.setStatus(`crashed`)
+    this.setStatus(`crashed`, false, () => this.crashObserver?.(error))
   }
 
   /** The Collection's own problems, as health tree detail. */

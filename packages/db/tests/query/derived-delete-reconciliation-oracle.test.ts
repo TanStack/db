@@ -3,6 +3,7 @@ import { describe, expect, vi } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { createDeferred } from '../../src/deferred.js'
 import { createLiveQueryCollection } from '../../src/query/index.js'
+import { whenSyncAccepted } from '../../src/sync-receipt.js'
 import { createTransaction } from '../../src/transactions.js'
 import { stripVirtualProps } from '../utils.js'
 import { oracleProperty, pass, violation } from '../oracle-config.js'
@@ -12,7 +13,7 @@ import {
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
 import type { Observation, Verdict } from '../oracle-config.js'
-import type { SyncConfig } from '../../src/types.js'
+import type { SyncAppliedReceipt, SyncConfig } from '../../src/types.js'
 
 // Law: while an optimistic delete hides a derived row, synced batches for the
 // source are queued in the derived collection and publish nothing until the
@@ -380,4 +381,174 @@ describe(`derived updates beneath optimistic deletes`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+// Reentrant source commits enter the queue before the outer publication
+// delivers its last callback. A snapshot clears the membership established
+// by the applied rows and every earlier accepted transaction. Complete the
+// ordinary suffix on that new membership before the queue drains.
+type ReentrantMembershipHistory = {
+  mode: `ordinary` | `snapshot`
+  prefixSize: number
+  value: number
+}
+
+const reentrantMembershipModes = [`ordinary`, `snapshot`] as const
+const reentrantMembershipLaw = `An accepted snapshot replaces accumulated queued membership before any later accepted writes update it.`
+
+function reentrantMembershipInput({
+  mode,
+  prefixSize,
+}: ReentrantMembershipHistory) {
+  const prefix = Array.from({ length: prefixSize }, (_, index) => 3 + index)
+  const snapshotKey = 3 + prefixSize
+  return {
+    prefix,
+    snapshotKey,
+    remove: mode === `snapshot` ? snapshotKey : prefix[0]!,
+    last: snapshotKey + 1,
+  }
+}
+
+function modelReentrantMembership(history: ReentrantMembershipHistory) {
+  const { prefix, remove, last } = reentrantMembershipInput(history)
+  const prior = [1, 2]
+  // An accepted replacement establishes exactly its own keys. The suffix
+  // deletes its one row. Ordinary transactions keep the untouched base.
+  const keys =
+    history.mode === `snapshot`
+      ? [last]
+      : [...prior, ...prefix.filter((key) => key !== remove), last]
+  const queued = history.mode === `snapshot` ? 3 : 2
+  return {
+    [`reentrant membership`]: {
+      base: prior,
+      queued,
+      keys,
+    },
+    [`after queued membership applies`]: { keys, settled: queued },
+  }
+}
+
+async function driveReentrantMembership(
+  history: ReentrantMembershipHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  let sync!: Parameters<SyncConfig<Row, number>[`sync`]>[0]
+  const collection = createCollection<Row, number>({
+    getKey: ({ id }) => id,
+    sync: {
+      sync(params) {
+        sync = params
+        params.begin()
+        for (const id of [1, 2])
+          params.write({ type: `insert`, value: { id, value: 0 } })
+        params.commit()
+        params.markReady()
+      },
+    },
+  })
+  const { prefix, snapshotKey, remove, last } =
+    reentrantMembershipInput(history)
+  const baseKeys = () => [...collection.base.keys()].sort((a, b) => a - b)
+  const receipts: Array<SyncAppliedReceipt> = []
+  let unsubscribe: (() => void) | undefined
+  try {
+    await collection.preload()
+    const insert = (id: number) =>
+      sync.write({ type: `insert`, value: { id, value: history.value } })
+    let armed = true
+    const subscriber = collection.subscribeChanges(
+      () => {
+        if (!armed) return
+        armed = false
+        sync.begin()
+        for (const id of prefix) insert(id)
+        receipts.push(sync.commit())
+        if (history.mode === `snapshot`) {
+          sync.begin({ snapshot: true })
+          insert(snapshotKey)
+          receipts.push(sync.commit())
+        }
+        sync.begin()
+        sync.write({ type: `delete`, key: remove })
+        insert(last)
+        receipts.push(sync.commit())
+        const hasKey = collection._state.createSyncedKeyLookup()
+        observe(`reentrant membership`, {
+          base: baseKeys(),
+          queued: receipts.length,
+          keys: Array.from(
+            { length: last + 1 },
+            (_, index) => index + 1,
+          ).filter(hasKey),
+        })
+      },
+      { includeInitialState: false },
+    )
+    unsubscribe = () => subscriber.unsubscribe()
+    sync.begin()
+    sync.write({ type: `update`, value: { id: 1, value: history.value } })
+    await sync.commit()
+    await Promise.all(receipts.map(whenSyncAccepted))
+    await Promise.all(receipts)
+    observe(`after queued membership applies`, {
+      keys: baseKeys(),
+      settled: receipts.length,
+    })
+  } finally {
+    unsubscribe?.()
+    await collection.cleanup()
+  }
+}
+
+oracleProperty({
+  id: `derived-publication.reentrant-membership`,
+  law: {
+    statement: reentrantMembershipLaw,
+    authority: `ARCHITECTURE.md, Coherent publication, committed last-write and truncate semantics; glossary, accepted sync transaction and snapshot transaction.`,
+    limits: `One reentrant publication callback, an ordinary queued prefix of two to five inserts, a possible accepted snapshot, and an ordinary delete and insert after it. The lookup is observed at the real Collection state boundary before the drain resumes.`,
+  },
+  owns: [
+    `src/collection/state.ts#CollectionStateManager.createSyncedKeyLookup`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      mode: fc.constantFrom(...reentrantMembershipModes),
+      prefixSize: fc.integer({ min: 2, max: 5 }),
+      value: fc.integer({ min: 1, max: 12 }),
+    }),
+    fixedSeeds: [20261124],
+    runs: 12,
+    states: reentrantMembershipModes,
+    constructed: reentrantMembershipModes.map((mode) => ({
+      name: mode,
+      enters: [mode],
+      build: (base: ReentrantMembershipHistory) => ({ ...base, mode }),
+    })),
+  },
+  model: modelReentrantMembership,
+  driver: driveReentrantMembership,
+  reached: ({ mode }, trace) => {
+    const observed = trace.find(
+      ({ checkpoint }) => checkpoint === `reentrant membership`,
+    )?.value as { queued?: number } | undefined
+    return observed?.queued === (mode === `snapshot` ? 3 : 2) ? [mode] : []
+  },
+  check: (_history, trace, model) => {
+    for (const [checkpoint, expected] of Object.entries(model)) {
+      const actual = trace.find((item) => item.checkpoint === checkpoint)?.value
+      if (JSON.stringify(actual) !== JSON.stringify(expected))
+        return violation(
+          checkpoint,
+          `queued membership differs`,
+          reentrantMembershipLaw,
+          {
+            actual,
+            expected,
+          },
+        )
+    }
+    return pass
+  },
 })

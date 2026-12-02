@@ -1,6 +1,9 @@
 import { sameRowValue } from '../utils'
 import { SortedMap } from '../SortedMap'
 import { enrichRowWithVirtualProps } from '../virtual-props.js'
+import { withPublicationContext } from '../scheduler.js'
+import { reportUncaught } from '../utils/callbacks.js'
+import { areSameValueZeroEqual } from '../utils/comparison.js'
 import {
   DuplicateTransactionIdError,
   SyncQueueInvariantError,
@@ -20,11 +23,12 @@ import type {
   OperationType,
   OptimisticChangeMessage,
   PendingMutation,
+  SyncPublicationIdentity,
 } from '../types'
 import type { CollectionImpl } from './index.js'
 import type { CollectionLifecycleManager } from './lifecycle'
 import type { CollectionChangesManager } from './changes'
-import type { CollectionIndexesManager } from './indexes'
+import type { CollectionIndexesManager, PreparedIndexUpdates } from './indexes'
 import type { CollectionEventsManager } from './events'
 import type { Deferred } from '../deferred'
 
@@ -51,13 +55,124 @@ type PendingSyncedProjection<T extends object, TKey extends string | number> = {
 
 type PendingInsertDisposition = `insert` | `update` | `duplicate`
 
+export type SyncApplicationPublication = {
+  refresh: () => boolean
+  install: () => void
+  ready: () => void
+  publish: () => void
+  rollback: () => void
+}
+
+type SyncApplicationPreparation = ((
+  canApply?: () => boolean,
+) => SyncApplicationPublication | undefined) & {
+  isBlocked?: () => boolean
+  accept?: () => void
+  discard?: () => void
+}
+
+type PreparedSyncApplication<
+  TKey extends string | number,
+  TOutput extends object,
+> = {
+  isCurrent: () => boolean
+  installIndexes: (events: Array<ChangeMessage<TOutput, TKey>>) => void
+  usesLegacyIndexes: () => boolean
+  orderedRows?: SortedMap<TKey, TOutput>
+}
+
+type SyncBatchKeys<TKey, TOutput extends object> = {
+  keys: Set<TKey>
+  firstSyncOperations: Map<TKey, OptimisticChangeMessage<TOutput>>
+  reinsertsKey: boolean
+}
+
+function sameIndexRow(
+  previous: object | undefined,
+  next: object | undefined,
+): boolean {
+  if (previous === next) return true
+  if (!previous || !next) return false
+  const keys = Reflect.ownKeys(previous)
+  if (keys.length !== Reflect.ownKeys(next).length) return false
+  return keys.every(
+    (key) =>
+      Object.hasOwn(next, key) &&
+      Object.is(Reflect.get(previous, key), Reflect.get(next, key)),
+  )
+}
+export type StageSyncApplication = (
+  deferred: boolean,
+  resume: () => void,
+  canApply: () => boolean,
+) => SyncApplicationPreparation
+
+/** Keep the prior entries of an indexed batch until index installation succeeds. */
+function rememberMap<TKey, TValue>(
+  map: Iterable<[TKey, TValue]> & {
+    has: (key: TKey) => boolean
+    get: (key: TKey) => TValue | undefined
+    set: (key: TKey, value: TValue) => unknown
+    delete: (key: TKey) => unknown
+    clear: () => void
+  },
+  keys?: ReadonlySet<TKey>,
+): () => void {
+  if (!keys) {
+    const prior = [...map]
+    return () => {
+      map.clear()
+      for (const [key, value] of prior) map.set(key, value)
+    }
+  }
+  const prior = new Map<TKey, TValue>()
+  for (const key of keys) if (map.has(key)) prior.set(key, map.get(key)!)
+  return () => {
+    for (const key of keys) {
+      if (prior.has(key)) map.set(key, prior.get(key)!)
+      else map.delete(key)
+    }
+  }
+}
+
+function rememberSet<TKey>(
+  set: Set<TKey>,
+  keys?: ReadonlySet<TKey>,
+): () => void {
+  const prior = new Set(keys ? [...keys].filter((key) => set.has(key)) : set)
+  return () => {
+    if (keys) for (const key of keys) set.delete(key)
+    else set.clear()
+    for (const key of prior) set.add(key)
+  }
+}
+
+function rollbackSyncPublications(
+  publications?: Array<SyncApplicationPublication>,
+): void {
+  if (!publications) return
+  for (let index = publications.length - 1; index >= 0; index--) {
+    try {
+      publications[index]!.rollback()
+    } catch {
+      // The earlier fault owns the root and receipt cause. Continue undoing
+      // other prepared publications even if a collaborator cannot restore.
+    }
+  }
+}
+
 interface PendingSyncedTransaction<
   T extends object = Record<string, unknown>,
   TKey extends string | number = string | number,
 > {
   committed: boolean
   applicationStarted: boolean
+  appliedSuccessfully: boolean
   layoutChanged: boolean
+  /** The offered publication can be taken only when this transaction commits. */
+  publication?: SyncPublicationIdentity
+  /** Install state that shares this batch's publication cut. */
+  prepareApplication?: SyncApplicationPreparation
   operations: Array<PendingSyncOperation<T, TKey>>
   // The transaction replaces every row: the adapter began it as a snapshot
   // or called truncate() in it.
@@ -248,10 +363,30 @@ export class CollectionStateManager<
   // the baseline for a sync commit that must publish that key's change.
   public preSyncVisibleState = new Map<TKey, TOutput | undefined>()
   public preSyncVirtualState = new Map<TKey, VirtualRowProps<TKey>>()
-  public recentlySyncedKeys = new Set<TKey>()
   public hasReceivedFirstCommit = false
   public isCommittingSyncTransactions = false
   private isDrainingSyncTransactions = false
+  private stagedRelatedTransaction?: PendingSyncedTransaction<TOutput, TKey>
+  private optimisticRevision = 0
+  private preparedSyncIndexes = new WeakMap<
+    object,
+    {
+      transactions: Array<PendingSyncedTransaction<TOutput, TKey>>
+      plan: PreparedSyncApplication<TKey, TOutput>
+      events?: Array<ChangeMessage<TOutput, TKey>>
+      indexes?: PreparedIndexUpdates<TKey>
+    }
+  >()
+  private syncApplicationWaiters?: Set<() => void>
+  private truncateReplayStarts?: Array<() => void>
+  private rowsBeforeRawTruncate?: SortedMap<TKey, TOutput>
+  private subsetAcquisitionRevisions?: WeakMap<AbortSignal, number>
+  private subsetAcquisitionRevision = 0
+  private truncateAnswers?: {
+    acquisitionRevision: number
+    receipts?: Array<Deferred<void>>
+    applyingTransactions?: Array<PendingSyncedTransaction<TOutput, TKey>>
+  }
   private syncRunGeneration = 0
   public isLocalOnly = false
   /**
@@ -501,8 +636,8 @@ export class CollectionStateManager<
   /**
    * Get all keys (virtual derived state)
    */
-  public *keys(): IterableIterator<TKey> {
-    const { syncedData, optimisticDeletes, optimisticUpserts } = this
+  public *keys(syncedData = this.syncedData): IterableIterator<TKey> {
+    const { optimisticDeletes, optimisticUpserts } = this
     // Yield keys from synced data, skipping any that are deleted.
     for (const key of syncedData.keys()) {
       if (!optimisticDeletes.has(key)) {
@@ -534,9 +669,11 @@ export class CollectionStateManager<
   /**
    * Get all entries (virtual derived state)
    */
-  public *entries(): IterableIterator<[TKey, TOutput]> {
-    for (const key of this.keys()) {
-      const value = this.get(key)
+  public *entries(usePublishedRows = false): IterableIterator<[TKey, TOutput]> {
+    const syncedData =
+      (usePublishedRows && this.rowsBeforeRawTruncate) || this.syncedData
+    for (const key of this.keys(syncedData)) {
+      const value = this.optimisticUpserts.get(key) ?? syncedData.get(key)
       if (value !== undefined) {
         yield [key, value]
       }
@@ -591,9 +728,7 @@ export class CollectionStateManager<
   /**
    * Recompute optimistic state from active transactions
    */
-  public recomputeOptimisticState(
-    triggeredByUserAction: boolean = false,
-  ): void {
+  public recomputeOptimisticState(triggeredByUserAction?: boolean): void {
     // Skip redundant recalculations when we're in the middle of committing sync transactions
     // While the sync pipeline is replaying a large batch we still want to honour
     // fresh optimistic mutations from the UI. Only skip recompute for the
@@ -602,6 +737,7 @@ export class CollectionStateManager<
     if (this.isCommittingSyncTransactions && !triggeredByUserAction) {
       return
     }
+    this.optimisticRevision++
 
     const previousState = new Map(this.optimisticUpserts)
     const previousDeletes = new Set(this.optimisticDeletes)
@@ -660,13 +796,41 @@ export class CollectionStateManager<
       events,
     )
 
-    // A user action publishes all its events. Otherwise the sync drain
-    // already published the recently synced keys.
-    const filteredEvents = triggeredByUserAction
-      ? events
-      : events.filter((event) => !this.recentlySyncedKeys.has(event.key))
-    if (filteredEvents.length > 0) this.indexes.updateIndexes(filteredEvents)
-    this.changes.emitEvents(filteredEvents, triggeredByUserAction)
+    // A queued source publication owns its captured keys until that batch
+    // applies. Reentrant rollback after publication has started must publish
+    // normally; an earlier source key is not a later suppression window.
+    const eventsToPublish =
+      !triggeredByUserAction && this.changes.shouldBatchEvents
+        ? events.filter((event) => !this.preSyncVisibleState.has(event.key))
+        : events
+
+    // Every published change advances a waiting source write's before-image,
+    // including rollback while an index comparator establishes a fresh hold.
+    for (const event of eventsToPublish) {
+      if (!this.preSyncVisibleState.has(event.key)) continue
+      this.preSyncVisibleState.set(event.key, this.get(event.key))
+      this.preSyncVirtualState.set(
+        event.key,
+        this.getVirtualPropsSnapshotForState(event.key),
+      )
+    }
+    const wasDrainingSync = this.isDrainingSyncTransactions
+    if (eventsToPublish.length > 0) {
+      // An index callback can accept more source work. Finish every ordinary
+      // index write before that work prepares or publishes its source batch.
+      this.isDrainingSyncTransactions = true
+      try {
+        this.indexes.updateIndexes(eventsToPublish)
+      } catch (error) {
+        this.lifecycle.crash(error)
+        throw error
+      } finally {
+        this.isDrainingSyncTransactions = wasDrainingSync
+      }
+    }
+    this.changes.emitEvents(eventsToPublish, triggeredByUserAction)
+    // Its finally also wakes related roots when this facade has no own queue.
+    if (!wasDrainingSync) this.commitPendingTransactions()
   }
 
   /**
@@ -690,7 +854,10 @@ export class CollectionStateManager<
    * every other hold and attribution; a deferred one can be dropped without
    * applying.
    */
-  private overlayHeldAndActive(isPendingSync?: (key: TKey) => boolean): void {
+  private overlayHeldAndActive(
+    isPendingSync?: (key: TKey) => boolean,
+    preparing = false,
+  ): void {
     if (isPendingSync) {
       for (const key of this.heldOptimisticRows.keys()) {
         if (!isPendingSync(key)) this.heldOptimisticRows.delete(key)
@@ -703,7 +870,7 @@ export class CollectionStateManager<
       if (row === undefined) this.optimisticDeletes.add(key)
       else this.optimisticUpserts.set(key, row)
     }
-    this.overlayActiveTransactions()
+    this.overlayActiveTransactions(preparing)
   }
 
   /**
@@ -714,12 +881,12 @@ export class CollectionStateManager<
    * recompute calls this after it records held rows, and a sync commit calls
    * it after it skips those recomputes.
    */
-  private overlayActiveTransactions(): void {
+  private overlayActiveTransactions(preparing: boolean): void {
     for (const [id, transaction] of this.transactions) {
       if (transaction.state === `completed` || transaction.state === `failed`) {
         // Defer key-array changes until the next ordered read, so pruning the
         // current entry cannot skip the next transaction in this iteration.
-        this.transactions.delete(id, true)
+        if (!preparing) this.transactions.delete(id, true)
         continue
       }
       // Settlement can outlive cleanup. Keep pruning settled transactions,
@@ -889,11 +1056,28 @@ export class CollectionStateManager<
     const position = open === -1 ? queue.length : open
     queue.splice(position, 0, transaction)
     if (position !== index) this.refreshPendingSyncedProjection()
+    transaction.prepareApplication?.accept?.()
     this.commitPendingTransactions()
+  }
+
+  /** Project the applying prefix before the queue during a raw truncate. */
+  getPendingSyncTransactions(): ReadonlyArray<
+    PendingSyncedTransaction<TOutput, TKey>
+  > {
+    const applying = this.truncateAnswers?.applyingTransactions
+    return applying
+      ? [...applying, ...this.pendingSyncedTransactions]
+      : this.pendingSyncedTransactions
+  }
+
+  /** Close the raw registration view when the adapter's sync callbacks retire. */
+  retireRawTruncateRegistration(): void {
+    this.rowsBeforeRawTruncate = undefined
   }
 
   /** A retired sync run's open transaction can never commit. */
   discardOpenSyncTransactions(): void {
+    this.rejectTruncateAnswers()
     const committed = this.pendingSyncedTransactions.filter(
       (transaction) => transaction.committed,
     )
@@ -922,6 +1106,11 @@ export class CollectionStateManager<
     return this.pendingSyncedTransactions.some(
       (transaction) => transaction.committed,
     )
+  }
+
+  /** An ordinary commit joins the pending batch instead of applying now. */
+  willDeferSyncApplication(): boolean {
+    return this.isDrainingSyncTransactions || this.hasPersistingTransaction()
   }
 
   /**
@@ -1052,7 +1241,7 @@ export class CollectionStateManager<
     // The source keys that an accepted transaction writes.
     const acceptedSourceKeys = new Set<TKey>()
 
-    for (const transaction of this.pendingSyncedTransactions) {
+    for (const transaction of this.getPendingSyncTransactions()) {
       if (transaction.invalidationError !== undefined) continue
       // Only an open transaction can become invalid and need this rollback.
       const before = transaction.committed
@@ -1120,12 +1309,69 @@ export class CollectionStateManager<
     this.rebuildPendingSyncedProjection()
   }
 
-  /**
-   * Attempts to commit pending synced transactions if there are no active transactions
-   * This method processes operations from pending transactions and applies them to the synced data
-   */
+  /** Watch a Collection that currently holds a related application. */
+  onSyncApplicationReady(notify: () => void): () => void {
+    const waiters = (this.syncApplicationWaiters ??= new Set())
+    waiters.add(notify)
+    return () => waiters.delete(notify)
+  }
+
+  private notifySyncApplicationReady(): void {
+    const waiters = this.syncApplicationWaiters
+    if (!waiters?.size || this.willDeferSyncApplication()) return
+    this.syncApplicationWaiters = undefined
+    for (const notify of waiters) notify()
+  }
+
+  /** Register replay during the truncate event for delivery after index installation. */
+  public afterTruncateApplies(start: () => void): void {
+    this.truncateReplayStarts!.push(start)
+  }
+
+  /** Record the signal before the adapter can submit an answer reentrantly. */
+  public recordSubsetAcquisition(signal: AbortSignal): void {
+    const revisions = (this.subsetAcquisitionRevisions ??= new WeakMap())
+    revisions.set(signal, ++this.subsetAcquisitionRevision)
+  }
+
+  /** At the raw truncate, an older acquisition's answer awaits the verdict. */
+  public holdTruncateAnswer(
+    signal: AbortSignal,
+    transaction: PendingSyncedTransaction<TOutput, TKey>,
+  ): boolean {
+    const truncate = this.truncateAnswers
+    if (!truncate) return false
+    const revision = this.subsetAcquisitionRevisions?.get(signal)
+    if (revision === undefined || revision > truncate.acquisitionRevision)
+      return false
+
+    this.removeOpenSyncTransaction(transaction)
+    ;(truncate.receipts ??= []).push(transaction.applied)
+    this.refreshPendingSyncedProjection()
+    return true
+  }
+
+  private rejectTruncateAnswers(failure?: { error: unknown }): void {
+    const truncate = this.truncateAnswers
+    this.truncateAnswers = undefined
+    if (!truncate?.receipts) return
+    const reason = failure ? failure.error : new SyncTransactionAbortedError()
+    for (const receipt of truncate.receipts) receipt.reject(reason)
+  }
+
+  resumeSyncApplication = (): void => {
+    try {
+      this.commitPendingTransactions()
+    } catch (error) {
+      // A failed preparation already rejected the application and crashed
+      // its root. Only a post-publication callback needs uncaught delivery.
+      if (this.lifecycle.status !== `crashed`) reportUncaught(error)
+    }
+  }
+
+  /** Apply accepted sync transactions in commit order when their queues allow it. */
   commitPendingTransactions = () => {
-    if (this.isDrainingSyncTransactions) return
+    if (this.isDrainingSyncTransactions || this.stagedRelatedTransaction) return
     this.isDrainingSyncTransactions = true
     let failed = false
     let firstError: unknown
@@ -1140,6 +1386,7 @@ export class CollectionStateManager<
       } while (result.processed)
     } finally {
       this.isDrainingSyncTransactions = false
+      this.notifySyncApplicationReady()
     }
     if (failed) throw firstError
   }
@@ -1151,137 +1398,364 @@ export class CollectionStateManager<
     return false
   }
 
-  private commitNextPendingTransactionBatch(): {
-    processed: boolean
-    failure?: { error: unknown }
-  } {
-    const syncRunGeneration = this.syncRunGeneration
-    const hasPersistingTransaction = this.hasPersistingTransaction()
+  /** An index failure cannot turn an unapplied batch into the public base. */
+  private rememberIndexedSyncBatch(
+    changedKeys: ReadonlySet<TKey>,
+    transactions: Array<PendingSyncedTransaction<TOutput, TKey>>,
+    truncate: boolean,
+  ): () => void {
+    const keys = truncate ? undefined : changedKeys
+    let metadataKeys: Set<string> | undefined
+    for (const transaction of transactions)
+      for (const key of transaction.collectionMetadataWrites.keys())
+        (metadataKeys ??= new Set()).add(key)
+    const restore = [
+      rememberMap(this.syncedData, keys),
+      rememberMap(this.rowOrigins, keys),
+    ]
+    if (
+      this.syncedMetadata.size ||
+      transactions.some((transaction) => transaction.rowMetadataWrites.size)
+    )
+      restore.push(rememberMap(this.syncedMetadata, keys))
+    if (metadataKeys)
+      restore.push(rememberMap(this.syncedCollectionMetadata, metadataKeys))
+    if (this.hydrationSeedKeys.size)
+      restore.push(rememberSet(this.hydrationSeedKeys, keys))
+    if (this.hydratedKeys.size)
+      restore.push(rememberSet(this.hydratedKeys, keys))
+    if (this.bareHydratedMetadataKeys?.size)
+      restore.push(rememberSet(this.bareHydratedMetadataKeys, keys))
+    if (this.appliedAdapterKeys)
+      restore.push(rememberMap(this.appliedAdapterKeys, keys))
+    const appliedTruncate = this.hasAppliedAdapterTruncate
+    const keptByTruncate = this.adapterTruncateKeptKeys
+    return () => {
+      for (const table of restore) table()
+      this.hasAppliedAdapterTruncate = appliedTruncate
+      this.adapterTruncateKeptKeys = keptByTruncate
+      this.virtualPropsCache.clear()
+      this.preSyncVisibleState.clear()
+      this.preSyncVirtualState.clear()
+      this.refreshPendingSyncedProjection()
+      this.size = this.calculateSize()
+    }
+  }
 
-    // pending synced transactions could be either `committed` or still open.
-    // we only want to process `committed` transactions here
-    const committedSyncedTransactions: Array<
-      PendingSyncedTransaction<TOutput, TKey>
-    > = []
-    const uncommittedSyncedTransactions: Array<
-      PendingSyncedTransaction<TOutput, TKey>
-    > = []
-    let hasTruncateSync = false
-    let truncateMarksReady = false
-    let layoutChanged = false
-    for (const t of this.pendingSyncedTransactions) {
-      if (t.committed) {
-        committedSyncedTransactions.push(t)
-        layoutChanged ||= t.layoutChanged
-        if (t.truncate) {
-          hasTruncateSync = true
-          truncateMarksReady = t.truncateMarkReady !== false
-        }
+  private syncBatchKeys(
+    transactions: Array<PendingSyncedTransaction<TOutput, TKey>>,
+  ): SyncBatchKeys<TKey, TOutput> {
+    // First collect all keys that will be affected by sync operations
+    const keys = new Set<TKey>()
+    const firstSyncOperations = new Map<
+      TKey,
+      OptimisticChangeMessage<TOutput>
+    >()
+    let reinsertsKey = false
+    for (const transaction of transactions) {
+      for (const operation of transaction.operations) {
+        const key = operation.key as TKey
+        keys.add(key)
+        if (!firstSyncOperations.has(key))
+          firstSyncOperations.set(key, operation)
+        else if (operation.type === `insert`) reinsertsKey = true
+      }
+      for (const [key] of transaction.rowMetadataWrites) {
+        keys.add(key)
+      }
+    }
+    return { keys, firstSyncOperations, reinsertsKey }
+  }
+
+  private writeSyncedRow(
+    rows: SortedMap<TKey, TOutput>,
+    operation: PendingSyncOperation<TOutput, TKey>,
+    deferOrder: boolean,
+  ): void {
+    const key = operation.key as TKey
+    if (operation.type === `delete`) {
+      rows.delete(key, deferOrder)
+    } else {
+      rows.set(
+        key,
+        this.mergesOverRow(operation)
+          ? { ...rows.get(key), ...operation.value }
+          : operation.value,
+        deferOrder,
+      )
+    }
+  }
+
+  private prepareSyncIndexes(
+    transactions: Array<PendingSyncedTransaction<TOutput, TKey>>,
+    truncate: boolean,
+    batchKeys: SyncBatchKeys<TKey, TOutput>,
+    preparation = transactions[0] as object,
+    ordinary = false,
+  ): PreparedSyncApplication<TKey, TOutput> {
+    const cached = this.preparedSyncIndexes.get(preparation)
+    if (
+      cached?.transactions.length === transactions.length &&
+      cached.transactions.every(
+        (transaction, index) => transaction === transactions[index],
+      ) &&
+      cached.plan.isCurrent()
+    )
+      return cached.plan
+
+    const generation = this.syncRunGeneration
+    const revision = this.optimisticRevision
+    const stateRevision = this.changes.stateRevision
+    const indexes = this.indexes.indexes.size
+    const prepareOrder = this.config.compare !== undefined
+    let prepared: PreparedIndexUpdates<TKey> | undefined
+    let preview: Array<ChangeMessage<TOutput, TKey>> | undefined
+    let orderedRows: SortedMap<TKey, TOutput> | undefined
+    if (!indexes && prepareOrder) {
+      // The comparator needs the authoritative rows. Only indexes need the
+      // optimistic overlay and visible changes from the full row transition.
+      orderedRows = this.syncedData.fork()
+      for (const transaction of transactions) {
+        if (transaction.truncate) orderedRows.clear()
+        for (const operation of transaction.operations)
+          this.writeSyncedRow(orderedRows, operation, true)
+      }
+      orderedRows.restoreOrder()
+    } else if (indexes) {
+      const { keys } = batchKeys
+      const operation =
+        transactions.length === 1 && transactions[0]!.operations.length === 1
+          ? transactions[0]!.operations[0]
+          : undefined
+      const operationKey = operation?.key as TKey
+      if (
+        ordinary &&
+        !truncate &&
+        !prepareOrder &&
+        operation?.type === `insert` &&
+        keys.size === 1 &&
+        this.transactions.size === 0 &&
+        this.heldOptimisticRows.size === 0 &&
+        this.optimisticUpserts.size === 0 &&
+        this.optimisticDeletes.size === 0 &&
+        !this.syncedData.has(operationKey) &&
+        this.preSyncVisibleState.get(operationKey) === undefined
+      ) {
+        // The authored row is the only visible change when its key was absent.
+        preview = [
+          { type: `insert`, key: operationKey, value: operation.value },
+        ]
       } else {
-        uncommittedSyncedTransactions.push(t)
-      }
-    }
-
-    if (committedSyncedTransactions.length === 0) {
-      return { processed: false }
-    }
-
-    // A persisting transaction holds sync transactions until it settles. A
-    // truncate applies at once, with every committed transaction before it,
-    // so later application cannot overwrite newer state.
-    if (!hasPersistingTransaction || hasTruncateSync) {
-      const previousLayout = layoutChanged ? [...this.keys()] : undefined
-      this.pendingSyncedTransactions = uncommittedSyncedTransactions
-
-      // Application is now the point of no return. Event listeners run before
-      // the receipts resolve, so a signal aborted from one of those listeners
-      // must not cancel writes that are already becoming visible.
-      const deferOrder =
-        committedSyncedTransactions.reduce(
-          (count, transaction) => count + transaction.operations.length,
-          0,
-        ) >= 512
-      for (const transaction of committedSyncedTransactions) {
-        transaction.applicationStarted = true
-      }
-
-      // Set flag to prevent redundant optimistic state recalculations
-      this.isCommittingSyncTransactions = true
-
-      // First collect all keys that will be affected by sync operations
-      const changedKeys = new Set<TKey>()
-      const firstSyncOperations = new Map<
-        TKey,
-        OptimisticChangeMessage<TOutput>
-      >()
-      for (const transaction of committedSyncedTransactions) {
-        for (const operation of transaction.operations) {
-          const key = operation.key as TKey
-          changedKeys.add(key)
-          if (!firstSyncOperations.has(key))
-            firstSyncOperations.set(key, operation)
+        const copyRows = <T>(values: ReadonlyMap<TKey, T>): Map<TKey, T> => {
+          if (truncate) return new Map(values)
+          const selected = new Map<TKey, T>()
+          for (const key of keys)
+            if (values.has(key)) selected.set(key, values.get(key)!)
+          return selected
         }
-        for (const [key] of transaction.rowMetadataWrites) {
-          changedKeys.add(key)
-        }
-      }
-
-      const previousRowOrigins = this.snapshotRowOriginsForKeys(changedKeys)
-      const previousOptimisticUpserts = new Map(this.optimisticUpserts)
-      const previousOptimisticDeletes = new Set(this.optimisticDeletes)
-
-      // Use pre-captured state if available (from optimistic scenarios),
-      // otherwise capture current state (for pure sync scenarios)
-      let currentVisibleState = this.preSyncVisibleState
-      if (currentVisibleState.size === 0) {
-        // No pre-captured state, capture it now for pure sync operations
-        currentVisibleState = new Map<TKey, TOutput | undefined>()
-        for (const key of changedKeys) {
-          const currentValue = this.get(key)
-          if (currentValue !== undefined) {
-            currentVisibleState.set(key, currentValue)
+        const copyKeys = (values: ReadonlySet<TKey>): Set<TKey> =>
+          truncate
+            ? new Set(values)
+            : new Set([...keys].filter((key) => values.has(key)))
+        const syncedData =
+          truncate || prepareOrder
+            ? this.syncedData.fork()
+            : new SortedMap<TKey, TOutput>()
+        if (!truncate && !prepareOrder)
+          for (const key of keys) {
+            const row = this.syncedData.get(key)
+            if (row !== undefined) syncedData.set(key, row)
           }
+        // A replacement compares every prior row. Other batches compare only
+        // their written keys. The index preview writes only its row projection.
+        // Sync metadata and hydration authority belong to application.
+        const draft = Object.assign(Object.create(this), {
+          syncedData,
+          rowOrigins: copyRows(this.rowOrigins),
+          pendingLocalChanges: copyKeys(this.pendingLocalChanges),
+          pendingLocalOrigins: copyKeys(this.pendingLocalOrigins),
+          optimisticUpserts: copyRows(this.optimisticUpserts),
+          optimisticDeletes: copyKeys(this.optimisticDeletes),
+          heldOptimisticRows: copyRows(this.heldOptimisticRows),
+          preSyncVisibleState: new Map(this.preSyncVisibleState),
+          virtualPropsCache: new Map(),
+        }) as this
+        preview = draft.applySyncRows(
+          transactions,
+          truncate,
+          batchKeys,
+          `preview`,
+        )
+        if (prepareOrder) {
+          syncedData.restoreOrder()
+          orderedRows = syncedData
         }
       }
-
-      const events: Array<ChangeMessage<TOutput, TKey>> = []
-      let reappliedKeys: ReadonlySet<TKey> | undefined
-      if (hasTruncateSync) {
-        // All queued transactions publish as one batch. Its clear prefix must
-        // describe the prior visible rows, not intermediate queued writes.
-        // Freeze metadata before replacement writes change row attribution.
-        for (const [key, value] of this.entries()) {
-          events.push({
-            type: `delete`,
-            key,
-            value: this.enrichWithVirtualPropsSnapshot(
-              value,
-              this.getVirtualPropsSnapshotForState(key),
-            ),
+      const events = preview
+      if (events.length) {
+        // A hold can invalidate the row projection without changing what a
+        // particular index has to prepare. Its callback already ran.
+        const prior = cached?.events
+        const unchanged =
+          prior?.length === events.length &&
+          events.every((event, position) => {
+            const old = prior[position]!
+            return (
+              old.key === event.key &&
+              old.type === event.type &&
+              sameIndexRow(old.value, event.value) &&
+              sameIndexRow(old.previousValue, event.previousValue)
+            )
           })
-        }
+        prepared = this.indexes.prepareUpdates(
+          events,
+          unchanged ? cached?.indexes : undefined,
+          ordinary,
+        )
       }
-      for (const transaction of committedSyncedTransactions) {
-        // Handle truncate operations first
-        if (transaction.truncate) {
-          // TRUNCATE PHASE
-          // Clear the authoritative synced base. Subsequent server ops in this
-          //    same commit will rebuild the base atomically.
-          // Keep active local mutations for later source transactions on keys
-          // this truncate does not write. Completed attribution is one-use.
-          this.syncedData.clear()
+    }
+    const usesLegacyIndexes = () =>
+      ordinary &&
+      prepared !== undefined &&
+      prepared.plans.size !== this.indexes.indexes.size
+    const plan = {
+      isCurrent: () =>
+        generation === this.syncRunGeneration &&
+        revision === this.optimisticRevision &&
+        stateRevision === this.changes.stateRevision &&
+        (prepared?.isCurrent() ??
+          (preview !== undefined || this.indexes.indexes.size === 0)),
+      installIndexes: (events: Array<ChangeMessage<TOutput, TKey>>) => {
+        if (usesLegacyIndexes())
+          this.indexes.applySyncIndexes(events, prepared!.plans)
+        else prepared?.install()
+      },
+      usesLegacyIndexes,
+      orderedRows,
+    }
+    this.preparedSyncIndexes.set(preparation, {
+      transactions,
+      plan,
+      events: preview,
+      indexes: prepared,
+    })
+    return plan
+  }
+
+  /** Stage a facade's internal sync write without draining its queue. */
+  stageRelatedSyncApplication(commit: () => unknown, preparation: object) {
+    const transaction = this.pendingSyncedTransactions.at(-1)!
+    const generation = this.syncRunGeneration
+    this.stagedRelatedTransaction = transaction
+    commit()
+
+    let plan: PreparedSyncApplication<TKey, TOutput> | undefined
+    const transactions = [transaction]
+    const batchKeys = this.syncBatchKeys(transactions)
+    return {
+      refresh: () => {
+        if (
+          generation !== this.syncRunGeneration ||
+          this.willDeferSyncApplication()
+        )
+          return false
+        plan = this.prepareSyncIndexes(
+          transactions,
+          false,
+          batchKeys,
+          preparation,
+        )
+        return (
+          generation === this.syncRunGeneration &&
+          !this.willDeferSyncApplication()
+        )
+      },
+      isCurrent: () => plan?.isCurrent() === true,
+      install: () => {
+        this.preparedSyncIndexes.delete(preparation)
+        this.stagedRelatedTransaction = undefined
+        const { failure } = this.commitNextPendingTransactionBatch(
+          plan,
+          transactions,
+        )
+        if (failure) throw failure.error
+      },
+      discard: (error: unknown = new SyncTransactionAbortedError()) => {
+        if (this.stagedRelatedTransaction === transaction)
+          this.stagedRelatedTransaction = undefined
+        const index = this.pendingSyncedTransactions.indexOf(transaction)
+        if (index < 0) return
+        this.pendingSyncedTransactions.splice(index, 1)
+        this.refreshPendingSyncedProjection()
+        transaction.applied.reject(error)
+      },
+    }
+  }
+
+  private applySyncRows(
+    committedSyncedTransactions: Array<PendingSyncedTransaction<TOutput, TKey>>,
+    hasTruncateSync: boolean,
+    { keys: changedKeys, firstSyncOperations }: SyncBatchKeys<TKey, TOutput>,
+    mode: `preview` | `apply`,
+    orderedRows?: SortedMap<TKey, TOutput>,
+  ) {
+    const preparing = mode === `preview`
+    const deferOrder =
+      preparing ||
+      committedSyncedTransactions.reduce(
+        (count, transaction) => count + transaction.operations.length,
+        0,
+      ) >= 512
+    this.isCommittingSyncTransactions = true
+
+    const previousRowOrigins = this.snapshotRowOriginsForKeys(changedKeys)
+    const previousOptimisticUpserts = new Map(this.optimisticUpserts)
+    const previousOptimisticDeletes = new Set(this.optimisticDeletes)
+
+    // A reentrant commit can add a key after another key was captured.
+    // Preserve those captured rows and complete the batch's before-image.
+    const currentVisibleState = new Map(this.preSyncVisibleState)
+    for (const key of changedKeys)
+      if (!currentVisibleState.has(key))
+        currentVisibleState.set(key, this.get(key))
+
+    const events: Array<ChangeMessage<TOutput, TKey>> = []
+    let reappliedKeys: ReadonlySet<TKey> | undefined
+    if (hasTruncateSync) {
+      // All queued transactions publish as one batch. Its clear prefix must
+      // describe the prior visible rows, not intermediate queued writes.
+      // Freeze metadata before replacement writes change row attribution.
+      for (const [key, value] of this.entries()) {
+        events.push({
+          type: `delete`,
+          key,
+          value: this.enrichWithVirtualPropsSnapshot(
+            value,
+            this.getVirtualPropsSnapshotForState(key),
+          ),
+        })
+      }
+    }
+    for (const transaction of committedSyncedTransactions) {
+      // Handle truncate operations first
+      if (transaction.truncate) {
+        // TRUNCATE PHASE
+        // Clear the authoritative synced base. Subsequent server ops in this
+        //    same commit will rebuild the base atomically.
+        // Keep active local mutations for later source transactions on keys
+        // this truncate does not write. Completed attribution is one-use.
+        if (!orderedRows) this.syncedData.clear()
+        if (!preparing) {
           // A wrapping sync's storage read that keeps seed keys replaces
           // rows without truncating the source's authority over them or
           // their metadata. A schema reset on demand truncates all but its
           // kept seeds (decision 20).
-          const kept = transaction.sourceTruncate
-            ? transaction.preserveHydrationSeedKeys
-            : undefined
+          const kept = this.clearTruncatedMetadata(
+            this.syncedMetadata,
+            transaction,
+          )
           if (!transaction.preserveHydrationSeedKeys || kept) {
-            // A kept seed keeps the authority a source write fixed over
-            // one of its objects too.
             for (const keys of [
-              this.syncedMetadata,
               this.hydrationSeedKeys,
               this.hydratedKeys,
               this.bareHydratedMetadataKeys ?? new Set<TKey>(),
@@ -1294,218 +1768,528 @@ export class CollectionStateManager<
               this.adapterTruncateKeptKeys = new Set(kept)
             }
           }
-          this.virtualPropsCache.clear()
-          this.rowOrigins.clear()
-          this.pendingLocalOrigins.clear()
-
-          // Clear currentVisibleState for truncated keys to ensure subsequent operations
-          //    are compared against the post-truncate state (undefined) rather than pre-truncate state
-          //    This ensures that re-inserted keys are emitted as INSERT events, not UPDATE events
-          for (const key of changedKeys) {
-            currentVisibleState.delete(key)
-          }
-
-          // Emit truncate event so subscriptions reset their tracking state
-          // and replay their on-demand demand.
-          this._events.emit(`truncate`, {
-            type: `truncate`,
-            collection: this.collection,
-          })
         }
+        this.virtualPropsCache.clear()
+        this.rowOrigins.clear()
+        this.pendingLocalOrigins.clear()
 
-        // Attribution belongs to the whole atomic batch. A repeated write must
-        // not forget the local acknowledgement consumed by its first operation.
-        const localKeys = new Set<TKey>()
-        for (const operation of transaction.operations) {
-          const key = operation.key as TKey
-
-          // Attribute this source write from active or held same-key mutations.
-          const origin: VirtualOrigin =
-            this.isLocalOnly ||
-            this.pendingLocalChanges.has(key) ||
-            this.pendingLocalOrigins.has(key) ||
-            localKeys.has(key)
-              ? 'local'
-              : 'remote'
-          if (origin === `local`) localKeys.add(key)
-
-          // A sync source may reuse a live-reading row object, making an
-          // enriched snapshot cached for an earlier publication stale.
-          this.virtualPropsCache.delete(key)
-
-          if (operation.type === `delete`) {
-            this.syncedData.delete(key, deferOrder)
-            this.syncedMetadata.delete(key)
-            this.rowOrigins.delete(key)
-          } else {
-            this.syncedData.set(
-              key,
-              this.mergesOverRow(operation)
-                ? { ...this.syncedData.get(key), ...operation.value }
-                : operation.value,
-              deferOrder,
-            )
-            this.rowOrigins.set(key, origin)
-          }
-          // Sync has confirmed the key, so local tracking for it ends. A
-          // deferred transaction on the key still holds its settled row.
-          this.pendingLocalChanges.delete(key)
-          this.pendingLocalOrigins.delete(key)
-          if (!this.isDeferredSyncKey(key)) this.heldOptimisticRows.delete(key)
-          if (!transaction.preserveHydrationSeedKeys?.has(key)) {
-            this.hydrationSeedKeys.delete(key)
-            this.hydratedKeys.delete(key)
-            // A write that brings a deleted row back keeps the metadata the
-            // delete cleared.
-            if (operation.type === `delete`)
-              this.appliedAdapterKeys?.set(key, true)
-            else if (this.appliedAdapterKeys?.get(key))
-              this.appliedAdapterKeys.set(key, false)
-          }
+        // Clear currentVisibleState for truncated keys to ensure subsequent operations
+        //    are compared against the post-truncate state (undefined) rather than pre-truncate state
+        //    This ensures that re-inserted keys are emitted as INSERT events, not UPDATE events
+        for (const key of changedKeys) {
+          currentVisibleState.delete(key)
         }
+      }
 
-        for (const [key, metadataWrite] of transaction.rowMetadataWrites) {
-          if (!(
-            transaction.preserveHydrationMetadata?.get(key) ??
-            transaction.preserveHydrationSeedKeys?.has(key)
-          )) {
-            this.bareHydratedMetadataKeys?.delete(key)
-            if (!this.appliedAdapterKeys?.has(key))
-              this.appliedAdapterKeys?.set(key, false)
-          }
-          if (metadataWrite.type === `delete`) {
-            this.syncedMetadata.delete(key)
-            continue
-          }
-          this.syncedMetadata.set(key, metadataWrite.value)
+      // Attribution belongs to the whole atomic batch. A repeated write must
+      // not forget the local acknowledgement consumed by its first operation.
+      const localKeys = new Set<TKey>()
+      for (const operation of transaction.operations) {
+        const key = operation.key as TKey
+
+        // Attribute this source write from active or held same-key mutations.
+        const origin: VirtualOrigin =
+          this.isLocalOnly ||
+          this.pendingLocalChanges.has(key) ||
+          this.pendingLocalOrigins.has(key) ||
+          localKeys.has(key)
+            ? 'local'
+            : 'remote'
+        if (origin === `local`) localKeys.add(key)
+
+        // A sync source may reuse a live-reading row object, making an
+        // enriched snapshot cached for an earlier publication stale.
+        this.virtualPropsCache.delete(key)
+
+        if (!orderedRows)
+          this.writeSyncedRow(this.syncedData, operation, deferOrder)
+        if (operation.type === `delete`) {
+          if (!preparing) this.syncedMetadata.delete(key)
+          this.rowOrigins.delete(key)
+        } else {
+          this.rowOrigins.set(key, origin)
         }
+        // Sync has confirmed the key, so local tracking for it ends. A
+        // deferred transaction on the key still holds its settled row.
+        this.pendingLocalChanges.delete(key)
+        this.pendingLocalOrigins.delete(key)
+        if (!this.isDeferredSyncKey(key)) this.heldOptimisticRows.delete(key)
+        if (!preparing && !transaction.preserveHydrationSeedKeys?.has(key)) {
+          this.hydrationSeedKeys.delete(key)
+          this.hydratedKeys.delete(key)
+          // A write that brings a deleted row back keeps the metadata the
+          // delete cleared.
+          if (operation.type === `delete`)
+            this.appliedAdapterKeys?.set(key, true)
+          else if (this.appliedAdapterKeys?.get(key))
+            this.appliedAdapterKeys.set(key, false)
+        }
+      }
 
-        for (const [
+      if (!preparing) this.applySyncMetadataWrites(transaction, true)
+    }
+    if (orderedRows)
+      this.syncedData.installPrepared(orderedRows, hasTruncateSync)
+    else if (!preparing) this.syncedData.restoreOrder()
+
+    // The retained base now includes every removed committed transaction.
+    // Rebuild only the projection for still-open transactions.
+    if (!preparing) this.refreshPendingSyncedProjection()
+
+    // Maintain optimistic state appropriately
+    // Clear optimistic state since sync operations will now provide the authoritative data.
+    // Any still-active user transactions will be re-applied below in recompute.
+    this.optimisticUpserts.clear()
+    this.optimisticDeletes.clear()
+    this.pendingLocalChanges.clear()
+
+    // Reset flag and recompute optimistic state for any remaining active transactions
+    this.isCommittingSyncTransactions = false
+
+    // A settled row that a deferred transaction still holds stays over the
+    // new base. Truncate clears attribution with the old base, not the
+    // still-live local requests, so active transactions overlay it too.
+    this.overlayHeldAndActive(undefined, preparing)
+
+    // After applying synced operations, if this commit included a truncate,
+    // re-apply optimistic mutations on top of the fresh synced base. This ensures
+    // the UI preserves local intent while respecting server rebuild semantics.
+    // Ordering: deletes (above) -> server ops (just applied) -> optimistic upserts.
+    if (hasTruncateSync) {
+      // Events use the same rebuilt overlay as synchronous reads. Until
+      // this point the batch holds only the truncate delete prefix, so each
+      // re-applied upsert publishes as an insert after it. A key is never
+      // both an optimistic upsert and an optimistic delete.
+      for (const [key, value] of this.optimisticUpserts) {
+        events.push({ type: `insert`, key, value })
+      }
+
+      // The changed-key loop below must not publish these keys again.
+      reappliedKeys = new Set(this.optimisticUpserts.keys())
+    }
+
+    // Now check what actually changed in the final visible state
+    for (const key of changedKeys) {
+      // Truncate already published each re-applied upsert as an insert.
+      if (reappliedKeys?.has(key)) continue
+      const firstSyncOperation = firstSyncOperations.get(key)
+      // A live-reading source can change a reused row before this commit
+      // captures it. Later writes must not substitute an intermediate value.
+      const syncPreviousValue =
+        firstSyncOperation?.type === `update` &&
+        currentVisibleState.get(key) === firstSyncOperation.value
+          ? firstSyncOperation.previousValue
+          : undefined
+      const previousVisibleValue =
+        !hasTruncateSync &&
+        !previousOptimisticUpserts.has(key) &&
+        !previousOptimisticDeletes.has(key) &&
+        syncPreviousValue !== undefined
+          ? syncPreviousValue
+          : currentVisibleState.get(key)
+      const newVisibleValue = this.get(key) // This returns the new derived state
+
+      if (previousVisibleValue === undefined) {
+        if (newVisibleValue === undefined) continue
+        // Subscribers last saw this key absent, whatever a completed
+        // optimistic request held. Batching composes a buffered delete with
+        // this insert into an update.
+        events.push({ type: `insert`, key, value: newVisibleValue })
+        continue
+      }
+      // Only deletes and updates describe the previous row.
+      const previousVirtualProps =
+        this.preSyncVirtualState.get(key) ??
+        this.getVirtualPropsSnapshotForState(key, {
+          rowOrigins: previousRowOrigins,
+          optimisticUpserts: previousOptimisticUpserts,
+          optimisticDeletes: previousOptimisticDeletes,
+        })
+      const withPreviousVirtualProps = (value: TOutput) =>
+        enrichRowWithVirtualProps(
+          value,
           key,
-          metadataWrite,
-        ] of transaction.collectionMetadataWrites) {
-          if (metadataWrite.type === `delete`) {
-            this.syncedCollectionMetadata.delete(key)
-            continue
-          }
-          this.syncedCollectionMetadata.set(key, metadataWrite.value)
-        }
+          this.collection.id,
+          () => previousVirtualProps.$hasPendingWrites,
+          () => previousVirtualProps.$origin,
+        )
+
+      if (newVisibleValue === undefined) {
+        events.push({
+          type: `delete`,
+          key,
+          value: withPreviousVirtualProps(previousVisibleValue),
+        })
+        continue
       }
-      this.syncedData.restoreOrder()
+      const nextVirtualProps = this.getVirtualPropsSnapshotForState(key)
+      if (
+        previousVirtualProps.$hasPendingWrites !==
+          nextVirtualProps.$hasPendingWrites ||
+        previousVirtualProps.$origin !== nextVirtualProps.$origin ||
+        !sameRowValue(previousVisibleValue, newVisibleValue)
+      ) {
+        events.push({
+          type: `update`,
+          key,
+          value: newVisibleValue,
+          previousValue: withPreviousVirtualProps(previousVisibleValue),
+        })
+      }
+    }
 
-      // The retained base now includes every removed committed transaction.
-      // Rebuild only the projection for still-open transactions.
-      this.refreshPendingSyncedProjection()
+    // Update cached size after synced data changes
+    if (!preparing) this.size = this.calculateSize()
 
-      // Maintain optimistic state appropriately
-      // Clear optimistic state since sync operations will now provide the authoritative data.
-      // Any still-active user transactions will be re-applied below in recompute.
-      this.optimisticUpserts.clear()
-      this.optimisticDeletes.clear()
+    return events
+  }
 
-      // Reset flag and recompute optimistic state for any remaining active transactions
+  private emitTruncate(
+    replay: Array<() => void>,
+    applyingTransactions?: Array<PendingSyncedTransaction<TOutput, TKey>>,
+  ): void {
+    if (this.subsetAcquisitionRevisions || applyingTransactions) {
+      const answers = (this.truncateAnswers ??= {
+        acquisitionRevision: 0,
+      })
+      answers.acquisitionRevision = this.subsetAcquisitionRevision
+      // Raw listeners see the clear. Queue admission still sees the complete
+      // replacement that the drain took out of the queue.
+      answers.applyingTransactions = applyingTransactions
+    }
+    this.truncateReplayStarts = replay
+    try {
+      this._events.emit(`truncate`, {
+        type: `truncate`,
+        collection: this.collection,
+      })
+    } finally {
+      this.truncateReplayStarts = undefined
+    }
+  }
+
+  private clearTruncatedMetadata(
+    metadata: Map<TKey, unknown>,
+    transaction: PendingSyncedTransaction<TOutput, TKey>,
+  ): ReadonlySet<TKey> | undefined {
+    const kept = transaction.sourceTruncate
+      ? transaction.preserveHydrationSeedKeys
+      : undefined
+    if (!transaction.preserveHydrationSeedKeys || kept)
+      for (const key of metadata.keys())
+        if (!kept?.has(key)) metadata.delete(key)
+    return kept
+  }
+
+  private applySyncMetadataWrites(
+    transaction: PendingSyncedTransaction<TOutput, TKey>,
+    applied = false,
+  ): void {
+    for (const [key, metadataWrite] of transaction.rowMetadataWrites) {
+      if (
+        applied &&
+        !(
+          transaction.preserveHydrationMetadata?.get(key) ??
+          transaction.preserveHydrationSeedKeys?.has(key)
+        )
+      ) {
+        this.bareHydratedMetadataKeys?.delete(key)
+        if (!this.appliedAdapterKeys?.has(key))
+          this.appliedAdapterKeys?.set(key, false)
+      }
+      if (metadataWrite.type === `delete`) {
+        this.syncedMetadata.delete(key)
+        continue
+      }
+      this.syncedMetadata.set(key, metadataWrite.value)
+    }
+
+    for (const [key, metadataWrite] of transaction.collectionMetadataWrites) {
+      if (metadataWrite.type === `delete`) {
+        this.syncedCollectionMetadata.delete(key)
+        continue
+      }
+      this.syncedCollectionMetadata.set(key, metadataWrite.value)
+    }
+  }
+
+  private announceOrdinaryTruncates(
+    transactions: Array<PendingSyncedTransaction<TOutput, TKey>>,
+    generation: number,
+    replay: Array<() => void>,
+  ): void {
+    if (!this._events.hasTruncateListeners()) {
+      this.emitTruncate(replay)
+      return
+    }
+    const publishedRows = this.syncedData.swapRows()
+    this.rowsBeforeRawTruncate = publishedRows
+    const rowMetadata = this.syncedMetadata
+    const collectionMetadata = this.syncedCollectionMetadata
+    this.syncedMetadata = new Map(rowMetadata)
+    this.syncedCollectionMetadata = new Map(collectionMetadata)
+    // Core still projects these accepted writes for admission. The raw
+    // listener reads applied metadata up to the clear, before replacement.
+    this.pendingSyncedTransactions.splice(0, transactions.length)
+    this.isCommittingSyncTransactions = true
+    for (const transaction of transactions)
+      transaction.applicationStarted = true
+    try {
+      for (const transaction of transactions) {
+        if (transaction.truncate) {
+          this.clearTruncatedMetadata(this.syncedMetadata, transaction)
+          this.emitTruncate(replay, transactions)
+          if (this.syncRunGeneration !== generation) break
+        }
+        for (const operation of transaction.operations)
+          if (operation.type === `delete`)
+            this.syncedMetadata.delete(operation.key as TKey)
+        this.applySyncMetadataWrites(transaction)
+      }
+    } finally {
       this.isCommittingSyncTransactions = false
-
-      // A settled row that a deferred transaction still holds stays over the
-      // new base. Truncate clears attribution with the old base, not the
-      // still-live local requests, so active transactions overlay it too.
-      this.overlayHeldAndActive()
-
-      // After applying synced operations, if this commit included a truncate,
-      // re-apply optimistic mutations on top of the fresh synced base. This ensures
-      // the UI preserves local intent while respecting server rebuild semantics.
-      // Ordering: deletes (above) -> server ops (just applied) -> optimistic upserts.
-      if (hasTruncateSync) {
-        // Events use the same rebuilt overlay as synchronous reads. Until
-        // this point the batch holds only the truncate delete prefix, so each
-        // re-applied upsert publishes as an insert after it. A key is never
-        // both an optimistic upsert and an optimistic delete.
-        for (const [key, value] of this.optimisticUpserts) {
-          events.push({ type: `insert`, key, value })
-        }
-
-        // The changed-key loop below must not publish these keys again.
-        reappliedKeys = new Set(this.optimisticUpserts.keys())
+      this.rowsBeforeRawTruncate = undefined
+      if (this.syncRunGeneration === generation) {
+        this.syncedData.swapRows(publishedRows)
+        this.syncedMetadata = rowMetadata
+        this.syncedCollectionMetadata = collectionMetadata
+        this.pendingSyncedTransactions = [
+          ...transactions,
+          ...this.pendingSyncedTransactions,
+        ]
+        if (this.truncateAnswers)
+          this.truncateAnswers.applyingTransactions = undefined
+      } else {
+        const aborted = new SyncTransactionAbortedError()
+        for (const transaction of transactions)
+          transaction.applied.reject(aborted)
       }
+    }
+  }
 
-      // Now check what actually changed in the final visible state
-      for (const key of changedKeys) {
-        // Truncate already published each re-applied upsert as an insert.
-        if (reappliedKeys?.has(key)) continue
-        const firstSyncOperation = firstSyncOperations.get(key)
-        // A live-reading source can change a reused row before this commit
-        // captures it. Later writes must not substitute an intermediate value.
-        const syncPreviousValue =
-          firstSyncOperation?.type === `update` &&
-          currentVisibleState.get(key) === firstSyncOperation.value
-            ? firstSyncOperation.previousValue
-            : undefined
-        const previousVisibleValue =
-          !hasTruncateSync &&
-          !previousOptimisticUpserts.has(key) &&
-          !previousOptimisticDeletes.has(key) &&
-          syncPreviousValue !== undefined
-            ? syncPreviousValue
-            : currentVisibleState.get(key)
-        const newVisibleValue = this.get(key) // This returns the new derived state
+  private commitNextPendingTransactionBatch(
+    prepared?: PreparedSyncApplication<TKey, TOutput>,
+    staged?: Array<PendingSyncedTransaction<TOutput, TKey>>,
+  ): {
+    processed: boolean
+    failure?: { error: unknown }
+  } {
+    const syncRunGeneration = this.syncRunGeneration
+    const hasPersistingTransaction = this.hasPersistingTransaction()
 
-        if (previousVisibleValue === undefined) {
-          if (newVisibleValue === undefined) continue
-          // Subscribers last saw this key absent, whatever a completed
-          // optimistic request held. Batching composes a buffered delete with
-          // this insert into an update.
-          events.push({ type: `insert`, key, value: newVisibleValue })
-          continue
+    // Accepted transactions precede every open transaction.
+    const committedSyncedTransactions: Array<
+      PendingSyncedTransaction<TOutput, TKey>
+    > = []
+    let hasTruncateSync = false
+    let truncateMarksReady = false
+    let layoutChanged = false
+    let related = false
+    for (const t of staged ?? this.pendingSyncedTransactions) {
+      if (!t.committed) break
+      committedSyncedTransactions.push(t)
+      layoutChanged ||= t.layoutChanged
+      related ||= t.prepareApplication !== undefined
+      if (t.truncate) {
+        hasTruncateSync = true
+        truncateMarksReady = t.truncateMarkReady !== false
+      }
+    }
+
+    if (committedSyncedTransactions.length === 0) {
+      return { processed: false }
+    }
+
+    // A persisting transaction holds sync transactions until it settles. A
+    // truncate applies at once, with every committed transaction before it,
+    // so later application cannot overwrite newer state.
+    const bypassHold = hasTruncateSync && !related
+    if (!hasPersistingTransaction || bypassHold) {
+      const canApply = () => bypassHold || !this.hasPersistingTransaction()
+      if (
+        committedSyncedTransactions.some((t) =>
+          t.prepareApplication?.isBlocked?.(),
+        )
+      )
+        return { processed: false }
+      const batchKeys = this.syncBatchKeys(committedSyncedTransactions)
+      let relatedPublications: Array<SyncApplicationPublication> | undefined
+      try {
+        for (const transaction of committedSyncedTransactions) {
+          const prepare = transaction.prepareApplication
+          const publication = prepare?.(canApply)
+          // Cleanup from a facade callback already retired the queued batch.
+          if (this.syncRunGeneration !== syncRunGeneration)
+            return { processed: true }
+          if (
+            prepare &&
+            !publication &&
+            (!canApply() || prepare.isBlocked?.())
+          ) {
+            rollbackSyncPublications(relatedPublications)
+            return { processed: false }
+          }
+          if (publication) (relatedPublications ??= []).push(publication)
         }
-        // Only deletes and updates describe the previous row.
-        const previousVirtualProps =
-          this.preSyncVirtualState.get(key) ??
-          this.getVirtualPropsSnapshotForState(key, {
-            rowOrigins: previousRowOrigins,
-            optimisticUpserts: previousOptimisticUpserts,
-            optimisticDeletes: previousOptimisticDeletes,
-          })
-        const withPreviousVirtualProps = (value: TOutput) =>
-          enrichRowWithVirtualProps(
-            value,
-            key,
-            this.collection.id,
-            () => previousVirtualProps.$hasPendingWrites,
-            () => previousVirtualProps.$origin,
+        const publications = relatedPublications
+        if (publications) {
+          const refresh = () =>
+            publications.every((publication) => publication.refresh())
+          do {
+            prepared = this.prepareSyncIndexes(
+              committedSyncedTransactions,
+              hasTruncateSync,
+              batchKeys,
+            )
+            if (this.syncRunGeneration !== syncRunGeneration) {
+              rollbackSyncPublications(relatedPublications)
+              return { processed: true }
+            }
+            if (!canApply() || !refresh() || !canApply()) {
+              rollbackSyncPublications(relatedPublications)
+              return { processed: false }
+            }
+          } while (!prepared.isCurrent())
+          // Facade events stay deferred. If an installer fails, the root
+          // must still hold its prior rows when the group crashes.
+          for (const publication of publications) publication.install()
+        }
+      } catch (error) {
+        if (this.syncRunGeneration !== syncRunGeneration)
+          return { processed: true }
+        // Acceptance already succeeded. No root writes have applied and the
+        // required related state cannot publish successfully in this run.
+        rollbackSyncPublications(relatedPublications)
+        const failed = this.pendingSyncedTransactions
+        this.pendingSyncedTransactions = []
+        this.refreshPendingSyncedProjection()
+        for (const transaction of failed) transaction.applied.reject(error)
+        this.lifecycle.crash(error)
+        throw error
+      }
+      let rawTruncateReplayStarts: Array<() => void> | undefined
+      if (!prepared) {
+        try {
+          if (hasTruncateSync) {
+            rawTruncateReplayStarts = []
+            this.announceOrdinaryTruncates(
+              committedSyncedTransactions,
+              syncRunGeneration,
+              rawTruncateReplayStarts,
+            )
+            if (this.syncRunGeneration !== syncRunGeneration)
+              return { processed: true }
+          }
+          // A raw listener can register a Collection's first built-in index.
+          if (this.indexes.hasPrivateSyncIndexes()) {
+            do {
+              prepared = this.prepareSyncIndexes(
+                committedSyncedTransactions,
+                hasTruncateSync,
+                batchKeys,
+                undefined,
+                true,
+              )
+              if (this.syncRunGeneration !== syncRunGeneration)
+                return { processed: true }
+              // A comparator can start a mutation on the prior public snapshot.
+              if (!canApply()) return { processed: false }
+            } while (!prepared.isCurrent())
+          }
+        } catch (error) {
+          if (this.syncRunGeneration !== syncRunGeneration)
+            return { processed: true }
+          this.pendingSyncedTransactions.splice(
+            0,
+            committedSyncedTransactions.length,
           )
-
-        if (newVisibleValue === undefined) {
-          events.push({
-            type: `delete`,
-            key,
-            value: withPreviousVirtualProps(previousVisibleValue),
-          })
-          continue
-        }
-        const nextVirtualProps = this.getVirtualPropsSnapshotForState(key)
-        if (
-          previousVirtualProps.$hasPendingWrites !==
-            nextVirtualProps.$hasPendingWrites ||
-          previousVirtualProps.$origin !== nextVirtualProps.$origin ||
-          !sameRowValue(previousVisibleValue, newVisibleValue)
-        ) {
-          events.push({
-            type: `update`,
-            key,
-            value: newVisibleValue,
-            previousValue: withPreviousVirtualProps(previousVisibleValue),
-          })
+          if (rawTruncateReplayStarts) this.rejectTruncateAnswers({ error })
+          this.refreshPendingSyncedProjection()
+          this.preSyncVisibleState.clear()
+          this.preSyncVirtualState.clear()
+          return this.failSyncBatch(committedSyncedTransactions, error)
         }
       }
+      // Separate offers can remove and reinsert a key without changing its
+      // final row value. Compare order even when neither offer flags a move.
+      const checkLayout =
+        layoutChanged ||
+        (committedSyncedTransactions.length > 1 &&
+          batchKeys.reinsertsKey &&
+          this.config.compare !== undefined)
+      const previousLayout = checkLayout ? [...this.keys()] : undefined
+      // Related preparation can accept a later root transaction. Remove
+      // only this batch so that the next drain still sees it.
+      this.pendingSyncedTransactions.splice(
+        0,
+        committedSyncedTransactions.length,
+      )
 
-      // Update cached size after synced data changes
-      this.size = this.calculateSize()
-
-      // Update indexes for all events before emitting
-      if (events.length > 0) {
-        this.indexes.updateIndexes(events)
+      // A receiving adapter can reenter during publication. Once application
+      // starts, it must retain the ownership changes attached to this write.
+      for (const transaction of committedSyncedTransactions) {
+        transaction.applicationStarted = true
       }
 
+      // A truncate listener can register an index before the new rows arrive.
+      const restoreIndexedBatch =
+        (prepared?.usesLegacyIndexes() ??
+        (hasTruncateSync || this.indexes.indexes.size))
+          ? this.rememberIndexedSyncBatch(
+              batchKeys.keys,
+              committedSyncedTransactions,
+              hasTruncateSync,
+            )
+          : undefined
+
+      let events: Array<ChangeMessage<TOutput, TKey>>
+      try {
+        events = this.applySyncRows(
+          committedSyncedTransactions,
+          hasTruncateSync,
+          batchKeys,
+          `apply`,
+          prepared?.orderedRows,
+        )
+      } catch (error) {
+        if (hasTruncateSync && (!prepared || rawTruncateReplayStarts))
+          this.rejectTruncateAnswers({ error })
+        throw error
+      }
+      const truncateReplayStarts =
+        rawTruncateReplayStarts ?? (hasTruncateSync ? [] : undefined)
+
+      let indexFailure: { error: unknown } | undefined
+      try {
+        if (prepared) prepared.installIndexes(events)
+        else if (events.length > 0) this.indexes.applySyncIndexes(events)
+      } catch (error) {
+        indexFailure = { error }
+      }
+      if (hasTruncateSync && (!prepared || rawTruncateReplayStarts))
+        this.rejectTruncateAnswers(indexFailure)
+      // Index callbacks can run cleanup before subscribers see this batch.
+      // The in-flight transactions are already outside the cleanup queue.
+      if (this.syncRunGeneration !== syncRunGeneration) {
+        const aborted = new SyncTransactionAbortedError()
+        for (const transaction of committedSyncedTransactions)
+          transaction.applied.reject(aborted)
+        return { processed: true }
+      }
+      if (indexFailure) {
+        try {
+          restoreIndexedBatch?.()
+        } catch {
+          // A separate restoration fault cannot replace this index error
+          // or prevent the related Collections from rolling back.
+        }
+        rollbackSyncPublications(relatedPublications)
+        return this.failSyncBatch(
+          committedSyncedTransactions,
+          indexFailure.error,
+          syncRunGeneration,
+        )
+      }
       // End batching and emit all events (combines any batched events with sync events)
       // Subscribers and ready callbacks can throw. Keep the first error so
       // the applied receipts below still settle.
@@ -1520,7 +2304,9 @@ export class CollectionStateManager<
       const visibleLayoutChanged =
         previousLayout !== undefined &&
         (previousLayout.length !== this.size ||
-          [...this.keys()].some((key, index) => key !== previousLayout[index]))
+          [...this.keys()].some(
+            (key, index) => !areSameValueZeroEqual(key, previousLayout[index]),
+          ))
       // markReady may skip its transition, and then the batch still emits.
       let emitted = false as boolean
       const emit = () => {
@@ -1533,25 +2319,43 @@ export class CollectionStateManager<
       // the status reads ready and before status listeners and ready
       // callbacks run, so their writes follow the batch they describe.
       // During a reload, that is the reload's completion.
-      if (truncateMarksReady && this.lifecycle.status !== `ready`)
-        capture(() => this.lifecycle.markReady(emit))
-      if (!emitted) emit()
-      // A replacement that applies completes a reload of a ready Collection.
-      if (hasTruncateSync && this.lifecycle.status === `ready`)
-        capture(() => this.lifecycle.completeReload())
+      const publish = () => {
+        if (relatedPublications)
+          for (const publication of relatedPublications)
+            capture(publication.ready)
+        if (prepared && truncateReplayStarts && !rawTruncateReplayStarts) {
+          for (const transaction of committedSyncedTransactions)
+            if (transaction.truncate)
+              capture(() => this.emitTruncate(truncateReplayStarts))
+          this.rejectTruncateAnswers()
+        }
+        if (truncateReplayStarts) {
+          for (const start of truncateReplayStarts) {
+            if (this.syncRunGeneration !== syncRunGeneration) break
+            capture(start)
+          }
+        }
+        if (truncateMarksReady && this.lifecycle.status !== `ready`)
+          capture(() => this.lifecycle.markReady(emit))
+        if (!emitted) emit()
+        if (relatedPublications)
+          for (const publication of relatedPublications)
+            capture(publication.publish)
+        // A replacement that applies completes a reload of a ready Collection.
+        if (hasTruncateSync && this.lifecycle.status === `ready`)
+          capture(() => this.lifecycle.completeReload())
+      }
+      if (relatedPublications) capture(() => withPublicationContext(publish))
+      else publish()
 
       if (this.syncRunGeneration === syncRunGeneration) {
         this.preSyncVisibleState.clear()
         this.preSyncVirtualState.clear()
-        Promise.resolve().then(() => {
-          if (this.syncRunGeneration === syncRunGeneration) {
-            this.recentlySyncedKeys.clear()
-          }
-        })
         this.hasReceivedFirstCommit = true
       }
 
       for (const transaction of committedSyncedTransactions) {
+        transaction.appliedSuccessfully = true
         transaction.applied.resolve()
       }
       return { processed: true, failure }
@@ -1560,23 +2364,31 @@ export class CollectionStateManager<
     return { processed: false }
   }
 
+  private failSyncBatch(
+    transactions: Array<PendingSyncedTransaction<TOutput, TKey>>,
+    error: unknown,
+    generation = this.syncRunGeneration,
+  ): { processed: true; failure: { error: unknown } } {
+    for (const transaction of transactions) transaction.applied.reject(error)
+    if (this.syncRunGeneration === generation) {
+      try {
+        this.lifecycle.crash(error)
+      } catch {
+        // Crash observers cannot replace the originating failure.
+      }
+    }
+    return { processed: true, failure: { error } }
+  }
+
   /**
-   * Abandons the open last sync transaction before acceptance. Only
-   * `commit(signal)` with an aborted signal reaches this, so no other
+   * Abandons the open last sync transaction before acceptance. No other
    * transaction can depend on the one canceled.
    */
   public cancelPendingSyncedTransaction(
     transaction: PendingSyncedTransaction<TOutput, TKey>,
-    reason: Error = new SyncTransactionAbortedError(),
+    reason: unknown = new SyncTransactionAbortedError(),
   ): void {
-    if (
-      transaction.committed ||
-      this.pendingSyncedTransactions.at(-1) !== transaction
-    )
-      throw new SyncQueueInvariantError(
-        `only the open last sync transaction can be canceled`,
-      )
-    this.pendingSyncedTransactions.pop()
+    this.removeOpenSyncTransaction(transaction)
     const canceledKeys = new Set<TKey>()
     for (const operation of transaction.operations) {
       canceledKeys.add(operation.key as TKey)
@@ -1593,7 +2405,6 @@ export class CollectionStateManager<
     }
     for (const key of canceledKeys) {
       if (!remainingPendingKeys.has(key)) {
-        this.recentlySyncedKeys.delete(key)
         this.preSyncVisibleState.delete(key)
         this.preSyncVirtualState.delete(key)
       }
@@ -1602,13 +2413,25 @@ export class CollectionStateManager<
     if (this.pendingSyncedTransactions.length === 0) {
       this.preSyncVisibleState.clear()
       this.preSyncVirtualState.clear()
-      this.recentlySyncedKeys.clear()
       this.changes.emitEvents([], true)
     } else {
       // Recompute after removing the canceled keys so optimistic cleanup is
       // no longer suppressed by a sync transaction that will never publish.
       this.recomputeOptimisticState(false)
     }
+  }
+
+  private removeOpenSyncTransaction(
+    transaction: PendingSyncedTransaction<TOutput, TKey>,
+  ): void {
+    if (
+      transaction.committed ||
+      this.pendingSyncedTransactions.at(-1) !== transaction
+    )
+      throw new SyncQueueInvariantError(
+        `only the open last sync transaction can be canceled`,
+      )
+    this.pendingSyncedTransactions.pop()
   }
 
   /**
@@ -1630,11 +2453,6 @@ export class CollectionStateManager<
       for (const key of transaction.rowMetadataWrites.keys()) {
         syncedKeys.add(key)
       }
-    }
-
-    // Mark keys as about to be synced to suppress intermediate events from recomputeOptimisticState
-    for (const key of syncedKeys) {
-      this.recentlySyncedKeys.add(key)
     }
 
     // Only capture current visible state for keys that will be affected by sync operations
@@ -1662,16 +2480,25 @@ export class CollectionStateManager<
     // Batch only when the next sync drain can actually publish. A persisting
     // sibling can keep normal sync queued; it must not hide this rollback.
     const hasPersistingTransaction = this.hasPersistingTransaction()
-    this.changes.shouldBatchEvents = this.pendingSyncedTransactions.some(
-      (transaction) =>
-        transaction.committed &&
-        (!hasPersistingTransaction || transaction.truncate),
-    )
+    let canBatch = false
+    if (!this.stagedRelatedTransaction) {
+      for (const transaction of this.pendingSyncedTransactions) {
+        if (!transaction.committed) break
+        const related = transaction.prepareApplication
+        if ((hasPersistingTransaction && related) || related?.isBlocked?.()) {
+          canBatch = false
+          break
+        }
+        canBatch ||= !hasPersistingTransaction || transaction.truncate === true
+      }
+    }
+    this.changes.shouldBatchEvents = canBatch
 
     // CRITICAL: Capture visible state BEFORE clearing optimistic state
     if (this.changes.shouldBatchEvents) this.capturePreSyncVisibleState()
 
     this.recomputeOptimisticState(false)
+    this.notifySyncApplicationReady()
   }
 
   /**
@@ -1680,6 +2507,9 @@ export class CollectionStateManager<
    */
   public cleanup(): void {
     this.syncRunGeneration++
+    this.rejectTruncateAnswers()
+    this.syncApplicationWaiters = undefined
+    this.stagedRelatedTransaction = undefined
     for (const transaction of this.transactions.values())
       this.discardedTransactions.add(transaction)
     for (const transaction of this.pendingSyncedTransactions) {
@@ -1705,7 +2535,6 @@ export class CollectionStateManager<
     this.refreshPendingSyncedProjection()
     this.preSyncVisibleState.clear()
     this.preSyncVirtualState.clear()
-    this.recentlySyncedKeys.clear()
     this.hasReceivedFirstCommit = false
   }
 }

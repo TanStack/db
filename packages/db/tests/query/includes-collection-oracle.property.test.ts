@@ -21,7 +21,56 @@ import { runTrace } from '../trace-runner.js'
 import { withHistoryCleanup } from '../optimistic-history-oracle.js'
 import { oracleProperty } from '../oracle-config.js'
 import { flushPromises, withExpectedRejection } from '../utils.js'
+import {
+  facadeReloadActivation,
+  facadeReloadCases,
+  facadeReloadWrite,
+} from './includes-facade-reload-oracle.js'
 import { registerIncludesProperty } from './includes-registration-oracle.js'
+import { omitEarlierChildDelivery } from './includes-facade-persistence-oracle.js'
+import {
+  checkFacadeQueuePublication,
+  corruptIndependentMutationFailure,
+  driveFacadeQueuePublication,
+  facadeQueuePublicationArbitrary,
+  facadeQueuePublicationLaw,
+  facadeQueuePublicationPlans,
+  independentMutationFailureFaults,
+  independentMutationFailureRegressions,
+  modelFacadeQueuePublication,
+  reachedFacadeQueuePublication,
+} from './includes-facade-queue-publication-oracle.js'
+import {
+  facadeReadinessPlans,
+  facadeReadinessRegistered,
+} from './includes-facade-readiness-oracle.js'
+import {
+  corruptFailedGroupedCause,
+  corruptFailedGroupedIndex,
+  failedGroupedCauseFaults,
+  failedGroupedIndexFaults,
+  failedGroupedPreparationCauseState,
+} from './includes-grouped-facade-preparation-failure-oracle.js'
+import {
+  acceptedApplicationWindowArbitrary,
+  acceptedApplicationWindowCases,
+  acceptedApplicationWindowLaw,
+  checkAcceptedApplicationWindow,
+  driveAcceptedApplicationWindow,
+  failedWindowPublication,
+  modelAcceptedApplicationWindow,
+  reachedAcceptedApplicationWindow,
+} from './includes-accepted-application-window-oracle.js'
+import {
+  checkHeldRootFacade,
+  driveHeldRootFacade,
+  expectedHeldRootFacade,
+  heldRootFacadeArbitrary,
+  heldRootFacadeCases,
+  heldRootFacadeLaw,
+  reachedHeldRootFacade,
+} from './includes-held-root-publication-oracle.js'
+import { firstAcceptedRootWait } from './includes-root-layout-publication-oracle.js'
 import {
   assertDeleteIdentityEvents,
   assertFacadeRootSnapshots,
@@ -37,6 +86,10 @@ import {
   projectLive,
   recompute,
 } from './includes-collection-driver-oracle.js'
+import type { HeldRootHistory } from './includes-held-root-publication-oracle.js'
+import type { Observation } from '../oracle-property.js'
+import type { FacadeQueuePublicationHistory } from './includes-facade-queue-publication-oracle.js'
+import type { AcceptedApplicationWindowHistory } from './includes-accepted-application-window-oracle.js'
 import type {
   CollectionAction,
   CollectionContext,
@@ -1571,6 +1624,317 @@ describe(`Collection-valued includes oracle`, () => {
   })
 
   oracleProperty({
+    id: `includes-collection.held-root-publication`,
+    law: {
+      statement: heldRootFacadeLaw,
+      authority: `ARCHITECTURE.md, Nested materialization, Coherent publication, Cleanup, restart, and detached waiters, applied settlement, and law 13 (Space); Transaction.mutate failed-callback rollback in docs/reference/interfaces/Transaction.md`,
+      limits: `Up to three existing facade buckets over an optional persisting root edit. An application can span two root writes or up to 15 insert/retract or route round trips, including accepted root batches with each child change. A configured sync wrapper can delay or abort an offer. An already-offered root can be forwarded from an ordinary pending facade edit's index callback; after that callback returns, application progresses without requiring the edit to settle. A throwing subscriber preserves its original error and removes the failed mutate callback's edits before graph application. Balanced changes cross a queued insert, an independent open snapshot, and a complete accepted snapshot held by a required facade. A rank-only move reorders two root rows through direct or wrapped delivery. A held ordered root can delete and reinsert one row through separate accepted offers with or without Collection facades. The receiver reads both held returns and the settled publication. Real facade indexes can throw during preparation or rollback. A root index can throw while installing an update or a new root key after facade preparation. A later facade's index can start an optimistic mutation on an earlier facade. Root or facade subscribers can throw after publication. Owner cleanup can end a held root application or run in a root subscriber during a route move. One restart follows each cleanup.`,
+    },
+    owns: [
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.extendPipelineWithChangeProcessing`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.applyChanges`,
+      `src/query/live/bucket-facade-adapter.ts`,
+      `src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`,
+      `src/collection/state.ts#CollectionStateManager.recomputeOptimisticState`,
+      `src/transactions.ts#Transaction.mutate`,
+      `src/collection/state.ts#CollectionStateManager.prepareSyncIndexes`,
+      `src/collection/state.ts#CollectionStateManager.createSyncedKeyLookup`,
+      `src/indexes/base-index.ts#BaseIndex.copyForPublication`,
+      `src/indexes/base-index.ts#BaseIndex.assertCanPreparePublication`,
+      `src/collection/indexes.ts#CollectionIndexesManager.createIndex`,
+      `src/collection/sync.ts#CollectionSyncManager.enterSync`,
+      `src/collection/lifecycle.ts#CollectionLifecycleManager.setStatus`,
+      `src/query/live/collection-subscriber.ts#CollectionSubscriber.sendChangesToPipeline`,
+    ],
+    histories: {
+      arbitrary: heldRootFacadeArbitrary(),
+      fixedSeeds: [20261124],
+      runs: 12,
+      states: heldRootFacadeCases.map(({ name }) => name),
+      constructed: heldRootFacadeCases.map((scenario) => ({
+        name: scenario.name,
+        enters: [scenario.name],
+        build: (base: HeldRootHistory) => ({ ...base, scenario }),
+      })),
+      fixed: [
+        ...[1, 7].flatMap((value) =>
+          heldRootFacadeCases.slice(0, 7).map((scenario) => ({
+            name: `${scenario.name} (${value})`,
+            history: { value, pairs: 1, scenario },
+          })),
+        ),
+        ...heldRootFacadeCases
+          .filter(({ churn }) => churn)
+          .flatMap((scenario) =>
+            [1, 15].map((pairs) => ({
+              name: `${scenario.name} (${pairs} ${pairs === 1 ? 'pair' : 'pairs'})`,
+              history: { value: 7, pairs, scenario },
+            })),
+          ),
+      ],
+    },
+    model: expectedHeldRootFacade,
+    driver: driveHeldRootFacade,
+    reached: reachedHeldRootFacade,
+    check: checkHeldRootFacade,
+    calibrations: [
+      {
+        name: 'rejects changed order eligibility on a private custom draft',
+        law: heldRootFacadeLaw,
+        history: {
+          constructed:
+            'facade BasicIndex subclass retains its comparison configuration',
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === 'first graph preparation read'
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as object), orderEligible: false },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: 'rejects undefined in place of a typed registration failure',
+        law: heldRootFacadeLaw,
+        history: {
+          constructed: 'facade rejects index registration without preparation',
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === 'custom index registration'
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as object),
+                    outcome: 'threw undefined',
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: 'rejects undefined from a malformed advertised preparation',
+        law: heldRootFacadeLaw,
+        history: {
+          constructed:
+            'facade reports a missing fork during fault-injected preparation',
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === 'publication after index registration'
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as object),
+                    outcome: 'threw undefined',
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `a throwing pending facade edit loses the original subscriber failure`,
+        law: heldRootFacadeLaw,
+        history: {
+          constructed: `a delayed root offer forwards after index of a pending facade edit whose subscriber throws`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after ordinary facade index returns`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as object),
+                    mutationFailure: `other`,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `an eligible graph application remains pending after an ordinary facade index returns`,
+        law: heldRootFacadeLaw,
+        history: {
+          constructed: `a delayed root offer forwards after index of a pending facade edit`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `after ordinary facade index returns`
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as object), application: `pending` },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `the later accepted same-key write loses its event`,
+        law: heldRootFacadeLaw,
+        history: {
+          constructed: `an independent same key accepted from a facade index applies after the graph`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) => {
+            if (
+              entry.checkpoint !==
+              `independent root write publishes after the accepted graph`
+            )
+              return entry
+            const result = entry.value as { events: Array<object> }
+            return {
+              ...entry,
+              value: { ...result, events: result.events.slice(0, -1) },
+            }
+          }),
+      },
+      {
+        name: `rejects mixed graph reads during one of the armed comparisons`,
+        law: heldRootFacadeLaw,
+        history: { constructed: `Collection comparison returns` },
+        corrupt: (trace, { value }) =>
+          trace.map((observation) =>
+            observation.checkpoint === `comparison-time graph reads`
+              ? {
+                  ...observation,
+                  value: [
+                    [0, 0, 0, 0, 0],
+                    [value + 1, 0, 0, 0, 0],
+                  ],
+                }
+              : observation,
+          ),
+      },
+      {
+        name: `rejects new root values in their old order`,
+        law: heldRootFacadeLaw,
+        difference: `held root or facade observations differ`,
+        history: { constructed: `Collection comparison returns` },
+        corrupt: (trace) =>
+          trace.map((observation) =>
+            observation.checkpoint === `graph comparison order`
+              ? {
+                  ...observation,
+                  value: { final: [0, 1, 3], callbacks: [[0, 1, 3]] },
+                }
+              : observation,
+          ),
+      },
+      {
+        name: `rejects a child update whose previous value was never delivered`,
+        law: heldRootFacadeLaw,
+        difference: `the event payload or synchronous read did not match a legal publication`,
+        history: {
+          constructed: `root waits beyond an earlier accepted child-only write`,
+        },
+        corrupt: (trace, { value }) => omitEarlierChildDelivery(trace, value),
+      },
+      {
+        name: `rejects a root layout exposed at only the first held return`,
+        law: heldRootFacadeLaw,
+        difference: `held root or facade observations differ`,
+        history: {
+          constructed: `held root deletion and reinsertion moves the row through direct with facades`,
+        },
+        corrupt: (trace) =>
+          trace.map((observation) => {
+            if (observation.checkpoint !== firstAcceptedRootWait)
+              return observation
+            const value = observation.value as {
+              snapshot: { layoutRevision: number }
+            }
+            return {
+              ...observation,
+              value: {
+                ...value,
+                snapshot: {
+                  ...value.snapshot,
+                  layoutRevision: value.snapshot.layoutRevision + 1,
+                },
+              },
+            }
+          }),
+      },
+    ],
+  })
+
+  oracleProperty({
+    id: `includes-collection.accepted-application-window`,
+    law: {
+      statement: acceptedApplicationWindowLaw,
+      authority: `ARCHITECTURE.md, Atomic window publication and Coherent publication`,
+      limits: `An ordered two-root Collection-valued include, one persisting root edit, one widening move that crosses acceptance, an unchanged request after crash, and one subsequent move. The required facade index either applies or fails on the accepted update. A widening can also follow older child-only output while an affected or unaffected facade persists.`,
+    },
+    owns: [
+      `src/collection/lifecycle.ts#CollectionLifecycleManager.crash`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.syncFn`,
+    ],
+    histories: {
+      arbitrary: acceptedApplicationWindowArbitrary(),
+      fixedSeeds: [20261124],
+      runs: 12,
+      states: acceptedApplicationWindowCases,
+      constructed: acceptedApplicationWindowCases.map((scenario) => ({
+        name: scenario,
+        enters: [scenario],
+        build: (history: AcceptedApplicationWindowHistory) => ({
+          ...history,
+          scenario,
+        }),
+      })),
+    },
+    model: modelAcceptedApplicationWindow,
+    driver: driveAcceptedApplicationWindow,
+    reached: reachedAcceptedApplicationWindow,
+    check: checkAcceptedApplicationWindow,
+    calibrations: [
+      {
+        name: `a later abort withdraws the already accepted graph write`,
+        law: acceptedApplicationWindowLaw,
+        difference: `window or application observation differed`,
+        history: {
+          constructed: `an accepted graph write applies after its forwarded signal aborts`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `the forwarded signal aborts after acceptance`
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as object), application: `abort` },
+                }
+              : entry,
+          ),
+      },
+      ...([`facadeRows`, `facadeCallbacks`] as const).map((field) => ({
+        name: `failed window application changes ${field} before rejection`,
+        law: acceptedApplicationWindowLaw,
+        difference: `window or application observation differed`,
+        history: {
+          constructed: `accepted application fails while an ordered window is waiting`,
+        },
+        corrupt: (
+          trace: ReadonlyArray<Observation>,
+          { key, replacement }: AcceptedApplicationWindowHistory,
+        ) =>
+          trace.map((entry) =>
+            entry.checkpoint === failedWindowPublication
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as object),
+                    [field]:
+                      field === `facadeRows` ? [[key + 1, replacement]] : 1,
+                  },
+                }
+              : entry,
+          ),
+      })),
+    ],
+  })
+
+  oracleProperty({
     id: `includes-collection.facade-root-publication`,
     law: {
       statement: facadeRootPublicationLaw,
@@ -2012,4 +2376,264 @@ describe(`Collection-valued includes oracle`, () => {
       return runOptimisticChildHistory(...args)
     },
   )
+})
+
+// The root and child-only routes use the same coherent-publication judgment
+// across distinct facade Collections, with a held unrelated facade as a control.
+oracleProperty({
+  id: `includes-collection.facade-queue-publication`,
+  law: {
+    statement: facadeQueuePublicationLaw,
+    authority: `ARCHITECTURE.md, Coherent publication and applied sync receipts; Transaction.mutate's established failed-callback aggregation contract (error 174 and optimistic-transaction.test.ts).`,
+    limits: `One to four source updates over two or three parent buckets. Histories include child-only and root-bearing output, an unaffected persisting facade, two separately persisting affected facades, and retraction of an unpublished child insertion. A single earlier facade write applies or fails before later root output. A later independent local mutation can fail before or after its custom index wrote. Its primary failure stays identifiable directly or in a structured restoration AggregateError; the earlier applied receipt and facade crash cause stay exact. An initially unindexed facade can register a custom index while its standalone receipt is pending. The index prepares before application, or rejects that receipt with its original failure. A subsequent child-only result can touch the failed facade, a healthy facade that applies immediately or waits for persistence, or two healthy facades that publish together once their queues permit application. An immediate standalone write can fulfill or fail before a healthy update, a dependent group, or a dependent update followed by a healthy update. An affected facade mutation with optimism enabled or disabled starts before the source write, during child-only or immediate root application, or when an accepted root resumes application. A child-only group can fail during index preparation before a later healthy facade write or dependent root offer. Its terminal preparation cause can be an Error, null, or undefined; an absent health problem never matches that thrown value. An immediate root-bearing offer can fail before returning a receipt. A later dependent root offer accepts behind persistence and rejects application with the original cause. An empty healthy nested facade can lose its last route across a separate publication or regain it privately before retirement. A buffered root offer can also be accepted from that index while a separate root transaction keeps application held. A malformed installer throws on either facade during a grouped installation, after zero, one, or two root offers. The model requires terminal failure for accepted root application and suppression of success callbacks. It does not model recovery of malformed custom index storage. Readiness histories activate one or two new facades through held root output from a source delta or snapshot, or immediate nested child-only output with populated or empty nested facades. A real facade onFirstReady callback can throw after the rows apply. In a standalone child-only publication, one or two callbacks on one empty new facade throw in registration order while a sibling also receives readiness. Direct eager subscriptions can write during a facade reload, immediately or on a microtask after the facade's first publication. A health callback can write from an already published facade's reload start. The histories compare child-only and root-bearing publication. They do not judge when the facade reload itself fulfills. The source sees the first exact thrown value, including undefined, null, false, zero, an empty string, or an Error object. A delayed initial root offer can activate an empty facade from the first reload health callback. The exposed facade is ready at root delivery and the applied receipt, even with no facade row writes.`,
+  },
+  owns: [
+    `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.flush`,
+    `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.handleChildOnlyHold`,
+    `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.offerPendingChanges`,
+    `src/query/live/bucket-facade-adapter.ts#BucketFacadeAdapter.publishHeldChildOnlyIfReady`,
+    `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.extendPipelineWithChangeProcessing`,
+    `src/collection/state.ts#CollectionStateManager.commitPendingTransactions`,
+    `src/collection/state.ts#CollectionStateManager.onTransactionStateChange`,
+    `src/collection/state.ts#CollectionStateManager.stageRelatedSyncApplication`,
+    `src/collection/sync.ts#CollectionSyncManager.getSyncCallbackEpoch`,
+  ],
+  histories: {
+    arbitrary: facadeQueuePublicationArbitrary(),
+    fixedSeeds: [20261124],
+    runs: 12,
+    states: facadeQueuePublicationPlans.map(({ name }) => name),
+    fixed: independentMutationFailureRegressions,
+    constructed: facadeQueuePublicationPlans.map((plan) => ({
+      name: plan.name,
+      enters: [plan.name],
+      build: (history: FacadeQueuePublicationHistory) => ({
+        ...history,
+        scenario: plan.scenario,
+        causeKind: plan.causeKind,
+        indexFailurePlacement: plan.indexFailurePlacement,
+      }),
+    })),
+  },
+  model: modelFacadeQueuePublication,
+  driver: driveFacadeQueuePublication,
+  reached: reachedFacadeQueuePublication,
+  check: checkFacadeQueuePublication,
+  calibrations: [
+    ...facadeReloadCases.map((plan, index) => ({
+      name: `reload case ${index + 1} omits its public reentry checkpoint`,
+      law: facadeQueuePublicationLaw,
+      history: { constructed: plan.scenario },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(
+          ({ checkpoint }) =>
+            checkpoint !==
+            ('activation' in plan ? facadeReloadActivation : facadeReloadWrite),
+        ),
+    })),
+    ...facadeReadinessPlans.flatMap(({ scenario, standaloneFailure }) =>
+      standaloneFailure
+        ? [
+            {
+              name: `${scenario} loses registered readiness`,
+              law: facadeQueuePublicationLaw,
+              history: { constructed: scenario },
+              corrupt: (trace: ReadonlyArray<Observation>) =>
+                trace.filter(
+                  ({ checkpoint }) => checkpoint !== facadeReadinessRegistered,
+                ),
+            },
+          ]
+        : [],
+    ),
+    ...[
+      {
+        name: `standalone facade readiness loses a thrown value`,
+        constructed: `standalone facade readiness throws null alone`,
+        outcome: { kind: `returned` },
+      },
+      {
+        name: `standalone facade readiness reports the later thrown error`,
+        constructed: `standalone facade readiness throws error before a later Error`,
+        outcome: { kind: `threw`, value: `later error` },
+      },
+    ].map(({ name, constructed, outcome }) => ({
+      name,
+      law: facadeQueuePublicationLaw,
+      history: { constructed },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((entry) =>
+          entry.checkpoint === `after facade readiness`
+            ? { ...entry, value: { ...(entry.value as object), outcome } }
+            : entry,
+        ),
+    })),
+    ...independentMutationFailureFaults.map((fault) => ({
+      name: fault.name,
+      law: facadeQueuePublicationLaw,
+      history: {
+        constructed: `a facade crashes independently after its earlier write applied`,
+      },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        corruptIndependentMutationFailure(trace, fault),
+    })),
+    {
+      name: `an earlier callback is rewritten by a later root publication`,
+      law: facadeQueuePublicationLaw,
+      difference: `a previously delivered callback changed across checkpoints`,
+      history: {
+        constructed: `a facade index forwards the buffered root offer and returns`,
+      },
+      corrupt: (trace, history) => {
+        const expected = modelFacadeQueuePublication(history)
+        const earlier = expected.find(
+          ({ checkpoint }) =>
+            checkpoint === `the second facade releases the older group`,
+        )!
+        const later = expected.find(
+          ({ checkpoint }) => checkpoint === `the accepted root offer settles`,
+        )!
+        return trace.map((entry) => {
+          if (entry.checkpoint === earlier.checkpoint)
+            return { ...entry, value: earlier.value }
+          if (entry.checkpoint === later.checkpoint)
+            return { ...entry, value: later.alternatives![0] }
+          return entry
+        })
+      },
+    },
+    ...failedGroupedCauseFaults.map((fault) => ({
+      name: fault.name,
+      law: facadeQueuePublicationLaw,
+      history: {
+        constructed: failedGroupedPreparationCauseState(
+          fault.scenario,
+          fault.causeKind,
+        ),
+      },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        corruptFailedGroupedCause(trace, fault),
+    })),
+    ...failedGroupedIndexFaults.map((fault) => ({
+      name: fault.name,
+      law: facadeQueuePublicationLaw,
+      history: { constructed: fault.scenario },
+      corrupt: (
+        trace: ReadonlyArray<Observation>,
+        history: FacadeQueuePublicationHistory,
+      ) => corruptFailedGroupedIndex(trace, history, fault),
+    })),
+    {
+      name: `grouped facade installation delivers a mixed snapshot to a subscriber`,
+      law: facadeQueuePublicationLaw,
+      history: {
+        constructed: `grouped facade installation with one accepted root offer succeeds`,
+      },
+      corrupt: (trace, { keyOffset }) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `after grouped facade installation`)
+            return entry
+          const result = entry.value as {
+            successCallbacks: Array<{ rows: object }>
+          }
+          const [first, ...remaining] = result.successCallbacks
+          return {
+            ...entry,
+            value: {
+              ...result,
+              successCallbacks: [
+                {
+                  ...first,
+                  rows: {
+                    ...first!.rows,
+                    'second facade': [{ id: keyOffset + 4, value: 0 }],
+                  },
+                },
+                ...remaining,
+              ],
+            },
+          }
+        }),
+    },
+    {
+      name: `grouped facade installation delivers the right value under the wrong key`,
+      law: facadeQueuePublicationLaw,
+      history: {
+        constructed: `grouped facade installation with child-only output succeeds`,
+      },
+      corrupt: (trace, { keyOffset }) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `after grouped facade installation`)
+            return entry
+          const result = entry.value as {
+            successCallbacks: Array<{ changes: Array<object> }>
+          }
+          const [first, ...remaining] = result.successCallbacks
+          return {
+            ...entry,
+            value: {
+              ...result,
+              successCallbacks: [
+                {
+                  ...first,
+                  changes: [{ ...first!.changes[0], key: keyOffset + 4 }],
+                },
+                ...remaining,
+              ],
+            },
+          }
+        }),
+    },
+    {
+      name: `grouped facade installation fulfills an applied receipt before a callback`,
+      law: facadeQueuePublicationLaw,
+      history: {
+        constructed: `grouped facade installation with two accepted root offers succeeds`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `after grouped facade installation`)
+            return entry
+          const result = entry.value as {
+            receipts: Array<{ callbacksBeforeFulfillment: Array<string> }>
+          }
+          const [first, ...remaining] = result.receipts
+          return {
+            ...entry,
+            value: {
+              ...result,
+              receipts: [
+                {
+                  ...first,
+                  callbacksBeforeFulfillment:
+                    first!.callbacksBeforeFulfillment.slice(0, -1),
+                },
+                ...remaining,
+              ],
+            },
+          }
+        }),
+    },
+    {
+      name: `the facade publishes with its newly registered index still on the prior row`,
+      law: facadeQueuePublicationLaw,
+      history: {
+        constructed: `a prepared facade starts persisting during later root-bearing preparation`,
+      },
+      corrupt: (trace, { keyOffset }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `the graph result after facade persistence`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  indexAtPublication: [
+                    { priorKeys: [keyOffset + 4], proposedKeys: [] },
+                  ],
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

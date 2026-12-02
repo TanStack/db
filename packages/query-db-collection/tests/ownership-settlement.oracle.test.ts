@@ -52,6 +52,15 @@ import {
   runCleanups,
   shared,
 } from './ownership-lifecycle-support.js'
+import {
+  checkSourceApplied,
+  driveSourceApplied,
+  modelSourceApplied,
+  reachedSourceApplied,
+  sourceAppliedCalibrations,
+  sourceAppliedHistories,
+  sourceAppliedLaw,
+} from './subset-applied-settlement-oracle.js'
 import type * as QuerySyncModule from '../src/query-sync.js'
 import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
 import type {
@@ -1735,6 +1744,20 @@ oracleProperty({
   },
   check: (_h, trace, expected) =>
     checkCuts(trace, expected, 'public result settlement'),
+})
+
+// A real Query-backed source receives the core applied-settlement law. The
+// shared driver also carries it through a widening live-query window.
+oracleProperty({
+  id: 'query-db.ownership.subset-applied-settlement',
+  law: sourceAppliedLaw,
+  owns: ['src/query.ts#queryCollectionOptions'],
+  histories: sourceAppliedHistories,
+  model: modelSourceApplied,
+  driver: driveSourceApplied,
+  reached: reachedSourceApplied,
+  check: checkSourceApplied,
+  calibrations: sourceAppliedCalibrations,
 })
 
 /**

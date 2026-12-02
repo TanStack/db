@@ -756,9 +756,8 @@ export class OrderedSourceLoader {
   // the page.
   private ownPrefixEnd(): Record<string, unknown> | undefined {
     const size = this.info.offset + this.info.limit
-    // A report can arrive while the refetched rows are accepted but held
-    // back, as behind a persisting optimistic transaction. The visible rows
-    // then predate the refetch and prove nothing about its page.
+    // A report can describe an earlier applied answer while later source
+    // work is held. Do not use visible rows alone to prove the page then.
     if (
       (this.ownPrefixCount ?? 0) < size ||
       !this.info.dataNeeded ||
@@ -987,7 +986,11 @@ export class OrderedSourceLoader {
         !this.pending &&
         this.graphHasProcessedInput(graphInputRevision)
       ) {
+        const continuation = this.stagedContinuation
         this.consumeStagedContinuation()
+        // Staged again to wait for joined work: that work's settlement
+        // resumes it, and nothing here can change until then.
+        if (this.stagedContinuation === continuation) break
       }
     } finally {
       this.drainingNoInputContinuations = false
@@ -1125,9 +1128,9 @@ export class OrderedSourceLoader {
     this.graphCheckedDuringRequest = undefined
     let observing = false
     const graphInputRevision = this.getGraphInputRevision?.()
-    // A request belongs to the ordering epoch it is issued in. Its own
-    // synchronous delivery can invalidate ordering before it returns; it
-    // still proves no coverage for the newer epoch.
+    // Synchronous delivery can reset the cursor or invalidate ordering before
+    // the request returns. Its result belongs to the generations at issue.
+    const issuedOrderedLoadGeneration = this.orderedLoadGeneration
     const issuedOrderingGeneration = this.orderingInvalidationGeneration
     try {
       try {
@@ -1166,7 +1169,7 @@ export class OrderedSourceLoader {
           ? this.work.epoch
           : undefined
       const stamp: RequestStamp = {
-        orderedLoadGeneration: this.orderedLoadGeneration,
+        orderedLoadGeneration: issuedOrderedLoadGeneration,
         authorityGeneration: this.authorityGeneration,
         orderingInvalidationGeneration: issuedOrderingGeneration,
         role: isFullSource
@@ -1287,12 +1290,16 @@ export class OrderedSourceLoader {
                     // extra local ranks do not prove a source boundary.
                     limit: requestedCount ?? options.limit,
                   })
+                  // The ordered read can invoke an index callback that
+                  // replaces the source before the read returns.
+                  if (this.standing(stamp) !== `current`) return
                   const boundary = prefix.at(-1)?.value
                   if (boundary) {
                     this.settledSourceBoundary = boundary
                     this.settledSourcePrefix = prefix
                   }
                 } catch (error) {
+                  if (this.standing(stamp) !== `current`) return
                   if (canSettleSynchronously) {
                     synchronousCompletionFailure = { error }
                     throw error

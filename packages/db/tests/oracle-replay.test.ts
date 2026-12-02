@@ -1055,17 +1055,79 @@ describe(`named oracle replay manifest`, () => {
     const direct = oracleReplayManifest.filter(({ property }) =>
       /^(index-update|pagination\.matrix)\./.test(property),
     )
-    // The 20 generated matrix properties replay a seed and path; the fixed
-    // index-update histories are enumerated sources that replay their cases.
-    expect(direct.filter(({ status }) => status === `assertion`)).toHaveLength(
-      20,
-    )
+    // Generated matrix and index histories replay a seed and path. Fixed
+    // index-update histories replay their enumerated cases.
+    const seeded = direct.filter(({ status }) => status === `assertion`)
+    expect(seeded).toHaveLength(39)
+    for (const property of [
+      `index-update.queued-application`,
+      `index-update.reentrant-registration`,
+      `index-update.source-comparator-publication`,
+      `index-update.reentrant-comparator`,
+      `index-update.prepared-point-write`,
+      `index-update.prepared-repeated-work`,
+      `index-update.prepared-order-branch`,
+      `index-update.prepared-comparator`,
+      `index-update.cold-comparison-registration`,
+      `index-update.range-admission`,
+      `index-update.ordered-reads`,
+      `index-update.exclusive-read-reentry`,
+      `index-update.boundary-diagnostics`,
+      `index-update.range-read-reentry`,
+      `index-update.prefix-read-reentry`,
+      `index-update.set-draft`,
+      `index-update.map-draft`,
+      `index-update.old-membership`,
+      `index-update.absent-update-coherence`,
+    ])
+      expect(seeded).toContainEqual(expect.objectContaining({ property }))
     for (const entry of direct) {
       if (entry.status !== `assertion`) {
         expect(entry.property).toMatch(/^index-update\./)
         expect(entry.status).toBe(`enumerated-campaign`)
       }
       expect(entry.testNamePattern).toBeDefined()
+    }
+  })
+
+  it(`replays generated graph, replay, and ordered-window histories by seed and path`, () => {
+    for (const property of [
+      `ivm.graph-pause`,
+      `query-db.queued-answer-progress`,
+      `query-db.queued-answer-replay-verdict`,
+      `subscription-replay.reload-hold-origin`,
+      `includes-collection.held-root-publication`,
+      `includes-collection.accepted-application-window`,
+      `includes-collection.facade-queue-publication`,
+      `bucket-facade.held-activity-retirement`,
+      `bucket-facade.publication-lifecycle`,
+      `bucket-facade.standalone-crash-cuts`,
+      `bucket-facade.failed-active-intervals`,
+      `live-query-observer.collection-optimistic-reentry`,
+      `live-query-observer.collection-layout-reentry`,
+      `live-query-observer.collection-cleanup-reentry`,
+      `ordered-source-loader.synchronous-truncate`,
+      `ordered-source-loader.held-widening`,
+      `replay.active-window-verdict`,
+      `replay.window-applied-root`,
+      `replay.window-held-joined-demand`,
+      `replay.retired-deferred-window`,
+      `replay.captured-window-verdict`,
+    ]) {
+      expect(
+        oracleReplayManifest.find((entry) => entry.property === property),
+        property,
+      ).toMatchObject({
+        status: `assertion`,
+        testNamePattern: `${property.replaceAll(`.`, `\\.`)} > random seed`,
+        command: expect.stringContaining(`oracle-replay.ts`),
+        environment: [
+          `TANSTACK_DB_ORACLE_SEED`,
+          `TANSTACK_DB_ORACLE_PATH`,
+          `TANSTACK_DB_ORACLE_PROPERTY`,
+          `TANSTACK_DB_ORACLE_UNIT`,
+        ],
+      })
     }
   })
 })

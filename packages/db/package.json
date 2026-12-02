@@ -29,6 +29,7 @@
     "test:indexed-db:package": "pnpm --filter @tanstack/db... build && vitest run --config vitest.indexed-db.package.config.ts",
     "test:local-stores:browser": "vitest run --config vitest.local-stores.config.ts --maxWorkers=1",
     "test:collection-gc:browser": "playwright test --config playwright.collection-gc.config.ts",
+    "test:query-db-progress:browser": "playwright test --config playwright.query-db-progress.config.ts",
     "test:indexed-db:browser": "playwright test --config playwright.indexed-db.config.ts",
     "test:indexed-db:oracles": "vitest --run --coverage.enabled=false tests/indexed-db/*oracle*.test.ts"
   },

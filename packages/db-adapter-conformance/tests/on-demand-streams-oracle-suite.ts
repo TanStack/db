@@ -8,6 +8,7 @@
  */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { observeOnDemandStreams } from './on-demand-streams-driver'
+import { settlementPremiseViolations } from './on-demand-settlement-premise-oracle'
 import {
   constructOnDemandStreamsHistory,
   failingStreams,
@@ -23,13 +24,14 @@ import {
 import type { Observation, Verdict } from '../../db/tests/oracle-property'
 import type {
   OnDemandStreamsAdapter,
+  OnDemandStreamsReceivingHistory,
+  OnDemandStreamsReceivingState,
   OnDemandStreamsResult,
 } from './on-demand-streams-driver'
 import type {
   OnDemandBoundaryHistory,
   OnDemandBoundaryObservation,
   OnDemandStreamsHistory,
-  OnDemandStreamsState,
   StreamCut,
 } from './on-demand-streams-oracle'
 
@@ -241,20 +243,43 @@ export function registerOnDemandStreamsConformance(
       ) => Promise<Result>),
   {
     owns,
+    persisted = false,
     receivingPath = `Real installed SDK with controlled HTTP, without a real service, browser, reload or persistence claim.`,
   }: {
     owns: ReadonlyArray<string>
     receivingPath?: string
+    persisted?: boolean
   },
 ) {
   let sequence = 0
-  const required = new WeakMap<OnDemandStreamsHistory, OnDemandStreamsState>()
-  const constructed = onDemandStreamsStates.flatMap((state) =>
+  // Cold persisted startup can hold the preceding durable response. The
+  // ungated neighbor deliberately lets the replacement retire the first
+  // lease. The unwrapped cold receiver instead synchronizes its successor.
+  const states: ReadonlyArray<OnDemandStreamsReceivingState> = [
+    ...onDemandStreamsStates,
+    `cold-error-before-application`,
+    ...(persisted ? [`cold-replacement-before-error` as const] : []),
+  ]
+  const required = new WeakMap<
+    OnDemandStreamsHistory,
+    OnDemandStreamsReceivingState
+  >()
+  const constructed = states.flatMap((state) =>
     Array.from({ length: 5 }, (_, index) => ({
       name: `${state} construction ${index + 1}`,
       enters: [state],
       build: (h: OnDemandStreamsHistory) => {
-        const built = { ...constructOnDemandStreamsHistory(h, state) }
+        const built: OnDemandStreamsHistory =
+          state === `cold-error-before-application` ||
+          state === `cold-replacement-before-error`
+            ? {
+                coordinate: h.coordinate,
+                rowCount: h.rowCount,
+                value: h.value,
+                kind: `settlement`,
+                timing: `before-application`,
+              }
+            : { ...constructOnDemandStreamsHistory(h, state) }
         required.set(built, state)
         return built
       },
@@ -265,9 +290,15 @@ export function registerOnDemandStreamsConformance(
     observe: (checkpoint: string, value: unknown) => void,
   ) => {
     const id = `${property}-${sequence++}`
+    // The replay construction changes fixture ordering, while its product
+    // history and arbitrary remain identical to the cold fixed input's.
+    const input: OnDemandStreamsReceivingHistory =
+      required.get(h) === `cold-replacement-before-error`
+        ? { ...h, coldReplay: true }
+        : h
     const result = await (typeof receiver === `function`
-      ? receiver(h, id, failingStreams(h))
-      : observeOnDemandStreams(receiver, h, id, failingStreams(h)))
+      ? receiver(input, id, failingStreams(h))
+      : observeOnDemandStreams(receiver, input, id, failingStreams(h)))
     for (const state of result.reached) observe(`reach`, state)
     observe(`result`, result)
   }
@@ -305,6 +336,26 @@ export function registerOnDemandStreamsConformance(
         `on-demand stream ownership and settlement`,
         { expected, actual: result },
       )
+    if (
+      h.kind === `settlement` &&
+      h.timing === `before-application` &&
+      requiredState !== `cold-replacement-before-error`
+    ) {
+      const premise = result.settlementPremise
+      const premiseFailures = premise
+        ? settlementPremiseViolations(premise)
+        : [`no current lease and establishing receipt recorded`]
+      if (premiseFailures.length)
+        return violation(
+          `before-application premise`,
+          premiseFailures.join(`; `),
+          `the failed input reaches the current synchronized lease before its establishing receipt applies`,
+          {
+            expected: `one current synchronized lease and its still-pending establishing receipt`,
+            actual: premise,
+          },
+        )
+    }
     if (result.cleanupErrors?.length)
       return violation(
         `cleanup`,
@@ -355,11 +406,11 @@ export function registerOnDemandStreamsConformance(
     law: {
       statement: `A retained failed stream keeps source health unhealthy across sibling query retirement; stream recovery clears every prior failure; successful subset readiness waits for applied rows and cannot conceal a failure received after provider synchronization. Public cleanup, including cleanup from getSubscriptions, leaves no provider stream running for the ended sync run. Name and parameters identify stream demand, one configured priority reaches the provider, empty mappings read cached rows after applied settlement without retaining streams, and mapper throws reject only their request with the authored error while peers and retry remain usable. A distinct completed empty donor releases its resources before a later demand; it authorizes no saved coverage for that different demand. A request signal stays live during getSubscriptions: an abort before acquisition retains no SDK lease; a later abort releases that request's lease, preserves a ready peer, and cannot become success at the next checkpoint.`,
       authority: `docs/collections/powersync-direct-collection.md, On-Demand Sync and Errors; docs/guides/error-handling.md reportError/reportHealthy and Honor the loadSubset signal; docs/reference/type-aliases/LoadSubsetOptions.md live signal lifecycle; packages/db/src/query/live/ARCHITECTURE.md, Source cancellation and applied settlement, requires source rejection of an aborted caller's load after accepted rows apply; glossary logical subset owner, abort, demand retirement, applied settlement and cleanup.`,
-      limits: `Two equality demands, at most three streams, one optimistic insert and one outage with optional changed-error identities/recovery, or public cleanup during mapping/after application, equal/distinct numeric parameter tuples, single-stream priority, cached-only mapping or throwing mapper/retry. Cold settlement remains legal. A distinct right equality demand can first confirm an empty baseline and retire publicly, before a judged left demand receives an error behind held application. A separate public snapshot request varies abort before/during/after mapping or no abort beside one ready live-query peer; its mapped cut permits wrapper-delayed rejection, while the next actual checkpoint requires cancellation settlement. One reported stream may witness several failures. ${receivingPath}`,
+      limits: `Two equality demands, at most three streams, one optimistic insert and one outage with optional changed-error identities/recovery, or public cleanup during mapping/after application, equal/distinct numeric parameter tuples, single-stream priority, cached-only mapping or throwing mapper/retry. Cold settlement remains legal. A before-application reach binds an active SDK lease, its own fulfilled wait and the pending receipt from the establishing source commit. The persisted cold construction holds a predecessor storage response. Its ungated neighbor observes replacement and genuine replay. A distinct right equality demand can first confirm an empty baseline and retire publicly, before a judged left demand receives an error behind held application. A separate public snapshot request varies abort before/during/after mapping or no abort beside one ready live-query peer; its mapped cut permits wrapper-delayed rejection, while the next actual checkpoint requires cancellation settlement. One reported stream may witness several failures. ${receivingPath}`,
     },
     histories: {
       arbitrary: onDemandStreamsHistoryArb,
-      states: onDemandStreamsStates,
+      states,
       runs: 60,
       fixedSeeds: [2377],
       constructed,
@@ -449,6 +500,47 @@ export function registerOnDemandStreamsConformance(
     driver: drive,
     check,
     calibrations: [
+      ...([`unrelated receipt`, `retired lease`] as const).map((fault) => ({
+        name: `the before-application premise rejects a ${fault}`,
+        law: `the failed input reaches the current synchronized lease before its establishing receipt applies`,
+        history: { fixed: `failure between provider sync and visible result` },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `result`) return entry
+            const result = entry.value as Result
+            const premise = result.settlementPremise!
+            const { lease, receipt } = premise.held.establishing
+            const unrelated =
+              premise.held.pendingReceipts.find((id) => id !== receipt) ?? 0
+            return {
+              ...entry,
+              value: {
+                ...result,
+                settlementPremise: {
+                  ...premise,
+                  error:
+                    fault === `unrelated receipt`
+                      ? {
+                          ...premise.error,
+                          establishing: { lease, receipt: unrelated },
+                          pendingReceipts: [
+                            ...new Set([
+                              ...premise.error.pendingReceipts,
+                              unrelated,
+                            ]),
+                          ],
+                        }
+                      : {
+                          ...premise.error,
+                          currentLeases: premise.error.currentLeases.filter(
+                            (id) => id !== lease,
+                          ),
+                        },
+                },
+              },
+            }
+          }),
+      })),
       ...([`unknown`, `stale-connection`] as const).map((fault) => ({
         name: `query rejection cannot hide ${fault} health`,
         law: `on-demand stream ownership and settlement`,
