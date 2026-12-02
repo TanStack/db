@@ -37,12 +37,20 @@ import {
   reachedIndexReentry,
 } from '../../tests/index-reentry-oracle.js'
 import {
+  checkMapDraft,
+  mapDraftArbitrary,
+  mapDraftConstructions,
+  modelMapDraft,
+  reachedMapDraft,
+} from '../../tests/map-draft-oracle.js'
+import {
   checkSetDraft,
   modelSetDraft,
   reachedSetDraft,
   setDraftArbitrary,
   setDraftStates,
 } from '../../tests/set-draft-oracle.js'
+import type { MapDraftHistory } from '../../tests/map-draft-oracle.js'
 import type { SetDraftHistory } from '../../tests/set-draft-oracle.js'
 import type {
   QueuedApplicationHistory,
@@ -64,8 +72,10 @@ const script = build({
       import { drivePreparedComparator, drivePreparedOrder, drivePreparedPointStorage } from './prepared-index-oracle.ts'
       import { driveIndexReentry } from './index-reentry-oracle.ts'
       import { driveSetDraft } from './set-draft-oracle.ts'
+      import { driveMapDraft } from './map-draft-oracle.ts'
       const drivers = {
         setDraft: driveSetDraft,
+        mapDraft: driveMapDraft,
         indexReentry: driveIndexReentry,
         preparedStorage: drivePreparedPointStorage,
         queuedApplication: driveQueuedApplication,
@@ -95,6 +105,7 @@ const script = build({
 
 type IndexedHistory =
   | { driver: 'setDraft'; history: SetDraftHistory }
+  | { driver: 'mapDraft'; history: MapDraftHistory }
   | { driver: 'preparedStorage'; history: PreparedPointHistory }
   | { driver: 'indexReentry'; history: IndexReentryHistory }
   | { driver: 'queuedApplication'; history: QueuedApplicationHistory }
@@ -261,6 +272,29 @@ for (const [index, state] of setDraftStates.entries()) {
     const trace = await receive(page, { driver: 'setDraft', history: history! })
     expect(reachedSetDraft(history!, trace)).toContain(state)
     const verdict = checkSetDraft(history!, trace, modelSetDraft(history!))
+    expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
+  })
+}
+
+// The native Map return/iteration surface is a separate receiving judgment
+// from prepared index membership, using the same component model and check.
+for (const [
+  index,
+  { name, build: construct },
+] of mapDraftConstructions.entries()) {
+  test(`staged native Map: ${name}`, async ({ page }) => {
+    const [base] = fc.sample(mapDraftArbitrary, {
+      seed: 20261201 + index,
+      numRuns: 1,
+    })
+    const history = construct(base!)
+    await test.info().attach('executed Map receiver', {
+      body: await script,
+      contentType: 'text/javascript',
+    })
+    const trace = await receive(page, { driver: 'mapDraft', history })
+    expect(reachedMapDraft(history, trace)).toContain(name)
+    const verdict = checkMapDraft(history, trace, modelMapDraft(history))
     expect(verdict, JSON.stringify(verdict)).toEqual({ kind: 'pass' })
   })
 }

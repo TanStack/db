@@ -1215,7 +1215,7 @@ const ownerGroups: ReadonlyArray<
   [
     `query-db-collection/tests/ownership-lifecycle.oracle.test.ts`,
     `query-db.ownership`,
-    `reacquisition startup-retirement cold-startup-retirement published-owners direct-lifetime direct-order overlap`,
+    `reacquisition startup-retirement cold-startup-retirement published-owners direct-lifetime direct-order overlap full-source-lease full-source-application full-source-retention full-source-observer-fault`,
   ],
   [
     `query-db-collection/tests/ownership-settlement.oracle.test.ts`,
@@ -2154,6 +2154,17 @@ const replayTestNames = new Map([
     `query-db.ownership.subset-applied-settlement`,
     `query-db\\.ownership\\.subset-applied-settlement > random seed`,
   ],
+  ...[
+    `full-source-lease`,
+    `full-source-application`,
+    `full-source-retention`,
+  ].map(
+    (name) =>
+      [
+        `query-db.ownership.${name}`,
+        `query-db\\.ownership\\.${name} > random seed`,
+      ] as const,
+  ),
   [`evaluators.like`, `evaluators\\.like > random seed`],
   [`evaluators.in`, `evaluators\\.in > random seed`],
   ...generatedProperties.map(
@@ -2578,6 +2589,7 @@ const enumeratedProperties = new Set([
   `query-db.failing-queries`,
   `collection-lifecycle.gc-retention-boundaries.electric-postgres`,
   `query-db.ownership.reacquisition`,
+  `query-db.ownership.full-source-observer-fault`,
   `query-db.ownership.published-owners`,
   `query-db.ownership.direct-lifetime`,
   `query-db.ownership.direct-order`,

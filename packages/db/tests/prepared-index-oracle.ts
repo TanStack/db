@@ -8,6 +8,7 @@ import type {
   BaseIndex,
   IndexComparisonOptions,
 } from '../src/indexes/base-index.js'
+import type { CompareOptions } from '../src/query/builder/types.js'
 import type { SyncConfig } from '../src/types.js'
 import type { Observation, Verdict } from './oracle-config.js'
 
@@ -126,9 +127,32 @@ const optionChanges = [
   'locale option mutation',
   'options accessor retired before application',
 ] as const
-export const preparedComparatorCases = indexTypes.flatMap((type) =>
-  optionChanges.map((change) => ({ type, change, name: `${type}: ${change}` })),
+const customCollations = (['asc', 'desc'] as const).flatMap((direction) =>
+  (['first', 'last'] as const).map((nulls) => ({ direction, nulls })),
 )
+export const preparedComparatorCases = [
+  ...indexTypes.flatMap((type) =>
+    optionChanges.map((change) => ({
+      type,
+      change,
+      name: `${type}: ${change}`,
+    })),
+  ),
+  ...indexTypes.map((type) => ({
+    type,
+    change: 'lexical option mutation' as const,
+    name: `${type}: lexical option mutation`,
+  })),
+  ...indexTypes.flatMap((type) =>
+    customCollations.map(({ direction, nulls }) => ({
+      type,
+      change: 'custom string order' as const,
+      direction,
+      nulls,
+      name: `${type}: custom string order ${direction}, nulls ${nulls}`,
+    })),
+  ),
+]
 export const preparedComparatorArbitrary = fc.record({
   scenario: fc.constantFrom(...preparedComparatorCases),
   scale: fc.integer({ min: 1, max: 24 }),
@@ -141,6 +165,27 @@ export type PreparedComparatorHistory = {
 export function modelPreparedComparator({
   scenario,
 }: PreparedComparatorHistory) {
+  if (scenario.change === 'custom string order') {
+    // The authored reverse alphabet puts z, m, a in that order.
+    // Null placement is independent of string order and direction.
+    const order = (direction: 'asc' | 'desc') => {
+      const strings = direction === 'asc' ? [2, 3, 0] : [0, 3, 2]
+      return scenario.nulls === 'first' ? [1, ...strings] : [...strings, 1]
+    }
+    const retained = order(scenario.direction)
+    const added = order(scenario.direction === 'asc' ? 'desc' : 'asc')
+    return {
+      before: retained.filter((id) => id < 2),
+      callbacks: [{ retained, added }],
+      retained,
+      added,
+      fromSecond: retained.slice(retained.indexOf(1)),
+      application: 'applied',
+      originalDirection: true,
+      originalOptionsMatch: true,
+      differentComparatorMatches: false,
+    }
+  }
   const newOrder =
     scenario.change === 'locale option mutation' ? [3, 1, 2, 0] : [3, 2, 1, 0]
   return {
@@ -159,23 +204,37 @@ export async function drivePreparedComparator(
   { scenario, scale }: PreparedComparatorHistory,
   observe: (checkpoint: string, value: unknown) => void,
 ) {
-  type Row = { id: number; value: number | string }
+  type Row = { id: number; value: number | string | null }
   const locale = scenario.change === 'locale option mutation'
-  const values = locale
-    ? ['2x', '10x', '20x', '100x']
-    : [scale, scale * 2, scale * 3, scale * 4]
+  const custom = scenario.change === 'custom string order'
+  const values = custom
+    ? [`a${scale}`, null, `z${scale}`, `m${scale}`]
+    : locale
+      ? ['2x', '10x', '20x', '100x']
+      : [scale, scale * 2, scale * 3, scale * 4]
+  const reverseAlphabet = (left: string, right: string) =>
+    left === right ? 0 : left > right ? -1 : 1
   const rows = values.map((value, id) => ({ id, value }))
   const localeOptions = { numeric: true }
   const options: IndexComparisonOptions = {
-    compareOptions: locale
+    compareOptions: custom
       ? {
-          direction: 'asc',
-          nulls: 'first',
-          stringSort: 'locale',
-          locale: 'en-US',
-          localeOptions,
+          direction: scenario.direction,
+          nulls: scenario.nulls,
+          stringSort: 'custom',
+          compare: reverseAlphabet,
         }
-      : { direction: 'asc', nulls: 'first' },
+      : locale
+        ? {
+            direction: 'asc',
+            nulls: 'first',
+            stringSort: 'locale',
+            locale: 'en-US',
+            localeOptions,
+          }
+        : scenario.change === 'lexical option mutation'
+          ? { direction: 'asc', nulls: 'first', stringSort: 'lexical' }
+          : { direction: 'asc', nulls: 'first' },
   }
   const originalOptions = locale
     ? ({
@@ -207,7 +266,12 @@ export async function drivePreparedComparator(
     const before = retained.takeFromStart(4)
     const retiresAccessor =
       scenario.change === 'options accessor retired before application'
-    if (scenario.change === 'outer options replacement' || retiresAccessor)
+    if (custom)
+      options.compareOptions = {
+        ...originalOptions,
+        direction: scenario.direction === 'asc' ? 'desc' : 'asc',
+      }
+    else if (scenario.change === 'outer options replacement' || retiresAccessor)
       options.compareOptions = { direction: 'desc', nulls: 'first' }
     else if (locale) localeOptions.numeric = false
     else options.compareOptions!.direction = 'desc'
@@ -250,12 +314,85 @@ export async function drivePreparedComparator(
         ...snapshot(),
         fromSecond: [...retained.rangeQuery({ from: values[1] })],
         application,
-        originalDirection: retained.matchesDirection('asc'),
+        originalDirection: retained.matchesDirection(originalOptions.direction),
         originalOptionsMatch: retained.matchesCompareOptions(originalOptions),
+        ...(custom && {
+          differentComparatorMatches: retained.matchesCompareOptions({
+            ...originalOptions,
+            stringSort: 'custom',
+            compare: (left, right) => reverseAlphabet(left, right),
+          } satisfies CompareOptions),
+        }),
       })
     } finally {
       changes.unsubscribe()
     }
+  })
+}
+
+// Synchronous cold registration isolates the licensed comparison-mode work
+// check from preload, subscription retention, and other work that reads a
+// clock. Both modes still have independently observable order semantics.
+export const registrationComparisonCases = indexTypes.flatMap((type) =>
+  (['lexical', 'locale'] as const).map((mode) => ({
+    type,
+    mode,
+    name: `${type}: synchronously register ${mode} order`,
+  })),
+)
+export const registrationComparisonArbitrary = fc.record({
+  scenario: fc.constantFrom(...registrationComparisonCases),
+  suffix: fc.integer({ min: 1, max: 24 }),
+})
+export type RegistrationComparisonHistory = {
+  scenario: (typeof registrationComparisonCases)[number]
+  suffix: number
+}
+export const registrationComparisonLaw =
+  'A cold index registers its authored string order and null placement.'
+
+export function modelRegistrationComparison({
+  scenario,
+}: RegistrationComparisonHistory) {
+  return {
+    ordered: scenario.mode === 'lexical' ? [3, 2, 1] : [3, 1, 2],
+    matches: true,
+  }
+}
+
+export function driveRegistrationComparison(
+  { scenario, suffix }: RegistrationComparisonHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  type Row = { id: number; value: string | null }
+  const collection = createCollection<Row, number>({
+    getKey: (row) => row.id,
+    gcTime: 0,
+    sync: { sync() {} },
+  })
+  const compareOptions: CompareOptions =
+    scenario.mode === 'lexical'
+      ? { direction: 'asc', nulls: 'first', stringSort: 'lexical' }
+      : {
+          direction: 'asc',
+          nulls: 'first',
+          stringSort: 'locale',
+          locale: 'en-US',
+          localeOptions: { numeric: true },
+        }
+  const index = collection.createIndex((row) => row.value, {
+    indexType: scenario.type === 'BasicIndex' ? BasicIndex : BTreeIndex,
+    options: { compareOptions },
+  })
+  index.build([
+    [1, { id: 1, value: `2x${suffix}` }],
+    [2, { id: 2, value: `10x${suffix}` }],
+    [3, { id: 3, value: null }],
+  ])
+  observe('cold comparison registration reached', scenario.name)
+  observe('cold registered comparison', {
+    ordered: index.takeFromStart(3),
+    matches: index.matchesCompareOptions(compareOptions),
   })
 }
 

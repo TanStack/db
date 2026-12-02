@@ -28,6 +28,15 @@ import {
   reachedOldMembership,
 } from './index-old-membership-oracle.js'
 import {
+  checkMapDraft,
+  driveMapDraft,
+  mapDraftArbitrary,
+  mapDraftConstructions,
+  mapDraftLaw,
+  modelMapDraft,
+  reachedMapDraft,
+} from './map-draft-oracle.js'
+import {
   checkSetDraft,
   driveSetDraft,
   modelSetDraft,
@@ -109,9 +118,11 @@ import {
   drivePreparedComparator,
   drivePreparedOrder,
   drivePreparedPointStorage,
+  driveRegistrationComparison,
   modelPreparedComparator,
   modelPreparedOrder,
   modelPreparedPointRows,
+  modelRegistrationComparison,
   preparedPointArbitrary as pointWriteArbitrary,
   preparedPointCases as pointWriteCases,
   preparedPointRows as pointWriteRows,
@@ -123,6 +134,9 @@ import {
   preparedOrderLaw,
   reachedPreparedIndex,
   readPreparedPoint,
+  registrationComparisonArbitrary,
+  registrationComparisonCases,
+  registrationComparisonLaw,
 } from './prepared-index-oracle'
 import {
   checkSourceComparatorPublication,
@@ -147,11 +161,22 @@ import {
   modelIndexReentry,
   reachedIndexReentry,
 } from './index-reentry-oracle'
+import {
+  checkPreparedWork,
+  drivePreparedWork,
+  modelPreparedWork,
+  preparedWorkArbitrary,
+  preparedWorkConstructions,
+  preparedWorkLaw,
+  reachedPreparedWork,
+} from './prepared-index-work-oracle.js'
 import type {
   PreparedPointHistory as PointWriteHistory,
   PreparedComparatorHistory,
   PreparedOrderHistory,
+  RegistrationComparisonHistory,
 } from './prepared-index-oracle'
+import type { MapDraftCut } from './map-draft-oracle.js'
 import type { BaseIndex } from '../src/indexes/base-index.js'
 import type { Observation } from './oracle-config'
 import type { SourceComparatorHistory } from './index-source-comparator-publication-oracle'
@@ -2239,7 +2264,7 @@ oracleProperty({
     authority:
       'Collection.createIndex, IndexInterface ordered reads and comparison compatibility, and CompareOptions as final resolved options.',
     limits:
-      'Both built-ins register on an ordinary source Collection. Histories replace authored options, retire their accessor, or mutate direction or a locale option. Both registered indexes are compared through a two-row sync write.',
+      'Both built-ins register on an ordinary source Collection. Histories replace authored options, retire their accessor, or mutate direction or a locale option. Custom string order crosses both directions, both null positions and comparison function identity. Both registered indexes are compared through a two-row sync write.',
   },
   owns: ['src/indexes/base-index.ts'],
   histories: {
@@ -2253,6 +2278,27 @@ oracleProperty({
       build: (history: PreparedComparatorHistory) => ({ ...history, scenario }),
     })),
   },
+  calibrations: [
+    {
+      name: 'rejects a distinct custom comparator advertised as compatible',
+      law: preparedComparatorLaw,
+      history: {
+        constructed: 'BasicIndex: custom string order asc, nulls first',
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'ordered index reads after prepared application'
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  differentComparatorMatches: true,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
   model: modelPreparedComparator,
   driver: drivePreparedComparator,
   reached: ({ scenario }, trace) =>
@@ -2265,6 +2311,50 @@ oracleProperty({
     checkPreparedIndex(
       preparedComparatorLaw,
       'ordered index reads after prepared application',
+      trace,
+      expected,
+    ),
+})
+
+// Cold registration has no retention clock or subscriber. The existing
+// relative site-work law judges a mutant against the same unmodified history.
+oracleProperty({
+  id: 'index-update.cold-comparison-registration',
+  law: {
+    statement: registrationComparisonLaw,
+    authority:
+      'Collection.createIndex and the lexical and locale modes in StringCollationConfig. Relative site work follows the maintainer decision on 2026-11-12.',
+    limits:
+      'Cold registration on both built-ins, native lexical and numeric locale string order, and one null. The history compares deterministic site work, rather than elapsed time.',
+  },
+  owns: ['src/indexes/base-index.ts#snapshotCompareOptions'],
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: registrationComparisonArbitrary,
+    fixedSeeds: [20261130],
+    runs: 12,
+    states: registrationComparisonCases.map(({ name }) => name),
+    constructed: registrationComparisonCases.map((scenario) => ({
+      name: scenario.name,
+      enters: [scenario.name],
+      build: (history: RegistrationComparisonHistory) => ({
+        ...history,
+        scenario,
+      }),
+    })),
+  },
+  model: modelRegistrationComparison,
+  driver: driveRegistrationComparison,
+  reached: ({ scenario }, trace) =>
+    reachedPreparedIndex(
+      scenario.name,
+      'cold comparison registration reached',
+      trace,
+    ),
+  check: (_history, trace, expected) =>
+    checkPreparedIndex(
+      registrationComparisonLaw,
+      'cold registered comparison',
       trace,
       expected,
     ),
@@ -4384,6 +4474,90 @@ oracleProperty({
   ],
 })
 
+// The declared MutableMap surface includes returns and insertion order that
+// sorted index reads cannot expose. Keep that helper judgment in this owner.
+oracleProperty({
+  id: 'index-update.map-draft',
+  law: {
+    statement: mapDraftLaw,
+    authority:
+      'MutableMap native Map substitution surface and MapDraft insertion-order/staging contract; ECMAScript Map deletion results, values, SameValueZero keys and insertion order.',
+    limits:
+      'Scalar string/numeric keys and scalar/undefined values, including NaN and signed zero. One open draft, at most40 authored set/delete/clear/install actions and a final installation. Read active drafts and retained sources after each action; end old-draft reads at install and compare the immediate source. No editable/adopt callbacks, work bound, nested drafts, external source writes, mutation during iteration or retained installed-draft handle claim.',
+  },
+  owns: [
+    'src/utils/map-draft.ts#MapDraft.constructor',
+    'src/utils/map-draft.ts#MapDraft.get',
+    'src/utils/map-draft.ts#MapDraft.has',
+    'src/utils/map-draft.ts#MapDraft.set',
+    'src/utils/map-draft.ts#MapDraft.delete',
+    'src/utils/map-draft.ts#MapDraft.clear',
+    'src/utils/map-draft.ts#MapDraft.entries',
+    'src/utils/map-draft.ts#MapDraft.keys',
+    'src/utils/map-draft.ts#MapDraft.install',
+  ],
+  histories: {
+    arbitrary: mapDraftArbitrary,
+    fixedSeeds: [20261201],
+    runs: 100,
+    states: mapDraftConstructions.map(({ name }) => name),
+    constructed: mapDraftConstructions.map(({ name, build }) => ({
+      name,
+      enters: [name],
+      build,
+    })),
+  },
+  model: modelMapDraft,
+  driver: driveMapDraft,
+  reached: reachedMapDraft,
+  check: checkMapDraft,
+  calibrations: [
+    {
+      name: 'rejects an undefined absent-deletion result',
+      law: mapDraftLaw,
+      history: { constructed: 'absent deletion before edits' },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'map action 0:delete'
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as MapDraftCut),
+                  result: 'undefined:undefined',
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: 'rejects duplicate ordered entries after overwrite',
+      law: mapDraftLaw,
+      history: { constructed: 'overwrite of an installed key' },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== 'map action 0:set') return entry
+          const value = structuredClone(entry.value) as MapDraftCut
+          value.draft!.entries.push(value.draft!.entries[0]!)
+          value.draft!.keys.push(value.draft!.keys[0]!)
+          return { ...entry, value }
+        }),
+    },
+    {
+      name: 'rejects lost installed reinsertion order',
+      law: mapDraftLaw,
+      history: { constructed: 'installation after source key reinsertion' },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== 'map action 2:install') return entry
+          const value = structuredClone(entry.value) as MapDraftCut
+          value.source.entries.reverse()
+          value.source.keys.reverse()
+          return { ...entry, value }
+        }),
+    },
+  ],
+})
+
 oracleProperty({
   id: 'index-update.old-membership',
   law: {
@@ -4471,6 +4645,57 @@ oracleProperty({
         trace.map((entry, at) =>
           at === 0
             ? { ...entry, value: { result: 'returned', rows: { count: -1 } } }
+            : entry,
+        ),
+    },
+  ],
+})
+
+// The row-table check and the gap framework's same-history work comparison
+// share generated synchronous repeated writes. Their judgments stay separate.
+oracleProperty({
+  id: 'index-update.prepared-repeated-work',
+  work: { ratio: 1 },
+  law: {
+    statement: preparedWorkLaw,
+    authority:
+      'IndexInterface multimap contract; BaseIndex.preparePublication retained-read isolation. The existing 2026-11-12 oracle work decision separately preserves speed-only savings against the unmodified same-history execution.',
+    limits:
+      'Both built-in indexes, finite numeric rows, 16 to 48 initial rows and one to six private writes or exact-bucket retire/reuse pairs before clear. Synchronous same-history work is compared only under gap instrumentation. No comparator call-count, editable identity, elapsed time or absolute complexity bound.',
+  },
+  owns: [
+    'src/indexes/basic-index.ts',
+    'src/indexes/btree-index.ts',
+    'src/utils/map-draft.ts',
+    'src/utils/set-draft.ts',
+  ],
+  histories: {
+    arbitrary: preparedWorkArbitrary,
+    fixedSeeds: [20261201],
+    runs: 100,
+    states: preparedWorkConstructions.map(({ name }) => name),
+    constructed: preparedWorkConstructions.map(({ name, build }) => ({
+      name,
+      enters: [name],
+      build,
+    })),
+  },
+  model: modelPreparedWork,
+  driver: drivePreparedWork,
+  reached: reachedPreparedWork,
+  check: checkPreparedWork,
+  calibrations: [
+    {
+      name: 'rejects a lost installed row after repeated private writes',
+      law: preparedWorkLaw,
+      history: { constructed: 'BasicIndex: repeated same-bucket adds' },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'installed repeated writes'
+            ? {
+                ...entry,
+                value: { count: 0, forward: [], reverse: [], exact: [] },
+              }
             : entry,
         ),
     },

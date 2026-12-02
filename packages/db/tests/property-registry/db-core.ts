@@ -67,6 +67,7 @@ export const properties: ReadonlyArray<string> = [
   `production-errors.effect-console`,
   `production-errors.sites`,
   `production-errors.generated-docs`,
+  `production-errors.index-preparation`,
   // IndexedDB and live-query observers
   `indexeddb.boundary-omission`,
   `indexeddb.boundary-receiver-overlap`,
@@ -125,6 +126,7 @@ export const generatedProperties = [
   `index-update.absent-update-coherence`,
   `index-update.old-membership`,
   `index-update.set-draft`,
+  `index-update.map-draft`,
   `index-update.range-admission`,
   `index-update.ordered-reads`,
   `index-update.exclusive-read-reentry`,
@@ -137,8 +139,10 @@ export const generatedProperties = [
   `index-update.source-comparator-publication`,
   `index-update.reentrant-comparator`,
   `index-update.prepared-point-write`,
+  `index-update.prepared-repeated-work`,
   `index-update.prepared-order-branch`,
   `index-update.prepared-comparator`,
+  `index-update.cold-comparison-registration`,
 ]
 
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
@@ -171,7 +175,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/index-update-oracle.property.test.ts`,
     `index-update`,
-    `reference-model-fixed nullish-fixed nullish-string-owners invalid-comparator rejected-comparator-writes collection-boundary queued-application reentrant-registration source-comparator-publication reentrant-comparator prepared-point-write prepared-order-branch prepared-comparator comparator-equal-update mixed-key-deletion mixed-key-history temporal-key-owners mixed-public-snapshot binary-ownership month-day-equality range-admission ordered-reads exclusive-read-reentry boundary-diagnostics range-read-reentry prefix-read-reentry set-draft old-membership absent-update-coherence`,
+    `reference-model-fixed nullish-fixed nullish-string-owners invalid-comparator rejected-comparator-writes collection-boundary queued-application reentrant-registration source-comparator-publication reentrant-comparator prepared-point-write prepared-repeated-work prepared-order-branch prepared-comparator cold-comparison-registration comparator-equal-update mixed-key-deletion mixed-key-history temporal-key-owners mixed-public-snapshot binary-ownership month-day-equality range-admission ordered-reads exclusive-read-reentry boundary-diagnostics range-read-reentry prefix-read-reentry set-draft map-draft old-membership absent-update-coherence`,
   ],
   // transactions and mutations
   [
@@ -203,6 +207,11 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
     `db/tests/production-error-messages-oracle.test.ts`,
     `production-errors`,
     `classes effect-console sites generated-docs`,
+  ],
+  [
+    `db/tests/production-error-site-runtime-oracle.test.ts`,
+    `production-errors`,
+    `index-preparation`,
   ],
   // IndexedDB and live-query observers
   [

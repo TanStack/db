@@ -5,6 +5,7 @@ import fc from 'fast-check'
 import * as owner from '../../tests/index-read-domain-oracle.js'
 import * as membership from '../../tests/index-old-membership-oracle.js'
 import * as absence from '../../tests/index-absent-update-oracle.js'
+import * as preparation from '../../tests/prepared-index-work-oracle.js'
 import type { Observation, Verdict } from '../../tests/oracle-config.js'
 
 // Use a property binding for process, rather than NODE_ENV replacement. Each
@@ -16,7 +17,8 @@ const script = build({
       import * as owner from './index-read-domain-oracle.ts'
       import * as membership from './index-old-membership-oracle.ts'
       import * as absence from './index-absent-update-oracle.ts'
-      const owners = { ...owner, ...membership, ...absence }
+      import * as preparation from './prepared-index-work-oracle.ts'
+      const owners = { ...owner, ...membership, ...absence, ...preparation }
       globalThis.process = { env: { NODE_ENV: 'test' } }
       globalThis.receiveIndexReadDomain = (kind, history) => {
         const trace = []
@@ -167,4 +169,13 @@ registerReceivingHistories(
   absence.modelAbsentUpdate,
   absence.checkAbsentUpdate,
   absence.reachedAbsentUpdate,
+)
+
+registerReceivingHistories(
+  'PreparedWork',
+  preparation.preparedWorkArbitrary,
+  preparation.preparedWorkConstructions,
+  preparation.modelPreparedWork,
+  preparation.checkPreparedWork,
+  preparation.reachedPreparedWork,
 )

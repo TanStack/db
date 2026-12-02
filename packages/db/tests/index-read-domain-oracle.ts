@@ -594,18 +594,23 @@ export function reachedOrderedReads(
  * any unique subset of the before-membership keys below that cursor. A stale
  * positional bound therefore cannot admit the upper row under either timing.
  */
-export const exclusiveReentryArbitrary = fc.record({
-  offset: fc.integer({ min: -100, max: 100 }),
-  step: fc.integer({ min: 2, max: 10 }),
-  atUpper: fc.boolean(),
-  lowerEdge: fc.boolean(),
-  limit: fc.integer({ min: 1, max: 8 }),
-})
+export const exclusiveReentryArbitrary: fc.Arbitrary<ExclusiveReentryHistory> =
+  fc.record({
+    offset: fc.integer({ min: -100, max: 100 }),
+    step: fc.integer({ min: 2, max: 10 }),
+    atUpper: fc.boolean(),
+    lowerEdge: fc.boolean(),
+    width: fc.integer({ min: 4, max: 64 }),
+    useFilter: fc.boolean(),
+    limit: fc.integer({ min: 1, max: 8 }),
+  })
 type ExclusiveReentryHistory = {
   offset: number
   step: number
   atUpper: boolean
   lowerEdge: boolean
+  width?: number
+  useFilter?: boolean
   limit: number
 }
 export const exclusiveReentryConstructions = [false, true].flatMap(
@@ -616,19 +621,34 @@ export const exclusiveReentryConstructions = [false, true].flatMap(
         ...history,
         atUpper,
         lowerEdge,
+        width: 4,
+        useFilter: false,
         limit: 8,
       }),
     })),
 )
+// A pure accepting filter exposes stale traversal work without prescribing
+// callback arguments or counts. The same-history work ratio judges the saving.
+exclusiveReentryConstructions.push({
+  name: 'reverse exclusive cursor with filtered wider membership after nested removal',
+  build: (history: ExclusiveReentryHistory): ExclusiveReentryHistory => ({
+    ...history,
+    lowerEdge: false,
+    atUpper: false,
+    width: Math.max(16, history.width ?? 4),
+    useFilter: true,
+    limit: 1,
+  }),
+})
 export const exclusiveReentryLaw =
   'A reverse exclusive cursor excludes rows at or above its value even when a stable comparator removes a disjoint lower row during the read.'
 
 function reentryInput(history: ExclusiveReentryHistory) {
   const values = Array.from(
-    { length: 4 },
+    { length: history.width ?? 4 },
     (_, position) => history.offset + position * history.step,
   )
-  const upper = values[history.lowerEdge ? 1 : 3]!
+  const upper = values[history.lowerEdge ? 1 : values.length - 1]!
   const cursor = upper - (history.atUpper ? 0 : history.step / 2)
   const trigger = history.lowerEdge ? values[0]! : upper
   return { values, trigger, cursor }
@@ -664,8 +684,24 @@ export function driveExclusiveReentry(
   })
   for (const value of values) index.add(value, { value })
   armed = true
-  const read = recordCall(() => index.takeReversed(history.limit, cursor))
-  observe('reverse cursor after nested disjoint removal', { reentered, read })
+  let filterCalled = false
+  const read = recordCall(() =>
+    index.takeReversed(
+      history.limit,
+      cursor,
+      history.useFilter
+        ? () => {
+            filterCalled = true
+            return true
+          }
+        : undefined,
+    ),
+  )
+  observe('reverse cursor after nested disjoint removal', {
+    reentered,
+    read,
+    filterCalled,
+  })
 }
 export function checkExclusiveReentry(
   _history: ExclusiveReentryHistory,
@@ -858,10 +894,20 @@ export function reachedExclusiveReentry(
   history: ExclusiveReentryHistory,
   trace: ReadonlyArray<Observation>,
 ): Array<string> {
-  const actual = trace[0]?.value as { reentered?: boolean } | undefined
+  const actual = trace[0]?.value as
+    { reentered?: boolean; filterCalled?: boolean } | undefined
   return actual?.reentered
     ? [
         `reverse exclusive cursor ${history.atUpper ? 'at' : 'below'} ${history.lowerEdge ? 'lower' : 'upper'} edge after nested removal`,
+        ...(!history.lowerEdge &&
+        !history.atUpper &&
+        (history.width ?? 4) >= 16 &&
+        history.limit === 1 &&
+        actual.filterCalled
+          ? [
+              'reverse exclusive cursor with filtered wider membership after nested removal',
+            ]
+          : []),
       ]
     : []
 }

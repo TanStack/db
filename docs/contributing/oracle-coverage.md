@@ -2935,6 +2935,33 @@ held-request checkpoint. These finite histories leave same-run external durable
 writers, larger overlapping-fetch schedules, and direct-patch provenance after
 Query cache dehydration outside their proven scope.
 
+The full-source lease histories extend the Query ownership oracle at the
+acquisition, release and refresh cuts. The independent ledger follows the
+provider grants held by ordinary and forced leases. It compares provider
+scope and call count, authoritative rows, and live-query rows after each
+settled step. Constructed histories cover static full reuse, function-built
+identity, a forced exact peer beside full-backed peers, equal exact peers
+after the broad lease retires, a public Query listener that outlives the
+adapter lease, and a second already-applied full-key acquisition. In the
+listener history the comparison follows the active narrower rows. Removal of
+the unrelated wider cached rows after that listener leaves is outside the
+claim. The applied-settlement histories hold the real accepted full receipt
+for initial and replacement results and compare narrower rows at the
+narrower receipt, allowing either exact application or waiting for the full
+result. Controlled storage supplies the omitted, unchanged and moved
+retained-scope histories and observes exact provider work, durable owners
+and marker removal. A separate controlled collaborator fault removes the
+full observer after a valid dependent acquisition and requires intentional
+rejection before another acquisition, with and without an ambient process
+binding. It checks the development explanation of the lost observer and
+its dependent under Kyle Mathews's 2026-12-01 decision. It allows compact
+production diagnostics and leaves wording free. The [Chromium receiving
+witness](../../packages/db/e2e/query-db-progress/full-source-lease-witness.spec.ts)
+runs the shared lease, held receipt and observer fault comparisons on the
+browser, including a page with no ambient process binding. These bounded
+witnesses leave arbitrary provider transports, other predicates, native
+persistence and expiry outside this coverage.
+
 A fixed accepted-ownership history acquires three exact subset claims for one
 row, then accepts two complete empty results while an unrelated optimistic
 mutation delays publication. Its independent model stores the latest complete
@@ -9865,8 +9892,17 @@ and locale settings. The shared Node and Chromium receiver compares index
 order and range membership after caller-side options change, including a
 retired accessor, and observes both indexes inside row publication. The
 first index keeps its resolved settings. The newly registered index uses
-the new settings. Custom constructor option changes are outside these
-histories.
+the new settings. Resolved custom string order crosses both index types,
+directions, null placements, and matching or distinct comparison function
+identity. Cold synchronous registration separately checks lexical and numeric
+locale order and relative site work without a subscription or retention clock. The graph preparation histories also replace custom subclass
+options after registration, observe preserved compatibility and eligibility
+during real root or facade index preparation, and compare configured
+subclass reads before and after the grouped application. An explicitly
+fault-injected prepare override reaches the missing default fork after
+admission and checks the typed failure with retained rows and no successful
+change events. Unsupported registration captures unexpected thrown values,
+including undefined, before comparing admission side effects.
 
 The prepared point-write property compares a sorted row table with the
 retained BasicIndex and BTreeIndex before and after installation. It varies
@@ -9875,6 +9911,22 @@ unchanged exact values, and moves to the same or a different comparator
 position. It counts unrelated membership visits against the same native
 point write. Copying an existing BasicIndex bucket fails the work comparison
 even when both published snapshots match.
+The same primary index owner adds `index-update.prepared-repeated-work` with
+synchronous generated histories for repeated exact-bucket adds, distinct order
+slots, existing exact destinations, and bucket retirement/reuse before clear.
+Both built-in indexes are compared with an independent keyed row table after
+every private action, while retained reads stay on the installed table, and
+after installation. Its gap-instrumented `work: { ratio: 1 }` compares the same
+history against the unmodified implementation under the existing 2026-11-12
+speed-saving decision. It does not add an absolute complexity or comparator
+call-count promise. The exclusive-read-reentry grammar also constructs wider
+membership and a pure accepting filter. It keeps the allowed returned-key set
+and uses the same-history work law for stale traversal, without prescribing
+filter callback arguments, counts, or read snapshot timing. The Chromium
+index-read-domain receiver runs the same constructed histories and row-table
+comparisons for both repeated preparation and exclusive reentry; its row
+results do not establish instrumented work counts.
+
 The facade rollback owner checks a single-key update and rollback on a
 larger facade and measures visits to unrelated prior rows. These laws
 cover individual index writes and rollback work. The held-root comparison
@@ -10412,7 +10464,23 @@ accepts unchanged rejection, unchanged no-op, or coherent insertion, and checks
 count, exact membership and relational domains through subsequent removal.
 `index-update.set-draft` separately compares the internal mutable-set helper with
 native Set behavior, including nested installation, insertion order and
-SameValueZero keys. It does not assert private Map marker values.
+SameValueZero keys. The same owner registers `index-update.map-draft` with
+`map-draft-oracle.ts`: a native Map/full-copy reference checks the declared
+MutableMap surface before and after each active-draft action and at immediate
+source installation. Old-draft observations end at installation; subsequent
+actions start a fresh draft. Constructed histories exercise absent deletion before edits,
+after deletion, insertion/deletion and clear; present-undefined deletion;
+overwrite; clear over retained rows; and source-key reinsertion at install.
+The check retains strict deletion results, size, has/get, complete ordered
+entries/keys with multiplicity, and source isolation. Numeric/string scalar
+keys include NaN and signed zero. One open draft is replaced after each install;
+nesting, editable/adopt callbacks, external source writes and live iterator
+mutation remain unexercised. This direct component boundary does not replace
+the retained Node/Chromium prepared-index receiving comparisons. Eight native
+Chromium `staged native Map` histories in the existing queued-index receiving
+spec reuse its model, constructions, production driver and comparison. M40/M57 work
+observations are a separate authority/evidence group. It does not assert
+private Map marker values.
 
 The existing live-query observer owners now compare direct filtered consumers,
 filtered downstream queries, both observer modes, callback order, nested writes,
@@ -10835,3 +10903,38 @@ BasicIndex, BTreeIndex and comparator-group BTreeIndex. Missing-state
 calibrations reject omitted paths. These extend the existing owners; no new
 oracle is introduced. See the [review evidence](oracle-reviews/2026-11-30-core-index-oracle-review.md)
 for source-mutant results, finite limits and the pinned gap runner's unresolved baseline failure.
+
+## Public index-preparation diagnostic receiver
+
+The production-error owner shares its fixture-driven site-message model in
+`packages/db/tests/production-error-site-oracle.ts`.
+`production-errors.index-preparation`, registered by
+`production-error-site-runtime-oracle.test.ts`, calls the real public
+`createIndex()` on a live-query root or child facade with absent, fork-only,
+or install-only private preparation. It records return versus throw, the
+configuration-error classification, name and message at `createIndex rejection`.
+Development uses frozen site 266 text; production and a host without `process`
+use its published code and docs link. This supplements the original source
+census; it does not replace its fixtures, class laws, IDs or budgets.
+
+The finite eighteen-history enumeration crosses those two public receivers,
+three unsupported hook forms and three runtime modes. Node supplies development
+and production. A strictly synchronous controlled call through the ordinary public import
+supplies an undefined `process` binding, with the exact original descriptor
+restored in `finally` before registrar observation or asynchronous cleanup. Each enumerated state
+requires its actual runtime observation and a recorded public call result.
+For the native receiver, `production-error-site-subject.ts` bundles with the neutral platform
+and leaves the runtime `process.env.NODE_ENV` checks intact. The native
+`production-error-site-witness.spec.ts` checks all eighteen histories in
+Chromium, including its naturally absent `process`, against the same model
+and comparison. The controlled Node call is not browser evidence by itself. An alternate
+bundler cannot certify the subject transformed by the mutation runner; the
+registered call deliberately keeps that runner's ordinary source import.
+
+The comparison rejects a wrong diagnostic message, class and return/throw
+kind through bound calibrations. Site 266 has no interpolated input, so this
+is bounded exhaustiveness of the finite diagnostic environment and receiver
+matrix, with no generated-history or constructed-reach claim. Stack formatting,
+Query diagnostic sites, and the graph admission owner's other side effects
+remain outside this formatting judgment. The held-root graph preparation owner
+retains its separate admission and publication laws.

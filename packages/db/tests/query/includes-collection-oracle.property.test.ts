@@ -1679,6 +1679,62 @@ describe(`Collection-valued includes oracle`, () => {
     check: checkHeldRootFacade,
     calibrations: [
       {
+        name: 'rejects changed order eligibility on a private custom draft',
+        law: heldRootFacadeLaw,
+        history: {
+          constructed:
+            'facade BasicIndex subclass retains its comparison configuration',
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === 'first graph preparation read'
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as object), orderEligible: false },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: 'rejects undefined in place of a typed registration failure',
+        law: heldRootFacadeLaw,
+        history: {
+          constructed: 'facade rejects index registration without preparation',
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === 'custom index registration'
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as object),
+                    outcome: 'threw undefined',
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: 'rejects undefined from a malformed advertised preparation',
+        law: heldRootFacadeLaw,
+        history: {
+          constructed:
+            'facade reports a missing fork during fault-injected preparation',
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === 'publication after index registration'
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as object),
+                    outcome: 'threw undefined',
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
         name: `a throwing pending facade edit loses the original subscriber failure`,
         law: heldRootFacadeLaw,
         history: {

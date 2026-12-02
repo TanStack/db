@@ -44,6 +44,7 @@ import {
 } from './includes-wrapper-copy-oracle.js'
 import {
   driveGraphPreparation,
+  graphIndexConfigurationCases,
   graphPreparationCases,
   modelGraphPreparation,
 } from './includes-graph-preparation-oracle.js'
@@ -603,6 +604,11 @@ export const heldRootFacadeCases: ReadonlyArray<FacadeCase> = [
       peerKey: 'NaN',
     },
   },
+  ...graphIndexConfigurationCases.map((graphPreparation) => ({
+    name: graphPreparation,
+    hold: false,
+    graphPreparation,
+  })),
 ]
 
 export const heldRootFacadeArbitrary = () =>

@@ -59,9 +59,10 @@
  * public package entry exports, wherever it is defined, constructed directly
  * under `vi.stubEnv('NODE_ENV', ...)`. Errors that production code builds
  * elsewhere reach users through the same constructors. For error sites, the
- * observation is the source itself, read by `error-sites-oracle.ts`: a site cannot be
- * constructed alone, and the shared `codedMessage` is checked through the
- * classes.
+ * observation is ordinarily the source itself, read by `error-sites-oracle.ts`.
+ * Site 266 additionally reaches its real createIndex rejection on root and
+ * facade Collections, sharing its frozen message model with a native browser
+ * receiver. Its runtime mode guard is preserved in that browser bundle.
  *
  * Limits: the sample inputs per class, and a fixed set of hostile inputs
  * substituted one argument at a time. Messages a caller passes to a base class
@@ -92,6 +93,11 @@ import {
   sitesPath,
 } from './production-error-messages-docs-oracle'
 
+import {
+  errorDocsUrl as docsUrl,
+  modelErrorSiteMessage,
+} from './production-error-site-oracle.js'
+
 const testsDirectory = dirname(fileURLToPath(import.meta.url))
 const devMessages: Record<string, Array<string>> = JSON.parse(
   readFileSync(resolve(testsDirectory, `fixtures/error-messages.json`), `utf8`),
@@ -100,7 +106,6 @@ const developmentOnlyPath = resolve(
   testsDirectory,
   `fixtures/development-only-messages.json`,
 )
-const docsUrl = `https://tanstack.com/db/latest/docs/errors`
 
 /** The production line, as the decision states it. */
 const productionLine = new RegExp(
@@ -591,9 +596,6 @@ describe(`production error messages`, () => {
 
   // The frozen site catalog supplies the development text. The same runtime
   // console boundary receives the documented code line in production.
-  const effectConsoleSites: Record<string, { template: string }> = JSON.parse(
-    readFileSync(sitesPath, `utf8`),
-  )
   const effectConsoleHistories = (
     [`development`, `production`] as const
   ).flatMap((mode) =>
@@ -620,10 +622,7 @@ describe(`production error messages`, () => {
     label: ({ mode, handler, asynchronous, onErrorThrows }) =>
       `${mode} ${asynchronous ? `asynchronous` : `synchronous`} ${handler} failure ${onErrorThrows ? `with an onError failure` : `without onError`}`,
     model: ({ mode, onErrorThrows }) => {
-      const message = (code: number) =>
-        mode === `development`
-          ? effectConsoleSites[code]!.template
-          : `TanStack DB error ${code}: ${docsUrl}#error-${code}`
+      const message = (code: number) => modelErrorSiteMessage(mode, code)
       return onErrorThrows
         ? [
             [message(224), `onError failure`],
