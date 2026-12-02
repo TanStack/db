@@ -4661,7 +4661,7 @@ oracleProperty({
     authority:
       'IndexInterface multimap contract; BaseIndex.preparePublication retained-read isolation. The existing 2026-11-12 oracle work decision separately preserves speed-only savings against the unmodified same-history execution.',
     limits:
-      'Both built-in indexes, finite numeric rows, 16 to 48 initial rows and one to six private writes or exact-bucket retire/reuse pairs before clear. Synchronous same-history work is compared only under gap instrumentation. No comparator call-count, editable identity, elapsed time or absolute complexity bound.',
+      'Both built-in indexes, finite numeric rows, 16 to 48 initial rows and one to six private writes, anchored comparator-equal exact-bucket swaps, or exact-bucket retire/reuse pairs before clear. Synchronous same-history work is compared only under gap instrumentation. No comparator call-count, editable identity, elapsed time or absolute complexity bound.',
   },
   owns: [
     'src/indexes/basic-index.ts',
@@ -4685,6 +4685,15 @@ oracleProperty({
   reached: reachedPreparedWork,
   check: checkPreparedWork,
   calibrations: [
+    {
+      name: 'rejects an omitted comparator-equal swap checkpoint',
+      law: preparedWorkLaw,
+      history: {
+        constructed: 'BTreeIndex: repeated comparator-equal exact-bucket swaps',
+      },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== 'private write 0'),
+    },
     {
       name: 'rejects a lost installed row after repeated private writes',
       law: preparedWorkLaw,

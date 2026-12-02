@@ -33,8 +33,9 @@
  * optimistic inserts. The generated grammar keeps its existing size limits.
  * Constructed conjunction histories move members in and out before snapshots.
  *
- * Every history uses an unindexed Collection, BasicIndex, BTreeIndex, and a
- * built-in BTreeIndex whose custom comparator groups non-null values together.
+ * Every history uses an unindexed Collection, BasicIndex, BTreeIndex, a
+ * built-in BTreeIndex whose custom comparator groups non-null values together,
+ * and a BTree subclass that translates stored keys through its public reads.
  * Comparator-group order never changes exact WHERE equality. Each path checks
  * live queries, initial/noninitial subscribers and peer filters; direct and
  * eligible optimized-only snapshots run after subscription and every write.
@@ -60,6 +61,7 @@ import {
 } from '../oracle-assertion-adapter.js'
 import { oracleProperty } from '../oracle-config.js'
 import { mockSyncCollectionOptions, withOracleCleanup } from '../utils.js'
+import { TranslatingBTreeIndex } from './translating-btree-index.js'
 import {
   MISSING,
   fieldEq,
@@ -85,6 +87,7 @@ import type {
   Row,
 } from './where-predicate-support.js'
 import type { BasicExpression } from '../../src/query/ir.js'
+import type { IndexConstructor } from '../../src/indexes/base-index.js'
 import type {
   History,
   ModelRow,
@@ -176,17 +179,24 @@ type Fault =
   | `entering-update`
   | `stale-snapshot`
   | `comparator-peer`
+  | `untranslated-key`
   | `missing-state:${string}`
 type IndexPath = {
   name: string
-  indexType?: typeof BasicIndex | typeof BTreeIndex
+  indexType?: IndexConstructor<string>
   grouped?: boolean
+  translated?: boolean
 }
 const indexPaths: Array<IndexPath> = [
   { name: `scan` },
   { name: `BasicIndex`, indexType: BasicIndex },
   { name: `BTreeIndex`, indexType: BTreeIndex },
   { name: `BTreeIndex comparator group`, indexType: BTreeIndex, grouped: true },
+  {
+    name: `BTreeIndex translated keys`,
+    indexType: TranslatingBTreeIndex,
+    translated: true,
+  },
 ]
 const transitionState = (path: IndexPath) =>
   `${path.name} conjunction snapshots after membership changes`
@@ -403,6 +413,8 @@ async function observeHistory(
         if (peer) keys = [...new Set([...keys, peer.id])]
       }
       if (!initialSnapshots.has(consumer)) initialSnapshots.set(consumer, keys)
+      if (fault === `untranslated-key` && path.translated)
+        keys = keys.map((key) => `:${key}`)
       record(checkpoint, consumer, keys)
       if (
         checkpoint !== `after subscribe` &&
@@ -563,7 +575,7 @@ async function runHistory(
 }
 
 // The check is `runHistory`: it runs each generated history unindexed, with a
-// BasicIndex, and with ordinary/custom-comparator BTreeIndex paths. It compares
+// BasicIndex, and ordinary/custom-comparator/translating BTreeIndex paths. It compares
 // callback types and every consumer's key set with independent expectations
 // after each checkpoint. The model is `expectedTruth`, the Kleene
 // evaluator, and `expectedVisible`, which adds the touched-row rule for a
@@ -613,7 +625,7 @@ const namedFixedHistories = new Map(
 
 // Every construction changes one matching and one nonmatching row in the
 // same transaction. Generated values, extra rows, and later transactions vary;
-// all four receiving paths must observe this crossing, including exact buckets
+// all receiving paths must observe this crossing, including exact buckets
 // inside a custom comparator's single non-null ordering group.
 function constructTransition(history: History): History {
   const values =
@@ -651,7 +663,7 @@ describe(`WHERE predicate publication oracle`, () => {
     law: {
       statement: `Filtered consumers publish exactly the TRUE rows and their entry/update/exit messages; snapshots reflect that predicate after subscription and each source transaction.`,
       authority: `The SQL three-valued filtering and subscription contract stated at the start of this owner.`,
-      limits: `The bounded predicate and source-transaction grammar on scan, BasicIndex, BTreeIndex and custom comparator-group BTree paths; callback type/key and snapshot membership, without cleanup or restart histories.`,
+      limits: `The bounded predicate and source-transaction grammar on scan, BasicIndex, BTreeIndex, custom comparator-group and translating BTree subclass paths; callback type/key and snapshot membership, without cleanup or restart histories.`,
     },
     owns: [
       'src/collection/index.ts#createCollection',
@@ -711,6 +723,7 @@ describe(`WHERE predicate publication oracle`, () => {
           `entering-update`,
           `stale-snapshot`,
           `comparator-peer`,
+          `untranslated-key`,
           ...transitionStates.map((state) => `missing-state:${state}` as const),
         ] as const
       ).map((fault) => ({

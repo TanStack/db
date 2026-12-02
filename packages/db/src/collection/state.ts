@@ -1543,18 +1543,11 @@ export class CollectionStateManager<
           const row = this.syncedData.get(key)
           if (row !== undefined) syncedData.set(key, row)
         }
-      // The ordinary row transition computes what an index would see. All
-      // storage it writes belongs to the projection during preparation. A
-      // replacement compares every prior row. Other batches compare only
-      // their written keys. Metadata never changes those index inputs.
+      // A replacement compares every prior row. Other batches compare only
+      // their written keys. The index preview writes only its row projection.
+      // Sync metadata and hydration authority belong to application.
       const draft = Object.assign(Object.create(this), {
         syncedData,
-        syncedMetadata: new Map(),
-        syncedCollectionMetadata: new Map(),
-        hydrationSeedKeys: new Set(),
-        hydratedKeys: new Set(),
-        bareHydratedMetadataKeys: undefined,
-        appliedAdapterKeys: undefined,
         rowOrigins: copyRows(this.rowOrigins),
         pendingLocalChanges: copyKeys(this.pendingLocalChanges),
         pendingLocalOrigins: copyKeys(this.pendingLocalOrigins),
@@ -1728,25 +1721,28 @@ export class CollectionStateManager<
         // Keep active local mutations for later source transactions on keys
         // this truncate does not write. Completed attribution is one-use.
         if (!orderedRows) this.syncedData.clear()
-        // A wrapping sync's storage read that keeps seed keys replaces
-        // rows without truncating the source's authority over them or
-        // their metadata. A schema reset on demand truncates all but its
-        // kept seeds (decision 20).
-        const kept = this.clearTruncatedMetadata(
-          this.syncedMetadata,
-          transaction,
-        )
-        if (!transaction.preserveHydrationSeedKeys || kept) {
-          for (const keys of [
-            this.hydrationSeedKeys,
-            this.hydratedKeys,
-            this.bareHydratedMetadataKeys ?? new Set<TKey>(),
-            this.appliedAdapterKeys ?? new Set<TKey>(),
-          ])
-            for (const key of keys.keys()) if (!kept?.has(key)) keys.delete(key)
-          if (this.appliedAdapterKeys) {
-            this.hasAppliedAdapterTruncate = true
-            this.adapterTruncateKeptKeys = new Set(kept)
+        if (!preparing) {
+          // A wrapping sync's storage read that keeps seed keys replaces
+          // rows without truncating the source's authority over them or
+          // their metadata. A schema reset on demand truncates all but its
+          // kept seeds (decision 20).
+          const kept = this.clearTruncatedMetadata(
+            this.syncedMetadata,
+            transaction,
+          )
+          if (!transaction.preserveHydrationSeedKeys || kept) {
+            for (const keys of [
+              this.hydrationSeedKeys,
+              this.hydratedKeys,
+              this.bareHydratedMetadataKeys ?? new Set<TKey>(),
+              this.appliedAdapterKeys ?? new Set<TKey>(),
+            ])
+              for (const key of keys.keys())
+                if (!kept?.has(key)) keys.delete(key)
+            if (this.appliedAdapterKeys) {
+              this.hasAppliedAdapterTruncate = true
+              this.adapterTruncateKeptKeys = new Set(kept)
+            }
           }
         }
         this.virtualPropsCache.clear()
@@ -1784,7 +1780,7 @@ export class CollectionStateManager<
         if (!orderedRows)
           this.writeSyncedRow(this.syncedData, operation, deferOrder)
         if (operation.type === `delete`) {
-          this.syncedMetadata.delete(key)
+          if (!preparing) this.syncedMetadata.delete(key)
           this.rowOrigins.delete(key)
         } else {
           this.rowOrigins.set(key, origin)
@@ -1794,7 +1790,7 @@ export class CollectionStateManager<
         this.pendingLocalChanges.delete(key)
         this.pendingLocalOrigins.delete(key)
         if (!this.isDeferredSyncKey(key)) this.heldOptimisticRows.delete(key)
-        if (!transaction.preserveHydrationSeedKeys?.has(key)) {
+        if (!preparing && !transaction.preserveHydrationSeedKeys?.has(key)) {
           this.hydrationSeedKeys.delete(key)
           this.hydratedKeys.delete(key)
           // A write that brings a deleted row back keeps the metadata the
@@ -1806,7 +1802,7 @@ export class CollectionStateManager<
         }
       }
 
-      this.applySyncMetadataWrites(transaction, !preparing)
+      if (!preparing) this.applySyncMetadataWrites(transaction, true)
     }
     if (orderedRows)
       this.syncedData.installPrepared(orderedRows, hasTruncateSync)

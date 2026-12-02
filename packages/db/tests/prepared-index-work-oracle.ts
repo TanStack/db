@@ -19,7 +19,9 @@
  *
  * Numeric keys and finite numeric values cover both built-in indexes. The
  * grammar crosses private same-bucket adds, distinct ordered slots, moves to
- * an existing exact bucket, and exact-bucket retirement/reuse before clear.
+ * an existing exact bucket, comparator-equal exact-bucket swaps, and
+ * exact-bucket retirement/reuse before clear. Swaps keep an anchor in each
+ * exact bucket, so changing a moving row never retires its comparator group.
  * It does not state callback argument-domain or editable-handle identity laws.
  */
 import fc from 'fast-check'
@@ -34,6 +36,7 @@ const flows = [
   'same-bucket adds',
   'distinct ordered slots',
   'existing exact destination',
+  'comparator-equal exact-bucket swaps',
   'clear after bucket reuse',
 ] as const
 export type PreparedWorkHistory = {
@@ -83,9 +86,14 @@ function plan(history: PreparedWorkHistory) {
         ? key % 2
         : flow === 'existing exact destination'
           ? 10 * Math.floor(key / 2)
-          : 10 * key),
+          : flow === 'comparator-equal exact-bucket swaps' && key < 3
+            ? key === 1
+              ? 2
+              : 1
+            : 10 * key),
   }))
   const actions: Array<Action> = []
+  let moving = rows[2]!
   for (let turn = 0; turn < repeats; turn++) {
     switch (flow) {
       case 'same-bucket adds':
@@ -104,6 +112,12 @@ function plan(history: PreparedWorkHistory) {
           old,
           row: { ...old, value: rows[width - 1]!.value },
         })
+        break
+      }
+      case 'comparator-equal exact-bucket swaps': {
+        const row = { ...moving, value: rows[turn % 2 === 0 ? 1 : 0]!.value }
+        actions.push({ type: 'update', old: moving, row })
+        moving = row
         break
       }
       case 'clear after bucket reuse': {
@@ -247,9 +261,39 @@ export function reachedPreparedWork(
   const writes = trace.filter(({ checkpoint }) =>
     checkpoint.startsWith('private write '),
   ).length
-  return completed && writes === actions.length && history.repeats >= 3
+  return completed &&
+    writes === actions.length &&
+    history.repeats >= 3 &&
+    (history.flow !== 'comparator-equal exact-bucket swaps' ||
+      hasAnchoredComparatorSwaps(history))
     ? [`${history.index}: repeated ${history.flow}`]
     : []
+}
+
+// Public row ownership supplies this premise: every update moves between
+// different exact values at one comparator position, and another row keeps
+// each destination inhabited. This does not read BTree groups or draft state.
+export function hasAnchoredComparatorSwaps(
+  history: PreparedWorkHistory,
+): boolean {
+  const { rows, actions } = plan(history)
+  const table = new Map(rows.map((row) => [row.key, row.value]))
+  return (
+    actions.length >= 3 &&
+    actions.every((action) => {
+      if (action.type !== 'update') return false
+      const { old, row } = action
+      const peers = [...table].filter(([key]) => key !== row.key)
+      const anchored =
+        table.get(row.key) === old.value &&
+        old.value !== row.value &&
+        Math.floor(old.value / 10) === Math.floor(row.value / 10) &&
+        peers.some(([, value]) => value === old.value) &&
+        peers.some(([, value]) => value === row.value)
+      table.set(row.key, row.value)
+      return anchored
+    })
+  )
 }
 
 export function checkPreparedWork(

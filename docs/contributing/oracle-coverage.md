@@ -10312,7 +10312,12 @@ from public rows and reflects the graph in the root subscriber.
 
 The BTree Map oracle forks an ordered tree and checks both tree versions
 after writes that grow or shrink the draft and overwrite the published
-branch. Generated histories also fork inside insert, overwrite, and delete
+branch. It also forks an initially empty tree and one that actually held rows
+before a clear. Both branches are compared with independent Maps before the
+fork premise is recorded, then after independent writes and clear/reuse. Each
+constructed output must establish real empty branches and the cleared origin's
+prior nonempty state; bound missing/false-premise controls check that requirement.
+Generated histories also fork inside insert, overwrite, and delete
 comparisons in a leaf or an internal tree. They read both versions through
 point, range, and ordered operations after the write and subsequent edits.
 The fork workload uses node counts to establish split and merge reach. Its
@@ -10408,7 +10413,10 @@ point write. Copying an existing BasicIndex bucket fails the work comparison
 even when both published snapshots match.
 The same primary index owner adds `index-update.prepared-repeated-work` with
 synchronous generated histories for repeated exact-bucket adds, distinct order
-slots, existing exact destinations, and bucket retirement/reuse before clear.
+slots, existing exact destinations, comparator-equal exact-bucket swaps, and
+bucket retirement/reuse before clear. The swap histories keep an anchor at
+each of two distinct exact values in one comparator group while another key
+alternates between them. Every move keeps both exact buckets inhabited.
 Both built-in indexes are compared with an independent keyed row table after
 every private action, while retained reads stay on the installed table, and
 after installation. Its gap-instrumented `work: { ratio: 1 }` compares the same
@@ -11005,6 +11013,26 @@ review. No passing selection establishes arbitrary callback programs, every
 provider, or universal scheduling coverage.
 
 
+### Open ordered-refetch continuation counterexample
+
+The primary owner is
+`packages/query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`.
+Campaign seed `-2077165445`, path `36:3:2:19:21:25`, property
+`query-db.refetch-ordered-prefix`, unit `random seed: generated`, reaches a
+released window `[0]` where the existing model requires `[0,4]` at step 20.
+The exact replay fails on both `f67618138` and the metadata-preview cleanup.
+The source lacks a backend row that moved before a previously acquired cursor.
+The current-backend window and prefix laws, including the release checkpoint,
+were adopted in [PR #2154](https://github.com/TanStack/db/pull/2154) and retained
+in [issue #2186](https://github.com/TanStack/db/issues/2186). A previously acquired,
+inactive cursor answer can be reused without a provider read during the later
+refill. Ordinary cache reuse remains legal; the refetch's required prefix must
+still be established. No expectation is relaxed.
+This reachable counterexample keeps the ordered-prefix claim open. The needed
+witness must distinguish reusing a retired cursor's cached answer from reading
+the current backend after a held refetch. See the
+[follow-up record](oracle-reviews/2026-12-02-queued-answer-gap-prefix.md).
+
 ### Cold Query DB and ordered loader startup
 
 - **Law.** An acquisition retired before runtime delivery settles as an abort
@@ -11368,7 +11396,13 @@ in each fixed-seed and random campaign, with the same generated run budgets.
 ## B-tree equality conjuncts (#2491)
 
 The WHERE predicate publication oracle runs each history unindexed, with a
-BasicIndex, and with ordinary and custom-comparator BTreeIndex paths. When an
+BasicIndex, and with ordinary, custom-comparator and translating-subclass
+BTreeIndex paths. The subclass stores encoded keys and returns caller keys
+through its public reads. The same independent model checks its snapshots,
+subscriber messages and live-query rows; bypassing that translation fails the
+generated conjunction construction. A missing-path calibration requires the
+subclass's own membership-change checkpoint, and an untranslated-key
+calibration rejects storage keys escaping into a snapshot. When an
 indexed field has a direct equality conjunct, an additional `optimizedOnly`
 snapshot after subscription and every source transaction must equal the same
 independent Kleene result. These checkpoints distinguish an incorrect exact
