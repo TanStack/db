@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createCollection } from '../../src/collection'
 import { eq } from '../../src/query/builder/functions'
-import { Func, PropRef, Value } from '../../src/query/ir'
-import { compileSingleRowExpression } from '../../src/query/compiler/evaluators'
+import { Func, PropRef, Value } from '../../src/query/public-ir'
+import { compileSingleRowExpression } from '../../src/query/compiler/public-evaluators'
 import { DeduplicatedLoadSubset } from '../../src/query/subset-dedupe'
 import type { LoadSubsetOptions } from '../../src/types'
 

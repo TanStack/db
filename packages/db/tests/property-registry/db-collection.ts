@@ -96,6 +96,7 @@ export const properties: ReadonlyArray<string> = [
   `collection-index.signature-classes`,
   `subscription-reentrancy.direct-snapshot`,
   `effect-disposal.joined-callers`,
+  `effect-crash.graph-step-throws`,
   `local-only.direct-write-fixed`,
 ]
 
@@ -205,6 +206,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
     `effect-disposal`,
     `joined-callers`,
   ],
+  [`db/tests/effect-crash-oracle.test.ts`, `effect-crash`, `graph-step-throws`],
   [
     `db/tests/local-only-direct-write-oracle.test.ts`,
     `local-only`,

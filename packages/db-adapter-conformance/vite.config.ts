@@ -3,6 +3,7 @@ import { tanstackViteConfig } from '@tanstack/vite-config'
 import packageJson from './package.json'
 
 const config = defineConfig({
+  define: { __SUPABASE_DB_COLLECTION_VERSION__: JSON.stringify(`test`) },
   test: {
     // Keep the framework's Vitest API in this package's active worker.
     server: { deps: { inline: [`@tanstack/oracles`] } },

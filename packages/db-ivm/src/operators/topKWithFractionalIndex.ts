@@ -38,13 +38,12 @@ export class TopKWithFractionalIndexOperator<
   #state: TopKState<K, T>
 
   constructor(
-    id: number,
     inputA: DifferenceStreamReader<[K, T]>,
     output: DifferenceStreamWriter<[K, IndexedValue<T>]>,
     comparator: (a: T, b: T) => number,
     options: TopKWithFractionalIndexOptions,
   ) {
-    super(id, inputA, output)
+    super(inputA, output)
     this.#state = new TopKState(
       options.offset ?? 0,
       options.limit ?? Infinity,

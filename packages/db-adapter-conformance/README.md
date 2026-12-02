@@ -83,6 +83,32 @@ and changed/unchanged successor checkpoints. The shared-client family separately
 checks request-scoped stream rejection, healthy-peer table changes and recovery.
 Generic result-error coverage remains in the reference and Convex receivers.
 
+## Supabase receiving paths
+
+| Family                                                             | Supabase receiving path                                                                                                                                                                                                                      |
+| ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Eager lifecycle and row fidelity                                   | Shared model in Node and Chromium through controlled PostgREST reads and Realtime delivery. The provider domain includes JSON values.                                                                                                        |
+| Complete-result reload, terminal gate, and initial applied receipt | Shared models in Node and Chromium. The initial receipt receiver controls its application or rejection at public cleanup.                                                                                                                    |
+| Persisted startup                                                  | The shared Query cache-origin and startup history grammar through Supabase options. Node covers controlled storage and file-backed SQLite. The browser witness reopens worker/OPFS.                                                          |
+| Persisted on-demand and overlapping demand                         | Shared persistence model on file-backed Node SQLite and worker/OPFS. The production adapter sends real PostgREST request shapes to the controlled provider. The overlapping-demand fixture puts a tie at Supabase's two-row prefix boundary. |
+| Mutation confirmation                                              | Shared optimistic/confirmation model for HTTP CRUD success and refusal. A separate generated PATCH law and a local PostgREST witness exercise concurrent updates to different columns.                                                       |
+| Shared client ownership                                            | Generated cleanup and startup-failure histories cover different tables on one QueryClient, including equal row keys and delivery after peer cleanup.                                                                                         |
+
+The Supabase E2E job also runs shared backend checks in eager and on-demand
+modes, aggregate parity against PostgREST, and release of a joined Realtime
+channel on first-read failure.
+
+The same-table source-sharing family relies on a documented promise that two
+Collections on the same table share rows and own independent provider
+resources. The Supabase adapter uses one Collection per table and QueryClient.
+It also has no transaction ID wait, PowerSync stream priorities or checkpoint
+API, or adapter-owned persistence hooks. The decoder family requires a
+key-preserving decoder that refuses key changes and reports live decoder
+failures as stream health. Supabase's per-column parser can convert key
+columns, and its current Realtime contract declares no decoder-refusal
+recovery. Value conversion is exercised by the row-fidelity and aggregate
+receivers plus the conversion tests.
+
 ## Eager live-source oracle
 
 `src/eager-live-source-oracle.ts` checks an eager Collection whose provider
@@ -274,7 +300,7 @@ map and [migration log](MIGRATION.md) retain the remaining work.
   the published adapter in eager mode over a real local PowerSync database,
   with per-batch commits and a declared propagation step (`settle`). It runs
   in that package's default `pnpm test`.
-- **PowerSync (Direct)** (`packages/powersync-direct-collection/tests/conformance-driver.ts`):
+- **PowerSync (Direct)** (`packages/powersync-direct-db-collection/tests/conformance-driver.ts`):
   the adapter in eager mode over the real `@powersync/standalone-client`,
   through a fake sync service that writes the protocol's lines, with
   per-batch commits and `retry-policy` (a failed response body). It runs in

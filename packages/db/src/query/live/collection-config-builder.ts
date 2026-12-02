@@ -23,7 +23,7 @@ import { CollectionSubscriber } from './collection-subscriber.js'
 import { getCollectionBuilder } from './collection-registry.js'
 import { LIVE_QUERY_INTERNAL } from './internal.js'
 import { scheduleQueryGraphRun } from './graph-scheduler.js'
-import { hasPendingJoinedWork as hasPendingJoinedSourceWork } from './subset-demand-controller.js'
+import { hasPendingJoinedWork as hasPendingJoinedSourceWork } from './on-demand-runtime.js'
 import {
   buildQueryFromConfig,
   extractCollectionFromSource,

@@ -42,13 +42,12 @@ export class GroupedTopKWithFractionalIndexOperator<
   #window: { offset: number; limit: number }
 
   constructor(
-    id: number,
     inputA: DifferenceStreamReader<[K, T]>,
     output: DifferenceStreamWriter<[K, IndexedValue<T>]>,
     comparator: (a: T, b: T) => number,
     options: GroupedTopKWithFractionalIndexOptions<K, T>,
   ) {
-    super(id, inputA, output)
+    super(inputA, output)
     this.#groupKeyFn = options.groupKeyFn
     this.#window = {
       limit: options.limit ?? Infinity,

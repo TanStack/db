@@ -1,5 +1,13 @@
 import { getContext, setContext } from 'svelte'
 import type { DbClient } from '@tanstack/db'
+import type { Snippet } from 'svelte'
+
+export type DbProviderProps = {
+  client: DbClient
+  /** Set for a root initialized with Svelte hydrate(); nested providers inherit. */
+  hydrating?: boolean
+  children?: Snippet
+}
 
 const dbClientContext = Symbol.for(`@tanstack/svelte-db.DbClient`)
 type DbClientContext = () => DbClient

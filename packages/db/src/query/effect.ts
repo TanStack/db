@@ -7,15 +7,16 @@ import { samePublishedValue } from '../utils.js'
 import { codedMessage, devBuild } from '../error-message.js'
 import { buildHealthTree, healthNode } from '../collection/health-tree.js'
 import { isFailedStatus } from '../live-query-primitives.js'
+import { getIndexRuntimeFromReader } from '../indexes/index-runtime.js'
 import { compileQuery } from './compiler/index.js'
 import { normalizeExpressionPaths } from './compiler/expressions.js'
 import { getCollectionBuilder } from './live/collection-registry.js'
 import { scheduleQueryGraphRun } from './live/graph-scheduler.js'
 import {
-  SubsetDemandController,
+  getLoadedOnDemandRuntime,
   hasPendingJoinedWork as hasPendingJoinedSourceWork,
-} from './live/subset-demand-controller.js'
-import { OrderedSourceLoader } from './live/ordered-source-loader.js'
+  loadOnDemandRuntime,
+} from './live/on-demand-runtime.js'
 import {
   buildQueryFromConfig,
   computeSubscriptionOrderByHints,
@@ -27,6 +28,8 @@ import {
   sourcePermitsInitialReadiness,
   splitUpdates,
 } from './live/utils.js'
+import type { OrderedSourceLoader } from './live/ordered-source-loader.js'
+import type { SubsetDemandController } from './live/subset-demand-controller.js'
 import type { RootStreamBuilder } from '@tanstack/db-ivm'
 import type { Collection } from '../collection/index.js'
 import type { CollectionSubscription } from '../collection/subscription.js'
@@ -137,10 +140,11 @@ export interface EffectConfig<
 
   /**
    * Called when a source crashes, fails its first load before the effect's
-   * initial-query readiness, or is cleaned up while the effect reads it, and
-   * when a subset load the effect requests from a source, or its release,
-   * fails, before or after that readiness. A cascade cleanup that ends the
-   * effect does not call it.
+   * initial-query readiness, or is cleaned up while the effect reads it, when
+   * a subset load the effect requests from a source, or its release, fails,
+   * before or after that readiness, and when a step of the effect's own graph
+   * throws (a `fn.select` that fails, a row that hashing rejects). A cascade
+   * cleanup that ends the effect does not call it.
    * The effect is automatically disposed after this callback fires. If not
    * provided, the error is logged to console.error.
    */
@@ -460,7 +464,7 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
   private readonly lazySourcesCallbacks =
     createSourceRecord<LazyCollectionCallbacks>()
   private readonly lazySources = new Set<string>()
-  private readonly demand = new SubsetDemandController()
+  private demand: SubsetDemandController | undefined
   // OrderBy optimization info populated by the compiler when limit is present
   private readonly optimizableOrderByCollections =
     createSourceRecord<OrderByOptimizationInfo>()
@@ -740,36 +744,50 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
         }
       }
 
-      // For ordered aliases with an index, trigger the initial limited snapshot.
+      // For ordered queries with a limit, track published row values so ordered
+      // window repairs only emit updates when the projected value actually changes.
+      if (
+        orderByInfo ||
+        (this.query.limit !== undefined &&
+          this.query.orderBy &&
+          this.query.orderBy.length > 0)
+      ) {
+        this.publishedRows = new Map()
+      }
+
+      // For ordered aliases with an index or on-demand source, trigger the initial limited snapshot.
       // This loads only the top N rows rather than the entire collection.
       if (orderByInfo) {
-        this.publishedRows = new Map()
-        const loader = new OrderedSourceLoader(
-          orderByInfo,
-          subscription,
-          alias,
-          (result, holdPublication) => {
-            this.trackInitialLoad(result)
-            const holdsInitialPublication =
-              this.skipInitial && !this.initialLoadComplete
-            if (holdPublication || holdsInitialPublication) {
-              this.trackOrderedPublication(
-                Promise.resolve(result),
-                () => subscription.pendingTruncateReplacement,
-              )
-            }
-          },
-          () => false,
-          undefined,
-          () =>
-            orderByInfo.joinedFilterSourceIds?.some((joinedSourceId) =>
-              this.hasPendingJoinedWork(joinedSourceId),
-            ) ?? false,
-        )
-        this.orderedLoaders.set(sourceId, loader)
         let replayCompletion: Promise<void> | undefined
+        const startLoader = (LoaderCtor: typeof OrderedSourceLoader) => {
+          if (this.disposed) return
+          const loader = new LoaderCtor(
+            orderByInfo,
+            subscription,
+            alias,
+            (result, holdPublication) => {
+              this.trackInitialLoad(result)
+              const holdsInitialPublication =
+                this.skipInitial && !this.initialLoadComplete
+              if (holdPublication || holdsInitialPublication) {
+                this.trackOrderedPublication(
+                  Promise.resolve(result),
+                  () => subscription.pendingTruncateReplacement,
+                )
+              }
+            },
+            () => false,
+            undefined,
+            () =>
+              orderByInfo.joinedFilterSourceIds?.some((joinedSourceId) =>
+                this.hasPendingJoinedWork(joinedSourceId),
+              ) ?? false,
+          )
+          this.orderedLoaders.set(sourceId, loader)
+          loader.start()
+        }
         followOrderedReplay = (replay) => {
-          loader.resetCursor()
+          this.orderedLoaders.get(sourceId)?.resetCursor()
           if (replay === replayCompletion) return
           replayCompletion = replay
           void replay
@@ -777,7 +795,7 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
               () => {
                 if (this.disposed || replayCompletion !== replay) return
                 replayCompletion = undefined
-                loader.settleFullSourceReplay()
+                this.orderedLoaders.get(sourceId)?.settleFullSourceReplay()
                 this.scheduleGraphRun()
               },
               () => {
@@ -788,16 +806,36 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
         }
         this.unsubscribeCallbacks.add(
           collection.on(`truncate`, () => {
-            if (!subscription.pendingTruncateReplacement) loader.resetCursor()
+            if (!subscription.pendingTruncateReplacement)
+              this.orderedLoaders.get(sourceId)?.resetCursor()
           }),
         )
-        loader.start()
+        const LoaderCtor =
+          getIndexRuntimeFromReader(orderByInfo.index)?.OrderedSourceLoader ??
+          getLoadedOnDemandRuntime()?.OrderedSourceLoader
+        if (LoaderCtor) {
+          startLoader(LoaderCtor)
+        } else {
+          const pendingStart = loadOnDemandRuntime()
+            .then((runtime) => {
+              startLoader(runtime.OrderedSourceLoader)
+              if (!this.disposed) this.scheduleGraphRun()
+            })
+            .catch((error: unknown) =>
+              this.onSourceError(normalizeError(error)),
+            )
+          this.trackInitialLoad(pendingStart)
+          this.trackOrderedPublication(
+            pendingStart,
+            () => subscription.pendingTruncateReplacement,
+          )
+        }
         // The sync adapter reports that served pages may have shifted after
         // its own refetch. Re-establish the window with a bounded repair.
         this.unsubscribeCallbacks.add(
           collection.on(`loadedSubsets:invalidated`, () => {
             if (this.disposed) return
-            loader.revalidateLoadedCoverage()
+            this.orderedLoaders.get(sourceId)?.revalidateLoadedCoverage()
             this.scheduleGraphRun()
           }),
         )
@@ -909,7 +947,8 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
     plan: LazyDemandPlan,
     keys: Set<unknown>,
   ): void {
-    const update = this.demand.setDemand(subscription, plan, keys)
+    const demand = (this.demand ??= new plan.SubsetDemandController())
+    const update = demand.setDemand(subscription, plan, keys)
     if (update.ready instanceof Promise) {
       this.trackInitialLoad(update.ready)
       // Each segment reports its own failure through the subscription. Consume
@@ -1052,6 +1091,11 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
       ) {
         this.initialLoadComplete = true
       }
+    } catch (error) {
+      // A graph step that throws leaves operator state partly applied, so the
+      // Effect fails closed: the source-error path reports once and disposes,
+      // as a live query does on the same throw.
+      this.onSourceError(normalizeError(error))
     } finally {
       this.isGraphRunning = false
     }
@@ -1231,7 +1275,7 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
       joinedSourceId,
       this.lazySourcesCallbacks,
       this.subscriptions,
-      (planId) => this.demand.hasPendingDemand(planId),
+      (planId) => this.demand?.hasPendingDemand(planId) ?? false,
     )
   }
 
@@ -1260,7 +1304,7 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
     this.pendingInitialLoads.clear()
     this.orderedPublicationFailed = false
     this.lazySources.clear()
-    this.demand.clear()
+    this.demand?.clear()
     this.builderDependencies.clear()
     for (const loader of this.orderedLoaders.values()) loader.dispose()
     this.orderedLoaders.clear()

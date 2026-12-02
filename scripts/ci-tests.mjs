@@ -121,6 +121,7 @@ const packageJobs = {
     pkg(conformance, reference, `fixed`), // 261
     pkg(powersync), // 232
     pkg(query), // 220
+    pkg(`@tanstack/supabase-db-collection`),
     pkg(query, `tests/refetch-ordered-prefix-oracle.test.ts`), // 172
     pkg(electric), // 150
     pkg(powersync, baseline, `fixed`), // 48
@@ -129,8 +130,8 @@ const packageJobs = {
   // Direct is a new package on this branch. Keep its eager campaigns in
   // separate processes, as the other costly collection receivers do.
   'collections-5': [
-    ...parts(`@tanstack/powersync-direct-collection`, liveSource),
-    pkg(`@tanstack/powersync-direct-collection`),
+    ...parts(`@tanstack/powersync-direct-db-collection`, liveSource),
+    pkg(`@tanstack/powersync-direct-db-collection`),
   ],
   // The repository scripts' oracles, which the lint job ran before. Their
   // histories run ESLint and Node in child processes. lint-scope runs whole

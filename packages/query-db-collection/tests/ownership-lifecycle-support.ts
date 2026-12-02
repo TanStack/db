@@ -5,7 +5,13 @@
  */
 
 import { QueryClient, hashKey } from '@tanstack/query-core'
-import { DbClient, IR, collectionOptions, createCollection } from '@tanstack/db'
+import {
+  DbClient,
+  IR,
+  collectionOptions,
+  createCollection,
+  inArray,
+} from '@tanstack/db'
 import { expect, vi } from 'vitest'
 
 import { createDeferred } from '../../db/src/deferred.js'
@@ -433,10 +439,10 @@ export function categorySubset(
   category: `detail` | `list` | `peer`,
 ): LoadSubsetOptions {
   return {
-    where: new IR.Func(`in`, [
+    where: inArray(
       new IR.PropRef([`category`]),
       new IR.Value([`shared`, category]),
-    ]),
+    ),
   }
 }
 

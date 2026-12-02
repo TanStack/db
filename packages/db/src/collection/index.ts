@@ -8,6 +8,7 @@ import {
 } from '../errors'
 import { devBuild } from '../error-message'
 import { getBuilderFromConfig } from '../query/live/collection-registry.js'
+import { loadOnDemandRuntime } from '../query/live/on-demand-runtime.js'
 import { validateCollectionIndexing } from './validate-indexing.js'
 import { validateCollectionConfig } from './validate-config'
 import { currentStateAsChanges } from './change-events'
@@ -415,6 +416,7 @@ export class CollectionImpl<
   private _events: CollectionEventsManager
   private _changes: CollectionChangesManager<TOutput, TKey, TSchema, TInput>
   public _lifecycle: CollectionLifecycleManager<TOutput, TKey, TSchema, TInput>
+  /** @internal Sync machinery; its member names are not a supported API. */
   public _sync: CollectionSyncManager<TOutput, TKey, TSchema, TInput>
   private _indexes: CollectionIndexesManager<TOutput, TKey, TSchema, TInput>
   private _mutations: CollectionMutationsManager<
@@ -458,6 +460,10 @@ export class CollectionImpl<
       this.id = config.id
     } else {
       this.id = safeRandomUUID()
+    }
+
+    if (config.syncMode === `on-demand`) {
+      void loadOnDemandRuntime()
     }
 
     // Set default values for optional config properties
@@ -673,6 +679,16 @@ export class CollectionImpl<
   /** @internal */
   public _hasHydratedKey(key: TKey): boolean {
     return this._state.hydratedKeys.has(key)
+  }
+
+  /** @internal Whether a DbClient seed supplied absent row metadata. */
+  public _hasBareHydratedMetadata(key: TKey): boolean {
+    return this._state.hasBareHydratedMetadata(key)
+  }
+
+  /** @internal Target recovered metadata at the current open sync transaction. */
+  public _captureBaselineRowMetadata() {
+    return this._sync.captureBaselineRowMetadata()
   }
 
   /** @internal */
