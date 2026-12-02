@@ -13,6 +13,7 @@ import { getPreparedSources } from './source-id-bindings'
 import type { UseLiveQueryConfig } from './useLiveQuery'
 import type {
   Collection,
+  CollectionStatus,
   Context,
   DbClient,
   GetResult,
@@ -116,18 +117,24 @@ export class SuspenseBinding {
         if (cache.get(entryKey) === entry) cache.delete(entryKey)
         removeStatusListener()
       }
+      const releaseOnTerminal = (status: CollectionStatus) => {
+        if (status === `cleaned-up`) release()
+        // Preserve failures through React's immediate retry.
+        else if (status === `error` || status === `crashed`)
+          setTimeout(release, 0)
+      }
       const entry = { collection, windowOwner, release }
       this.entry = entry
       cache.set(entryKey, entry)
       const removeStatusListener = collection.on(
         `status:change`,
         ({ status }) => {
-          if (status === `cleaned-up`) release()
-          // Preserve failures through React's immediate retry.
-          else if (status === `error` || status === `crashed`)
-            setTimeout(release, 0)
+          releaseOnTerminal(status)
         },
       )
+      // compile() can synchronously transition the collection to a terminal
+      // status before the listener above is attached.
+      releaseOnTerminal(collection.status)
     }
     return collection
   }
