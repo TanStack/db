@@ -14,12 +14,11 @@ export class FilterOperator<T> extends LinearUnaryOperator<T, T> {
   #f: (data: T) => boolean
 
   constructor(
-    id: number,
     inputA: DifferenceStreamReader<T>,
     output: DifferenceStreamWriter<T>,
     f: (data: T) => boolean,
   ) {
-    super(id, inputA, output)
+    super(inputA, output)
     this.#f = f
   }
 

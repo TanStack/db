@@ -9,8 +9,10 @@ import type { Temporal } from 'temporal-polyfill'
 // Value specs. A spec is plain data, so the model never reads production
 // objects. Kinds name contract rules, not production's marker/header/body
 // split. `ref` is production's reference leaf. Two kinds exist only in this
-// model: `twice` is one child that the driver shares or copies, and `back` is
-// a back edge to an ancestor container.
+// model: `twice` is one child that the driver shares or copies, `shared` is a
+// child realized once per value and referenced from every `shared` node with
+// its id (constructed histories only; the random grammar never draws it), and
+// `back` is a back edge to an ancestor container.
 
 export type Spec =
   | { k: `num`; v: number }
@@ -24,15 +26,27 @@ export type Spec =
   | { k: `date`; t: number }
   | { k: `bin`; bytes: Array<number> }
   | { k: `temporal`; i: number }
-  | { k: `regex`; source: string; flags: string; lastIndex: number; p?: Spec }
+  // A `lastIndex` header is a number, or a plain object that D2 compares by
+  // identity (`===`) and that `hash` refuses: no structural digest can mirror
+  // an identity comparison. The object is shared by id across a pair.
+  | {
+      k: `regex`
+      source: string
+      flags: string
+      lastIndex: number | ObjectHeader
+      p?: Spec
+    }
   | { k: `array`; items: Array<Spec | null>; p?: Spec }
   | { k: `twice`; child: Spec }
+  | { k: `shared`; id: number; child: Spec }
   | { k: `map`; entries: Array<[Spec, Spec]> }
   | { k: `set`; items: Array<Spec> }
   | { k: `obj`; entries: Array<[string, Spec]>; syms: Array<[number, Spec]> }
   | { k: `back`; up: number }
 
 export type RefKind = `fn` | `handle` | `file` | `bigbin`
+/** A plain object held as a RegExp `lastIndex`, one object per id. */
+export type ObjectHeader = { k: `object-header`; id: number }
 
 export const TEMPORALS: ReadonlyArray<[keyof typeof Temporal, string]> = [
   [`PlainDate`, `2024-01-15`],
@@ -124,7 +138,15 @@ export function canon(spec: Spec): unknown {
     case `temporal`:
       return [`temporal`, TEMPORALS[spec.i]]
     case `regex`:
-      return [`regex`, spec.source, spec.flags, spec.lastIndex, props(spec.p)]
+      return [
+        `regex`,
+        spec.source,
+        spec.flags,
+        typeof spec.lastIndex === `number`
+          ? spec.lastIndex
+          : [`object-header`, spec.lastIndex.id],
+        props(spec.p),
+      ]
     case `array`:
       return [
         `array`,
@@ -137,6 +159,9 @@ export function canon(spec: Spec): unknown {
     case `twice`:
       // A shared child and a copied child have the same identity.
       return [`array`, 2, [0, 1].map((index) => [index, inner(spec.child)]), []]
+    case `shared`:
+      // Sharing is invisible to identity.
+      return inner(spec.child)
     case `map`:
       return [
         `map`,
@@ -197,7 +222,10 @@ const leafArb: fc.Arbitrary<Spec> = fc.oneof(
     k: fc.constant(`regex` as const),
     source: fc.constantFrom(`a`, `b`),
     flags: fc.constantFrom(``, `g`),
-    lastIndex: fc.nat(1),
+    lastIndex: fc.oneof(
+      { weight: 3, arbitrary: fc.nat(1) },
+      fc.record({ k: fc.constant(`object-header` as const), id: fc.nat(1) }),
+    ),
   }),
 )
 
@@ -235,8 +263,10 @@ const specArb = fc.letrec<{ spec: Spec }>((tie) => ({
         fc.tuple(fc.constantFrom(...OBJECT_KEYS), tie(`spec`)),
         { maxLength: 3, selector: ([key]) => key },
       ),
+      // Two symbol keys reach the hash's symbol-order sort; the realization
+      // inserts them in either order.
       syms: fc.uniqueArray(fc.tuple(fc.nat(1), tie(`spec`)), {
-        maxLength: 1,
+        maxLength: 2,
         selector: ([id]) => id,
       }),
     }),
@@ -266,7 +296,7 @@ export function nodes(
         items: spec.items.map((old, i) => (i === index ? next : old)),
       })),
     )
-  else if (spec.k === `twice`)
+  else if (spec.k === `twice` || spec.k === `shared`)
     child(spec.child, (next) => ({ ...spec, child: next }))
   else if (spec.k === `map`)
     spec.entries.forEach(([key, value], index) => {
@@ -349,7 +379,16 @@ function nearMiss(spec: Spec, choice: number): [Mutation, Spec] {
       return [`header`, { ...spec, i: (spec.i + 1) % TEMPORALS.length }]
     case `regex`:
       return choice % 3 === 0
-        ? [`header`, { ...spec, lastIndex: spec.lastIndex + 1 }]
+        ? [
+            `header`,
+            {
+              ...spec,
+              lastIndex:
+                typeof spec.lastIndex === `number`
+                  ? spec.lastIndex + 1
+                  : { k: `object-header`, id: 1 - spec.lastIndex.id },
+            },
+          ]
         : choice % 3 === 1
           ? [`header`, { ...spec, flags: spec.flags ? `` : `g` }]
           : [`property`, { ...spec, p: num(1) }]
@@ -378,6 +417,11 @@ function nearMiss(spec: Spec, choice: number): [Mutation, Spec] {
                   syms: [],
                 },
               ]
+    case `shared`: {
+      // The change reaches every reference of the shared child.
+      const [mutation, child] = nearMiss(spec.child, choice)
+      return [mutation, { ...spec, child }]
+    }
     case `twice`:
       // A shared child on one side against two different copies on the other
       // tests that equality's revisit check keys on both objects.

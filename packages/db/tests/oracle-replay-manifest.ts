@@ -1744,7 +1744,17 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/hash-identity-oracle.property.test.ts`,
     `ivm`,
-    `hash-identity hash-identity-cycles`,
+    `hash-identity hash-identity-shared hash-caps hash-dense-array-sorts hash-reference-leaves`,
+  ],
+  [
+    `db-ivm/tests/hash-identity-cycles-oracle.property.test.ts`,
+    `ivm`,
+    `hash-identity-cycles`,
+  ],
+  [
+    `db-ivm/tests/hash-identity-hidden-oracle.property.test.ts`,
+    `ivm`,
+    `hash-identity-hidden`,
   ],
   [
     `db-ivm/tests/multiset-consolidate-oracle.property.test.ts`,
@@ -1769,7 +1779,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/index-refinement-oracle.property.test.ts`,
     `ivm`,
-    `index-refinement`,
+    `index-refinement index-bucket-promotion index-update-work index-atomic-promotion index-hash-collision index-deep-cached-values index-get-snapshot index-append-rejection`,
   ],
   [
     `offline-transactions/tests/KeyScheduler-oracle.property.test.ts`,
@@ -2551,6 +2561,11 @@ const replayTestNames = new Map([
   ],
   [`ivm.hash-identity`, `ivm\\.hash-identity > random seed`],
   [`ivm.hash-identity-cycles`, `ivm\\.hash-identity-cycles > random seed`],
+  [`ivm.hash-identity-hidden`, `ivm\\.hash-identity-hidden > random seed`],
+  [`ivm.hash-identity-shared`, `ivm\\.hash-identity-shared > random seed`],
+  [`ivm.hash-caps`, `ivm\\.hash-caps > random seed`],
+  [`ivm.hash-dense-array-sorts`, `ivm\\.hash-dense-array-sorts > random seed`],
+  [`ivm.hash-reference-leaves`, `ivm\\.hash-reference-leaves > random seed`],
   [`ivm.hash-value`, `ivm\\.hash-value > random seed`],
   [`ivm.incrementalization-law`, `ivm\\.incrementalization-law > random seed`],
   [`ivm.topk-support-window`, `ivm\\.topk-support-window > random seed`],
@@ -2592,6 +2607,16 @@ const replayTestNames = new Map([
     `ivm\\.topk-fractional-keyed-grouped > random seed`,
   ],
   [`ivm.index-refinement`, `ivm\\.index-refinement > random seed`],
+  [`ivm.index-bucket-promotion`, `ivm\\.index-bucket-promotion > random seed`],
+  [`ivm.index-update-work`, `ivm\\.index-update-work > random seed`],
+  [`ivm.index-atomic-promotion`, `ivm\\.index-atomic-promotion > random seed`],
+  [`ivm.index-hash-collision`, `ivm\\.index-hash-collision > random seed`],
+  [
+    `ivm.index-deep-cached-values`,
+    `ivm\\.index-deep-cached-values > random seed`,
+  ],
+  [`ivm.index-get-snapshot`, `ivm\\.index-get-snapshot > random seed`],
+  [`ivm.index-append-rejection`, `ivm\\.index-append-rejection > random seed`],
   [`ivm.murmur-stream`, `ivm\\.murmur-stream > random seed`],
   [`ivm.reduce-fast-path`, `ivm\\.reduce-fast-path > random seed`],
   [`group-result-key.groups`, `group-result-key\\.groups > random seed`],
