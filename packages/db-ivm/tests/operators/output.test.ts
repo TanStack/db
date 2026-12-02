@@ -91,7 +91,6 @@ test(`output preserves its public constructor and independent subclass methods`,
     }
   }
   const operator = new Consumer(
-    0,
     writer.newReader(),
     forwarded,
     () => callbacks++,

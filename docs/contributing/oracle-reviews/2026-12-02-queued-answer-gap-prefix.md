@@ -124,3 +124,41 @@ and scoped types, lint, formatting and the exact cache check pass. Comparing
 all twenty receiving records preserves every history, premise, checkpoint and
 verdict after the intentional rename of 74 observation fields. The failure was
 a missed pre-push cache check, not a production or model-law change.
+
+
+## Integration with main at caa134ab43
+
+The normal merge combines `de32394d34` with `caa134ab43`. Main removed D2
+operator IDs. The renamed `d2-work-oracle.test.ts` production driver drops the
+four ID arguments and takes its input from constructor parameter zero. Its two
+laws, models, histories, run budgets, reach checks and comparisons are unchanged.
+The ordinary unfinalized-graph test stays in `d2-work.test.ts`. Both coverage-map
+conflicts contain formatting changes on main's side; the merge keeps the branch's
+judgments and main's cleanly merged additions. Independent bounded review found
+no defect in those resolutions.
+
+The combined source passes all 1,766 IVM tests in 62 files, the 19-test D2
+selection, the ten Effect crash checks, full IVM and DB test type programs, and
+the focused changed Query type program. All 964 committed Chromium receiving
+cases pass without skipped, unexpected or flaky results. The private-name cache
+retains 759 assignments; its check, changed-file oracle lint and formatting pass.
+
+A package-default Query selection produced 576 passing checks and four failures.
+Both campaigns of `query-db.refetch-ordered-report-application` failed the
+constructed index-comparison fault for static and function Query keys. They
+recorded `{ baseHasKey: false, outcome: 'pending', injectedFaults: 1 }` at
+`released answer`; fixed seed `20261201`, random seed `1086839113`, path `0`.
+Actual module resolution then identified another checkout's old built DB package
+through the local dependency link. That run does not judge the combined source.
+Independent runs with explicit source aliases pass the unchanged fault histories
+on both the merged source and the branch parent. The correct source
+rejects the receipt with the original index cause and retains the base row at
+the unchanged release cut. No model, history, checkpoint or production change is
+justified by that setup failure. The complete source-bound Query selection then passes all 580 checks in three
+files. The original mixed-checkout run remains preserved as setup evidence.
+
+The earlier Linux build, consumer and size results remain attributed to
+`5ae513eba`. Fresh combined-source verification is pending. The separate
+Round 2 focused gap run retains its frozen `0f0536861` source and original
+budgets. Neither its baseline progress nor this merge closes a mutation gap or
+establishes PR readiness.

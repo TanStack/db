@@ -95,20 +95,9 @@ oracleProperty({
     const first = new DifferenceStreamWriter<number>()
     const second = new DifferenceStreamWriter<number>()
     const steps = [
-      new MapOperator(
-        graph.getNextOperatorId(),
-        input.connectReader(),
-        first,
-        (value) => value + 1,
-      ),
-      new MapOperator(
-        graph.getNextOperatorId(),
-        first.newReader(),
-        second,
-        (value) => value * 2,
-      ),
+      new MapOperator(input.connectReader(), first, (value) => value + 1),
+      new MapOperator(first.newReader(), second, (value) => value * 2),
       new OutputOperator(
-        graph.getNextOperatorId(),
         second.newReader(),
         new DifferenceStreamWriter(),
         (message) => {
@@ -246,10 +235,10 @@ oracleProperty({
   driver: (history, observe) => {
     const graph = new D2()
     const operator = (
-      input: ConstructorParameters<typeof CountingOperator>[1],
+      input: ConstructorParameters<typeof CountingOperator>[0],
       writer: DifferenceStreamWriter<number>,
     ) => {
-      const op = new CountingOperator(graph.getNextOperatorId(), input, writer)
+      const op = new CountingOperator(input, writer)
       graph.addOperator(op)
       return op
     }

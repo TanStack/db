@@ -9,7 +9,6 @@ import type { ID2, IStreamBuilder, PipedOperator } from './types.js'
 
 export class D2 implements ID2 {
   #operators: Array<UnaryOperator<any> | BinaryOperator<any>> = []
-  #nextOperatorId = 0
   #finalized = false
 
   constructor() {}
@@ -18,11 +17,6 @@ export class D2 implements ID2 {
     if (this.#finalized) {
       throw new Error(`Graph already finalized`)
     }
-  }
-
-  getNextOperatorId(): number {
-    this.#checkNotFinalized()
-    return this.#nextOperatorId++
   }
 
   newInput<T>(): RootStreamBuilder<T> {

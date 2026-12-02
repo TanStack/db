@@ -44,6 +44,7 @@ type Attempt = {
   load: LoadSubsetOptions
   admitted: number
   raw?: number
+  rawSettled?: boolean
   settlement: `pending` | `fulfilled` | `rejected`
   signal?: AbortSignal
 }
@@ -96,11 +97,15 @@ export async function observePersistedDemandPeer(
   id: string,
   factory: DemandReceivingFactory,
   open: () => Promise<DemandReceivingSession> | DemandReceivingSession,
+  finitePrefixWidth = 4,
 ): Promise<DemandPeerResult> {
   const rows = Array.from({ length: history.size }, (_, offset) => ({
     id: `row-${offset + 1}`,
     group: `a`,
-    rank: history.tied && offset === 4 ? 4 : offset + 1,
+    rank:
+      history.tied && offset === finitePrefixWidth
+        ? finitePrefixWidth
+        : offset + 1,
     value: `saved-${offset + 1}`,
   }))
   const waitMs = 1000
@@ -175,14 +180,19 @@ export async function observePersistedDemandPeer(
             if (!attempt) throw new Error(`Peer raw load has no admission`)
             attempt.raw = Date.now()
             const load = snapshot(request)
-            const settled = () =>
+            const settled = () => {
+              attempt.rawSettled = true
               events.push({
                 type: `settled`,
                 load,
                 current: true,
                 aborted: request.signal?.aborted,
               })
-            const failed = () => events.push({ type: `failed`, load })
+            }
+            const failed = () => {
+              attempt.rawSettled = false
+              events.push({ type: `failed`, load })
+            }
             const result = loadSubset(request)
             if (result === true) settled()
             else void result.then(settled, failed)
@@ -366,13 +376,15 @@ export async function observePersistedDemandPeer(
         ),
       `large suffix restore accepted behind optimistic hold`,
     )
+    const suffixKeys = new Set(
+      rows.slice(finitePrefixWidth).map((row) => row.id),
+    )
     const acceptedSuffix = second.batches
       .filter((batch) => batch.pending)
       .flatMap((batch) =>
-        batch.rows
-          .filter((row) => Number(row.id.slice(`row-`.length)) >= 5)
-          .map((row) => row.id),
+        batch.rows.map((row) => row.id).filter((key) => suffixKeys.has(key)),
       )
+    const boundaryPeer = `row-${finitePrefixWidth + 1}`
     const appliedBeforeAnswer = copyRows(
       second.source.collection.base.values(),
     ).map((row) => row.id)
@@ -408,15 +420,18 @@ export async function observePersistedDemandPeer(
       .flatMap((event) =>
         event.type === `rows` ? event.rows.map(([key]) => key) : [],
       )
-    if (!providerPrefix.length || providerPrefix.includes(`row-5`))
+    if (
+      !providerPrefix.length ||
+      providerPrefix.some((key) => suffixKeys.has(key))
+    )
       throw new Error(
         `Small reply was not a strict finite prefix before the saved suffix`,
       )
     reached.add(`finite small prefix consumed before large raw acquisition`)
     if (
       history.tied &&
-      acceptedSuffix.includes(`row-5`) &&
-      providerPrefix.includes(`row-4`)
+      acceptedSuffix.includes(boundaryPeer) &&
+      providerPrefix.includes(`row-${finitePrefixWidth}`)
     )
       reached.add(`saved suffix shares finite prefix boundary rank`)
     await releaseHold()
@@ -427,6 +442,18 @@ export async function observePersistedDemandPeer(
         ),
       `large raw acquisition after restore application`,
     )
+    // The small provider answer is already consumed. Its raw settlement
+    // follows application of the released receipt; wait for that defined
+    // boundary before reading the peer, independently of its readiness.
+    const small = second.attempts.find(
+      (attempt) => attempt.owner === `small` && attempt.raw !== undefined,
+    )!
+    await until(
+      () => small.rawSettled !== undefined,
+      `small raw load settles after apply`,
+    )
+    if (!small.rawSettled)
+      throw new Error(`Small raw load rejected after apply`)
     const capture = async (name: string) => {
       await second.drain()
       const now = Date.now()
