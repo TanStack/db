@@ -218,7 +218,7 @@ export function createOnDemandSettlementReceiving(
         throw new Error(
           `The current lease did not have one pending establishing receipt`,
         )
-      held = snapshot({ lease: lease.id, receipt: matching[0].id })
+      held = snapshot({ lease: lease.id, receipt: matching[0]!.id })
     },
     report: (): SettlementPremise => {
       if (!held || !error)
