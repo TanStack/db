@@ -47,7 +47,7 @@ import {
 import { PropRef } from '../../src/query/ir.js'
 import { computeSubscriptionOrderByHints } from '../../src/query/live/utils.js'
 import { buildCursor, canExpressCursorOrder } from '../../src/utils/cursor.js'
-import { canOptimizeExpression } from '../../src/utils/index-optimization.js'
+import { optimizeExpressionWithIndexes } from '../../src/utils/index-optimization.js'
 import { compileSingleRowExpression } from '../../src/query/compiler/evaluators.js'
 import { oracleProperty } from '../oracle-config.js'
 import {
@@ -303,7 +303,7 @@ async function runPredicateCell({
         .subscribeChanges(() => {}, { whereExpression: gte(label, ``) })
         .unsubscribe()
       expect(
-        canOptimizeExpression(gte(label, ``), source),
+        optimizeExpressionWithIndexes(gte(label, ``), source).canOptimize,
         `the index path is reached`,
       ).toBe(true)
       const where =
@@ -311,7 +311,7 @@ async function runPredicateCell({
           ? collated(label)
           : and(collated(label), lte(label, `zzz`))
       expect(
-        canOptimizeExpression(collated(label), source),
+        optimizeExpressionWithIndexes(collated(label), source).canOptimize,
         `an index declines the collated comparison`,
       ).toBe(false)
       expect(
