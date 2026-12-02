@@ -8,6 +8,7 @@
  *
  * All registered laws must pass; the driver has no whole-test waivers.
  */
+import { types } from 'node:util'
 import {
   BTreeIndex,
   BasicIndex,
@@ -131,11 +132,29 @@ async function settle() {
   flushSync()
 }
 
+function expectRawValue(value: unknown, seen = new Set<object>()): void {
+  if (!value || typeof value !== `object`) return
+  if (seen.has(value)) return
+  seen.add(value)
+  expect(types.isProxy(value), `raw result value`).toBe(false)
+  if (Array.isArray(value)) {
+    for (const item of value) expectRawValue(item, seen)
+    return
+  }
+  const proto = Object.getPrototypeOf(value)
+  if (proto === Object.prototype || proto === null) {
+    for (const prop of Object.values(value)) {
+      expectRawValue(prop, seen)
+    }
+  }
+}
+
 function makeHandle(getQuery: () => any, dispose: () => void): LiveQueryHandle {
   return {
     collection: () => getQuery()?.collection ?? null,
     current(): ConformanceResult {
       const query = getQuery()
+      expectRawValue(query?.data)
       return expectResultSurface({
         data: query?.data,
         state: query?.state,

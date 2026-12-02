@@ -1,3 +1,4 @@
+import { types } from 'node:util'
 import {
   BaseQueryBuilder,
   DbClient,
@@ -2227,6 +2228,164 @@ describe(`Query Collections`, () => {
         flushSync()
         expect(query.status).toBe(`disabled`)
         expect(query.data).toEqual([])
+      })
+    })
+  })
+
+  describe(`raw unproxied data identity and cloning (#2490)`, () => {
+    type RichRecord = {
+      id: string
+      profile: { role: string }
+      tags: Array<string>
+    }
+
+    it(`keeps ordered rows and nested fields unproxied while tracking insert, update, and delete reactively`, () => {
+      const initialRecords: Array<RichRecord> = [
+        { id: `1`, profile: { role: `admin` }, tags: [`a`, `b`] },
+        { id: `2`, profile: { role: `editor` }, tags: [`c`] },
+      ]
+
+      const collection = createCollection(
+        mockSyncCollectionOptions<RichRecord>({
+          id: `raw-identity-array-svelte`,
+          getKey: (row: RichRecord) => row.id,
+          initialData: initialRecords,
+        }),
+      )
+
+      cleanup = $effect.root(() => {
+        const query = useLiveQuery((q) =>
+          q.from({ item: collection }).orderBy(({ item }) => item.id, `asc`),
+        )
+        const derivedIds = $derived(query.data.map((row) => row.id))
+        const observedIds: Array<Array<string>> = []
+        $effect(() => {
+          observedIds.push([...derivedIds])
+        })
+
+        flushSync()
+
+        expect(types.isProxy(query.data)).toBe(false)
+        expect(query.data).toHaveLength(2)
+        for (const row of query.data) {
+          expect(types.isProxy(row)).toBe(false)
+          expect(types.isProxy(row.profile)).toBe(false)
+          expect(types.isProxy(row.tags)).toBe(false)
+          expect(Object.is(row, query.state.get(row.id))).toBe(true)
+        }
+        expect(structuredClone(query.data)).toStrictEqual(query.data)
+        expect(structuredClone(query.data)).toMatchObject(initialRecords)
+        expect(observedIds.at(-1)).toEqual([`1`, `2`])
+
+        // Insert
+        const inserted: RichRecord = {
+          id: `3`,
+          profile: { role: `viewer` },
+          tags: [`d`],
+        }
+        collection.utils.begin()
+        collection.utils.write({ type: `insert`, value: inserted })
+        collection.utils.commit()
+        flushSync()
+
+        expect(types.isProxy(query.data)).toBe(false)
+        expect(observedIds.at(-1)).toEqual([`1`, `2`, `3`])
+        expect(Object.is(query.data[2], query.state.get(`3`))).toBe(true)
+        expect(types.isProxy(query.data[2]?.profile)).toBe(false)
+        expect(structuredClone(query.data)).toHaveLength(3)
+
+        // Update
+        const updated: RichRecord = {
+          id: `2`,
+          profile: { role: `owner` },
+          tags: [`c`, `updated`],
+        }
+        collection.utils.begin()
+        collection.utils.write({ type: `update`, value: updated })
+        collection.utils.commit()
+        flushSync()
+
+        expect(types.isProxy(query.data)).toBe(false)
+        expect(types.isProxy(query.data[1])).toBe(false)
+        expect(types.isProxy(query.data[1]?.profile)).toBe(false)
+        expect(query.data[1]?.profile.role).toBe(`owner`)
+        expect(Object.is(query.data[1], query.state.get(`2`))).toBe(true)
+        expect(structuredClone(query.data)[1]?.profile.role).toBe(`owner`)
+
+        // Delete
+        collection.utils.begin()
+        collection.utils.write({ type: `delete`, value: updated })
+        collection.utils.commit()
+        flushSync()
+
+        expect(types.isProxy(query.data)).toBe(false)
+        expect(observedIds.at(-1)).toEqual([`1`, `3`])
+        expect(structuredClone(query.data).map((row) => row.id)).toEqual([
+          `1`,
+          `3`,
+        ])
+      })
+    })
+
+    it(`keeps findOne() data unproxied and cloneable across updates and deletion`, () => {
+      const initialRecords: Array<RichRecord> = [
+        { id: `1`, profile: { role: `admin` }, tags: [`a`] },
+      ]
+
+      const collection = createCollection(
+        mockSyncCollectionOptions<RichRecord>({
+          id: `raw-identity-single-svelte`,
+          getKey: (row: RichRecord) => row.id,
+          initialData: initialRecords,
+        }),
+      )
+
+      cleanup = $effect.root(() => {
+        const query = useLiveQuery((q) =>
+          q
+            .from({ item: collection })
+            .where(({ item }) => eq(item.id, `1`))
+            .findOne(),
+        )
+        const role = $derived(query.data?.profile.role)
+
+        flushSync()
+
+        expect(types.isProxy(query.data)).toBe(false)
+        expect(types.isProxy(query.data?.profile)).toBe(false)
+        expect(Object.is(query.data, query.state.get(`1`))).toBe(true)
+        expect(role).toBe(`admin`)
+        expect(structuredClone(query.data)).toStrictEqual(query.data)
+        expect(structuredClone(query.data)).toMatchObject({
+          id: `1`,
+          profile: { role: `admin` },
+          tags: [`a`],
+        })
+
+        const updated: RichRecord = {
+          id: `1`,
+          profile: { role: `staff` },
+          tags: [`a`, `b`],
+        }
+        collection.utils.begin()
+        collection.utils.write({ type: `update`, value: updated })
+        collection.utils.commit()
+        flushSync()
+
+        expect(types.isProxy(query.data)).toBe(false)
+        expect(types.isProxy(query.data?.profile)).toBe(false)
+        expect(role).toBe(`staff`)
+        expect(Object.is(query.data, query.state.get(`1`))).toBe(true)
+        expect(structuredClone(query.data)).toStrictEqual(query.data)
+        expect(structuredClone(query.data)).toMatchObject(updated)
+
+        collection.utils.begin()
+        collection.utils.write({ type: `delete`, value: updated })
+        collection.utils.commit()
+        flushSync()
+
+        expect(query.data).toBeUndefined()
+        expect(role).toBeUndefined()
       })
     })
   })
