@@ -68,7 +68,12 @@ type History = {
 
 // Unchanged source elements retain the identity and admission counts observed
 // at their admission cut. Changed sources may reuse or replace an owned element.
-type Admission = { element: Element; mounts: number; reads: number }
+type Admission = {
+  element: Element
+  mounts: number
+  reads: number
+  enumerations: number
+}
 
 function* histories(): Generator<History> {
   for (const input of [`callback`, `config`, `collection`] as const)
@@ -124,6 +129,7 @@ function compare(
   admitted: Admission,
   mounts: number,
   reads: number,
+  enumerations: number,
 ) {
   oracleAssertion(`current element value`, () =>
     expect(elements(current)[0]!.value, `current element value`).toBe(
@@ -140,6 +146,14 @@ function compare(
         reads,
         `unchanged element references do not invalidate effects`,
       ).toBe(admitted.reads),
+  )
+  oracleAssertion(
+    `a publication that keeps the keys wakes no enumeration consumer`,
+    () =>
+      expect(
+        enumerations,
+        `a publication that keeps the keys wakes no enumeration consumer`,
+      ).toBe(admitted.enumerations),
   )
   oracleAssertion(`unchanged nested element identity`, () =>
     expect(elements(current)[0], `unchanged nested element identity`).toBe(
@@ -406,7 +420,13 @@ async function runHistory(history: History, observe: Observer) {
       const initial = elements(current())[0]!
       let mounts = 0
       let reads = 0
-      let admitted: Admission = { element: initial, mounts: 1, reads: 1 }
+      let enumerations = 0
+      let admitted: Admission = {
+        element: initial,
+        mounts: 1,
+        reads: 1,
+        enumerations: 1,
+      }
       if (history.law === `identity`) {
         view = render(() => (
           <For each={elements(current())}>
@@ -426,8 +446,18 @@ async function runHistory(history: History, observe: Observer) {
               reads++
             },
           )
+          // The row's key list is served by one signal whose comparison is by
+          // content: a publication that keeps the keys and their order must
+          // not wake a consumer that enumerates the row. A fresh object each
+          // time makes the effect count every re-run of the enumeration.
+          createRenderEffect(
+            () => ({ keys: Object.keys(current()) }),
+            () => {
+              enumerations++
+            },
+          )
         })
-        compare(current(), 0, admitted, mounts, reads)
+        compare(current(), 0, admitted, mounts, reads, enumerations)
       }
       const write = (index: number, replacement: boolean) => {
         const previous = rows[index]!
@@ -472,8 +502,21 @@ async function runHistory(history: History, observe: Observer) {
               `expect(view!.container.textContent).toBe('1')`,
               () => expect(view!.container.textContent).toBe(`1`),
             )
-            admitted = { element: elements(current())[0]!, mounts, reads }
-          } else compare(current(), replaced ? 1 : 0, admitted, mounts, reads)
+            admitted = {
+              element: elements(current())[0]!,
+              mounts,
+              reads,
+              enumerations,
+            }
+          } else
+            compare(
+              current(),
+              replaced ? 1 : 0,
+              admitted,
+              mounts,
+              reads,
+              enumerations,
+            )
         }
         entered.add(
           replacement
@@ -1057,50 +1100,24 @@ function compareGraph(
   compareGraphValues(actual, expected)
 }
 
-// A wrong observation changes one interior path while keeping the two extreme
-// paths intact. The same complete comparison must reject it at every crossed
-// depth; a checker of only all-left/all-right leaves would accept it.
-function runGraphCalibration(
-  history: ReturnType<typeof graphHistories> extends Generator<infer H>
-    ? H
-    : never,
-  _observe: Observer,
-) {
-  const { depth, shared, crossed } = history
-  const expected = semanticGraph(depth, 0, shared, crossed)
-  function corrupted(graph: Graph, remaining: number): Graph {
-    if (`value` in graph) return { value: 99 }
+// A wrong answer changes one interior path of the expected graph while keeping
+// its two extreme paths intact; a checker of only all-left or all-right
+// leaves would accept it. The production driver compares the real row with
+// that wrong expectation through the same comparison, as a mutant driver of
+// the law (ORC-006), which must reject it at `complete graph leaf`.
+function interiorCorrupted(depth: number): (graph: Graph) => Graph {
+  const corrupt = (node: Graph, remaining: number): Graph => {
+    if (`value` in node) return { value: 99 }
     const side = remaining === depth * 2 - 1 ? `right` : `left`
-    return { ...graph, [side]: corrupted(graph[side], remaining - 1) }
+    return { ...node, [side]: corrupt(node[side], remaining - 1) }
   }
-  oracleAssertion(
-    `expect(() => compareGraphValues(corrupted(expected, depth * 2), expected), ).toThrow()`,
-    () =>
-      expect(() =>
-        compareGraphValues(corrupted(expected, depth * 2), expected),
-      ).toThrow(),
-  )
+  return (graph) => corrupt(graph, depth * 2)
 }
-
-oracleProperty({
-  id: `solid.shared-graph-calibration`,
-  law: {
-    statement: `The existing complete graph comparison rejects interior mixed-path corruption even when the extreme paths are intact.`,
-    authority: `Existing fine-grained result contract and maintainer decisions recorded in docs/contributing/oracle-coverage.md under the Solid row-materialization receiving owner.`,
-    limits: `The existing three crossed-depth calibration inputs and unchanged graph comparison; no new mutation campaign.`,
-  },
-  owns: [`src/useLiveQuery.ts#useLiveQuery`, `src/row-view.ts#createRowView`],
-  histories: [...graphHistories()].filter((history) => history.crossed),
-  driver: (history: Parameters<typeof runGraphCalibration>[0], observe) =>
-    recordAssertionJudgment(
-      `solid.shared-graph-calibration`,
-      history,
-      observe,
-      () => runGraphCalibration(history, observe),
-    ),
-  model: recordedAssertionJudgment,
-  check: forwardAssertionJudgment,
-})
+const sharedGraphHistories = [...graphHistories()]
+const deepestCrossed = sharedGraphHistories.reduce(
+  (deepest, history, index) => (history.crossed ? index : deepest),
+  -1,
+)
 
 async function runGraphHistory(
   {
@@ -1113,6 +1130,8 @@ async function runGraphHistory(
     crossed: boolean
   },
   observe: Observer,
+  // The graph each stage expects; the calibration hands in a wrong one.
+  expected: (graph: Graph) => Graph = (graph) => graph,
 ) {
   const requiredStates = [
     `graph-admission`,
@@ -1223,7 +1242,7 @@ async function runGraphHistory(
       )
       compareGraph(
         query()[0]!.config,
-        semanticGraph(depth, 0, shared, crossed),
+        expected(semanticGraph(depth, 0, shared, crossed)),
         visits,
         containers,
       )
@@ -1248,12 +1267,14 @@ async function runGraphHistory(
         )
         compareGraph(
           query()[0]!.config,
-          value === 1
-            ? semanticGraph(depth, value, shared, crossed)
-            : {
-                left: semanticGraph(depth, value, shared, crossed),
-                right: semanticGraph(depth, 1, shared, crossed),
-              },
+          expected(
+            value === 1
+              ? semanticGraph(depth, value, shared, crossed)
+              : {
+                  left: semanticGraph(depth, value, shared, crossed),
+                  right: semanticGraph(depth, 1, shared, crossed),
+                },
+          ),
           visits,
           containers,
         )
@@ -1283,13 +1304,24 @@ oracleProperty({
     limits: `The existing finite graph grammar and unchanged 32 enumerations per distinct admitted container; no public SLO, alias topology or cyclic support claim.`,
   },
   owns: [`src/useLiveQuery.ts#useLiveQuery`, `src/row-view.ts#createRowView`],
-  histories: [...graphHistories()],
+  histories: sharedGraphHistories,
   driver: (history: Parameters<typeof runGraphHistory>[0], observe) =>
     recordAssertionJudgment(`solid.shared-graphs`, history, observe, () =>
       runGraphHistory(history, observe),
     ),
   model: recordedAssertionJudgment,
   check: forwardAssertionJudgment,
+  calibrations: [
+    {
+      name: `rejects a corrupted interior path between intact extreme paths`,
+      law: `solid.shared-graphs`,
+      history: { enumerated: deepestCrossed },
+      driver: (history: Parameters<typeof runGraphHistory>[0], observe) =>
+        recordAssertionJudgment(`solid.shared-graphs`, history, observe, () =>
+          runGraphHistory(history, observe, interiorCorrupted(history.depth)),
+        ),
+    },
+  ],
 })
 
 /**

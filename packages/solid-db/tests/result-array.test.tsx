@@ -166,6 +166,10 @@ describe(`the result array`, () => {
         ]
         for (const attempt of attempts) expect(attempt).toThrowError(TypeError)
         expect(Reflect.set(array, `0`, first)).toBe(false)
+        // The reflecting forms answer instead of throwing.
+        expect(Reflect.defineProperty(array, `0`, { value: first })).toBe(false)
+        expect(Reflect.deleteProperty(array, `0`)).toBe(false)
+        expect(Reflect.preventExtensions(array)).toBe(false)
         expect(array.length).toBe(2)
         expect(array[0]).toBe(first)
         expect([...array].map((row) => row.id)).toEqual([`a`, `b`])

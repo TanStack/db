@@ -67,7 +67,7 @@ function TodoList() {
 }
 ```
 
-The same rule applies to a component that receives the rows as a prop: read `props.todos` in JSX or a memo, not in the component body.
+The same rule applies to a component that receives the rows as a prop: read `props.todos` in JSX or a memo, not in the component body. The one read that must never be in a component body is the gate below: a body read runs once, so a boundary re-runs the component to retry it, and that loop never lets the load finish.
 
 ### Opt-in gate with loaded
 
@@ -91,11 +91,25 @@ function TodoList() {
 }
 ```
 
+**Never read `loaded()` in a component body.** The body runs once, so under `<Loading>` the boundary re-runs the component to retry the read, and in Solid 2.0.4 that retry never lets the load finish: the component spins until the page runs out of memory. Read the gate in JSX, a memo, an effect or an event handler, where the boundary re-derives it:
+
+```tsx
+function TodoList() {
+  const query = useLiveQuery((q) => q.from({ todos: todosCollection }))
+
+  // Bad: the body runs again and again while the first load is in flight
+  const rows = query.loaded()
+
+  // Good: the boundary retries the read in JSX
+  return <For each={query.loaded()}>{(todo) => <li>{todo.text}</li>}</For>
+}
+```
+
 Once content has rendered, revalidation keeps it visible — no fallback flash while a changed input loads its new collection. Solid 2 also holds the rest of that update until the wait ends: while `query.loaded()` waits on the new collection, `query()` in the same component keeps returning the rows from before the change, so the screen never mixes old and new rows. `isPending` reports the wait. Outside such a boundary nothing is held, and `query()` shows the new collection's rows as they sync.
 
 ### isPending for revalidation progress
 
-Solid v2's `isPending` reads the `loaded` accessor to report an in-flight change without a boundary:
+Solid v2's `isPending` reads the `loaded` accessor to report an in-flight change without a boundary. The same rule as for the gate holds: keep the read in JSX or a memo, never in a component body.
 
 ```tsx
 import { isPending } from 'solid-js'

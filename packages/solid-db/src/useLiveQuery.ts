@@ -59,7 +59,10 @@ type Result<TRows, TRow, TCollection> = Accessor<TRows> & {
   status: LiveQuerySnapshot<any, any>[`status`]
   /**
    * The rows once the first load has settled. Reading it before that throws
-   * `NotReadyError`, so call it under `<Loading>`:
+   * `NotReadyError`, so call it under `<Loading>`, in JSX, a memo, an effect
+   * or an event handler, never in a component body: the boundary re-runs a
+   * component whose body threw, and in Solid 2.0.4 that loop never lets the
+   * load finish.
    *
    * ```tsx
    * <Loading fallback={<Spinner />}>
