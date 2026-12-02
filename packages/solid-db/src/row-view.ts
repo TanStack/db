@@ -161,12 +161,13 @@ function describeField(
 }
 
 /**
- * The trap of every write and of every change to the view's shape. The row is
- * the Collection's, and the view is read, never written. It also keeps the
- * prototype and the extensibility the row gave it: once frozen, a proxy whose
- * target is not its row could no longer be enumerated. A trap that returns
- * false is a TypeError in strict mode and ignored otherwise, as it is for a
- * frozen object.
+ * The trap of every change to the view's shape. The row is the Collection's,
+ * and the view is read, never written: an assignment needs no trap of its
+ * own, because the engine sets the property on the receiver, the view, and
+ * so reaches `defineProperty`. The traps also keep the prototype and the
+ * extensibility the row gave it: once frozen, a proxy whose target is not its
+ * row could no longer be enumerated. A trap that returns false is a TypeError
+ * in strict mode and ignored otherwise, as it is for a frozen object.
  */
 function refuse(): false {
   return false
@@ -178,7 +179,6 @@ const handler: ProxyHandler<State> = {
   has: hasMember,
   ownKeys: listOwnKeys,
   getOwnPropertyDescriptor: describeField,
-  set: refuse,
   defineProperty: refuse,
   deleteProperty: refuse,
   preventExtensions: refuse,

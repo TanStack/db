@@ -442,8 +442,9 @@ export function useLiveQuery(
       layout()
       return Reflect.getOwnPropertyDescriptor(target, key)
     },
-    // The Collection orders the rows: the array is read, not written.
-    set: () => false,
+    // The Collection orders the rows: the array is read, not written. An
+    // assignment needs no trap of its own: the engine sets the property on
+    // the receiver, the array, and so reaches `defineProperty`.
     defineProperty: () => false,
     deleteProperty: () => false,
     preventExtensions: () => false,
