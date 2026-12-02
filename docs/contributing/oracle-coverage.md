@@ -9531,6 +9531,23 @@ ready), and an abort that does not record the failure for the waits
 that abort before failing, a rejected applied receipt and a rejected or
 invalidated resume, share the repaired lifecycle rule; no generated history
 reaches them.
+
+The same controlled production driver also receives
+`electric.retry-renewed-hold`: one to three released optimistic transactions,
+then a distinct persisting transaction across the first snapshot and its later
+release. All four source modes have constructed reach. The existing retry
+model judges rows and demand settlement at every step; the driver additionally
+records the current transaction's public `persisting` state at snapshot
+delivery. Every generated history must reach its mode's declared state, and
+four bound calibrations remove those observations. The CI failure in #2497
+exposed a driver defect: every hold reused the first transaction's already
+resolved persistence promise. The repair gives each transaction its own promise;
+production and the reference model remain unchanged. The runner also forwards
+secondary cleanup warnings instead of silencing them. A lifecycle support test
+and the same-runner fault injection retain the primary mismatch, cleanup error,
+and resource release. These repeated holds are controlled-ShapeStream coverage, with no new installed-SDK or persistence-host
+claim. See the [repair evidence](oracle-reviews/2026-12-01-electric-retry-driver.md).
+
 Limits: no persisted resume or held commit receipt in the eager lane; no
 real Electric server; without an app `onError`, the driver detects a
 give-up from the adapter's log, so an adapter that stops logging times out
