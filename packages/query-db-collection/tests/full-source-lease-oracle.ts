@@ -63,7 +63,7 @@ export type LeaseCut = {
   outcome?: Outcome
   error?: string
   rows?: RowKeys
-  views: Partial<Record<Lease, RowKeys>>
+  liveQueryRows: Partial<Record<Lease, RowKeys>>
   listener?: boolean
 }
 
@@ -98,7 +98,7 @@ function grantedScope(
  */
 export function modelFullSourceLease(history: LeaseHistory) {
   const { keyMode, foreignListener, steps } = leaseProgram(history)
-  const leases = new Map<Lease, ActiveLease>()
+  const activeLeases = new Map<Lease, ActiveLease>()
   let listener = foreignListener
   let refreshed = false
   const request = (scope: Scope): Request => ({
@@ -113,28 +113,28 @@ export function modelFullSourceLease(history: LeaseHistory) {
   return steps.map((step): LeaseCut => {
     let work: Array<Request> = []
     if (step.kind === 'acquire') {
-      const active = [...leases.values()]
+      const active = [...activeLeases.values()]
       const grant = grantedScope(step, active, keyMode)
       if (step.refetch || !active.some((lease) => lease.grant === grant))
         work = [request(grant)]
-      leases.set(step.lease, { demand: step, grant })
+      activeLeases.set(step.lease, { demand: step, grant })
     }
-    if (step.kind === 'release') leases.delete(step.lease)
+    if (step.kind === 'release') activeLeases.delete(step.lease)
     if (step.kind === 'release-listener') listener = false
-    const grants = new Set([...leases.values()].map(({ grant }) => grant))
+    const grants = new Set([...activeLeases.values()].map(({ grant }) => grant))
     if (step.kind === 'refresh') {
       refreshed = true
       work = [...grants].map(request)
     }
     const rows = leaseProviderRows(history.value, refreshed).filter((row) =>
       row.group === 'a'
-        ? leases.size > 0
+        ? activeLeases.size > 0
         : !foreignListener && grants.has('full'),
     )
-    const views: LeaseCut['views'] = {}
-    for (const [lease, { demand }] of leases) {
+    const liveQueryRows: LeaseCut['liveQueryRows'] = {}
+    for (const [lease, { demand }] of activeLeases) {
       if (demand.receiver === 'live')
-        views[lease] = encodeLeaseRows(
+        liveQueryRows[lease] = encodeLeaseRows(
           rows.filter((row) => demand.scope === 'full' || row.group === 'a'),
         )
     }
@@ -147,10 +147,10 @@ export function modelFullSourceLease(history: LeaseHistory) {
           ? 'fulfilled'
           : undefined,
       rows:
-        foreignListener && leases.size === 0
+        foreignListener && activeLeases.size === 0
           ? undefined
           : encodeLeaseRows(rows),
-      views,
+      liveQueryRows,
       listener: foreignListener ? listener : undefined,
     }
   })

@@ -216,7 +216,7 @@ export async function driveFullSourceLease(
                   (row) => !foreignListener || row.group === 'a',
                 ),
               ),
-        views: Object.fromEntries(
+        liveQueryRows: Object.fromEntries(
           [...live].map(([lease, view]) => [
             lease,
             encodeLeaseRows(view.toArray),

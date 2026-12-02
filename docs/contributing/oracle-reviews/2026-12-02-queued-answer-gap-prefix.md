@@ -112,3 +112,15 @@ read-only plans. Current-owner operator runs, remaining original CLI outcomes,
 full-source verification and CI on the next head remain open. The prior head's
 browser job exceeded its hour after unusually slow dependency installation;
 completed Query, fairness and consumer steps retain their own passing results.
+
+## CI model-name correction
+
+CI on `0f0536861` caught two test-only spellings that conflict with the
+private-member cache's conservative source scan. The model now calls its local
+lease table `activeLeases` and its recorded live-query rows `liveQueryRows`.
+Production and all 759 cache assignments remain unchanged. The complete Query
+owner passes 214 tests, the portable browser witness passes all twenty cells,
+and scoped types, lint, formatting and the exact cache check pass. Comparing
+all twenty receiving records preserves every history, premise, checkpoint and
+verdict after the intentional rename of 74 observation fields. The failure was
+a missed pre-push cache check, not a production or model-law change.
