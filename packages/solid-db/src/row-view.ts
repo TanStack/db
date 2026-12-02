@@ -92,11 +92,13 @@ function fieldOf(state: State, key: PropertyKey): Signal<unknown> {
 function trackOwnKeys(state: State): OwnKeys {
   return (state.ownKeys ??= createSignal(ownKeysOf(state.current), KEYS))[0]()
 }
-function trackEnumerableKeys(state: State): OwnKeys {
-  return (state.enumerableKeys ??= createSignal(
+// Read for its tracking alone: no caller uses a value here.
+function trackEnumerableKeys(state: State): void {
+  const keys = (state.enumerableKeys ??= createSignal(
     enumerableKeysOf(state.current),
     KEYS,
-  ))[0]()
+  ))
+  keys[0]()
 }
 
 /**
