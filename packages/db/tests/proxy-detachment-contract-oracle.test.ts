@@ -207,13 +207,15 @@ class SiblingPoint {
   }
 }
 
-type SiblingLeafKind = `class` | `null` | `plain`
+type SiblingLeafKind = `class` | `null` | `plain` | `inherited`
+type SiblingLeaf = {
+  value: number
+  shared?: { value: number }
+  sharedAlias?: { value: number }
+}
 type SiblingContainerKind = `object` | `array` | `Map`
 type SiblingEditMode =
-  | `untouched-sibling`
-  | `mutated-leaf`
-  | `revert-leaf`
-  | `leaked-handle`
+  `untouched-sibling` | `mutated-leaf` | `revert-leaf` | `leaked-handle`
 type SiblingOutcome = `confirm` | `rollback`
 
 type NestedSiblingHistory = {
@@ -222,7 +224,7 @@ type NestedSiblingHistory = {
   mode: SiblingEditMode
   outcome: SiblingOutcome
   initialValue: number
-  nextValue: number
+  delta: number
   count: number
 }
 
@@ -237,6 +239,8 @@ type LeafSnapshot = {
 }
 
 type NestedSiblingTrace = {
+  draftReadOwnShared: boolean
+  draftReadsSameShared: boolean
   patchCount: number
   patchLeaf: LeafSnapshot
   beforeLeaf: LeafSnapshot
@@ -259,15 +263,23 @@ function prototypeTag(value: object): PrototypeTag {
 function expectedPrototypeTag(kind: SiblingLeafKind): PrototypeTag {
   if (kind === `class`) return `SiblingPoint`
   if (kind === `null`) return `null`
+  if (kind === `inherited`) return `other`
   return `Object`
 }
 
-function makeSiblingLeaf(
-  kind: SiblingLeafKind,
-  value: number,
-): Record<string, number> {
-  if (kind === `class`)
-    return new SiblingPoint(value) as unknown as Record<string, number>
+function makeSiblingLeaf(kind: SiblingLeafKind, value: number): SiblingLeaf {
+  if (kind === `class`) return new SiblingPoint(value)
+  if (kind === `inherited`) {
+    const prototype = {
+      shared: { value },
+      get sharedAlias() {
+        return this.shared
+      },
+    }
+    return Object.assign(Object.create(prototype) as SiblingLeaf, {
+      value,
+    })
+  }
   if (kind === `null`)
     return Object.assign(Object.create(null) as Record<string, number>, {
       value,
@@ -275,12 +287,12 @@ function makeSiblingLeaf(
   return { value }
 }
 
-function snapshotSiblingLeaf(leaf: Record<string, unknown>): LeafSnapshot {
+function snapshotSiblingLeaf(leaf: SiblingLeaf): LeafSnapshot {
   return {
     proto: prototypeTag(leaf),
     isPoint: leaf instanceof SiblingPoint,
     ownKeys: Object.keys(leaf),
-    value: leaf.value as number,
+    value: (leaf.shared ?? leaf).value,
     doubled:
       typeof (leaf as { doubled?: unknown }).doubled === `function`
         ? (leaf as unknown as SiblingPoint).doubled()
@@ -293,19 +305,27 @@ function modelNestedSiblingHistory(
 ): NestedSiblingTrace {
   const proto = expectedPrototypeTag(plan.leafKind)
   const isPoint = plan.leafKind === `class`
-  const makeExpectedLeaf = (value: number): LeafSnapshot => ({
+  const makeExpectedLeaf = (value: number, edited = false): LeafSnapshot => ({
     proto,
     isPoint,
-    ownKeys: [`value`],
+    ownKeys:
+      plan.leafKind === `inherited` && edited ? [`value`, `shared`] : [`value`],
     value,
     doubled: isPoint ? value * 2 : null,
   })
   const initialLeaf = makeExpectedLeaf(plan.initialValue)
   const editedValue =
-    plan.mode === `mutated-leaf` ? plan.nextValue : plan.initialValue
-  const optimisticLeaf = makeExpectedLeaf(editedValue)
+    plan.mode === `mutated-leaf`
+      ? plan.initialValue + plan.delta
+      : plan.initialValue
+  const optimisticLeaf = makeExpectedLeaf(
+    editedValue,
+    plan.mode === `mutated-leaf`,
+  )
   const settledLeaf = plan.outcome === `confirm` ? optimisticLeaf : initialLeaf
   return {
+    draftReadOwnShared: false,
+    draftReadsSameShared: true,
     patchCount: plan.count,
     patchLeaf: optimisticLeaf,
     beforeLeaf: initialLeaf,
@@ -322,11 +342,12 @@ async function driveNestedSiblingHistory(
   plan: NestedSiblingHistory,
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
-  type Leaf = Record<string, number>
+  type Leaf = SiblingLeaf
+  type MapEntry = Partial<Leaf> & { count?: number }
   type Payload =
     | { count: number; leaf: Leaf }
     | [{ count: number }, Leaf]
-    | Map<string, { count?: number; value?: number }>
+    | Map<string, MapEntry>
   type Row = { id: number; payload: Payload }
 
   const makeRow = (): { row: Row; leaf: Leaf } => {
@@ -340,7 +361,7 @@ async function driveNestedSiblingHistory(
     return {
       row: {
         id: 1,
-        payload: new Map<string, { count?: number; value?: number }>([
+        payload: new Map<string, MapEntry>([
           [`meta`, { count: 0 }],
           [`leaf`, leaf],
         ]),
@@ -361,45 +382,33 @@ async function driveNestedSiblingHistory(
     return payload.leaf
   }
 
+  let draftReadOwnShared = false
+  let draftReadsSameShared = true
   const applyEdit = (
     draft: Row,
-    captureHandle: (handle: Leaf) => void,
+    captureHandle: (handle: { value: number }) => void,
   ): void => {
-    if (Array.isArray(draft.payload)) {
-      draft.payload[0].count = plan.count
-      if (plan.mode === `mutated-leaf`) draft.payload[1].value = plan.nextValue
-      else if (plan.mode === `revert-leaf`) {
-        draft.payload[1].value = plan.nextValue
-        draft.payload[1].value = plan.initialValue
-      } else if (plan.mode === `leaked-handle`) {
-        captureHandle(draft.payload[1])
-      }
-      return
-    }
-    if (draft.payload instanceof Map) {
-      draft.payload.set(`meta`, { count: plan.count })
-      const leafDraft = draft.payload.get(`leaf`) as Leaf
-      if (plan.mode === `mutated-leaf`) leafDraft.value = plan.nextValue
-      else if (plan.mode === `revert-leaf`) {
-        leafDraft.value = plan.nextValue
-        leafDraft.value = plan.initialValue
-      } else if (plan.mode === `leaked-handle`) {
-        captureHandle(leafDraft)
-      }
-      return
-    }
-    draft.payload.count = plan.count
-    if (plan.mode === `mutated-leaf`) draft.payload.leaf.value = plan.nextValue
+    const payload = draft.payload
+    if (Array.isArray(payload)) payload[0].count = plan.count
+    else if (payload instanceof Map) payload.set(`meta`, { count: plan.count })
+    else payload.count = plan.count
+
+    const leaf = readLeaf(payload)
+    const valueSlot = leaf.shared ?? leaf
+    draftReadOwnShared ||= Object.hasOwn(leaf, `shared`)
+    draftReadsSameShared &&= leaf.shared === leaf.sharedAlias
+    if (plan.mode === `mutated-leaf`)
+      valueSlot.value = plan.initialValue + plan.delta
     else if (plan.mode === `revert-leaf`) {
-      draft.payload.leaf.value = plan.nextValue
-      draft.payload.leaf.value = plan.initialValue
+      valueSlot.value = plan.initialValue + plan.delta
+      valueSlot.value = plan.initialValue
     } else if (plan.mode === `leaked-handle`) {
-      captureHandle(draft.payload.leaf)
+      captureHandle(valueSlot)
     }
   }
 
   const directSetup = makeRow()
-  let leakedDirect: Leaf | undefined
+  let leakedDirect: { value: number } | undefined
   const changes = withChangeTracking(directSetup.row, (draft) => {
     applyEdit(draft, (handle) => {
       leakedDirect = handle
@@ -445,7 +454,7 @@ async function driveNestedSiblingHistory(
     const beforeRow = collection.get(1)!
     const beforeLeaf = snapshotSiblingLeaf(readLeaf(beforeRow.payload))
 
-    let leakedCollection: Leaf | undefined
+    let leakedCollection: { value: number } | undefined
     const tx = collection.update(1, (draft) => {
       applyEdit(draft, (handle) => {
         leakedCollection = handle
@@ -463,6 +472,8 @@ async function driveNestedSiblingHistory(
 
     const settledRow = collection.get(1)!
     observe(`nested-sibling`, {
+      draftReadOwnShared,
+      draftReadsSameShared,
       patchCount: readCount(patchedPayload),
       patchLeaf: snapshotSiblingLeaf(readLeaf(patchedPayload)),
       beforeLeaf,
@@ -483,32 +494,35 @@ const nestedSiblingStates = [
   `kind:class`,
   `kind:null`,
   `kind:plain`,
+  `kind:inherited`,
+  `kind:inherited/revert`,
   `mode:untouched-sibling`,
   `mode:mutated-leaf`,
+  `mode:revert-leaf`,
   `mode:leaked-handle`,
   `outcome:confirm`,
   `outcome:rollback`,
 ] as const
 
-const nestedSiblingArbitrary: fc.Arbitrary<NestedSiblingHistory> = fc
-  .record({
-    container: fc.constantFrom<SiblingContainerKind>(`object`, `array`, `Map`),
-    leafKind: fc.constantFrom<SiblingLeafKind>(`class`, `null`, `plain`),
-    mode: fc.constantFrom<SiblingEditMode>(
-      `untouched-sibling`,
-      `mutated-leaf`,
-      `revert-leaf`,
-      `leaked-handle`,
-    ),
-    outcome: fc.constantFrom<SiblingOutcome>(`confirm`, `rollback`),
-    initialValue: fc.integer({ min: -20, max: 20 }),
-    delta: fc.integer({ min: 1, max: 20 }),
-    count: fc.integer({ min: 1, max: 20 }),
-  })
-  .map(({ delta, ...rest }) => ({
-    ...rest,
-    nextValue: rest.initialValue + delta,
-  }))
+const nestedSiblingArbitrary: fc.Arbitrary<NestedSiblingHistory> = fc.record({
+  container: fc.constantFrom<SiblingContainerKind>(`object`, `array`, `Map`),
+  leafKind: fc.constantFrom<SiblingLeafKind>(
+    `class`,
+    `null`,
+    `plain`,
+    `inherited`,
+  ),
+  mode: fc.constantFrom<SiblingEditMode>(
+    `untouched-sibling`,
+    `mutated-leaf`,
+    `revert-leaf`,
+    `leaked-handle`,
+  ),
+  outcome: fc.constantFrom<SiblingOutcome>(`confirm`, `rollback`),
+  initialValue: fc.integer({ min: -20, max: 20 }),
+  delta: fc.integer({ min: 1, max: 20 }),
+  count: fc.integer({ min: 1, max: 20 }),
+})
 
 type CycleBackedgeHistory = { kind: CycleKind; edit: `before` | `after` }
 const cycleBackedgeHistories: Array<CycleBackedgeHistory> = cycleKinds.flatMap(
@@ -655,12 +669,12 @@ describe(`Mutation result detachment`, () => {
     law: {
       statement: `Editing a nested container preserves custom class and null prototypes on untouched, edited, and reverted sibling values across detached patches, pending optimistic reads, confirmation, and rollback without mutating stored originals or leaking draft handles.`,
       authority: `src/proxy.ts draft clone prototype preservation and isolation contract`,
-      limits: `Object, array, and Map nested containers over keyed class instances, null-prototype records, and plain objects; ECMAScript private fields on cloned pre-existing instances remain outside draft cloning.`,
+      limits: `Object, array, and Map nested containers over keyed class instances, null-prototype records, plain objects, and records inheriting mutable data; ECMAScript private fields on cloned pre-existing instances remain outside draft cloning.`,
     },
     owns: [`src/proxy.ts`],
     histories: {
       arbitrary: nestedSiblingArbitrary,
-      runs: 80,
+      runs: 100,
       fixedSeeds: [20260914],
       states: nestedSiblingStates,
       constructed: [
@@ -694,6 +708,24 @@ describe(`Mutation result detachment`, () => {
           }),
         },
         {
+          name: `edit inherited data without changing the original prototype value`,
+          enters: [`kind:inherited`, `mode:mutated-leaf`],
+          build: (base) => ({
+            ...base,
+            leafKind: `inherited`,
+            mode: `mutated-leaf`,
+          }),
+        },
+        {
+          name: `restore inherited data without leaving a shadowing key`,
+          enters: [`kind:inherited/revert`, `mode:revert-leaf`],
+          build: (base) => ({
+            ...base,
+            leafKind: `inherited`,
+            mode: `revert-leaf`,
+          }),
+        },
+        {
           name: `leaked draft handle on plain leaf stays detached`,
           enters: [`kind:plain`, `mode:leaked-handle`],
           build: (base) => ({
@@ -705,6 +737,19 @@ describe(`Mutation result detachment`, () => {
       ],
       fixed: [
         {
+          name: `editing an inherited object leaves the prototype value intact`,
+          enters: [`kind:inherited`, `mode:mutated-leaf`, `outcome:confirm`],
+          history: {
+            container: `object`,
+            leafKind: `inherited`,
+            mode: `mutated-leaf`,
+            outcome: `confirm`,
+            initialValue: 1,
+            delta: 1,
+            count: 1,
+          },
+        },
+        {
           name: `class leaf untouched during nested sibling count update`,
           enters: [`kind:class`, `mode:untouched-sibling`, `outcome:confirm`],
           history: {
@@ -713,7 +758,7 @@ describe(`Mutation result detachment`, () => {
             mode: `untouched-sibling`,
             outcome: `confirm`,
             initialValue: 1,
-            nextValue: 2,
+            delta: 1,
             count: 1,
           },
         },
@@ -726,7 +771,7 @@ describe(`Mutation result detachment`, () => {
             mode: `untouched-sibling`,
             outcome: `confirm`,
             initialValue: 1,
-            nextValue: 2,
+            delta: 1,
             count: 1,
           },
         },
@@ -737,6 +782,9 @@ describe(`Mutation result detachment`, () => {
       `kind:${plan.leafKind}`,
       `mode:${plan.mode}`,
       `outcome:${plan.outcome}`,
+      ...(plan.leafKind === `inherited` && plan.mode === `revert-leaf`
+        ? [`kind:inherited/revert`]
+        : []),
     ],
     driver: driveNestedSiblingHistory,
     check: (_plan, trace, expected) => {
@@ -755,6 +803,7 @@ describe(`Mutation result detachment`, () => {
     calibrations: [
       {
         name: `rejects optimistic prototype stripped to Object.prototype`,
+        law: `nested sibling prototype preservation and isolation`,
         corrupt: (trace, plan) =>
           plan.leafKind === `plain`
             ? undefined
@@ -776,6 +825,7 @@ describe(`Mutation result detachment`, () => {
       },
       {
         name: `rejects mutation leaking into stored original leaf`,
+        law: `nested sibling prototype preservation and isolation`,
         corrupt: (trace, plan) =>
           trace.map((entry) =>
             entry.checkpoint !== `nested-sibling`

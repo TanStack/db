@@ -452,6 +452,67 @@ describe(`Mutation result detachment`, () => {
     },
   )
 
+  it(`isolates inherited objects and native values without adding a key on read`, async () => {
+    const shared = { value: 1 }
+    const date = new Date(1000)
+    const prototype = { shared, date }
+    const payload = Object.assign(
+      Object.create(prototype) as typeof prototype,
+      { count: 0 },
+    )
+    const original = { id: 1, payload }
+    const read = withChangeTracking(original, (draft) => {
+      expect(draft.payload.shared.value).toBe(1)
+      expect(draft.payload.date.getTime()).toBe(1000)
+      expect(Object.keys(draft.payload)).toEqual([`count`])
+    })
+    expect(read).toEqual({})
+
+    const collection = storedRow(original)
+    try {
+      const tx = collection.update(1, (draft) => {
+        draft.payload.shared.value = 2
+        draft.payload.date.setTime(2000)
+        expect(shared.value).toBe(1)
+        expect(date.getTime()).toBe(1000)
+      })
+      await tx.when(`settled`)
+      const saved = collection.get(1)!.payload
+      expect(Object.getPrototypeOf(saved)).toBe(prototype)
+      expect(Object.keys(saved).sort()).toEqual([`count`, `date`, `shared`])
+      expect(saved.shared.value).toBe(2)
+      expect(saved.date.getTime()).toBe(2000)
+      expect(shared.value).toBe(1)
+      expect(date.getTime()).toBe(1000)
+    } finally {
+      await collection.cleanup()
+    }
+  })
+
+  it(`routes inherited methods and setters through the draft and retires replaced handles`, () => {
+    const prototype = {
+      shared: { value: 1 },
+      readShared() {
+        return this.shared
+      },
+      set sharedValue(value: number) {
+        this.shared.value = value
+      },
+    }
+    const payload = Object.create(prototype) as typeof prototype
+    const changes = withChangeTracking({ payload }, (draft) => {
+      const retained = draft.payload.readShared()
+      draft.payload.sharedValue = 2
+      expect(retained.value).toBe(2)
+      expect(prototype.shared.value).toBe(1)
+      draft.payload.shared = { value: 3 }
+      retained.value = 4
+    })
+    expect(changes.payload).toEqual({ shared: { value: 3 } })
+    expect(Object.getPrototypeOf(changes.payload)).toBe(prototype)
+    expect(prototype.shared.value).toBe(1)
+  })
+
   // Regression coverage for https://github.com/TanStack/db/issues/2349
   it(`preserves custom and null prototypes on untouched siblings without invoking inherited setters or breaking assigned private-field instances`, async () => {
     class GuardedLeaf {
