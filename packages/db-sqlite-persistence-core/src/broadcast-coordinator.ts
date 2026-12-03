@@ -7,6 +7,7 @@ import {
   InvalidPersistenceAdapterError,
   PersistedCollectionDurabilityError,
   RetryableRemoteSubsetAcquisitionError,
+  isPageHideAbortError,
   toPersistedCollectionDurabilityError,
 } from './errors'
 import {
@@ -2814,6 +2815,7 @@ function isMutatingRPCRequest(request: RPCRequest): request is Extract<
 function toSafeDurabilityDetails(error: PersistedCollectionDurabilityError): {
   sourceCode?: string | number
   path?: string | ReadonlyArray<string | number>
+  pagehideAbort?: true
 } {
   const sourceCode =
     typeof error.code === `string` || typeof error.code === `number`
@@ -2827,8 +2829,10 @@ function toSafeDurabilityDetails(error: PersistedCollectionDurabilityError): {
       ))
       ? (error.path as string | ReadonlyArray<string | number>)
       : undefined
+  const pagehideAbort = isPageHideAbortError(error) ? true : undefined
   return {
     ...(sourceCode === undefined ? {} : { sourceCode }),
     ...(path === undefined ? {} : { path }),
+    ...(pagehideAbort === undefined ? {} : { pagehideAbort }),
   }
 }

@@ -212,33 +212,37 @@ export function markPageHideAbortError<T extends object>(error: T): T {
 
 /** @internal Reports whether an error originated from a pagehide abort. */
 export function isPageHideAbortError(error: unknown): boolean {
-  const visited = new Set<unknown>()
-  const stack: Array<unknown> = [error]
-  while (stack.length > 0) {
-    const current = stack.pop()
-    if (!current || typeof current !== `object` || visited.has(current)) {
-      continue
+  const visited = new Map<unknown, boolean>()
+  const check = (value: unknown): boolean => {
+    if (!value || typeof value !== `object`) {
+      return false
     }
-    visited.add(current)
+    const cached = visited.get(value)
+    if (cached !== undefined) {
+      return cached
+    }
+    visited.set(value, false)
+
+    let result = false
     if (
-      (current as { [PAGEHIDE_ABORT_SYMBOL]?: unknown })[
+      (value as { [PAGEHIDE_ABORT_SYMBOL]?: unknown })[
         PAGEHIDE_ABORT_SYMBOL
       ] === true
     ) {
-      return true
-    }
-    if (`cause` in current) {
-      stack.push((current as { cause?: unknown }).cause)
-    }
-    if (
-      `errors` in current &&
-      Array.isArray((current as { errors?: unknown }).errors)
+      result = true
+    } else if (`cause` in value && check((value as { cause?: unknown }).cause)) {
+      result = true
+    } else if (
+      `errors` in value &&
+      Array.isArray((value as { errors?: unknown }).errors)
     ) {
-      for (const inner of (current as { errors: ReadonlyArray<unknown> })
-        .errors) {
-        stack.push(inner)
-      }
+      const inner = (value as { errors: ReadonlyArray<unknown> }).errors
+      result = inner.length > 0 && inner.every((item) => check(item))
     }
+
+    visited.set(value, result)
+    return result
   }
-  return false
+
+  return check(error)
 }
