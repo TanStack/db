@@ -2,6 +2,7 @@ import {
   InvalidPersistedCollectionConfigError,
   PersistenceUnavailableError,
   SQLiteConnectionClosedError,
+  markPageHideAbortError,
 } from '@tanstack/db-sqlite-persistence-core'
 import wasmUrl from '@journeyapps/wa-sqlite/dist/wa-sqlite.wasm?url&no-inline'
 import workerUrl from './opfs-worker?worker&url'
@@ -330,6 +331,7 @@ async function openOPFSWorkerDatabase(
   const nextRequestId = createWorkerRequestIdFactory()
   const pendingRequests = new Map<string, PendingWorkerRequest>()
   let disposed = false
+  let disposedByPageHide = false
   let closing: Promise<void> | undefined
 
   // Every accepted request settles: disposal rejects whatever is still pending.
@@ -384,10 +386,15 @@ async function openOPFSWorkerDatabase(
   const onPageHide = (): void => {
     // A document entering the back/forward cache can be frozen before an
     // asynchronous close completes, including while initialization is pending.
+    if (!disposed) {
+      disposedByPageHide = true
+    }
     disposeWorker(
-      new DOMException(
-        `The page is closing its SQLite connection`,
-        `AbortError`,
+      markPageHideAbortError(
+        new DOMException(
+          `The page is closing its SQLite connection`,
+          `AbortError`,
+        ),
       ),
     )
   }
@@ -401,11 +408,13 @@ async function openOPFSWorkerDatabase(
     request: BrowserOPFSWorkerRequestWithoutId,
   ): Promise<T> => {
     if (disposed || closing) {
-      return Promise.reject(
-        new SQLiteConnectionClosedError(
-          `Browser OPFS worker connection is closed`,
-        ),
+      const closedError = new SQLiteConnectionClosedError(
+        `Browser OPFS worker connection is closed`,
       )
+      if (disposedByPageHide) {
+        markPageHideAbortError(closedError)
+      }
+      return Promise.reject(closedError)
     }
 
     const requestId = nextRequestId()

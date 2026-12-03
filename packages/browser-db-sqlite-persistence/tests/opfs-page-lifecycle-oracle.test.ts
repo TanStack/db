@@ -237,6 +237,34 @@ function expectSettlementSet(
     ),
   )
 }
+function expectPageHideMarks(
+  completed: ReadonlyArray<TrackedResult<unknown>>,
+  expectedMarks: ReadonlyArray<{ label: string; pagehideAbort?: boolean }>,
+): void {
+  const normalize = (
+    items: ReadonlyArray<{ label: string; isPageHideAbort?: boolean }>,
+  ) =>
+    [...items]
+      .map(({ label, isPageHideAbort }) => ({ label, isPageHideAbort }))
+      .sort((left, right) => left.label.localeCompare(right.label))
+  oracleAssertion('pagehide mark comparison', () =>
+    expect(
+      normalize(
+        completed.map(({ settlement, pagehideAbort: isPageHideAbort }) => ({
+          label: settlement.label,
+          isPageHideAbort,
+        })),
+      ),
+    ).toEqual(
+      normalize(
+        expectedMarks.map(({ label, pagehideAbort: isPageHideAbort }) => ({
+          label,
+          isPageHideAbort,
+        })),
+      ),
+    ),
+  )
+}
 async function runPagehideHistory(history: PagehideHistory): Promise<void> {
   const page = installEnvironment({ heldResponseType: history.pending })
   const settlements: Array<Settlement> = []
@@ -369,12 +397,23 @@ async function runPagehideHistory(history: PagehideHistory): Promise<void> {
       completed.map(({ settlement }) => settlement),
       expectedSettlements,
     )
+    expectPageHideMarks(
+      completed,
+      expectedSettlements.map(({ label, status }) => ({
+        label,
+        pagehideAbort: status === `rejected` ? true : undefined,
+      })),
+    )
     oracleAssertion('existing comparison at 359', () =>
       expect(worker.heldResponseCount).toBe(0),
     )
     expectDisposed(page, worker)
     if (database) {
-      await expectPostDisposalNoReach(database, worker)
+      const disposedByPageHide = !(
+        history.pending === `close` &&
+        history.delivery === `response-before-pagehide`
+      )
+      await expectPostDisposalNoReach(database, worker, disposedByPageHide)
     }
     page.dispatchPageHide(!history.persisted)
     oracleAssertion('existing comparison at 367', () =>
@@ -390,6 +429,7 @@ async function runPagehideHistory(history: PagehideHistory): Promise<void> {
 async function expectPostDisposalNoReach(
   database: Database,
   worker: ControlledWorker,
+  disposedByPageHide = false,
 ): Promise<void> {
   const requestCount = worker.requests.length
   const postDisposal: Array<Settlement> = []
@@ -424,6 +464,10 @@ async function expectPostDisposalNoReach(
     completed.map(({ settlement }) => settlement),
     expected,
   )
+  expectPageHideMarks(completed, [
+    { label: `post-disposal-execute`, pagehideAbort: disposedByPageHide },
+    { label: `post-disposal-close`, pagehideAbort: undefined },
+  ])
   oracleAssertion('existing comparison at 411', () =>
     expect(worker.requests).toHaveLength(requestCount),
   )
@@ -497,7 +541,14 @@ async function runMixedExecuteHistory(
       completed.map(({ settlement }) => settlement),
       expected,
     )
-    await expectPostDisposalNoReach(database, worker)
+    expectPageHideMarks(
+      completed,
+      expected.map(({ label, status }) => ({
+        label,
+        pagehideAbort: status === `rejected` ? true : undefined,
+      })),
+    )
+    await expectPostDisposalNoReach(database, worker, true)
   } finally {
     await cleanupEnvironment()
   }
@@ -571,9 +622,21 @@ async function runCloseHistory(history: CloseHistory): Promise<void> {
     await Promise.resolve()
     const expected = expectedCloseSettlements(history)
     expectSettlementSet(settlements, expected)
+    const completedAll = await Promise.all(tracked)
     expectSettlementSet(
-      (await Promise.all(tracked)).map(({ settlement }) => settlement),
+      completedAll.map(({ settlement }) => settlement),
       expected,
+    )
+    expectPageHideMarks(
+      completedAll,
+      expected.map(({ label, status }) => ({
+        label,
+        pagehideAbort:
+          status === `rejected`
+            ? history.interruption === `pagehide` &&
+              label !== `execute-during-close`
+            : undefined,
+      })),
     )
     oracleAssertion('existing comparison at 559', () =>
       expect(worker.requests.map(({ type }) => type)).toEqual([
@@ -588,7 +651,11 @@ async function runCloseHistory(history: CloseHistory): Promise<void> {
       ),
     )
     expectDisposed(page, worker)
-    await expectPostDisposalNoReach(database, worker)
+    await expectPostDisposalNoReach(
+      database,
+      worker,
+      history.interruption === `pagehide`,
+    )
   } finally {
     await cleanupEnvironment()
   }
@@ -663,7 +730,14 @@ async function runTerminalEventHistory(
       completed.map(({ settlement }) => settlement),
       expected,
     )
-    if (database) await expectPostDisposalNoReach(database, worker)
+    expectPageHideMarks(
+      completed,
+      expected.map(({ label, status }) => ({
+        label,
+        pagehideAbort: status === `rejected` ? false : undefined,
+      })),
+    )
+    if (database) await expectPostDisposalNoReach(database, worker, false)
     worker.emitTerminalEvent(history.eventType)
     page.dispatchPageHide(false)
     oracleAssertion('existing comparison at 648', () =>
@@ -709,6 +783,9 @@ async function runFailureHistory(history: FailureHistory): Promise<void> {
           message: `${workerFailureContracts[history.code].messagePrefix}controlled ${history.stage} failure`,
         },
       }),
+    )
+    oracleAssertion('pagehide mark on failure', () =>
+      expect(result.pagehideAbort).toBe(false),
     )
     expectDisposed(page, ControlledWorker.instances[0]!)
   } finally {

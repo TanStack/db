@@ -1,4 +1,5 @@
 import { expect, vi } from 'vitest'
+import { isPageHideAbortError } from '@tanstack/db-sqlite-persistence-core'
 import { oracleAssertion } from '../../db/tests/oracle-assertion-adapter'
 import type {
   BrowserOPFSWorkerErrorCode,
@@ -24,6 +25,7 @@ export type Settlement = {
 export type TrackedResult<T> = {
   settlement: Settlement
   value?: T
+  pagehideAbort?: boolean
 }
 export class ControlledPage {
   private readonly pagehideListeners = new Set<(event: Event) => void>()
@@ -218,7 +220,7 @@ export function track<T>(
         observation: errorObservation(error),
       }
       ledger.push(settlement)
-      return { settlement }
+      return { settlement, pagehideAbort: isPageHideAbortError(error) }
     },
   )
 }

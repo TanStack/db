@@ -27,6 +27,7 @@ import {
   InvalidPersistenceAdapterError,
   InvalidSyncConfigError,
   PersistedCollectionDurabilityError,
+  isPageHideAbortError,
   toPersistedCollectionDurabilityError,
 } from './errors'
 import { serializeSQLiteBigInt, serializeSQLiteTemporal } from './sqlite-value'
@@ -261,7 +262,14 @@ export type ReconcileCommittedTxResponse =
       type: `rpc:reconcileCommittedTx:res`
       rpcId: string
       ok: false
-      code: `NOT_LEADER` | `UNDETERMINED` | `PERSISTENCE_ERROR`
+      code: `NOT_LEADER` | `UNDETERMINED`
+      error: string
+    }
+  | {
+      type: `rpc:reconcileCommittedTx:res`
+      rpcId: string
+      ok: false
+      code: `PERSISTENCE_ERROR`
       error: string
       sourceCode?: string | number
       path?: string | ReadonlyArray<string | number>
@@ -2114,6 +2122,9 @@ class PersistedCollectionRuntime<
     if (lifecycleGeneration !== this.lifecycleGeneration) return error
     if (this.syncErrorReported) return this.reportedSyncError
     if (!fail) return error
+    if (isPageHideAbortError(error)) {
+      return error
+    }
     if (origin === `remote` && !ready) {
       warnRemoteFailure(error)
       return error
@@ -2305,6 +2316,16 @@ class PersistedCollectionRuntime<
     const existing = this.getCurrentTerminalFailure()
     if (existing) {
       return existing.error
+    }
+
+    if (isPageHideAbortError(error)) {
+      this.pendingRemoteSubsetEnsures.clear()
+      if (this.remoteEnsureRetryTimer !== null) {
+        clearTimeout(this.remoteEnsureRetryTimer)
+        this.remoteEnsureRetryTimer = null
+      }
+      this.rejectQueuedHydrationTransactions(error)
+      return error
     }
 
     this.terminalFailure = { lifecycleGeneration, error }
@@ -4737,13 +4758,9 @@ class PersistedCollectionRuntime<
       }
       if (!reconciled.ok) {
         if (reconciled.code === `PERSISTENCE_ERROR`) {
-          throw new PersistedCollectionDurabilityError(
-            `Failed to reconcile collection "${this.collectionId}": ${reconciled.error}`,
-            {
-              cause: reconciled,
-              code: reconciled.sourceCode ?? reconciled.code,
-              path: reconciled.path,
-            },
+          throw this.createPersistenceDurabilityError(
+            `Failed to reconcile collection`,
+            reconciled,
           )
         }
         throw error
@@ -4753,15 +4770,10 @@ class PersistedCollectionRuntime<
     }
     if (!response.ok) {
       if (response.code === `PERSISTENCE_ERROR`) {
-        const error = new PersistedCollectionDurabilityError(
-          `Failed to durably persist collection "${this.collectionId}": ${response.error}`,
-          {
-            cause: response,
-            code: response.sourceCode ?? response.code,
-            path: response.path,
-          },
+        throw this.createPersistenceDurabilityError(
+          `Failed to durably persist collection`,
+          response,
         )
-        throw error
       }
       throw new Error(
         `failed to apply external sync transaction through coordinator: ${response.error}`,
@@ -4772,6 +4784,25 @@ class PersistedCollectionRuntime<
       seq: response.seq,
       rowVersion: response.latestRowVersion,
     })
+  }
+
+  private createPersistenceDurabilityError(
+    prefix: string,
+    response: {
+      code: `PERSISTENCE_ERROR`
+      error: string
+      sourceCode?: string | number
+      path?: string | ReadonlyArray<string | number>
+    },
+  ): PersistedCollectionDurabilityError {
+    return new PersistedCollectionDurabilityError(
+      `${prefix} "${this.collectionId}": ${response.error}`,
+      {
+        cause: response,
+        code: response.sourceCode ?? response.code,
+        path: response.path,
+      },
+    )
   }
 
   private recordDurableSourceCommit(
@@ -4985,15 +5016,10 @@ class PersistedCollectionRuntime<
 
       if (!response.ok) {
         if (response.code === `PERSISTENCE_ERROR`) {
-          const error = new PersistedCollectionDurabilityError(
-            `Failed to durably persist collection "${this.collectionId}": ${response.error}`,
-            {
-              cause: response,
-              code: response.sourceCode ?? response.code,
-              path: response.path,
-            },
+          throw this.createPersistenceDurabilityError(
+            `Failed to durably persist collection`,
+            response,
           )
-          throw error
         }
         throw new Error(
           `failed to apply local mutations through coordinator: ${response.error}`,
@@ -7080,7 +7106,11 @@ function createWrappedSyncConfig<
         ...params,
         fail: reportUpstreamError,
         reportError: (error: unknown) =>
-          afterStartup(() => params.reportError(error)),
+          afterStartup(() => {
+            if (!isPageHideAbortError(error)) {
+              params.reportError(error)
+            }
+          }),
         reportHealthy: (error?: unknown) =>
           afterStartup(() => params.reportHealthy(error)),
         markReady: () =>
