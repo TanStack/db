@@ -513,6 +513,43 @@ describe(`Mutation result detachment`, () => {
     expect(prototype.shared.value).toBe(1)
   })
 
+  it.each([false, true])(
+    `keeps inherited data aliases across a draft and its saved patch, read alias=%s`,
+    (readAlias) => {
+      const shared = { value: 1 }
+      const prototype = Object.assign(Object.create({ alias: shared }), {
+        shared,
+      }) as { shared: typeof shared; alias: typeof shared }
+      const row = {
+        left: Object.create(prototype) as typeof prototype,
+        right: Object.create(prototype) as typeof prototype,
+      }
+      const changes = withChangeTracking(row, (draft) => {
+        const { left, right } = draft
+        const handle = left.shared
+        expect(Reflect.ownKeys(left)).toEqual([])
+        if (readAlias) expect(right.alias).toBe(handle)
+        handle.value = 2
+        if (readAlias) {
+          expect(left.alias).toBe(handle)
+          expect(right.alias.value).toBe(2)
+        }
+        expect(shared.value).toBe(1)
+      }) as typeof row
+      expect(Object.getPrototypeOf(changes.left)).toBe(prototype)
+      expect(changes.left.alias).toBe(changes.left.shared)
+      expect(changes.left.alias.value).toBe(2)
+      if (readAlias) {
+        expect(changes.right.alias).toBe(changes.left.shared)
+        expect(changes.right.shared).toBe(changes.left.shared)
+        expect(changes.right.shared.value).toBe(2)
+      }
+      expect(Reflect.ownKeys(row.left)).toEqual([])
+      expect(Reflect.ownKeys(row.right)).toEqual([])
+      expect(shared.value).toBe(1)
+    },
+  )
+
   // Regression coverage for https://github.com/TanStack/db/issues/2349
   it(`preserves custom and null prototypes on untouched siblings without invoking inherited setters or breaking assigned private-field instances`, async () => {
     class GuardedLeaf {

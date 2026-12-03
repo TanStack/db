@@ -211,6 +211,7 @@ type SiblingLeafKind = `class` | `null` | `plain` | `inherited`
 type SiblingLeaf = {
   value: number
   shared?: { value: number }
+  alias?: { value: number }
   sharedAlias?: { value: number }
 }
 type SiblingContainerKind = `object` | `array` | `Map`
@@ -226,6 +227,7 @@ type NestedSiblingHistory = {
   initialValue: number
   delta: number
   count: number
+  readAlias: boolean
 }
 
 type PrototypeTag = `SiblingPoint` | `null` | `Object` | `other`
@@ -235,6 +237,7 @@ type LeafSnapshot = {
   isPoint: boolean
   ownKeys: Array<string>
   value: number
+  aliasMatches: boolean
   doubled: number | null
 }
 
@@ -270,8 +273,10 @@ function expectedPrototypeTag(kind: SiblingLeafKind): PrototypeTag {
 function makeSiblingLeaf(kind: SiblingLeafKind, value: number): SiblingLeaf {
   if (kind === `class`) return new SiblingPoint(value)
   if (kind === `inherited`) {
+    const shared = { value }
     const prototype = {
-      shared: { value },
+      shared,
+      alias: shared,
       get sharedAlias() {
         return this.shared
       },
@@ -291,8 +296,9 @@ function snapshotSiblingLeaf(leaf: SiblingLeaf): LeafSnapshot {
   return {
     proto: prototypeTag(leaf),
     isPoint: leaf instanceof SiblingPoint,
-    ownKeys: Object.keys(leaf),
+    ownKeys: Object.keys(leaf).sort(),
     value: (leaf.shared ?? leaf).value,
+    aliasMatches: leaf.alias === leaf.shared,
     doubled:
       typeof (leaf as { doubled?: unknown }).doubled === `function`
         ? (leaf as unknown as SiblingPoint).doubled()
@@ -309,8 +315,11 @@ function modelNestedSiblingHistory(
     proto,
     isPoint,
     ownKeys:
-      plan.leafKind === `inherited` && edited ? [`value`, `shared`] : [`value`],
+      plan.leafKind === `inherited` && edited
+        ? [`alias`, `shared`, `value`]
+        : [`value`],
     value,
+    aliasMatches: true,
     doubled: isPoint ? value * 2 : null,
   })
   const initialLeaf = makeExpectedLeaf(plan.initialValue)
@@ -394,8 +403,10 @@ async function driveNestedSiblingHistory(
     else payload.count = plan.count
 
     const leaf = readLeaf(payload)
-    const valueSlot = leaf.shared ?? leaf
-    draftReadOwnShared ||= Object.hasOwn(leaf, `shared`)
+    const valueSlot = (plan.readAlias ? leaf.alias : leaf.shared) ?? leaf
+    if (plan.readAlias) draftReadsSameShared &&= leaf.shared === leaf.alias
+    draftReadOwnShared ||=
+      Object.hasOwn(leaf, `shared`) || Object.hasOwn(leaf, `alias`)
     draftReadsSameShared &&= leaf.shared === leaf.sharedAlias
     if (plan.mode === `mutated-leaf`)
       valueSlot.value = plan.initialValue + plan.delta
@@ -496,6 +507,8 @@ const nestedSiblingStates = [
   `kind:plain`,
   `kind:inherited`,
   `kind:inherited/revert`,
+  `alias:read`,
+  `alias:unread`,
   `mode:untouched-sibling`,
   `mode:mutated-leaf`,
   `mode:revert-leaf`,
@@ -522,6 +535,7 @@ const nestedSiblingArbitrary: fc.Arbitrary<NestedSiblingHistory> = fc.record({
   initialValue: fc.integer({ min: -20, max: 20 }),
   delta: fc.integer({ min: 1, max: 20 }),
   count: fc.integer({ min: 1, max: 20 }),
+  readAlias: fc.boolean(),
 })
 
 type CycleBackedgeHistory = { kind: CycleKind; edit: `before` | `after` }
@@ -669,7 +683,7 @@ describe(`Mutation result detachment`, () => {
     law: {
       statement: `Editing a nested container preserves custom class and null prototypes on untouched, edited, and reverted sibling values across detached patches, pending optimistic reads, confirmation, and rollback without mutating stored originals or leaking draft handles.`,
       authority: `src/proxy.ts draft clone prototype preservation and isolation contract`,
-      limits: `Object, array, and Map nested containers over keyed class instances, null-prototype records, plain objects, and records inheriting mutable data; ECMAScript private fields on cloned pre-existing instances remain outside draft cloning.`,
+      limits: `Object, array, and Map nested containers over keyed class instances, null-prototype records, plain objects, and records inheriting mutable data with read or unread aliases; ECMAScript private fields on cloned pre-existing instances remain outside draft cloning.`,
     },
     owns: [`src/proxy.ts`],
     histories: {
@@ -709,11 +723,22 @@ describe(`Mutation result detachment`, () => {
         },
         {
           name: `edit inherited data without changing the original prototype value`,
-          enters: [`kind:inherited`, `mode:mutated-leaf`],
+          enters: [`kind:inherited`, `mode:mutated-leaf`, `alias:unread`],
           build: (base) => ({
             ...base,
             leafKind: `inherited`,
             mode: `mutated-leaf`,
+            readAlias: false,
+          }),
+        },
+        {
+          name: `edit through a second data alias and preserve shared identity`,
+          enters: [`kind:inherited`, `mode:mutated-leaf`, `alias:read`],
+          build: (base) => ({
+            ...base,
+            leafKind: `inherited`,
+            mode: `mutated-leaf`,
+            readAlias: true,
           }),
         },
         {
@@ -747,6 +772,7 @@ describe(`Mutation result detachment`, () => {
             initialValue: 1,
             delta: 1,
             count: 1,
+            readAlias: false,
           },
         },
         {
@@ -760,6 +786,7 @@ describe(`Mutation result detachment`, () => {
             initialValue: 1,
             delta: 1,
             count: 1,
+            readAlias: false,
           },
         },
         {
@@ -773,6 +800,7 @@ describe(`Mutation result detachment`, () => {
             initialValue: 1,
             delta: 1,
             count: 1,
+            readAlias: false,
           },
         },
       ],
@@ -782,6 +810,9 @@ describe(`Mutation result detachment`, () => {
       `kind:${plan.leafKind}`,
       `mode:${plan.mode}`,
       `outcome:${plan.outcome}`,
+      ...(plan.leafKind === `inherited`
+        ? [plan.readAlias ? `alias:read` : `alias:unread`]
+        : []),
       ...(plan.leafKind === `inherited` && plan.mode === `revert-leaf`
         ? [`kind:inherited/revert`]
         : []),

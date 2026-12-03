@@ -170,19 +170,25 @@ interface ChangeParent {
   prop: string | symbol
   // Map/Set entries already belong to the parent's private copy.
   retainIdentity?: boolean
-  inherited?: InheritedDraft
+  inherited?: InheritedValue
+}
+
+interface InheritedValue {
+  source: object
+  copy: object
+  proxy?: Record<string | symbol, unknown>
+  modified: boolean
 }
 
 interface InheritedDraft {
   tracker: ChangeTracker<Record<string | symbol, unknown>>
   prop: string | symbol
-  source: object
-  copy: object
-  modified: boolean
+  value: InheritedValue
 }
 
 interface ChangeTracker<T extends object> {
   valueCopies: WeakMap<object, unknown>
+  inheritedValues: WeakMap<object, InheritedValue>
   pendingInherited: Array<InheritedDraft>
   inherited?: Map<string | symbol, InheritedDraft>
   originalObject: T
@@ -434,6 +440,7 @@ export function createChangeProxy<
     parent?.tracker.valueCopies ?? new WeakMap<object, unknown>()
   const changeTracker: ChangeTracker<T> = {
     valueCopies,
+    inheritedValues: parent?.tracker.inheritedValues ?? new WeakMap(),
     pendingInherited: parent?.tracker.pendingInherited ?? [],
     copy_: parent
       ? ((valueCopies.get(target) ?? target) as T)
@@ -695,26 +702,59 @@ export function createChangeProxy<
         // draft copy off the receiver until the callback actually edits it.
         if (draftCopies.has(value)) return value
         const inherited = (changeTracker.inherited ??= new Map())
-        let entry = inherited.get(prop)
-        if (!entry || entry.source !== value) {
-          entry = {
-            tracker: changeTracker,
-            prop,
-            source: value,
-            copy: deepClone(value),
-            modified: false,
+        let borrowed = inherited.get(prop)?.value
+        if (borrowed?.source !== value) {
+          borrowed = changeTracker.inheritedValues.get(value)
+          if (!borrowed) {
+            borrowed = {
+              source: value,
+              copy: deepClone(value, valueCopies),
+              modified: false,
+            }
+            changeTracker.inheritedValues.set(value, borrowed)
           }
-          inherited.set(prop, entry)
-          changeTracker.pendingInherited.push(entry)
-        }
-        const copy = entry.copy
-        return isProxiableObject(copy)
-          ? memoizedCreateChangeProxy(copy, {
+          const remember = (
+            key: string | symbol,
+            entryValue: InheritedValue,
+          ) => {
+            const entry = {
               tracker: changeTracker,
-              prop,
-              inherited: entry,
-            }).proxy
-          : copy
+              prop: key,
+              value: entryValue,
+            }
+            inherited.set(key, entry)
+            changeTracker.pendingInherited.push(entry)
+          }
+          remember(prop, borrowed)
+
+          // An edit also shadows aliases that the callback never read.
+          // Inspect descriptors so lookup precedence is respected and
+          // discovering aliases does not invoke any inherited getters.
+          const seen = new Set([...Reflect.ownKeys(ptarget), prop])
+          for (
+            let prototype = Object.getPrototypeOf(ptarget);
+            prototype !== null;
+            prototype = Object.getPrototypeOf(prototype)
+          ) {
+            for (const key of Reflect.ownKeys(prototype)) {
+              if (seen.has(key)) continue
+              seen.add(key)
+              if (
+                Object.getOwnPropertyDescriptor(prototype, key)?.value ===
+                  value &&
+                inherited.get(key)?.value !== borrowed
+              )
+                remember(key, borrowed)
+            }
+          }
+        }
+        const copy = borrowed.copy
+        if (!isProxiableObject(copy)) return copy
+        return (borrowed.proxy ??= createChangeProxy(copy, {
+          tracker: changeTracker,
+          prop,
+          inherited: borrowed,
+        }).proxy)
       }
 
       // If the value is an object (but not Date, RegExp, or Temporal), create a proxy for it
@@ -827,7 +867,8 @@ export function createChangeProxy<
       const pending = changeTracker.pendingInherited
       for (let index = pending.length - 1; index >= 0; index--) {
         const entry = pending[index]!
-        const { tracker, prop, source, copy, modified } = entry
+        const { tracker, prop, value } = entry
+        const { source, copy, modified } = value
         const owner = tracker.copy_
         if (tracker.inherited?.get(prop) !== entry) continue
         const wasAttached = Object.hasOwn(owner, prop)
