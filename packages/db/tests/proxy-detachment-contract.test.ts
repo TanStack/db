@@ -451,6 +451,64 @@ describe(`Mutation result detachment`, () => {
       ])
     },
   )
+
+  // Regression coverage for https://github.com/TanStack/db/issues/2349
+  it(`preserves custom and null prototypes on untouched siblings without invoking inherited setters or breaking assigned private-field instances`, async () => {
+    class GuardedLeaf {
+      declare value: number
+      constructor(value: number) {
+        Object.defineProperty(this, `value`, {
+          value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
+      }
+      readValue(): number {
+        return Object.getOwnPropertyDescriptor(this, `value`)?.value as number
+      }
+    }
+    Object.defineProperty(GuardedLeaf.prototype, `value`, {
+      set() {
+        throw new Error(`inherited setter must not run while cloning own data`)
+      },
+      configurable: true,
+    })
+
+    const guarded = new GuardedLeaf(7)
+    const nullDict = Object.assign(
+      Object.create(null) as Record<string, number>,
+      { value: 3 },
+    )
+    const assignedLabel = new Label(`assigned`)
+
+    const collection = storedRow({
+      id: 1,
+      payload: {
+        count: 0,
+        guarded,
+        nullDict,
+        assigned: undefined as Label | undefined,
+      },
+    })
+    try {
+      const tx = collection.update(1, (draft) => {
+        draft.payload.count = 1
+        draft.payload.assigned = assignedLabel
+      })
+      const optimistic = collection.get(1)!
+      expect(optimistic.payload.guarded).toBeInstanceOf(GuardedLeaf)
+      expect(optimistic.payload.guarded).not.toBe(guarded)
+      expect(optimistic.payload.guarded.readValue()).toBe(7)
+      expect(Object.getPrototypeOf(optimistic.payload.nullDict)).toBeNull()
+      expect(optimistic.payload.nullDict.value).toBe(3)
+      expect(optimistic.payload.assigned).toBe(assignedLabel)
+      expect(optimistic.payload.assigned!.read()).toBe(`assigned`)
+      await tx.when(`settled`)
+    } finally {
+      await collection.cleanup()
+    }
+  })
 })
 
 for (const kind of [

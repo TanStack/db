@@ -188,6 +188,7 @@ const staticOracleProperties = [
   `notification-laws.corrupt-prior-values`,
   `proxy.ordinary-field-copies`,
   `proxy.json-data-keys`,
+  `proxy.nested-sibling-prototypes`,
   `framework.react.window-history`,
   `framework.react.pending-window-history`,
   `framework.react.publication-window-history`,

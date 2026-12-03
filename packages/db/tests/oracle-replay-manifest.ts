@@ -1701,7 +1701,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/proxy-detachment-contract-oracle.test.ts`,
     `proxy`,
-    `ordinary-field-copies json-data-keys`,
+    `ordinary-field-copies json-data-keys nested-sibling-prototypes`,
   ],
   [
     `db-ivm/tests/operators/topKWithFractionalIndex-oracle.test.ts`,

@@ -8,12 +8,17 @@ import { codedMessage, devBuild } from './error-message'
 
 // Resolve draft handles before calling native Map/Set membership methods.
 const draftCopies = new WeakMap<object, object>()
+const draftClones = new WeakSet<object>()
 function defineDataProperty(
   object: object,
   key: PropertyKey,
   value: unknown,
 ): void {
-  if (key !== `__proto__`) {
+  const prototype = Object.getPrototypeOf(object)
+  if (
+    key !== `__proto__` &&
+    (prototype === Object.prototype || prototype === null)
+  ) {
     ;(object as Record<PropertyKey, unknown>)[key] = value
     return
   }
@@ -325,13 +330,20 @@ function deepClone<T extends unknown>(
   }
 
   // Arbitrary instances may carry private/native state we cannot reconstruct.
-  // Keep them by reference when detaching a change set.
-  if (detach) {
-    const prototype = Object.getPrototypeOf(obj)
-    if (prototype !== Object.prototype && prototype !== null) return obj
+  // Keep newly assigned instances by reference when detaching a change set,
+  // while still detaching clones created for a draft's own baseline.
+  const prototype = Object.getPrototypeOf(obj)
+  const customPrototype = prototype !== Object.prototype && prototype !== null
+  if (detach && customPrototype && !draftClones.has(obj as object)) {
+    return obj
   }
 
-  const clone = {} as Record<string | symbol, unknown>
+  const clone = (
+    prototype === Object.prototype ? {} : Object.create(prototype)
+  ) as Record<string | symbol, unknown>
+  if (!detach && customPrototype) {
+    draftClones.add(clone)
+  }
   visited.set(obj as object, clone)
 
   // Own enumerable string keys and every own symbol key, in native order.
@@ -789,6 +801,7 @@ export function createChangeProxy<
 
       // Iterate through keys in keyObj
       for (const key in changeTracker.copy_) {
+        if (!Object.hasOwn(changeTracker.copy_, key)) continue
         const value: unknown = changeTracker.copy_[key]
         const original: unknown = changeTracker.originalObject[key]
         // Compare child contents, stopping only at paired root backedges. A
