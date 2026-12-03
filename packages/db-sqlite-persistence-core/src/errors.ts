@@ -230,14 +230,14 @@ export function isPageHideAbortError(error: unknown): boolean {
       ] === true
     ) {
       result = true
-    } else if (`cause` in value && check((value as { cause?: unknown }).cause)) {
-      result = true
     } else if (
       `errors` in value &&
       Array.isArray((value as { errors?: unknown }).errors)
     ) {
       const inner = (value as { errors: ReadonlyArray<unknown> }).errors
       result = inner.length > 0 && inner.every((item) => check(item))
+    } else if (`cause` in value && check((value as { cause?: unknown }).cause)) {
+      result = true
     }
 
     visited.set(value, result)

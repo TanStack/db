@@ -52,6 +52,21 @@ describe(`pagehide abort classification and quiet shutdown`, () => {
       `mixed failures`,
     )
     const emptyAggregate = new AggregateError([], `empty failures`)
+    const mixedAggregateWithPageHideCause = new AggregateError(
+      [abortError, new Error(`disk full`)],
+      `mixed failures with pagehide cause`,
+      { cause: abortError },
+    )
+    const emptyAggregateWithPageHideCause = new AggregateError(
+      [],
+      `empty failures with pagehide cause`,
+      { cause: abortError },
+    )
+    const pagehideAggregateWithNonPageHideCause = new AggregateError(
+      [abortError, closedAfterPageHide],
+      `pagehide aggregate with non-pagehide cause`,
+      { cause: new Error(`unrelated`) },
+    )
 
     const cyclic: { cause?: unknown } = {}
     cyclic.cause = cyclic
@@ -65,6 +80,9 @@ describe(`pagehide abort classification and quiet shutdown`, () => {
         toPersistedCollectionDurabilityError(`todos`, aggregate),
       ),
     ).toBe(true)
+    expect(isPageHideAbortError(pagehideAggregateWithNonPageHideCause)).toBe(
+      true,
+    )
     expect(isPageHideAbortError(mixedAggregate)).toBe(false)
     expect(
       isPageHideAbortError(
@@ -72,6 +90,24 @@ describe(`pagehide abort classification and quiet shutdown`, () => {
       ),
     ).toBe(false)
     expect(isPageHideAbortError(emptyAggregate)).toBe(false)
+    expect(isPageHideAbortError(mixedAggregateWithPageHideCause)).toBe(false)
+    expect(
+      isPageHideAbortError(
+        toPersistedCollectionDurabilityError(
+          `todos`,
+          mixedAggregateWithPageHideCause,
+        ),
+      ),
+    ).toBe(false)
+    expect(isPageHideAbortError(emptyAggregateWithPageHideCause)).toBe(false)
+    expect(
+      isPageHideAbortError(
+        toPersistedCollectionDurabilityError(
+          `todos`,
+          emptyAggregateWithPageHideCause,
+        ),
+      ),
+    ).toBe(false)
     expect(isPageHideAbortError(cyclic)).toBe(false)
     expect(isPageHideAbortError(new Error(`disk full`))).toBe(false)
     expect(
@@ -412,6 +448,7 @@ describe(`pagehide abort classification and quiet shutdown`, () => {
         persistedCollectionOptions<TodoRow, string>({
           id: collectionId,
           getKey: (row) => row.id,
+          syncMode: `on-demand`,
           persistence: {
             adapter: followerAdapter,
             coordinator: followerCoordinator,
@@ -424,7 +461,10 @@ describe(`pagehide abort classification and quiet shutdown`, () => {
                 commit: params.commit,
               }
               params.markReady()
-              return () => {}
+              return {
+                cleanup: () => {},
+                loadSubset: async () => {},
+              }
             },
           },
         }),
@@ -454,6 +494,13 @@ describe(`pagehide abort classification and quiet shutdown`, () => {
         (error) => error,
       )
       expect(isPageHideAbortError(followerError)).toBe(false)
+      expect(followerCollection.status).toBe(`crashed`)
+
+      const hydrationError = await Promise.resolve(
+        followerCollection._sync.loadSubset({ limit: 1 }),
+      ).catch((error) => error)
+      expect(isPageHideAbortError(hydrationError)).toBe(false)
+      expect(hydrationError).toBeInstanceOf(Error)
       expect(followerCollection.status).toBe(`crashed`)
 
       await followerCollection.cleanup()
