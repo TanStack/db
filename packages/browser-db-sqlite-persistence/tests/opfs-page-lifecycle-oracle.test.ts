@@ -621,8 +621,8 @@ async function runCloseHistory(history: CloseHistory): Promise<void> {
     await closing
     await Promise.resolve()
     const expected = expectedCloseSettlements(history)
-    const completedAll = await Promise.all(tracked)
     expectSettlementSet(settlements, expected)
+    const completedAll = await Promise.all(tracked)
     expectSettlementSet(
       completedAll.map(({ settlement }) => settlement),
       expected,

@@ -78,8 +78,13 @@ interface PagehideCollectionHistory {
 interface PagehideCollectionObservation {
   detectedAsPagehide: boolean
   crashed: boolean
+  queryCrashed?: boolean
+  loggedLocalPagehideError?: boolean
   reportedCount?: number
+  reportedExactOrder?: boolean
+  reportedPurePagehide?: boolean
   followUpCrashed?: boolean
+  followerCommitRejected?: boolean
   followerDetectedAsPagehide?: boolean
   followerCrashed?: boolean
   followerHydrationRejected?: boolean
@@ -188,12 +193,17 @@ function expectedObservation(
       return {
         detectedAsPagehide: pure,
         crashed: !pure,
+        queryCrashed: !pure,
+        ...(pure ? { loggedLocalPagehideError: false } : {}),
       }
     case `runtime-persist`:
       return {
         detectedAsPagehide: pure,
         crashed: !pure,
         followUpCrashed: plan.followUp === `real-error` ? true : !pure,
+        ...(pure && plan.followUp === `none`
+          ? { loggedLocalPagehideError: false }
+          : {}),
       }
     case `source-report-error`:
       return {
@@ -201,11 +211,17 @@ function expectedObservation(
         crashed: false,
         reportedCount:
           (pure ? 0 : 1) + (plan.followUp === `real-error` ? 1 : 0),
+        reportedExactOrder: true,
+        reportedPurePagehide: false,
+        ...(pure && plan.followUp === `none`
+          ? { loggedLocalPagehideError: false }
+          : {}),
       }
     case `coordinator-leader-vs-follower`:
       return {
         detectedAsPagehide: pure,
         crashed: !pure,
+        followerCommitRejected: true,
         followerDetectedAsPagehide: false,
         followerCrashed: true,
         followerHydrationRejected: true,
@@ -235,8 +251,18 @@ async function runPagehideCollectionHistory(
   type TodoRow = { id: string; title: string }
   const firstError = buildError(plan.errorShape)
   const detectedAsPagehide = isPageHideAbortError(firstError)
+  const pure = isPurePageHideShape(plan.errorShape)
   const consoleError = vi.spyOn(console, `error`).mockImplementation(() => {})
   try {
+    const loggedInjectedFailure = (): boolean =>
+      consoleError.mock.calls.some((args) =>
+        args.some(
+          (arg) =>
+            arg === firstError ||
+            (arg instanceof Error && arg.message === firstError.message),
+        ),
+      )
+
     if (plan.phase === `startup-load-subset`) {
       let markLoadAttempted!: () => void
       const loadAttempted = new Promise<void>((resolve) => {
@@ -265,10 +291,19 @@ async function runPagehideCollectionHistory(
       await loadAttempted
       await new Promise((resolve) => setTimeout(resolve, 10))
       const crashed = todos.status === `crashed` || todos.status === `error`
+      const queryCrashed = query.status === `crashed` || query.status === `error`
+      const loggedLocalPagehideError = pure ? loggedInjectedFailure() : undefined
       sub.unsubscribe()
       await query.cleanup()
       await todos.cleanup()
-      return { detectedAsPagehide, crashed }
+      return {
+        detectedAsPagehide,
+        crashed,
+        queryCrashed,
+        ...(loggedLocalPagehideError !== undefined
+          ? { loggedLocalPagehideError }
+          : {}),
+      }
     }
 
     if (plan.phase === `runtime-persist`) {
@@ -317,8 +352,17 @@ async function runPagehideCollectionHistory(
         await Promise.resolve(syncFns!.commit()).catch(() => undefined)
         followUpCrashed = todos.status === `crashed` || todos.status === `error`
       }
+      const loggedLocalPagehideError =
+        pure && plan.followUp === `none` ? loggedInjectedFailure() : undefined
       await todos.cleanup()
-      return { detectedAsPagehide, crashed, followUpCrashed }
+      return {
+        detectedAsPagehide,
+        crashed,
+        followUpCrashed,
+        ...(loggedLocalPagehideError !== undefined
+          ? { loggedLocalPagehideError }
+          : {}),
+      }
     }
 
     if (plan.phase === `source-report-error`) {
@@ -353,15 +397,31 @@ async function runPagehideCollectionHistory(
       })
       await collection.stateWhenReady()
       reportErrorFn!(firstError)
+      const followUpError = new Error(`follow-up report failure`)
       if (plan.followUp === `real-error`) {
-        reportErrorFn!(new Error(`follow-up report failure`))
+        reportErrorFn!(followUpError)
       }
       await new Promise((resolve) => setTimeout(resolve, 10))
+      const expectedErrors: Array<unknown> = [
+        ...(pure ? [] : [firstError]),
+        ...(plan.followUp === `real-error` ? [followUpError] : []),
+      ]
+      const reportedExactOrder =
+        reported.length === expectedErrors.length &&
+        reported.every((err, index) => err === expectedErrors[index])
+      const reportedPurePagehide = pure && reported.includes(firstError)
+      const loggedLocalPagehideError =
+        pure && plan.followUp === `none` ? loggedInjectedFailure() : undefined
       await collection.cleanup()
       return {
         detectedAsPagehide,
         crashed: false,
         reportedCount: reported.length,
+        reportedExactOrder,
+        reportedPurePagehide,
+        ...(loggedLocalPagehideError !== undefined
+          ? { loggedLocalPagehideError }
+          : {}),
       }
     }
 
@@ -458,9 +518,14 @@ async function runPagehideCollectionHistory(
         type: `insert`,
         value: { id: `f1`, title: `Follower op` },
       })
-      const followerErr = await Promise.resolve(followerSync!.commit()).catch(
-        (error) => error,
-      )
+      let followerCommitRejected = false
+      let followerErr: unknown
+      try {
+        await Promise.resolve(followerSync!.commit())
+      } catch (error) {
+        followerCommitRejected = true
+        followerErr = error
+      }
       const followerDetectedAsPagehide = isPageHideAbortError(followerErr)
       const followerCrashed =
         followerCollection.status === `crashed` ||
@@ -474,6 +539,7 @@ async function runPagehideCollectionHistory(
       return {
         detectedAsPagehide,
         crashed,
+        followerCommitRejected,
         followerDetectedAsPagehide,
         followerCrashed,
         followerHydrationRejected,
