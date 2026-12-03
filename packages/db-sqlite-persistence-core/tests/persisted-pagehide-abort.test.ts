@@ -337,7 +337,7 @@ describe(`pagehide abort classification and quiet shutdown`, () => {
     await collection.cleanup()
   })
 
-  it(`preserves pagehide abort classification across BroadcastCollectionCoordinator leader and follower writes`, async () => {
+  it(`keeps leader pagehide aborts quiet while surfacing durability failure to surviving followers`, async () => {
     type TodoRow = { id: string; title: string }
     const dbName = `pagehide-coord-${Date.now()}-${Math.random()}`
     const collectionId = `core-pagehide-coord-todos`
@@ -433,17 +433,6 @@ describe(`pagehide abort classification and quiet shutdown`, () => {
 
       failLeaderWrites = true
 
-      followerSync!.begin()
-      followerSync!.write({
-        type: `insert`,
-        value: { id: `follower-1`, title: `Follower write during pagehide` },
-      })
-      const followerError = await Promise.resolve(followerSync!.commit()).catch(
-        (error) => error,
-      )
-      expect(isPageHideAbortError(followerError)).toBe(true)
-      expect(followerCollection.status).toBe(`ready`)
-
       leaderSync!.begin()
       leaderSync!.write({
         type: `insert`,
@@ -455,6 +444,17 @@ describe(`pagehide abort classification and quiet shutdown`, () => {
       expect(isPageHideAbortError(leaderError)).toBe(true)
       expect(leaderCollection.status).toBe(`ready`)
       expect(consoleError).not.toHaveBeenCalled()
+
+      followerSync!.begin()
+      followerSync!.write({
+        type: `insert`,
+        value: { id: `follower-1`, title: `Follower write when leader unloads` },
+      })
+      const followerError = await Promise.resolve(followerSync!.commit()).catch(
+        (error) => error,
+      )
+      expect(isPageHideAbortError(followerError)).toBe(false)
+      expect(followerCollection.status).toBe(`crashed`)
 
       await followerCollection.cleanup()
       await leaderCollection.cleanup()

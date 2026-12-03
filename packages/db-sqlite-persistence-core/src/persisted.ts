@@ -28,7 +28,6 @@ import {
   InvalidSyncConfigError,
   PersistedCollectionDurabilityError,
   isPageHideAbortError,
-  markPageHideAbortError,
   toPersistedCollectionDurabilityError,
 } from './errors'
 import { serializeSQLiteBigInt, serializeSQLiteTemporal } from './sqlite-value'
@@ -210,7 +209,6 @@ export type ApplyLocalMutationsResponse =
       error: string
       sourceCode?: string | number
       path?: string | ReadonlyArray<string | number>
-      pagehideAbort?: true
     }
 
 export type ApplyCommittedTxRequest = {
@@ -244,7 +242,6 @@ export type ApplyCommittedTxResponse =
       error: string
       sourceCode?: string | number
       path?: string | ReadonlyArray<string | number>
-      pagehideAbort?: true
     }
 
 /** The durable version read before a source transaction enters coordination. */
@@ -276,7 +273,6 @@ export type ReconcileCommittedTxResponse =
       error: string
       sourceCode?: string | number
       path?: string | ReadonlyArray<string | number>
-      pagehideAbort?: true
     }
 
 export type ReconciledCommittedTx =
@@ -4797,10 +4793,9 @@ class PersistedCollectionRuntime<
       error: string
       sourceCode?: string | number
       path?: string | ReadonlyArray<string | number>
-      pagehideAbort?: true
     },
   ): PersistedCollectionDurabilityError {
-    const error = new PersistedCollectionDurabilityError(
+    return new PersistedCollectionDurabilityError(
       `${prefix} "${this.collectionId}": ${response.error}`,
       {
         cause: response,
@@ -4808,7 +4803,6 @@ class PersistedCollectionRuntime<
         path: response.path,
       },
     )
-    return response.pagehideAbort ? markPageHideAbortError(error) : error
   }
 
   private recordDurableSourceCommit(
