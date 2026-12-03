@@ -8,12 +8,17 @@ import { codedMessage, devBuild } from './error-message'
 
 // Resolve draft handles before calling native Map/Set membership methods.
 const draftCopies = new WeakMap<object, object>()
+const draftClones = new WeakSet<object>()
 function defineDataProperty(
   object: object,
   key: PropertyKey,
   value: unknown,
 ): void {
-  if (key !== `__proto__`) {
+  const prototype = Object.getPrototypeOf(object)
+  if (
+    key !== `__proto__` &&
+    (prototype === Object.prototype || prototype === null)
+  ) {
     ;(object as Record<PropertyKey, unknown>)[key] = value
     return
   }
@@ -165,16 +170,32 @@ interface ChangeParent {
   prop: string | symbol
   // Map/Set entries already belong to the parent's private copy.
   retainIdentity?: boolean
+  inherited?: InheritedValue
+}
+
+interface InheritedValue {
+  source: object
+  copy: object
+  proxy?: Record<string | symbol, unknown>
+  modified: boolean
+}
+
+interface InheritedDraft {
+  tracker: ChangeTracker<Record<string | symbol, unknown>>
+  prop: string | symbol
+  value: InheritedValue
 }
 
 interface ChangeTracker<T extends object> {
   valueCopies: WeakMap<object, unknown>
+  inheritedValues: WeakMap<object, InheritedValue>
+  pendingInherited: Array<InheritedDraft>
+  inherited?: Map<string | symbol, InheritedDraft>
   originalObject: T
   modified: boolean
   copy_: T
   assigned_: Record<string | symbol, boolean>
   parent?: ChangeParent
-  target: T
 }
 
 /**
@@ -325,13 +346,20 @@ function deepClone<T extends unknown>(
   }
 
   // Arbitrary instances may carry private/native state we cannot reconstruct.
-  // Keep them by reference when detaching a change set.
-  if (detach) {
-    const prototype = Object.getPrototypeOf(obj)
-    if (prototype !== Object.prototype && prototype !== null) return obj
+  // Keep newly assigned instances by reference when detaching a change set,
+  // while still detaching clones created for a draft's own baseline.
+  const prototype = Object.getPrototypeOf(obj)
+  const customPrototype = prototype !== Object.prototype && prototype !== null
+  if (detach && customPrototype && !draftClones.has(obj as object)) {
+    return obj
   }
 
-  const clone = {} as Record<string | symbol, unknown>
+  const clone = (
+    prototype === Object.prototype ? {} : Object.create(prototype)
+  ) as Record<string | symbol, unknown>
+  if (!detach && customPrototype) {
+    draftClones.add(clone)
+  }
   visited.set(obj as object, clone)
 
   // Own enumerable string keys and every own symbol key, in native order.
@@ -412,6 +440,8 @@ export function createChangeProxy<
     parent?.tracker.valueCopies ?? new WeakMap<object, unknown>()
   const changeTracker: ChangeTracker<T> = {
     valueCopies,
+    inheritedValues: parent?.tracker.inheritedValues ?? new WeakMap(),
+    pendingInherited: parent?.tracker.pendingInherited ?? [],
     copy_: parent
       ? ((valueCopies.get(target) ?? target) as T)
       : deepClone(target, valueCopies),
@@ -421,7 +451,6 @@ export function createChangeProxy<
     modified: false,
     assigned_: Object.create(null),
     parent,
-    target, // Store reference to the target object
   }
 
   // Mark this object and all its ancestors as modified
@@ -433,6 +462,10 @@ export function createChangeProxy<
 
     // Propagate the change up the parent chain
     if (state.parent) {
+      if (state.parent.inherited) {
+        state.parent.inherited.modified = true
+        return
+      }
       if (
         !state.parent.retainIdentity &&
         state.parent.tracker.copy_[state.parent.prop] === state.copy_
@@ -496,7 +529,7 @@ export function createChangeProxy<
       // counts as a change when the parent's value equals its original; a
       // replaced object can revert to its own snapshot and still differ.
       const edge = parentState.parent
-      if (edge) {
+      if (edge && !edge.inherited) {
         if (
           draftValuesEqual(
             edge.tracker.copy_[edge.prop],
@@ -524,6 +557,7 @@ export function createChangeProxy<
   // Records a write the draft now holds. Assignment and defineProperty share
   // it so they report the same change.
   function recordWrite(prop: string | symbol, reverted: boolean) {
+    changeTracker.inherited?.delete(prop)
     if (reverted) {
       delete changeTracker.assigned_[prop.toString()]
       // Some properties may still be changed; checkParentStatus clears
@@ -536,12 +570,15 @@ export function createChangeProxy<
     }
   }
 
-  const proxy = new Proxy(changeTracker.copy_, {
+  const proxy: T = new Proxy(changeTracker.copy_, {
     get(ptarget, prop, receiver) {
-      const value = changeTracker.copy_[prop as keyof T]
-
-      // If it's a getter, return the value directly
       const desc = Object.getOwnPropertyDescriptor(ptarget, prop)
+      const hasPreservedPrototype = !desc && draftClones.has(ptarget)
+      const value = hasPreservedPrototype
+        ? Reflect.get(ptarget as object, prop, receiver)
+        : ptarget[prop as keyof T]
+
+      // If it's an own getter, return the value directly.
       if (desc?.get) {
         return value
       }
@@ -657,7 +694,67 @@ export function createChangeProxy<
             return iteratorHandler
           }
         }
-        return value.bind(ptarget)
+        return value.bind(hasPreservedPrototype ? receiver : ptarget)
+      }
+
+      if (hasPreservedPrototype && value && typeof value === `object`) {
+        // An inherited value still belongs to the source prototype. Keep the
+        // draft copy off the receiver until the callback actually edits it.
+        if (draftCopies.has(value)) return value
+        const inherited = (changeTracker.inherited ??= new Map())
+        let borrowed = inherited.get(prop)?.value
+        if (borrowed?.source !== value) {
+          borrowed = changeTracker.inheritedValues.get(value)
+          if (!borrowed) {
+            borrowed = {
+              source: value,
+              copy: deepClone(value, valueCopies),
+              modified: false,
+            }
+            changeTracker.inheritedValues.set(value, borrowed)
+          }
+          const remember = (
+            key: string | symbol,
+            entryValue: InheritedValue,
+          ) => {
+            const entry = {
+              tracker: changeTracker,
+              prop: key,
+              value: entryValue,
+            }
+            inherited.set(key, entry)
+            changeTracker.pendingInherited.push(entry)
+          }
+          remember(prop, borrowed)
+
+          // An edit also shadows aliases that the callback never read.
+          // Inspect descriptors so lookup precedence is respected and
+          // discovering aliases does not invoke any inherited getters.
+          const seen = new Set([...Reflect.ownKeys(ptarget), prop])
+          for (
+            let prototype = Object.getPrototypeOf(ptarget);
+            prototype !== null;
+            prototype = Object.getPrototypeOf(prototype)
+          ) {
+            for (const key of Reflect.ownKeys(prototype)) {
+              if (seen.has(key)) continue
+              seen.add(key)
+              if (
+                Object.getOwnPropertyDescriptor(prototype, key)?.value ===
+                  value &&
+                inherited.get(key)?.value !== borrowed
+              )
+                remember(key, borrowed)
+            }
+          }
+        }
+        const copy = borrowed.copy
+        if (!isProxiableObject(copy)) return copy
+        return (borrowed.proxy ??= createChangeProxy(copy, {
+          tracker: changeTracker,
+          prop,
+          inherited: borrowed,
+        }).proxy)
       }
 
       // If the value is an object (but not Date, RegExp, or Temporal), create a proxy for it
@@ -676,9 +773,15 @@ export function createChangeProxy<
     },
 
     set(ptarget, prop, value) {
+      const desc = Reflect.getOwnPropertyDescriptor(ptarget, prop)
+      if (!desc && draftClones.has(ptarget)) {
+        // Give inherited setters the draft as their receiver. Writable data
+        // properties become own keys through the defineProperty trap.
+        return Reflect.set(ptarget, prop, value, proxy)
+      }
       // An accessor the callback defined behaves as on a plain object; a
       // getter without a setter rejects even a write of its own value.
-      if (Reflect.getOwnPropertyDescriptor(ptarget, prop)?.get) {
+      if (desc?.get) {
         return Reflect.set(ptarget, prop, value)
       }
       const currentValue = changeTracker.copy_[prop as keyof T]
@@ -731,6 +834,7 @@ export function createChangeProxy<
         const result = Reflect.deleteProperty(dobj, prop)
 
         if (result) {
+          changeTracker.inherited?.delete(prop)
           // If the property didn't exist in the original object, removing it
           // should revert to the original state
           if (!hadPropertyInOriginal) {
@@ -759,6 +863,29 @@ export function createChangeProxy<
   return {
     proxy,
     getChanges: () => {
+      // Apply inner inherited edits first, so an outer copy includes them.
+      const pending = changeTracker.pendingInherited
+      for (let index = pending.length - 1; index >= 0; index--) {
+        const entry = pending[index]!
+        const { tracker, prop, value } = entry
+        const { source, copy, modified } = value
+        const owner = tracker.copy_
+        if (tracker.inherited?.get(prop) !== entry) continue
+        const wasAttached = Object.hasOwn(owner, prop)
+        if (wasAttached ? owner[prop] !== copy : owner[prop] !== source)
+          continue
+        if (modified || !isProxiableObject(copy)) {
+          if (!draftValuesEqual(copy, source)) {
+            if (!wasAttached) defineDataProperty(owner, prop, copy)
+            tracker.assigned_[String(prop)] = true
+            markChanged(tracker)
+          } else if (wasAttached && Reflect.deleteProperty(owner, prop)) {
+            delete tracker.assigned_[String(prop)]
+            checkParentStatus(tracker)
+          }
+        }
+      }
+
       // First, check if the object is still considered modified
       if (!changeTracker.modified) {
         return {}
@@ -789,6 +916,7 @@ export function createChangeProxy<
 
       // Iterate through keys in keyObj
       for (const key in changeTracker.copy_) {
+        if (!Object.hasOwn(changeTracker.copy_, key)) continue
         const value: unknown = changeTracker.copy_[key]
         const original: unknown = changeTracker.originalObject[key]
         // Compare child contents, stopping only at paired root backedges. A

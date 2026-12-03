@@ -451,6 +451,162 @@ describe(`Mutation result detachment`, () => {
       ])
     },
   )
+
+  it(`isolates inherited objects and native values without adding a key on read`, async () => {
+    const shared = { value: 1 }
+    const date = new Date(1000)
+    const prototype = { shared, date }
+    const payload = Object.assign(
+      Object.create(prototype) as typeof prototype,
+      { count: 0 },
+    )
+    const original = { id: 1, payload }
+    const read = withChangeTracking(original, (draft) => {
+      expect(draft.payload.shared.value).toBe(1)
+      expect(draft.payload.date.getTime()).toBe(1000)
+      expect(Object.keys(draft.payload)).toEqual([`count`])
+    })
+    expect(read).toEqual({})
+
+    const collection = storedRow(original)
+    try {
+      const tx = collection.update(1, (draft) => {
+        draft.payload.shared.value = 2
+        draft.payload.date.setTime(2000)
+        expect(shared.value).toBe(1)
+        expect(date.getTime()).toBe(1000)
+      })
+      await tx.when(`settled`)
+      const saved = collection.get(1)!.payload
+      expect(Object.getPrototypeOf(saved)).toBe(prototype)
+      expect(Object.keys(saved).sort()).toEqual([`count`, `date`, `shared`])
+      expect(saved.shared.value).toBe(2)
+      expect(saved.date.getTime()).toBe(2000)
+      expect(shared.value).toBe(1)
+      expect(date.getTime()).toBe(1000)
+    } finally {
+      await collection.cleanup()
+    }
+  })
+
+  it(`routes inherited methods and setters through the draft and retires replaced handles`, () => {
+    const prototype = {
+      shared: { value: 1 },
+      readShared() {
+        return this.shared
+      },
+      set sharedValue(value: number) {
+        this.shared.value = value
+      },
+    }
+    const payload = Object.create(prototype) as typeof prototype
+    const changes = withChangeTracking({ payload }, (draft) => {
+      const retained = draft.payload.readShared()
+      draft.payload.sharedValue = 2
+      expect(retained.value).toBe(2)
+      expect(prototype.shared.value).toBe(1)
+      draft.payload.shared = { value: 3 }
+      retained.value = 4
+    })
+    expect(changes.payload).toEqual({ shared: { value: 3 } })
+    expect(Object.getPrototypeOf(changes.payload)).toBe(prototype)
+    expect(prototype.shared.value).toBe(1)
+  })
+
+  it.each([false, true])(
+    `keeps inherited data aliases across a draft and its saved patch, read alias=%s`,
+    (readAlias) => {
+      const shared = { value: 1 }
+      const prototype = Object.assign(Object.create({ alias: shared }), {
+        shared,
+      }) as { shared: typeof shared; alias: typeof shared }
+      const row = {
+        left: Object.create(prototype) as typeof prototype,
+        right: Object.create(prototype) as typeof prototype,
+      }
+      const changes = withChangeTracking(row, (draft) => {
+        const { left, right } = draft
+        const handle = left.shared
+        expect(Reflect.ownKeys(left)).toEqual([])
+        if (readAlias) expect(right.alias).toBe(handle)
+        handle.value = 2
+        if (readAlias) {
+          expect(left.alias).toBe(handle)
+          expect(right.alias.value).toBe(2)
+        }
+        expect(shared.value).toBe(1)
+      }) as typeof row
+      expect(Object.getPrototypeOf(changes.left)).toBe(prototype)
+      expect(changes.left.alias).toBe(changes.left.shared)
+      expect(changes.left.alias.value).toBe(2)
+      if (readAlias) {
+        expect(changes.right.alias).toBe(changes.left.shared)
+        expect(changes.right.shared).toBe(changes.left.shared)
+        expect(changes.right.shared.value).toBe(2)
+      }
+      expect(Reflect.ownKeys(row.left)).toEqual([])
+      expect(Reflect.ownKeys(row.right)).toEqual([])
+      expect(shared.value).toBe(1)
+    },
+  )
+
+  // Regression coverage for https://github.com/TanStack/db/issues/2349
+  it(`preserves custom and null prototypes on untouched siblings without invoking inherited setters or breaking assigned private-field instances`, async () => {
+    class GuardedLeaf {
+      declare value: number
+      constructor(value: number) {
+        Object.defineProperty(this, `value`, {
+          value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
+      }
+      readValue(): number {
+        return Object.getOwnPropertyDescriptor(this, `value`)?.value as number
+      }
+    }
+    Object.defineProperty(GuardedLeaf.prototype, `value`, {
+      set() {
+        throw new Error(`inherited setter must not run while cloning own data`)
+      },
+      configurable: true,
+    })
+
+    const guarded = new GuardedLeaf(7)
+    const nullDict = Object.assign(
+      Object.create(null) as Record<string, number>,
+      { value: 3 },
+    )
+    const assignedLabel = new Label(`assigned`)
+
+    const collection = storedRow({
+      id: 1,
+      payload: {
+        count: 0,
+        guarded,
+        nullDict,
+        assigned: undefined as Label | undefined,
+      },
+    })
+    try {
+      const tx = collection.update(1, (draft) => {
+        draft.payload.count = 1
+        draft.payload.assigned = assignedLabel
+      })
+      const optimistic = collection.get(1)!
+      expect(optimistic.payload.guarded).toBeInstanceOf(GuardedLeaf)
+      expect(optimistic.payload.guarded).not.toBe(guarded)
+      expect(optimistic.payload.guarded.readValue()).toBe(7)
+      expect(Object.getPrototypeOf(optimistic.payload.nullDict)).toBeNull()
+      expect(optimistic.payload.nullDict.value).toBe(3)
+      expect(optimistic.payload.assigned).toBe(assignedLabel)
+      expect(optimistic.payload.assigned!.read()).toBe(`assigned`)
+      await tx.when(`settled`)
+    } finally {
+      await collection.cleanup()
+    }
+  })
 })
 
 for (const kind of [
