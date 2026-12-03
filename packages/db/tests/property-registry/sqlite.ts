@@ -101,6 +101,7 @@ export const properties: ReadonlyArray<string> = [
   `persistence.buffered-receipt-causal-replay`,
   `persistence.durable-resume-declarations`,
   `persistence.subset-handoff-receipt`,
+  `persistence.pagehide-abort-isolation`,
 ]
 
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
@@ -204,6 +205,11 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
     `db-sqlite-persistence-core/tests/persisted-row-metadata-transport-oracle.test.ts`,
     `persistence`,
     `row-metadata-transport`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/persisted-pagehide-abort-oracle.test.ts`,
+    `persistence`,
+    `pagehide-abort-isolation`,
   ],
   [
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
