@@ -5,7 +5,13 @@
  * scenarios with hand-written expectations.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createCollection, createLiveQueryCollection } from '@tanstack/db'
+import {
+  isPageHideAbortError,
+  persistedCollectionOptions,
+} from '@tanstack/db-sqlite-persistence-core'
 import { openBrowserWASQLiteOPFSDatabase } from '../src/opfs-database'
+import type { PersistenceAdapter } from '@tanstack/db-sqlite-persistence-core'
 import {
   ControlledWorker,
   cleanupEnvironment,
@@ -222,4 +228,295 @@ describe(`OPFS page lifecycle oracle`, () => {
     await database.close?.()
     expectDisposed(page, worker)
   })
+
+  it(`marks pagehide aborts and post-pagehide closed errors without marking manual close`, async () => {
+    const page = installEnvironment({ heldResponseType: `execute` })
+    const database = await openBrowserWASQLiteOPFSDatabase({
+      databaseName: `oracle.sqlite`,
+    })
+
+    const inFlight = database
+      .execute(`SELECT 1`)
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+    await Promise.resolve()
+    page.dispatchPageHide(false)
+
+    const abortError = await inFlight
+    expect(abortError).toMatchObject({
+      name: `AbortError`,
+      message: `The page is closing its SQLite connection`,
+    })
+    expect(isPageHideAbortError(abortError)).toBe(true)
+
+    const postPageHideError = await database
+      .execute(`SELECT 2`)
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+    expect(postPageHideError).toMatchObject({
+      name: `SQLiteConnectionClosedError`,
+      message: `Browser OPFS worker connection is closed`,
+    })
+    expect(isPageHideAbortError(postPageHideError)).toBe(true)
+
+    await cleanupEnvironment()
+
+    const manualPage = installEnvironment({})
+    const manualDatabase = await openBrowserWASQLiteOPFSDatabase({
+      databaseName: `manual.sqlite`,
+    })
+    await manualDatabase.close?.()
+    manualPage.dispatchPageHide(false)
+
+    const manualClosedError = await manualDatabase
+      .execute(`SELECT 3`)
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+    expect(manualClosedError).toMatchObject({
+      name: `SQLiteConnectionClosedError`,
+      message: `Browser OPFS worker connection is closed`,
+    })
+    expect(isPageHideAbortError(manualClosedError)).toBe(false)
+  })
+
+  it(`does not crash ready collections or live queries when pagehide aborts an in-flight write`, async () => {
+    const page = installEnvironment({})
+    const database = await openBrowserWASQLiteOPFSDatabase({
+      databaseName: `todos.sqlite`,
+    })
+    const worker = ControlledWorker.instances[0]!
+
+    type TodoRow = { id: string; title: string }
+    const rows = new Map<string, TodoRow>()
+    const adapter = createTestPersistenceAdapter(database, rows, `write`)
+
+    let syncFns:
+      | {
+          begin: () => void
+          write: (msg: { type: `insert`; value: TodoRow }) => void
+          commit: () => unknown
+        }
+      | undefined
+
+    const consoleError = vi.spyOn(console, `error`).mockImplementation(() => {})
+    try {
+      const todos = createCollection(
+        persistedCollectionOptions<TodoRow, string>({
+          id: `todos-pagehide-write`,
+          getKey: (row) => row.id,
+          persistence: { adapter },
+          sync: {
+            sync: (params) => {
+              syncFns = {
+                begin: params.begin,
+                write: params.write,
+                commit: params.commit,
+              }
+              params.markReady()
+              return () => {}
+            },
+          },
+        }),
+      )
+      const query = createLiveQueryCollection((q) =>
+        q.from({ todo: todos }),
+      )
+
+      await todos.stateWhenReady()
+      await query.stateWhenReady()
+      expect(todos.status).toBe(`ready`)
+      expect(query.status).toBe(`ready`)
+
+      ControlledWorker.behavior = { heldResponseType: `execute` }
+      syncFns!.begin()
+      syncFns!.write({
+        type: `insert`,
+        value: { id: `1`, title: `In-flight sync row` },
+      })
+      const committed = Promise.resolve(syncFns!.commit()).catch((error) => error)
+
+      for (let i = 0; i < 10 && worker.heldResponseCount === 0; i++) {
+        await Promise.resolve()
+      }
+      expect(worker.heldResponseCount).toBe(1)
+
+      page.dispatchPageHide(false)
+      await committed
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(todos.status).toBe(`ready`)
+      expect(query.status).toBe(`ready`)
+      expect(consoleError).not.toHaveBeenCalled()
+
+      await query.cleanup()
+      await todos.cleanup()
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
+  it(`does not crash loading collections or live queries when pagehide aborts startup SQLite work`, async () => {
+    const page = installEnvironment({ heldResponseType: `execute` })
+    const database = await openBrowserWASQLiteOPFSDatabase({
+      databaseName: `loading-todos.sqlite`,
+    })
+    const worker = ControlledWorker.instances[0]!
+
+    type TodoRow = { id: string; title: string }
+    const rows = new Map<string, TodoRow>()
+    const adapter = createTestPersistenceAdapter(database, rows, `read`)
+
+    const consoleError = vi.spyOn(console, `error`).mockImplementation(() => {})
+    try {
+      const todos = createCollection(
+        persistedCollectionOptions<TodoRow, string>({
+          id: `todos-pagehide-loading`,
+          getKey: (row) => row.id,
+          persistence: { adapter },
+        }),
+      )
+      const query = createLiveQueryCollection((q) =>
+        q.from({ todo: todos }),
+      )
+      const subscription = query.subscribeChanges(() => {})
+
+      for (let i = 0; i < 10 && worker.heldResponseCount === 0; i++) {
+        await Promise.resolve()
+      }
+      expect(worker.heldResponseCount).toBe(1)
+      expect(todos.status).toBe(`loading`)
+
+      page.dispatchPageHide(false)
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(todos.status).not.toBe(`crashed`)
+      expect(todos.status).not.toBe(`error`)
+      expect(query.status).not.toBe(`crashed`)
+      expect(consoleError).not.toHaveBeenCalled()
+
+      subscription.unsubscribe()
+      await query.cleanup()
+      await todos.cleanup()
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
+  it(`still crashes collections and logs live query errors when a connection closes manually`, async () => {
+    installEnvironment({})
+    const database = await openBrowserWASQLiteOPFSDatabase({
+      databaseName: `manual-close-todos.sqlite`,
+    })
+
+    type TodoRow = { id: string; title: string }
+    const rows = new Map<string, TodoRow>()
+    const adapter = createTestPersistenceAdapter(database, rows, `write`)
+
+    let syncFns:
+      | {
+          begin: () => void
+          write: (msg: { type: `insert`; value: TodoRow }) => void
+          commit: () => unknown
+        }
+      | undefined
+
+    const consoleError = vi.spyOn(console, `error`).mockImplementation(() => {})
+    try {
+      const todos = createCollection(
+        persistedCollectionOptions<TodoRow, string>({
+          id: `todos-manual-close`,
+          getKey: (row) => row.id,
+          persistence: { adapter },
+          sync: {
+            sync: (params) => {
+              syncFns = {
+                begin: params.begin,
+                write: params.write,
+                commit: params.commit,
+              }
+              params.markReady()
+              return () => {}
+            },
+          },
+        }),
+      )
+      const query = createLiveQueryCollection((q) =>
+        q.from({ todo: todos }),
+      )
+
+      await todos.stateWhenReady()
+      await query.stateWhenReady()
+
+      await database.close?.()
+      syncFns!.begin()
+      syncFns!.write({
+        type: `insert`,
+        value: { id: `1`, title: `Should fail loudly` },
+      })
+      await Promise.resolve(syncFns!.commit()).catch((error) => error)
+
+      expect(todos.status).toBe(`crashed`)
+      expect(query.status).toBe(`crashed`)
+      expect(consoleError).toHaveBeenCalledWith(
+        expect.stringContaining(`Source collection 'todos-manual-close' crashed`),
+      )
+
+      await query.cleanup()
+      await todos.cleanup()
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
 })
+
+function createTestPersistenceAdapter<T extends Record<string, unknown>>(
+  database: Awaited<ReturnType<typeof openBrowserWASQLiteOPFSDatabase>>,
+  rows: Map<string, T>,
+  mode: `read` | `write`,
+): PersistenceAdapter {
+  return {
+    loadSubset: async () => {
+      await database.execute(`SELECT id, title FROM todos`)
+      return Array.from(rows.entries()).map(([key, value]) => ({
+        key,
+        value,
+      }))
+    },
+    loadResumeSnapshot: async () => {
+      if (mode === `read`) {
+        await database.execute(`SELECT id, title FROM todos`)
+      }
+      return {
+        rows: Array.from(rows.entries()).map(([key, value]) => ({
+          key,
+          value,
+        })),
+        keySet: { status: `consistent` },
+        collectionMetadata: [],
+        latestTerm: 0,
+        latestSeq: 0,
+        latestRowVersion: 0,
+        resetEpoch: 0,
+      }
+    },
+    applyCommittedTx: async (_target, tx) => {
+      await database.execute(`INSERT INTO todos ...`)
+      for (const mutation of tx.mutations) {
+        if (mutation.type === `delete`) {
+          rows.delete(String(mutation.key))
+        } else {
+          rows.set(String(mutation.key), mutation.value as T)
+        }
+      }
+    },
+    ensureIndex: async () => {},
+  }
+}

@@ -197,3 +197,48 @@ export class PersistenceUnavailableError extends PersistedCollectionCoreError {
     this.name = `PersistenceUnavailableError`
   }
 }
+
+const PAGEHIDE_ABORT_SYMBOL = Symbol.for(
+  `@tanstack/db-sqlite-persistence-core/pagehide-abort`,
+)
+
+/** @internal Marks an error created when pagehide disposes OPFS persistence. */
+export function markPageHideAbortError<T extends object>(error: T): T {
+  Object.defineProperty(error, PAGEHIDE_ABORT_SYMBOL, {
+    value: true,
+  })
+  return error
+}
+
+/** @internal Reports whether an error originated from a pagehide abort. */
+export function isPageHideAbortError(error: unknown): boolean {
+  const visited = new Set<unknown>()
+  const stack: Array<unknown> = [error]
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (!current || typeof current !== `object` || visited.has(current)) {
+      continue
+    }
+    visited.add(current)
+    if (
+      (current as { [PAGEHIDE_ABORT_SYMBOL]?: unknown })[
+        PAGEHIDE_ABORT_SYMBOL
+      ] === true
+    ) {
+      return true
+    }
+    if (`cause` in current) {
+      stack.push((current as { cause?: unknown }).cause)
+    }
+    if (
+      `errors` in current &&
+      Array.isArray((current as { errors?: unknown }).errors)
+    ) {
+      for (const inner of (current as { errors: ReadonlyArray<unknown> })
+        .errors) {
+        stack.push(inner)
+      }
+    }
+  }
+  return false
+}

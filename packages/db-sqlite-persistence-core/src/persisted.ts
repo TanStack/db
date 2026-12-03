@@ -27,6 +27,7 @@ import {
   InvalidPersistenceAdapterError,
   InvalidSyncConfigError,
   PersistedCollectionDurabilityError,
+  isPageHideAbortError,
   toPersistedCollectionDurabilityError,
 } from './errors'
 import { serializeSQLiteBigInt, serializeSQLiteTemporal } from './sqlite-value'
@@ -2114,6 +2115,11 @@ class PersistedCollectionRuntime<
     if (lifecycleGeneration !== this.lifecycleGeneration) return error
     if (this.syncErrorReported) return this.reportedSyncError
     if (!fail) return error
+    if (isPageHideAbortError(error)) {
+      this.syncErrorReported = true
+      this.reportedSyncError = error
+      return error
+    }
     if (origin === `remote` && !ready) {
       warnRemoteFailure(error)
       return error
@@ -7080,7 +7086,11 @@ function createWrappedSyncConfig<
         ...params,
         fail: reportUpstreamError,
         reportError: (error: unknown) =>
-          afterStartup(() => params.reportError(error)),
+          afterStartup(() => {
+            if (!isPageHideAbortError(error)) {
+              params.reportError(error)
+            }
+          }),
         reportHealthy: (error?: unknown) =>
           afterStartup(() => params.reportHealthy(error)),
         markReady: () =>
