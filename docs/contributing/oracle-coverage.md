@@ -3465,6 +3465,11 @@ answers `PERSISTENCE_UNAVAILABLE` with the browser's error name and message
 before SQLite opens, and a `PersistenceUnavailableError` response carries only
 its details, which the opener prefixes once.
 
+The Chromium request-order witness also runs two independent workers against
+the same OPFS database during concurrent schema setup. Both tabs must finish
+their DDL and writes, and a reopened connection must read both rows from
+each table. This covers the real access-handle handoff, not a memory VFS.
+
 The browser OPFS lifecycle owner also checks that a silent initialization
 rejects at the default or overridden open deadline, terminates its worker,
 ignores a late response, and releases the deadline and abort listener after a

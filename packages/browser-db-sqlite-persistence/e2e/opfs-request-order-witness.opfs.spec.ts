@@ -42,3 +42,37 @@ test(`real Chromium OPFS connection answers requests in order and closes after t
   if (result.status !== `complete`) return
   expectRequestOrderLawsHold(result)
 })
+
+test('two Chromium tabs complete concurrent OPFS schema setup and preserve both writes', async ({
+  context,
+  page,
+}) => {
+  oracleRoute('fixed history')
+  const peer = await context.newPage()
+  const tabs = [page, peer]
+  for (const tab of tabs) {
+    await tab.goto('/e2e/opfs-concurrent-startup.html')
+    await tab.waitForFunction(
+      () => window.runConcurrentOPFSStartup !== undefined,
+    )
+  }
+
+  for (const tables of [8, 16]) {
+    const databaseName =
+      'startup-' + crypto.randomUUID().slice(0, 8) + '.sqlite'
+    await Promise.all(
+      tabs.map((tab, index) =>
+        tab.evaluate(
+          ({ name, writer, tables }) =>
+            window.runConcurrentOPFSStartup!(name, writer, tables),
+          { name: databaseName, writer: index, tables },
+        ),
+      ),
+    )
+    const rows = await page.evaluate(
+      ({ name, tables }) => window.readConcurrentOPFSRows!(name, tables),
+      { name: databaseName, tables },
+    )
+    expect(rows).toEqual(Array.from({ length: tables }, () => [0, 1]))
+  }
+})
