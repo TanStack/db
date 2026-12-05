@@ -366,6 +366,7 @@ const staticOracleProperties = [
   `query-db.failing-queries`,
   `query-db.startup-resources`,
   `ordered-loader.request-authority`,
+  `ordered-loader.resumed-repair-failure`,
   `ordered-loader.unproven-report`,
   `ordered-loader.replay-continuation`,
   `ordered-loader.replay-settlement`,

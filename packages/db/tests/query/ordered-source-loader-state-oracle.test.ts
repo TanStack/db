@@ -82,7 +82,9 @@ function tieValue(options: RequestOptions): unknown {
  *   before it issues another tie or refill. That includes a step that a
  *   continuation the chain staged, or a window move that joined work
  *   blocked, resumes after the move: the request it issues must start the
- *   replacement, so its settlement cannot start the replacement again.
+ *   replacement. Its settlement cannot start another replacement for that
+ *   same debt. A request failure after it starts raises new full-source debt,
+ *   so that settlement must start the covering read instead.
  * - **One start per epoch:** a chain step does not read the chain's start
  *   demand again unless an optimistic departure, a head insert, or a source
  *   delete gave the window new source input since the start. Reading it
@@ -175,7 +177,9 @@ function tieValue(options: RequestOptions): unknown {
  *   finite, a continuation was owed, no request was settling, and the
  *   ordering epoch moved since the latest start. That premise
  *   over-approximates a pending continuation, so the no-stale-step law
- *   judges such a request by what its own settlement issues;
+ *   judges such a request by what its own settlement issues, separating a
+ *   full-source read that a later request failure requires from a second
+ *   replacement for the same debt;
  * - a truncate replay that settles while the subscription holds a
  *   full-source lease, even a failed one, covers the source and counts as a
  *   successful start after every earlier request; the leases it reacquired
@@ -1162,7 +1166,8 @@ async function checkAuthorityCase(
       | `current-acquisition-before-replay-success`
       | `successful-finite-held-during-replay`
       | `failed-finite-held-during-replay`
-      | `finite-retired-after-replay`,
+      | `finite-retired-after-replay`
+      | `resumed repair with newer failure`,
   ) => void,
   observeRejection?: (reason: unknown) => unknown,
   observeRelease: (released: boolean, request: LedgerRequest) => boolean = (
@@ -1430,6 +1435,24 @@ async function checkAuthorityCase(
     // was a step of the obsolete chain. Its shape alone cannot tell: an
     // unindexed step and a replacement start read the same prefix.
     const resumed = settlingRequest
+    // A failure after this replacement began raises new full-source debt
+    // (ARCHITECTURE.md, superseded failures). Its covering read says nothing
+    // about whether the replacement was an obsolete step when issued.
+    const newerFailure =
+      resumed !== undefined &&
+      ledger.some(
+        ({ outcome, failedAt }) =>
+          outcome === `failed` && failedAt > resumed.issuedAt,
+      )
+    if (
+      resumed?.resumedAfterEpochMove &&
+      resumed.outcome === `ok` &&
+      resumed.issuedTruncates === truncates &&
+      resumed.issuedEpochMoves === epochMoves &&
+      fullSource &&
+      newerFailure
+    )
+      reached?.(`resumed repair with newer failure`)
     if (
       resumed?.resumedAfterEpochMove &&
       resumed.outcome === `ok` &&
@@ -1439,8 +1462,10 @@ async function checkAuthorityCase(
       // A full-source read proves an obsolete step only when every installed
       // rank is finite: a head insert or an unexpressible boundary sends a
       // genuine replacement start's settlement to a full-source read too.
+      // A later failure can require the same covering read under finite ranks.
       ((fullSource &&
-        snapshot().every(({ value }) => Number.isFinite(value.rank))) ||
+        snapshot().every(({ value }) => Number.isFinite(value.rank)) &&
+        !newerFailure) ||
         (options.orderBy !== undefined &&
           options.where === undefined &&
           options.minValues === undefined))
@@ -3706,6 +3731,38 @@ describe(`Ordered source request authority`, () => {
           history: [{ type: `report`, react: true }],
         },
       },
+      {
+        name: `a replacement prefix whose later superseded failure requires full-source coverage`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: false,
+          requiresFullSource: false,
+          joined: false,
+          snapshotRows: 1,
+          needsMore: true,
+          retryTimer: false,
+          releaseTruncates: false,
+          offset: 0,
+          releaseReenters: false,
+          releaseDisposes: false,
+          releaseInvalidates: false,
+          history: [
+            { type: 'invalidate', react: true },
+            { type: 'joinedBusy' },
+            { type: 'settleNewest' },
+            { type: 'settle', pick: 3, ok: true },
+            { type: 'settleNewest' },
+            { type: 'invalidate', react: false },
+            { type: 'joinedIdle' },
+            { type: 'failOldest' },
+            { type: 'settleNewest' },
+            { type: 'hang' },
+          ],
+        },
+      },
     ] satisfies Array<{ name: string; testCase: AuthorityCase }>
   ).map(({ name, testCase }) => ({
     label: `keeps request authority for ${name} (generated campaign replay)`,
@@ -5014,6 +5071,147 @@ describe(`Ordered source request authority`, () => {
             if (substitutions === 0)
               throw new Error(`no release result was substituted`)
           }),
+      },
+    ],
+  })
+
+  // An ordering invalidation replaces a joined-blocked repair continuation.
+  // While that replacement is held, an older finite acquisition fails. The
+  // failure is new debt, so its full-source read is owed at the replacement's
+  // successful settlement; it does not show that replacement was stale.
+  // Width, installed rows, offset and failure selection vary within the broad
+  // authority grammar. The suffix explores later work after that checkpoint.
+  const resumedRepairFailureCase = fc.record({
+    limit: fc.constantFrom(1 as const, 2 as const),
+    snapshotRows: fc.constantFrom(1 as const, 3 as const),
+    offset: fc.constantFrom(0 as const, 1 as const),
+    selectFailure: fc.boolean(),
+    suffix: fc.array(authorityCommand, { maxLength: 3 }),
+  })
+  const driveResumedRepairFailure = async (
+    history: AuthorityCase,
+    observe: (checkpoint: string, value: unknown) => void,
+  ) => {
+    const reached = new Set<string>()
+    await observeComparison(history, observe, () =>
+      checkAuthorityCase(history, (state) => reached.add(state)),
+    )
+    for (const state of reached) observe(`reach`, state)
+  }
+  oracleProperty({
+    id: `ordered-loader.resumed-repair-failure`,
+    law: {
+      statement: `A failure after a replacement repair starts requires full-source coverage without giving the replaced chain authority.`,
+      authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery: a superseded failure raises full-source repair debt and a running repair restarts as that read; an obsolete chain issues no further step.`,
+      limits: `One controlled unindexed loader, finite installed ranks, width 1/2, offset 0/1, one/three installed rows, and up to three generated later commands. This corrects request-ledger classification and establishes no new public receiving-path claim.`,
+    },
+    owns: ['src/query/live/ordered-source-loader.ts'],
+    histories: {
+      arbitrary: resumedRepairFailureCase,
+      runs: 100,
+      fixedSeeds: [792273022],
+      states: [`resumed repair with newer failure`],
+      fixed: [
+        {
+          name: `a superseded failure after the replacement prefix starts`,
+          history: {
+            limit: 1,
+            snapshotRows: 1,
+            offset: 0,
+            selectFailure: false,
+            suffix: [],
+          },
+        },
+      ],
+      constructed: [
+        {
+          name: `a held replacement prefix then a superseded finite failure`,
+          enters: [`resumed repair with newer failure`],
+          build: (base) => ({ ...base, suffix: [] }),
+        },
+      ],
+    },
+    resolve: ({
+      limit,
+      snapshotRows,
+      offset,
+      selectFailure,
+      suffix,
+    }): AuthorityCase => ({
+      ...ordinaryScenario,
+      indexed: false,
+      settledFirst: true,
+      releaseFault: false,
+      syncRepair: false,
+      releaseInvalidates: false,
+      limit,
+      snapshotRows,
+      offset,
+      history: [
+        { type: `invalidate`, react: true },
+        { type: `joinedBusy` },
+        { type: `settleNewest` },
+        { type: `settle`, pick: 3, ok: true },
+        { type: `settleNewest` },
+        // Each new prefix boundary needs its tie and a doubled prefix.
+        // Finish those answers before joined work leaves the refill deferred.
+        ...Array.from(
+          {
+            length:
+              2 *
+              Math.max(
+                0,
+                Math.ceil(Math.log2(snapshotRows / (limit + offset))),
+              ),
+          },
+          () => ({ type: `settleNewest` as const }),
+        ),
+        { type: `invalidate`, react: false },
+        { type: `joinedIdle` },
+        selectFailure
+          ? { type: `settle`, pick: 0, ok: false }
+          : { type: `failOldest` },
+        { type: `settleNewest` },
+        ...suffix,
+      ],
+    }),
+    model: (history, observations) => recordedComparison(history, observations),
+    driver: driveResumedRepairFailure,
+    check: (_history, observations, verdict) => {
+      if (verdict.kind === `violation`) return verdict
+      return observations.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` &&
+          value === `resumed repair with newer failure`,
+      )
+        ? verdict
+        : {
+            kind: `violation`,
+            law: `resumed repair failure reach`,
+            checkpoint: `replacement repair settlement`,
+            difference: `No full-source handoff followed a failure after the resumed replacement began.`,
+          }
+    },
+    calibrations: [
+      {
+        name: `rejects a construction whose later failure was not delivered`,
+        history: {
+          constructed: `a held replacement prefix then a superseded finite failure`,
+        },
+        law: `resumed repair failure reach`,
+        difference: `No full-source handoff`,
+        driver: (history, observe) =>
+          driveResumedRepairFailure(
+            {
+              ...history,
+              history: history.history.filter(
+                (command) =>
+                  command.type !== `failOldest` &&
+                  !(command.type === `settle` && !command.ok),
+              ),
+            },
+            observe,
+          ),
       },
     ],
   })

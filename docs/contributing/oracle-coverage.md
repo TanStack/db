@@ -10871,3 +10871,15 @@ mixed-kind type precedence or arbitrary in-place mutation guarantee is added.
 Three authored reverts reject the old comparator, retained-row re-sort and
 comparator-only deletion. The [integration record](oracle-reviews/2026-12-01-topk-main-integration.md)
 keeps exact RED/GREEN, reach, replay, mutation and size checkpoints.
+
+### Ordered-loader replacement repair after a later request failure
+
+The existing `ordered-source-loader-state-oracle.test.ts` owner distinguishes
+new full-source debt raised after a replacement repair starts from another
+replacement for the same debt. Its directed fixed/random campaigns each reach
+100 generated and five constructed histories. The original CI replay and all
+172 owner tests pass on unchanged loader production; removing the stale-step
+guard still fails the intended comparison. This corrects the oracle's causal
+classification under the existing architecture laws. See the
+[CI repair evidence](oracle-reviews/2026-12-05-ordered-loader-authority-ci.md)
+for the source hashes, controls and controlled-loader limits.

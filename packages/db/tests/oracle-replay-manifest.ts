@@ -1526,7 +1526,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/ordered-source-loader-state-oracle.test.ts`,
     `ordered-loader`,
-    `request-authority unproven-report replay-continuation replay-settlement replay-retirement retirement-invalidation retirement-receiver`,
+    `request-authority resumed-repair-failure unproven-report replay-continuation replay-settlement replay-retirement retirement-invalidation retirement-receiver`,
   ],
   [
     `db-sqlite-persistence-core/tests/sqlite-core-adapter-cli-runtime.test.ts`,
