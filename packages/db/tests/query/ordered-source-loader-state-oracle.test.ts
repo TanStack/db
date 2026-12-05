@@ -1167,7 +1167,8 @@ async function checkAuthorityCase(
       | `successful-finite-held-during-replay`
       | `failed-finite-held-during-replay`
       | `finite-retired-after-replay`
-      | `resumed repair with newer failure`,
+      | `resumed repair with newer failure`
+      | `resumed repair with older-generation failure`,
   ) => void,
   observeRejection?: (reason: unknown) => unknown,
   observeRelease: (released: boolean, request: LedgerRequest) => boolean = (
@@ -1451,8 +1452,26 @@ async function checkAuthorityCase(
       resumed.issuedEpochMoves === epochMoves &&
       fullSource &&
       newerFailure
-    )
+    ) {
       reached?.(`resumed repair with newer failure`)
+      // A request retained by truncate replay can fail after the new prefix
+      // starts. Issue generation does not erase that later failure's debt.
+      if (
+        ledger.some(
+          ({ outcome, failedAt, issuedTruncates }) =>
+            outcome === `failed` &&
+            failedAt > resumed.issuedAt &&
+            issuedTruncates < resumed.issuedTruncates,
+        ) &&
+        ledger.every(
+          ({ outcome, failedAt, issuedTruncates }) =>
+            outcome !== `failed` ||
+            failedAt <= resumed.issuedAt ||
+            issuedTruncates !== resumed.issuedTruncates,
+        )
+      )
+        reached?.(`resumed repair with older-generation failure`)
+    }
     if (
       resumed?.resumedAfterEpochMove &&
       resumed.outcome === `ok` &&
@@ -5079,14 +5098,24 @@ describe(`Ordered source request authority`, () => {
   // While that replacement is held, an older finite acquisition fails. The
   // failure is new debt, so its full-source read is owed at the replacement's
   // successful settlement; it does not show that replacement was stale.
+  // A prior truncate and replay optionally retain the failing acquisition
+  // from an older issue generation; that failure still creates repair debt.
   // Width, installed rows, offset and failure selection vary within the broad
   // authority grammar. The suffix explores later work after that checkpoint.
   const resumedRepairFailureCase = fc.record({
+    priorTruncate: fc.boolean(),
     limit: fc.constantFrom(1 as const, 2 as const),
     snapshotRows: fc.constantFrom(1 as const, 3 as const),
     offset: fc.constantFrom(0 as const, 1 as const),
     selectFailure: fc.boolean(),
-    suffix: fc.array(authorityCommand, { maxLength: 3 }),
+    suffix: fc.array(
+      fc.oneof(
+        authorityCommand,
+        // Keep the fixed hung suffix in the grammar's shrinkable inputs.
+        fc.record({ type: fc.constant(`hang` as const) }),
+      ),
+      { maxLength: 3 },
+    ),
   })
   const driveResumedRepairFailure = async (
     history: AuthorityCase,
@@ -5110,11 +5139,15 @@ describe(`Ordered source request authority`, () => {
       arbitrary: resumedRepairFailureCase,
       runs: 100,
       fixedSeeds: [792273022],
-      states: [`resumed repair with newer failure`],
+      states: [
+        `resumed repair with newer failure`,
+        `resumed repair with older-generation failure`,
+      ],
       fixed: [
         {
           name: `a superseded failure after the replacement prefix starts`,
           history: {
+            priorTruncate: false,
             limit: 1,
             snapshotRows: 1,
             offset: 0,
@@ -5122,16 +5155,36 @@ describe(`Ordered source request authority`, () => {
             suffix: [],
           },
         },
+        {
+          name: `an older-generation failure after the replacement prefix starts`,
+          history: {
+            priorTruncate: true,
+            limit: 1,
+            snapshotRows: 1,
+            offset: 0,
+            selectFailure: false,
+            suffix: [{ type: `hang` }],
+          },
+        },
       ],
       constructed: [
         {
           name: `a held replacement prefix then a superseded finite failure`,
           enters: [`resumed repair with newer failure`],
-          build: (base) => ({ ...base, suffix: [] }),
+          build: (base) => ({ ...base, priorTruncate: false, suffix: [] }),
+        },
+        {
+          name: `a prior truncate replay then a later older-generation failure`,
+          enters: [
+            `resumed repair with newer failure`,
+            `resumed repair with older-generation failure`,
+          ],
+          build: (base) => ({ ...base, priorTruncate: true, suffix: [] }),
         },
       ],
     },
     resolve: ({
+      priorTruncate,
       limit,
       snapshotRows,
       offset,
@@ -5148,10 +5201,13 @@ describe(`Ordered source request authority`, () => {
       snapshotRows,
       offset,
       history: [
+        ...(priorTruncate
+          ? [{ type: `truncate` as const }, { type: `replaySucceeds` as const }]
+          : []),
         { type: `invalidate`, react: true },
         { type: `joinedBusy` },
         { type: `settleNewest` },
-        { type: `settle`, pick: 3, ok: true },
+        { type: `settle`, pick: priorTruncate ? 2 : 3, ok: true },
         { type: `settleNewest` },
         // Each new prefix boundary needs its tie and a doubled prefix.
         // Finish those answers before joined work leaves the refill deferred.
@@ -5177,20 +5233,34 @@ describe(`Ordered source request authority`, () => {
     }),
     model: (history, observations) => recordedComparison(history, observations),
     driver: driveResumedRepairFailure,
-    check: (_history, observations, verdict) => {
+    check: (history, observations, verdict) => {
       if (verdict.kind === `violation`) return verdict
-      return observations.some(
-        ({ checkpoint, value }) =>
-          checkpoint === `reach` &&
-          value === `resumed repair with newer failure`,
+      const reached = (state: string) =>
+        observations.some(
+          ({ checkpoint, value }) => checkpoint === `reach` && value === state,
+        )
+      if (!reached(`resumed repair with newer failure`))
+        return {
+          kind: `violation`,
+          law: `resumed repair failure reach`,
+          checkpoint: `replacement repair settlement`,
+          difference: `No full-source handoff followed a failure after the resumed replacement began.`,
+        }
+      // The authored prelude retains the oldest acquisition across truncate.
+      // Its later failure must reach the older-generation handoff too; a
+      // production observation cannot decide whether this plan requires it.
+      if (
+        history.history[0]?.type === `truncate` &&
+        history.history[1]?.type === `replaySucceeds` &&
+        !reached(`resumed repair with older-generation failure`)
       )
-        ? verdict
-        : {
-            kind: `violation`,
-            law: `resumed repair failure reach`,
-            checkpoint: `replacement repair settlement`,
-            difference: `No full-source handoff followed a failure after the resumed replacement began.`,
-          }
+        return {
+          kind: `violation`,
+          law: `older-generation repair failure reach`,
+          checkpoint: `replacement repair settlement`,
+          difference: `No full-source handoff followed an older-generation failure after the resumed replacement began.`,
+        }
+      return verdict
     },
     calibrations: [
       {
@@ -5212,6 +5282,22 @@ describe(`Ordered source request authority`, () => {
             },
             observe,
           ),
+      },
+      {
+        name: `rejects missing older-generation reach while newer-failure reach remains`,
+        history: {
+          constructed: `a prior truncate replay then a later older-generation failure`,
+        },
+        law: `older-generation repair failure reach`,
+        difference: `No full-source handoff followed an older-generation failure`,
+        driver: (history, observe) =>
+          driveResumedRepairFailure(history, (checkpoint, value) => {
+            if (
+              checkpoint !== `reach` ||
+              value !== `resumed repair with older-generation failure`
+            )
+              observe(checkpoint, value)
+          }),
       },
     ],
   })

@@ -563,3 +563,118 @@ Brotli and complete app +22 gzip/-31 Brotli bytes at this intermediate source.
 This does not meet the final app gzip requirement. Scratch timing screens are
 promising, but final paired runtime and size gates remain open. No final merge
 readiness is claimed at this checkpoint.
+
+### Older-issued failure debt: shared-oracle adoption, 2026-12-05
+
+This append records the reviewed head `ca7fa70cdef4408a4216c1b7ae689e0cd4a9983d`
+plus the existing dirty integration state and the test-only adoption below. It
+preserves the earlier checkpoints. The existing
+`ordered-loader.resumed-repair-failure` property now varies a prior
+`truncate; replaySucceeds` prelude. An acquisition issued before that prelude
+can fail after the current replacement starts and still raise full-source
+repair debt. The law and its authority remain ARCHITECTURE.md, “Ordered
+requests, continuation, and recovery”: a pre-reset request failing without
+abort can raise debt, and a superseded failure cannot erase staged work. No
+production, oracle-framework, or public receiving-path contract changes.
+
+CodeRabbit review 6206681939, inline 4813840749, proposed counting a later
+failure only when its issue truncate generation matches the replacement's.
+An executed controlled witness disproves that proposed predicate: replacement
+request 6 starts at clock 8 in generation 1; request 1, issued in generation 0,
+fails at clock 9; replacement success starts the owed full-source request 7 at
+clock 10. The published comparison accepts it. The proposed equality creates
+six semantic false positives among 193 diagnostic histories. The older-issued
+failure's `failedTruncates` is 1, so issue and failure generation remain
+distinct facts. Same-generation superseded failure debt remains required.
+
+The retained exact history is a fixed input to the property's existing
+resolver, model, production driver, and check. A randomized construction
+preserves that causal order while varying width 1/2, installed rows 1/3,
+offset 0/1, and failure selection. The original same-generation fixed history,
+construction, calibration, 100-history run budget, seed 792273022, and all
+broader owner budgets remain. The older-generation declared reach requires a
+later failed acquisition from an older issue generation and no same-generation
+later failure. The shared check requires both reach states when the authored
+resolved plan starts with the truncate/replay prelude; production observations
+do not decide whether that requirement applies.
+
+The added bound calibration removes only the older-generation reach
+observation, retaining generic newer-failure reach. It must fail the shared
+check at `older-generation repair failure reach`, checkpoint `replacement
+repair settlement`. Disabling only that new requirement makes the calibration
+fail because the check passes its wrong observation. The pre-existing
+missing-failure calibration remains bound to the same-generation construction.
+
+Private published-source validation passes all 17 selected tests. The proposed
+issue-generation predicate fails eight routes at
+`ordered-source-loader-state-oracle.test.ts:obsolete-step`, including the exact
+fixed history and both constructed and generated campaigns. The wrong
+older-state-enforcement control fails its one selected calibration. A private
+reach recorder observes all 16 width × rows × offset × failure-selection
+combinations across 127 prior-truncate traces, with neither state missing.
+These are finite observations, not bounded exhaustiveness or a universal proof.
+The generic possibility that some unidentified later failure masks a real
+obsolete step remains unestablished. A separate original stale-step guard
+removal is rejected by the existing original neighbor; this later-debt family
+alone does not distinguish that mutant. No general checker-sensitivity or
+production bug-class closure claim follows.
+
+Shared adoption uses the supported package CLI from `packages/db`:
+
+```sh
+pnpm exec vitest run tests/query/ordered-source-loader-state-oracle.test.ts --coverage.enabled=false --typecheck.enabled=false --maxWorkers=1
+```
+
+All **178 owner tests pass** on the current integration source. Each unchanged
+broad authority campaign executes 10,000 histories. The directed fixed campaign
+reaches generic later failure in 100 generated histories and older-generation
+failure in 62; its older-generation construction reaches both states in five
+bases. The random campaign records 100 and 46 generated reaches and five
+constructed reaches. The same-generation constructions each reach five bases.
+Both bound calibrations pass. `pnpm lint:changed`, focused ESLint for the owner,
+`pnpm exec tsc --noEmit -p packages/db/tsconfig.test.json`, and the targeted
+`git diff --check` pass. The one-worker owner run takes 14.725 seconds; its
+receipt fixes the command, working directory, multiplier 1, and exit 0.
+
+The adopted test SHA256 is
+`d4073293c8aa7a4fc1306b007c4f0a79c1e8565dcae97e476a6467cd4437108c`
+(previously `64705a8c38d013a4ccdd54e6aacd9fef1649a23c1831e9ad4a326852d46a259d`).
+The current integration loader remains
+`fe0ff85ea9b4ff9a377f5002905598d3505c9a1b241230b6d88f8a44923165a2`;
+the architecture remains
+`37f8d2522cb5fdc6ffc7d68dc6a8be815fdcb9a55ef5b56e292c27cde11f4a4c`.
+Before/after manifests show only the intended test change among the loader,
+architecture, direct support modules, oracle config, and package test config.
+The private published loader used for the reviewer-predicate experiment is
+separately `dd7455fdbafc4da98422763581968588530f84df9d1cd5a52b6cc573eb453d74`;
+that private evidence does not replace the complete current-source owner run.
+
+The exact adopted patch is
+`/tmp/2501-coderabbit-generation-evaluation-1205/existing-family-bound-state.patch`
+(SHA256 `567a81a7dff0a0c49ea98f923a35ac3b72695b44f118c6a5fe97542dcddff428`).
+The lossless R1–R5 ledger, raw review, private controls, and hashes are retained
+beside `report.md` in that directory. Current-source logs, command receipts,
+pre-edit snapshot, and manifests are under its `shared-adoption/` directory.
+No production mutation-gap result is claimed for this test-only strengthening;
+the core mutation gate and whole-PR readiness remain separate.
+
+For the applicable oracle requirements: ORC-001/002 reuse the documented law
+and external request ledger; ORC-003/009 keep the existing literate roles and
+map the new reach to request issue/failure generations; ORC-004 reconstructs the
+exact witness, distinguishes the prior-truncate axis, covers the stated 16
+combinations, and keeps the authored prelude structural rather than admitting
+an older-generation construction without truncate/replay. ORC-005/013 compare
+the current replacement settlement and preserve the same-generation neighbor;
+ORC-006/015 have the predicate and missing-state controls with enforced
+constructed reach. ORC-007 retains fixed/random campaigns and recorded replay
+coordinates. ORC-010 retains the shared failure and cleanup machinery;
+ORC-016 retains fixed inputs without separate expected answers. ORC-008 adds
+no reference-model state, ORC-011 has no new shared-semantics hypothesis, and
+ORC-014 makes no new real-provider claim. This append supplies the
+source-bound ORC-012 evidence; it is a strengthening of the existing controlled
+law, with no new law or model-design trigger.
+
+During closeout, the separate sealed Supabase test-only commit
+`2a407afa9a21cc8fbb693dda900d0fa1a2f3ce2a` advances HEAD metadata. It changes none of this
+owner, loader, architecture, or direct-support hashes; the executed evidence
+remains tied to the recorded file content rather than a whole-commit claim.
