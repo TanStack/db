@@ -232,12 +232,7 @@ function checkFactories(
             actual.completed,
             model.admitted,
           )
-        : differs(
-            checkpoint,
-            `factory source graph`,
-            actual.graph,
-            model.graph,
-          )
+        : differs(checkpoint, `factory source graph`, actual.graph, model.graph)
     if (mismatch) return mismatch
   }
   const reached = new Set(
