@@ -14,6 +14,9 @@
  * Supabase client, so the PostgREST requests it records are the adapter's
  * own. Each receiver supplies the PostgREST: the local stack with its
  * `max_rows = 2` cap, or a controlled PostgREST with the same cap.
+ * The cursor's disjoint tie and following-row reads may interleave. Their
+ * recording retains each branch's page order and exact request occurrences,
+ * with other requests as ordered barriers; public window rows remain ordered.
  */
 import {
   IR,
@@ -32,6 +35,9 @@ import fc from 'fast-check'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { supabaseQueryFn } from '../src/functions'
 import { conversions, makeRowsCollection } from './query-once-aggregate-oracle'
+import { recordCursorRequests } from './ordered-window-request-recording'
+import type { CursorRequestPhase } from './ordered-window-request-recording'
+import type { Observation } from '../../db/tests/oracle-property'
 import type {
   QueryOnceReceiver,
   RowsCollection,
@@ -277,7 +283,7 @@ async function cancelHeldContinuation(
  * `owns` as an inline literal, which is forwarded to `oracleProperty`.
  */
 export function registerOrderedWindowOracle({
-  id,
+  id: propertyId,
   owns,
   limits,
   receiver,
@@ -292,7 +298,7 @@ export function registerOrderedWindowOracle({
     : windowStates
   const windowHistory = windowHistoryOver(predicates)
   oracleProperty({
-    id,
+    id: propertyId,
     owns,
     law: {
       statement: `A settled on-demand ordered window contains the first matching parsed rows up to the requested limit. A cursor acquisition supplies the boundary ties and enough rows to continue the ordered window. A zero-limit request for local ordering yields no rows.`,
@@ -633,6 +639,19 @@ export function registerOrderedWindowOracle({
           observe(`reach`, predicate)
           return
         }
+        const orderColumn = new IR.PropRef<number>([
+          convertedCursor ? `amount` : `score`,
+        ])
+        const boundary = new IR.Value(
+          convertedCursor ? (convertedDescending ? 10 : 9) : 20,
+        )
+        const cursor = {
+          whereFrom: new IR.Func<boolean>(descending ? `lt` : `gt`, [
+            orderColumn,
+            boundary,
+          ]),
+          whereCurrent: new IR.Func<boolean>(`eq`, [orderColumn, boundary]),
+        }
         const readContinuation = async () => {
           const live = createLiveQueryCollection((q) => {
             const source = q.from({ row: collection })
@@ -661,11 +680,11 @@ export function registerOrderedWindowOracle({
             await window.fetchNextPage()
             const expanded = window.getSnapshot().data
             if (tied)
+              // The sibling tie and following-row reads may interleave.
+              // Keep each page chain and every later probe barrier ordered.
               observe(
                 `live keyset continuation`,
-                requests
-                  .slice(continuationStart)
-                  .map((request) => request.search),
+                recordCursorRequests(requests.slice(continuationStart), cursor),
               )
             if (!tied && !mixed && expanded.length > initial.length)
               observe(`reach`, `expanded converted window`)
@@ -836,12 +855,6 @@ export function registerOrderedWindowOracle({
           // An adapter cursor can be acquired without core's earlier boundary
           // probe. This call uses the real provider with a fresh request trace.
           const firstCursorRequest = requests.length
-          const orderColumn = new IR.PropRef<number>([
-            convertedCursor ? `amount` : `score`,
-          ])
-          const boundary = new IR.Value(
-            convertedCursor ? (convertedDescending ? 10 : 9) : 20,
-          )
           const localOrder = convertedCursor || mixed
           const cursorRows = await supabaseQueryFn<{
             id: number
@@ -882,13 +895,7 @@ export function registerOrderedWindowOracle({
                       : []),
                   ],
                   limit: zeroLimit ? 0 : limit,
-                  cursor: {
-                    whereFrom: new IR.Func(descending ? `lt` : `gt`, [
-                      orderColumn,
-                      boundary,
-                    ]),
-                    whereCurrent: new IR.Func(`eq`, [orderColumn, boundary]),
-                  },
+                  cursor,
                 },
               },
             },
@@ -1072,15 +1079,21 @@ export function registerOrderedWindowOracle({
         )?.value
         const keysetRead =
           Array.isArray(continuation) &&
-          continuation.some((search: unknown) => {
-            if (typeof search !== `string`) return false
-            const params = new URLSearchParams(search)
-            return (
-              params.get(`score`) === `gt.20` &&
-              Number(params.get(`limit`)) > 0 &&
-              !params.has(`offset`)
+          (continuation as Array<CursorRequestPhase>)
+            .flatMap((phase) =>
+              typeof phase === `string`
+                ? [phase]
+                : [...phase.current, ...phase.from],
             )
-          })
+            .some((search: unknown) => {
+              if (typeof search !== `string`) return false
+              const params = new URLSearchParams(search)
+              return (
+                params.get(`score`) === `gt.20` &&
+                Number(params.get(`limit`)) > 0 &&
+                !params.has(`offset`)
+              )
+            })
         if (!keysetRead)
           return violation(
             `live keyset continuation`,
@@ -1113,5 +1126,77 @@ export function registerOrderedWindowOracle({
             { actual, expected: expected.settled },
           )
     },
+    calibrations: [
+      {
+        name: `the live cursor must request rows beyond its tie group`,
+        history: { constructed: `native cursor past a tie group` },
+        law: `ordered window advances beyond the boundary tie group`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `live keyset continuation`
+              ? {
+                  ...entry,
+                  value: (entry.value as Array<CursorRequestPhase>).map(
+                    (phase) =>
+                      typeof phase === `string`
+                        ? phase
+                        : {
+                            ...phase,
+                            from: phase.from.filter((search) =>
+                              new URLSearchParams(search).has(`offset`),
+                            ),
+                          },
+                  ),
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `the first window must retain every promised row`,
+        history: { constructed: `native cursor past a tie group` },
+        law: `first page of the ordered window`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `first ordered window`
+              ? { ...entry, value: (entry.value as Array<number>).slice(1) }
+              : entry,
+          ),
+      },
+      ...[
+        {
+          name: `a settled window cannot omit a row`,
+          rows: (ids: Array<number>) => ids.slice(1),
+        },
+        {
+          name: `a settled window cannot duplicate a row`,
+          rows: (ids: Array<number>) => [...ids, ids[0]!],
+        },
+        {
+          name: `a settled window must preserve its public order`,
+          rows: (ids: Array<number>) => [...ids].reverse(),
+        },
+      ].map(({ name, rows }) => ({
+        name,
+        history: { constructed: `native cursor past a tie group` },
+        law: `filtered window: tied native continuation`,
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) =>
+            entry.checkpoint === `settled ordered window`
+              ? { ...entry, value: rows(entry.value as Array<number>) }
+              : entry,
+          ),
+      })),
+      {
+        name: `an isolated cursor must retain its boundary ties and continuation`,
+        history: { constructed: `native cursor past a tie group` },
+        law: `cursor includes boundary ties and the requested continuation`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `isolated cursor rows`
+              ? { ...entry, value: (entry.value as Array<number>).slice(1) }
+              : entry,
+          ),
+      },
+    ],
   })
 }
