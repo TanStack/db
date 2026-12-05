@@ -1,4 +1,4 @@
-FROM trailbase/trailbase:0.35.11
+FROM trailbase/trailbase:0.37.4
 
 COPY traildepot /app/traildepot/
 EXPOSE 4000

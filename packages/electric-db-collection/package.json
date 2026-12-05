@@ -55,10 +55,10 @@
     "debug": "^4.4.3"
   },
   "devDependencies": {
-    "@tanstack/query-core": "^5.107.1",
+    "@tanstack/query-core": "^5.108.5",
     "@types/debug": "^4.1.13",
     "@types/pg": "^8.23.1",
-    "@vitest/coverage-istanbul": "^5.1.0",
+    "@vitest/coverage-istanbul": "^5.1.2",
     "pg": "^8.23.1"
   }
 }

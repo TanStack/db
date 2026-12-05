@@ -50,12 +50,12 @@
   ],
   "dependencies": {
     "@tanstack/db": "workspace:*",
-    "fast-check": "^4.10.2"
+    "fast-check": "^4.11.0"
   },
   "devDependencies": {
-    "@fast-check/vitest": "^0.5.0",
-    "@neon/realtime": "0.2.0",
+    "@fast-check/vitest": "^0.6.1",
+    "@neon/realtime": "0.2.2",
     "@standard-schema/spec": "^1.1.0",
-    "@vitest/coverage-istanbul": "^5.1.0"
+    "@vitest/coverage-istanbul": "^5.1.2"
   }
 }

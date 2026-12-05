@@ -59,8 +59,8 @@
     "@tanstack/react-db": "workspace:*",
     "@tanstack/react-router": "^1.170.46",
     "@tanstack/router-core": "^1.171.39",
-    "@vitejs/plugin-react": "^6.2.1",
-    "@vitest/coverage-istanbul": "^5.1.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "@vitest/coverage-istanbul": "^5.1.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   }
