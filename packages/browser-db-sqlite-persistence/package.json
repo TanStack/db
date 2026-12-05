@@ -68,17 +68,17 @@
   },
   "devDependencies": {
     "@journeyapps/wa-sqlite": "^1.7.2",
-    "@playwright/test": "^1.65.0",
-    "@tanstack/query-core": "^5.107.1",
+    "@playwright/test": "^1.65.2",
+    "@tanstack/query-core": "^5.108.5",
     "@tanstack/query-db-collection": "workspace:*",
     "@types/better-sqlite3": "^7.6.13",
-    "@vitest/coverage-istanbul": "^5.1.0",
+    "@vitest/coverage-istanbul": "^5.1.2",
     "better-sqlite3": "^12.11.1",
-    "next": "^16.4.5",
+    "next": "^16.5.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "vite": "^8.3.6",
-    "vite-7": "npm:vite@^7.3.7",
-    "webpack": "^5.112.2"
+    "vite": "^8.4.1",
+    "vite-7": "npm:vite@^7.3.8",
+    "webpack": "^5.113.0"
   }
 }

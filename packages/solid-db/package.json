@@ -43,7 +43,7 @@
     "skills"
   ],
   "dependencies": {
-    "@solid-primitives/map": "^0.7.4",
+    "@solid-primitives/map": "^0.7.6",
     "@tanstack/db": "workspace:*"
   },
   "peerDependencies": {
@@ -52,10 +52,10 @@
   "devDependencies": {
     "@electric-sql/client": "^1.5.28",
     "@solidjs/testing-library": "^0.8.10",
-    "@vitest/coverage-istanbul": "^5.1.0",
+    "@vitest/coverage-istanbul": "^5.1.2",
     "jsdom": "^27.4.0",
-    "solid-js": "^1.9.18",
-    "vite-plugin-solid": "^2.11.15",
-    "vitest": "^5.1.0"
+    "solid-js": "^1.9.20",
+    "vite-plugin-solid": "^2.11.17",
+    "vitest": "^5.1.2"
   }
 }

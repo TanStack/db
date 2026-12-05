@@ -67,7 +67,7 @@
   "dependencies": {
     "@standard-schema/spec": "^1.1.0",
     "@tanstack/db": "workspace:*",
-    "@tanstack/store": "^0.11.2",
+    "@tanstack/store": "^0.11.3",
     "debug": "^4.4.3",
     "rxdb": "17.6.0"
   },
@@ -83,6 +83,6 @@
   },
   "devDependencies": {
     "@types/debug": "^4.1.13",
-    "@vitest/coverage-istanbul": "^5.1.0"
+    "@vitest/coverage-istanbul": "^5.1.2"
   }
 }

@@ -51,7 +51,7 @@
   ],
   "dependencies": {
     "@standard-schema/spec": "^1.1.0",
-    "@supabase/postgrest-js": "^2.107.0",
+    "@supabase/postgrest-js": "^2.120.0",
     "@tanstack/db": "workspace:*",
     "@tanstack/query-db-collection": "workspace:*"
   },
@@ -61,10 +61,10 @@
     "typescript": ">=4.7"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.0",
-    "@supabase/supabase-js": "^2.107.0",
-    "@tanstack/query-core": "^5.107.1",
-    "@vitest/coverage-istanbul": "^5.1.0",
+    "@playwright/test": "^1.65.2",
+    "@supabase/supabase-js": "^2.120.0",
+    "@tanstack/query-core": "^5.108.5",
+    "@vitest/coverage-istanbul": "^5.1.2",
     "zod": "^4.6.7"
   }
 }
