@@ -145,7 +145,10 @@ export type LiveQueryWindowCollection = Collection<any, any, any> & {
 
 type WindowTarget = object & {
   utils?: {
-    setWindow?: (options: { offset: number; limit: number | null }) => WindowResult
+    setWindow?: (options: {
+      offset: number
+      limit: number | null
+    }) => WindowResult
     getWindow?: () => { offset: number; limit: number } | undefined
   }
 }
