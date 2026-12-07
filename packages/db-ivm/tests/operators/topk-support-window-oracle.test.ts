@@ -25,6 +25,7 @@ import {
   topKReferences,
 } from './topk-property-oracle.js'
 import { TopKRelation } from './topk-relation-oracle.js'
+import { createNativeSetup } from './topk-native-setup.js'
 import {
   keys,
   orderedKeys,
@@ -3806,7 +3807,8 @@ function drivePeerFlushRowRefusal(
         number,
         Row
       >[`processElement`]
-      const touched: NonNullable<Parameters<Native>[4]> = new Set()
+      const staging = createNativeSetup(immediate ? `public` : `legacy handles`)
+      const touched = staging.handles
       const commands: Array<HookCommand> = []
       const relations = [
         new TopKRelation<number>(recorder.record),
@@ -3918,14 +3920,14 @@ function drivePeerFlushRowRefusal(
         setup = false,
       ) => {
         commands.push({ ...command })
-        const args: Parameters<Native> = [
-          command.key,
-          { id: command.id, value: command.value },
-          command.weight,
-          result,
-        ]
-        if (setup && !immediate) args.push(touched)
-        Reflect.apply(native, operator, args)
+        if (setup) staging.apply(native, operator, command, result)
+        else
+          Reflect.apply(native, operator, [
+            command.key,
+            { id: command.id, value: command.value },
+            command.weight,
+            result,
+          ])
       }
       const add = (delta: HookDelta) => {
         for (const change of delta) relations[change[0][0] % 2]!.add([change])
@@ -4288,7 +4290,10 @@ const hookHistory = fc.record(
         extractorCrossGroup: fc.boolean(),
         extractorReplacement: fc.boolean(),
         extractorAnchors: fc.boolean(),
-        detach: fc.constantFrom(`roundtrip` as const, `neutral` as const),
+        resultDetachment: fc.constantFrom(
+          `roundtrip` as const,
+          `neutral` as const,
+        ),
       },
       { requiredKeys: [`count`, `mode`, `window`, `late`] },
     ),
@@ -6197,7 +6202,7 @@ const detachConstructions: Array<ConstructedHistory<HookHistory>> = [
           mode: `withdraw`,
           window: `full`,
           late: false,
-          detach,
+          resultDetachment: detach,
         },
       }
       requiredHookStates.set(history, [
@@ -7222,7 +7227,7 @@ oracleProperty<SmallFlushHistory, ReturnType<typeof runResultModel>>({
 
 // This driver owns and arms its result before staging. Required public command
 // and return observations do not depend on the graph's dispatch expression.
-// Typed fifth-argument calls establish setup; no fifth-return result is judged.
+// Public four-argument calls establish setup; no internal staging protocol is owed.
 oracleProperty<SmallFlushHistory, ReturnType<typeof runResultModel>>({
   id: `ivm.topk-small-flush-native-return`,
   law: {

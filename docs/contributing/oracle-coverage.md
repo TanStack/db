@@ -11014,3 +11014,32 @@ the retired exact counters are not current semantic mutation evidence. The
 [observation repair record](oracle-reviews/2026-12-07-topk-observation-freedom.md)
 records permitted-alternative controls, wrong-answer controls and validation
 limits; this decision grants no blanket mutation-coverage closure.
+
+
+### TopK public native setup and optional handles (2026-12-07)
+
+The existing four-argument native-return law permits immediate setup without
+exposed state handles. The support-window and shared result drivers now enact
+that freedom: a driver-only adapter defaults to public four-argument calls,
+and the optional peer-flush diagnostic adapter no longer infers a fifth public
+parameter. The unused standalone typed-fifth diagnostic is removed; it owned
+no assertion. All existing property IDs, history budgets, required states and
+comparisons remain. Eight ordinary facade controls accept public-only raw and
+grouped setup and reject omitted native changes using the shared comparison.
+The [repair record](oracle-reviews/2026-12-07-topk-internal-setup-freedom.md)
+retains the static old-driver rejection, clean 6,271-check run, stopped mutation
+attempt and remaining evidence limits. This changes no public native-call law
+and retires no adopted state-handle guarantee, because none was promised.
+
+
+### Supabase nullable count compatibility (2026-12-07)
+
+The existing shared queryOnce aggregate owner adds null LIMIT and OFFSET under
+the adopted PostgreSQL count rule. Four additional constructions preserve zero
+LIMIT as empty and exercise legal singleton zero-offset queries. Both controlled
+campaigns reach five histories per construction. Original identities, budgets,
+server eligibility and the real-stack receiver remain. Two serializer guards
+resolve the wider core IR types without adding a private-layout law. The
+[CI compatibility record](oracle-reviews/2026-12-07-supabase-null-count-ci.md)
+records public-owner GREEN before/after, separate type-level RED/GREEN, build
+success and unrun real-provider/mutation limits.

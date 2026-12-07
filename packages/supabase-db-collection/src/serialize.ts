@@ -106,11 +106,11 @@ export function serializeQueryIR(query: IR.QueryIR): SerializedQueryIR {
     result.orderBy = query.orderBy.map(serializeOrderByClause)
   }
 
-  if (query.limit !== undefined) {
+  if (query.limit != null) {
     result.limit = query.limit
   }
 
-  if (query.offset !== undefined) {
+  if (query.offset != null) {
     result.offset = query.offset
   }
 

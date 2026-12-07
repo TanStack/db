@@ -19,6 +19,8 @@ import {
 import { differs, pass } from '../../../db/tests/oracle-property.js'
 import { checkTopKComparisons, topKReferences } from './topk-property-oracle.js'
 import { TopKRelation } from './topk-relation-oracle.js'
+import { createNativeSetup } from './topk-native-setup.js'
+import type { NativeSetupMethod } from './topk-native-setup.js'
 import type { Observation, Verdict } from '../../../db/tests/oracle-property.js'
 
 type Row = { id: number; value: string }
@@ -150,7 +152,7 @@ type RunResult = {
   extractorCrossGroup?: boolean
   extractorReplacement?: boolean
   extractorAnchors?: boolean
-  detach?: `roundtrip` | `neutral`
+  resultDetachment?: `roundtrip` | `neutral`
   // Extra small-flush histories use the same signed-command model and check.
   // The original 16..24 grammar never sets this receiving dimension.
   smallFlush?: {
@@ -278,7 +280,7 @@ const extractorRequirements = (groupedReceiver: boolean, choice: RunResult) => [
 
 const detachState = (
   groupedReceiver: boolean,
-  mode: NonNullable<RunResult[`detach`]>,
+  mode: NonNullable<RunResult[`resultDetachment`]>,
 ) => `caller result detach ${groupedReceiver ? `grouped` : `raw`} ${mode}`
 
 const peerPairState = (groupedReceiver: boolean) =>
@@ -432,7 +434,7 @@ function runResultPlan(history: HookHistory) {
   const detachKey = (history.occupied + choice.count * 2 + 50) * groups
   const detachOuter = row(detachKey, -history.initialSupport)
   const detachNested =
-    choice.detach === `neutral`
+    choice.resultDetachment === `neutral`
       ? [
           row(detachKey + groups, 0),
           row(detachKey + groups * 2, history.replacementSupport),
@@ -453,10 +455,10 @@ function runResultPlan(history: HookHistory) {
           history.initialSupport,
         ),
       )
-  const detachedPrefix = choice.detach
+  const detachedPrefix = choice.resultDetachment
     ? prefix.filter((command) => command.key % groups === 0)
     : []
-  if (choice.detach)
+  if (choice.resultDetachment)
     prefix.splice(
       0,
       prefix.length,
@@ -657,6 +659,10 @@ function runResultModel(
 function driveRunResult(
   history: HookHistory,
   observe: (checkpoint: string, value: unknown) => void,
+  adaptNative?: (
+    native: NativeSetupMethod,
+    receiver: object,
+  ) => NativeSetupMethod,
 ) {
   const plan = runResultPlan(history)
   if (!plan) return
@@ -711,7 +717,9 @@ function driveRunResult(
       )
   graph.addOperator(operator)
   graph.finalize()
-  const native = operator.processElement,
+  const native = adaptNative
+      ? adaptNative(operator.processElement, operator)
+      : operator.processElement,
     descriptor = Object.getOwnPropertyDescriptor(native, `call`)
   const hookDescriptor = Object.getOwnPropertyDescriptor(
     operator,
@@ -770,7 +778,7 @@ function driveRunResult(
     observe(`graph result extractor callback`, `entered`)
     if (
       history.occupied === 0 &&
-      !plan.choice.detach &&
+      !plan.choice.resultDetachment &&
       plan.choice.extractorAnchors === false &&
       plan.choice.extractor.startsWith(`same`)
     )
@@ -807,7 +815,7 @@ function driveRunResult(
       if (
         plan.choice.extractor === `peer admit` &&
         !plan.choice.compareMove &&
-        !plan.choice.detach &&
+        !plan.choice.resultDetachment &&
         plan.choice.extractorAnchors !== false &&
         history.occupied === 1 &&
         plan.window.offset === 3 &&
@@ -880,7 +888,10 @@ function driveRunResult(
             `entered`,
           )
           if (phase === `detach receiver`)
-            observe(`reach`, detachState(history.grouped, plan.choice.detach!))
+            observe(
+              `reach`,
+              detachState(history.grouped, plan.choice.resultDetachment!),
+            )
           if (
             plan.groups === 2 &&
             program.some(
@@ -1016,7 +1027,7 @@ function driveRunResult(
     send(`prefix`, plan.prefix)
     cut(`prefix`)
     restoreHook()
-    if (plan.choice.detach) {
+    if (plan.choice.resultDetachment) {
       // Only A occupies this group at this call. The callback detaches its
       // empty group and admits C into a new one; other-group anchors survive.
       requestWindow(`detach full window`, { offset: 0, limit: null })
@@ -1079,18 +1090,12 @@ function driveRunResult(
       // immediate staging can trigger this controlled four-argument receiver.
       // No fifth-argument return value or intermediate size is prescribed.
       const changes: HookDelta = []
-      const touched: NonNullable<Parameters<typeof native>[4]> = new Set()
+      const setup = createNativeSetup()
       install(changes, operator)
       fact(`native`, `pending setup`, plan.batch)
       for (const command of plan.batch)
-        Reflect.apply(native, operator, [
-          command.key,
-          { id: command.id, value: command.value },
-          command.weight,
-          changes,
-          touched,
-        ])
-      for (const state of touched) state.flush(changes)
+        setup.apply(native, operator, command, changes)
+      setup.flush(changes)
       if (changes.length) writer.sendData(changes)
     } else send(`bulk`, plan.batch)
     cut(`bulk`)
@@ -1190,7 +1195,7 @@ function checkRunResult(
       `graph result detach`,
       `detach receiver entered`,
       values(`graph result detach callback`).length,
-      plan.choice.detach ? 1 : 0,
+      plan.choice.resultDetachment ? 1 : 0,
     ) ??
     differs(
       `graph result detach`,
@@ -1198,13 +1203,13 @@ function checkRunResult(
       facts
         .filter((fact) => fact.phase === `detach receiver`)
         .flatMap((fact) => fact.commands),
-      plan.choice.detach ? plan.detachNested : [],
+      plan.choice.resultDetachment ? plan.detachNested : [],
     ) ??
     differs(
       `graph result detach`,
       `callback size cut observed`,
       values(`graph result detach size`).length,
-      plan.choice.detach ? 1 : 0,
+      plan.choice.resultDetachment ? 1 : 0,
     ) ??
     differs(
       `graph result detach`,
