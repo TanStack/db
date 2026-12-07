@@ -29,6 +29,7 @@ describe(`Index`, () => {
     const index = new Index<string, number>({ trackPresence: false })
     index.addValue(`k`, [1, 1])
     expect(index.get(`k`)).toEqual([[1, 1]])
+    expect(() => index.hasPresence(`k`)).toThrow(`does not track presence`)
     expect(() => index.getConsolidatedMultiplicity(`k`)).toThrow(
       `does not track presence`,
     )

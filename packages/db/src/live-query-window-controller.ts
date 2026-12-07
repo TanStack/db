@@ -145,7 +145,7 @@ export type LiveQueryWindowCollection = Collection<any, any, any> & {
 
 type WindowTarget = object & {
   utils?: {
-    setWindow?: (options: { offset: number; limit: number }) => WindowResult
+    setWindow?: (options: { offset: number; limit: number | null }) => WindowResult
     getWindow?: () => { offset: number; limit: number } | undefined
   }
 }
@@ -316,7 +316,10 @@ class WindowCoordinator {
       }
     }
     try {
-      const result = setWindow.call(this.target.utils, baselineWindow)
+      const result = setWindow.call(this.target.utils, {
+        ...baselineWindow,
+        limit: baselineWindow.limit === Infinity ? null : baselineWindow.limit,
+      })
       if (result === true) {
         markRestored()
       } else {

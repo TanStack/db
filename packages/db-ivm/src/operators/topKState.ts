@@ -7,7 +7,7 @@ export type FractionalIndex = string
 export type IndexedValue<V> = [V, FractionalIndex]
 export type TopKOutput<K, T> = Array<[[K, IndexedValue<T>], number]>
 /** One installed row: key, value, fractional index, and its sort key, extracted once. */
-type Entry<K, T> = [K, T, FractionalIndex, unknown]
+export type Entry<K, T> = [K, T, FractionalIndex, unknown]
 
 /** What every group of one operator shares. A window move replaces the bounds. */
 export type TopKShared<K, T> = {
@@ -59,7 +59,7 @@ const BULK_THRESHOLD = 16
 export class TopKState<K extends string | number, T> {
   #sorted: Array<Entry<K, T>> = []
   #multiplicities: Map<K, number> = new Map()
-  #insertions: Array<Entry<K, T>> = []
+  #insertions: Map<K, Entry<K, T>> = new Map()
 
   #shared: TopKShared<K, T>
 
@@ -76,23 +76,39 @@ export class TopKState<K extends string | number, T> {
     )
     if (!counts) return Math.max(0, end - start)
     let index = start
-    while (index < end && counts(this.#sorted[index]![1])) index++
+    while (
+      index < Math.min(end, this.#sorted.length) &&
+      counts(this.#sorted[index]![1])
+    )
+      index++
     return index - start
   }
 
-  /**
-   * Apply a support change. A retraction publishes now; a newly positive row
-   * waits for `flush`, because a consolidated batch retracts before it adds.
-   */
-  apply(key: K, value: T, weight: number, result: TopKOutput<K, T>): number {
-    const previous = this.#multiplicities.get(key) ?? 0
+  /** Current signed support, before the operator invokes an extractor. */
+  support(key: K): number {
+    return this.#multiplicities.get(key) ?? 0
+  }
+
+  /** Commit support after extraction; native calls install immediately. */
+  apply(
+    key: K,
+    value: T,
+    weight: number,
+    result: TopKOutput<K, T>,
+    sortKey: unknown,
+    pending: boolean,
+  ): number {
+    const previous = this.support(key)
     const next = previous + weight
     if (next === 0) this.#multiplicities.delete(key)
     else this.#multiplicities.set(key, next)
     if (previous > 0 !== next > 0) {
-      const entry: Entry<K, T> = [key, value, ``, this.#shared.extract(value)]
-      if (next > 0) this.#insertions.push(entry)
-      else this.#change(entry, false, result)
+      const entry: Entry<K, T> = [key, value, ``, sortKey]
+      if (next > 0) {
+        if (pending) this.#insertions.set(key, entry)
+        else this.#change(entry, true, result)
+      } else if (!this.#insertions.delete(key))
+        this.#change(entry, false, result)
     }
     // Negative support remains recorded too; only an empty map can retire.
     return this.#multiplicities.size
@@ -100,13 +116,17 @@ export class TopKState<K extends string | number, T> {
 
   /** Install waiting rows singly, or in O(m log(m + n) + n) for a batch. */
   flush(result: TopKOutput<K, T>): void {
-    const insertions = this.#insertions
+    const insertions = Array.from(this.#insertions.values())
     if (insertions.length === 0) return
-    this.#insertions = []
     if (insertions.length < BULK_THRESHOLD) {
-      for (const entry of insertions) this.#change(entry, true, result)
+      for (const entry of insertions) {
+        if (this.#insertions.get(entry[0]) !== entry) continue
+        this.#insertions.delete(entry[0])
+        this.#change(entry, true, result)
+      }
       return
     }
+    this.#insertions.clear()
     const { compare } = this.#shared
     // Only sort new rows: mixed JS-like values can compare nontransitively,
     // so sorting installed rows again could reverse retained index bounds.
@@ -146,6 +166,8 @@ export class TopKState<K extends string | number, T> {
     // rank crossed a window bound. A retained row's old rank is its new rank
     // less the new rows before it.
     const within = (rank: number) => rank >= offset && rank < offset + limit
+    // Finish indexing and capture every delta before caller-result reentry.
+    const changes: TopKOutput<K, T> = []
     for (
       let rank = start, added = 0, runEnd = 0;
       rank < sorted.length;
@@ -158,8 +180,9 @@ export class TopKState<K extends string | number, T> {
       }
       const was = rank >= runEnd && within(rank - added)
       if (rank < runEnd) added++
-      if (was !== within(rank)) emit(sorted[rank], result, was ? -1 : 1)
+      if (was !== within(rank)) emit(sorted[rank], changes, was ? -1 : 1)
     }
+    for (const change of changes) result[result.length] = change
   }
 
   // Index the rows in [from, to) between their neighbours' indices. Bisecting
@@ -247,14 +270,14 @@ export class TopKState<K extends string | number, T> {
       removed = sorted.splice(index, 1)[0]
     }
     if (start === end || index >= end) return
+    // Capture both notifications before a caller-owned result can reenter.
+    const outgoing = inserting
+      ? sorted[end]
+      : index < start
+        ? sorted[start - 1]
+        : removed
     emit(sorted[inserting ? Math.max(index, start) : end - 1], result, 1)
-    // Insertion ejects the last row. A deletion ejects either the removed
-    // row or the first row displaced by the shift at the starting rank.
-    emit(
-      inserting ? sorted[end] : index < start ? sorted[start - 1] : removed,
-      result,
-      -1,
-    )
+    emit(outgoing, result, -1)
   }
 }
 
@@ -263,5 +286,5 @@ function emit<K, T>(
   result: TopKOutput<K, T>,
   weight: number,
 ): void {
-  if (entry) result.push([[entry[0], [entry[1], entry[2]]], weight])
+  if (entry) result[result.length] = [[entry[0], [entry[1], entry[2]]], weight]
 }

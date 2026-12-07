@@ -1864,10 +1864,29 @@ custom-key query needs contributor reduction. Inline materialization must not
 create recursive Collection machinery.
 
 A windowed query has an `orderBy`; its window is the ordered view, by offset
-and limit, that `setWindow` moves. A negative limit throws synchronously at
-`.limit()` or `setWindow()` admission, before changing the authored query,
-window or demand (maintainer decision, 2026-11-02). Zero, including -0, stays
-valid. Negative offsets retain their absolute-rank selection semantics.
+and limit, that `setWindow` moves. LIMIT and OFFSET use PostgreSQL numeric-to-bigint
+conversion independently (maintainer decision, 2026-12-01, superseding the
+2026-11-02 sign-only and negative-offset rules). Each count rounds to the nearest
+integer, with halves away from zero. A negative rounded result, NaN, either
+infinity, or bigint overflow rejects synchronously before query, window or demand
+mutation. Small negative fractions that round to zero are valid; zero is stored
+as positive zero. Representable nonnegative JavaScript counts below `2 ** 63`
+remain valid, including counts above `Number.MAX_SAFE_INTEGER`.
+
+SQL NULL removes a limit or resets an offset to zero. Count conversion does not
+remove query-shape requirements: an ordinary authored OFFSET still needs
+`orderBy`, including null converted to zero, while an unordered `findOne` admits
+its compiled cap at offset zero. Omitted `setWindow` fields
+inherit the active requested window, or its last settled window. Explicit null
+therefore restores an unlimited window after a finite one. `getWindow()` reports
+canonical numeric bounds and uses `Infinity` to report unlimited; that reported
+sentinel is not an admitted numeric input. Internal replay and controller
+restoration use null when they forward an unlimited window through authored
+admission. Valid fractions are converted before findOne's fixed-limit comparison;
+its structural errors and the order/reentrancy error precedence remain intact.
+A derived provider prefix that cannot fit the bigint range uses the existing
+full-source acquisition capability, without changing the separately valid authored
+bounds or adding a recovery state.
 A `findOne` is bounded by a top-K too: it
 keeps its compiled limit (1, or 0 for `.limit(0).findOne()`), and `setWindow`
 throws `SetWindowFindOneLimitError` for any other limit. An ordered `findOne`

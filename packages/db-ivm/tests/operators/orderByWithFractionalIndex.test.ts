@@ -496,7 +496,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | undefined
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | undefined
 
       input.pipe(
         orderByWithFractionalIndex((item) => item.value, {
@@ -569,7 +570,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | undefined
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | undefined
 
       input.pipe(
         orderByWithFractionalIndex((item) => item.value, {
@@ -642,7 +644,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       input.pipe(
         orderByWithFractionalIndex((item) => item.value, {
@@ -730,7 +733,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       input.pipe(
         orderByWithFractionalIndex((item) => item.value, {
@@ -808,7 +812,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       input.pipe(
         orderByWithFractionalIndex((item) => item.value, {
@@ -866,8 +871,8 @@ describe(`Operators`, () => {
       )
       expect(moveSortedValues2).toEqual([]) // No elements available at offset 5
 
-      // Move to a negative offset and limit (should show no elements)
-      windowFn!({ offset: -5, limit: 2 })
+      // A rejected negative offset keeps the prior empty window.
+      expect(() => windowFn!({ offset: -5, limit: 2 })).toThrow(RangeError)
       graph.run()
 
       const moveResult3 = tracker.getResult(compareFractionalIndex)

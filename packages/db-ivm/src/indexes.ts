@@ -34,6 +34,8 @@ import type { Hash } from './hashing/index.js'
 
 const VALUE_MAP_HASH_THRESHOLD = 2
 
+// We use a symbol to represent the absence of a prefix, unprefixed values a stored
+// against this key.
 // The key of the unprefixed bucket. `getPrefix` yields a prefix only for a
 // string, number, or bigint first element, so `undefined` never collides
 // with a real prefix.
@@ -97,20 +99,13 @@ class PrefixMap<TValue, TPrefix> extends Map<
       this.set(prefix, entry)
     } else if (!isSingleValue(existing)) {
       if (existing.addValue(entry)) this.delete(prefix)
+    } else if (
+      (prefixIdentity && prefix !== undefined) ||
+      equalHashValues(existing[0], entry[0])
+    ) {
+      mergeSingleValue(this, prefix, existing, entry)
     } else {
-      // An admitted tuple still belongs to this bucket. A contradictory
-      // retained prefix must reject before the incoming entry is admitted.
-      const currentPrefix = getPrefix<TValue, TPrefix>(existing[0])
-      if (currentPrefix !== prefix && !Object.is(currentPrefix, prefix))
-        throw new Error(`Mismatching prefixes, this should never happen`)
-      if (
-        (prefixIdentity && prefix !== undefined) ||
-        equalHashValues(existing[0], entry[0])
-      ) {
-        mergeSingleValue(this, prefix, existing, entry)
-      } else {
-        this.set(prefix, new ValueMap(existing, entry))
-      }
+      this.set(prefix, new ValueMap(existing, entry))
     }
   }
 

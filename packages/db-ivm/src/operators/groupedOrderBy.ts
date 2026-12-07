@@ -1,10 +1,12 @@
-import { orderByWithFractionalIndex } from './orderBy.js'
+import { createOrderedWindow } from './ordered-window.js'
+import { GroupedTopKWithFractionalIndexOperator } from './topKWithFractionalIndex.js'
+import type { TopKWithFractionalIndexOperator } from './topKWithFractionalIndex.js'
 import type { IStreamBuilder, KeyValue } from '../types.js'
 
 export interface GroupedOrderByOptions<Ve> {
   comparator?: (a: Ve, b: Ve) => number
-  limit?: number
-  offset?: number
+  limit?: number | null
+  offset?: number | null
 }
 
 export interface GroupedOrderByWithFractionalIndexOptions<
@@ -14,16 +16,18 @@ export interface GroupedOrderByWithFractionalIndexOptions<
 > extends GroupedOrderByOptions<Ve> {
   setSizeCallback?: (getSize: () => number) => void
   setWindowFn?: (
-    windowFn: (options: { offset?: number; limit?: number }) => void,
+    windowFn: (options: {
+      offset?: number | null
+      limit?: number | null
+    }) => void,
   ) => void
   groupKeyFn: (key: KeyType, value: ValueType) => unknown
 }
 
-/** A grouped order-by is the same pipeline with a group key. */
-export const groupedOrderByWithFractionalIndex = orderByWithFractionalIndex as <
-  T extends KeyValue<unknown, unknown>,
-  Ve = unknown,
->(
+/** A grouped order-by binds the shared pipeline to per-group windows. */
+export const groupedOrderByWithFractionalIndex = createOrderedWindow(
+  GroupedTopKWithFractionalIndexOperator as typeof TopKWithFractionalIndexOperator,
+) as <T extends KeyValue<unknown, unknown>, Ve = unknown>(
   valueExtractor: (
     value: T extends KeyValue<unknown, infer V> ? V : never,
   ) => Ve,

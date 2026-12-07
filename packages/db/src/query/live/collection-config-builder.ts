@@ -1,6 +1,5 @@
-import { D2, output } from '@tanstack/db-ivm'
+import { D2, normalizeWindowCount, output } from '@tanstack/db-ivm'
 import { compileCollectionQuery } from '../compiler/index.js'
-import { validateLimit } from '../validate-limit.js'
 import {
   LoadSubsetOperationAbortedError,
   MissingAliasInputsError,
@@ -66,6 +65,25 @@ import type {
 } from './types.js'
 import type { AllCollectionEvents } from '../../collection/events.js'
 
+/** Preserve findOne's structural errors without duplicating numeric policy. */
+function requireFixedWindowCount(
+  value: number | null | undefined,
+  expected: number,
+  nullValue: number,
+  Rejection: new () => Error,
+): void {
+  try {
+    if (
+      value === undefined ||
+      (normalizeWindowCount(value) ?? nullValue) === expected
+    )
+      return
+  } catch {
+    // Numeric rejection uses the query-shape error below.
+  }
+  throw new Rejection()
+}
+
 export type LiveQueryCollectionUtils = UtilsRecord & {
   /** Most recent subset-load failure observed by this live query. */
   readonly lastSubsetError: unknown | undefined
@@ -76,13 +94,15 @@ export type LiveQueryCollectionUtils = UtilsRecord & {
    * and an unordered one is a fixed one-row result that accepts only its
    * compiled limit at offset 0.
    *
-   * Existing query-shape and reentrancy guards run before limit validation.
+   * Omitted fields inherit the requested window. SQL NULL resets offset to zero
+   * or limit to unlimited. Numeric values use PostgreSQL bigint conversion.
+   * Existing query-shape and reentrancy guards retain their error precedence.
    *
    * @throws `SetWindowRequiresOrderByError` if the query is neither windowed
    * nor a `findOne`, or an unordered `findOne` would move its offset.
    * @throws `SetWindowFindOneLimitError` if a `findOne` would change its limit.
    * @throws `SetWindowReentrancyError` during synchronous graph or source work.
-   * @throws RangeError if the supplied limit is negative and those guards pass.
+   * @throws RangeError if numeric conversion rejects either bound and the structural guards pass.
    * @returns `true` if no subset loading was triggered, or `Promise<void>` that resolves when the subset has been loaded
    */
   setWindow: (options: WindowOptions) => true | Promise<void>
@@ -204,9 +224,10 @@ export class CollectionConfigBuilder<
   }
 
   private windowFn: ((options: WindowOptions) => void) | undefined
-  private readonly initialWindow: WindowOptions | undefined
-  private currentWindow: WindowOptions | undefined
-  private settledWindow: WindowOptions | undefined
+  private readonly initialWindow:
+    { offset: number; limit: number | null } | undefined
+  private currentWindow: { offset: number; limit: number | null } | undefined
+  private settledWindow: { offset: number; limit: number | null } | undefined
   private activeWindowOperation:
     { generation: number; failed: boolean; error?: unknown } | undefined
 
@@ -269,13 +290,14 @@ export class CollectionConfigBuilder<
       query: config.query,
       requireObjectResult: true,
     })
+    // Authored BaseQueryBuilder instances can carry raw IR counts. Reporting
+    // and later partial moves use the same converted window as compilation.
+    const limit = normalizeWindowCount(this.query.limit) ?? null
     this.initialWindow =
       this.query.orderBy?.length || this.query.singleResult
         ? {
-            offset: this.query.offset ?? 0,
-            limit: this.query.singleResult
-              ? Math.min(this.query.limit ?? 1, 1)
-              : (this.query.limit ?? Infinity),
+            offset: normalizeWindowCount(this.query.offset) ?? 0,
+            limit: this.query.singleResult ? Math.min(limit ?? 1, 1) : limit,
           }
         : undefined
     this.settledWindow = this.initialWindow
@@ -382,13 +404,19 @@ export class CollectionConfigBuilder<
     }
     // A findOne keeps its compiled limit, and only an ordered one moves.
     if (this.query.singleResult) {
-      if (!this.query.orderBy?.length && (options.offset ?? 0) !== 0)
-        throw new SetWindowRequiresOrderByError()
-      if (
-        (options.limit ?? this.initialWindow!.limit) !==
-        this.initialWindow!.limit
+      if (!this.query.orderBy?.length)
+        requireFixedWindowCount(
+          options.offset,
+          0,
+          0,
+          SetWindowRequiresOrderByError,
+        )
+      requireFixedWindowCount(
+        options.limit,
+        this.initialWindow!.limit!,
+        Infinity,
+        SetWindowFindOneLimitError,
       )
-        throw new SetWindowFindOneLimitError()
     }
     if (
       this.activeWindowOperation ||
@@ -400,19 +428,22 @@ export class CollectionConfigBuilder<
       throw new SetWindowReentrancyError()
     }
 
-    validateLimit(options.limit)
-
     // Keep caller-owned objects out of the long-lived query state. A caller may
     // reuse and mutate its options object after this operation settles.
-    const baseWindow =
-      this.currentWindow ?? this.settledWindow ?? this.initialWindow
-    const requestedWindow: WindowOptions = {
-      offset: options.offset ?? baseWindow?.offset,
-      limit: options.limit ?? baseWindow?.limit,
+    // An admitted window belongs to this query. Its settled baseline is
+    // initialized with the compiled window and restored across cleanup.
+    const baseWindow = this.currentWindow ?? this.settledWindow!
+    const { offset = baseWindow.offset, limit = baseWindow.limit } = options
+    const requestedWindow = {
+      offset: normalizeWindowCount(offset) ?? 0,
+      limit: normalizeWindowCount(limit) ?? null,
     }
     const request = ++this.windowRequestGeneration
     const sourceRecovery = this.pendingSourceRecovery()
     if (sourceRecovery) {
+      // Deferred moves still become the newest requested window. Later partial
+      // moves inherit it while publication remains on the settled window.
+      this.currentWindow = requestedWindow
       const syncRuns = this.syncRuns()
       const resume = async (): Promise<void> => {
         // Wait for every replay that holds publication, including one a
@@ -446,7 +477,11 @@ export class CollectionConfigBuilder<
         this.latestWindowRequest = deferred
         if (settlement !== true) await settlement
       }
-      const deferred = resume()
+      const deferred = resume().catch((error) => {
+        if (request === this.windowRequestGeneration)
+          this.currentWindow = this.settledWindow
+        throw error
+      })
       return (this.latestWindowRequest = deferred)
     }
     if (this.hasFailedSourceRecovery()) {
@@ -530,13 +565,7 @@ export class CollectionConfigBuilder<
     // A windowed query or an ordered findOne returns its window. An unordered
     // findOne returns its fixed result: offset 0 and its compiled limit.
     const window = this.settledWindow ?? this.initialWindow
-    if (!this.windowFn || !window) {
-      return undefined
-    }
-    return {
-      offset: window.offset ?? 0,
-      limit: window.limit ?? 0,
-    }
+    return window && { ...window, limit: window.limit ?? Infinity }
   }
 
   isLazySource(sourceId: string): boolean {

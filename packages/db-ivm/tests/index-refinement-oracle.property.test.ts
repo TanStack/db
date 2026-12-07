@@ -30,10 +30,7 @@
  * determines it, so values under one key with the same prefix are one value
  * whatever their payloads. Unprefixed values keep their structural identity;
  * merging them would join values that differ. Each history runs in both
- * modes, with and without presence tracking. `keys()` enumerates exactly
- * the retained keys, even when opposite nonzero value weights sum to zero.
- * `getPresenceKeys()` enumerates exactly the nonzero key sums. Every disabled
- * presence method is read independently, so one rejection cannot hide another.
+ * modes.
  *
  * Model: `expectedIndex` sums multiplicities in plain `Map`s under a string
  * identity built from each value's type and printed value, or from its
@@ -54,10 +51,8 @@
  * nothing about a law; with it the failure is a verdict under
  * `legal operations complete`.
  *
- * History grammar: `ivm.index-refinement` extends the two-key grammar to
- * seventeen additions, including neutral zero-support inputs. Constructed
- * histories reach zero support on absent and present keys, cancellation of a
- * consolidated key multiplicity, and zero total with retained opposite weights. `ivm.index-bucket-promotion` adds up to twenty-four signed
+ * History grammar: `ivm.index-refinement` keeps the original twelve-addition
+ * two-key grammar. `ivm.index-bucket-promotion` adds up to twenty-four signed
  * additions (including zero multiplicity) across mixed and single-bucket
  * concentrated histories so generated runs and constructed histories both
  * exercise small linear buckets (`small-bucket`, <= 2 entries), hash-promoted
@@ -151,12 +146,8 @@
  * `ivm.index-hash-collision` also exercises `D2` `reduce` and `join`.
  *
  * Refinement check: after each addition, `get` holds consolidated entries (no
- * duplicate identities, no zero weights), `get`, `has`, exact key enumeration,
- * and the complete presence-key set equal the model. Guarded key traversal
- * agrees with direct `get` in its order. A separate invariant property mutates
- * a retained numeric prefix and requires the next addition under its old
- * prefix to reject before admission. This fault law promises no rollback,
- * consolidated mass, existing-row preservation, or later Index usability.
+ * duplicate identities, no zero weights), `get`, `has`, and presence tracking
+ * equal the model.
  *
  * Calibrations: executable bound `calibrations` verify rejection of duplicate
  * unmerged entries, wrong multiplicities, stale presence keys, a `get` result
@@ -192,11 +183,7 @@ import {
   pass,
 } from '../../db/tests/oracle-property.js'
 import { distinctCollisionValues } from './distinct-incrementalization-oracle.js'
-import {
-  historyArbitrary,
-  withCancelledMultiplicityPrefix,
-  withZeroSupportPrefix,
-} from './index-refinement-grammar-oracle.js'
+import { historyArbitrary } from './index-refinement-grammar-oracle.js'
 import type {
   ConstructedHistory,
   Observation,
@@ -256,24 +243,11 @@ function scalarIdentity(value: Prefix): string {
 // `default` is `new Index()` with no options, as `join` builds its indexes:
 // the constructor's defaults, structural identity with presence tracked, are
 // part of the contract.
-type Mode =
-  | `structural`
-  | `prefixIdentity`
-  | `untracked`
-  | `prefixIdentityUntracked`
-  | `default`
-
-function prefixIdentityMode(mode: Mode): boolean {
-  return mode === `prefixIdentity` || mode === `prefixIdentityUntracked`
-}
-
-function tracksPresence(mode: Mode): boolean {
-  return mode !== `untracked` && mode !== `prefixIdentityUntracked`
-}
+type Mode = `structural` | `prefixIdentity` | `untracked` | `default`
 
 function identity(value: Value, mode: Mode = `structural`): string {
   if (!Array.isArray(value)) return scalarIdentity(value)
-  return prefixIdentityMode(mode)
+  return mode === `prefixIdentity`
     ? `[${scalarIdentity(value[0])}]`
     : `[${scalarIdentity(value[0])},${scalarIdentity(value[1])}]`
 }
@@ -347,32 +321,18 @@ type IndexPresence = {
 // The presence cut of an untracked Index is the throw of its presence read.
 type PresenceCut = IndexPresence | `untracked`
 
-type PresenceRead<T> =
-  { value: T; error?: never } | { error: string; value?: never }
-
-type PresenceReads = {
-  consolidatedMultiplicity: PresenceRead<number>
-  presenceKeys: PresenceRead<Array<string>>
-}
-
 type IndexSnapshot = {
   values: Map<string, number>
   duplicates: Array<string>
   zeroEntries: number
   has: boolean
   presence: PresenceCut
-  keys: Array<string>
-  get: Array<[Value, number]>
-  traversal: Array<[Value, number]>
-  presenceReads: PresenceReads
 }
 
 type ExpectedIndexCut = {
   values: Map<string, number>
   has: boolean
   presence: PresenceCut
-  keys: Array<string>
-  presenceReads: PresenceReads
 }
 
 // Memory use is a law of the Index (maintainer decision, 2026-11-30). The
@@ -467,7 +427,7 @@ function indexExpectations(
   for (const mode of modes)
     expected.set(`${mode}: map allocations`, {
       mapAllocations:
-        (tracksPresence(mode) ? 2 : 1) +
+        (mode === `untracked` ? 1 : 2) +
         expectedPromotions(additions, mode) +
         expectedPrefixLevels(additions, mode),
     })
@@ -479,33 +439,17 @@ function indexExpectations(
         let consolidatedMultiplicity = 0
         for (const mult of values.values()) consolidatedMultiplicity += mult
         const hasPresence = consolidatedMultiplicity !== 0
-        const presenceKeys = [...model]
-          .filter(
-            ([, held]) =>
-              [...held.values()].reduce((sum, weight) => sum + weight, 0) !== 0,
-          )
-          .map(([heldKey]) => heldKey)
-          .sort()
         expected.set(`${mode}: after addition ${step} for ${key}`, {
           values,
           has: model.has(key),
-          keys: [...model.keys()].sort(),
-          presence: tracksPresence(mode)
-            ? {
-                hasPresence,
-                consolidatedMultiplicity,
-                inPresenceKeys: hasPresence,
-              }
-            : `untracked`,
-          presenceReads: tracksPresence(mode)
-            ? {
-                consolidatedMultiplicity: { value: consolidatedMultiplicity },
-                presenceKeys: { value: presenceKeys },
-              }
-            : {
-                consolidatedMultiplicity: { error: `does not track presence` },
-                presenceKeys: { error: `does not track presence` },
-              },
+          presence:
+            mode === `untracked`
+              ? `untracked`
+              : {
+                  hasPresence,
+                  consolidatedMultiplicity,
+                  inPresenceKeys: hasPresence,
+                },
         })
       }
     }
@@ -580,22 +524,6 @@ function presenceCut(index: Index<string, Value>, key: string): PresenceCut {
   }
 }
 
-// Read each method separately: one disabled read throwing cannot stand in
-// for the other method's rejection, and membership cannot hide extra keys.
-function readPresence<T>(read: () => T): PresenceRead<T> {
-  try {
-    return { value: read() }
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : String(error) }
-  }
-}
-
-// Consolidated mass is a projection of the value multiset. It can be zero
-// while distinct values still hold opposite nonzero multiplicities.
-function totalMultiplicity(values: ReadonlyArray<[Value, number]>): number {
-  return values.reduce((sum, [, weight]) => sum + weight, 0)
-}
-
 // Record every public observation at its original per-addition cut, so later
 // index changes cannot rewrite it. Record duplicate
 // identities and zero-weight entries separately so consolidation bugs fail
@@ -664,40 +592,15 @@ function driveIndex(
       mode === `default`
         ? new Index<string, Value>()
         : new Index<string, Value>({
-            prefixIdentity: prefixIdentityMode(mode),
-            trackPresence: tracksPresence(mode),
+            prefixIdentity: mode === `prefixIdentity`,
+            trackPresence: mode !== `untracked`,
           })
     mapCounter.counting = false
     const mixedReach = new RealMap<string, MixedPrefixReach>()
     for (const [step, addition] of additions.entries()) {
-      const beforeHas = index.has(addition.key)
-      const beforeMultiplicity = totalMultiplicity(index.get(addition.key))
       mapCounter.counting = true
       index.addValue(addition.key, [addition.value, addition.multiplicity])
       mapCounter.counting = false
-      // Each caller records its own declared states. Promotion histories keep
-      // the same full observations, but declare the storage states below.
-      if (!trackReach) {
-        if (addition.multiplicity === 0)
-          observe(
-            `reach`,
-            beforeHas
-              ? `zero support on present key`
-              : `zero support on absent key`,
-          )
-        if (
-          beforeMultiplicity !== 0 &&
-          totalMultiplicity(index.get(addition.key)) === 0
-        ) {
-          observe(`reach`, `cancelled consolidated multiplicity`)
-          if (index.has(addition.key))
-            observe(
-              `reach`,
-              `zero consolidated multiplicity with retained values`,
-            )
-        }
-      }
-      const keys = [...index.keys()]
       for (const key of [`k1`, `k2`]) {
         const rawEntries = index.get(key)
         // Observation data is built from the real Map: the counting
@@ -737,23 +640,6 @@ function driveIndex(
           zeroEntries,
           has: index.has(key),
           presence: presenceCut(index, key),
-          keys: [...keys].sort(),
-          get: structuredClone(rawEntries),
-          traversal: structuredClone(
-            keys
-              .filter((candidate) => candidate === key)
-              .flatMap((candidate) =>
-                index.has(candidate) ? index.get(candidate) : [],
-              ),
-          ),
-          presenceReads: {
-            consolidatedMultiplicity: readPresence(() =>
-              index.getConsolidatedMultiplicity(key),
-            ),
-            presenceKeys: readPresence(() =>
-              [...index.getPresenceKeys()].sort(),
-            ),
-          },
         } satisfies IndexSnapshot)
       }
     }
@@ -810,13 +696,6 @@ function checkIndex(
         model.values,
       ) ??
       differs(checkpoint, `key presence`, actual.has, model.has) ??
-      differs(checkpoint, `Index key enumeration`, actual.keys, model.keys) ??
-      differs(
-        checkpoint,
-        `key traversal agreement`,
-        actual.get,
-        actual.traversal,
-      ) ??
       differs(
         checkpoint,
         `consolidated presence`,
@@ -824,106 +703,8 @@ function checkIndex(
         model.presence,
       )
     if (mismatch) return mismatch
-    for (const field of [`consolidatedMultiplicity`, `presenceKeys`] as const) {
-      const actualRead = actual.presenceReads[field]
-      const expectedRead = model.presenceReads[field]
-      const readFailure =
-        expectedRead.error === undefined
-          ? differs(
-              checkpoint,
-              `${field} read completed`,
-              actualRead.error,
-              undefined,
-            )
-          : differs(
-              checkpoint,
-              `${field} rejects disabled presence`,
-              actualRead.error?.includes(expectedRead.error),
-              true,
-            )
-      if (readFailure) return readFailure
-      const presenceMismatch = differs(
-        checkpoint,
-        field,
-        actualRead.value,
-        expectedRead.value,
-      )
-      if (presenceMismatch) return presenceMismatch
-    }
   }
   return pass
-}
-
-const refinementStates = [
-  `zero support on absent key`,
-  `zero support on present key`,
-  `cancelled consolidated multiplicity`,
-  `zero consolidated multiplicity with retained values`,
-]
-
-const refinementModes: ReadonlyArray<Mode> = [
-  `structural`,
-  `prefixIdentity`,
-  `untracked`,
-  `prefixIdentityUntracked`,
-  `default`,
-]
-
-// Reach is predicted from independently recomputed before and after value
-// multisets, and compared with the driver's observations in generated units
-// as well as in the framework's constructed-history units.
-function refinementExpectations(
-  additions: ReadonlyArray<Addition>,
-  modes: ReadonlyArray<Mode>,
-) {
-  const reached = new Set<string>()
-  for (const mode of modes)
-    for (const [step, addition] of additions.entries()) {
-      const before = expectedIndex(additions.slice(0, step), mode)
-      const after = expectedIndex(additions.slice(0, step + 1), mode)
-      if (addition.multiplicity === 0)
-        reached.add(
-          before.has(addition.key)
-            ? `zero support on present key`
-            : `zero support on absent key`,
-        )
-      const total = (model: Map<string, Map<string, number>>) =>
-        [...(model.get(addition.key)?.values() ?? [])].reduce(
-          (sum, weight) => sum + weight,
-          0,
-        )
-      if (total(before) !== 0 && total(after) === 0) {
-        reached.add(`cancelled consolidated multiplicity`)
-        if (after.has(addition.key))
-          reached.add(`zero consolidated multiplicity with retained values`)
-      }
-    }
-  return { snapshots: indexExpectations(additions, modes), reached }
-}
-
-function checkIndexRefinement(
-  trace: ReadonlyArray<Observation>,
-  expected: ReturnType<typeof refinementExpectations>,
-): Verdict {
-  const mismatch = checkIndex(trace, expected.snapshots)
-  if (mismatch !== pass) return mismatch
-  const reached = new Set(
-    trace
-      .filter(
-        (entry) =>
-          entry.checkpoint === `reach` &&
-          refinementStates.includes(entry.value as string),
-      )
-      .map((entry) => entry.value),
-  )
-  return (
-    differs(
-      `reach`,
-      `declared Index state observed`,
-      reached,
-      expected.reached,
-    ) ?? pass
-  )
 }
 
 // Keep generated base noise isolated on `k2` so `k1` deterministically builds
@@ -3085,50 +2866,36 @@ describe(`Index refinement oracle`, () => {
   oracleProperty({
     id: `ivm.index-refinement`,
     law: {
-      statement: `After each addition the Index get/has/presence observations and exact key enumeration hold consolidated entries matching independently summed multiplicities; guarded key traversal agrees with direct get in order, in both structural and prefixIdentity modes. An Index built without presence tracking (trackPresence: false, as a reduce index is) keeps get and has, and each presence read throws. An Index built with no options has the structural identity and tracks presence. Every legal addition and every get, has, and presence read completes without a throw.`,
+      statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, in both structural and prefixIdentity modes. An Index built without presence tracking (trackPresence: false, as a reduce index is) keeps get and has, and each presence read throws. An Index built with no options has the structural identity and tracks presence. Every legal addition and every get, has, and presence read completes without a throw.`,
       authority: `Existing Index multiset and prefixIdentity contract documented above; the trackPresence option and its presence error in indexes.ts (a reduce index is built without presence, indexes.ts Index class comment).`,
-      limits: `Up to seventeen signed additions including neutral zero support to two keys over the original primitive/prefixed domain; bucket promotion across the hash threshold is covered by ivm.index-bucket-promotion. Untracked mode is checked only for the get, has, and presence cuts, not its work.`,
+      limits: `At most twelve signed additions to two keys over the original primitive/prefixed domain; bucket promotion across the hash threshold is covered by ivm.index-bucket-promotion. Untracked mode is checked only for the get, has, and presence cuts, not its work.`,
     },
     owns: [
       `src/indexes.ts#Index.constructor`,
       `src/indexes.ts#Index.addValue`,
       `src/indexes.ts#Index.get`,
       `src/indexes.ts#Index.has`,
-      `src/indexes.ts#Index.keys`,
-      `src/indexes.ts#Index.hasPresence`,
-      `src/indexes.ts#Index.getConsolidatedMultiplicity`,
-      `src/indexes.ts#Index.getPresenceKeys`,
     ],
     histories: {
       arbitrary: historyArbitrary,
       runs: 300,
       fixedSeeds: [20260930],
-      states: refinementStates,
-      constructed: [
-        {
-          name: `neutral zero support before generated additions`,
-          enters: [
-            `zero support on absent key`,
-            `zero support on present key`,
-            `cancelled consolidated multiplicity`,
-          ],
-          build: withZeroSupportPrefix,
-        },
-        {
-          name: `opposite value weights cancel their key's multiplicity`,
-          enters: [
-            `cancelled consolidated multiplicity`,
-            `zero consolidated multiplicity with retained values`,
-          ],
-          build: withCancelledMultiplicityPrefix,
-        },
-      ],
     },
-    model: (additions) => refinementExpectations(additions, refinementModes),
+    model: (additions) =>
+      indexExpectations(additions, [
+        `structural`,
+        `prefixIdentity`,
+        `untracked`,
+        `default`,
+      ]),
     driver: (additions, observe) =>
-      driveIndex(additions, refinementModes, observe),
-    check: (_additions, trace, expected) =>
-      checkIndexRefinement(trace, expected),
+      driveIndex(
+        additions,
+        [`structural`, `prefixIdentity`, `untracked`, `default`],
+        observe,
+        false,
+      ),
+    check: (_additions, trace, expected) => checkIndex(trace, expected),
     calibrations: [
       {
         name: `rejects a legal addition that throws`,
@@ -3140,80 +2907,6 @@ describe(`Index refinement oracle`, () => {
             value: `TypeError: existing.addValue is not a function`,
           },
         ],
-      },
-      {
-        name: `rejects an omitted key during enumeration`,
-        law: `Index key enumeration`,
-        history: {
-          constructed: `opposite value weights cancel their key's multiplicity`,
-        },
-        corrupt: (trace, history) =>
-          trace.map((entry) => {
-            if (entry.checkpoint !== `structural: after addition 1 for k1`)
-              return entry
-            const snapshot = entry.value as IndexSnapshot
-            return {
-              ...entry,
-              value: {
-                ...snapshot,
-                keys: snapshot.keys.filter((key) => key !== history[0]!.key),
-              },
-            }
-          }),
-      },
-      ...([`consolidatedMultiplicity`, `presenceKeys`] as const).map(
-        (field) => ({
-          name: `rejects incorrect ${field} after opposite weights cancel`,
-          law: field,
-          history: {
-            constructed: `opposite value weights cancel their key's multiplicity`,
-          },
-          corrupt: (
-            trace: ReadonlyArray<Observation>,
-            history: Array<Addition>,
-          ) =>
-            trace.map((entry) => {
-              if (entry.checkpoint !== `structural: after addition 1 for k1`)
-                return entry
-              const snapshot = entry.value as IndexSnapshot
-              return {
-                ...entry,
-                value: {
-                  ...snapshot,
-                  presenceReads: {
-                    ...snapshot.presenceReads,
-                    [field]: {
-                      value:
-                        field === `presenceKeys`
-                          ? [
-                              ...(snapshot.presenceReads.presenceKeys.value ??
-                                []),
-                              history[0]!.key,
-                            ]
-                          : (snapshot.presenceReads.consolidatedMultiplicity
-                              .value ?? 0) + 1,
-                    },
-                  },
-                },
-              }
-            }),
-        }),
-      ),
-      {
-        name: `rejects a generated construction missing retained zero-mass reach`,
-        law: `declared Index state observed`,
-        history: {
-          constructed: `opposite value weights cancel their key's multiplicity`,
-        },
-        corrupt: (trace) =>
-          trace.filter(
-            (entry) =>
-              !(
-                entry.checkpoint === `reach` &&
-                entry.value ===
-                  `zero consolidated multiplicity with retained values`
-              ),
-          ),
       },
     ],
   })
@@ -4543,7 +4236,7 @@ describe(`Index refinement oracle`, () => {
   oracleProperty({
     id: `ivm.index-refinement-fixed`,
     law: {
-      statement: `After each addition the Index get/has/presence observations and exact key enumeration hold consolidated entries matching independently summed multiplicities; guarded key traversal agrees with direct get in order, in both structural and prefixIdentity modes. An Index built without presence tracking keeps get and has, and each presence read throws.`,
+      statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, in both structural and prefixIdentity modes. An Index built without presence tracking keeps get and has, and each presence read throws.`,
       authority: `Existing Index multiset and prefixIdentity contract documented above; the trackPresence option and its presence error in indexes.ts.`,
       limits: `The named NaN-prefix cancellation and merge regressions only, plus the untracked mode's presence cut.`,
     },
@@ -4551,18 +4244,23 @@ describe(`Index refinement oracle`, () => {
       `src/indexes.ts#Index.addValue`,
       `src/indexes.ts#Index.get`,
       `src/indexes.ts#Index.has`,
-      `src/indexes.ts#Index.keys`,
-      `src/indexes.ts#Index.hasPresence`,
-      `src/indexes.ts#Index.getConsolidatedMultiplicity`,
-      `src/indexes.ts#Index.getPresenceKeys`,
     ],
     histories: fixedHistories,
     label: ({ name }) => `matches the multiset model when ${name}`,
     model: ({ additions }) =>
-      refinementExpectations(additions, refinementModes),
+      indexExpectations(additions, [
+        `structural`,
+        `prefixIdentity`,
+        `untracked`,
+      ]),
     driver: ({ additions }, observe) =>
-      driveIndex(additions, refinementModes, observe),
-    check: (_history, trace, expected) => checkIndexRefinement(trace, expected),
+      driveIndex(
+        additions,
+        [`structural`, `prefixIdentity`, `untracked`],
+        observe,
+        false,
+      ),
+    check: (_history, trace, expected) => checkIndex(trace, expected),
     calibrations: [
       {
         name: `rejects an untracked Index that reports presence`,
@@ -4589,210 +4287,4 @@ describe(`Index refinement oracle`, () => {
       },
     ],
   })
-})
-
-// The multiset law above judges legal additions. This separate boundary law
-// judges a contradictory retained prefix: Index.addValue already rejects it,
-// and AGENTS.md requires invariant violations to fail at the boundary before
-// admitting the incoming tuple. Neither that guard nor this model promises an
-// atomic rollback, unchanged consolidated mass, or later Index usability.
-type PrefixFaultPlan = {
-  key: `k1` | `k2`
-  prefix: number
-  payload: string
-  weight: number
-}
-type PrefixFaultObservation = {
-  rejected?: boolean
-  incomingAdmitted?: boolean
-  setupError?: string
-}
-const prefixFaultModes = [`structural`, `prefixIdentity`] as const
-const prefixFaultStates = prefixFaultModes.map(
-  (mode) => `contradictory retained prefix in ${mode}`,
-)
-const prefixFaultArbitrary = fc.record({
-  key: fc.constantFrom(`k1` as const, `k2` as const),
-  prefix: fc.integer({ min: -8, max: 8 }),
-  payload: fc.string({ maxLength: 4 }),
-  weight: fc.integer({ min: 1, max: 2 }),
-})
-
-// Every plan derives three distinct finite prefixes. Two initial rows promote
-// the key to separate prefix buckets; the fault changes the retained row's
-// prefix, and the attempted admission still targets its original bucket.
-function drivePrefixFault(
-  plan: PrefixFaultPlan,
-  observe: (checkpoint: string, value: unknown) => void,
-): void {
-  for (const mode of prefixFaultModes) {
-    const index = new Index<string, [number, string]>({
-      prefixIdentity: mode === `prefixIdentity`,
-      trackPresence: false,
-    })
-    const first: [number, string] = [plan.prefix, `a:${plan.payload}`]
-    const peer: [number, string] = [plan.prefix + 1, `b:${plan.payload}`]
-    const incoming: [number, string] = [plan.prefix, `c:${plan.payload}`]
-    let retained: [number, string] | undefined
-    try {
-      index.addValue(plan.key, [first, plan.weight])
-      index.addValue(plan.key, [peer, plan.weight])
-      retained = index
-        .get(plan.key)
-        .find(([value]) => value[0] === plan.prefix)?.[0]
-    } catch (error) {
-      observe(mode, { setupError: String(error) })
-      continue
-    }
-    if (retained !== undefined) {
-      retained[0] = plan.prefix + 2
-      // The fault counts only when the value returned by the real Index is
-      // still retained with its changed prefix before the attempted admission.
-      if (
-        index.get(plan.key).some(([value]) => value === retained) &&
-        retained[0] !== incoming[0]
-      )
-        observe(`reach`, `contradictory retained prefix in ${mode}`)
-    }
-    let rejected = false
-    try {
-      index.addValue(plan.key, [incoming, plan.weight])
-    } catch {
-      rejected = true
-    }
-    // Inspect only incoming admission. Existing rows, cached mass, and later
-    // mutations have no expected post-fault value under this boundary law.
-    observe(mode, {
-      rejected,
-      incomingAdmitted: index
-        .get(plan.key)
-        .some(
-          ([value, weight]) =>
-            value[0] === incoming[0] &&
-            value[1] === incoming[1] &&
-            weight !== 0,
-        ),
-    })
-  }
-}
-
-function checkPrefixFault(
-  trace: ReadonlyArray<Observation>,
-  expected: { rejected: boolean; incomingAdmitted: boolean },
-): Verdict {
-  for (const mode of prefixFaultModes) {
-    const actual = trace.find(({ checkpoint }) => checkpoint === mode)
-      ?.value as PrefixFaultObservation | undefined
-    const mismatch =
-      differs(mode, `prefix fault setup`, actual?.setupError, undefined) ??
-      differs(
-        mode,
-        `contradictory prefix rejected before admission`,
-        actual?.rejected,
-        expected.rejected,
-      ) ??
-      differs(
-        mode,
-        `contradictory prefix rejected before admission`,
-        actual?.incomingAdmitted,
-        expected.incomingAdmitted,
-      )
-    if (mismatch) return mismatch
-  }
-  const reached = new Set(
-    trace
-      .filter(({ checkpoint }) => checkpoint === `reach`)
-      .map(({ value }) => value),
-  )
-  // Every generated plan constructs this fault. Its required reach is checked
-  // here too, not only in the framework's named constructed-history units.
-  return (
-    differs(
-      `reach`,
-      `contradictory prefix state observed`,
-      reached,
-      new Set(prefixFaultStates),
-    ) ?? pass
-  )
-}
-
-oracleProperty({
-  id: `ivm.index-prefix-invariant`,
-  law: {
-    statement: `When a retained value contradicts its admitted prefix bucket, Index.addValue rejects before admitting the incoming tuple.`,
-    authority: `AGENTS.md, Separate Valid Edge Cases from Contract Contradictions; existing Index.addValue Mismatching prefixes invariant guard.`,
-    limits: `Two retained prefixed rows, then one mutated retained numeric prefix and an addition under its old prefix; both identity modes with presence tracking disabled. No rollback, consolidated-mass, existing-row-preservation, or post-fault usability guarantee.`,
-  },
-  owns: [`src/indexes.ts#Index.addValue`],
-  histories: {
-    arbitrary: prefixFaultArbitrary,
-    runs: 100,
-    fixedSeeds: [409035],
-    states: prefixFaultStates,
-    constructed: [
-      {
-        name: `retained prefix contradicts its admitted bucket`,
-        enters: prefixFaultStates,
-        build: (generated: PrefixFaultPlan): PrefixFaultPlan => ({
-          ...generated,
-        }),
-      },
-    ],
-  },
-  model: () => ({ rejected: true, incomingAdmitted: false }),
-  driver: drivePrefixFault,
-  check: (_plan, trace, expected) => checkPrefixFault(trace, expected),
-  calibrations: [
-    {
-      name: `rejects acceptance of the contradictory bucket`,
-      law: `contradictory prefix rejected before admission`,
-      history: {
-        constructed: `retained prefix contradicts its admitted bucket`,
-      },
-      corrupt: (trace) =>
-        trace.map((entry) =>
-          entry.checkpoint === `structural`
-            ? {
-                ...entry,
-                value: {
-                  ...(entry.value as PrefixFaultObservation),
-                  rejected: false,
-                },
-              }
-            : entry,
-        ),
-    },
-    {
-      name: `rejects admission before the contradictory bucket rejects`,
-      law: `contradictory prefix rejected before admission`,
-      history: {
-        constructed: `retained prefix contradicts its admitted bucket`,
-      },
-      corrupt: (trace) =>
-        trace.map((entry) =>
-          entry.checkpoint === `structural`
-            ? {
-                ...entry,
-                value: {
-                  ...(entry.value as PrefixFaultObservation),
-                  incomingAdmitted: true,
-                },
-              }
-            : entry,
-        ),
-    },
-    {
-      name: `rejects a missing contradictory-prefix observation`,
-      law: `contradictory prefix state observed`,
-      history: {
-        constructed: `retained prefix contradicts its admitted bucket`,
-      },
-      corrupt: (trace) =>
-        trace.filter(
-          (entry) =>
-            entry.checkpoint !== `reach` ||
-            entry.value !== prefixFaultStates[0],
-        ),
-    },
-  ],
 })

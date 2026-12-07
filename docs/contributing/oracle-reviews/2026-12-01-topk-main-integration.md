@@ -1,5 +1,10 @@
 # TopK main integration and review
 
+The entries below are source-bound historical evidence. The
+[2026-12-07 scope split](2026-12-07-topk-scope-split.md) preserves independent
+work separately and describes the current retained composition. Earlier broad
+measurements and mutation results do not establish that composition's results.
+
 This extends the existing TopK and Index oracle owners. It adds no oracle
 framework patch or dependency upgrade. The reviewed starting head was
 `bdeb834c231fa54353879ee5467b7732790e7287`; main
@@ -564,6 +569,269 @@ This does not meet the final app gzip requirement. Scratch timing screens are
 promising, but final paired runtime and size gates remain open. No final merge
 readiness is claimed at this checkpoint.
 
+## Review 6142096667 and the next integration checkpoint
+
+This entry judges `ded364195c89570e52834ae8b04f35748bfceda0` plus the
+subsequent reviewed Index, Reduce, ordered-factory and size changes, before
+the PostgreSQL count revision and before main `eac952d18` is integrated.
+It supersedes the earlier intermediate size and mutation status, not its
+recorded historical measurements.
+
+The review's additional ungrouped-options finding is confirmed. An extra own
+or inherited `groupKeyFn` must not change the ungrouped entry point's global
+window into per-group windows. The existing support-window owner adds both
+receivers. Its oracle-only root run fails two named comparisons before the
+repair; all 238 owner tests pass afterward. Binding the concrete constructor
+at each public factory retains shared pipeline construction and the original
+option getter order and capture. The previous factory already read the extra
+group getter; dispatch, rather than reading that getter, was the defect.
+
+The Infinity predicate-size finding is also confirmed under the former raw
+numeric contract. The extended owner fails 52 named comparisons before the
+empty-window repair, then passes. This is historical evidence: the subsequent
+PostgreSQL decision rejects explicitly authored infinite counts instead.
+
+The comparator-failure mechanism is accurate, but continued use after a
+throwing comparator is not an adopted recovery promise. Both the former and
+current operators propagate the exact thrown value and publish no failed-batch
+message. The former implementation also loses a failed insertion if the caller
+attempts continuation. The maintainer's crash-only decision requires propagation;
+it does not require retries, rollback, or a new graph lifecycle. No terminal
+graph flag or resumability guarantee is claimed.
+
+The Reduce source-world owner independently recomputes weighted, multi-output
+reducers, including duplicate outputs, signed zero, NaN, output retention and
+removal. The existing singleton owner retains its 1,000-history fresh campaign
+and adds fixed seed 409033, primitive and NaN receiving paths, and a relative
+Map-allocation comparison between one and two singleton groups. Genuine support
+changes exercise callbacks; legal no-op elision remains allowed. Typed value
+recording and bound omission calibrations repair the review's four checker and
+premise gaps. The independently reviewed patch passes 26 tests on old and new
+production; the no-op-elision control passes ten. Partial run `e467d0ff899f`
+kills all four targeted mutants.
+
+Complete pre-integration gap run `2ebe5a0df263`, seed 409033, judges 11 sources
+with 19 oracle files and seven authored mutants: 590 outcomes, 572 law kills,
+and nine gaps **including** two crashes. The nine are three survivors in
+unchanged `NO_PREFIX`/`getPrefix`, four unreached `ConcatOperator.run` mutants,
+and two unchanged `reduce` factory crashes. Three unowned warnings and six
+probe-only outcomes are separate. No gap belongs to a function changed at this
+checkpoint. Against run `1c97cb272f2e`, all 514 shared prior kills remain;
+against the old exact Reduce run `9c2d26b85570`, all 58 shared prior kills remain.
+Rewritten or relocated keys are not counted as retained keys. This classification
+does not grant allowances for unchanged functions and is not the post-merge
+mutation result.
+
+At this checkpoint all 1,847 tests in 60 IVM files pass with no type errors;
+changed-file lint passes. Official size against main `8b9d36e75` is package
+−129 gzip/−68 Brotli and complete typical app −28/−41 bytes. Those figures
+exclude the PostgreSQL revision and the later main integration. The earlier
+84-case runtime measurements are not final evidence for this source.
+
+### PostgreSQL count decision
+
+Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-01: follow PostgreSQL
+for LIMIT and OFFSET. Convert each supplied count independently to an integer,
+rounding nearest with decimal half ties away from zero; reject NaN, infinity,
+bigint overflow and negative converted counts. Omitted LIMIT means unlimited;
+omitted OFFSET means zero. This revises the former raw absolute-rank negative
+offset rule and resolves the fractional-window question. PostgreSQL's
+`transformLimitClause` coerces to bigint, `numericvar_to_int64` rounds, and
+`recompute_limits` rejects negative converted counts. The proposed fractional
+rank-interval alternative was not adopted. Oracle-first implementation and
+receiving-path verification remain pending at this entry.
+
+## Integration with main eac952d18
+
+Normal merge `0f3f198cb` integrates main `eac952d18b4f6954c272a0544d9cc3c845ffdaa7`,
+including PR #2488. Its collision-safe Index, hashing changes, immutable read
+snapshots, atomic promotion and stronger oracle properties remain. The earlier
+collision deferral is now addressed by that upstream implementation and its
+receiving tests. This branch retains its independent key/presence enumeration,
+zero/cancellation reach and contradictory-prefix admission check. That check
+rejects main's missing guard in seven named comparisons before the guard is
+restored; the merged owner then passes all 219 tests. Initial parse/selection
+setup failures are not counted as RED evidence.
+
+PR #2488 also removes operator IDs and their constructors' ID argument under
+the maintainer's explicit decision. The factory owner's numeric-ID judgment
+and its 100-history budget retire with that removed production API. Its two
+remaining properties retain their budgets, fixed seeds, generated histories,
+completion, source-graph, cross-graph and post-rejection checks: 54 tests pass.
+The compiler and constructor regressions use the new signatures. IVM typecheck
+and changed-file lint pass before the normal merge commit.
+
+Restoring the reviewed work after the merge deliberately keeps main's newer
+Index implementation rather than the superseded scratch Index reduction.
+Official size before PostgreSQL source changes now compares against the new
+merge base: db-ivm is **+224 gzip/+159 Brotli**, and the complete typical app
+is **+381/+403 bytes**. Main absorbed earlier shared reductions, so the old
+negative results do not establish the current requirement. Further production
+reductions and the final size, mutation, runtime and CI gates remain open.
+
+### Ordered-loader CI oracle repair
+
+CI run 46768650423, job 143076033740, reports
+`ordered-loader.request-authority`, seed 792273022, path
+`4180:0:1:1:1:19:18:23:23:27:27`. The source and owner match across the
+former base, reviewed PR head and new main. An independently instrumented real
+loader records replacement request 5 at clock 6, a superseded finite request's
+failure at clock 7, and a full-source request at clock 8. The architecture
+requires the latter read: the later failure raises full-source repair debt.
+The former classifier instead treated that read alone as evidence that the
+resumed request was obsolete.
+
+The repair uses existing issue/failure timestamps to distinguish new repair
+debt from an obsolete continuation, preserving the named architecture laws
+and their checkpoints. The original CI replay passes. A directed family in
+the existing owner varies window bounds, installed rows, failure selection and
+generated suffixes; each campaign reaches its required state in 100 generated
+histories and five constructed bases. Its 11 tests include a bound calibration;
+the former checker rejects the same family at `obsolete-step`. Removing the
+original production stale-step guard still fails that checkpoint with the
+repaired oracle. All 172 isolated owner tests pass, including both unchanged
+10,000-history campaigns. Final targeted TypeScript and ESLint report no errors.
+No loader production or oracle-framework code changes for this repair.
+
+### PostgreSQL integration validation checkpoint
+
+At local merge commit `0f3f198cb` plus the PostgreSQL work, the cold IVM gap
+report run `fb3f9ad77a70` (seed `409033`) completes with 666 mutants: 652 law
+kills, six probe-only outcomes, six gaps in unchanged functions and two
+unchanged unowned warnings. A function-body comparison against main finds 441
+functional kills in changed functions and no functional gap there. All 431
+shared prior kills, and all 58 shared exact Reduce baseline kills, remain
+killed. All 14 authored controls are owned and killed. Detailed source-bound
+classification is retained in `/tmp/2501-post-pg-gap-audit.md` and its JSON
+companion. This result establishes neither package-wide gap freedom nor final
+runtime or size readiness.
+
+The first full DB suite completed 402 files and 57,514 tests: 57,509 passed and
+five failed. The failures were an obsolete ordinary negative-offset
+expectation, two replay-registry checks missing the new campaign IDs, the
+frozen error-site catalog's removed validator entry, and its generated error
+page. The ordinary test now asserts PostgreSQL rejection without changing the
+settled window, and its complete 121-test file passes. The supporting metadata
+and generated documentation are corrected separately; these repairs change no
+production rule, oracle comparison or run budget. Their targeted validation
+does not replace the remaining core gap and final integration gates.
+
+The optional daemon evidence cache failed while serializing its store after
+an earlier IVM campaign. A documented cold invocation completed without that
+cache. No installed package or framework file was changed. An upstream issue
+draft remains local pending the user's answer about publication.
+
+The subsequent core cold run (`/tmp/2501-pg-core-gap-r3`, seed `409033`)
+encounters a distinct capture defect: suite-level `afterAll` assertions write
+to a digest already finalized by the previous test. Seven of 122 oracle
+baselines and one ordinary baseline fail outside their tests with
+`ERR_CRYPTO_HASH_FINALIZED`. A single-worker control isolates the installed
+capture setup: all 97 lifecycle test bodies pass, then its aggregate suite
+check fails; removing only the capture setup lets the same suite pass. The
+unchanged virtual-row-fields input owner also passes all 4,908 ordinary tests
+and reproduces the failure through the documented gap CLI. The core run was
+stopped and supplies no complete mutation-closure result. No test was weakened
+and no framework file was changed.
+
+Read-only upstream checking found existing issues for both defects.
+[Oracles #188](https://github.com/TanStack/oracles/issues/188) remains open for
+the finalized hash. [Oracles #179](https://github.com/TanStack/oracles/issues/179)
+is addressed by merged [#314](https://github.com/TanStack/oracles/pull/314),
+commit `bbd961d6cd0973776d939a8c86174aa9473e50d6`. No duplicate issue or
+dependency upgrade was made. The current pin remains `b3dbde0`; a newer pin
+alone does not resolve the open hash-lifetime defect.
+
+### Final live correctness checkpoint after constructor and hook repairs
+
+The PostgreSQL receiving record now includes raw `BaseQueryBuilder` list and
+singleResult constructors. Their generated histories reject the unchanged
+initial-window implementation in twelve checks; independently normalizing each
+count before the fixed cap passes. Restoring that exact implementation in a
+fresh source copy fails six checks per receiving path. These observations also
+preserve caller-authored counts/source identity and provider demand on refusal.
+
+The existing TopK support-window owner now replaces and restores the raw
+prototype hook before and after construction, through raw and grouped paths.
+Its former dynamic lookup fails 72 registered checks. Capturing the original
+implementation passes the 107 selected checks and all 3,913 IVM tests. Four
+required receiving states each reach five constructed histories per campaign;
+the original 100-history budgets and seed 409033 remain. Original-source,
+raw-bypass and grouped-dynamic controls fail the intended shared comparison.
+
+The full live DB run passes all 402 files and 57,676 tests. The retained
+904-file source/test manifest shows no drift during that run. Final cold IVM
+report `70fe39e5ac66`, seed 409033, completes with 669 mutants: 655 law kills,
+six probe-only outcomes, six gaps in unchanged functions and two unchanged
+unowned warnings. Changed-function scope contains 444 functional kills, six
+probe-only outcomes and no functional gap. All seventeen authored controls
+are killed through named laws. All 646 previously killed shared keys from the
+post-PostgreSQL report remain killed; six retired keys belong to the replaced
+dispatch expressions, and all nine new keys are killed. The read-only audit
+is `/tmp/2501-post-r12-gap-audit.md` with its complete JSON companion.
+
+This checkpoint does not satisfy the complete performance/size gate. Four
+scratch compositions pass 7,441 receiving tests each, and both composed IVM
+designs pass all 3,913 tests, but the complete app remains larger than main.
+The best measured app Brotli composition is still +300 gzip/+265 Brotli bytes;
+none has been adopted. The more aggressive optimizer copy relocation also
+has measured differences for post-compilation clause edits and derived-array
+iterators, without an adopted rule selecting those outcomes. Those remain
+explicit design questions, not declared fixes or silently revised oracle laws.
+The core mutation report remains blocked by upstream oracles #188. Final
+runtime evidence, negative compressed weight and current-head CI readiness
+are still required before publication or merge.
+
+### Production benchmark of the live PostgreSQL implementation
+
+The subsequent complete 84-case benchmark compares main `eac952d18` with
+`0f3f198cb` plus the frozen PostgreSQL and hook repairs. Both packages use
+verified fresh minified distribution builds. Each case uses 100 writes,
+20 warmups and three fresh-fixture repetitions, with baseline then candidate
+run sequentially. The source/test manifest has no drift. The reports and
+their hashes are retained in `/tmp/2501-pg-current-bench/provenance.json`.
+
+The comparison gate passes: overall per-case geometric means are 0.97 for
+median write time and 0.91 for cold hydration. No write exceeds the
+significance thresholds; cold hydration records three improvements and zero
+regressions under the benchmark's absolute/relative thresholds. Unindexed
+10,000-row ordered-list loads improve by 44–57%. Small individual timings
+remain noisy; the result does not promise every case is faster. No scratch
+reduction is included, so future adopted refactors still need their own final
+runtime comparison. Compressed negativity and the core mutation report
+remain unresolved.
+
+### Integrated production reductions: correctness and size checkpoint
+
+The conservative pending-Map TopK composition is now applied to the working
+tree. It shares ordered-window execution, query compilation and field-proxy
+setup, combines optimistic row state, removes projection wrappers and shares
+SortedMap search. It preserves the original compiler container-copy phases
+and raw-hook dispatch. The slower serializer and repeated-overlay-scan
+prototypes are excluded.
+
+The adopted source passes all 61 IVM files and 4,000 tests, and all 402 DB files
+and 57,676 tests. The same 904-file source/test manifest remains unchanged
+through both runs. IVM and test-inclusive DB typechecks pass, as do
+`pnpm lint:changed` and `git diff --check`. Logs are retained under
+`/tmp/2501-live-adopted-*.log`; the source manifest is
+`/tmp/2501-live-adopted-source-test-manifest.json`. The earlier full benchmark
+does not cover these additional production reductions.
+
+The actual-checkout `pnpm size:compare --packages db-ivm,db --files` reports
+combined package savings of 131 gzip and 116 Brotli bytes against `eac952d18`.
+The complete app, including its lazy chunk, is 96,901 gzip and 86,468 Brotli
+bytes: 6 bytes smaller in gzip and 150 bytes larger in Brotli. The app target
+therefore remains unmet. The report is `/tmp/2501-live-adopted-size.log`.
+
+Independent measurement calibration reproduces every output byte, generated
+chunk filename and metafile for 42 package/scenario outputs at the actual
+checkout paths. Candidate screening retains those module paths and supplies
+only alternate built-module contents. This avoids treating filename-dependent
+Brotli differences between scratch checkouts as source savings. The final
+official size command remains required. The cold IVM mutation comparison,
+final runtime comparison, app Brotli reduction and core report affected by
+oracles #188 remain outstanding; this checkpoint is not a readiness verdict.
+
 ### Older-issued failure debt: shared-oracle adoption, 2026-12-05
 
 This append records the reviewed head `ca7fa70cdef4408a4216c1b7ae689e0cd4a9983d`
@@ -678,3 +946,540 @@ During closeout, the separate sealed Supabase test-only commit
 `2a407afa9a21cc8fbb693dda900d0fa1a2f3ce2a` advances HEAD metadata. It changes none of this
 owner, loader, architecture, or direct-support hashes; the executed evidence
 remains tied to the recorded file content rather than a whole-commit claim.
+
+### Small-flush native-return and retention oracle adoption
+
+The existing support-window owner now exercises 1..15 authored rows per group
+under the same adopted signed-support, selected-size, immediate four-argument
+native-return and retained-index laws. Graph-result exposure through an own
+`Function.call` property remains optional and measured. A separate controlled
+result receiver is armed before setup and records native output before later
+work can repair it. Typed fifth-argument calls supply setup only; this adds no
+fifth-return law or allocator policy.
+
+The exact four-file test/config/replay patch is
+`feb09ac1f259d18ee5304aae7e6c95e985b26479b3be58da1e4d5b721f4dcddb`.
+Its adopted owner is
+`f20707fc31eb4524fcd14f349242909cd4b7e367fc0f6d92da69f7915bbbd501`;
+the shared model/driver companion is
+`fad80fa4768fb51bd1b794380b021b27cb5b681a87fa8a7d2a5e907784bf9906`.
+All **5,938** original registration names remain; **283** registrations belong
+to the two added small-history properties. The original owner prefix is exact
+except two imports. Original laws, generators, construction order, seeds and
+budgets remain. Each new property uses 100 histories and seed 409033 in fixed
+and random campaigns. Raw/grouped hiding/reopening and retirement/readmission
+constructions each reach five histories in both campaigns. A changed index
+after retirement is observed, not required as an allocation choice.
+
+On unchanged production state `a2fcee5f` and operator `91cb3fcb`, the final
+sources pass **6,221/6,221** package tests with no failed or skipped tests,
+plus types, strict lint and formatting. All 32 sealed IVM production hashes
+match the current shared source, and before/after seals preserve the final
+test/config hashes. These are accepted-source results, not borrowed candidate
+results; this historical baseline has no all-source executed-transform receipt.
+
+Allowed dispatch-only `Reflect.apply` and immediate-setup controls each pass
+283 checks. A delayed native-result control, repaired before graph publication,
+is rejected at native return. An index-only corrupted native return that the
+old checker accepted is now rejected by continuity at the completed bulk cut;
+authored zero support ends the old anchor before readmission. Native-return
+deltas are not added twice to the graph relation.
+
+Raw requests, sources, logs and results are retained under
+`/tmp/2501-entry4-small-map-drain-1205/`: the accepted baseline is
+`retention-v3-baseline-full-completion.json`; static receipts are
+`retention-v3-baseline-{types,lint,format}-completion.json`; reach is
+`retention-v3-baseline-small-REACH.json`. Control receipts are
+`retention-v3-allowed-dispatch-small-control-completion.json`,
+`retention-v3-allowed-immediate-setup-small-control-completion.json`,
+`retention-v3-delayed-small-native-return-repaired-before-cut-control-completion.json`
+and `retention-repaired-index-calibration-completion.json`.
+
+The final independent review approves this exact patch in
+`/tmp/2501-v3-oracle-shared-adoption-1206/FINAL-SOURCE-REVIEW.json`, SHA256
+`be74e57f643550623637a3752efd72acfe2123c9c5ddbe8cb5a3e7729359fad2`.
+It inspects the source and existing execution evidence; it does not claim an
+independent rerun. Shared adoption changes only the four test/config files and
+this evidence appendix. No new SUT or lint run accompanies the shared apply.
+
+Limits remain finite numeric keys, scalar payloads, ordinary-array fixtures
+and bounded callback histories. Arbitrary prior prototype accessors, proxies
+and provider/framework transfer are not established. This supplies no canonical
+mutation-coverage, production performance, compressed-size or whole-PR
+readiness claim, and includes no held tail-work observer or bound.
+
+### Extractor receiver isolation
+
+The existing authored-window selection law also applies when an extractor
+conditionally writes to its dynamic receiver. Those writes issue neither a
+registered window move nor a row command. Internal shared bounds and comparison
+functions must remain private under the repository's encapsulation rule. This
+does not prescribe an extractor receiver identity or require callback purity.
+
+The support-window owner adds conditional writes to `limit`, `offset`,
+`compare`, `extract`, and an irrelevant field through raw and one-group ordered
+factories. Its reference uses authored support, numeric rank and requested
+bounds. It checks rows, size and surviving indices after input, occupied bulk
+admission, window moves and hidden-anchor reveals. Each of the ten receiving
+states reaches five constructed histories in each campaign. Original models,
+histories, seeds and run budgets remain; all 6,221 prior registration identities
+are retained, with 27 additions. The irrelevant-field case remains a passing
+neighbor on the original source.
+
+On operator `91cb3fcb5db6915af1f233c6d1b36bebd388ed875bf720cb71f75de4166b1c36`,
+the expanded owner reports public selected-row violations. For example, a
+conditional `this.limit = 0` silently hides the authored rows. Calling the
+captured extractor as a free function fixes the leak while preserving its
+property-read point, invocation count, argument, returned value, admission
+timing and subsequent group lookup. The corrected operator is
+`7e4ff4a27756c950a291b3f0ad6690eb714f2bc03b62cab3e02180264e0dfc42`;
+the owner is
+`6e5e9005a9dde22b49c247d2eb8da949d5e4e89a042053675fbe4ea2097385a0`.
+State `a2fcee5f` and the other 30 IVM production sources remain unchanged.
+
+The exact-source private package run passes 6,248 tests, with zero failures or
+skips, standard types, strict lint and formatting. Its transform receipt binds
+all 32 IVM sources with the filesystem module cache disabled. The sealed
+handoff is `/tmp/2501-current-shared-extractor-receiver-validation-1206/HANDOFF.json`,
+SHA256 `ee7af15dcff5d362208079c2e359e48c149e8a1275fc4d3374eaa39890eb9553`.
+An independent source and evidence review approves the exact two-file patch;
+it does not claim another execution.
+
+Integration applies the stronger owner first. From `packages/db-ivm`, the
+actual-checkout command is:
+
+```sh
+node ../../node_modules/vitest/vitest.mjs run \
+  tests/operators/topk-support-window-oracle.test.ts \
+  --testNamePattern ivm.topk-default-support --config vite.config.ts \
+  --coverage.enabled=false --typecheck.enabled=false --maxWorkers=1 \
+  --pool=forks --fsModuleCache=false
+```
+
+It reports 20 passing and 46 failing selected units before the
+production edit, then 66 passing and zero failing units after it. The first
+RED is a selected-row comparison, not setup failure. The old member call is
+the original-defect control; the 46 failed units include consequences and are
+not all counted as separate mutant kills. Integration receipts are in
+`/tmp/2501-root-receiver-adoption-1206/{red,green}/RESULT.json`.
+
+This evidence covers bounded numeric-rank raw/grouped receiving paths. It
+establishes neither arbitrary receiver behavior nor active private-flush
+interactions. Canonical mutation closure, final runtime measurements and final
+compressed sizes remain separate gates. Experimental `e858` operator mutation
+results do not establish coverage of this corrected shared operator.
+
+On that corrected shared source, the unchanged official size CLI measures
+the typical app at **223 fewer gzip bytes and 33 fewer Brotli bytes** than
+merge-base `eac952d18`. All eight app scenarios shrink in both formats. Package
+deltas, in gzip/Brotli bytes, are IVM `+378/+336`, DB `-855/-694`, and Supabase
+`+1/+3`; their subtotal is `-476/-355`. The DB context is the shared `74af`
+identity implementation, not an experimental encoder overlay. This is a
+compressed-size result, not evidence that the latency regression is resolved.
+
+The size receipt is
+`/tmp/2501-minimal-landing-official-size-1206/all3-size-summary.json`, SHA256
+`ac1cf4328cf7d694eddbb2ff6ff8a331fd7dbd4fd81b0fceb6f62c5b08e400b8`.
+The first Supabase baseline attempts failed because its private cached checkout
+lacked installed dependency links. The retained repair receipt records 17
+same-lock links, a successful minified baseline build, and restoration of every
+link. Production sources, compiler configuration and the existing DB/IVM
+outputs remain unchanged. The final three-package CLI invocation succeeds and
+reuses verified minified outputs; its 16 app chunks exactly match the separate
+successful core measurement. Test-only SQLite changes require no production
+package build in this comparison.
+
+### Nested comparator row-admission refusal (2026-12-06)
+
+- **Law:** API-ROW-REENTRY-1, Kyle Mathews (`KyleAMathews`), 2026-12-02,
+  continues to require synchronous same-operator `processElement` refusal
+  before row or supplied-result mutation inside an authored comparator.
+  Caught refusal preserves outer completion and later ordinary admission.
+- **Reach:** the existing support-window owner adds two generated grouped
+  receiving profiles: optional typed fifth-argument setup and ordinary
+  four-argument setup. Small and bulk constructions retain random ranks,
+  counts, targets and windows. Each of eight new public-attempt/completion
+  states reaches five histories in each construction in both fixed-seed
+  409033 and fresh campaigns. The original 42 states, grammar, model, check,
+  construction order and 100-run budget remain. Handle exposure, requested
+  peer flush and inner comparisons are measured only. Forced no-handle
+  controls pass with every optional measurement zero.
+- **RED:** the stronger owner was applied to the actual checkout before
+  production changed. Its row-refusal command reports 6 passing
+  and 95 failing selected registrations; 4393 are
+  unselected. The first relevant registered violation is
+  `row admission refused after peer flush at grouped peer flush insert comparator`,
+  recorded before the outer comparator returns. The small shrunk history is
+  installed 2, incoming 1, target 0, rank 0, offset 0, limit 1.
+- **GREEN:** saving the previous `#comparing` value before comparator entry
+  and restoring it on normal return makes the actual package pass
+  **6300/6300** tests with zero failed or skipped registrations.
+  The collect-only preimage and full-run manifests retain all 6272 current
+  registration entries, including duplicate-name multiplicities, and add 28.
+  The owner retains all 4,466 original entries and passes 4,494. Package types,
+  strict source/owner lint, formatting, `pnpm lint:changed` and diff checks
+  pass. No private checker/type examples were copied to increase these counts.
+- **Mutant:** restoring the prior operator is the original-defect control
+  rejected by actual-checkout RED. Private find-reset-to-false and
+  sort-reset-to-false controls also fail at that public checkpoint; the sort
+  control preserves small-case success and fails bulk cases. Existing legal
+  result-callback admission and four-argument/no-handle controls remain green.
+- **Limits:** no handle-exposure, deferral, comparator-pair/order/count,
+  uncaught-failure recovery or `finally` cleanup promise is added. This is
+  bounded numeric raw/two-group evidence, not provider/framework evidence.
+  No new canonical gap run, compressed-size or runtime claim accompanies this
+  integration; whole-PR readiness remains separate. Performance candidates
+  remain private.
+
+The production operator changes from
+`7e4ff4a27756c950a291b3f0ad6690eb714f2bc03b62cab3e02180264e0dfc42`
+to `28e263eeb6f41c78c2865b5ede1a347906c71d29ae9b2472d7e5e163efb477cc`.
+The helper stays
+`a2fcee5f7bd6529a79b18609489cc4c6e46dff417c72b6ba594b6345c03a6e9d`;
+the strengthened owner is
+`08d1e29ef21167a0f410e0ae3e4e471a7120e394df4e848c0c3089fd4ed606f4`.
+All other 31 IVM production files, including `index.ts`, and the Git index
+remain unchanged from the integration preimage.
+
+Actual-checkout commands, transformed-source bindings, nested violation causes,
+reach counts and retention manifests are retained in
+`/tmp/2501-pg-r1-actual-integration-run2-1206/`. Its RED command runs the
+`ivm.topk-comparator-row-admission` selection; GREEN runs the entire package,
+with one fork worker, coverage/typechecking disabled for runtime, and the
+filesystem module cache disabled. Types run separately. The exact command
+arrays are in the phase `*-COMMAND.json` receipts. Private source-bound
+controls and the separate 6,302-entry supplemental evidence union remain in
+`/tmp/2501-phaseguard-nested-comparison-plan-1206/oracle-extension/v3/FINAL-HANDOFF.json`.
+That union is not the actual package test count.
+
+Independent source/evidence approval is recorded in
+`/tmp/2501-phaseguard-nested-comparison-plan-1206/oracle-extension/v3-independent-review.json`,
+SHA256 `f2e0cee67c7000c54ee2edbf4ba6065593a4cf6566560948b746ae00107025bc`.
+It records the independent review message; it claims no additional execution.
+The lossless ledger keeps PG-R1's production gap separate from PG-R1-REV1's
+unsupported v2 reach obligation. The latter is repaired by public-only required
+reach and the permanent four-argument profile, without changing the adopted law.
+
+### Ordered-work history-local reach migration (v1, 2026-12-06)
+
+- **Law:** the existing compiler-window sorted-slice and joined complete-publication
+  laws in `query/live/ARCHITECTURE.md` are unchanged. The same 25 properties,
+  models, matrices, labels, checkpoints, campaign budgets and three `afterEach`
+  blocks remain. Each matrix history now checks its required cuts inside
+  `compareAt`; two global maps, flags and `afterAll` checks are removed.
+- **Reach:** all 144 compiler histories supply their three cuts (**432 states**),
+  and all 128 joined histories supply held/settled (**256 states**). Every native
+  enumerated state reaches exactly once. Reach observations follow the original
+  comparison observation, preserving its checkpoint.
+- **RED:** private authored drivers omit compiler `moved` or joined `held`.
+  Each selected registered history fails at its intended `OracleViolation`
+  checkpoint, with 997 tests skipped, including aggregate reach. The same cases
+  pass clean; another history cannot supply the missing local premise.
+- **GREEN:** the actual checkout passes **996/996 before and 998/998 after** at
+  seed 409033. All original names and multiplicities remain; only two native
+  reach units are added. Full DB test types and strict owner lint pass. Four
+  baseline shadowing warnings are removed by binding-only callback renames.
+- **Mutant:** the two omitted-cut controls calibrate this instrument repair.
+  No production defect, production change or production RED is claimed.
+- **Limits:** unchanged finite matrices and compiler/loader receivers with
+  controlled adapters; no provider/framework timing or universal work claim.
+
+Actual-checkout receipts, source guards and final lint/diff checks are under
+`/tmp/2501-ordered-work-actual-landing-1206/`; the reviewed patch and local controls
+are under `/tmp/2501-ordered-work-owned-reach-repair-1206/`. Production sources,
+tool pin and staging are unchanged. The one private original-M292 CLI recheck,
+run `1b54088dcbf8`, completes without `Digest already called` and reports killed
+with zero gaps. Its raw registered-test rejection is a production `TypeError`
+in `createAliasScope -> canonicalizeExpression`, with `(unnamed)` law. This is
+not a named-law assertion kill or a framework fix; other historical captures
+remain unclassified. No second CLI recheck is credited to this integration.
+
+
+### Join and HAVING array identity (2026-12-06)
+
+- **Law:** the existing compound-join output-sensitive identity law and
+  `ir-identity.operator-code-wide` compile-outcome relation remain unchanged.
+  Instance-local inherited-JSON and redirected-species arrays keep native
+  iteration and indexed inputs. Equal identities must preserve the original
+  selected-row bags or public compile outcomes. The join authority remains the
+  existing identity contract and the guide's Compound Join Conditions; the
+  HAVING comparison observes production's error class and adds no error-priority
+  rule. No global prototype or Ref.path behavior is changed.
+- **Reach:** two additive campaigns in the existing owners reuse
+  `expectedCompoundJoinRows`/`runCompoundJoinBoundary` and
+  `buildWide`/`wideOutcome`/`expectIdentitySharingMatchesOutcome`. The original
+  compound cases, complete wide product, budgets and controls remain registered.
+  Generated join-coordinate translations cross direct, FROM QueryRef and joined
+  QueryRef receivers with plain/inherited/redirected lists. Generated HAVING
+  literals cross those list forms with absent/bare/groupKeys grouping. Each of
+  the nine states per campaign reaches five constructed bases in both fixed
+  seed 409033 and fresh campaigns. Budgets are 25 join and 100 HAVING histories;
+  missing-state and collapsed-identity calibrations pass after repair.
+- **RED:** unchanged actual-root IR
+  `6ebdb6cb02302afde5b6216d1bde7d347ac1cffafd0c9227221e0cf2947818de`
+  passes the original **447/447** registrations. The strengthened owners then
+  report **499 passing and 36 failing** registrations: **26 named-law
+  rejections** (15 compound-join identity and 11 operator-code identity), plus
+  **ten blocked clean calibrations**, counted separately. Public pre-edit probes
+  independently establish all three join receivers: base pairs `(1,10),(2,11)`
+  differ from `(2,10)` while wrapped-list identities collide. Wrapped HAVING
+  lists collide for `HavingRequiresGroupByError` versus
+  `GroupingOperatorRequiredError`; plain controls retain distinct identities.
+- **GREEN:** replacing the two native maps with the existing `projectArray`
+  yields **535/535** on the actual root, retaining all original 447 registration
+  names and multiplicities. The IR is
+  `c99decfb9b76b79abb039d70c6e67c75bc8c6d2c231ff841955b4dda072dc39e`.
+  Only canonical join-list and implicit-conjunction input projection changes;
+  the source grows by 20 raw bytes. Final DB test types and strict lint of the
+  four changed source/test/registry files pass.
+- **Original mutants:** a private join-map-only restoration reports
+  **514 passing/21 failing**: 15 named identity-law rejections and six blocked
+  clean calibrations. A separate HAVING-map-only restoration reports
+  **520 passing/15 failing**: 11 named operator-code-law rejections and four
+  blocked clean calibrations. Both retain the same 535 registrations and the
+  other boundary's repair. Calibration blocks are not mutant kills.
+- **Limits:** the pinned shrinker preserves the law but can reduce a failure to
+  another receiver or grouping form under it. Receiver-qualified checkpoints
+  do not prevent this; the separate pre-edit public probes supply receiving-path
+  evidence. These finite initial-publication and compile-outcome witnesses add
+  no framework/provider, arbitrary cache-history or global-tampering promise.
+  Other authored arrays, Ref.path iterator policy, the historical full-function
+  gap report, global `lint:changed`, compressed size, performance and PR readiness
+  remain open. No new gap job, build, size comparison or benchmark accompanies
+  this evidence. Setup-only attempts and a mislabeled repaired-root repeat are
+  retained separately and excluded from RED and mutant counts.
+
+The canonical runtime IR owner is
+`5518e907907939a8fa64007cd9d84f85dba7b4af48a2f76cc171f793ae17a1d4`;
+the companion identity/output owner is
+`dacf137078c404024659feca5abddef19396e7404480d72d6e2420052a650153`.
+After those runtime checks, official formatting changes only two indentation
+spaces before one IR-owner comparison. The final IR owner is
+`0f6f2bd7f51e1d4eab3a103d1be89e4c3acbb08241cd76117b9f0e2acec482d9`;
+final types and lint cover it, and no post-format SUT rerun is claimed.
+
+Source bindings, command arrays, public observations, reach counts, registration
+retention, nested named-law failures and the whitespace-only delta are under
+`/tmp/2501-ir-join-having-public-probes-1206/`. Its sealed `HANDOFF.json` has SHA256
+`fe23af5292cd266de3db3e50cecde129037f064950b461eec49819e128ec6490`.
+The minimal `production.patch` has SHA256
+`9a0857a203228498831e56bc3e9b9ae54d04cebccdac49945ed2956c69815d1f`.
+This evidence precedes composition with the separate function-policy refactor.
+
+
+### Four DB capture owners use registered receiving reach (2026-12-06)
+
+At HEAD `db55f58e73ac473b2f5da54da332b4f4dcbd7733`, the input-metadata, Effect-metadata, published-metadata and source-health owners independently reproduced `ERR_CRYPTO_HASH_FINALIZED` under ordinary inherited configuration and the installed standard gap CLI. The first three stacks point to file `afterAll` assertions (original lines 143, 728 and 2135). Source-health's error belongs to the nested structural suite `afterAll` (`assertHealthReach`, original lines 1775/3597), while its module error list is empty. Its before/after-each gates remain. Raw before errors, causes, commands and source receipts are retained in `/tmp/2501-four-capture-owners-1206/`.
+
+The adopted metadata and source-health laws are unchanged. The repair records actual cuts in each history's trace, declares the existing finite matrices through `oracleProperty`, and rejects a history missing its own owed cut. Source-health's existing required-prefix driver now checks all 26 states within each registered judgment, with a fresh, legal 0–2-restart suffix construction. Its original six-run fixed/random suffix campaigns remain. No production, framework, dependency or pin changed.
+
+| Final owner | SHA-256 | Passing tests |
+| --- | --- | ---: |
+| `packages/db/tests/query/virtual-row-fields-input-oracle.test.ts` | `26554caf442af228308ebb6558b3db8b5ca5ca01ff033d566ea3eb2c97c4a1c2` | 4,916 |
+| `packages/db/tests/query/virtual-row-fields-effect-oracle.test.ts` | `29f340d56fc87ca8504c294c97d3d2af1d63207959475f598a550ffa5992b29c` | 393 |
+| `packages/db/tests/query/virtual-row-fields-oracle.test.ts` | `559e97b0a4a9c7acf242363b456976c1f130d7d462d44161b176e7d71184137c` | 1,703 |
+| `packages/db/tests/source-health-oracle.test.ts` | `c5f776370c005ceba227c42c390991e5ef32687ba1c6cef84cfc1d2aa0c47f2d` | 551 |
+
+The combined standard capture baseline passed all four owners (7,563 tests); the diagnostic stopped deliberately before mutation work. A later lint/type correction replaced two async-without-await unsubscribe cleanup wrappers with immediate `Promise<void>` executors. They preserve synchronous unsubscribe and turn a throw into rejection. The published-metadata owner then passed a fresh standard capture baseline (1,703 tests) on its final source above. Other final owner hashes still match the combined baseline. Final DB test types, strict four-owner lint with zero warnings, and `pnpm lint:changed` pass. The type input differs from final published-metadata text only by one explanatory comment; the exact hash bridge is retained.
+
+Reach is required and observed: input 20,625 callback + 95 direct-source + 594 inline + 1,188 compiler states, each once; Effect 1,280 callback-profile + 5,512 metadata + 120 membership states, each once; published metadata retains all 313 aggregate states, each reached; source-health's 26 structural states each reach five times in the construction and six times in generated histories, in both campaigns. Fifteen bound calibrations remove an actual cut and are rejected by the corresponding registered check. Existing histories, labels, laws, ownership, model, random arbitrary, run budgets and seeds are retained (25 registrations; AST comparison reports no differences in those fields).
+
+| Requirement | Outcome for this repair |
+| --- | --- |
+| ORC-001 | Adopted laws, authority and limits retained exactly. |
+| ORC-002 | Existing independent semantic judgments retained. |
+| ORC-003 | Receiving-cut obligations are explained beside native reach/checks. |
+| ORC-004 | Finite histories and random arbitraries retained; constructed restart suffix stays inside the existing twelve-step language. |
+| ORC-005 | Existing public drivers and checkpoints retained; paired observed production-source receipts have zero drift. |
+| ORC-006 | Fifteen bound missing-cut calibrations pass; no production-mutant result is credited. |
+| ORC-007 | Fixed/random campaigns and budgets retained; both structural campaigns enter all required states. |
+| ORC-008 | No domain-model state changes; only reach bookkeeping moves into traces. |
+| ORC-009 | Existing state names retained. |
+| ORC-010 | Original file/suite errors retained separately; synchronous cleanup and Promise rejection behavior preserved. |
+| ORC-011 | No shared semantic-model fault is claimed; this is capture-lifetime bookkeeping. |
+| ORC-012 | This head, source hashes and receipt packet bind the repair evidence. |
+| ORC-013 | Each omission control removes a cut that its clean selected history actually reaches. |
+| ORC-014 | No provider/framework receiving claim is added. |
+| ORC-015 | Native declared finite reach and the constructed/generated structural checks enforce the retained obligations. |
+| ORC-016 | Registrations remain exclusively through `oracleProperty`. |
+
+Limits: this unblocks these four baseline owners. It does not fix the framework's general file-hook capture defect, supply a completed mutation campaign, or close any DB/IVM/Supabase changed-function gap. Full-matrix credit uses the native reach units; a filter that omits those units establishes only the selected histories and their own required cuts. Independent source review `landing_behavior_review` accepted the bounded repair before the final diagnostic-string/lint corrections; those corrections have fresh closing checks. Complete evidence: `/tmp/2501-four-capture-owners-1206/HANDOFF.json`.
+
+### Penultimate retirement and changed-row readmission (v1, 2026-12-07)
+
+The existing [support-window owner](../../../packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts),
+property `ivm.topk-hook-pending-support`, retains the adopted signed-support,
+selected-size, immediate four-argument native-result and retained-index laws.
+Their authority remains the operator contract and this record's
+[native/super-call promise](#production-reduction). An outer retirement must
+emit the outgoing row incarnation even when its caller-result receiver readmits
+the same key with a changed payload and rank. Delta order remains unspecified:
+the new receiver chooses the first positive append and permits an earlier
+outgoing append. This adds coverage for the existing contract and a private
+representation refactor; no production defect or production RED is expected
+or claimed.
+
+Eight additive constructions cross two/three-row penultimate retirement,
+raw/grouped operators and separate/shared result sinks. Exact retirement frees
+support before changed-row readmission; the existing independent command model
+and signed comparison judge native return, size, outer return, reopening,
+drain and next use. Each state reaches **five constructed histories in each
+fixed-seed 409033 and random campaign**: eight states, sixteen measured entries.
+All old histories, construction order, laws, model/check and 100-run budgets
+remain. All **6,312** prior registration identities and multiplicities remain,
+with **32** additive registrations; no new oracle owner is introduced.
+
+The measured source versions are SHA-256:
+
+| Source | Actual root | Private representation refactor |
+| --- | --- | --- |
+| `src/operators/topKState.ts` | `a2fcee5f7bd6529a79b18609489cc4c6e46dff417c72b6ba594b6345c03a6e9d` | `6410c9160e20c902079b58c7a202e225136d29cddeae9c99c1c304c557512a14` |
+| `src/operators/topKWithFractionalIndex.ts` | `28e263eeb6f41c78c2865b5ede1a347906c71d29ae9b2472d7e5e163efb477cc` | `a283b103a997905a7c084eaf689545370dd648b475a2bc8f9e081abd03e63449` |
+
+Both runs use owner SHA-256
+`2a335ff597381405fc3bffcd06e97c6de2738fc1e97cef8898acff71d79575a3`
+and [companion](../../../packages/db-ivm/tests/operators/topk-run-result-oracle.ts)
+SHA-256 `fe4f7623f3b518d6e6d79e45e57ec00c6c873962efe19d2f65b1b18176822b3b`.
+The unchanged actual root and exact private refactor each pass **6,344/6,344**
+package tests, with identical registration counts and no failed or skipped
+tests. Transform receipts bind all 32 executed IVM source modules with one fork
+worker and the filesystem module cache disabled. Strict two-file lint, oracle
+lint, IVM types and DB test types also pass. Production, staging and installed
+framework/pins remain unchanged by this strengthening.
+
+- Swapping only the two emission calls while retaining both captured rows is a
+  **valid outgoing-first alternative**. It passes all **1,425** hook-property
+  checks and all sixteen new reach entries; it is not a mutant kill.
+- The exact sixteen constructed fixed/random law units first pass on the
+  correct private helper. Reading a reoccupied slot for the outgoing row then
+  fails all sixteen under `unit live weight at caller result outer return`,
+  checkpoint `caller result outer return`, with nested `OracleViolation`
+  causes. Calibration and determinism registrations are not selected.
+- Returning the last index for a penultimate match fails all sixteen under
+  `all public checkpoints observed`, checkpoint `hook receiving` (two versus
+  eight). Shrinking removes the result receiver. This is an earlier-path
+  checkpoint/completion rejection, **not a composite receiving-cut kill**;
+  the retained verdict does not identify the underlying exception further.
+
+Portable replay commands from `packages/db-ivm` are below. The recorded runs
+add source-alias and transformed-source hash guards around `vite.config.ts`;
+apply the stated private source variant before replaying its control.
+
+```sh
+TANSTACK_DB_ORACLE_SEED=409033 node ../../node_modules/vitest/vitest.mjs run \
+  --config vite.config.ts --coverage.enabled=false --typecheck.enabled=false \
+  --maxWorkers=1 --pool=forks --fsModuleCache=false
+
+TANSTACK_DB_ORACLE_SEED=409033 node ../../node_modules/vitest/vitest.mjs run \
+  tests/operators/topk-support-window-oracle.test.ts \
+  --config vite.config.ts --coverage.enabled=false --typecheck.enabled=false \
+  --maxWorkers=1 --pool=forks --fsModuleCache=false \
+  --testNamePattern '(?:fixed seed 409033|random seed): caller result (?:raw|grouped) [23]-row penultimate retirement readmits a changed row from incoming callback (?:separate|shared)$'
+```
+
+The original all-skipped selector attempt is retained as setup failure and
+excluded from kill evidence: Vitest's internal suite separator is ` > `,
+while JSON `fullName` uses a space. Corrected runs require the exact sixteen
+executed identities. The first JSON reports also omit nested causes; two brief
+diagnostic control runs retain raw causes and the framework's existing verdict
+observer. Both have zero unhandled runner errors. These bounded scalar-row,
+single-reentry witnesses supply no full mutation/gap, provider/framework,
+performance, compressed-size or whole-PR closure claim. This documentation-only
+append runs no new gate; final changed-file lint remains separate.
+
+
+### Ready-error receiving coverage after independent review (2026-12-07)
+
+The existing Collection sync publication owner now generates first-ready callbacks that queue sync work and throw an exact value, including `undefined`, before a later subscriber throws. The independent authored-error model, explicit caught flag and required observed ready-error path retain five constructed histories per fixed/random campaign. This is coverage integration only; the structural drain production candidate remains unselected.
+
+The original 249 test identities, laws, histories, budgets and seeds remain. Their shared callback comparison previously overconstrained distinct-key positions. `ChangeListener` and the pre-existing [DEC-01](change-event-batch-order.md) permit those positions to vary, while preserving callback boundaries, per-key traces and multiplicity. The repaired fresh-key comparison honors that allowed set, matches receipt records by key/multiplicity, and treats public key iterators as bags. Five ordinary controls through the same test-free judgment fail the old predicates and pass the repaired predicates. Eight bound negative controls reject omitted/duplicated source and receipt keys, split/merged callbacks, wrong receipt outcomes and incomplete reaction snapshots. No new oracle owner or product ordering law is introduced.
+
+Fresh actual-root validation passes 273 tests in the oracle owner, five ordinary same-check admissibility controls, the existing lifecycle undefined-failure/empty-ready receiver, two manifest checks, and an actual guarded replay of the new ID. DB types and strict affected-file lint pass. The source-bound integration receipt also records the required end-of-turn `pnpm lint:changed` outcome. The 273 owner tests comprise the retained 249 and 24 ready-error tests; controls and the lifecycle receiver are separate. The manifest maps the new ID and the two already-registered TopK small-flush IDs to their actual owners. Production, framework/pins, existing TopK witnesses and staging are preserved; these paragraphs append to the existing evidence.
+
+Receipt snapshots are explicitly fulfillment-reaction observations. They do not prove the earlier same-stack resolution point. Raw empty callbacks are retained, but this property does not judge readiness-notification delivery; the existing `collection-lifecycle.test.ts` witness separately checks later ready effects and an empty dependent callback after throw undefined, without specifying a redundant-empty count for the nonempty truncate.
+
+A separate bounded public-API probe used the existing invalid-comparator index-crash path: A's subscriber queued B and obtained its public Promise; B's row installed, then index application threw before B's event. Status was `crashed`, rows 1/2 were readable and only insert 1 published. B's receipt stayed pending through 32 microtask checkpoints and cleanup plus eight more. This is an observation, not a permanent-pending proof, bug verdict or settlement-closure claim. The open question remains: must an accepted receipt settle after this index-application crash, including after cleanup, and with what outcome, or is pending permitted for the comparator-contract breach? No production or rejection policy was changed.
+
+### Counts prefix across source replacement (v1, 2026-12-07)
+
+The existing [support-window owner](../../../packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts),
+property `ivm.topk-support-window`, now observes the raw size getter's outer
+return when its first constant-true predicate call changes source support.
+The authority is the public `SetSizeCallback` contract: it counts leading
+values in a window prefix. Its exact JSDoc from `eac952d18` is restored above
+the exported type. With unchanged finite offset/limit, every such count is an
+integer in `[0, limit]`; valid source effects cannot make one window contain
+more rows. This does not choose entry/exit freshness, predicate visit order or
+callback count. No Map-iteration behavior supplies product authority.
+
+Twenty-four additive constructed cells cross widths 1/2/3 with same-key or
+different-key retirement/readmission, a retained peer, continuous support,
+replacement before counting, and retirement leaving empty. Weights, ranks,
+payloads and offsets remain generated. The outer return/error is recorded;
+the existing signed relation also judges nested-drain and later rows, size,
+surviving indices, full reveal, drain and reuse. The old nonmutating exact-prefix
+block is byte-identical. Old histories and 100-run budgets remain; all 4,526
+prior owner registrations remain, with 102 additions. The oracle owner is
+`fc7f4761ae101e78985b479b032e5a7244b544a95fd014069bf236d972e87df2`
+through both accepted RED and GREEN.
+
+- **RED before production edits:** unchanged helper `a2fcee5f` and operator
+  `28e263ee` report 359 passing and 28 failing selected raw-owner checks.
+  Twenty failures are nested `OracleViolation` product rejections at
+  `counts prefix outer return`: eight under `leading prefix within fixed capacity`
+  and twelve under `counts prefix call completed`. Width-1 retirement/readmission
+  returns 2; wider full retirement, including leaving empty, records
+  `TypeError: Cannot read properties of undefined (reading '1')`.
+  The other eight failures are blocked clean reach calibrations, not kills.
+  Passing constructed units each reach five bases; failing units reach their
+  state before the first-base rejection, without a five-base claim.
+- **Repair and GREEN:** the raw getter resolves its default group once; grouped
+  getters retain their sum and ignore predicates. `TopKState.size` keeps captured
+  start/end and checks current row length before each dereference. It neither
+  caps a result nor snapshots rows. The same selected owner passes **387/387**;
+  the full latest IVM package passes **6,446/6,446**, with no failed or skipped
+  tests and all **6,344** prior registration identities/multiplicities retained.
+  All 24 states reach five constructed histories in each fixed-seed 409033 and
+  fresh campaign: 48 reach entries. No observation or expectation was relaxed.
+- **Independent original-behavior mutants:** private snapshots each execute the
+  same 48 constructed fixed/random law units, excluding calibrations and
+  determinism checks. Restoring only the old group-map getter produces twelve
+  intended capacity-law failures and 36 passing neighbors. Restoring only the
+  old loop bound produces twelve intended completion-law failures and 36 passing
+  neighbors. Every rejection is a named `OracleViolation` at outer return;
+  product TypeErrors are observations, not uncaught runtime kills. Both private
+  sources are restored afterward; actual-root production stays fixed.
+
+Final production SHA-256 values are:
+
+| Source | SHA-256 |
+| --- | --- |
+| `packages/db-ivm/src/operators/topKState.ts` | `76513929897c7bf40acd447416778ae1a61c79d3f828f8e93ef6e91c7b906ab3` |
+| `packages/db-ivm/src/operators/topKWithFractionalIndex.ts` | `f4b7e0613321cbc5a6f6384a902fbd7cd5773d7bf5434ffcf8c942285684a46d` |
+
+The recorded runs bind transformed source hashes, use one fork worker and
+disable the filesystem module cache. Latest DB/IVM fixtures are inventoried
+from the actual checkout. Strict source/owner lint, oracle lint and both IVM
+and DB test types pass. The bound-violation and product-exception checker
+calibrations pass. The first instrument attempts retain static failures and
+six stack-sensitive determinism diagnostics separately; accepted RED and GREEN
+use stable error name/message observations, with raw original stacks retained
+only as diagnostics. Final runs and mutants have zero unhandled runner errors.
+
+Portable raw-owner replay from `packages/db-ivm`:
+
+```sh
+node ../../node_modules/vitest/vitest.mjs run \
+  tests/operators/topk-support-window-oracle.test.ts \
+  --config vite.config.ts --coverage.enabled=false --typecheck.enabled=false \
+  --maxWorkers=1 --pool=forks --fsModuleCache=false \
+  --testNamePattern '^Signed support and window oracle: array(?: | > )ivm\.topk-support-window(?: | > )'
+```
+
+The full-package command omits the file and name selection. The recorded runs
+add source aliases and hash guards around that package configuration. Existing
+review and coverage records retain this evidence; changed-file lint follows
+their append. Other production, staging and framework/pins are preserved.
+These are bounded raw-prefix and settled-output results, not a full changed-
+function mutation report or provider/framework proof. Shipped-byte cost and
+runtime performance are unmeasured; no build, size run or benchmark is credited.

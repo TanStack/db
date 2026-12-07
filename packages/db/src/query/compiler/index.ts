@@ -22,6 +22,7 @@ import {
 } from '../../errors.js'
 import { VIRTUAL_PROP_NAMES } from '../../virtual-props.js'
 import { BaseQueryBuilder } from '../builder/index.js'
+import { normalizeQueryWindows } from '../builder/clone-query.js'
 import { isRefProxy } from '../builder/ref-proxy-identity.js'
 import { getWrapperExpressionName } from '../builder/wrapper-identity.js'
 import {
@@ -281,9 +282,12 @@ function compileQueryInternal(
     )
   // Publication changes metadata. A separately compiled authored root also
   // owns its movable top-K; reusing it as a source would couple the windows.
+  const authoredQuery = rawQuery
   const cacheSlot = isCollectionRoot ? 1 : scopeValidated ? 2 : 0
   const cachedResult =
-    parentKeyStream === undefined ? cache.get(rawQuery)?.[cacheSlot] : undefined
+    parentKeyStream === undefined
+      ? cache.get(authoredQuery)?.[cacheSlot]
+      : undefined
   if (cachedResult) {
     return cachedResult
   }
@@ -292,7 +296,10 @@ function compileQueryInternal(
   // Validate the raw query BEFORE optimization to check user's original structure.
   // This must happen before optimization because the optimizer may create internal
   // subqueries (e.g., for predicate pushdown) that reuse aliases, which is fine.
-  if (!scopeValidated) validateQueryStructure(rawQuery)
+  if (!scopeValidated) {
+    rawQuery = normalizeQueryWindows(rawQuery)
+    validateQueryStructure(rawQuery)
+  }
   const rawSources = collectCollectionSources(rawQuery)
 
   // Optimize the query before compilation
@@ -306,8 +313,8 @@ function compileQueryInternal(
   let query = optimizedQuery
 
   // Create mapping from optimized query to original for caching
-  queryMapping.set(query, rawQuery)
-  mapNestedQueries(query, rawQuery, queryMapping)
+  queryMapping.set(query, authoredQuery)
+  mapNestedQueries(query, authoredQuery, queryMapping)
 
   // Create a copy of the inputs map to avoid modifying the original
   const allInputs = Object.assign(createSourceRecord<KeyedStream>(), inputs)
@@ -812,7 +819,9 @@ function compileQueryInternal(
     : query.limit
   if (
     !hasOrderBy &&
-    (query.limit !== undefined || query.offset !== undefined)
+    (query.singleResult
+      ? (query.offset ?? 0) !== 0
+      : query.limit !== undefined || query.offset !== undefined)
   ) {
     throw new LimitOffsetRequireOrderByError()
   }
@@ -877,7 +886,7 @@ function compileQueryInternal(
   if (parentKeyStream === undefined) {
     getOrCreate(
       cache,
-      rawQuery,
+      authoredQuery,
       (): [CompilationResult?, CompilationResult?, CompilationResult?] => [],
     )[cacheSlot] = compilationResult
   }

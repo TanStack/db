@@ -25,7 +25,7 @@
  *
  * **Consolidated multiplicity tracking** (built into Index):
  * - Each Index maintains sum of multiplicities per key internally
- * - Provides O(1) presence checks through `index.getConsolidatedMultiplicity(key)`
+ * - Provides O(1) presence checks: `index.hasPresence(key)` and `index.getConsolidatedMultiplicity(key)`
  * - Avoids scanning entire index buckets just to check if key has any rows
  *
  * ## Join Types
@@ -48,14 +48,11 @@
  * - **Bag semantics**: Proper multiplicity handling including negatives
  */
 
-import { BinaryOperator } from '../graph.js'
-import { binaryOperator } from '../unary-operator.js'
+import { BinaryOperator, DifferenceStreamWriter } from '../graph.js'
+import { StreamBuilder } from '../d2.js'
 import { MultiSet } from '../multiset.js'
 import { Index } from '../indexes.js'
-import type {
-  DifferenceStreamReader,
-  DifferenceStreamWriter,
-} from '../graph.js'
+import type { DifferenceStreamReader } from '../graph.js'
 import type { IStreamBuilder, KeyValue, PipedOperator } from '../types.js'
 
 /**
@@ -93,7 +90,7 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
     )
 
     // Early-out if nothing changed
-    if (deltaA.size + deltaB.size === 0) return
+    if (deltaA.size === 0 && deltaB.size === 0) return
 
     const results = new MultiSet<any>()
 
@@ -112,25 +109,25 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
       this.#mode === `full` ||
       this.#mode === `anti`
     ) {
-      this.emitOuterResults(
+      emitOuterResults(
         deltaA,
-        deltaB,
         this.#indexA,
+        deltaB,
         this.#indexB,
         results,
-        (value) => [value, null],
+        true,
       )
     }
 
     // Emit right outer results
     if (this.#mode === `right` || this.#mode === `full`) {
-      this.emitOuterResults(
+      emitOuterResults(
         deltaB,
-        deltaA,
         this.#indexB,
+        deltaA,
         this.#indexA,
         results,
-        (value) => [null, value],
+        false,
       )
     }
 
@@ -146,36 +143,54 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
       this.output.sendData(results)
     }
   }
+}
 
-  private emitOuterResults<V, Other>(
-    delta: Index<K, V>,
-    otherDelta: Index<K, Other>,
-    installed: Index<K, V>,
-    otherInstalled: Index<K, Other>,
-    results: MultiSet<[K, [V1 | null, V2 | null]]>,
-    extend: (value: V) => [V1 | null, V2 | null],
-  ): void {
-    // A changed row is unmatched when the opposite side's final mass is zero.
-    for (const key of delta.keys()) {
-      const finalMass =
-        otherInstalled.getConsolidatedMultiplicity(key) +
-        otherDelta.getConsolidatedMultiplicity(key)
-      if (finalMass === 0) {
-        for (const [value, weight] of delta.get(key)) {
-          results.add([key, extend(value)], weight)
-        }
+/**
+ * Emit the null-extended rows of one side of an outer join. `delta` and
+ * `index` hold that side's rows, and `otherDelta` and `otherIndex` hold the
+ * rows that would match them. With `left`, the side is the left input, so its
+ * row comes first in the result pair.
+ */
+function emitOuterResults<K, V>(
+  delta: Index<K, V>,
+  index: Index<K, V>,
+  otherDelta: Index<K, unknown>,
+  otherIndex: Index<K, unknown>,
+  results: MultiSet<any>,
+  left: boolean,
+): void {
+  const add = (key: K, value: V, multiplicity: number) =>
+    results.add([key, left ? [value, null] : [null, value]], multiplicity)
+
+  // Emit unmatched rows from this side's delta
+  for (const key of delta.keys()) {
+    const finalMultiplicity =
+      otherIndex.getConsolidatedMultiplicity(key) +
+      otherDelta.getConsolidatedMultiplicity(key)
+
+    if (finalMultiplicity === 0) {
+      for (const [value, multiplicity] of delta.get(key)) {
+        add(key, value, multiplicity)
       }
     }
+  }
 
-    // A peer presence transition changes the null extension of installed rows.
-    // Both indexes still reflect the state before appending this turn's deltas.
-    for (const key of otherDelta.getPresenceKeys()) {
-      const before = otherInstalled.getConsolidatedMultiplicity(key)
-      const after = before + otherDelta.getConsolidatedMultiplicity(key)
-      if ((before === 0) === (after === 0)) continue
-      for (const [value, weight] of installed.get(key)) {
-        results.add([key, extend(value)], before === 0 ? -weight : weight)
-      }
+  // Handle presence transitions from the other side's changes
+  for (const key of otherDelta.getPresenceKeys()) {
+    const before = otherIndex.getConsolidatedMultiplicity(key)
+    const after = before + otherDelta.getConsolidatedMultiplicity(key)
+
+    // Skip transition handling if presence doesn't flip (both zero or both non-zero)
+    // Note: Index updates happen later regardless - we're only skipping null-extension emissions here
+    if ((before === 0) === (after === 0)) continue
+
+    // Determine the type of transition:
+    // - 0 → non-zero: The other side becomes non-empty, this side's rows transition from unmatched to matched
+    //   → RETRACT previously emitted null-extended rows (emit with negative multiplicity)
+    // - non-zero → 0: The other side becomes empty, this side's rows transition from matched to unmatched
+    //   → EMIT new null-extended rows (emit with positive multiplicity)
+    for (const [value, multiplicity] of index.get(key)) {
+      add(key, value, before === 0 ? -multiplicity : multiplicity)
     }
   }
 }
@@ -192,15 +207,25 @@ export function join<
   T,
 >(
   other: IStreamBuilder<KeyValue<K, V2>>,
-  type?: JoinType,
+  type: JoinType = `inner`,
 ): PipedOperator<T, KeyValue<K, [V1 | null, V2 | null]>> {
-  return binaryOperator<
-    KeyValue<K, V1>,
-    KeyValue<K, V2>,
-    KeyValue<K, [V1 | null, V2 | null]>,
-    [JoinType | undefined]
-  >(JoinOperator<K, V1, V2>, other, `join`, type) as PipedOperator<
-    T,
-    KeyValue<K, [V1 | null, V2 | null]>
-  >
+  return (
+    stream: IStreamBuilder<T>,
+  ): IStreamBuilder<KeyValue<K, [V1 | null, V2 | null]>> => {
+    if (stream.graph !== other.graph) {
+      throw new Error(`Cannot join streams from different graphs`)
+    }
+    const output = new StreamBuilder<KeyValue<K, [V1 | null, V2 | null]>>(
+      stream.graph,
+      new DifferenceStreamWriter<KeyValue<K, [V1 | null, V2 | null]>>(),
+    )
+    const operator = new JoinOperator<K, V1, V2>(
+      stream.connectReader() as DifferenceStreamReader<KeyValue<K, V1>>,
+      other.connectReader(),
+      output.writer,
+      type,
+    )
+    stream.graph.addOperator(operator)
+    return output
+  }
 }

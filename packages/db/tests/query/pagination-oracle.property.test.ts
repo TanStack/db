@@ -1,13 +1,14 @@
 import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
-import { BTreeIndex } from '../../src/index.js'
+import { BTreeIndex, SetWindowReentrancyError } from '../../src/index.js'
 import { createCollection } from '../../src/collection/index.js'
 import { createDeferred } from '../../src/deferred.js'
 import { createLiveQueryCollection } from '../../src/query/live-query-collection.js'
 import { eq } from '../../src/query/builder/functions.js'
 import { PropRef } from '../../src/query/ir.js'
 import { makeComparator } from '../../src/utils/comparison.js'
-import { oracleProperty } from '../oracle-config.js'
+import { differs, oracleProperty, pass } from '../oracle-config.js'
+import { rethrowOracleFailure } from '../oracle-assertion-adapter.js'
 import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
 import { TraceAssertionError } from '../trace-runner.js'
 import { flushPromises, mockSyncCollectionOptions } from '../utils.js'
@@ -2682,7 +2683,30 @@ function pendingMutationFaultDriver(
     })
 }
 
-registerLimitAdmissionOracle()
+registerLimitAdmissionOracle({
+  owns: [
+    `src/query/builder/index.ts#BaseQueryBuilder.limit`,
+    `src/query/builder/index.ts#BaseQueryBuilder.offset`,
+    `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow`,
+    `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.getWindow`,
+    `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.constructor`,
+    `src/query/compiler/order-by.ts#processOrderBy`,
+    `src/query/compiler/index.ts#validateQueryStructure`,
+    `src/query/builder/clone-query.ts#normalizeQueryWindows`,
+    `src/query/live/ordered-source-loader.ts#OrderedSourceLoader.requestAndObserve`,
+    `src/live-query-window-controller.ts#WindowCoordinator.restoreInitialWindow`,
+    `src/live-query-window-controller.ts#WindowCoordinator.request`,
+    `src/live-query-window-controller.ts#WindowCoordinator.getLeaseResult`,
+    `src/live-query-window-controller.ts#WindowCoordinator.release`,
+    `src/live-query-window-controller.ts#LiveQueryWindowControllerImpl.ensureLeaseActive`,
+    `src/live-query-window-controller.ts#LiveQueryWindowControllerImpl.activateLease`,
+    `src/live-query-window-controller.ts#LiveQueryWindowControllerImpl.constructor`,
+    `src/live-query-window-controller.ts#LiveQueryWindowControllerImpl.deactivateLease`,
+    `src/live-query-window-controller.ts#WindowCoordinator.applyDesiredWindow`,
+    `src/live-query-window-controller.ts#liveQueryWindowMatches`,
+  ],
+})
+
 
 describe(`pagination recomputation oracle`, () => {
   // Named regressions and boundary cells of the ordered-window law. Each
@@ -5714,4 +5738,419 @@ describe(`pagination recomputation oracle`, () => {
       }),
     check: (_history, _observations, verdict) => verdict,
   })
+})
+
+// A request can run outside a graph publication while its adapter remains on
+// the stack. Reentry must refuse at that call boundary, including a synchronous
+// continuation after an earlier asynchronous request. The independent row model
+// still sorts the authored source; request/graph flags never predict its answer.
+// Refusal uses the exported error class from this DB runtime; an Error.name
+// string alone cannot establish that class identity.
+type ProviderReentryHistory = {
+  ranks: Array<number>
+  direction: `asc` | `desc`
+  offset: number
+  limit: number
+  phase: `initial` | `continuation`
+}
+const providerReentryArbitrary: fc.Arbitrary<ProviderReentryHistory> =
+  fc.record({
+    ranks: fc.array(fc.integer({ min: -10, max: 10 }), {
+      minLength: 6,
+      maxLength: 12,
+    }),
+    direction: fc.constantFrom(`asc` as const, `desc` as const),
+    offset: fc.integer({ min: 0, max: 2 }),
+    limit: fc.integer({ min: 1, max: 3 }),
+    phase: fc.constantFrom(`initial` as const, `continuation` as const),
+  })
+const providerReentryStates = {
+  initial: `an initial synchronous provider call receives a nested window move`,
+  continuation: `a synchronous continuation receives a nested move after an asynchronous request`,
+  later: `an ordinary later window move completes after request reentry was refused`,
+} as const
+const providerReentryConstructionStates = new WeakMap<
+  ProviderReentryHistory,
+  ReadonlyArray<string>
+>()
+function constructProviderReentry(
+  base: ProviderReentryHistory,
+  phase: ProviderReentryHistory[`phase`],
+): ProviderReentryHistory {
+  const history = { ...base, ranks: [...base.ranks], phase }
+  providerReentryConstructionStates.set(history, [
+    providerReentryStates[phase],
+    providerReentryStates.later,
+  ])
+  return history
+}
+
+oracleProperty({
+  id: `pagination.provider-window-reentrancy`,
+  law: {
+    statement: `A window move made inside its own synchronous ordered provider request throws the exported SetWindowReentrancyError before changing public rows, settled bounds, status, publications or demand; outside that request an ordinary move still publishes the independently ordered window.`,
+    authority: `query/live/ARCHITECTURE.md, Ordered requests, continuation, and recovery: a public setWindow call inside its synchronous operation throws SetWindowReentrancyError before mutating top-K; Atomic window publication defines the completed result.`,
+    limits: `Bounded finite numeric rows on the actual core indexed on-demand adapter path, at initial and post-asynchronous-continuation request callbacks. This does not claim provider backend timing, framework render timing, private flag values, request batching or recovery after a contradictory collaborator fault.`,
+  },
+  owns: [
+    `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow`,
+    `src/query/live/ordered-source-loader.ts#OrderedSourceLoader.requestAndObserve`,
+  ],
+  histories: {
+    arbitrary: providerReentryArbitrary,
+    runs: 25,
+    fixedSeeds: [409033],
+    states: Object.values(providerReentryStates),
+    constructed: [
+      {
+        name: `initial provider reentry`,
+        enters: [providerReentryStates.initial, providerReentryStates.later],
+        build: (base): ProviderReentryHistory =>
+          constructProviderReentry(base, `initial`),
+      },
+      {
+        name: `provider continuation reentry`,
+        enters: [
+          providerReentryStates.continuation,
+          providerReentryStates.later,
+        ],
+        build: (base): ProviderReentryHistory =>
+          constructProviderReentry(base, `continuation`),
+      },
+    ],
+  },
+  model: (history) => {
+    const rows = history.ranks.map((rank, index) => ({ id: index + 1, rank }))
+    const initial = { offset: history.offset, limit: history.limit }
+    const later = { offset: history.offset + 1, limit: history.limit }
+    return {
+      refusal: {
+        refused: true,
+        error: `SetWindowReentrancyError`,
+        isReentrancyError: true,
+        requestsAdded: 0,
+        publicationsAdded: 0,
+      },
+      initial: {
+        rows: referenceWindowRows(rows, history.direction, initial),
+        window: initial,
+        status: `ready`,
+      },
+      later: {
+        rows: referenceWindowRows(rows, history.direction, later),
+        window: later,
+        status: `ready`,
+      },
+    }
+  },
+  driver: async (history, observe) => {
+    const rows = history.ranks.map((rank, index) => ({ id: index + 1, rank }))
+    // Buffer callback-cut data until the provider returns. Framework recorder
+    // failures then escape outside production's request/error normalization.
+    const requestRecords: Array<{ checkpoint: string; value: unknown }> = []
+    const recordRequest = (checkpoint: string, value: unknown) => {
+      requestRecords.push({ checkpoint, value })
+    }
+    const firstRequested = createDeferred<void>()
+    const firstResponse = createDeferred<void>()
+    let requests = 0
+    let publications = 0
+    let attempted = false
+    let firstAsynchronousResponseReleased = false
+    let attemptNestedMove = () => {}
+    const source = createCollection<PageRow, number>({
+      id: `provider-window-reentry-source`,
+      getKey: (row) => row.id,
+      syncMode: `on-demand`,
+      autoIndex: `off`,
+      startSync: true,
+      sync: {
+        sync(ops) {
+          // Complete installed rows are a legal source premise. The actual
+          // ordered adapter requests still execute; no fake loader is called.
+          ops.begin()
+          for (const row of rows) ops.write({ type: `insert`, value: row })
+          ops.commit()
+          ops.markReady()
+          return {
+            loadSubset() {
+              requests++
+              firstRequested.resolve()
+              if (
+                !attempted &&
+                requests === (history.phase === `initial` ? 1 : 2)
+              ) {
+                attempted = true
+                attemptNestedMove()
+              }
+              return history.phase === `continuation` && requests === 1
+                ? firstResponse.promise
+                : true
+            },
+          }
+        },
+      },
+    })
+    const nestedReceipts: Array<Promise<unknown>> = []
+    let live: { cleanup: () => unknown } | undefined
+    let subscription: { unsubscribe: () => void } | undefined
+    await withHistoryCleanup(
+      async () => {
+        source.createIndex((row) => row.rank, { indexType: BTreeIndex })
+        const query = createLiveQueryCollection({
+          query: (q) =>
+            q
+              .from({ row: source })
+              .orderBy(({ row }) => row.rank, history.direction)
+              .offset(history.offset)
+              .limit(history.limit),
+        })
+        live = query
+        const snapshot = () => ({
+          rows: [...query.values()].map(({ id, rank }) => ({ id, rank })),
+          window: query.utils.getWindow(),
+          status: query.status,
+        })
+        attemptNestedMove = () => {
+          const before = snapshot()
+          const priorRequests = requests
+          const priorPublications = publications
+          let refused = false
+          let error: unknown
+          try {
+            const receipt = query.utils.setWindow({
+              offset: history.offset + 1,
+              limit: history.limit,
+            })
+            if (receipt !== true) {
+              const observedReceipt = receipt.catch(rethrowOracleFailure)
+              void observedReceipt.catch(() => {})
+              nestedReceipts.push(observedReceipt)
+            }
+          } catch (caught) {
+            rethrowOracleFailure(caught)
+            refused = true
+            error = caught
+          }
+          // Recording and snapshot reads happen outside the caught action.
+          const after = snapshot()
+          recordRequest(`provider reentry`, {
+            before,
+            after,
+            refused,
+            error: error instanceof Error ? error.name : typeof error,
+            isReentrancyError: error instanceof SetWindowReentrancyError,
+            requestsAdded: requests - priorRequests,
+            publicationsAdded: publications - priorPublications,
+          })
+          if (history.phase === `initial` || firstAsynchronousResponseReleased)
+            recordRequest(`reach`, providerReentryStates[history.phase])
+        }
+        subscription = query.subscribeChanges(() => {
+          publications++
+        })
+        const initial = query.preload()
+        if (history.phase === `continuation`) {
+          await firstRequested.promise
+          firstAsynchronousResponseReleased = true
+          firstResponse.resolve()
+        }
+        await initial
+        await flushPromises()
+        await Promise.all(nestedReceipts)
+        for (const record of requestRecords)
+          observe(record.checkpoint, record.value)
+        observe(`initial ready window`, snapshot())
+        const later: unknown = query.utils.setWindow({
+          offset: history.offset + 1,
+          limit: history.limit,
+        })
+        observe(`later move receipt`, {
+          valid:
+            later === true ||
+            (later !== null &&
+              typeof later === `object` &&
+              typeof (later as { then?: unknown }).then === `function`),
+        })
+        if (later !== true) await later
+        observe(`later ready window`, snapshot())
+        observe(`reach`, providerReentryStates.later)
+      },
+      () => [
+        () => firstResponse.resolve(),
+        () => subscription?.unsubscribe(),
+        () => live?.cleanup(),
+        () => source.cleanup(),
+      ],
+    )
+  },
+  check: (history, observations, expected) => {
+    const observed = (checkpoint: string) =>
+      observations.filter((entry) => entry.checkpoint === checkpoint)
+    const reentries = observed(`provider reentry`)
+    const reach = new Set(observed(`reach`).map((entry) => entry.value))
+    for (const state of providerReentryConstructionStates.get(history) ?? []) {
+      const missing = differs(
+        `provider reentry reach`,
+        `ordered provider window reentrancy`,
+        reach.has(state),
+        true,
+      )
+      if (missing) return missing
+    }
+    const count = differs(
+      `provider callback`,
+      `ordered provider window reentrancy`,
+      reentries.length,
+      1,
+    )
+    if (count) return count
+    const actual = reentries[0]!.value as {
+      before: unknown
+      after: unknown
+      refused: boolean
+      error: string
+      isReentrancyError: boolean
+      requestsAdded: number
+      publicationsAdded: number
+    }
+    return (
+      differs(
+        `synchronous provider refusal`,
+        `ordered provider window reentrancy`,
+        {
+          refused: actual.refused,
+          error: actual.error,
+          isReentrancyError: actual.isReentrancyError,
+          requestsAdded: actual.requestsAdded,
+          publicationsAdded: actual.publicationsAdded,
+        },
+        expected.refusal,
+      ) ??
+      differs(
+        `refused public view`,
+        `ordered provider window reentrancy`,
+        actual.after,
+        actual.before,
+      ) ??
+      differs(
+        `initial ready window`,
+        `ordered provider window reentrancy`,
+        observed(`initial ready window`).map((entry) => entry.value),
+        [expected.initial],
+      ) ??
+      differs(
+        `later move receipt`,
+        `ordered provider window reentrancy`,
+        observed(`later move receipt`).map((entry) => entry.value),
+        [{ valid: true }],
+      ) ??
+      differs(
+        `later ready window`,
+        `ordered provider window reentrancy`,
+        observed(`later ready window`).map((entry) => entry.value),
+        [expected.later],
+      ) ??
+      pass
+    )
+  },
+  calibrations: [
+    {
+      name: `accepted nested receipt cannot pass as refusal`,
+      history: { constructed: `initial provider reentry` },
+      law: `ordered provider window reentrancy`,
+      corrupt: (observations) =>
+        observations.map((entry) =>
+          entry.checkpoint === `provider reentry`
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), refused: false },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `a same-name generic Error is not the exported refusal class`,
+      history: { constructed: `initial provider reentry` },
+      law: `ordered provider window reentrancy`,
+      corrupt: (observations) =>
+        observations.map((entry) =>
+          entry.checkpoint === `provider reentry`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  error: `SetWindowReentrancyError`,
+                  isReentrancyError: false,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `refusal cannot mutate the callback-visible window`,
+      history: { constructed: `provider continuation reentry` },
+      law: `ordered provider window reentrancy`,
+      corrupt: (observations) =>
+        observations.map((entry) => {
+          if (entry.checkpoint !== `provider reentry`) return entry
+          const value = entry.value as { after: { window: { offset: number } } }
+          return {
+            ...entry,
+            value: {
+              ...(entry.value as object),
+              after: {
+                ...value.after,
+                window: {
+                  ...value.after.window,
+                  offset: value.after.window.offset + 1,
+                },
+              },
+            },
+          }
+        }),
+    },
+    ...([`initial ready window`, `later ready window`] as const).map(
+      (checkpoint) => ({
+        name: `${checkpoint} retains every selected row`,
+        history: { constructed: `initial provider reentry` },
+        law: `ordered provider window reentrancy`,
+        corrupt: (observations: ReadonlyArray<Observation>) =>
+          observations.map((entry) =>
+            entry.checkpoint === checkpoint
+              ? { ...entry, value: { ...(entry.value as object), rows: [] } }
+              : entry,
+          ),
+      }),
+    ),
+    {
+      name: `a later move must return its completion receipt`,
+      history: { constructed: `initial provider reentry` },
+      law: `ordered provider window reentrancy`,
+      corrupt: (observations) =>
+        observations.map((entry) =>
+          entry.checkpoint === `later move receipt`
+            ? { ...entry, value: { valid: false } }
+            : entry,
+        ),
+    },
+    ...([`initial`, `continuation`] as const).flatMap((phase) =>
+      ([phase, `later`] as const).map((state) => ({
+        name: `${phase} construction cannot lose ${state} reach`,
+        history: {
+          constructed:
+            phase === `initial`
+              ? `initial provider reentry`
+              : `provider continuation reentry`,
+        },
+        law: `ordered provider window reentrancy`,
+        corrupt: (observations: ReadonlyArray<Observation>) =>
+          observations.filter(
+            (entry) =>
+              entry.checkpoint !== `reach` ||
+              entry.value !== providerReentryStates[state],
+          ),
+      })),
+    ),
+  ],
 })

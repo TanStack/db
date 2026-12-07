@@ -2341,7 +2341,7 @@ generic visitor behavior outside the named collectors.
 | Frameworks                                   | [React conformance](https://github.com/TanStack/db/blob/main/packages/react-db/tests/conformance.test.tsx), [React pagination](https://github.com/TanStack/db/blob/main/packages/react-db/tests/infinite-query-conformance.test.tsx), [shared framework contracts](https://github.com/TanStack/db/tree/main/packages/db/tests/conformance), [Vue synchronous publication](https://github.com/TanStack/db/blob/main/packages/vue-db/tests/useLiveQuery-publication-oracle.test.ts), [Preact conformance](https://github.com/TanStack/db/blob/main/packages/preact-db/tests/conformance.test.ts), [Preact binding witnesses](https://github.com/TanStack/db/blob/main/packages/preact-db/tests/useLiveQuery.test.ts)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Exact exposed rows/pages and each framework's own lifecycle cuts. Vue's synchronous watcher checks insert, update, and nonterminal delete through supplied Collection and identity query inputs; it does not cover an empty final result, multiple changes in one transaction, or query recompilation. A React witness does not prove Preact/Vue/Solid/Angular/Svelte scheduling. Preserve their receiving registrations. The Preact driver observes each result at commit through a layout-effect probe under an error boundary, because Preact runs passive effects after paint and `act` drains only those it scheduled; it has no Suspense, server-snapshot, or DbClient witness. Its binding witnesses check that a write between render and subscription publishes and that an equal `queryKey` or structurally equal query keeps its live-query Collection. Subscribing in a passive effect instead of a layout effect survives both, as allowed scheduling freedom. The query-identity laws (1.0, maintainer decisions 2026-10-22 and 2026-10-23) run through every live-query driver and the React, Preact, Vue, and Svelte infinite drivers, branching on each driver's public `comparesQueryIdentity` policy. In a binding that compares identity (React and Preact), a query without a nonempty `queryKey` whose IR has no stable hash throws `UnhashableQueryIRError` at mount and at recompilation; an empty key counts as none, and a nonempty key runs the query. React no longer accepts dependency arrays. Such a binding claims each source Collection ID it compiled, so A(x) -> C(y) -> A(x) is legal while a later B(x) throws `SourceCollectionIdReuseError`. A pairwise model judges 32 enumerated histories over A(x), B(x), C(y), and a disabled step, with declared reach for a swap after an intervening query, a swap after a disabled step, and a revisit after an intervening query. Reach labels name the steps between the claim and its test, so a direct swap does not count; removing the C(y) step fails reach. Claims that keep only the latest query, or reset at a disabled step, fail it. React retains two shared-suite registrations, but both now call the same derived-identity API; the registration still named `react (dependency list)` does not establish a second production path. The earlier five failures from skipping a dependency-list check at first compile were evidence for the removed API. A nonempty `queryKey` skips the claim: React and Preact witnesses swap a same-ID source under a changed key, and a key reader that ignores keys fails both. One query over two same-ID objects uses overlapping but different rows; an engine mutant that resolves each source through the Collection-ID map, so the last object serves both join sides, fails the live and infinite scenarios. A Svelte hydration witness checks that a `DbClient`-backed query with a dependency list hydrates `queryKey: []` exactly as it hydrates an omitted key. The infinite suite runs the same pairwise grammar over A(x), B(x), and C(y), 18 histories with declared reach for a swap and a revisit after an intervening query; it has no disabled or page-shape step, because one infinite handle changes either its query or its page shape. A new binding starts unclaimed. The former React dependency-list/`DbClient` witness is historical; it does not establish current reuse or hydration behavior. The shared conformance rejection scenarios currently check that, after a rejected rerender, two reads each throw or hold no rows. Reactive drivers accept an unhashable query, as described below. React unmounts a tree whose render throws. Preact keeps such a component mounted, so its driver mounts the hook under an error boundary, which unmounts it; a Preact component with no boundary keeps its last committed rows and is not witnessed here. It guards a future driver whose binding stays mounted; the `DbClient`-backed Svelte binding, which stays mounted, is checked field by field in fixed [descriptor release tests](https://github.com/TanStack/db/blob/main/packages/svelte-db/tests/descriptor-query-release.svelte.test.ts) (no oracle owner; tracked in #2264). A reactive binding (Vue, Solid, Angular, Svelte without a `DbClient`) runs the same histories and must publish the current input's rows: the unhashable query runs and recompiles when a captured value changes, and B(x) shows B's rows, never A's. One query over two same-ID objects is likewise rejected by a comparing binding and read through an inner join by a reactive one. The same mount-and-recompile split is not yet generated for `DbClient`-backed Svelte or React hooks beyond the receiving witnesses below. The [React source ID reuse oracle](https://github.com/TanStack/db/blob/main/packages/react-db/tests/source-id-reuse-oracle.test.tsx) owns the release law for `DbClient` descriptors: a rejected query releases every sync start it deferred. React exercises applicable causes (source-ID collision, unhashable IR, a descriptor factory that throws, a query rejected during compilation, a single-result infinite query, and a render abandoned by a sibling throw or suspension) through live, infinite, and Suspense hooks with derived identity or changed explicit `queryKey`, plus ordinary-hook configurations that disable reclamation, at initial mounts or rerenders and through four readers. Explicit keys bypass source-ID and derived-IR rejection; single-result rejection applies only to infinite hooks, and abandoned-after-hook histories exclude Suspense because its preload already starts the sources. Svelte crosses collision, unhashable, factory, compile, and abandoned-setup causes with eager and lazy sources and three readers, and its collision history reads every public result field separately after the rejection; dropping the guard from one getter, such as `isLoadingError`, fails all six collision cells. The earlier dependency-list Suspense cache-claim failures are historical. Current ordinary [source-ID tests](https://github.com/TanStack/db/blob/main/packages/react-db/tests/source-id-reuse.test.tsx) check separate client-scoped Suspense hooks and an initial suspended retry with different same-ID sources; they use the current derived-identity API. These fixed histories are supplemental tests, not a dimension of the claim grammar: that grammar's disabled step has no Suspense form, because `useLiveSuspenseQuery` rejects a disabled query. React ordinary/infinite hooks and Svelte's compiled query release at their render boundaries. The current React Suspense rejection histories fail within its shared ordinary-hook preparation; removing only the outer Suspense wrapper's catch is an unreached mutant, not a demonstrated kill. The former dependency-array SSR history was removed because its API is absent from the RC; it had executed no cells in the preceding grammar. Routing Svelte's getters around the compiled query fails its collision cells; `preload()` overrides a deferral, so those cells pass without the release by design. Declared reach: each enumerated release history asserts that the rejected query ran the shared descriptor's factory once before the reader, and a history that binds the failing descriptor first fails that check. A render that never commits (React: a sibling throws after the hook returns, or the render suspends; Svelte: setup throws after the hook returns) releases its deferral when garbage collection reclaims the live query it built (maintainer decision 2026-10-23), or after the unsubscribed GC floor when the hook's config disables that reclaim (`gcTime` 0 or `Infinity`, or `startSync: false`); both release grammars add these causes, React adds the three config paths and Svelte a `gcTime: 0` setup, and waiting only for the reclaim fails those cells; removing the reclaim release fails exactly them, and releasing at the end of render instead fails the descriptor binding owner's no-work-before-commit law. Known limit, owner the maintainer: the reclaim follows the 50 ms unsubscribed GC floor, so a render whose commit React holds past that floor releases its deferral, and its source may start, before it commits; that render then subscribes to a cleaned-up live query, which restarts. No history holds a commit past the floor, which needs a controlled React scheduler or fake timers; this joins the existing held-commit open cell in the infinite-query publication row. A keyed step records no claim and checks none (maintainer decision 2026-10-23): for a comparing binding the claim grammar adds keyed steps AK and BK over the same-ID objects, 108 histories with declared reach for a claim that crosses a keyed step and a keyed step after a claim; a keyed step that claims, or that resets earlier claims, fails it for the current React derived-identity path and for Preact. Each controllable driver records a publication log (`publication-log.ts`) at the end of each synchronous turn, plus the value on screen at the first paint after each `setParam`, once the framework has flushed and before any later task (maintainer decision 2026-10-23). After a same-ID swap, a reactive binding's every logged value holds only the new source's rows or none: a binding that keeps the old rows published until a later task fails it in Vue and Svelte. A value replaced within one synchronous turn is not logged, because the browser never paints it; Solid and Svelte publish the previous query's rows once inside the swap's own turn, for any input change, and pass. Accepted design (maintainer decision 2026-10-23): React claims source IDs during render, so a concurrent render that is abandoned before commit keeps its claim, as the React oracle states for a render that suspends, because that render's live query may still own the source until cleanup. Same-ID source objects stay legal; the claim, not `createCollection`, rejects a swap. Trace: committed C(y); a transition render reads B(x) and is interrupted; an urgent render reads A(x) and throws `SourceCollectionIdReuseError`. The abandoned-transition history has no witness. Adapter-specific `queryKey` change semantics stay with each adapter's own tests; React's infinite hook also has a focused witness that a `queryKey` array changed in place recompiles, because only React hands the caller's array to the shared window binding. The shared lifecycle histories distinguish adapter-created projections from caller-owned retention: omitted and explicitly `undefined` `gcTime` use the 1 ms adapter policy; `gcTime: 0`, a positive 100 ms retention, and supplied Collections keep caller authority. They observe retirement after unmount, replacement, disabling, and positive expiry, plus survival before that expiry. The shared suite also checks initial-query readiness over a lagging on-demand source, for a list and a `findOne` query and for the infinite query (React, Preact, Vue, and Svelte): not ready before the subset settles, ready at settlement while the source is still `loading`, and still ready after the source becomes ready. Solid's Suspense over that source has its own witness. A Solid Suspense witness also checks that a source's `reportError()` and `fail()` after readiness keep the boundary's rows shown and the query `ready`; a hook whose status follows the health tree fails it. A resource that suspends again on a tree change is not observable at that cut, because its refetch over a ready query settles before a fallback renders. A separate Solid two-resource Suspense witness holds one ready projection past the 50 ms unsubscribed floor while its sibling remains pending, then checks both commit and boundary abandonment release the temporary preload owner and preserve ordinary 1 ms teardown. |
 | Backend Collection E2E | [shared provider suites](https://github.com/TanStack/db/tree/main/packages/db-collection-e2e/src/suites); [Electric registration](https://github.com/TanStack/db/blob/main/packages/electric-db-collection/e2e/electric.e2e.test.ts); [Query registration](https://github.com/TanStack/db/blob/main/packages/query-db-collection/e2e/query.e2e.test.ts); [TrailBase registration](https://github.com/TanStack/db/blob/main/packages/trailbase-db-collection/e2e/trailbase.e2e.test.ts); [Supabase registration](https://github.com/TanStack/db/blob/main/packages/supabase-db-collection/e2e/supabase.e2e.test.ts) | Electric, Query, TrailBase, and Supabase register reusable predicate, pagination, join, and live-update checks at their provider boundaries; Electric also registers the move suite. Supabase runs against a local Supabase stack (PostgREST and Realtime) and skips `should maintain query state during data changes`: local Realtime adds about 500 ms per change, so the case outlives the five-second cleanup of a live query without subscribers. These are receiving paths for core query and Collection laws, not framework render cuts. Witness files (maintainer decision, 2026-11-11: witnesses for runtimes that are not Vitest on Node): `predicates-witness.suite.ts`, `pagination-witness.suite.ts`, `joins-witness.suite.ts`, and `live-updates-witness.suite.ts` keep their 84 plain tests and their existing checks and models (`withPredicateRows`, `createWindowOracle`, `createJoinOracle`, `expectNotificationHistory`) without `oracleProperty`, because `persisted-collection-conformance-contract.ts` also bundles them into the Capacitor and Tauri WebView apps, and the framework's main entry, which `oracleProperty` needs, is Node-only (`node:async_hooks`, `node:fs`, `node:util`). Their native runs check the exact 113 test names in `persisted-conformance-manifest.ts`. `eslint.config.js` applies every oracle rule to them except `oracle/no-unit-test`. Owner: this row. The move suite, which only `electric.e2e.test.ts` runs on Node, registers `collection-e2e.moves.{eager,on-demand,progressive}` through `oracleProperty`. Shared e2e suites follow-up: the suites and `notification-laws-oracle.ts` declare no `owns` (they have no production code in `db-collection-e2e`), and no consumer (`electric.e2e.test.ts`, `query.e2e.test.ts`, `trailbase.e2e.test.ts`, `persisted-collection-conformance-contract.ts`) declares one either, so the gap report counts none of their kills. Owner: this row. Needed: `owns` in each consumer for the adapter entries it judges, which the gap report can run only once a consumer is an oracle-named file under the package's Vitest config; the consumers run under separate e2e configs or host runtimes, not under it. |
 | Supabase `experimental_queryOnce` server aggregates | [shared oracle](https://github.com/TanStack/db/blob/main/packages/supabase-db-collection/tests/query-once-aggregate-oracle.ts); [local-stack receiver](https://github.com/TanStack/db/blob/main/packages/supabase-db-collection/e2e/query-once-aggregate-oracle.e2e.test.ts); [controlled Node receiver](https://github.com/TanStack/db/blob/main/packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts) | Differential law (IFCS-154): `experimental_queryOnce` resolves to what TanStack DB's `queryOnce` resolves to over an eager Collection of the same table. Generated histories against a local Supabase stack with PostgREST aggregates enabled vary the rows (nulls, an empty table, text, a timestamptz and two numbers stored as text read with `parse`), `count`/`sum`/`avg`/`min`/`max`, pushable and unpushable filters, a filter-only subquery source, `limit`/`offset`, and `findOne`. The fixed-seed and random campaigns use `oracleProperty` constructions for each declared server and client state, including empty matches, null inputs, `findOne`, filtered subqueries, converted columns, paging, and unpushable filters. The driver measures the chosen route from actual requests. The comparison projects each row to the select's aliases and drops the virtual fields `$key`, `$origin`, `$hasPendingWrites`, and `$collectionId` (maintainer decision, Ivan Vasilov, 2026-11-11): they describe the temporary live-query Collection that `queryOnce` creates, which the server path does not create. Route law (docs `#server-aggregates`): the model predicts the server route from the query alone (count/sum/avg of plain columns, pushable filters that read no parsed column, no paging) and the driver counts the aggregate requests the installed client sent; a server-eligible query must send exactly one aggregate request and nothing else, and every other query none. The controlled Node receiver (`supabase.query-once-aggregate.controlled`, seed 20261022) evaluates filters with SQL three-valued logic, typed comparison, and SQL aggregates over the seeded rows, and answers anything else with a PostgREST error. It reaches all ten declared states five times per constructed campaign. RED on unchanged production: `count(id)` with `eq(amount, 1.5)` over a stored `1.50` took the server route and returned `[]` where TanStack DB's parsed comparison counts one row; `serverAggregateOf` now keeps a filter that reads a parsed column in TanStack DB, as the Collection's own loads already do. Mutants killed by the controlled receiver: an all-null `sum` left `null`; an empty match publishing the SQL aggregate row; `min`/`max` admitted to the server route; the original pushed parsed-column filter; and a lost Supabase marker, which sends every query through the client and fails the route law in 24 units (the `db.ts` marker mutants `M1`, `M43`, `M44` were previously flagged with no public failure). Limits: `min`/`max` are generated only over columns that hold no text, because TanStack DB's own result there depends on row order (see the reusable-law backlog); values are small integers and decimals that doubles represent exactly; one local stack and one table; no grouped, joined, or computed queries. |
-| Supabase filtered ordered window | `packages/supabase-db-collection/tests/ordered-window-oracle.ts`; local-stack receiver `packages/supabase-db-collection/e2e/query-once-aggregate-oracle.e2e.test.ts`; controlled Node receiver `packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts` | The on-demand `queryOnce` path is compared with the ordered prefix of independently chosen matching rows. Histories cover a converted predicate, a residual expression, converted numeric ordering with an ID tiebreaker, intersecting memberships within and beyond the request URL budget, a lexical text range, and native bounded filters. A live window controller checks first and expanded windows ordered by a parsed column or a native score with a boundary tie group. The native tied continuation records the keyset request and checks the complete ordered window. Its request recorder retains the exact searches and multiplicity in each authored cursor branch, preserves branch page order and requests outside those branches as serial barriers, and permits the two branches to interleave. Supporting controls distinguish lost, duplicate, changed, reordered, and barrier-crossing requests; six bound calibrations preserve the existing cursor and public-window comparisons. An isolated adapter cursor compares all boundary and later rows against the same model without a prior boundary probe. These native reads page past the PostgREST response cap. The comparison rejects omitted or duplicated tie rows and a missing live keyset continuation. Each constructed tied state reached five histories per campaign. With seed 2413, the original implementation failed the four constructed unsafe-pushdown cases. An oversized intersection then failed on the split path after the single-request repair. The repaired receiver passes all cases. The ordered-window comparison rejects an unsafe limit and a restored membership union. The local en-US PostgreSQL stack dropped rows matching a lexical text predicate in four campaign units before Collection reads deferred text ranges to TanStack DB. The repaired run passed 35 checks, with five lexical text histories reached by each constructed campaign. Restoring text-range pushdown failed at the settled window. A direct parsed cursor over text values 09, 9.00, and 10 and above requires the parsed tie group and enough following rows for local ordering, and permits extra rows. The zero-limit request returns no rows and sends no provider request. Each of these two constructed states reached five histories per campaign. The comparison rejects raw-text cursor pushdown, retaining the positive provider limit, and losing the zero limit. Descending native and parsed cursors cover the boundary ties and the following lower values. A mixed-order history sorts by native score descending and parsed amount ascending. It compares both live windows and the rows owed by an isolated leading-score cursor. These three constructed states each reached five histories per campaign. Mutants that reverse the descending continuation, push a descending cursor over raw text, or inspect only the leading order term fail the cursor comparisons. Limits include externally supplied composite cursor expressions, backend text ordering under a mismatched collation, and concurrent writes during pagination. |
+| Supabase filtered ordered window | `packages/supabase-db-collection/tests/ordered-window-oracle.ts`; local-stack receiver `packages/supabase-db-collection/e2e/query-once-aggregate-oracle.e2e.test.ts`; controlled Node receiver `packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts` | The on-demand `queryOnce` path is compared with the ordered prefix of independently chosen matching rows. Histories cover a converted predicate, a residual expression, converted numeric ordering with an ID tiebreaker, intersecting memberships within and beyond the request URL budget, a lexical text range, and native bounded filters. A live window controller checks first and expanded windows ordered by a parsed column or a native score with a boundary tie group. The native tied continuation records the keyset request and checks the complete ordered window. An isolated adapter cursor compares all boundary and later rows against the same model without a prior boundary probe. These native reads page past the PostgREST response cap. The comparison rejects omitted or duplicated tie rows and a missing live keyset continuation. Each constructed tied state reached five histories per campaign. With seed 2413, the original implementation failed the four constructed unsafe-pushdown cases. An oversized intersection then failed on the split path after the single-request repair. The repaired receiver passes all cases. The ordered-window comparison rejects an unsafe limit and a restored membership union. The local en-US PostgreSQL stack dropped rows matching a lexical text predicate in four campaign units before Collection reads deferred text ranges to TanStack DB. The repaired run passed 35 checks, with five lexical text histories reached by each constructed campaign. Restoring text-range pushdown failed at the settled window. A direct parsed cursor over text values 09, 9.00, and 10 and above requires the parsed tie group and enough following rows for local ordering, and permits extra rows. The zero-limit request returns no rows and sends no provider request. Each of these two constructed states reached five histories per campaign. The comparison rejects raw-text cursor pushdown, retaining the positive provider limit, and losing the zero limit. Descending native and parsed cursors cover the boundary ties and the following lower values. A mixed-order history sorts by native score descending and parsed amount ascending. It compares both live windows and the rows owed by an isolated leading-score cursor. These three constructed states each reached five histories per campaign. Mutants that reverse the descending continuation, push a descending cursor over raw text, or inspect only the leading order term fail the cursor comparisons. Limits include externally supplied composite cursor expressions, backend text ordering under a mismatched collation, and concurrent writes during pagination. |
 | Window-controller overlap | [shared infinite-query conformance](https://github.com/TanStack/db/blob/main/packages/db/tests/conformance/infinite-suite.ts), [React driver](https://github.com/TanStack/db/blob/main/packages/react-db/tests/infinite-query-conformance.test.tsx), [Vue driver](https://github.com/TanStack/db/blob/main/packages/vue-db/tests/infinite-query-conformance.test.ts), [Svelte driver](https://github.com/TanStack/db/blob/main/packages/svelte-db/tests/infinite-query-conformance.svelte.test.ts), [Preact driver](https://github.com/TanStack/db/blob/main/packages/preact-db/tests/infinite-query-conformance.test.ts), [review record](oracle-reviews/dec-03-window-overlap.md) | Four or five ordered source rows, two window-settlement orders, and public snapshots after each settlement, a subscribed observer update, a detached controller read, and explicit recovery. Insertion and removal of the fifth row distinguish both continuation directions while an earlier error remains visible. The detached read follows a source change with no controller subscriber; its preloaded Collection retains the five-row window. The exact overlap uses the exported DB controller in each package realm. Framework hooks expose no controller preload, so this cell does not establish a hook scheduling path; direct hook paging remains in the adjacent shared scenarios. An unsubscribed controller has no notification claim. |
 | Infinite-query publication | [shared publication laws](https://github.com/TanStack/db/blob/main/packages/db/tests/conformance/infinite-suite-laws-oracle.ts), [React render cuts](https://github.com/TanStack/db/blob/main/packages/react-db/tests/infinite-query-render-cuts-oracle.test.tsx), [Svelte hook tests](https://github.com/TanStack/db/blob/main/packages/svelte-db/tests/useLiveInfiniteQuery.svelte.test.ts), [review record](oracle-reviews/2026-10-05-infinite-first-paint.md) | Each driver records every value its framework published: React layout commits, Vue pre-flushes, and the Svelte construction value plus pre-effect runs. The shared suite checks that a synchronous source shows its ready first page on the first value, for a query callback and for a supplied collection that has not started, that every ready value in a fixed-source, fixed-query scenario equals the source prefix for its own page count, including an equal dependency replacement that keeps page depth, and that a mount requests an on-demand first window once, for a query callback and for a supplied collection whose finite window is wider than or equal to the one the hook needs, judged by the rows the on-demand source holds after mount. Under deferred acquisition, an on-demand first value is either the ready first page or a value with no rows, by framework: React and Svelte publish before the hook subscribes, Vue after. `preloaded-collection-first-paint` checks the documented route-loader pattern: a limited live query preloaded before mount shows its ready first page on the first value in every framework and asks the source for nothing more; a preload that does not count as demand never settles there. Pre-commit work has no shared form, because Vue setup is its commit. The React driver owns renders that never commit, StrictMode double renders (one first-window request on React 19), retries after GC, a mounted replacement whose startup error must reach the error boundary, and a collection kept from an abandoned render that enters terminal error before its query is selected again, each as under `useLiveQuery`. The React source ID reuse oracle drives the infinite hook too. Svelte owns construction and superseded recomputes before the subscribing effect. In both, the hook acquires an on-demand source as often as `useLiveQuery` does under the same history, for either input form, direct or behind a live-query Collection. On-demand requests from renders that never commit are now owned by the live-query deferred acquisition oracle; the React render-cut oracle checks that an abandoned render makes no acquisition. Open cells, owned here: React 18 StrictMode, where neither hook keeps refs across the double render; a React commit held after the 50 ms unsubscribed GC floor, where a controlled-premise controller witness shows no non-ready value but no React scheduling witness exists; ready values in scenarios that write the source or replace the query, which need a per-step source model; a join of eager and on-demand sources, which needs a zero-acquisition check before commit; a supplied collection with no `.limit`, which sends one unbounded request on `main` too, because the controller cannot narrow it before the source request; and Svelte `state_unsafe_mutation` when a start inside `$derived.by` synchronously writes rows a peer is waiting for, shared with Svelte's `useLiveQuery`, which a two-component probe reproduces and the deferred-acquisition follow-up removes. |
 | Structural values and ordered primitives | [hash values](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/hash-oracle.property.test.ts), [hash identity](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/hash-identity-oracle.property.test.ts), [MultiSet consolidation](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/multiset-consolidate-oracle.property.test.ts), [hash graphs](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/hash-graph-oracle.property.test.ts), [mixed hash graphs](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/hash-mixed-graph-oracle.property.test.ts), [hash retry](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/hash-failure-retry-oracle.property.test.ts), [murmur stream](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/murmur-stream-oracle.property.test.ts), [comparison](https://github.com/TanStack/db/blob/main/packages/db/tests/comparison-oracle.property.test.ts), [deep equality](https://github.com/TanStack/db/blob/main/packages/db/tests/utils-oracle.property.test.ts), [cursor](https://github.com/TanStack/db/blob/main/packages/db/tests/cursor-oracle.property.test.ts), [indexes](https://github.com/TanStack/db/blob/main/packages/db/tests/index-update-oracle.property.test.ts), [BTree Map](https://github.com/TanStack/db/blob/main/packages/db/tests/btree-map-oracle.test.ts), [query identity](https://github.com/TanStack/db/blob/main/packages/db/tests/query/identity-output-shape-oracle.test.ts), [LIKE semantics](https://github.com/TanStack/db/blob/main/packages/db/tests/query/compiler/evaluators-oracle.test.ts) | Independent flat values, graph topology, algebraic laws, structural object keys in code-unit order (the flat-value, identity and consolidation grammars include keys that tie under locale collation), murmur byte framing against a byte-at-a-time reference (block mixing, the finalizer and symbol framing have no owner there), Map/group/sort recomputation, expression denotation, custom comparator dispatch/reference identity/index compatibility, LIKE wildcard refinement, compiled output bags, declared value-pair agreement between D2 equality keys and IR equality operands, and Collection collation with exact public scan/index order and one-index reuse across repeated reads. The auto-index cells cross BasicIndex and BTreeIndex; scan cells omit indexes. Both paths cover lexical and numeric `en-US` locale defaults plus an explicit ordinary locale override of a numeric default. An unindexed six-row work cell bounds Collection collation resolution to at most two reads per ordered scan: one index-path check and one scan clause. Other locales and ordered histories are outside this owner. The identity pair grammar covers primitives, signed zero, NaN/invalid Date, valid Date/timestamp, binary/Buffer, Temporal, nested references, symbols, and functions; fixed and sampled pairs do not prove every JavaScript value or hash collision freedom. Every `hash` and `equalHashValues` call on an acyclic pair must return (`completion`: a throw is observed as its text), objects carry up to two enumerable symbol keys inserted in either order, and the identity properties declare a work bound of 1.01 (law `work bound`, maintainer decision 2026-11-12), so dropping the array-length check before an array's elements are read fails under the gap report. `ivm.hash-identity-shared` (state `shared-subtree-history`, constructed and generated; it names the history shape, and the work bound measures the memo's saving) compares a row shared under one parent with two distinct parents that reference two shared copies of it, so the comparison meets the same pair of objects again and only the memo of compared pairs saves expanding the row: a memo that forgets a pair, or replaces a left value's set of compared peers, does more work and fails the bound. Two values of different identities must have different 32-bit digests under the native module (`digests apart`: the work law behind buckets, with one chance in 2^32 per unequal pair of noise in the random campaign and none in the fixed one), a 128-byte binary witness holds the content-hash threshold, `ivm.hash-caps` hashes a value at the structural depth cap (768 levels) and the structural work cap (1,000,000 units) and requires the RangeError one step past each, and `ivm.hash-dense-array-sorts` counts `Array.prototype.sort` calls on two or more keys while a dense array hashes and requires none (sorting is native, so the site count of `work bound` cannot see it). The cyclic property lives in its own file (hash-identity-cycles-oracle.property.test.ts, driver support in hash-identity-values.ts): a test file that hangs records no verdict, so a design that drops the memo of compared pairs hangs that file alone and fails `work bound` on the shared-subtree history. `ivm.hash-identity-hidden` gives both sides of a flat pair a non-enumerable own property named `undefined` with different values: a compare loop that never pops a frame reads that property after the last key and returns a wrong answer (`equality`, identity rule 9) instead of hanging; its work bound of 1 also rejects the extra `Array.isArray` site of a reordered length check. `ivm.hash-reference-leaves` hashes a fresh function, registered handle, File, and 200-byte binary twice and against every integer below 4,096 (`reference hash stable`, `reference leaves hash apart from integers`): a reference hash without its random constant is the counter id, byte-identical to that number. The identity grammar realizes some NaN leaves with non-canonical payload bits, so a hash that skips NaN normalization tells equal NaNs apart (`hash consequence`), and `ivm.hash-caps` adds a `width` history of 2,000 sibling objects, so an active set that keeps finished objects trips the depth cap. The `KEY` separator and the `NULL` marker of the hash stream were once judged equivalent and removed together; an independent review found the collisions that refute it (`{a: null, b: null}` hashed like `{a: 'b'}`, and `{a: 0, b: 0}` like one key that swallows the next: keys and string values are framed alike). `KEY` stays, held by fixed witnesses of both pairs under `digests apart`. With `KEY` delimiting every key, `null` contributes nothing to the stream and no pair can tell, so the `NULL` marker is gone; dropping `UNDEFINED` as well would hash `null` and `undefined` alike, which the `null differs from undefined` witness rejects. Ref proxies are expressions rather than literal values in this grammar. The utility owner additionally generates widths 6–12 of ambiguous object-valued Sets. An independent count/capacity model judges equal reordered bags, late unmatched prototypes, multiplicity deficits, and a generic plain/class bridge that needs reassignment. Row comparison requires exact shape/value counts; generic equality permits keyed class/plain/null bridges. General and row comparison paths run in both directions, with acyclic members or links back to the Set. Separate cubic scalar-field-read and scoped native Map/Set-operation ceilings reject repeated-comparison and cached-candidate factorial searches without a timing assertion. Empty and singleton neighbors use the same model. Thirteen declared states each reach 200 histories. A paired-input lane adds widths 1,024–3,072, distinct/interchangeable members, and root-linked cycles. Its eight states each reach 20 histories; linear scalar-read and native-operation ceilings protect this equal corresponding-member family. Arbitrary unordered inputs retain the polynomial fallback; arbitrary graph topology and nested-value cost remain outside these bounded work laws. The deep-equality owner also checks that `deepEquals` ignores Map and Set insertion order, RegExp `lastIndex`, array holes, and typed-array class, the rules draft equality keeps. It also checks that `sameRowValue` preserves record prototypes (maintainer decision 2026-11-03), while exported `deepEquals` retains its established keyed-class/plain/null/cross-realm bridge, that a class instance without enumerable keys equals only itself, that URLs compare by `href`, and that typed-array elements compare like numbers. The hash-values owner checks equal-hash consequences for independently constructed flat values. Distinct type identities are checked by the hash-identity owner through `equalHashValues`, including forced digest collisions; distinct 32-bit digests are not promised. The hash-identity owner checks `hash` and `equalHashValues` against one spec-level identity model: primitives with signed zero, NaN, and bigint; reference leaves (functions, registered handles, `File`, binary over 128 bytes); Date, binary, Temporal, and RegExp headers; array length and holes; Map and Set insertion order; and object keys in any order, for acyclic values and for cycles through arrays, Map values, Sets, and plain objects. Map/Set order sensitivity is pinned current behavior, not a promise. Arrays from another realm, RegExps with a `NaN` `lastIndex`, getters, proxies, other cycle carriers, and pairs that differ only in a back-edge target are outside its grammar; fixed cases keep equality's cross-realm length check and strict RegExp field comparison. `hash-work.test.ts` fixes how visited values and array/RegExp headers count toward the structural work cap, and that equality copies a shared Map's entries once per distinct pair ([code-weight hash dispatch review](oracle-reviews/code-weight-hash-dispatch.md)). Custom string indexes do not optimize ordinary ranges, and custom cursors remain unsupported. The LIKE owner covers boolean string matching and bounded work, not nullish three-valued logic or a general Unicode collation contract. Unsupported composite cursors reject. The MultiSet consolidation owner checks keyed, single-type, and structural identity, signed zero and NaN in keyed and single-number data, the retained first record, zero-sum removal, and input record contents. It does not assert output order. Its keyed grammar includes cross-type key and value collisions, non-finite numeric keys, the `\|` delimiter, symbol and function identity, and a direct-object/object-tuple delimiter control from #1948. Eight named collision witnesses and both generated campaigns are RED on `c879ba6d` and GREEN with the repair ([#1948 review record](oracle-reviews/issue-1948-keyed-consolidation.md)); the [code-weight consolidation review](oracle-reviews/code-weight-multiset-consolidation.md) records the earlier exclusion. The keyed reference uses direct value/reference equality, including SameValueZero for numeric keys. The unkeyed fallback keeps its original key and value domains. The direct `MultiSet` owner does not prove which `@tanstack/db` query shapes produce primitive keyed values or mixed-type source keys; that needs a live-query production witness. The index owner enforces one invalid-comparator law across both BasicIndex and BTreeIndex: for each comparator, accepted numeric prefix (including the empty prefix), and probe operation (add, update, eq/range lookup, take, build), the operation throws exactly when it receives a `NaN` or non-number result and never when every comparison is valid. A `signed infinity` comparator is the valid control, and a custom collation `compare` supplied through `compareOptions` is checked the same way. Two BTree Map split histories check inserted-key reads, exact whole-range payloads/order, size, and extrema, proving split placement follows the insertion index without a post-mutation comparison. A rejected index add or remove leaves the index refining its accepted rows; update and build are not atomic. At the Collection boundary, both index types and both write paths (optimistic insert, sync commit) crash the collection: status becomes `error` and the next mutation throws, so a usable collection never holds rows its subscribers were not told about. Open: a sync source can still commit writes on a collection in `error` state, which stores unpublished rows; this is existing `markError` behavior and needs a lifecycle-owner witness. Comparator transitivity is outside this evidence. |
@@ -8379,55 +8379,69 @@ Generated guarded replay seed 2316,
 property `framework.angular.result-shape`, path `28` reproduces the defect;
 finite paths `1` and `25` preserve nonempty offset-0/offset-1 evidence.
 
-The existing top-K support-window owner adds a negative-offset grammar through
-direct array top-K, one-group top-K and public orderBy. Under the maintainer's
-2026-11-02 absolute-rank decision, nonnegative widths select the installed ranks
-in `[offset, offset + limit)`, including intervals crossing zero. Generated
-histories reach wholly negative/zero-width/crossing-zero windows, negative
-source edits, partial moves, nonnegative returns and offsets below negative
-cardinality. Signed rows, order, values, multiplicity and size remain observed.
-The direct and orderBy size getters also count with an always-true predicate,
-which must equal the selected row count. Negative widths, fractional bounds,
-multiple groups, varying prefix predicates and downstream acquisition remain
-outside this grammar; existing support/numeric budgets and their prior evidence
-remain unchanged.
+The top-K support-window and pagination admission owners use PostgreSQL
+numeric-to-bigint LIMIT/OFFSET conversion independently (maintainer decision,
+2026-12-01). Counts round to the nearest integer with halves away from zero;
+negative rounded counts, non-finite inputs and bigint overflow reject before
+state or demand changes. Small negative fractions rounding to zero are valid.
+Representable nonnegative JavaScript counts below `2 ** 63` remain valid.
+SQL null removes LIMIT or resets OFFSET to zero; omitted move fields inherit
+the newest requested window. Count conversion retains the separate query-shape
+constraint: ordinary OFFSET needs orderBy even when null converts to zero;
+unordered findOne accepts offset zero and its fixed compiled cap, including zero. This supersedes the 2026-11-02 signed-offset and
+explicit-Infinity input laws. `getWindow()` retains numeric Infinity as the
+reported unlimited representation, translated to null at internal authored
+receivers.
 
-The negative-width question has a maintainer decision (2026-11-02): public
-`.limit(negative)` and `utils.setWindow({ limit: negative })` must throw
-synchronously before changing the authored query or live window. The pagination
-owner's [limit admission companion](../../packages/db/tests/query/limit-admission-oracle.ts)
-checks that sign law, the documented RangeError class, and unchanged rows,
-bounds, status, request errors,
-publications, acquisitions, releases, aborts and prior operation outcome. Each
-generated history exercises limit-only and combined moves before startup,
-after readiness, during initial loading, during an unfinished move and during
-source replay; builder construction is a separate path. Rejected operations
-are followed by partial valid moves and source updates. Valid zero, -0,
-positive integer, Infinity and negative-offset neighbors use independent
-rank selection; every pending candidate has its own held fixture.
-The settlement recorder follows the admitted operation to fulfillment or
-rejection and compares its exact error at a named checkpoint. Each generated
-move-pending negative history also crosses successful and failed acquisitions;
-failure must retain the previous window and rows before a partial retry.
-Every pending campaign reaches successful settlement in 21 histories, and both
-negative move campaigns reach failed settlement in 21. A one-second diagnostic
-budget detects stalled controlled work without imposing a one-task product cut.
-Request-generation corruption fails the settlement comparison; corruption of
-the rollback window after a failed acquisition fails the partial-next-use check.
+The pagination owner's [admission companion](../../packages/db/tests/query/limit-admission-oracle.ts)
+retains its six admission and settlement paths and run budgets, and adds the
+same independent law for OFFSET. Both bounds cross builder, unstarted, ready,
+initial-pending, move-pending and replay-pending cuts. Rejection preserves rows,
+settled bounds, status, request errors, publications, acquisitions, releases,
+aborts and prior operation outcomes. Generated replay histories also overlap
+two partial moves in both field orders, replace replay, fail replay, restart a
+source sync run, and check each returned operation before a valid next use.
+Failed null resets additionally precede a successful source truncate replay
+and a partial next use without reloading the live query, so a stale requested
+limit cannot be hidden by rebuilding the live-query state.
+Public reads retain the settled window while later partial requests inherit
+the current requested window. Each required state reaches five constructed
+and twenty generated histories in both fixed and random campaigns.
 
-This is a public admission contract for ordinary ordered list queries, not a
-negative-width result law for raw IVM operators. The original counterexample
-remains: `TopKArray(5, -2)`, installed values 0/4/6/8/10, then insertion of 2,
-emits moveIn 10/moveOut 6 while reporting size 0. It remains outside the raw
-operator's supported nonnegative-width law. NaN, positive fractional widths,
-raw authored IR, framework error timing and provider delivery are outside the
-new admission evidence. Existing findOne, order and reentrancy error precedence
-remains separate. All 24 fixed/random admission campaigns reach every declared
-state in 21 histories each; unchanged production fails all six negative
-receivers, and eight mutant mutations fail the intended comparisons. See the
-[admission evidence](oracle-reviews/2026-11-02-negative-limit-admission.md).
+Numeric receiving histories share that owner and its independent decimal
+rational model. They cross the query builder, authored BaseQueryBuilder list
+and singleResult constructors, ready/unstarted live queries,
+unindexed/indexed on-demand sources, authored QueryIR, ordered findOne and the
+window controller. Generated histories cover independent half rounding,
+rounded zero, negative halves, non-finite values, large valid counts, overflow,
+null resets and omitted fields. Direct compiler checks include unordered and
+singleton LIMIT null, nested authored windows, unchanged authored objects and
+cache identity. Shared-child joined roots use one cache to distinguish a pushed
+predicate from its unfiltered authored origin. A finite provider prefix of `2 ** 62` grows past bigint range
+and uses the existing full-source capability; the independently valid authored
+window remains intact. Controller release restores an unlimited baseline. The
+controller receiving histories also vary omitted, fractional, non-finite,
+signed-zero, negative and safe-integer-boundary page-size options under the
+separate documented default-twenty rule. Initial and expanded public pages,
+page parameters, lookahead and physical windows are compared before baseline
+restoration. PostgreSQL count rounding does not apply to page-size options.
+Authored constructors report
+canonical windows before startup and after acquisition, normalize before the
+singleResult cap, preserve the caller's IR/source identity, and create no new
+provider demand on refusal. Limit-only overflow, infinite and negative-half
+constructions use a valid zero offset to keep each refusal independently visible.
 
-**Repaired operator defects:** negative-window rows, size, source edits and
+The earlier [admission evidence](oracle-reviews/2026-11-02-negative-limit-admission.md)
+and [signed-window record](oracle-reviews/2026-11-02-removal-oracle-gaps.md)
+remain historical evidence for their former domain. Current receiving evidence
+is recorded in [PostgreSQL window counts](oracle-reviews/2026-12-02-postgresql-window-counts.md).
+The current grammar uses twelve finite rows and controlled in-memory provider
+settlement. It does not claim a backend SQL parser, framework error timing or
+all possible query trees. Existing findOne, order and reentrancy priorities
+remain separate laws and are preserved.
+
+**Historical repaired operator defects (the signed-offset law is superseded):**
+negative-window rows, size, source edits and
 return moves now agree with absolute ranks on all three paths. Each path's
 fixed/random campaign reaches all eight declared states in 101 histories
 (one example and 100 generated). Restoring relative slicing, the old size rule
@@ -10760,8 +10774,7 @@ calibrations reject omitted paths. These extend the existing owners; no new
 oracle is introduced. See the [review evidence](oracle-reviews/2026-11-30-core-index-oracle-review.md)
 for source-mutant results, finite limits and the pinned gap runner's unresolved baseline failure.
 
-
-### TopK main integration and index representation review (2026-12-01)
+### TopK main integration (2026-12-01)
 
 The support-window owner also drives omitted-options construction, custom
 subclass dispatch after input consolidation, and grouped hook isolation from
@@ -10771,86 +10784,39 @@ silently truncate a comparison. The generated batch grammar now puts multiple
 new rows between the same two retained rows, and reveals appended tail rows
 before discarding the graph.
 
-The existing IVM Index refinement owner adds neutral signed-zero operations on
-absent and present keys, including constructed prefixes that restore the empty
-source state before a generated signed tail. The original 300-history run
-budget remains. Zero is one sampling class with positive- and negative-zero
-representations. The original NaN-prefix census assertion remains unchanged;
-it observes negative NaN-prefix additions beside earlier values, and does not
-by itself establish that their running support becomes zero. The reference
-multiset supplies that judgment after every production addition. Grammar tests
-also require generated and constructed histories to be shrinkable.
+The same generated histories also replace and restore the raw prototype hook
+before and after construction on both raw and grouped receivers. Raw custom
+hooks receive four public arguments; grouped execution retains the original
+implementation independently of those replacements. Each of the four required
+receiving states reaches five constructed histories in each campaign, with
+the existing 100-history budgets and seed 409033 preserved. The former dynamic
+prototype lookup fails 72 registered checks. Capturing the original hook passes
+all 3,913 IVM tests; the original defect and separate raw-bypass and grouped
+dynamic-dispatch controls fail the intended shared comparison. The
+[integration record](oracle-reviews/2026-12-01-topk-main-integration.md)
+retains the mutation-report scope and remaining evidence limits.
 
-The same Index owner now observes consolidated multiplicity and nonzero presence
-keys after each addition, in both tracking modes. Constructed histories cancel
-one key while retaining distinct positive- and negative-weight values. Key
-existence and consolidated presence therefore have separate expected results.
-The internal iterator wrappers are retired; key enumeration plus guarded bucket
-reads retains their row comparison without forcing joins to read skipped buckets.
-The unchanged production passes, and retaining a zero-total presence key fails
-the `presenceKeys` comparison. A key-omission control fails key enumeration.
-
-
-### Factory construction, anti joins and invariant admission (2026-12-01)
+### TopK construction and occupied-merge receiving (2026-12-01)
 
 The existing support-window owner also drives `orderByWithFractionalIndex`
 without options. Generated typed-key histories retain the same signed relation
 and construction-completion comparison. The grouped receiver calls its size
 getter with false and partial predicates; both retain the aggregate selected
 count across two groups. An additional occupied 17-row batch preserves a genuine
-merge when the cutoff comparison changes, allowing the independent cold-load
-comparison bound to judge the altered work.
-
-The incrementalization owner now includes anti joins in every original binary
-history. Its independent full recomputation retains left rows exactly when the
-peer key's summed mass is zero. Constructed histories cross matched/unmatched
-coexistence, peer appearance, partial peer removal and peer disappearance, with
-five required histories for each state in both campaigns. Original 100-history
-budgets, seed 1741, evaluators and atomic/split observations remain.
-
-The new [factory construction owner](../../packages/db-ivm/tests/graph-wiring-oracle.test.ts)
-judges a unique boundary: typed factory completion and returned source graph,
-before rows flow. Its two properties use
-real map/concat/join factories and D2 graphs, generated sequences of one through
-eight calls, seed 409034 and 100-history fixed/random campaigns. Generated
-constructions enforce their own state obligations and have missing-state
-controls. It prescribes neither ID sequences nor operator counts, leaving
-fusion possible. Operator IDs were removed by the maintainer in PR #2488;
-the corresponding judgment and run budget retire with that production API.
-Weighted output remains with the existing incrementalization
-owner. Concat and join must reject streams from different D2 graphs at factory construction, before registration. Generated histories construct a valid same-graph call, attempt a rejected cross-graph call, then construct another valid call and finalize both graphs. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-01: cross-graph construction is a programming error and must throw.
-
-The existing Index owner additionally injects a contradictory retained prefix.
-It requires rejection before the incoming tuple is admitted. Generated prefixes,
-weights, keys and payloads vary in both identity modes. This is a fault boundary,
-not a new promise to support arbitrary mutation of admitted rows, roll back
-presence counters or keep an invalid Index usable. Its original 300-history
-multiset campaigns remain unchanged; a separate 100-history property checks
-the invariant boundary and guarded replay.
-
-Comparative mutation work bounds use source-site evaluations on the same
-history against unchanged production. They protect retained fast paths; they
-do not measure elapsed time, JIT behavior or hidden builtin complexity. Runtime
-measurements remain separate. The [integration record](oracle-reviews/2026-12-01-topk-main-integration.md)
-reports the exact benchmark, size and mutation evidence and every open decision.
-
+merge when the cutoff comparison changes. The histories remain in place;
+comparison counts are diagnostic under the 2026-12-07 decision below.
 
 ### TopK gap closure decisions (2026-12-01)
 
-Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-01: preserve and
-exercise fail-fast rejection of cross-graph concat/join construction. The
-structural Index hash-collision defect remains assigned to
-[PR #2488](https://github.com/TanStack/db/pull/2488); that deferral covers
-that reproduced collision and does not waive other changed-function gaps.
 The six remaining TopK/default-order mutation outcomes require closure.
 
 The shared TopK state now uses rank search to recognize a sorted tail batch,
 uniform midpoint allocation for new fractional indices, and monotone prefix
 and suffix traversal for moved windows. The existing support-window oracles
-judge selection, surviving indices, and crossed-row work without requiring
-particular opaque index strings. Integration evidence is recorded with the
+judge selection and surviving indices without requiring particular opaque
+index strings. Moved-window delta counts are diagnostic under the 2026-12-07
+decision below. Integration evidence is recorded with the
 [review record](oracle-reviews/2026-12-01-topk-main-integration.md).
-
 
 ### Default-order key conservation and retained indices (2026-12-01)
 
@@ -10872,6 +10838,95 @@ Three authored reverts reject the old comparator, retained-row re-sort and
 comparator-only deletion. The [integration record](oracle-reviews/2026-12-01-topk-main-integration.md)
 keeps exact RED/GREEN, reach, replay, mutation and size checkpoints.
 
+### TopK comparator row-admission refusal (2026-12-02)
+
+Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-02: registered
+comparator-triggered window moves remain supported; calling the same operator's
+`processElement` from its comparator throws before changing row state. This
+is a row-admission boundary, not a general comparator purity requirement.
+
+Decision TOPK-GLOBAL-HOOK-1 by Kyle Mathews (GitHub KyleAMathews), 2026-12-06:
+global standard-library patches that inject reentrant callbacks into TopK's
+private storage are unsupported. Authored comparators, registered window moves,
+extractors, raw TopK prototype hooks, instance-local authored input arrays and
+actual caller-result reentry retain their existing promises. Targeted global
+numeric-setter fixtures remain witnesses of actual caller-result reentry; they
+do not promise callbacks from private storage. The [decision record](oracle-reviews/2026-12-02-topk-comparator-row-admission.md#private-storage-and-global-hooks-2026-12-06)
+adds no storage-edit guard, and no histories, checks or run budgets change.
+
+The existing [support-window owner](../../packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts)
+receives raw and two-group operators, attempts fresh-key insertion and
+installed-key deletion during generated small/bulk occupied updates, catches
+the refusal, then compares outer completion, signed rows, retained indices and
+size. Both empty and prefilled caller results receive repeated attempts before
+the comparator returns, and grouped targets cover the current and another group. Repeating the refused operation outside the comparator observes hidden
+support mutation or a comparison guard that failed to clear. A second operator
+remains writable during that callback; subsequent finite/empty/reopened windows
+retain the same support law. Both campaigns retain their existing run budgets;
+the new refusal property uses 100 histories and seed 409033. No existing
+comparator-window-move or raw-hook promise is weakened. These histories do not
+claim recovery after an uncaught comparator failure. The [decision/evidence record](oracle-reviews/2026-12-02-topk-comparator-row-admission.md)
+records the changed law, full zero-gap run `5970c7159d4d`, independent
+review controls and receiving limits.
+
+### TopK native-hook support and immediate results (2026-12-02)
+
+The existing support-window owner also judges effective commands from graph
+inputs minus actual validated hook interceptions plus authored ordinary native
+calls. It preserves full graph/window rows and size, retained anchor indices
+through hiding/reopening, later replacement and source reuse. The adopted raw
+hook guarantees preserve four arguments, the exact receiver, immediate native
+results, grouped isolation and replacement between runs. Within-run getter
+frequency remains unspecified.
+
+A static receiver checks immediate native/super-call results. The conditional
+receiver additionally inserts and withdraws a fresh disjoint marker before its
+other full-window hook commands and observes the supplied result at each native
+return. Its expected marker support comes only from authored input facts.
+Six randomized constructions cover before/between/after retained anchors with
+and without forwarding; mixed-path reach remains measured, not required.
+
+On source `72a863af` and owner `9ff75e93`, full gap report `5b54abe09942`
+judges 226 mutants: 220 law kills, six unchanged development-probe outcomes,
+zero production gaps and no lost prior role. Exact generic-delay,
+conditional-delay and retained-renumber controls fail their intended shared
+comparisons. The [evidence record](oracle-reviews/2026-12-02-topk-native-hook-results.md)
+names authority, generated reach, source-bound RED/GREEN, unchanged budgets,
+full retention and the bounded marker/rank observations. This adds no oracle
+file or receiving-host claim.
+
+Version 1, 2026-12-07: the same
+[support-window owner](../../packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts)
+adds eight penultimate-retirement/changed-row-readmission states: two/three-row
+groups, raw/grouped operators and separate/shared caller results. Each reaches
+five constructed histories in both campaigns; all old histories, model/check,
+100-run budgets and 6,312 registration identities remain. Unchanged actual-root
+and private-refactor full suites each pass 6,344 checks. The valid outgoing-first
+alternative passes 1,425 hook checks and all new reach. A late outgoing-slot read
+fails the sixteen intended law units at outer return; the wrong-penultimate
+control fails only an earlier checkpoint/completion law, not the composite cut.
+The [versioned integration evidence](oracle-reviews/2026-12-01-topk-main-integration.md#penultimate-retirement-and-changed-row-readmission-v1-2026-12-07)
+records adopted authority, exact sources, portable commands, the all-skipped
+setup attempt and nested-cause reporting limits. No production RED, new owner,
+full mutation coverage or public closure claim follows from this strengthening.
+
+Version 1, 2026-12-07: the same primary owner also observes the outer raw
+`getSize(counts)` return/error when a constant-true predicate changes source
+support under unchanged finite bounds. The documented leading-window-prefix
+contract requires an integer in `[0, limit]`, without choosing freshness or
+callback frequency. Twenty-four constructed cells cover widths 1/2/3, full
+retirement/readmission with same/different keys, retained peers, continuous
+support, prior replacement and leaving empty. All reach five histories in each
+campaign after repair; old exact nonmutating prefix checks and budgets remain.
+Actual-root RED precedes the one-state getter and current-length loop repair;
+GREEN passes 6,446 full-package checks and retains all prior 6,344 identities.
+Independent old-getter and old-loop mutants fail their intended outer-return
+capacity/completion laws, with product errors recorded and neighbors passing.
+The [versioned evidence](oracle-reviews/2026-12-01-topk-main-integration.md#counts-prefix-across-source-replacement-v1-2026-12-07)
+keeps blocked clean calibrations and earlier capture diagnostics separate.
+Full changed-function mutation coverage, shipped size and performance remain
+unmeasured; this introduces no oracle owner or new freshness policy.
+
 ### Ordered-loader replacement repair after a later request failure
 
 The existing `ordered-source-loader-state-oracle.test.ts` owner distinguishes
@@ -10883,3 +10938,79 @@ guard still fails the intended comparison. This corrects the oracle's causal
 classification under the existing architecture laws. See the
 [CI repair evidence](oracle-reviews/2026-12-05-ordered-loader-authority-ci.md)
 for the source hashes, controls and controlled-loader limits.
+
+### TopK extractor receiver isolation
+
+The existing support-window owner also checks authored numeric-rank windows
+when an extractor conditionally writes to five dynamic-receiver fields. Raw
+and one-group factories retain source support, selected size and surviving
+indices through input, occupied bulk updates, moves and hidden-anchor reveals.
+Each of the ten receiving states has five constructed histories per campaign;
+original budgets and registration identities remain. Capturing the extractor
+and invoking it unbound removes leaked internal configuration. The
+[integration record](oracle-reviews/2026-12-01-topk-main-integration.md#extractor-receiver-isolation)
+records the actual-checkout public-row RED/GREEN and exact-source 6,248-test
+package result. Receiver identity stays unspecified. Canonical mutation,
+performance and compressed-size closure remain pending on the final source.
+
+### TopK nested comparator admission (2026-12-06)
+
+The existing [support-window owner](../../packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts)
+now attempts same-operator insertion and deletion inside an outer comparator
+after an optional peer flush. Its small/bulk generated histories include both
+typed fifth-argument and ordinary four-argument setup. Eight new required
+states concern public admission and later ordinary completion; handle exposure,
+requested flush and inner comparisons are measured only. Each new state reaches
+five histories per construction in fixed and fresh campaigns. The original
+42 refusal states, model, grammar, seeds and run budgets remain.
+
+The actual checkout rejects the old reset-to-false comparator guard at the
+immediate public refusal comparison, then passes the full package after saving
+and restoring the previous guard on normal return. The
+[integration evidence](oracle-reviews/2026-12-01-topk-main-integration.md#nested-comparator-row-admission-refusal-2026-12-06)
+records source hashes, exact registration retention, RED/GREEN, nearby legal
+controls and mutant distinctions. No state-handle exposure, deferred setup,
+comparison schedule or recovery after an uncaught comparator failure is
+promised. The new evidence does not establish canonical mutation closure,
+provider/framework transfer, compressed size or runtime performance.
+
+### TopK PR scope split (2026-12-07)
+
+Independent Index, join/factory, reducer, MultiSet, structural-identity,
+optimistic-state, reference/identity/optimizer, controller-lifecycle and
+Supabase work, including each complete stronger oracle and its evidence, is
+preserved on local branch `codex/2491-preserved-correctness`. This is a scope
+transfer, not a contract retirement or a mutation-gap allowance. Existing
+TopK, numeric admission, deferred-window restart and provider-window-reentry
+histories and their budgets remain in this PR. Controller numeric ownership
+follows the retained coordinator methods. Historical broad integration
+measurements describe their recorded source compositions and do not establish
+the narrowed branch's runtime, size or mutation results.
+
+The [scope-split record](oracle-reviews/2026-12-07-topk-scope-split.md) records
+6,261 passing IVM checks, retention of all 4,879 TopK/orderBy identities, and
+2,735 passing DB window checks on the narrowed composition. Both typechecks and
+changed-file lint pass. Its app size remains positive by 752 gzip and 746
+Brotli bytes; final runtime and mutation closure remain outstanding.
+
+
+### TopK observation freedom (2026-12-07)
+
+Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-07: option getter access
+count, order and capture phase, exact comparator-call constants, and the minimum
+encoding of a moved-window delta are implementation choices. The existing
+[support-window owner](../../packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts)
+records those measurements diagnostically. Its getter fixtures return stable
+authored configuration while the same global/grouped selected-row checks run.
+A balanced redundant delta pair is allowed when the accumulated signed relation,
+unit live weight, selected rows/size and surviving fractional indices agree.
+
+All history constructions, fixed seeds, run budgets, required receiving states,
+calibrations, extraction/cache checks and source-work mutation comparisons stay.
+Canonical pre-start `getWindow()` remains required by its public documentation
+and the adopted PostgreSQL count interpretation. Runtime speedups and negative
+gzip/Brotli remain separate PR acceptance gates. Historical kills due only to
+the retired exact counters are not current semantic mutation evidence. The
+[observation repair record](oracle-reviews/2026-12-07-topk-observation-freedom.md)
+records permitted-alternative controls, wrong-answer controls and validation
+limits; this decision grants no blanket mutation-coverage closure.
