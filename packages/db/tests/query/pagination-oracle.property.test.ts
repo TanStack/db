@@ -2707,7 +2707,6 @@ registerLimitAdmissionOracle({
   ],
 })
 
-
 describe(`pagination recomputation oracle`, () => {
   // Named regressions and boundary cells of the ordered-window law. Each
   // replays runPaginationScenario, whose comparison is referenceWindowRows.
