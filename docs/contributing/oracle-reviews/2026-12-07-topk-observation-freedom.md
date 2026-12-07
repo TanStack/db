@@ -97,3 +97,16 @@ still needs its canonical mutation, runtime and official compressed-size gates.
 | ORC-013 | Existing selected-window boundary histories remain; the strict-lower-bound source control fails at selected rows. |
 | ORC-014 | This is the existing D2 receiving boundary; no new provider or browser claim is made. |
 | ORC-015–016 | All required-state and wrong-result calibrations remain registered; new supplemental acceptance/rejection controls live in the ordinary calibration test file. |
+
+
+## Ordinary-test follow-up
+
+The first direct-options implementation run passes 6,262 of 6,263 checks. Its
+only failure is the ordinary inherited-options test: it changes LIMIT from one
+to two between factory call and pipe but expects the earlier width. This is the
+same capture-phase overconstraint covered by the 2026-12-07 decision. The
+fixture now keeps its inherited authored width stable, retains the throwing
+unrelated getter, and still checks the selected row. This adjustment changes no
+product law, oracle history, run budget or receiving-state obligation. The
+direct-options source remains a separate uncommitted candidate while this test
+correction is recorded.

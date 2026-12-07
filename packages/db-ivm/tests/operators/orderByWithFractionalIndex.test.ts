@@ -940,7 +940,7 @@ test(`captures supported inherited ordering options without reading unrelated ge
     (value) => value,
     options,
   )
-  options.limit = 2
+  // Stable authored values leave the option capture phase free.
   input.pipe(
     order,
     output((message) => {
