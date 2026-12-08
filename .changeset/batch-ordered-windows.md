@@ -9,3 +9,5 @@ Reduce cold-load work for ordered queries by batching TopK updates and reusing s
 Keep keyed ordered rows intact across mixed-value deletions and later batches, and break equal-time Date ties by row key.
 
 Apply PostgreSQL limit and offset conversion consistently, including unlimited null limits and zero null offsets. Keep the Supabase adapter compatible with nullable core window counts.
+
+A `setWindow` call that rejects because a source's truncate replay failed no longer changes the window state: a later partial `setWindow` keeps inheriting omitted bounds from the last settled window.

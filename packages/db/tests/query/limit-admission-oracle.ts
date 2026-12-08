@@ -15,6 +15,9 @@
  * numeric receiving histories. A failed deferred null reset must also leave
  * the settled bounds for partial moves after a later successful source replay;
  * reloading the live query first would erase the requested state being judged.
+ * The same law applies when a health callback requests another valid window
+ * as replay fails: neither rejected move supplies omitted bounds after a
+ * successful source replay, and the next partial move uses settled bounds.
  * Authored ordinary and single-result builder constructors receive the same
  * conversion before their initial public window and singleton cap are chosen.
  * Count conversion preserves the separate query
@@ -83,6 +86,7 @@ type History = {
   offset: number
   negative: number
   replayRecovery?: ReplayRecovery
+  replayFailureReentry?: boolean
 }
 
 // Each history reconstructs the reported -2 example and threshold neighbors.
@@ -110,6 +114,9 @@ const historyArbitrary: fc.Arbitrary<History> = fc.record(
       `live-reload` as const,
       `source-replay` as const,
     ),
+    // A public health notification can admit another move while the replay
+    // failure is notifying consumers. Omission preserves the earlier controls.
+    replayFailureReentry: fc.boolean(),
   },
   { requiredKeys: [`ranks`, `limit`, `offset`, `negative`] },
 )
@@ -246,6 +253,7 @@ async function runHistory(
   field: BoundField = `limit`,
   replayEnd: `success` | `failure` | `replacement` | `restart` = `success`,
   replayRecovery: ReplayRecovery = `live-reload`,
+  reenterOnReplayFailure = false,
 ): Promise<void> {
   let rows = history.ranks.map((rank, index) => ({ id: index + 1, rank }))
   const initialWindow = { offset: history.offset, limit: history.limit }
@@ -297,6 +305,7 @@ async function runHistory(
     query: builder.limit(initialWindow.limit).offset(initialWindow.offset),
   })
   let unsubscribe = () => {}
+  let unsubscribeHealth = () => {}
   const release = async (error?: Error) => {
     hold = false
     for (const deferred of pending)
@@ -457,11 +466,60 @@ async function runHistory(
             ) {
               const loadError = new Error(`overlapping replay failed`)
               let restart: ReturnType<typeof settlement> | undefined
+              let reentrantAttempt: ReturnType<typeof attempt> | undefined
+              let reentrantOutcome: ReturnType<typeof settlement> | undefined
+              if (reenterOnReplayFailure) {
+                let requestedFromHealth = false
+                // Register only for the controlled replay rejection. The public
+                // callback supplies reentry; no private cleanup clock is read.
+                unsubscribeHealth = live.on(`health:change`, () => {
+                  if (requestedFromHealth) return
+                  requestedFromHealth = true
+                  reentrantAttempt = attempt(() =>
+                    live.utils.setWindow(
+                      field === `limit`
+                        ? { limit: history.limit + 1 }
+                        : { offset: history.offset + 1 },
+                    ),
+                  )
+                  if (!reentrantAttempt.threw)
+                    reentrantOutcome = settlement(reentrantAttempt.result)
+                  reached(`replay failure health callback requested window`)
+                })
+              }
               if (replayEnd === `restart`) {
                 restart = settlement(source.reload())
                 await flushPromises()
                 await release()
               } else await release(loadError)
+              unsubscribeHealth()
+              unsubscribeHealth = () => {}
+              if (reenterOnReplayFailure) {
+                atOracleCheckpoint(
+                  `partial replay outcome`,
+                  `health callback window return`,
+                  () => {
+                    oracleAssertion(
+                      `replay failure notifies health callback`,
+                      () => expect(reentrantAttempt).toBeDefined(),
+                    )
+                    oracleAssertion(
+                      `health callback returns window receipt`,
+                      () => expect(reentrantAttempt?.threw).toBe(false),
+                    )
+                  },
+                )
+                const callbackOutcome = reentrantOutcome
+                if (callbackOutcome) {
+                  await waitForSettlement(callbackOutcome)
+                  atOracleCheckpoint(
+                    `partial replay outcome`,
+                    `health callback window rejected`,
+                    () => checkSettlement(callbackOutcome, loadError),
+                  )
+                  reached(`replay failure callback rejects window`)
+                }
+              }
               for (const pendingMove of [
                 operationOutcome,
                 candidateOutcome,
@@ -526,30 +584,36 @@ async function runHistory(
                   )
                 },
               )
-              await live.utils.setWindow({ offset: 1 })
+              // Each bound is omitted by a next move in its own campaign.
+              // The failed requested bounds deliberately differ from the settled
+              // bounds, so a stale hidden request cannot pass this comparison.
+              const nextMove =
+                reenterOnReplayFailure && field === `offset`
+                  ? { limit: history.limit + 1 }
+                  : { offset: 1 }
+              const nextWindow = { ...initialWindow, ...nextMove }
+              await live.utils.setWindow(nextMove)
               atOracleCheckpoint(
                 `valid next use`,
                 `${replayEnd} ${replayRecovery === `source-replay` ? `source replay partial move` : `partial move`}`,
                 () => {
                   oracleAssertion(
-                    `partial move after replay uses settled limit`,
-                    () =>
-                      expect(live.utils.getWindow()).toEqual({
-                        ...initialWindow,
-                        offset: 1,
-                      }),
+                    `partial move after replay uses settled omitted bound`,
+                    () => expect(live.utils.getWindow()).toEqual(nextWindow),
                   )
                   oracleAssertion(
                     `partial move after replay selects rows`,
                     () =>
                       expect(observe().rows).toEqual(
-                        selected(rows, { ...initialWindow, offset: 1 }),
+                        selected(rows, nextWindow),
                       ),
                   )
                 },
               )
+              if (reenterOnReplayFailure)
+                reached(`reentrant replay failure retains settled next use`)
               reached(`${replayEnd} replay overlap`)
-              if (replayRecovery === `source-replay`)
+              if (replayRecovery === `source-replay` && candidate === null)
                 reached(`failed SQL null replay retains settled next use`)
               return
             }
@@ -625,7 +689,13 @@ async function runHistory(
       })
       reached(`next-use`)
     },
-    () => [release, unsubscribe, () => live.cleanup(), () => source.cleanup()],
+    () => [
+      release,
+      unsubscribeHealth,
+      unsubscribe,
+      () => live.cleanup(),
+      () => source.cleanup(),
+    ],
   )
 }
 
@@ -682,6 +752,22 @@ async function judgeLimitHistory(
         field,
         `failure`,
         `source-replay`,
+      )
+    if (
+      history.replayRecovery === `source-replay` &&
+      history.replayFailureReentry
+    )
+      await runHistory(
+        history,
+        path,
+        false,
+        reached,
+        field === `limit` ? history.limit + 3 : history.offset + 4,
+        false,
+        field,
+        `failure`,
+        `source-replay`,
+        true,
       )
   }
 }
@@ -742,7 +828,12 @@ export function registerLimitAdmissionOracle(options: {
               states: [
                 ...states,
                 ...(!negative && path === `replay-pending`
-                  ? [`failed SQL null replay retains settled next use`]
+                  ? [
+                      `failed SQL null replay retains settled next use`,
+                      `replay failure health callback requested window`,
+                      `replay failure callback rejects window`,
+                      `reentrant replay failure retains settled next use`,
+                    ]
                   : []),
               ],
               constructed: [
@@ -761,6 +852,19 @@ export function registerLimitAdmissionOracle(options: {
                         build: (generated: History): History => ({
                           ...generated,
                           replayRecovery: `source-replay`,
+                        }),
+                      },
+                      {
+                        name: `health callback move during failed replay`,
+                        enters: [
+                          `replay failure health callback requested window`,
+                          `replay failure callback rejects window`,
+                          `reentrant replay failure retains settled next use`,
+                        ],
+                        build: (generated: History): History => ({
+                          ...generated,
+                          replayRecovery: `source-replay`,
+                          replayFailureReentry: true,
                         }),
                       },
                     ]

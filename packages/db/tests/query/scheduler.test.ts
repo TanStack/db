@@ -1654,9 +1654,11 @@ describe(`live query scheduler`, () => {
         truncate: vi.fn(),
       } as unknown as BuilderSyncConfig
       const builderInternals = builder as unknown as {
-        graphCache: FullSyncState[`graph`]
-        inputsCache: FullSyncState[`inputs`]
-        pipelineCache: FullSyncState[`pipeline`]
+        maybeCompileBasePipeline: () => [
+          FullSyncState[`graph`],
+          FullSyncState[`inputs`],
+          FullSyncState[`pipeline`],
+        ]
         collectionSources: Array<{
           sourceId: string
           alias: string
@@ -1667,13 +1669,15 @@ describe(`live query scheduler`, () => {
           state: FullSyncState,
         ) => () => void
       }
+      const [graph, inputs, pipeline] =
+        builderInternals.maybeCompileBasePipeline()
       const syncState = {
         messagesCount: 0,
         unsubscribeCallbacks: new Set<() => void>(),
         subscribedToAllCollections: false,
-        graph: builderInternals.graphCache,
-        inputs: builderInternals.inputsCache,
-        pipeline: builderInternals.pipelineCache,
+        graph,
+        inputs,
+        pipeline,
       } as unknown as FullSyncState
       const sourceIdFor = (collection: object): string => {
         const source = builderInternals.collectionSources.find(

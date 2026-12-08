@@ -122,6 +122,21 @@ type SyncMethods<TResult extends object> = Parameters<
   SyncConfig<TResult>[`sync`]
 >[0]
 
+// One compiled base pipeline. Cells stay independently optional while
+// compiling; cleanup empties this same array instead of replacing it.
+type BasePipelineCache = Partial<CompiledBasePipeline>
+
+/** After maybeCompileBasePipeline, the graph, inputs and pipeline exist. */
+type CompiledBasePipeline = [
+  graph: D2,
+  inputs: Record<string, RootStreamBuilder<unknown>>,
+  pipeline: ResultStream,
+  sourceWhereClauses?: Map<string, BasicExpression<boolean>>,
+  resolve?: ValueResolver,
+  facades?: ReturnType<typeof materializeCompilation>[`facades`],
+  includesRuntime?: IncludesRuntime,
+]
+
 export class CollectionConfigBuilder<
   TContext extends Context,
   TResult extends object = GetResult<TContext>,
@@ -237,15 +252,12 @@ export class CollectionConfigBuilder<
     CollectionConfigBuilder<any, any>
   >()
 
-  private graphCache: D2 | undefined
-  private inputsCache: Record<string, RootStreamBuilder<unknown>> | undefined
-  private pipelineCache: ResultStream | undefined
-  public sourceWhereClausesCache:
-    Map<string, BasicExpression<boolean>> | undefined
-  private valueResolverCache: ValueResolver | undefined
-  private includesRuntimeCache: IncludesRuntime | undefined
-  private bucketFacadesCache:
-    ReturnType<typeof materializeCompilation>[`facades`] | undefined
+  private basePipeline: BasePipelineCache = []
+
+  get sourceWhereClausesCache():
+    Map<string, BasicExpression<boolean>> | undefined {
+    return this.basePipeline[3]
+  }
   private readonly includeSourceIds = new Set<string>()
 
   // Map of opaque source ID to subscription
@@ -438,8 +450,20 @@ export class CollectionConfigBuilder<
       offset: normalizeWindowCount(offset) ?? 0,
       limit: normalizeWindowCount(limit) ?? null,
     }
-    const request = ++this.windowRequestGeneration
     const sourceRecovery = this.pendingSourceRecovery()
+    // Refusal cannot supersede a deferred request that still owns clearing
+    // its abandoned requested bounds.
+    if (!sourceRecovery && this.hasFailedSourceRecovery()) {
+      return (this.latestWindowRequest = Promise.reject(
+        this.lastSubsetError ??
+          new Error(
+            devBuild() && process.env.NODE_ENV !== `production`
+              ? `Source recovery failed`
+              : codedMessage(147),
+          ),
+      ))
+    }
+    const request = ++this.windowRequestGeneration
     if (sourceRecovery) {
       // Deferred moves still become the newest requested window. Later partial
       // moves inherit it while publication remains on the settled window.
@@ -483,16 +507,6 @@ export class CollectionConfigBuilder<
         throw error
       })
       return (this.latestWindowRequest = deferred)
-    }
-    if (this.hasFailedSourceRecovery()) {
-      return (this.latestWindowRequest = Promise.reject(
-        this.lastSubsetError ??
-          new Error(
-            devBuild() && process.env.NODE_ENV !== `production`
-              ? `Source recovery failed`
-              : codedMessage(147),
-          ),
-      ))
     }
     const windowOperationGeneration = ++this.windowOperationGeneration
     const loadOperation =
@@ -1097,13 +1111,7 @@ export class CollectionConfigBuilder<
 
     // Reset caches so a fresh graph/pipeline is compiled on next start
     // This avoids reusing a finalized D2 graph across GC restarts
-    this.graphCache = undefined
-    this.inputsCache = undefined
-    this.pipelineCache = undefined
-    this.sourceWhereClausesCache = undefined
-    this.valueResolverCache = undefined
-    this.bucketFacadesCache = undefined
-    this.includesRuntimeCache = undefined
+    this.basePipeline.length = 0
 
     // Reset lazy source alias state
     this.lazySources.clear()
@@ -1128,16 +1136,16 @@ export class CollectionConfigBuilder<
    * Compiles the query pipeline with all declared aliases.
    */
   private compileBasePipeline() {
-    this.graphCache = new D2()
+    this.basePipeline[0] = new D2()
     const inputs = createSourceRecord<RootStreamBuilder<unknown>>()
     for (const source of this.collectionSources) {
-      inputs[source.sourceId] = this.graphCache.newInput<any>()
+      inputs[source.sourceId] = this.basePipeline[0].newInput<any>()
     }
-    this.inputsCache = inputs
+    this.basePipeline[1] = inputs
 
     const compilation = compileCollectionQuery(
       this.query,
-      this.inputsCache as Record<string, KeyedStream>,
+      this.basePipeline[1] as Record<string, KeyedStream>,
       this.collections,
       this.subscriptions,
       this.lazySourcesCallbacks,
@@ -1163,30 +1171,30 @@ export class CollectionConfigBuilder<
       : getKey && this.hasJoins(this.query)
         ? reducePublicKeys(compilation, getKey)
         : { pipeline: compilation.pipeline, facades: undefined }
-    this.pipelineCache = materialized.pipeline
-    this.sourceWhereClausesCache = compilation.sourceWhereClauses
-    this.valueResolverCache =
+    this.basePipeline[2] = materialized.pipeline
+    this.basePipeline[3] = compilation.sourceWhereClauses
+    this.basePipeline[4] =
       `resolve` in materialized ? materialized.resolve : undefined
-    this.bucketFacadesCache = materialized.facades
-    this.includesRuntimeCache = includesRuntime
+    this.basePipeline[5] = materialized.facades
+    this.basePipeline[6] = includesRuntime
 
     const missingSources = this.collectionSources
       .map((source) => source.sourceId)
-      .filter((sourceId) => !Object.hasOwn(this.inputsCache!, sourceId))
+      .filter((sourceId) => !Object.hasOwn(this.basePipeline[1]!, sourceId))
     if (missingSources.length > 0) {
       throw new MissingAliasInputsError(missingSources)
     }
   }
 
   private maybeCompileBasePipeline() {
-    if (!this.graphCache || !this.inputsCache || !this.pipelineCache) {
+    if (
+      !this.basePipeline[0] ||
+      !this.basePipeline[1] ||
+      !this.basePipeline[2]
+    ) {
       this.compileBasePipeline()
     }
-    return {
-      graph: this.graphCache!,
-      inputs: this.inputsCache!,
-      pipeline: this.pipelineCache!,
-    }
+    return this.basePipeline
   }
 
   private extendPipelineWithChangeProcessing(
@@ -1194,7 +1202,15 @@ export class CollectionConfigBuilder<
     syncState: SyncState,
   ): FullSyncState {
     const { begin, commit } = config
-    const { graph, inputs, pipeline } = this.maybeCompileBasePipeline()
+    const [
+      graph,
+      inputs,
+      pipeline,
+      ,
+      resolve,
+      facadeCompilations,
+      includesRuntime,
+    ] = this.maybeCompileBasePipeline() as CompiledBasePipeline
 
     // Accumulator for changes across all output callbacks within a single graph run.
     // This allows us to batch all changes from intermediate join states into a single
@@ -1217,8 +1233,6 @@ export class CollectionConfigBuilder<
     // facade state. With includes, the adapter also strips private route
     // state at publication, even when every include is inline. A joined
     // query with a custom key is materialized for key reduction only.
-    const facadeCompilations = this.bucketFacadesCache
-    const includesRuntime = this.includesRuntimeCache
     const bucketFacades =
       facadeCompilations && includesRuntime
         ? includesRuntime.createBucketFacades(
@@ -1227,7 +1241,7 @@ export class CollectionConfigBuilder<
             (count) => {
               syncState.messagesCount += count
             },
-            this.valueResolverCache!,
+            resolve!,
           )
         : undefined
     if (bucketFacades) {

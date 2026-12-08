@@ -10994,6 +10994,15 @@ changed-file lint pass. Its app size remains positive by 752 gzip and 746
 Brotli bytes; final runtime and mutation closure remain outstanding.
 
 
+The scope split also lost an existing structural-identity model correction.
+Its symbol-aware unary-cycle guard and generated neighboring histories are
+restored in the existing owner, without hashing production or law changes.
+The [restoration record](oracle-reviews/2026-12-07-structural-cycle-model-restoration.md)
+records the failing original replay, 92 passing repaired checks, five histories
+per construction in each campaign, a rejected production mutant and failed
+missing-reach controls. Other transferred structural work remains separate.
+
+
 ### TopK observation freedom (2026-12-07)
 
 Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-07: option getter access
@@ -11043,3 +11052,39 @@ resolve the wider core IR types without adding a private-layout law. The
 [CI compatibility record](oracle-reviews/2026-12-07-supabase-null-count-ci.md)
 records public-owner GREEN before/after, separate type-level RED/GREEN, build
 success and unrun real-provider/mutation limits.
+
+
+### Publication context and wrapper names: open owner gaps (2026-12-08)
+
+The final ownership trace for #2501 found two gaps on `main`. This pull request
+restores both functions to their form on `main`, so it owes neither gap. Both
+are recorded here with their needed witnesses.
+
+`src/scheduler.ts#getActivePublicationContext` supplies the default scheduler
+context for a live-query graph run outside an optimistic transaction
+(`src/query/live/graph-scheduler.ts`). The coherent-publication owner
+(`includes-publication.plain-write-checkpoints`) rejects a mutant that returns
+a wrong context id. A mutant that always returns `undefined` passes it, and
+also passes the subscription-lifecycle publication owner. That mutant is
+publicly observable. Take one source joined to itself
+(`from({ a: S }).join({ b: S }, ({ a, b }) => eq(a.id, b.id))`) and make one
+plain sync commit that updates the shared row from `v: 1` to `v: 2`.
+Production delivers one callback with `{ av: 2, bv: 2 }`. The mutant first
+delivers a torn `{ av: 2, bv: 1 }`, which breaks "Coherent publication" in the
+live-query ARCHITECTURE.md. The owner's Q1 joins distinct Collections, and its
+Q2 reads only Q1. **Needed witness:** a shared-source shape, such as a
+self-join or a Q2 that reads both Q1 and Q1's source, in the owner's
+publication shape cells. The owner is the includes publication oracle.
+
+`src/query/builder/wrapper-identity.ts#registerIncludeWrapper` and
+`#registerCaseWhenWrapper` have no `owns` entry. The aggregate select owner
+(`aggregate.select-shapes`) kills a dropped registration, a dropped include
+query or runtime, and dropped or reversed `caseWhen` arguments through public
+selects. A wrong include kind fails `includes-functional-projection`. The
+registered **name** is observed nowhere: it appears only in error text such as
+"toArray() cannot be used inside expressions". The aggregate admission
+comparison checks only whether compilation throws, and ordinary tests check the
+text. **Needed witness:** an admission-error observation that includes the
+wrapper name, followed by `owns` entries for both registration functions on
+`aggregate.select-shapes`. `registerWrapper` has no caller in the repository
+and no public export, so it is dead code on `main`.

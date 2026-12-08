@@ -50,3 +50,12 @@ provider receiver and states the unrun local path. ORC-015 adds four declared
 states with five constructed bases per campaign. ORC-016 keeps registrations
 on oracleProperty. No design-grammar trigger was introduced: this adds no law,
 model-state simplification or gap report.
+
+## Update, 2026-12-08
+
+The final gap report on `src/serialize.ts` (seed 409033) found that no oracle kills either mutant on the two serializer guards. They also survive on the `join`, `groupBy`, `having`, `orderBy` and `distinct` assignments in `serializeQueryIR`. No legal history can observe them:
+- `experimental_queryOnce` reads only `from`, `select`, `where` and `singleResult` from the serialized IR.
+- The server path admits only queries whose raw IR sets no other clause.
+- The serialized IR never leaves the package.
+
+`serializeQueryIR` now serializes only those four clauses. The now-unused `serializeJoinClause` and `serializeOrderByClause` are removed. This removes the nullable-count guards with them, and the type compatibility no longer needs a serializer change. The `SerializedQueryIR` type keeps its wider shape for `queryIrToSearch`, which unit tests drive directly. The package suite passes (2,052 tests, no type errors). The controlled and real-provider gap reports are rerun on this source.

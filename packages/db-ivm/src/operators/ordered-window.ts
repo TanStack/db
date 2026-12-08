@@ -13,7 +13,7 @@ export type OrderingWindowOptions<Ve> = OrderByOptions<Ve> & {
   setWindowFn?: TopKWithFractionalIndexOptions[`setWindowFn`]
 }
 
-/** Bind dispatch to the public entry point; capture its authored options once. */
+/** Bind grouped/global dispatch while passing authored options to the operator. */
 export function createOrderedWindow(
   Operator: typeof TopKWithFractionalIndexOperator,
 ) {
@@ -28,19 +28,6 @@ export function createOrderedWindow(
   ) {
     type KeyType = T extends KeyValue<infer K, unknown> ? K : never
     type ValueType = T extends KeyValue<unknown, infer V> ? V : never
-    const authored = options as
-      | (OrderingWindowOptions<Ve> & {
-          groupKeyFn?: (key: KeyType, value: ValueType) => unknown
-        })
-      | undefined
-    const windowOptions = {
-      limit: options?.limit,
-      offset: options?.offset,
-      setSizeCallback: options?.setSizeCallback,
-      setWindowFn: options?.setWindowFn,
-      groupKeyFn: authored?.groupKeyFn,
-      valueExtractor,
-    }
     const comparator =
       options?.comparator ??
       ((a: Ve, b: Ve) => {
@@ -54,7 +41,13 @@ export function createOrderedWindow(
       any,
       Ve
     >
-    const operator = unaryOperator(Constructor, comparator, windowOptions)
+    const operator = unaryOperator(
+      Constructor,
+      comparator,
+      options ?? {},
+      undefined,
+      valueExtractor,
+    )
     return (
       stream: IStreamBuilder<T>,
     ): IStreamBuilder<[KeyType, [ValueType, string]]> =>

@@ -42,22 +42,11 @@ export function binarySearch<T, TValue = T>(
  * Handles mixed types by ordering strings before numbers.
  */
 export function compareKeys(a: string | number, b: string | number): number {
-  // Same type: compare directly
-  if (typeof a === typeof b) {
-    if (typeof a === `number`) {
-      const aIsNaN = Number.isNaN(a)
-      const bIsNaN = Number.isNaN(b)
-      if (aIsNaN || bIsNaN) {
-        if (aIsNaN && bIsNaN) return 0
-        return aIsNaN ? 1 : -1
-      }
-    }
-    if (a < b) return -1
-    if (a > b) return 1
-    return 0
-  }
-  // Different types: strings come before numbers
-  return typeof a === `string` ? -1 : 1
+  if (typeof a !== typeof b) return typeof a === `string` ? -1 : 1
+  if (a === b) return 0
+  // NaN follows every other numeric key and equals itself for key identity.
+  if (Number.isNaN(a)) return Number.isNaN(b) ? 0 : 1
+  return a < b || Number.isNaN(b) ? -1 : 1
 }
 
 type CanonicalValue =

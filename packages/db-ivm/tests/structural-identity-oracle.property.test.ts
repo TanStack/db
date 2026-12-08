@@ -62,9 +62,11 @@ import type {
  * 200-byte binary value) are shared by id across both sides, so one id is one
  * object and two ids are two objects that D2 tells apart by reference. A
  * `cycle` is an array that holds itself; two of them are equal under D2, as is
- * an array that only wraps one (the unfolding is the same), and the depth cap
- * ends the identity's recursion on them. Their builds vary array subclasses, object prototypes, key order,
- * and non-enumerable symbols; D2 identity ignores those differences.
+ * an unadorned array that only wraps one (the unfolding is the same). An
+ * enumerable string or symbol field on that wrapper remains a separate key.
+ * The depth cap ends the identity's recursion on them. Their builds vary
+ * array subclasses, object prototypes, key order, and non-enumerable symbols;
+ * D2 identity ignores those differences.
  * Independent pairs use two specs. Strings and keys include every separator
  * the identity uses and digits, so an encoding that loses where one part
  * ends fails law 2. Values include distinct symbols with the same description,
@@ -86,7 +88,11 @@ import type {
  * `lastIndex`), `container-at-depth-cap` (a depth-gated value at nesting
  * depth 4, ineligible by depth alone), `container-below-depth-cap` (one at
  * depth 3, the last eligible level), and, in the independent-pair grammar
- * only, `nan-last-index`.
+ * only, `nan-last-index`. Both grammars construct a
+ * `symbol-bearing-cycle-wrapper`: an array whose sole indexed member unfolds
+ * to a cycle and whose enumerable symbol field contributes a separate key.
+ * Its payload and nested wrapping vary with each campaign base, so cyclic
+ * unfolding cannot erase container-owned fields.
  * Fixed pairs cover distinct symbols with the same description, and different
  * object kinds with the same body. Hand-written collision pairs are ordinary
  * tests in structural-identity.test.ts. Fixed representation witnesses verify that the driver reaches each
@@ -435,8 +441,14 @@ function normal(spec: Spec): string | undefined {
       const items = parts(spec.items)
       if (items === undefined) return undefined
       // A self-holding array is its own infinite unfolding, so D2 cannot tell
-      // it from an array that only wraps one: both are `[[[...]]]` forever.
-      if (items.length === 1 && items[0] === CYCLE && spec.extra === undefined)
+      // it from an unadorned array that only wraps one: both are `[[[...]]]`
+      // forever. Extra enumerable keys still distinguish the wrapper.
+      if (
+        items.length === 1 &&
+        items[0] === CYCLE &&
+        spec.extra === undefined &&
+        spec.symbol === undefined
+      )
         return CYCLE
       const base = `array:${JSON.stringify(items)}`
       const extra = spec.extra === undefined ? `` : normal(spec.extra)
@@ -595,6 +607,7 @@ type ReachState =
   | `container-at-depth-cap`
   | `container-below-depth-cap`
   | `nan-last-index`
+  | `symbol-bearing-cycle-wrapper`
 function gatedDepths(spec: Spec, depth: number, out: Array<number>): void {
   const child = (item: Spec | null | undefined, at: number) => {
     if (item) gatedDepths(item, at, out)
@@ -667,6 +680,20 @@ function nodesOf(spec: Spec, out: Array<Spec> = []): Array<Spec> {
   }
   return out
 }
+// This is a grammar predicate, not the normal-form model: only the cycle and
+// indexed wrappers with no extra enumerable keys have an infinite unary path.
+function unadornedCycle(spec: Spec | null): boolean {
+  if (spec === null) return false
+  if (spec.k === `cycle`) return true
+  if (spec.k === `deep`) return unadornedCycle(spec.v)
+  return (
+    spec.k === `array` &&
+    spec.items.length === 1 &&
+    spec.extra === undefined &&
+    spec.symbol === undefined &&
+    unadornedCycle(spec.items[0]!)
+  )
+}
 function reachOf(specs: ReadonlyArray<Spec>): Set<ReachState> {
   const states = new Set<ReachState>()
   for (const spec of specs) {
@@ -678,6 +705,13 @@ function reachOf(specs: ReadonlyArray<Spec>): Set<ReachState> {
       states.add(`container-below-depth-cap`)
     for (const node of nodesOf(spec)) {
       if (node.k === `cycle`) states.add(`cycle`)
+      if (
+        node.k === `array` &&
+        node.items.length === 1 &&
+        node.symbol !== undefined &&
+        unadornedCycle(node.items[0]!)
+      )
+        states.add(`symbol-bearing-cycle-wrapper`)
       if (node.k === `ref`) states.add(`reference-member`)
       if (node.k === `regexp` && typeof node.lastIndex !== `number`)
         states.add(`reference-header`)
@@ -953,6 +987,15 @@ const independentFixedHistories = (
         extra: { k: `leaf`, i: 3 },
       },
     ],
+    [
+      `a bare cycle and a wrapper with an enumerable symbol`,
+      { k: `cycle` },
+      {
+        k: `array`,
+        items: [{ k: `cycle` }],
+        symbol: { k: `leaf`, i: 0 },
+      },
+    ],
   ] as Array<[string, Spec, Spec]>
 ).map(([name, left, right]) => ({
   name: `agrees with D2 value identity for ${name}`,
@@ -1031,6 +1074,11 @@ function expectRepresentation(
 // sides. An object nested four deep enters both depth states: its arrays
 // sit at depths 0 to 3 and it sits at the cap.
 const CYCLE_SPEC: Spec = { k: `cycle` }
+const symbolCycle = (symbol: Spec, member: Spec = CYCLE_SPEC): Spec => ({
+  k: `array`,
+  items: [member],
+  symbol,
+})
 const fnRef = (id: number): Spec => ({ k: `ref`, kind: `fn`, id })
 const refHeader = (id: number): Spec => ({
   k: `regexp`,
@@ -1068,6 +1116,14 @@ const equalConstructed: ReadonlyArray<
     enters: [`container-below-depth-cap`],
     build: ([, coins]) => [[BELOW_CAP, BELOW_CAP], coins],
   },
+  {
+    name: `a symbol-bearing cyclic wrapper on both sides`,
+    enters: [`symbol-bearing-cycle-wrapper`],
+    build: ([[payload], coins]) => {
+      const wrapper = symbolCycle(payload)
+      return [[wrapper, wrapper], coins]
+    },
+  },
 ]
 const independentConstructed: ReadonlyArray<ConstructedHistory<[Spec, Spec]>> =
   [
@@ -1095,6 +1151,23 @@ const independentConstructed: ReadonlyArray<ConstructedHistory<[Spec, Spec]>> =
       name: `two RegExps with a NaN lastIndex`,
       enters: [`nan-last-index`],
       build: () => [NAN_REGEXP, NAN_REGEXP],
+    },
+    {
+      name: `a bare cycle beside a symbol-bearing wrapper`,
+      enters: [`symbol-bearing-cycle-wrapper`],
+      build: ([payload]) => [CYCLE_SPEC, symbolCycle(payload)],
+    },
+    {
+      name: `a symbol-bearing cycle wrapper beside an unadorned wrapper`,
+      enters: [`symbol-bearing-cycle-wrapper`],
+      build: ([payload, shape]) => {
+        const member: Spec = {
+          k: `deep`,
+          depth: 3 + (nodesOf(shape).length % 4),
+          v: CYCLE_SPEC,
+        }
+        return [symbolCycle(payload, member), { k: `array`, items: [member] }]
+      },
     },
   ]
 
@@ -1125,6 +1198,7 @@ describe(`structuralIdentity`, () => {
         `reference-header`,
         `container-at-depth-cap`,
         `container-below-depth-cap`,
+        `symbol-bearing-cycle-wrapper`,
       ],
       constructed: equalConstructed,
     },
@@ -1171,6 +1245,7 @@ describe(`structuralIdentity`, () => {
         `container-at-depth-cap`,
         `container-below-depth-cap`,
         `nan-last-index`,
+        `symbol-bearing-cycle-wrapper`,
       ],
       constructed: independentConstructed,
     },
@@ -1235,6 +1310,25 @@ describe(`structuralIdentity`, () => {
                     : { rightIdentity: `{:0:` }),
                 },
               })),
+      },
+      {
+        name: `rejects cyclic unfolding that erases an enumerable symbol`,
+        law: `model vs equalHashValues`,
+        history: {
+          constructed: `a bare cycle beside a symbol-bearing wrapper`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `value identity`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as Record<string, unknown>),
+                    equal: true,
+                  },
+                }
+              : entry,
+          ),
       },
     ],
   })
