@@ -7,9 +7,14 @@ import {
   eq,
   liveQueryCollectionOptions,
 } from '../../src/query/index.js'
+import {
+  prepareLiveQueryValue,
+  resumeDeferredLiveQueryCollections,
+} from '../../src/live-query-options.js'
 import { createTransaction } from '../../src/transactions.js'
 import { differs, pass } from '../oracle-property.js'
 import type { Collection } from '../../src/collection/index.js'
+import type { DeferredLiveQueryCollections } from '../../src/live-query-options.js'
 import type { Observation, Verdict } from '../oracle-property.js'
 
 // The model, history grammar, production driver and check of
@@ -18,11 +23,12 @@ import type { Observation, Verdict } from '../oracle-property.js'
 // witness can run them without registering the oracle's tests.
 
 export type Construction = (typeof constructions)[number]
+export type DeferredStart = (typeof deferredStarts)[number]
 export type Write = { source: `A` | `B`; key: 1 | 2; value: 0 | 1 | null }
 export type History = {
   shape: `chain` | `diamond`
   inner: Construction
-  joined: Construction
+  joined: Construction | DeferredStart
   transactions: Array<Array<Write>>
 }
 
@@ -31,6 +37,16 @@ export const constructions = [
   `options`,
   `replaced-utils`,
   `client`,
+] as const
+// Two more paths build the joined reader as `DbClient.preloadLiveQuery()` and
+// a framework render do, inside a scheduling context: the first
+// transaction's `mutate()` callback, or a change publication of another
+// Collection before the transactions. The client defers the sync start of
+// each Collection that it binds from a descriptor, starts the reader, and
+// then resumes those sync starts.
+export const deferredStarts = [
+  `preload-in-transaction`,
+  `preload-in-publication`,
 ] as const
 const writeArb = fc.record({
   source: fc.constantFrom(`A` as const, `B` as const),
@@ -69,7 +85,7 @@ const transactionArb = fc
 export const historyArb: fc.Arbitrary<History> = fc.record({
   shape: fc.constantFrom(`chain` as const, `diamond` as const),
   inner: fc.constantFrom(...constructions),
-  joined: fc.constantFrom(...constructions),
+  joined: fc.constantFrom(...constructions, ...deferredStarts),
   transactions: fc.array(transactionArb, {
     minLength: 1,
     maxLength: maxTransactions,
@@ -84,6 +100,15 @@ export const readerFirstStates = {
   options: `B written before A, inner built from its options`,
   'replaced-utils': `B written before A, inner built from its options with replaced utils`,
   client: `B written before A, inner built by DbClient.collection()`,
+} as const
+
+// The state in which a reader that schedules every dependency's graph run
+// calls one that has no sync run: the reader starts in a scheduling context
+// while the client holds back the sync start of `inner`, which only a
+// descriptor that the client binds allows.
+export const deferredStartStates = {
+  'preload-in-transaction': `a reader starts in a transaction while a live-query Collection it reads has a deferred sync start`,
+  'preload-in-publication': `a reader starts in a change publication while a live-query Collection it reads has a deferred sync start`,
 } as const
 
 type JoinedRow = {
@@ -176,28 +201,67 @@ function sourceCollection(name: string): Collection<Row, number> {
 // query type still generic here, TypeScript cannot choose an overload of
 // `createCollection` or `collectionOptions`, so the other two paths cast to
 // the standalone path's Collection type.
+// The `DbClient` path also returns its descriptor: a query that the client
+// binds reads it, so the client can defer its sync start.
 function liveQueryCollection(
   construction: Construction,
   client: DbClient,
   name: string,
   query: Parameters<typeof liveQueryCollectionOptions>[0][`query`],
-): Collection<any, string | number> {
+): { collection: Collection<any, string | number>; source: unknown } {
   const id = `dependency-publication-${name}-${sequence++}`
   if (construction === `standalone`)
-    return createLiveQueryCollection({ id, query } as never)
+    return built(createLiveQueryCollection({ id, query } as never))
   if (construction === `options`)
-    return createCollection(liveQueryCollectionOptions({ id, query }) as never)
+    return built(
+      createCollection(liveQueryCollectionOptions({ id, query }) as never),
+    )
   if (construction === `replaced-utils`)
-    return createCollection({
-      ...liveQueryCollectionOptions({ id, query }),
-      utils: { replaced: () => true },
-    } as never)
-  return client.collection(
-    collectionOptions(
-      id,
-      () => liveQueryCollectionOptions({ id, query }) as never,
-    ),
-  ) as never
+    return built(
+      createCollection({
+        ...liveQueryCollectionOptions({ id, query }),
+        utils: { replaced: () => true },
+      } as never),
+    )
+  const descriptor = collectionOptions(
+    id,
+    () => liveQueryCollectionOptions({ id, query }) as never,
+  )
+  return {
+    collection: client.collection(descriptor) as never,
+    source: descriptor,
+  }
+}
+
+function built(collection: Collection<any, any>): {
+  collection: Collection<any, string | number>
+  source: unknown
+} {
+  return { collection, source: collection }
+}
+
+// Another Collection whose sync writes one row on demand, so that a change
+// publication can run the reader's start.
+function publicationTrigger() {
+  let publish: (() => void) | undefined
+  const trigger = createCollection<Row, number>({
+    id: `dependency-publication-trigger-${sequence++}`,
+    getKey: (row) => row.id,
+    startSync: true,
+    sync: {
+      sync: ({ begin, write, commit, markReady }) => {
+        publish = () => {
+          begin()
+          write({ type: `insert`, value: { id: 1, value: 0 } })
+          commit()
+        }
+        begin()
+        commit()
+        markReady()
+      },
+    },
+  })
+  return { trigger, publish: () => publish!() }
 }
 
 // A published row leaves out the side that a full join did not match.
@@ -247,6 +311,9 @@ export async function driver(
   splitOpening = false,
 ): Promise<void> {
   if (readerFirst(history)) observe(`reach`, readerFirstStates[history.inner])
+  const deferredStart = deferredStarts.find((path) => path === history.joined)
+  if (deferredStart && history.inner === `client`)
+    observe(`reach`, deferredStartStates[deferredStart])
   const client = new DbClient()
   const A = sourceCollection(`A`)
   const B = sourceCollection(`B`)
@@ -258,29 +325,34 @@ export async function driver(
       ? liveQueryCollection(history.inner, client, `inner-b`, (q) =>
           q.from({ b: B }).select(({ b }) => ({ id: b.id, value: b.value })),
         )
-      : B
-  const query = (q: any) =>
+      : built(B)
+  const joinOf = (a: unknown, b: unknown) => (q: any) =>
     q
-      .from({ a: inner })
-      .join({ b: right }, ({ a, b }: any) => eq(a.id, b.id), `full`)
-      .select(({ a, b }: any) => ({
-        aId: a.id,
-        aValue: a.value,
-        bId: b.id,
-        bValue: b.value,
+      .from({ a })
+      .join(
+        { b },
+        ({ a: left, b: other }: any) => eq(left.id, other.id),
+        `full`,
+      )
+      .select(({ a: left, b: other }: any) => ({
+        aId: left.id,
+        aValue: left.value,
+        bId: other.id,
+        bValue: other.value,
       }))
-  const joined = liveQueryCollection(history.joined, client, `joined`, query)
+  const query = joinOf(inner.collection, right.collection)
   const fromCollection = batchRecorder()
   const fromEffect = batchRecorder()
   const tx = createTransaction({
     mutationFn: async () => {},
     autoCommit: false,
   })
-  let subscription: ReturnType<typeof joined.subscribeChanges> | undefined
+  let joined: Collection<any, string | number> | undefined
+  let subscription: { unsubscribe: () => void } | undefined
   let effect: ReturnType<typeof createEffect> | undefined
-  try {
-    await joined.preload()
-    subscription = joined.subscribeChanges((changes) =>
+  const subscribe = (reader: Collection<any, string | number>) => {
+    joined = reader
+    subscription = reader.subscribeChanges((changes) =>
       fromCollection.record(
         changes.map((change) => ({
           kind: change.type === `delete` ? `delete` : `set`,
@@ -300,6 +372,53 @@ export async function driver(
           })),
         ),
     })
+  }
+  // The client's path: bind the query, deferring the sync start of each
+  // Collection it binds from a descriptor, start the reader, then resume.
+  const startDeferred = () => {
+    const deferred: DeferredLiveQueryCollections = new Set()
+    const prepared = prepareLiveQueryValue(
+      {
+        id: `dependency-publication-joined-${sequence++}`,
+        query: joinOf(inner.source, right.source),
+      },
+      client,
+      deferred,
+    ) as object
+    subscribe(
+      createLiveQueryCollection({ ...prepared, startSync: true } as never),
+    )
+    resumeDeferredLiveQueryCollections(deferred)
+  }
+  const trigger =
+    deferredStart === `preload-in-publication`
+      ? publicationTrigger()
+      : undefined
+  try {
+    if (deferredStart === undefined) {
+      const reader = liveQueryCollection(
+        history.joined as Construction,
+        client,
+        `joined`,
+        query,
+      ).collection
+      await reader.preload()
+      subscribe(reader)
+    }
+    if (trigger) {
+      const failures: Array<unknown> = []
+      const listener = trigger.trigger.subscribeChanges(() => {
+        try {
+          if (!joined) startDeferred()
+        } catch (error) {
+          failures.push(error)
+        }
+      })
+      trigger.publish()
+      listener.unsubscribe()
+      if (failures.length > 0) throw failures[0]
+      if (!joined) throw new Error(`the change publication did not run`)
+    }
     // Writes turn into an insert, update, or delete from the history alone.
     const present = { A: new Set<number>(), B: new Set<number>() }
     const apply = (write: Write) => {
@@ -319,22 +438,32 @@ export async function driver(
       }
     }
     for (const [index, writes] of history.transactions.entries()) {
-      if (splitOpening && index === 0)
+      const opening =
+        index === 0 && deferredStart === `preload-in-transaction`
+          ? startDeferred
+          : () => {}
+      if (splitOpening && index === 0) {
+        tx.mutate(opening)
         for (const write of writes) tx.mutate(() => apply(write))
-      else tx.mutate(() => writes.forEach(apply))
+      } else
+        tx.mutate(() => {
+          opening()
+          writes.forEach(apply)
+        })
       observe(`transaction ${index}`, {
         collection: fromCollection.take(),
         effect: fromEffect.take(),
-        rows: sortRows([...joined.values()].map(joinedRow)),
+        rows: sortRows([...joined!.values()].map(joinedRow)),
       })
     }
   } finally {
     subscription?.unsubscribe()
     await effect?.dispose()
     tx.rollback()
-    await joined.cleanup()
-    if (right !== B) await right.cleanup()
-    await inner.cleanup()
+    await joined?.cleanup()
+    await trigger?.trigger.cleanup()
+    if (right.collection !== B) await right.collection.cleanup()
+    await inner.collection.cleanup()
     await A.cleanup()
     await B.cleanup()
   }

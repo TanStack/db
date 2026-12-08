@@ -4,6 +4,8 @@ import {
   atomicPublicationLaw,
   check,
   constructions,
+  deferredStartStates,
+  deferredStarts,
   driver,
   historyArb,
   maxTransactions,
@@ -20,8 +22,9 @@ import type {
 This oracle owns the atomic publication of a live-query Collection, or an
 Effect, that reads another live-query Collection: one optimistic transaction
 that writes several of its source Collections publishes one change batch. It
-owns the dependency lookup in `src/query/live/collection-registry.ts` and the
-graph scheduling in `src/query/live/graph-scheduler.ts`.
+owns the dependency lookup in `src/query/live/collection-registry.ts`, the
+graph scheduling in `src/query/live/graph-scheduler.ts`, and
+`CollectionConfigBuilder.scheduleGraphRun`, which a dependent calls.
 
 ```ts
 tx.mutate(() => { B.insert({ id: 1 }); A.insert({ id: 1 }) })
@@ -51,6 +54,16 @@ replaces the options' utils, and `DbClient.collection(collectionOptions(id, ()
 by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: the spread that replaces
 utils is a supported path.
 
+The lookup also finds a dependency that has not started.
+`DbClient.preloadLiveQuery()` and a framework render defer the sync start of
+each Collection that the client binds from a descriptor, start the reader,
+then resume those starts. A reader that starts that way inside a scheduling
+context, a transaction's `mutate()` callback or a change publication,
+schedules a dependency whose sync start is deferred. That dependency has no
+graph to run yet, so the scheduler leaves it out, and it schedules its own
+runs when it starts. The law holds there too, and the reader's start must
+not throw.
+
 The law: for every history of optimistic transactions over A and B, after
 each transaction a reader has published at most one change batch, exactly one
 when the joined rows changed, and the rows rebuilt from its batches equal the
@@ -67,17 +80,23 @@ The model replays the writes over two maps and full joins them by id. The
 history chooses the shape (`chain` joins `inner` with B; `diamond` joins
 `inner` with a second live-query Collection over B), the path that built
 each live-query Collection, and up to six transactions of up to four writes.
-A write sets or deletes one of two keys; the driver turns it into an insert,
-update, or delete from the history alone. The constructed histories open with
-B's write before A's in a chain, once for each path that built `inner`. The
+The joined reader has two more paths, the client's deferred start: inside the
+first transaction's `mutate()` callback, before its writes, or inside a change
+publication of another Collection, before the transactions. A write sets or
+deletes one of two keys; the driver turns it into an insert, update, or delete
+from the history alone. One set of constructed histories opens with B's write
+before A's in a chain, once for each path that built `inner`. Another starts
+the joined reader on each deferred path over a `DbClient`-built `inner`, the
+only path whose sync start the client defers. The
 production driver reads each reader's batches, through `subscribeChanges` on
 the joined live-query Collection and `onBatch` on an Effect over the same
 query, and its rows. The check compares them with the model when
 `tx.mutate()` returns.
 
-Limits: one transaction that never commits (it rolls back at the end), local
-source Collections that are ready and start empty, one level of live-query
-nesting, two keys, and a full join. A dependency read inside an include, a
+Limits: one transaction that never commits (it rolls back at the end), so
+the check runs after each `mutate()` call and not after a commit; local
+source Collections that are ready and start empty; one level of live-query
+nesting; two keys; and a full join. A dependency read inside an include, a
 pooled live query, and a sync transaction outside an optimistic transaction
 are outside this oracle. A transaction never deletes one source's key beside a
 write that sets the same key on the other source. Decision by Kyle Mathews
@@ -85,7 +104,8 @@ write that sets the same key on the other source. Decision by Kyle Mathews
 join defect, in which the joined row keeps the value from before the
 transaction (#2530); it is fixed apart from this oracle, and
 `live-query-dependency-publication-known-defects.test.ts` keeps it open until
-then.
+then. No law here judges scheduling work: a shared ancestor is scheduled once
+per path that reaches it, which #2534 tracks by the same decision.
 */
 
 describe(`live-query dependency publication`, () => {
@@ -94,30 +114,45 @@ describe(`live-query dependency publication`, () => {
     law: {
       statement: `After each optimistic transaction, a live-query Collection or Effect that reads another live-query Collection has published at most one change batch, exactly one when its rows changed, and its rows equal the full join of its source Collections' rows, however each live-query Collection was built.`,
       authority: `The scheduler's single-batch promise (#628), graph turn step 7 of src/query/live/ARCHITECTURE.md, the glossary's atomic publication, and the source-health law that a live-query Collection's behavior does not depend on how it was built.`,
-      limits: `One uncommitted optimistic transaction over two empty ready local source Collections, two keys, a full join through one level of live-query nesting (chain or diamond), and the four public construction paths; includes, pooled live queries, and sync transactions are outside it. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no transaction deletes one source's key beside a write that sets it on the other source, a separate join defect that the known-defects witness keeps open.`,
+      limits: `One optimistic transaction that never commits, checked after each mutate() call, over two empty ready local source Collections, two keys, a full join through one level of live-query nesting (chain or diamond), the four public construction paths, and a reader started before the transactions or by the client's deferred start inside a transaction or a change publication; includes, pooled live queries, and sync transactions are outside it. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no transaction deletes one source's key beside a write that sets it on the other source, a separate join defect that the known-defects witness keeps open.`,
     },
     owns: [
       `src/query/live/collection-registry.ts`,
       `src/query/live/graph-scheduler.ts`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.scheduleGraphRun`,
     ],
     histories: {
       arbitrary: historyArb,
       runs: 40,
       fixedSeeds: [2483],
-      states: Object.values(readerFirstStates),
-      constructed: constructions.map((inner) => ({
-        name: `B before A in a chain, inner ${inner}`,
-        enters: [readerFirstStates[inner]],
-        build: (generated: History): History => ({
-          ...generated,
-          shape: `chain`,
-          inner,
-          transactions: [readerFirstOpening, ...generated.transactions].slice(
-            0,
-            maxTransactions,
-          ),
-        }),
-      })),
+      states: [
+        ...Object.values(readerFirstStates),
+        ...Object.values(deferredStartStates),
+      ],
+      constructed: [
+        ...constructions.map((inner) => ({
+          name: `B before A in a chain, inner ${inner}`,
+          enters: [readerFirstStates[inner]],
+          build: (generated: History): History => ({
+            ...generated,
+            shape: `chain`,
+            inner,
+            transactions: [readerFirstOpening, ...generated.transactions].slice(
+              0,
+              maxTransactions,
+            ),
+          }),
+        })),
+        ...deferredStarts.map((joined) => ({
+          name: `joined reader started by ${joined}, inner client`,
+          enters: [deferredStartStates[joined]],
+          build: (generated: History): History => ({
+            ...generated,
+            inner: `client`,
+            joined,
+          }),
+        })),
+      ],
     },
     model,
     driver,

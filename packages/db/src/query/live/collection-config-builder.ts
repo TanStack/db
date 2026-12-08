@@ -929,6 +929,10 @@ export class CollectionConfigBuilder<
    */
   scheduleGraphRun(options?: { contextId?: SchedulerContextId }) {
     if (!this.currentSyncConfig || !this.currentSyncState) {
+      // A dependent schedules this graph before its own (with options). A
+      // live query whose sync start is still deferred has no graph to run;
+      // when it starts, it schedules its own runs.
+      if (options) return
       throw new Error(
         devBuild() && process.env.NODE_ENV !== `production`
           ? `scheduleGraphRun called without active sync run. This should not happen.`
