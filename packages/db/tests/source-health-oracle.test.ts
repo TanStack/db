@@ -163,9 +163,12 @@
  *
  * The tree does not depend on how a live-query Collection was built. The
  * generated grammar builds each live-query Collection of a shape, the observed
- * query and a nested inner query independently, on one of the three public
+ * query and a nested inner query independently, on one of the four public
  * paths: `createLiveQueryCollection`,
- * `createCollection(liveQueryCollectionOptions(...))`, or a `DbClient`'s
+ * `createCollection(liveQueryCollectionOptions(...))`, the same options spread
+ * with replaced utils (`createCollection({ ...options, utils })`, a supported
+ * path by decision of Kyle Mathews, GitHub KyleAMathews, 2026-12-08), or a
+ * `DbClient`'s
  * `client.collection(collectionOptions(id, () => liveQueryCollectionOptions(...)))`,
  * as an app that owns its Collections in a client does. The model takes no
  * input from that choice: every path owes the same tree, status, and rows.
@@ -219,7 +222,7 @@
  * restart or clean up: a pooled view ends for good when its Collection is
  * cleaned up. The ordering check reads the observed query only, not its
  * Collections. Grammar exclusions are listed with the history grammar.
- * Only the main generated structural grammar crosses the three construction
+ * Only the main generated structural grammar crosses the four construction
  * paths; the named histories, the required prefixes and the demand grammars
  * use `createLiveQueryCollection`. The client path's sources are plain
  * Collections, not client-owned descriptors, and an Effect in this file reads
@@ -294,11 +297,18 @@ type Shape =
   `direct` | `join` | `self-join` | `nested` | `include` | `pooled-nested`
 // How the driver builds a live-query Collection: `standalone` with
 // `createLiveQueryCollection`, `options` with
-// `createCollection(liveQueryCollectionOptions(...))`, or `client` through
+// `createCollection(liveQueryCollectionOptions(...))`, `replaced-utils` with
+// `createCollection({ ...liveQueryCollectionOptions(...), utils })`, which
+// spreads the options and replaces their utils, or `client` through
 // `DbClient.collection()`.
 // `query` builds the observed query (the pooled shape's view is not a
 // live-query Collection and ignores it); `inner` builds a nested inner query.
-const constructions = [`standalone`, `options`, `client`] as const
+const constructions = [
+  `standalone`,
+  `options`,
+  `replaced-utils`,
+  `client`,
+] as const
 type Construction = (typeof constructions)[number]
 type Constructions = { query: Construction; inner: Construction }
 const standaloneConstructions: Constructions = {
@@ -306,20 +316,22 @@ const standaloneConstructions: Constructions = {
   inner: `standalone`,
 }
 // A source step that takes no other argument.
-type SourceStepKind =
-  | `ready`
-  | `fail`
-  | `report`
-  | `healthy`
-  | `crash`
-  | `reload`
-  | `reload-cleanup-fails`
-  | `reload-cleanup-held`
-  | `retired-cleanup-rejects`
-  | `cancel`
-  | `snapshot`
-  | `mark-ready`
-  | `reload-ready-throws`
+const sourceStepKinds = [
+  `ready`,
+  `fail`,
+  `report`,
+  `healthy`,
+  `crash`,
+  `reload`,
+  `reload-cleanup-fails`,
+  `reload-cleanup-held`,
+  `retired-cleanup-rejects`,
+  `cancel`,
+  `snapshot`,
+  `mark-ready`,
+  `reload-ready-throws`,
+] as const
+type SourceStepKind = (typeof sourceStepKinds)[number]
 // The error value a `report` or `healthy` step passes. A number names a
 // failure the failure reason lists, by its place in the frame (modulo the
 // frame's length); with nothing listed it names an unlisted value. An
@@ -1471,13 +1483,13 @@ function liveQuery(query: Collection<any, any>, inner?: Collection<any, any>) {
   }
 }
 
-// Builds one live-query Collection on the path `construction` names. A client
-// path gives the Collection a fresh ID, so every history owns its own. Every
-// path returns the same Collection type for the query.
 type LiveQueryResult<TQuery extends QueryBuilder<any>> = Collection<
   RootQueryResult<ExtractContext<TQuery>>,
   string | number
 >
+// Builds one live-query Collection on the path `construction` names. A client
+// path gives the Collection a fresh ID, so every history owns its own. Every
+// path returns the same Collection type for the query.
 // For a query type still generic here, TypeScript cannot choose an overload of
 // `createCollection` or `collectionOptions`; at a call site with a concrete
 // query both infer the standalone path's Collection type.
@@ -1491,6 +1503,11 @@ function liveQueryCollection<TQuery extends QueryBuilder<any>>(
     return createCollection(
       liveQueryCollectionOptions({ query }) as never,
     ) as unknown as LiveQueryResult<TQuery>
+  if (construction === `replaced-utils`)
+    return createCollection({
+      ...liveQueryCollectionOptions({ query }),
+      utils: { replaced: () => true },
+    } as never) as unknown as LiveQueryResult<TQuery>
   const id = `health-oracle-query-${Math.random().toString(36).slice(2)}`
   return client.collection(
     collectionOptions(
@@ -1820,11 +1837,12 @@ const historyReachStates = [
 ] as const
 // The states in which a tree that lost its sources would hide a source's
 // problem from the query's reader: the problem shows below a live-query
-// Collection that the driver built on one of the two other public paths. The
+// Collection that the driver built on one of the other public paths. The
 // main structural property declares them in `states`, so its constructed
 // histories enter them in every campaign.
 const constructionReachStates = {
   options: `a source problem below a live-query Collection built from its options`,
+  'replaced-utils': `a source problem below a live-query Collection built from its options with replaced utils`,
   client: `a source problem below a live-query Collection built by DbClient.collection()`,
 } as const
 type ConstructionReachState =
@@ -3370,16 +3388,20 @@ describe(`source failure and health oracle`, () => {
   // histories that the constructed builders return. `inverse(form, forward)`
   // reads the tuple that `form` finds in a step and throws unless `forward`
   // rebuilds exactly that step.
-  const sameStep = (a: unknown, b: unknown) =>
-    JSON.stringify(a, Object.keys(a as object).sort()) ===
-      JSON.stringify(b, Object.keys(b as object).sort()) &&
-    Object.keys(a as object).length === Object.keys(b as object).length
+  // Steps are flat objects of primitives.
+  const sameStep = (a: object, b: object) => {
+    const keys = Object.keys(a) as Array<keyof typeof a>
+    return (
+      keys.length === Object.keys(b).length &&
+      keys.every((key) => a[key] === b[key])
+    )
+  }
   const inverse =
     <T>(form: (step: any) => T | undefined, forward: (tuple: T) => Step) =>
     (value: unknown): T => {
       const tuple =
         typeof value === `object` && value !== null ? form(value) : undefined
-      if (tuple === undefined || !sameStep(forward(tuple), value))
+      if (tuple === undefined || !sameStep(forward(tuple), value as object))
         throw new Error(`not a step of this form: ${JSON.stringify(value)}`)
       return tuple
     }
@@ -3411,21 +3433,6 @@ describe(`source failure and health oracle`, () => {
     `source-health` | `query-health`,
     SourceName,
   ]): Step => ({ kind: `cleanup-during-reload`, source, at })
-  const sourceStepKinds: ReadonlyArray<SourceStepKind> = [
-    `ready`,
-    `fail`,
-    `report`,
-    `healthy`,
-    `crash`,
-    `reload`,
-    `reload-cleanup-fails`,
-    `reload-cleanup-held`,
-    `retired-cleanup-rejects`,
-    `cancel`,
-    `snapshot`,
-    `mark-ready`,
-    `reload-ready-throws`,
-  ]
   const stepArb: fc.Arbitrary<Step> = fc.oneof(
     {
       weight: 2,
@@ -3746,7 +3753,7 @@ describe(`source failure and health oracle`, () => {
     law: {
       statement: `Every generated source step preserves the independently derived status, rows, health tree and event identities.`,
       authority: `The source-health laws and independent source and query models stated above.`,
-      limits: `The unchanged six shapes, each live-query Collection built on one of three public paths, optional reach prefixes, twelve-step suffix and direct-subscriber choices.`,
+      limits: `The unchanged six shapes, each live-query Collection built on one of four public paths, optional reach prefixes, twelve-step suffix and direct-subscriber choices.`,
     },
     owns: [
       `src/collection/health-tree.ts`,
@@ -3764,18 +3771,20 @@ describe(`source failure and health oracle`, () => {
       // `failOnStopped`, so A's problem shows below every live-query
       // Collection that reads it. The generated shape, subscriber choice and
       // suffix stay.
-      constructed: ([`options`, `client`] as const).map((path) => ({
-        name: `a source problem below a live-query Collection built on the ${path} path`,
-        enters: [constructionReachStates[path]],
-        build: ([
-          [shape, steps],
-          directSubscribers,
-        ]: StructuralHistory): StructuralHistory => [
-          [shape, [...failOnStopped, ...splitPrefix([shape, steps])[2]]],
-          directSubscribers,
-          { query: path, inner: path },
-        ],
-      })),
+      constructed: ([`options`, `replaced-utils`, `client`] as const).map(
+        (path) => ({
+          name: `a source problem below a live-query Collection built on the ${path} path`,
+          enters: [constructionReachStates[path]],
+          build: ([
+            [shape, steps],
+            directSubscribers,
+          ]: StructuralHistory): StructuralHistory => [
+            [shape, [...failOnStopped, ...splitPrefix([shape, steps])[2]]],
+            directSubscribers,
+            { query: path, inner: path },
+          ],
+        }),
+      ),
     },
     model: recordedAssertionJudgment,
     driver: (history, observe) =>

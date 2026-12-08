@@ -78,7 +78,7 @@ import {
   expectUnorderedRows,
   selectedRow,
 } from './result-laws'
-import type { PooledLiveQueries } from '@tanstack/db'
+import type { Collection, PooledLiveQueries } from '@tanstack/db'
 import type {
   ConformanceStatusSurface,
   LiveQueryDriver,
@@ -2014,15 +2014,53 @@ export function runSuite(rawDriver: LiveQueryDriver) {
     // The binding reads the same health tree however the live-query
     // Collection was built: the adapter's own query input, or a Collection
     // passed to the hook that `createCollection(liveQueryCollectionOptions())`
-    // or `DbClient.collection()` built.
-    for (const path of [`query`, `options`, `client`] as const)
+    // built, with its own utils or with replaced ones, or that
+    // `DbClient.collection()` built.
+    const builtBy = {
+      options: `liveQueryCollectionOptions`,
+      'replaced-utils': `liveQueryCollectionOptions with replaced utils`,
+      client: `DbClient.collection()`,
+    } as const
+    // The built Collection and what releases it after the binding unmounts.
+    const buildLiveQuery = (
+      path: keyof typeof builtBy,
+      query: (q: any) => any,
+    ): {
+      collection: Collection<any, any, any>
+      release: () => Promise<void>
+    } => {
+      const id = `conformance-sync-errors-${path}`
+      if (path === `client`) {
+        const client = new DbClient()
+        return {
+          collection: client.collection(
+            collectionOptions(id, () =>
+              liveQueryCollectionOptions({ id, query }),
+            ),
+          ),
+          release: () => client.cleanup(),
+        }
+      }
+      const collection = createCollection(
+        path === `options`
+          ? liveQueryCollectionOptions({ id, query })
+          : {
+              ...liveQueryCollectionOptions({ id, query }),
+              utils: { replaced: () => true },
+            },
+      )
+      return { collection, release: () => collection.cleanup() }
+    }
+    for (const path of [`query`, ...Object.keys(builtBy)] as Array<
+      `query` | keyof typeof builtBy
+    >)
       scenario(
         path === `query`
           ? `sync-errors-after-readiness`
           : `sync-errors-after-readiness.${path}`,
         path === `query`
           ? `sync problems after readiness appear only in the health tree`
-          : `sync problems after readiness appear only in the health tree of a live-query Collection built by ${path === `options` ? `liveQueryCollectionOptions` : `DbClient.collection()`}`,
+          : `sync problems after readiness appear only in the health tree of a live-query Collection built by ${builtBy[path]}`,
         async () => {
           type Problem = {
             field: `failureReason` | `error`
@@ -2038,20 +2076,14 @@ export function runSuite(rawDriver: LiveQueryDriver) {
             q
               .from({ items: source.collection })
               .select(({ items }: any) => ({ id: items.id, name: items.name }))
-          const builtId = `conformance-sync-errors-${path}`
-          const built =
-            path === `options`
-              ? createCollection(
-                  liveQueryCollectionOptions({ id: builtId, query }),
-                )
-              : path === `client`
-                ? new DbClient().collection(
-                    collectionOptions(builtId, () =>
-                      liveQueryCollectionOptions({ id: builtId, query }),
-                    ),
-                  )
-                : undefined
-          const h = built ? driver.mountCollection(built) : driver.mount(query)
+          let h: LiveQueryHandle
+          if (path === `query`) h = driver.mount(query)
+          else {
+            const built = buildLiveQuery(path, query)
+            h = driver.mountCollection(built.collection)
+            // After the unmount that mounting deferred, before the source.
+            lifetime!.defer(built.release)
+          }
           await h.flush()
           let rows = SEED.map(({ id, name }) => ({ id, name }))
           let previous: { tree: unknown; serial: number | null } | undefined
@@ -2214,7 +2246,6 @@ export function runSuite(rawDriver: LiveQueryDriver) {
           await h.flush()
           observe(`rows still publish after fail`)
           h.unmount()
-          await built?.cleanup()
         },
       )
 
@@ -2255,7 +2286,7 @@ export function runSuite(rawDriver: LiveQueryDriver) {
     )
 
     it(`registers every distinct scenario without whole-test waivers`, () => {
-      expect(registry.size).toBe(68)
+      expect(registry.size).toBe(69)
     })
   })
 }

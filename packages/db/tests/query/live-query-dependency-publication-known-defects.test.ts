@@ -12,9 +12,10 @@ import type { Observation } from '../oracle-property.js'
 // https://github.com/TanStack/db/issues/2530: in a left or full join, one
 // transaction that sets a key on one source and deletes the same key's row
 // on the other publishes the joined row with the value from before the
-// transaction. The oracle's grammar leaves this pair out; these witnesses
-// run it through the oracle's own driver, model and check, so they start to
-// pass, and `it.fails` fails, when the defect is fixed.
+// transaction. The oracle's grammar leaves this pair out. These witnesses run
+// it through the oracle's own driver, model and check, and fail only on that
+// defect's verdict, so `it.fails` turns red when the defect is fixed or when
+// the history fails in another way.
 const staleJoinHistories: Array<{ name: string; history: History }> = [
   {
     name: `an update of A beside a delete of B's row`,
@@ -54,13 +55,28 @@ const staleJoinHistories: Array<{ name: string; history: History }> = [
   },
 ]
 
+// The failure that #2530 owes: the joined rows differ at the transaction
+// that holds the pair. Any other result, a pass included, lets the body
+// return, so `it.fails` reports it and someone looks.
+const staleJoinSignature = {
+  kind: `violation`,
+  checkpoint: `transaction 1`,
+  difference: `the joined rows`,
+} as const
+
 describe(`live-query dependency publication known defects`, () => {
   for (const { name, history } of staleJoinHistories)
     it.fails(`a full join publishes the rows after ${name}`, async () => {
       const trace: Array<Observation> = []
-      await driver(history, (checkpoint, value) =>
-        trace.push({ checkpoint, value }),
+      try {
+        await driver(history, (checkpoint, value) =>
+          trace.push({ checkpoint, value }),
+        )
+      } catch {
+        return
+      }
+      expect(check(history, trace, model(history))).not.toMatchObject(
+        staleJoinSignature,
       )
-      expect(check(history, trace, model(history))).toEqual({ kind: `pass` })
     })
 })

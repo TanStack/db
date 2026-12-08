@@ -17,7 +17,7 @@ import type { Observation, Verdict } from '../oracle-property.js'
 // They live here, apart from the registration, so that the known-defects
 // witness can run them without registering the oracle's tests.
 
-export type Construction = `standalone` | `options` | `client`
+export type Construction = (typeof constructions)[number]
 export type Write = { source: `A` | `B`; key: 1 | 2; value: 0 | 1 | null }
 export type History = {
   shape: `chain` | `diamond`
@@ -26,7 +26,12 @@ export type History = {
   transactions: Array<Array<Write>>
 }
 
-export const constructions = [`standalone`, `options`, `client`] as const
+export const constructions = [
+  `standalone`,
+  `options`,
+  `replaced-utils`,
+  `client`,
+] as const
 const writeArb = fc.record({
   source: fc.constantFrom(`A` as const, `B` as const),
   key: fc.constantFrom(1 as const, 2 as const),
@@ -77,6 +82,7 @@ export const historyArb: fc.Arbitrary<History> = fc.record({
 export const readerFirstStates = {
   standalone: `B written before A, inner built by createLiveQueryCollection`,
   options: `B written before A, inner built from its options`,
+  'replaced-utils': `B written before A, inner built from its options with replaced utils`,
   client: `B written before A, inner built by DbClient.collection()`,
 } as const
 
@@ -113,7 +119,10 @@ function fullJoin(
 }
 
 function sortRows(rows: Array<JoinedRow>): Array<JoinedRow> {
-  return rows.sort((x, y) => (JSON.stringify(x) < JSON.stringify(y) ? -1 : 1))
+  return rows
+    .map((row) => [JSON.stringify(row), row] as const)
+    .sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))
+    .map(([, row]) => row)
 }
 
 // The model: replay each transaction's writes, then full join A and B.
@@ -178,6 +187,11 @@ function liveQueryCollection(
     return createLiveQueryCollection({ id, query } as never)
   if (construction === `options`)
     return createCollection(liveQueryCollectionOptions({ id, query }) as never)
+  if (construction === `replaced-utils`)
+    return createCollection({
+      ...liveQueryCollectionOptions({ id, query }),
+      utils: { replaced: () => true },
+    } as never)
   return client.collection(
     collectionOptions(
       id,
@@ -186,12 +200,14 @@ function liveQueryCollection(
   ) as never
 }
 
-function joinedRow(value: Record<string, unknown>): JoinedRow {
+// A published row leaves out the side that a full join did not match.
+type PublishedRow = Partial<Record<keyof JoinedRow, number>>
+function joinedRow(value: PublishedRow): JoinedRow {
   return {
-    aId: (value.aId as number | undefined) ?? null,
-    aValue: (value.aValue as number | undefined) ?? null,
-    bId: (value.bId as number | undefined) ?? null,
-    bValue: (value.bValue as number | undefined) ?? null,
+    aId: value.aId ?? null,
+    aValue: value.aValue ?? null,
+    bId: value.bId ?? null,
+    bValue: value.bValue ?? null,
   }
 }
 
@@ -212,11 +228,7 @@ function batchRecorder() {
       batches++
       for (const change of changes) {
         if (change.kind === `delete`) rows.delete(change.key)
-        else
-          rows.set(
-            change.key,
-            joinedRow(change.value as Record<string, unknown>),
-          )
+        else rows.set(change.key, joinedRow(change.value as PublishedRow))
       }
     },
     take() {
@@ -264,8 +276,8 @@ export async function driver(
     mutationFn: async () => {},
     autoCommit: false,
   })
-  let subscription: { unsubscribe: () => void } | undefined
-  let effect: { dispose: () => Promise<void> } | undefined
+  let subscription: ReturnType<typeof joined.subscribeChanges> | undefined
+  let effect: ReturnType<typeof createEffect> | undefined
   try {
     await joined.preload()
     subscription = joined.subscribeChanges((changes) =>
@@ -330,6 +342,8 @@ export async function driver(
 
 type Published = { batches: number; rows: Array<JoinedRow> }
 
+export const atomicPublicationLaw = `atomic dependent publication`
+
 // A transaction that changed the joined rows owes exactly one batch; one that
 // left them unchanged owes at most one.
 function owedBatches(changed: boolean, batches: number): number {
@@ -341,7 +355,7 @@ export function check(
   trace: ReadonlyArray<Observation>,
   expected: Expected,
 ): Verdict {
-  const law = `atomic dependent publication`
+  const law = atomicPublicationLaw
   for (const [index, transaction] of expected.entries()) {
     const checkpoint = `transaction ${index}`
     const actual = trace.find((entry) => entry.checkpoint === checkpoint)

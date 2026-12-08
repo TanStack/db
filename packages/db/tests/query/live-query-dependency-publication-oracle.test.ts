@@ -1,6 +1,7 @@
 import { describe } from 'vitest'
 import { oracleProperty } from '../oracle-property.js'
 import {
+  atomicPublicationLaw,
   check,
   constructions,
   driver,
@@ -27,7 +28,8 @@ tx.mutate(() => { B.insert({ id: 1 }); A.insert({ id: 1 }) })
 // joined.subscribeChanges(cb) → cb runs once: insert { a: 1, b: 1 }
 // createEffect({ query, onBatch }) → onBatch runs once: enter { a: 1, b: 1 }
 // → the same, whether `inner` came from createLiveQueryCollection,
-//   createCollection(liveQueryCollectionOptions(...)) or DbClient.collection()
+//   createCollection(liveQueryCollectionOptions(...)), the same options spread
+//   with other utils, or DbClient.collection()
 ```
 
 Why does the order of two writes in one transaction matter? `joined` full
@@ -42,9 +44,12 @@ each source Collection that is a live-query Collection. The graph scheduler
 queues that dependency's run before the reader's in the same transaction, and
 runs the reader only after it. The lookup must find the builder however the
 live-query Collection was built: `createLiveQueryCollection`,
-`createCollection(liveQueryCollectionOptions(...))`, or
-`DbClient.collection(collectionOptions(id, () =>
-liveQueryCollectionOptions(...)))` all build the same live query.
+`createCollection(liveQueryCollectionOptions(...))`,
+`createCollection({ ...liveQueryCollectionOptions(...), utils })`, which
+replaces the options' utils, and `DbClient.collection(collectionOptions(id, ()
+=> liveQueryCollectionOptions(...)))` all build the same live query. Decision
+by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: the spread that replaces
+utils is a supported path.
 
 The law: for every history of optimistic transactions over A and B, after
 each transaction a reader has published at most one change batch, exactly one
@@ -89,7 +94,7 @@ describe(`live-query dependency publication`, () => {
     law: {
       statement: `After each optimistic transaction, a live-query Collection or Effect that reads another live-query Collection has published at most one change batch, exactly one when its rows changed, and its rows equal the full join of its source Collections' rows, however each live-query Collection was built.`,
       authority: `The scheduler's single-batch promise (#628), graph turn step 7 of src/query/live/ARCHITECTURE.md, the glossary's atomic publication, and the source-health law that a live-query Collection's behavior does not depend on how it was built.`,
-      limits: `One uncommitted optimistic transaction over two empty ready local source Collections, two keys, a full join through one level of live-query nesting (chain or diamond), and the three public construction paths; includes, pooled live queries, and sync transactions are outside it. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no transaction deletes one source's key beside a write that sets it on the other source, a separate join defect that the known-defects witness keeps open.`,
+      limits: `One uncommitted optimistic transaction over two empty ready local source Collections, two keys, a full join through one level of live-query nesting (chain or diamond), and the four public construction paths; includes, pooled live queries, and sync transactions are outside it. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no transaction deletes one source's key beside a write that sets it on the other source, a separate join defect that the known-defects witness keeps open.`,
     },
     owns: [
       `src/query/live/collection-registry.ts`,
@@ -120,7 +125,7 @@ describe(`live-query dependency publication`, () => {
     calibrations: [
       {
         name: `a reader that publishes each write of a transaction`,
-        law: `atomic dependent publication`,
+        law: atomicPublicationLaw,
         difference: `batches in this transaction`,
         history: { constructed: `B before A in a chain, inner standalone` },
         driver: (history, observe) => driver(history, observe, true),

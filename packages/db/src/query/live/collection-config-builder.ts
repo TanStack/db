@@ -92,7 +92,6 @@ export type LiveQueryCollectionUtils = UtilsRecord & {
    * @returns The current window settings, or `undefined` if the query is not windowed
    */
   getWindow: () => { offset: number; limit: number } | undefined
-  [LIVE_QUERY_INTERNAL]: LiveQueryInternalUtils
 }
 
 // Global counter for auto-generated collection IDs
@@ -365,12 +364,6 @@ export class CollectionConfigBuilder<
         },
         setWindow: this.setWindow.bind(this),
         getWindow: this.getWindow.bind(this),
-        [LIVE_QUERY_INTERNAL]: {
-          getBuilder: () => this,
-          hasCustomGetKey: !!this.config.getKey,
-          hasJoins: this.hasJoins(this.query),
-          hasDistinct: !!this.query.distinct,
-        },
       },
     }
   }
@@ -960,10 +953,21 @@ export class CollectionConfigBuilder<
     )
   }
 
-  private getSyncConfig(): SyncConfig<TResult> {
+  // The sync config carries the builder: a caller that spreads the options and
+  // replaces their utils still keeps `sync`, and an object spread of `sync`
+  // copies this enumerable symbol.
+  private getSyncConfig(): SyncConfig<TResult> & {
+    [LIVE_QUERY_INTERNAL]: LiveQueryInternalUtils
+  } {
     return {
       rowUpdateMode: `full`,
       sync: this.syncFn.bind(this),
+      [LIVE_QUERY_INTERNAL]: {
+        getBuilder: () => this,
+        hasCustomGetKey: !!this.config.getKey,
+        hasJoins: this.hasJoins(this.query),
+        hasDistinct: !!this.query.distinct,
+      },
     }
   }
 
