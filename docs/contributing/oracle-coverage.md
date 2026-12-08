@@ -8335,14 +8335,14 @@ development probe proves that occupied interleaved merges execute; history-only
 prediction must agree with the observed branch in each campaign. Generated
 histories also move the window from inside a comparator, with selection checked
 after graph drain. This preserves prior settled-window behavior without an
-intermediate-publication claim. Tail-only batches over more than 500 installed
-rows have a comparison bound proportional to the new rows and logarithmic in
-installed size. The driver records a legal graph drain's completion so runtime
-failures are compared rather than reported only as uncaught crashes. On the monotone initial batch,
-both ordered drivers count comparator calls and require at most two
-comparisons per admitted row. At every batch checkpoint, they require one
+intermediate-publication claim. The driver records a legal graph drain's
+completion so runtime failures are compared rather than reported only as
+uncaught crashes. Comparator-call counts, on the monotone initial batch and on
+tail-only batches over more than 500 installed rows, are diagnostic under the
+2026-12-07 observation-freedom decision (A2); they bound no comparison. At every
+batch checkpoint, both ordered drivers require one
 authored sort-key extraction per admitted or retracted row and zero for
-retained rows. Occupied-merge comparison bounds remain outside this comparison. A raw
+retained rows. A raw
 five-key receiving path also compares moved rows and the emitted delta count
 with independent rank-set differences for adjacent overlapping windows. This
 observes work before orderBy consolidation can cancel excess deltas; it does

@@ -1467,7 +1467,9 @@ late rejection from an abandoned sync run cannot reset the replacement sync
 run's requested window.
 A window move started during an active source replay waits for that replay and
 applies only after its replacement is complete. A failed replay rejects the
-move without advancing the reported window. A replay that a newer truncate or
+move without advancing the reported window. A move that a failed replay rejects
+does not change the requested window either, so a later partial move inherits
+from the last settled window. A replay that a newer truncate or
 the retirement of its last demand discards did not fail, even though its
 completion rejects with `AbortError`: the move waits for any replay that still
 holds publication and then applies. If a replay it waits on fails, the move

@@ -10,7 +10,7 @@ These internal refactors keep the adopted ref-proxy, live-query compilation and 
 - `packages/db/src/query/live/collection-config-builder.ts` (`b22f44f9…`): seven private base-pipeline cache fields become one array that is never replaced. Cleanup empties it with `length = 0`. `sourceWhereClausesCache` is a getter. `extendPipelineWithChangeProcessing` names the slots by destructuring.
 - `packages/db/tests/query/scheduler.test.ts`: the fixture reads the compiled graph, inputs and pipeline through `maybeCompileBasePipeline` instead of private fields.
 - `scripts/mangle-private-members.mjs`: the binding-element rule checks only object binding patterns. An array binding names a local, never a property, so the old rule falsely reported tuple-destructured locals as unresolved property uses. Every property position is still checked.
-- `packages/db/mangle-cache.json` (`914085eb…`): regenerated with `--write`. It drops 8 names that are no longer private members and adds 14 names that only the false positive had blocked.
+- `packages/db/mangle-cache.json` (`914085eb…`): regenerated with `--write`. It drops 11 names that are no longer private members. It adds 14 names: the new `basePipeline` field and names that only the false positive had blocked.
 
 ## Evidence
 
@@ -19,7 +19,7 @@ These internal refactors keep the adopted ref-proxy, live-query compilation and 
 - **Before/after:** on a separate Linux host, an isolated copy of the final source passed the full `packages/db` suite (58,185 passed, 0 failed, 0 pending), the full `packages/db-ivm` suite (6,285 passed), `test:dist` (1,194), `test:minified-db`, `test:production-errors`, `test:ssr-bundle` and `check:mangle`. `db-ivm` types pass. `packages/db` `tsc` reports only the 11 TS6059 `rootDir` notices for test files that import another package, unrelated to this change. Root `pnpm lint:changed` passes.
 - **Review:** an independent review found that the first version's null-prototype array is not iterable, and the adapted fixture failed on it (8 cases). The null prototype guarded only against a patched `Array.prototype`, which is out of scope, so it was removed. The reviewer also asked for named slot reads; the reader now destructures. No other defect was found in the proxy merge, the cache carrier or the checker rule.
 - **Mutants:** none for these refactors. See [Changed-function gap checks](#changed-function-gap-checks) for the final composition.
-- **Limits:** no runtime benchmark of these two DB cuts.
+- **Limits:** the runtime benchmark below ran on a source that differs from the final source in three files.
 
 ## Official size (`pnpm size:compare --packages db-ivm,db --files`)
 
@@ -35,6 +35,19 @@ With the branch's TopK implementation and the nine core reductions:
 | Final source: the above with the forward-only `difference` | −416 / −301 | −296 / −38 |
 
 Earlier scratch measurements used a mangle cache that still listed `isParentRouted` and `isUnionFrom`, which `check:mangle` rejects. Those scratch figures were up to about 40 Brotli bytes too favorable.
+
+## Runtime benchmark
+
+The 84-configuration incremental-update benchmark (`scripts/bench/compare-incremental-update.ts`, production bundles) compared the branch with `eac952d18` in both run orders, with three fresh fixture repetitions per configuration. Every report has all 84 configurations with 3 repetitions.
+
+| Order | Write time (geomean) | Cold hydrate (geomean) | CI regression gate |
+| --- | ---: | ---: | --- |
+| `main` first | 0.97× | 0.89× | PASS |
+| branch first | 0.95× | 0.87× | PASS |
+
+The 10,000-row unindexed cold hydrate is 0.56× to 0.62× of `main`. Write times have no significant change.
+
+The benchmarked source differs from the final source in three files: `scheduler.ts` and `wrapper-identity.ts`, which are now as on `main`, and `topKState.ts#difference`, which became forward-only. The benchmark calls no `setWindow`, so its windows do not move and `difference` does not run.
 
 ## Reductions restored to `main`
 
