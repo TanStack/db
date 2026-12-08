@@ -254,6 +254,7 @@ import { include } from '../src/query/builder/include-functions.js'
 import {
   CollectionHasSubscribersError,
   CollectionReloadDuringSyncEntryError,
+  DuplicateKeySyncError,
 } from '../src/errors.js'
 import { RequestErrors } from '../src/collection/lifecycle.js'
 import { createDeferred } from '../src/deferred.js'
@@ -700,9 +701,9 @@ function writeRow(
   counter: { serial: number },
   source: SourceModel,
   step: Extract<SourceAction, { kind: `write` }>,
-): `ok` | `throws` {
+): Outcome {
   const previous = expectedBaseline(source).get(step.key)
-  if (step.insert && previous !== undefined) return `throws`
+  if (step.insert && previous !== undefined) return `duplicate`
   const tag = ++counter.serial
   openTransaction(source).writes.set(
     step.key,
@@ -833,8 +834,15 @@ function deriveQueries(shape: Shape, model: Model): void {
   }
 }
 
-/** Apply a step. Returns `throws` when the contract forbids it. */
-function applyModel(shape: Shape, model: Model, step: Step): `ok` | `throws` {
+/**
+ * A step's outcome: `throws` when the contract forbids it, and `duplicate`
+ * when it is a blind insert of a key the baseline holds, which throws
+ * `DuplicateKeySyncError` in particular.
+ */
+type Outcome = `ok` | `throws` | `duplicate`
+
+/** Apply a step and return its outcome. */
+function applyModel(shape: Shape, model: Model, step: Step): Outcome {
   if (step.kind === `restart`) {
     // A retired run's cleanup still pending stays pending.
     const { A, B } = model.sources
@@ -1033,8 +1041,8 @@ function applySourceStep(
   source: SourceModel,
   label: string,
   step: SourceAction,
-): { outcome: `ok` | `throws`; settles: boolean } {
-  let outcome: `ok` | `throws` = `ok`
+): { outcome: Outcome; settles: boolean } {
+  let outcome: Outcome = `ok`
   // After a crash, status calls do nothing and a reload rejects. After
   // fail(), adapter calls throw until a reload starts a new sync run.
   const stopped =
@@ -2347,7 +2355,7 @@ async function runHistory(
             }
             // A crashed Collection, or one still cleaning up, rejects the
             // reload; a pending cleanup stays pending.
-            if (pre!.cleaning || expected === `throws`)
+            if (pre!.cleaning || expected !== `ok`)
               thrown = await reloadCleanup.reload.catch((e: unknown) => e)
             if (!pre!.cleaning) await reloadCleanup.cleanup
           }
@@ -2526,6 +2534,13 @@ async function runHistory(
         oracleAssertion(`runHistory:2384`, () =>
           expect(thrown, `${label}: contract violation throws`).toBeDefined(),
         )
+        if (expected === `duplicate`)
+          oracleAssertion(`runHistory:2384`, () =>
+            expect(
+              thrown,
+              `${label}: a blind insert of a held key throws DuplicateKeySyncError`,
+            ).toBeInstanceOf(DuplicateKeySyncError),
+          )
       } else {
         oracleAssertion(`runHistory:2386`, () =>
           expect(thrown, `${label}: legal step`).toBeUndefined(),
@@ -3760,6 +3775,9 @@ describe(`source failure and health oracle`, () => {
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
       `src/query/live/collection-registry.ts`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.getSyncConfig`,
+      `src/query/live-query-collection.ts#bridgeToCreateCollection`,
+      `src/collection/sync.ts#CollectionSyncManager.createDuplicateKeyError`,
     ],
     histories: {
       arbitrary: historyArbitrary,

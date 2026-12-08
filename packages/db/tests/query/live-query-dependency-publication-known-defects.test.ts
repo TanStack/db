@@ -23,6 +23,7 @@ const staleJoinHistories: Array<{ name: string; history: History }> = [
       shape: `chain`,
       inner: `standalone`,
       joined: `standalone`,
+      seed: [],
       transactions: [
         [
           { source: `A`, key: 2, value: 0 },
@@ -41,6 +42,7 @@ const staleJoinHistories: Array<{ name: string; history: History }> = [
       shape: `chain`,
       inner: `standalone`,
       joined: `standalone`,
+      seed: [],
       transactions: [
         [
           { source: `A`, key: 2, value: 0 },
