@@ -161,6 +161,15 @@
  * include child that materializes a Collection per parent row, and a pooled
  * live query over a nested live query.
  *
+ * The tree does not depend on how a live-query Collection was built. The
+ * generated grammar builds each live-query Collection of a shape, the observed
+ * query and a nested inner query independently, on one of the three public
+ * paths: `createLiveQueryCollection`,
+ * `createCollection(liveQueryCollectionOptions(...))`, or a `DbClient`'s
+ * `client.collection(collectionOptions(id, () => liveQueryCollectionOptions(...)))`,
+ * as an app that owns its Collections in a client does. The model takes no
+ * input from that choice: every path owes the same tree, status, and rows.
+ *
  * ## The comparison
  *
  * After every step the driver compares, with the model: the query's status,
@@ -210,6 +219,12 @@
  * restart or clean up: a pooled view ends for good when its Collection is
  * cleaned up. The ordering check reads the observed query only, not its
  * Collections. Grammar exclusions are listed with the history grammar.
+ * Only the main generated structural grammar crosses the three construction
+ * paths; the named histories, the required prefixes and the demand grammars
+ * use `createLiveQueryCollection`. The client path's sources are plain
+ * Collections, not client-owned descriptors, and an Effect in this file reads
+ * a source, never a live query; the live-query dependency publication oracle
+ * owns an Effect over a live-query Collection.
  * The demand grammars' adapters honour aborts; an adapter that ignores them
  * is outside the contract (maintainer decision: an abort ends the load). The
  * window grammar's `settle-aborted-*` steps settle aborted loads late, but
@@ -223,7 +238,11 @@
 import { fc } from '@fast-check/vitest'
 import { afterAll, afterEach, beforeEach, describe, expect } from 'vitest'
 import { createCollection, findProblems } from '../src/collection/index.js'
-import { createLiveQueryCollection } from '../src/query/live-query-collection.js'
+import { DbClient, collectionOptions } from '../src/client.js'
+import {
+  createLiveQueryCollection,
+  liveQueryCollectionOptions,
+} from '../src/query/live-query-collection.js'
 import { createEffect } from '../src/query/effect.js'
 import { createPooledLiveQuery } from '../src/query/pooled-live-query.js'
 import { Query } from '../src/query/builder/index.js'
@@ -258,6 +277,14 @@ import type {
 } from './source-health-support.js'
 import type { Collection } from '../src/collection/index.js'
 import type {
+  ExtractContext,
+  QueryBuilder,
+} from '../src/query/builder/index.js'
+import type {
+  RootQueryFn,
+  RootQueryResult,
+} from '../src/query/builder/types.js'
+import type {
   CollectionStatus,
   HealthNode,
   LoadSubsetOptions,
@@ -265,6 +292,19 @@ import type {
 
 type Shape =
   `direct` | `join` | `self-join` | `nested` | `include` | `pooled-nested`
+// How the driver builds a live-query Collection: `standalone` with
+// `createLiveQueryCollection`, `options` with
+// `createCollection(liveQueryCollectionOptions(...))`, or `client` through
+// `DbClient.collection()`.
+// `query` builds the observed query (the pooled shape's view is not a
+// live-query Collection and ignores it); `inner` builds a nested inner query.
+const constructions = [`standalone`, `options`, `client`] as const
+type Construction = (typeof constructions)[number]
+type Constructions = { query: Construction; inner: Construction }
+const standaloneConstructions: Constructions = {
+  query: `standalone`,
+  inner: `standalone`,
+}
 // A source step that takes no other argument.
 type SourceStepKind =
   | `ready`
@@ -1431,23 +1471,59 @@ function liveQuery(query: Collection<any, any>, inner?: Collection<any, any>) {
   }
 }
 
+// Builds one live-query Collection on the path `construction` names. A client
+// path gives the Collection a fresh ID, so every history owns its own. Every
+// path returns the same Collection type for the query.
+type LiveQueryResult<TQuery extends QueryBuilder<any>> = Collection<
+  RootQueryResult<ExtractContext<TQuery>>,
+  string | number
+>
+// For a query type still generic here, TypeScript cannot choose an overload of
+// `createCollection` or `collectionOptions`; at a call site with a concrete
+// query both infer the standalone path's Collection type.
+function liveQueryCollection<TQuery extends QueryBuilder<any>>(
+  construction: Construction,
+  client: DbClient,
+  query: RootQueryFn<TQuery>,
+): LiveQueryResult<TQuery> {
+  if (construction === `standalone`) return createLiveQueryCollection({ query })
+  if (construction === `options`)
+    return createCollection(
+      liveQueryCollectionOptions({ query }) as never,
+    ) as unknown as LiveQueryResult<TQuery>
+  const id = `health-oracle-query-${Math.random().toString(36).slice(2)}`
+  return client.collection(
+    collectionOptions(
+      id,
+      () => liveQueryCollectionOptions({ id, query }) as never,
+    ),
+  ) as unknown as LiveQueryResult<TQuery>
+}
+
 function buildQuery(
   shape: Shape,
   A: Collection<Row, number>,
   B: Collection<Row, number>,
+  construction: Constructions,
 ): Subject {
+  const client = new DbClient()
+  const outer = <TQuery extends QueryBuilder<any>>(
+    query: RootQueryFn<TQuery>,
+  ) => liveQueryCollection(construction.query, client, query)
+  const nested = () =>
+    liveQueryCollection(construction.inner, client, (q) => q.from({ a: A }))
   switch (shape) {
     case `direct`:
-      return liveQuery(createLiveQueryCollection((q) => q.from({ a: A })))
+      return liveQuery(outer((q) => q.from({ a: A })))
     case `join`:
       return liveQuery(
-        createLiveQueryCollection((q) =>
+        outer((q) =>
           q.from({ a: A }).join({ b: B }, ({ a, b }) => eq(a.id, b.id)),
         ),
       )
     case `self-join`:
       return liveQuery(
-        createLiveQueryCollection((q) =>
+        outer((q) =>
           q
             .from({ first: A })
             .join({ second: A }, ({ first, second }) =>
@@ -1456,9 +1532,9 @@ function buildQuery(
         ),
       )
     case `nested`: {
-      const inner = createLiveQueryCollection((q) => q.from({ a: A }))
+      const inner = nested()
       return liveQuery(
-        createLiveQueryCollection((q) =>
+        outer((q) =>
           q
             .from({ inner })
             .join({ b: B }, ({ inner: row, b }) => eq(row.id, b.id)),
@@ -1469,7 +1545,7 @@ function buildQuery(
     case `include`:
       // An included subquery materializes one child Collection per parent row.
       return liveQuery(
-        createLiveQueryCollection((q) =>
+        outer((q) =>
           q.from({ b: B }).select(({ b }) => ({
             id: b.id,
             items: include(
@@ -1479,7 +1555,7 @@ function buildQuery(
         ),
       )
     case `pooled-nested`: {
-      const inner = createLiveQueryCollection((q) => q.from({ a: A }))
+      const inner = nested()
       const view = createPooledLiveQuery(
         new Query()
           .from({ inner })
@@ -1742,16 +1818,37 @@ const historyReachStates = [
   `an inner query's ready batch makes the query ready`,
   `an inner query's ready batch completes the query's own reload`,
 ] as const
+// The states in which a tree that lost its sources would hide a source's
+// problem from the query's reader: the problem shows below a live-query
+// Collection that the driver built on one of the two other public paths. The
+// main structural property declares them in `states`, so its constructed
+// histories enter them in every campaign.
+const constructionReachStates = {
+  options: `a source problem below a live-query Collection built from its options`,
+  client: `a source problem below a live-query Collection built by DbClient.collection()`,
+} as const
+type ConstructionReachState =
+  (typeof constructionReachStates)[keyof typeof constructionReachStates]
+const declaredConstructionStates = new Set<string>(
+  Object.values(constructionReachStates),
+)
 // Registration counts each state once per history, as the old campaign gate
 // did. The driver still decides reach at its original observation checkpoint.
 function healthHistoryReach<TState extends string>(
   counts: Map<TState, number>,
   observe: (checkpoint: string, value: unknown) => void,
   fixed?: Set<TState>,
-): { reach: (state: TState) => void } {
+): { reach: (state: TState | ConstructionReachState) => void } {
   const entered = new Set<TState>()
   return {
-    reach(state) {
+    reach(declared) {
+      // The framework gates a declared state through its constructed
+      // histories, so these counts leave it out.
+      if (declaredConstructionStates.has(declared)) {
+        observe(`reach`, declared)
+        return
+      }
+      const state = declared as TState
       if (!counts.has(state))
         throw new Error(`undeclared source-health state: ${state}`)
       observe(`reach`, state)
@@ -1781,8 +1878,33 @@ function assertHealthReach<TState extends string>(
   }
 }
 
+// The paths, other than `createLiveQueryCollection`, of the live-query
+// Collections above a source or include node that shows a problem in the
+// expected tree. A live-query node that a nested query sits below counts for
+// every problem in its subtree.
+function problemConstructions(
+  shape: Shape,
+  construction: Constructions,
+  tree: ExpectedNode,
+): Set<keyof typeof constructionReachStates> {
+  const found = new Set<keyof typeof constructionReachStates>()
+  const visit = (node: ExpectedNode, above: ReadonlyArray<Construction>) => {
+    for (const child of node.sources) {
+      if (child.kind === `live-query`)
+        visit(child, [...above, construction.inner])
+      else if (child.hasErrors)
+        for (const path of above) if (path !== `standalone`) found.add(path)
+    }
+  }
+  // The pooled shape's root is a pooled view, not a live-query Collection.
+  visit(tree, shape === `pooled-nested` ? [] : [construction.query])
+  return found
+}
+
 type HistoryReach = {
-  reach: (state: (typeof historyReachStates)[number]) => void
+  reach: (
+    state: (typeof historyReachStates)[number] | ConstructionReachState,
+  ) => void
 }
 
 async function runHistory(
@@ -1790,12 +1912,14 @@ async function runHistory(
   steps: ReadonlyArray<Step>,
   directSubscribers = true,
   reach?: HistoryReach,
+  construction: Constructions = standaloneConstructions,
 ): Promise<void> {
   const sources = { A: createSource(`A`), B: createSource(`B`) }
   const { query, inner, start, size } = buildQuery(
     shape,
     sources.A.collection,
     sources.B.collection,
+    construction,
   )
   const model = freshModel()
   // A pooled view ends for good when its source is cleaned up, and a later
@@ -2500,6 +2624,9 @@ async function runHistory(
       oracleAssertion(`runHistory:2473`, () =>
         expect(project(next), `${label}: health tree`).toEqual(tree),
       )
+      if (reach)
+        for (const path of problemConstructions(shape, construction, tree))
+          reach.reach(constructionReachStates[path])
       oracleAssertion(`runHistory:2474`, () =>
         expect(
           findProblems(next).map(problemOf),
@@ -3204,9 +3331,8 @@ const namedHistories: Record<string, ReadonlyArray<Step>> = {
 
 describe(`source failure and health oracle`, () => {
   // Every named history runs in every shape through the shared driver and
-  // its independent source and query models. The generated arbitrary maps
-  // its histories without an unmapper, so it cannot take these back; they
-  // register as one enumerated property.
+  // its independent source and query models. They register as one
+  // enumerated property, so each runs in each shape.
   const namedShapeHistories = shapes.flatMap((shape) =>
     Object.entries(namedHistories).map(([name, steps]) => ({
       shape,
@@ -3225,6 +3351,7 @@ describe(`source failure and health oracle`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/query/live/collection-registry.ts`,
     ],
     histories: namedShapeHistories,
     label: ({ shape, name }) => `${shape}: ${name}`,
@@ -3239,6 +3366,66 @@ describe(`source failure and health oracle`, () => {
     check: forwardAssertionJudgment,
   })
 
+  // Each `.map` below has an inverse, so the grammar can take back the
+  // histories that the constructed builders return. `inverse(form, forward)`
+  // reads the tuple that `form` finds in a step and throws unless `forward`
+  // rebuilds exactly that step.
+  const sameStep = (a: unknown, b: unknown) =>
+    JSON.stringify(a, Object.keys(a as object).sort()) ===
+      JSON.stringify(b, Object.keys(b as object).sort()) &&
+    Object.keys(a as object).length === Object.keys(b as object).length
+  const inverse =
+    <T>(form: (step: any) => T | undefined, forward: (tuple: T) => Step) =>
+    (value: unknown): T => {
+      const tuple =
+        typeof value === `object` && value !== null ? form(value) : undefined
+      if (tuple === undefined || !sameStep(forward(tuple), value))
+        throw new Error(`not a step of this form: ${JSON.stringify(value)}`)
+      return tuple
+    }
+  const writeStep = ([source, key, untagged]: readonly [
+    SourceName,
+    RowKey,
+    boolean,
+  ]): Step =>
+    untagged
+      ? { kind: `write`, source, key, untagged }
+      : { kind: `write`, source, key }
+  const insertStep = ([source, key]: readonly [SourceName, RowKey]): Step => ({
+    kind: `write`,
+    source,
+    key,
+    insert: true,
+  })
+  const commitStep = ([kind, source, markReady]: readonly [
+    `commit` | `truncate`,
+    SourceName,
+    boolean,
+  ]): Step =>
+    kind === `truncate` ? { kind, source, markReady } : { kind, source }
+  const cleanupStep = ([kind, source]: readonly [
+    `cleanup-hold` | `cleanup-settle` | `cleanup-reload`,
+    SourceName,
+  ]): Step => ({ kind, source })
+  const cleanupDuringReloadStep = ([at, source]: readonly [
+    `source-health` | `query-health`,
+    SourceName,
+  ]): Step => ({ kind: `cleanup-during-reload`, source, at })
+  const sourceStepKinds: ReadonlyArray<SourceStepKind> = [
+    `ready`,
+    `fail`,
+    `report`,
+    `healthy`,
+    `crash`,
+    `reload`,
+    `reload-cleanup-fails`,
+    `reload-cleanup-held`,
+    `retired-cleanup-rejects`,
+    `cancel`,
+    `snapshot`,
+    `mark-ready`,
+    `reload-ready-throws`,
+  ]
   const stepArb: fc.Arbitrary<Step> = fc.oneof(
     {
       weight: 2,
@@ -3248,10 +3435,15 @@ describe(`source failure and health oracle`, () => {
           fc.constantFrom(1 as const, 2 as const, 3 as const),
           fc.boolean(),
         )
-        .map(([source, key, untagged]): Step =>
-          untagged
-            ? { kind: `write`, source, key, untagged }
-            : { kind: `write`, source, key },
+        .map(
+          writeStep,
+          inverse(
+            (step) =>
+              step.kind === `write`
+                ? ([step.source, step.key, step.untagged === true] as const)
+                : undefined,
+            writeStep,
+          ),
         ),
     },
     // A blind insert, whatever the baseline holds.
@@ -3262,12 +3454,16 @@ describe(`source failure and health oracle`, () => {
           fc.constantFrom(`A` as const, `B` as const),
           fc.constantFrom(1 as const, 2 as const, 3 as const),
         )
-        .map(([source, key]): Step => ({
-          kind: `write`,
-          source,
-          key,
-          insert: true,
-        })),
+        .map(
+          insertStep,
+          inverse(
+            (step) =>
+              step.kind === `write`
+                ? ([step.source, step.key] as const)
+                : undefined,
+            insertStep,
+          ),
+        ),
     },
     {
       weight: 1,
@@ -3277,8 +3473,15 @@ describe(`source failure and health oracle`, () => {
           fc.constantFrom(`A` as const, `B` as const),
           fc.boolean(),
         )
-        .map(([kind, source, markReady]): Step =>
-          kind === `truncate` ? { kind, source, markReady } : { kind, source },
+        .map(
+          commitStep,
+          inverse(
+            (step) =>
+              step.kind === `commit` || step.kind === `truncate`
+                ? ([step.kind, step.source, step.markReady === true] as const)
+                : undefined,
+            commitStep,
+          ),
         ),
     },
     // A report or healthy call that names an error value: a listed
@@ -3291,7 +3494,17 @@ describe(`source failure and health oracle`, () => {
           fc.constantFrom(`A` as const, `B` as const),
           fc.constantFrom<CauseChoice>(0, 1, 2, `unlisted`),
         )
-        .map(([kind, source, cause]) => naming(kind, source, cause)),
+        .map(
+          ([kind, source, cause]) => naming(kind, source, cause),
+          inverse(
+            (step) =>
+              (step.kind === `report` || step.kind === `healthy`) &&
+              `cause` in step
+                ? ([step.kind, step.source, step.cause] as const)
+                : undefined,
+            ([kind, source, cause]) => naming(kind, source, cause),
+          ),
+        ),
     },
     { weight: 1, arbitrary: fc.constant(restart) },
     { weight: 1, arbitrary: fc.constant({ kind: `reload-query` } as const) },
@@ -3307,7 +3520,18 @@ describe(`source failure and health oracle`, () => {
           ),
           fc.constantFrom(`A` as const, `B` as const),
         )
-        .map(([kind, source]): Step => ({ kind, source })),
+        .map(
+          cleanupStep,
+          inverse(
+            (step) =>
+              step.kind === `cleanup-hold` ||
+              step.kind === `cleanup-settle` ||
+              step.kind === `cleanup-reload`
+                ? ([step.kind, step.source] as const)
+                : undefined,
+            cleanupStep,
+          ),
+        ),
     },
     {
       weight: 1,
@@ -3316,34 +3540,34 @@ describe(`source failure and health oracle`, () => {
           fc.constantFrom(`source-health` as const, `query-health` as const),
           fc.constantFrom(`A` as const, `B` as const),
         )
-        .map(([at, source]): Step => ({
-          kind: `cleanup-during-reload`,
-          source,
-          at,
-        })),
+        .map(
+          cleanupDuringReloadStep,
+          inverse(
+            (step) =>
+              step.kind === `cleanup-during-reload`
+                ? ([step.at, step.source] as const)
+                : undefined,
+            cleanupDuringReloadStep,
+          ),
+        ),
     },
     {
       weight: 6,
       arbitrary: fc
         .tuple(
-          fc.constantFrom(
-            `ready` as const,
-            `fail` as const,
-            `report` as const,
-            `healthy` as const,
-            `crash` as const,
-            `reload` as const,
-            `reload-cleanup-fails` as const,
-            `reload-cleanup-held` as const,
-            `retired-cleanup-rejects` as const,
-            `cancel` as const,
-            `snapshot` as const,
-            `mark-ready` as const,
-            `reload-ready-throws` as const,
-          ),
+          fc.constantFrom(...sourceStepKinds),
           fc.constantFrom(`A` as const, `B` as const),
         )
-        .map(([kind, source]) => on(kind, source)),
+        .map(
+          ([kind, source]) => on(kind, source),
+          inverse(
+            (step) =>
+              sourceStepKinds.includes(step.kind)
+                ? ([step.kind, step.source] as const)
+                : undefined,
+            ([kind, source]) => on(kind, source),
+          ),
+        ),
     },
   )
   // A's truncate commit that makes A ready while the nested shape's outer
@@ -3370,6 +3594,13 @@ describe(`source failure and health oracle`, () => {
     { kind: `write`, source: `A`, key: 2 },
     { kind: `write`, source: `A`, key: 3 },
     { kind: `commit`, source: `A` },
+  ]
+  // fail() on a source whose adapter already stopped.
+  const failOnStopped: ReadonlyArray<Step> = [
+    on(`ready`, `A`),
+    on(`ready`, `B`),
+    on(`fail`, `A`),
+    on(`fail`, `A`),
   ]
   // A prefix whose reach state exists in one shape only runs in that shape.
   const prefixShapes = new Map<ReadonlyArray<Step>, Shape>([
@@ -3456,8 +3687,7 @@ describe(`source failure and health oracle`, () => {
       { kind: `cleanup-settle`, source: `B` },
       on(`reload-ready-throws`, `B`),
     ],
-    // fail() on a source whose adapter already stopped.
-    [on(`ready`, `A`), on(`ready`, `B`), on(`fail`, `A`), on(`fail`, `A`)],
+    failOnStopped,
     // A cleanup from each listener the reload notifies, then a fresh start
     // whose run commits.
     ...([`source-health`, `query-health`] as const).map((at) => [
@@ -3474,42 +3704,83 @@ describe(`source failure and health oracle`, () => {
   beforeEach(({ task }) => {
     structuralCampaign = isGeneratedOracleCampaign(task.name)
   })
+  const constructionArb = fc.constantFrom(...constructions)
+  const maxSuffix = 12
+  // The inverse of the prefix splice: a history that starts with a whole
+  // reach prefix (the same step objects) that its shape allows took that
+  // prefix, and any other history of at most twelve steps took none.
+  const splitPrefix = (
+    value: unknown,
+  ): [Shape, ReadonlyArray<Step> | null, Array<Step>] => {
+    const [shape, steps] = value as [Shape, Array<Step>]
+    const prefix = reachPrefixes.find(
+      (candidate) =>
+        candidate.every((step, index) => steps[index] === step) &&
+        steps.length - candidate.length <= maxSuffix &&
+        (prefixShapes.get(candidate) ?? shape) === shape,
+    )
+    if (prefix !== undefined) return [shape, prefix, steps.slice(prefix.length)]
+    if (steps.length <= maxSuffix) return [shape, null, steps]
+    throw new Error(`no reach prefix starts this history`)
+  }
   const historyArbitrary = fc.tuple(
     fc
       .tuple(
         fc.constantFrom(...shapes),
         fc.option(fc.constantFrom(...reachPrefixes), { freq: 6 }),
-        fc.array(stepArb, { maxLength: 12 }),
+        fc.array(stepArb, { maxLength: maxSuffix }),
       )
-      .map(([shape, prefix, rest]): [Shape, Array<Step>] => [
-        (prefix && prefixShapes.get(prefix)) ?? shape,
-        [...(prefix ?? []), ...rest],
-      ]),
+      .map(
+        ([shape, prefix, rest]): [Shape, Array<Step>] => [
+          (prefix && prefixShapes.get(prefix)) ?? shape,
+          [...(prefix ?? []), ...rest],
+        ],
+        splitPrefix,
+      ),
     fc.boolean(),
+    fc.record({ query: constructionArb, inner: constructionArb }),
   )
-  type StructuralHistory = [[Shape, Array<Step>], boolean]
+  type StructuralHistory = [[Shape, Array<Step>], boolean, Constructions]
   oracleProperty<StructuralHistory, Verdict>({
     id: `source-health.history`,
     law: {
       statement: `Every generated source step preserves the independently derived status, rows, health tree and event identities.`,
       authority: `The source-health laws and independent source and query models stated above.`,
-      limits: `The unchanged six shapes, optional reach prefixes, twelve-step suffix and direct-subscriber choices.`,
+      limits: `The unchanged six shapes, each live-query Collection built on one of three public paths, optional reach prefixes, twelve-step suffix and direct-subscriber choices.`,
     },
     owns: [
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/query/live/collection-registry.ts`,
     ],
     histories: {
       arbitrary: historyArbitrary,
       runs: 60,
       fixedSeeds: [],
       measured: historyReachStates,
+      states: Object.values(constructionReachStates),
+      // Each builds every live-query Collection on one path and opens with
+      // `failOnStopped`, so A's problem shows below every live-query
+      // Collection that reads it. The generated shape, subscriber choice and
+      // suffix stay.
+      constructed: ([`options`, `client`] as const).map((path) => ({
+        name: `a source problem below a live-query Collection built on the ${path} path`,
+        enters: [constructionReachStates[path]],
+        build: ([
+          [shape, steps],
+          directSubscribers,
+        ]: StructuralHistory): StructuralHistory => [
+          [shape, [...failOnStopped, ...splitPrefix([shape, steps])[2]]],
+          directSubscribers,
+          { query: path, inner: path },
+        ],
+      })),
     },
     model: recordedAssertionJudgment,
     driver: (history, observe) =>
       recordAssertionJudgment(`source health history`, history, observe, () => {
-        const [[shape, steps], directSubscribers] = history
+        const [[shape, steps], directSubscribers, construction] = history
         if (structuralCampaign) historiesRan = true
         const counts = structuralCampaign
           ? historyCounts
@@ -3520,6 +3791,7 @@ describe(`source failure and health oracle`, () => {
             steps,
             directSubscribers,
             healthHistoryReach(counts, observe),
+            construction,
           ),
         )
       }),

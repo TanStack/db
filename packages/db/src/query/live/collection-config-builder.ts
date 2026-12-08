@@ -20,7 +20,7 @@ import { findProblems } from '../../collection/health-tree.js'
 import { isFailedStatus } from '../../live-query-primitives.js'
 import { reducePublicKeys } from './public-key-reduction.js'
 import { CollectionSubscriber } from './collection-subscriber.js'
-import { getCollectionBuilder } from './collection-registry.js'
+import { getBuilderFromConfig } from './collection-registry.js'
 import { LIVE_QUERY_INTERNAL } from './internal.js'
 import { scheduleQueryGraphRun } from './graph-scheduler.js'
 import { hasPendingJoinedWork as hasPendingJoinedSourceWork } from './on-demand-runtime.js'
@@ -1552,7 +1552,7 @@ export class CollectionConfigBuilder<
       const { sourceId, alias, collection } = source
       const collectionId = collection.id
 
-      const dependencyBuilder = getCollectionBuilder(collection)
+      const dependencyBuilder = getBuilderFromConfig(collection.config)
       if (dependencyBuilder && dependencyBuilder !== this) {
         this.builderDependencies.add(dependencyBuilder)
       }

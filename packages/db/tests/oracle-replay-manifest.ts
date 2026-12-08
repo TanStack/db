@@ -1349,6 +1349,11 @@ const ownerGroups: ReadonlyArray<
     `history required-history on-demand lazy-demand request-errors`,
   ],
   [
+    `db/tests/query/live-query-dependency-publication-oracle.test.ts`,
+    `live-query-dependency`,
+    `atomic-publication`,
+  ],
+  [
     `db/tests/collection-subscription-lifecycle-oracle.test.ts`,
     `subscription-lifecycle`,
     `async-statistics async-restart notification-error`,
