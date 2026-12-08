@@ -19,7 +19,7 @@ describe(`persisted startup conformance: Convex`, () => {
     adapter: convexStartupAdapter,
     // The receiving path judges persisted startup through this adapter entry.
     // The shared model owns replacement; this list lets the gap CLI credit it.
-    owns: [`src/options.ts#convexCollectionOptions`],
+    owns: [`src/index.ts#convexCollectionOptions`],
     histories: persistedStartupHistories,
     arbitrary: historyArb,
   })

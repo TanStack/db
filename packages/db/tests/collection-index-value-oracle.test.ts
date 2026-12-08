@@ -135,7 +135,7 @@ oracleProperty({
     limits:
       'A basic or B-tree index created and removed on one Collection, with a direct constructor, a constructible factory, or an invalid factory missing its runtime.',
   },
-  owns: ['src/collection/indexes.ts#createIndex'],
+  owns: ['src/collection/indexes.ts#CollectionIndexesManager.createIndex'],
   histories: {
     enumerated: indexRuntimeHistories,
     states: ['direct', 'factory', 'missing runtime'],
@@ -230,7 +230,7 @@ oracleProperty({
     limits:
       'A real B-tree reader, optionally stripped of its runtime capability, with no boundary or one numeric boundary at each installed rank. Cursor meaning is independently evaluated immediately before, at, and after the boundary. This does not define arbitrary custom index metadata support.',
   },
-  owns: ['src/collection/subscription.ts#requestLimitedSnapshot'],
+  owns: ['src/collection/subscription.ts#CollectionSubscription.requestLimitedSnapshot'],
   histories: {
     enumerated: [false, true].flatMap((bare) =>
       [undefined, 1, 2, 3].map((boundary) => ({ bare, boundary })),
