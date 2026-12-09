@@ -813,6 +813,7 @@ describe(`buildCursor properties`, () => {
  * collection.currentStateAsChanges({ where, orderBy, limit: k })
  * // → the first k rows that pass `where`, in `orderBy` order
  * // → rows equal on every order term keep the Collection's iteration order
+ * // → without `orderBy` and `limit`: every row that passes `where`
  * // → at most m * (1 + 2 * ceil(log2(2k))) order comparisons, for m passing rows
  * collection.currentStateAsChanges({ limit: k })
  * // → throws "limit cannot be used without orderBy"
@@ -1042,6 +1043,9 @@ type ScanObservation = {
   boundedComparisons: number
   unbounded: Array<number> | string
   empty: Array<number> | string
+  // The snapshot without an order: its membership, sorted, as its order is
+  // not part of this law.
+  unordered: Array<number> | string
   limitWithoutOrder: Array<number> | string
 }
 
@@ -1115,12 +1119,17 @@ function observeSnapshots(
   }
   const bounded = snapshot(history.limit)
   const boundedComparisons = comparisons
+  const unordered = snapshot(undefined, false)
   observe(`snapshots returned`, {
     iteration,
     bounded,
     boundedComparisons,
     unbounded: snapshot(undefined),
     empty: snapshot(0),
+    unordered:
+      typeof unordered === `string`
+        ? unordered
+        : unordered.sort((left, right) => left - right),
     limitWithoutOrder: snapshot(history.limit, false),
   } satisfies ScanObservation)
   for (const state of expectedScan(history, iteration).reached)
@@ -1203,6 +1212,8 @@ function driveHostScan(
   const host = {
     entries: () => rows.entries(),
     get: (key: number) => rows.get(key),
+    // No index: a WHERE without an order asks the host for them.
+    indexes: new Map(),
   } as unknown as Parameters<typeof currentStateAsChanges>[0]
   observeSnapshots(
     history,
@@ -1238,6 +1249,13 @@ function checkScan(
     differs(entry.checkpoint, `order`, actual.bounded, expected.prefix) ??
     differs(entry.checkpoint, `order`, actual.unbounded, expected.all) ??
     differs(entry.checkpoint, `order`, actual.empty, []) ??
+    differs(
+      entry.checkpoint,
+      `order`,
+      actual.unordered,
+      expected.all.slice().sort((left, right) => left - right),
+      `the snapshot without an order holds other rows than those that pass WHERE`,
+    ) ??
     differs(
       entry.checkpoint,
       `limit needs order`,
