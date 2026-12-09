@@ -2039,6 +2039,7 @@ const kindStates = {
   scopesOnPlainObjects: `both scopes on two plain objects`,
   scopesOnNumberClass: `both scopes on a Date and a number`,
   scopesDescending: `both scopes in descending order`,
+  durationsAgainstText: `two Durations whose field text orders against their values`,
   twoBinaries: `two binary values of different bytes`,
   equalContent: `two values of equal content`,
   unorderedTemporal: `two unequal values of a Temporal type without a scan order`,
@@ -2114,6 +2115,17 @@ function reachedKindStates(history: KindHistory): Array<string> {
   }
   enter(!mixed && scanOrders, kindStates.scopesOnOneKind)
   enter(both(`Object`) && !mixed, kindStates.scopesOnPlainObjects)
+  // The text of `-1` precedes the text of `-3`, so an index that ordered
+  // two Durations by their normalized fields would put them against their
+  // values.
+  enter(
+    both(`Temporal.Duration`) &&
+      !mixed &&
+      left < 0 &&
+      right < 0 &&
+      left !== right,
+    kindStates.durationsAgainstText,
+  )
   enter(
     has(`invalid Date`) && has(`Date`, `number`),
     kindStates.invalidDateAndFinite,
@@ -2661,6 +2673,7 @@ describe(`order across kinds`, () => {
         kindStates.scopesOnPlainObjects,
         kindStates.scopesDescending,
         kindStates.numericKindsAgainstValues,
+        kindStates.durationsAgainstText,
       ],
       measured: [
         kindStates.dateAmongNumbers,
@@ -2722,6 +2735,20 @@ describe(`order across kinds`, () => {
           build: (base): KindHistory =>
             kindsHistory(base, `bigint`, `number`, high(base), low(base)),
         },
+        {
+          // A Duration without calendar units has a scan order, through
+          // `Temporal.Duration.compare`, and the index owes the same one.
+          name: `two Durations of negative seconds in both scopes`,
+          enters: [kindStates.durationsAgainstText],
+          build: (base): KindHistory =>
+            kindsHistory(
+              base,
+              `Temporal.Duration`,
+              `Temporal.Duration`,
+              -3,
+              base.left === base.right ? -1 : -2,
+            ),
+        },
       ],
     },
     model: (history) => owedKindOrder(history, `index`),
@@ -2766,6 +2793,14 @@ describe(`order across kinds`, () => {
         name: `an index puts a bigint before a smaller number`,
         law: `scope agreement`,
         history: { constructed: `a bigint above a number in both scopes` },
+        corrupt: reversedIndex,
+      },
+      {
+        name: `an index orders two Durations by their field text`,
+        law: `scope agreement`,
+        history: {
+          constructed: `two Durations of negative seconds in both scopes`,
+        },
         corrupt: reversedIndex,
       },
       {
@@ -3230,11 +3265,28 @@ const valueOrderBy = (history: RowsHistory) => [
   { expression: new PropRef([`value`]), compareOptions: rowOptions(history) },
 ]
 
+const thrown = (error: unknown) =>
+  `threw ${error instanceof Error ? error.name : typeof error}`
+
 function readIds(read: () => Iterable<string | number>): unknown {
   try {
     return [...read()].map(String)
   } catch (error) {
-    return `threw ${error instanceof Error ? error.name : typeof error}`
+    return thrown(error)
+  }
+}
+
+// A production error while a path is built or fed is the path's answer at
+// `checkpoint`, so a check rejects it as a wrong read.
+async function recordFailure(
+  observe: (checkpoint: string, value: unknown) => void,
+  checkpoint: string,
+  run: () => Promise<void> | void,
+): Promise<void> {
+  try {
+    await run()
+  } catch (error) {
+    observe(checkpoint, thrown(error))
   }
 }
 
@@ -3488,14 +3540,21 @@ describe(`order across kinds on every sorting path`, () => {
       const values = rowValues(plan)
       const n = values.length
       const from = values[fromRow(plan)]!.value
-      const native = build(options)
-      const reverse = new ReverseIndex(
-        build({
-          ...options,
-          direction: plan.direction === `asc` ? `desc` : `asc`,
-        }),
-        true,
-      )
+      let native: InstanceType<typeof IndexType>
+      let reverse: ReverseIndex<string>
+      try {
+        native = build(options)
+        reverse = new ReverseIndex(
+          build({
+            ...options,
+            direction: plan.direction === `asc` ? `desc` : `asc`,
+          }),
+          true,
+        )
+      } catch (error) {
+        observe(`index read`, thrown(error))
+        return
+      }
       observe(`index read`, {
         native: readIds(() => native.takeFromStart(n)),
         reversed: readIds(() => reverse.takeFromStart(n)),
@@ -3668,27 +3727,33 @@ describe(`order across kinds on every sorting path`, () => {
         vi.spyOn(BasicIndex.prototype, `takeFromStart`),
         vi.spyOn(BasicIndex.prototype, `takeReversedFromEnd`),
       ]
-      await withOracleCleanup(async () => {
-        await source.stateWhenReady()
-        observe(
-          `snapshot`,
-          readIds(() =>
-            source
-              .currentStateAsChanges({
-                orderBy: valueOrderBy(plan),
-                ...(plan.limit > 0 ? { limit: plan.limit } : {}),
-              })!
-              .map((change) => change.key),
-          ),
-        )
-        observe(
-          `route`,
-          reads.some((read) => read.mock.calls.length > 0) ? `index` : `scan`,
-        )
-      }, [
-        ...reads.map((read) => () => read.mockRestore()),
-        () => source.cleanup(),
-      ])
+      await withOracleCleanup(
+        () =>
+          recordFailure(observe, `snapshot`, async () => {
+            await source.stateWhenReady()
+            observe(
+              `snapshot`,
+              readIds(() =>
+                source
+                  .currentStateAsChanges({
+                    orderBy: valueOrderBy(plan),
+                    ...(plan.limit > 0 ? { limit: plan.limit } : {}),
+                  })!
+                  .map((change) => change.key),
+              ),
+            )
+            observe(
+              `route`,
+              reads.some((read) => read.mock.calls.length > 0)
+                ? `index`
+                : `scan`,
+            )
+          }),
+        [
+          ...reads.map((read) => () => read.mockRestore()),
+          () => source.cleanup(),
+        ],
+      )
     },
     check: (plan, trace, owed) =>
       checkRows(
@@ -3814,15 +3879,19 @@ describe(`order across kinds on every sorting path`, () => {
         return plan.limit > 0 ? ordered.limit(plan.limit) : ordered
       })
       const read = () => readIds(() => [...live.values()].map((row) => row.id))
-      await withOracleCleanup(async () => {
-        await live.preload()
-        observe(`preloaded`, read())
-        options.utils.begin()
-        for (const row of rows.slice(held))
-          options.utils.write({ type: `insert`, value: row })
-        options.utils.commit()
-        observe(`arrived`, read())
-      }, [() => live.cleanup(), () => source.cleanup()])
+      await withOracleCleanup(
+        () =>
+          recordFailure(observe, `arrived`, async () => {
+            await live.preload()
+            observe(`preloaded`, read())
+            options.utils.begin()
+            for (const row of rows.slice(held))
+              options.utils.write({ type: `insert`, value: row })
+            options.utils.commit()
+            observe(`arrived`, read())
+          }),
+        [() => live.cleanup(), () => source.cleanup()],
+      )
     },
     check: (plan, trace, owed) => {
       const preloaded = seenAt(trace, `preloaded`)
@@ -3942,20 +4011,24 @@ describe(`order across kinds on every sorting path`, () => {
       )!
       const read = () => readIds(() => [...view.entries()].map(([key]) => key))
       let subscription: { unsubscribe: () => void } | undefined
-      await withOracleCleanup(async () => {
-        await source.stateWhenReady()
-        subscription = view.subscribeChanges(() => {})
-        observe(`preloaded`, read())
-        options.utils.begin()
-        for (const row of rows.slice(held))
-          options.utils.write({ type: `insert`, value: row })
-        options.utils.commit()
-        observe(`arrived`, read())
-      }, [
-        () => subscription?.unsubscribe(),
-        () => view.cleanup(),
-        () => source.cleanup(),
-      ])
+      await withOracleCleanup(
+        () =>
+          recordFailure(observe, `arrived`, async () => {
+            await source.stateWhenReady()
+            subscription = view.subscribeChanges(() => {})
+            observe(`preloaded`, read())
+            options.utils.begin()
+            for (const row of rows.slice(held))
+              options.utils.write({ type: `insert`, value: row })
+            options.utils.commit()
+            observe(`arrived`, read())
+          }),
+        [
+          () => subscription?.unsubscribe(),
+          () => view.cleanup(),
+          () => source.cleanup(),
+        ],
+      )
     },
     check: (_plan, trace, owed) => {
       const preloaded = seenAt(trace, `preloaded`)
@@ -4065,39 +4138,38 @@ describe(`order across kinds on every sorting path`, () => {
       const source = createCollection(options)
       const delivered: Array<string> = []
       let subscription: ReturnType<typeof source.subscribeChanges> | undefined
-      await withOracleCleanup(async () => {
-        await source.stateWhenReady()
-        const index = source.createIndex((row) => row.value, {
-          indexType: plan.index === `BTreeIndex` ? BTreeIndex : BasicIndex,
-          options: {
-            compareOptions: { ...rowOptions(plan), direction: `asc` },
-          },
-        })
-        subscription = source.subscribeChanges(
-          (changes) => {
-            for (const change of changes) delivered.push(String(change.key))
-          },
-          { includeInitialState: false },
-        )
-        subscription.setOrderByIndex(
-          plan.direction === `asc` ? index : new ReverseIndex(index, true),
-        )
-        let error: unknown
-        try {
-          subscription.requestLimitedSnapshot({
-            orderBy: valueOrderBy(plan),
-            limit: boundOf(plan),
-          })
-        } catch (thrown) {
-          error = thrown
-        }
-        observe(
-          `snapshot`,
-          error === undefined
-            ? delivered
-            : `threw ${error instanceof Error ? error.name : typeof error}`,
-        )
-      }, [() => subscription?.unsubscribe(), () => source.cleanup()])
+      await withOracleCleanup(
+        () =>
+          recordFailure(observe, `snapshot`, async () => {
+            await source.stateWhenReady()
+            const index = source.createIndex((row) => row.value, {
+              indexType: plan.index === `BTreeIndex` ? BTreeIndex : BasicIndex,
+              options: {
+                compareOptions: { ...rowOptions(plan), direction: `asc` },
+              },
+            })
+            subscription = source.subscribeChanges(
+              (changes) => {
+                for (const change of changes) delivered.push(String(change.key))
+              },
+              { includeInitialState: false },
+            )
+            subscription.setOrderByIndex(
+              plan.direction === `asc` ? index : new ReverseIndex(index, true),
+            )
+            let error: unknown
+            try {
+              subscription.requestLimitedSnapshot({
+                orderBy: valueOrderBy(plan),
+                limit: boundOf(plan),
+              })
+            } catch (failure) {
+              error = failure
+            }
+            observe(`snapshot`, error === undefined ? delivered : thrown(error))
+          }),
+        [() => subscription?.unsubscribe(), () => source.cleanup()],
+      )
     },
     check: (plan, trace, owed) =>
       checkRows(
