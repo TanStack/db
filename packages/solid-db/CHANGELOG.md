@@ -1,5 +1,12 @@
 # @tanstack/react-db
 
+## 1.0.0-rc.1.7
+
+### Patch Changes
+
+- Updated dependencies [[`caa134a`](https://github.com/TanStack/db/commit/caa134ab43aa9d0f39180654af4522bc1ee1233e), [`c54b6f3`](https://github.com/TanStack/db/commit/c54b6f30ba7af9b146cdbcc7797ffc7035124629), [`bc9de77`](https://github.com/TanStack/db/commit/bc9de77d60d3602f02dc5c1ace0520ab7784cd26), [`777ead8`](https://github.com/TanStack/db/commit/777ead8611e3329af54a4c451122e91344796e1e)]:
+  - @tanstack/db@1.0.0-rc.1.7
+
 ## 1.0.0-rc.1.6
 
 ### Patch Changes

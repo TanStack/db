@@ -23,9 +23,13 @@
  * - empty and all-null inputs, where SQL aggregates return `null` or `0`;
  * - columns the collection reads through `parse`, which PostgREST never sees;
  * - `min`/`max`, which TanStack DB computes with JavaScript comparisons;
- * - `limit`, `offset`, and `findOne` on the single aggregate row;
+ * - `limit`, `offset`, and `findOne` on the single aggregate row, including
+ *   PostgreSQL null counts: unlimited LIMIT and zero OFFSET;
  * - a filter PostgREST cannot express, such as `eq(upper(label), 'A')`;
  * - a filter-only subquery source, whose `where` is pushed down too.
+ * Null count inputs retain the 2026-12-01 PostgreSQL numeric-window decision
+ * by Kyle Mathews (GitHub KyleAMathews). The builder removes a null LIMIT and
+ * converts a null OFFSET to zero; ordinary OFFSET still requires orderBy.
  *
  * This module holds the shared grammar, model, production driver, and
  * comparison. Each receiver supplies a PostgREST: the e2e receiver a local
@@ -147,8 +151,8 @@ export interface AggregateQuery {
   sourceWhere?: Filter
   /** An ordered window on the subquery source: more than a filter */
   sourceLimit?: number
-  limit?: number
-  offset?: number
+  limit?: number | null
+  offset?: number | null
   findOne: boolean
 }
 
@@ -304,7 +308,10 @@ export const aggregateQuery: fc.Arbitrary<AggregateQuery> = fc
     sourceLimit: rarely(fc.constantFrom(1, 2)),
     paging: rarely(
       fc.record(
-        { limit: fc.constantFrom(0, 1, 5), offset: fc.constantFrom(0, 1) },
+        {
+          limit: fc.constantFrom(null, 0, 1, 5),
+          offset: fc.constantFrom(null, 0, 1),
+        },
         { requiredKeys: [] },
       ),
     ),
@@ -324,8 +331,8 @@ export const aggregateQuery: fc.Arbitrary<AggregateQuery> = fc
         sourceLimit,
         findOne,
       } = query as Omit<AggregateQuery, `limit` | `offset`> & {
-        limit?: 0 | 1 | 5
-        offset?: 0 | 1
+        limit?: null | 0 | 1 | 5
+        offset?: null | 0 | 1
         rowsAlias?: true | `spaced`
         sourceLimit?: 1 | 2
       }
@@ -356,6 +363,10 @@ const REACH_STATES = [
   `converted-column`,
   `converted-predicate`,
   `limit-or-offset`,
+  `null-limit`,
+  `null-offset`,
+  `null-bounds`,
+  `zero-limit-null-offset`,
   `unpushable-filter`,
   `empty-select`,
   `plain-select-field`,
@@ -691,7 +702,9 @@ export function expectedRoute(spec: AggregateQuery): Route {
     spec.aggregates.length > 0 &&
     spec.plainField === undefined &&
     spec.sourceLimit === undefined &&
-    spec.limit === undefined &&
+    // The public builder removes a null LIMIT; a null OFFSET remains an
+    // explicit zero offset and still takes the client path.
+    spec.limit == null &&
     spec.offset === undefined &&
     isPushableFilter(spec.where) &&
     isPushableFilter(spec.sourceWhere)
@@ -855,6 +868,18 @@ async function runHistory(
           observe(`reach`, `converted-predicate` satisfies ReachState)
         if (spec.limit !== undefined || spec.offset !== undefined)
           observe(`reach`, `limit-or-offset` satisfies ReachState)
+        // These are settled public outcomes, not serializer-layout checks.
+        // Singleton constructions make null OFFSET a legal zero-offset query.
+        if (actual.ok && expected.ok) {
+          if (spec.limit === null)
+            observe(`reach`, `null-limit` satisfies ReachState)
+          if (spec.offset === null)
+            observe(`reach`, `null-offset` satisfies ReachState)
+          if (spec.limit === null && spec.offset === null)
+            observe(`reach`, `null-bounds` satisfies ReachState)
+          if (spec.limit === 0 && spec.offset === null)
+            observe(`reach`, `zero-limit-null-offset` satisfies ReachState)
+        }
         if ([spec.where, spec.sourceWhere].some(usesUpper))
           observe(`reach`, `unpushable-filter` satisfies ReachState)
         if (spec.aggregates.length === 0)
@@ -933,6 +958,24 @@ function buildQueries(generated: History): {
     case `limit-or-offset`:
       query.limit = 1
       break
+    case `null-limit`:
+      query.limit = null
+      break
+    case `null-offset`:
+      query.limit = 1
+      query.offset = null
+      query.findOne = true
+      break
+    case `null-bounds`:
+      query.limit = null
+      query.offset = null
+      query.findOne = true
+      break
+    case `zero-limit-null-offset`:
+      query.limit = 0
+      query.offset = null
+      query.findOne = true
+      break
     case `empty-select`:
       query.aggregates = []
       break
@@ -951,6 +994,17 @@ function buildQueries(generated: History): {
     case `server-route`:
       break
   }
+  // Keep a matching row so a null/zero count cannot pass only because both
+  // executions saw an empty source. Generated ids are at most twelve.
+  if (query.limit === null || query.offset === null)
+    rows.push({
+      id: 13,
+      score: 0,
+      label: null,
+      recorded_at: null,
+      big_count: null,
+      amount: null,
+    })
   return { rows, queries: [query, ...generated.queries] }
 }
 
@@ -975,7 +1029,7 @@ export function registerQueryOnceAggregateOracle({
     id,
     law: {
       statement: `At settlement, experimental_queryOnce agrees with core queryOnce over the same table, and computes an aggregate-only query with pushable filters in one PostgREST request.`,
-      authority: `IFCS-154 and docs/collections/supabase-collection.md#server-aggregates.`,
+      authority: `IFCS-154 and docs/collections/supabase-collection.md#server-aggregates; PostgreSQL numeric-window decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-01, for null count inputs.`,
       limits,
     },
     owns,
@@ -1028,9 +1082,33 @@ export function registerQueryOnceAggregateOracle({
             { actual: route, expected: expected.route },
           )
       }
+      // Generated constructions also retain their recipe. Enforce its reach
+      // here, where fresh generated objects share the public-result check.
+      if (
+        generated.recipe !== undefined &&
+        !observations.some(
+          (entry) =>
+            entry.checkpoint === `reach` && entry.value === generated.recipe,
+        )
+      )
+        return violation(
+          `reach`,
+          `constructed query missed ${generated.recipe}`,
+          `constructed reach`,
+        )
       return pass
     },
     calibrations: [
+      {
+        name: `a null-limit construction must reach its public outcome`,
+        history: { constructed: `null-limit` },
+        law: `constructed reach`,
+        corrupt: (trace) =>
+          trace.filter(
+            (entry) =>
+              entry.checkpoint !== `reach` || entry.value !== `null-limit`,
+          ),
+      },
       {
         name: `an empty match cannot publish a SQL aggregate row`,
         history: { constructed: `server-empty-match` },

@@ -13,6 +13,7 @@ import {
   topKRecorder,
   topKReferences,
 } from './topk-property-oracle.js'
+import type { RowTopKFactory } from './topk-window-model-oracle.js'
 
 /**
  * Fractional windows preserve the independently recomputed selected relation.
@@ -27,7 +28,7 @@ import {
 
 afterEach(() => vi.restoreAllMocks())
 
-const groupedWindow: typeof topKWithFractionalIndex = (comparator, options) =>
+const groupedWindow: RowTopKFactory = (comparator, options) =>
   groupedTopKWithFractionalIndex(comparator, {
     ...options,
     groupKeyFn: () => `group`,

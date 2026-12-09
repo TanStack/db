@@ -19,6 +19,17 @@ const ownerGroups: ReadonlyArray<
   readonly [string, string, string] | readonly [string, string, string, string]
 > = [
   [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `provider-window-reentrancy`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `offset-admission-replay-pending-negative offset-admission-replay-pending-valid offset-admission-builder-negative offset-admission-builder-valid offset-admission-unstarted-negative offset-admission-unstarted-valid offset-admission-ready-negative offset-admission-ready-valid offset-admission-initial-pending-negative offset-admission-initial-pending-valid offset-admission-move-pending-negative offset-admission-move-pending-valid numeric-findOne numeric-builder numeric-ready numeric-unstarted numeric-scan numeric-authored-builder numeric-authored-findOne numeric-indexed numeric-controller numeric-raw-IR`,
+    `db/tests/query/limit-admission-oracle.ts`,
+  ],
+  [
     `browser-db-sqlite-persistence/tests/host-quiescence-oracle.test.ts`,
     `browser`,
     `host-quiescence`,
@@ -1521,7 +1532,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/ordered-source-loader-state-oracle.test.ts`,
     `ordered-loader`,
-    `request-authority unproven-report replay-continuation replay-settlement replay-retirement retirement-invalidation retirement-receiver`,
+    `request-authority resumed-repair-failure unproven-report replay-continuation replay-settlement replay-retirement retirement-invalidation retirement-receiver`,
   ],
   [
     `db-sqlite-persistence-core/tests/sqlite-core-adapter-cli-runtime.test.ts`,
@@ -1744,7 +1755,17 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/hash-identity-oracle.property.test.ts`,
     `ivm`,
-    `hash-identity hash-identity-cycles`,
+    `hash-identity hash-identity-shared hash-caps hash-dense-array-sorts hash-reference-leaves`,
+  ],
+  [
+    `db-ivm/tests/hash-identity-cycles-oracle.property.test.ts`,
+    `ivm`,
+    `hash-identity-cycles`,
+  ],
+  [
+    `db-ivm/tests/hash-identity-hidden-oracle.property.test.ts`,
+    `ivm`,
+    `hash-identity-hidden`,
   ],
   [
     `db-ivm/tests/multiset-consolidate-oracle.property.test.ts`,
@@ -1754,7 +1775,7 @@ const ownerGroups: ReadonlyArray<
   [
     `electric-db-collection/tests/electric-oracle.property.test.ts`,
     `electric`,
-    `adapter-failure-policy design-convergence durable-prefix initial-tagged-move-outs invalid-resume-partition metadata-merge-complete-state process-grammar source-ledger-calibration publication-before-persistence queued-presence-order resume-metadata-merge retry-decision subset-request-row-validity synthetic-batch-partition valid-batch-partition`,
+    `adapter-failure-policy design-convergence durable-prefix initial-tagged-move-outs invalid-resume-partition metadata-merge-complete-state process-grammar source-ledger-calibration publication-before-persistence queued-presence-order resume-metadata-merge retry-decision retry-renewed-hold subset-request-row-validity synthetic-batch-partition valid-batch-partition`,
   ],
   [
     `electric-db-collection/tests/pg-serializer-oracle.property.test.ts`,
@@ -1769,7 +1790,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/index-refinement-oracle.property.test.ts`,
     `ivm`,
-    `index-refinement`,
+    `index-refinement index-bucket-promotion index-update-work index-atomic-promotion index-hash-collision index-deep-cached-values index-get-snapshot index-append-rejection`,
   ],
   [
     `offline-transactions/tests/KeyScheduler-oracle.property.test.ts`,
@@ -1907,7 +1928,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/operators/topk-support-window-oracle.test.ts`,
     `ivm`,
-    `topk-support-window topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy`,
+    `topk-hook-pending-support topk-comparator-row-admission topk-support-window topk-default-support topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy topk-small-flush-result-support topk-small-flush-native-return`,
   ],
   [
     `db-sqlite-persistence-core/tests/sqlite-boolean-arity-oracle.test.ts`,
@@ -2551,9 +2572,31 @@ const replayTestNames = new Map([
   ],
   [`ivm.hash-identity`, `ivm\\.hash-identity > random seed`],
   [`ivm.hash-identity-cycles`, `ivm\\.hash-identity-cycles > random seed`],
+  [`ivm.hash-identity-hidden`, `ivm\\.hash-identity-hidden > random seed`],
+  [`ivm.hash-identity-shared`, `ivm\\.hash-identity-shared > random seed`],
+  [`ivm.hash-caps`, `ivm\\.hash-caps > random seed`],
+  [`ivm.hash-dense-array-sorts`, `ivm\\.hash-dense-array-sorts > random seed`],
+  [`ivm.hash-reference-leaves`, `ivm\\.hash-reference-leaves > random seed`],
   [`ivm.hash-value`, `ivm\\.hash-value > random seed`],
   [`ivm.incrementalization-law`, `ivm\\.incrementalization-law > random seed`],
+  [
+    `ivm.topk-comparator-row-admission`,
+    `ivm\\.topk-comparator-row-admission > random seed`,
+  ],
+  [
+    `ivm.topk-hook-pending-support`,
+    `ivm\\.topk-hook-pending-support > random seed`,
+  ],
+  [
+    `ivm.topk-small-flush-result-support`,
+    `ivm\\.topk-small-flush-result-support > random seed`,
+  ],
+  [
+    `ivm.topk-small-flush-native-return`,
+    `ivm\\.topk-small-flush-native-return > random seed`,
+  ],
   [`ivm.topk-support-window`, `ivm\\.topk-support-window > random seed`],
+  [`ivm.topk-default-support`, `ivm\\.topk-default-support > random seed`],
   [`ivm.topk-numeric-window`, `ivm\\.topk-numeric-window > random seed`],
   [
     `ivm.topk-negative-window-array`,
@@ -2592,6 +2635,16 @@ const replayTestNames = new Map([
     `ivm\\.topk-fractional-keyed-grouped > random seed`,
   ],
   [`ivm.index-refinement`, `ivm\\.index-refinement > random seed`],
+  [`ivm.index-bucket-promotion`, `ivm\\.index-bucket-promotion > random seed`],
+  [`ivm.index-update-work`, `ivm\\.index-update-work > random seed`],
+  [`ivm.index-atomic-promotion`, `ivm\\.index-atomic-promotion > random seed`],
+  [`ivm.index-hash-collision`, `ivm\\.index-hash-collision > random seed`],
+  [
+    `ivm.index-deep-cached-values`,
+    `ivm\\.index-deep-cached-values > random seed`,
+  ],
+  [`ivm.index-get-snapshot`, `ivm\\.index-get-snapshot > random seed`],
+  [`ivm.index-append-rejection`, `ivm\\.index-append-rejection > random seed`],
   [`ivm.murmur-stream`, `ivm\\.murmur-stream > random seed`],
   [`ivm.reduce-fast-path`, `ivm\\.reduce-fast-path > random seed`],
   [`group-result-key.groups`, `group-result-key\\.groups > random seed`],
@@ -2898,7 +2951,12 @@ function directReplayTestName(property: string): string | undefined {
     ].includes(property)
   )
     return `${property.replaceAll(`.`, `\\.`)}.*random seed`
-  if (property.startsWith(`pagination.limit-admission-`))
+  if (property.startsWith(`pagination.numeric-`))
+    return `${property.replaceAll(`.`, `\\.`)} > random seed`
+  if (
+    property.startsWith(`pagination.limit-admission-`) ||
+    property.startsWith(`pagination.offset-admission-`)
+  )
     return `${property.replaceAll(`.`, `\\.`)} > random seed`
   if (property.startsWith(`framework.`)) {
     switch (property.split(`.`).at(-1)) {

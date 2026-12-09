@@ -9,7 +9,6 @@ import type { Hasher } from './murmur.js'
 
 const TRUE = randomHash()
 const FALSE = randomHash()
-const NULL = randomHash()
 const UNDEFINED = randomHash()
 const KEY = randomHash()
 const FUNCTIONS = randomHash()
@@ -68,9 +67,14 @@ function hashObject(input: object, context: HashContext): number {
     hasher.update(marker.hash)
     // Header values of a type with a body (array length, RegExp fields)
     // count toward the work cap; Date, binary, and Temporal headers do not.
+    // Equality compares headers with ===, so a plain object held as a RegExp
+    // lastIndex equals only itself, which no structural digest can mirror:
+    // refuse it rather than hash it as equal to another object.
     for (const value of header)
-      if (body) updateHasher(hasher, value, context)
-      else hasher.update(value as string | number)
+      if (!body) hasher.update(value as string | number)
+      else if (value !== null && typeof value === `object`)
+        throw new TypeError(`Cannot hash a RegExp whose lastIndex is an object`)
+      else updateHasher(hasher, value, context)
     if (body) {
       // String keys in UTF-16 code-unit order, then enumerable symbol keys by
       // identity. Code-unit order is total; locale collation can rank two
@@ -85,13 +89,9 @@ function hashObject(input: object, context: HashContext): number {
         (keys.length === 0 || keys[keys.length - 1] === String(body.length - 1))
       if (!denseArray) keys.sort()
       keys.push(
-        ...Object.getOwnPropertySymbols(body)
-          .filter((key) =>
-            Object.prototype.propertyIsEnumerable.call(body, key),
-          )
-          .sort(
-            (left, right) => getSymbolIdentity(left) - getSymbolIdentity(right),
-          ),
+        ...enumerableSymbols(body).sort(
+          (left, right) => getSymbolIdentity(left) - getSymbolIdentity(right),
+        ),
       )
       for (const key of keys) {
         hasher.update(KEY)
@@ -122,22 +122,31 @@ type ObjectParts = [
 ]
 
 function objectParts(input: object): ObjectParts {
-  if (input instanceof Date) {
-    const time = input.getTime()
-    // Invalid dates are equal to each other; headers compare with `===`.
-    return [DATE_MARKER, [Number.isNaN(time) ? `invalid` : time]]
+  // Rows are mostly plain arrays and plain objects. Neither prototype passes
+  // any test in this block, so they skip it.
+  const prototype = Object.getPrototypeOf(input)
+  if (prototype !== Array.prototype && prototype !== Object.prototype) {
+    if (input instanceof Date) {
+      const time = input.getTime()
+      // Invalid dates are equal to each other; headers compare with `===`.
+      return [DATE_MARKER, [Number.isNaN(time) ? `invalid` : time]]
+    }
+    if (isBinaryValue(input))
+      return [
+        UINT8ARRAY_MARKER,
+        [String.fromCharCode.apply(null, input as unknown as Array<number>)],
+      ]
+    if (isTemporal(input))
+      return [TEMPORAL_MARKER, [input[Symbol.toStringTag], input.toString()]]
+    if (input instanceof RegExp)
+      return [
+        REGEXP_MARKER,
+        [input.source, input.flags, input.lastIndex],
+        input,
+      ]
+    if (input instanceof Map) return [MAP_MARKER, [], [...input.entries()]]
+    if (input instanceof Set) return [SET_MARKER, [], [...input.values()]]
   }
-  if (isBinaryValue(input))
-    return [
-      UINT8ARRAY_MARKER,
-      [String.fromCharCode.apply(null, input as unknown as Array<number>)],
-    ]
-  if (isTemporal(input))
-    return [TEMPORAL_MARKER, [input[Symbol.toStringTag], input.toString()]]
-  if (input instanceof RegExp)
-    return [REGEXP_MARKER, [input.source, input.flags, input.lastIndex], input]
-  if (input instanceof Map) return [MAP_MARKER, [], [...input.entries()]]
-  if (input instanceof Set) return [SET_MARKER, [], [...input.values()]]
   return input instanceof Array
     ? [ARRAY_MARKER, [input.length], input]
     : [OBJECT_MARKER, [], input]
@@ -151,10 +160,11 @@ function updateHasher(
   if (context && ++context.work > MAX_STRUCTURAL_HASH_WORK) {
     throw new RangeError(`Value is too complex to hash safely: structural work`)
   }
-  if (input === null) {
-    hasher.update(NULL)
-    return
-  }
+  // `null` contributes nothing. The `KEY` separator before each key delimits
+  // an empty contribution, and `undefined` has its marker, so the two stay
+  // apart; without the separator, `{a: null, b: null}` would hash like
+  // `{a: 'b'}`.
+  if (input === null) return
   switch (typeof input) {
     case `undefined`:
       hasher.update(UNDEFINED)
@@ -237,68 +247,99 @@ export function equalHashValues(left: unknown, right: unknown): boolean {
   return compareHashValues(left, right)
 }
 
-function enumerableKeys(value: object): Array<PropertyKey> {
-  return Reflect.ownKeys(value).filter((key) =>
+function enumerableSymbols(value: object): Array<symbol> {
+  return Object.getOwnPropertySymbols(value).filter((key) =>
     Object.prototype.propertyIsEnumerable.call(value, key),
   )
 }
 
-// Allocate pair memoization only when structural bodies need comparison. A
-// module-level recursion also avoids rebuilding the worker for every call.
-// With `signedZero`, it compares row values: a leaf tells -0 from 0. Headers
-// still compare with `===`: core's row equality ignores a RegExp's
-// `lastIndex`, so a change of only a header's zero sign never reaches here.
+// Enumerable own string keys, then enumerable own symbol keys, in the order
+// of `Reflect.ownKeys`. `Object.keys` lists the string keys natively.
+function enumerableKeys(value: object): Array<PropertyKey> {
+  const keys: Array<PropertyKey> = Object.keys(value)
+  keys.push(...enumerableSymbols(value))
+  return keys
+}
+
+// Allocate pair memoization and explicit work stack only when structural bodies
+// need comparison; iterative traversal avoids JS call-stack overflow on deep
+// values (including deep values whose hashes were cached bottom-up) while
+// preserving lazy left-to-right property reads. With `signedZero`, it compares
+// row values: a leaf tells -0 from 0. Headers still compare with `===`: core's
+// row equality ignores a RegExp's `lastIndex`, so a change of only a header's
+// zero sign never reaches here.
 /** @internal */
 export function compareHashValues(
   a: unknown,
   b: unknown,
   signedZero?: boolean,
-  compared?: Map<object, Set<object>>,
 ): boolean {
-  // `Object.is` also makes NaN equal to NaN; row values tell -0 from 0.
-  if ((!signedZero && a === b) || Object.is(a, b)) return true
-  if (
-    a === null ||
-    b === null ||
-    typeof a !== `object` ||
-    typeof b !== `object` ||
-    isReferenceHashedObject(a) ||
-    isReferenceHashedObject(b)
-  )
-    return false
-  // Arrays from another realm take the object marker but keep this check.
-  if (Array.isArray(a) && Array.isArray(b) && a.length !== b.length)
-    return false
+  let compared: Map<object, Set<object>> | undefined
+  // Each frame holds two bodies, the keys of each, and the position of the
+  // next key to compare.
+  let stack:
+    | Array<[object, object, Array<PropertyKey>, Array<PropertyKey>, number]>
+    | undefined
+  let left = a
+  let right = b
 
-  // Revisited pairs close cycles and avoid expanding shared subtrees. Check
-  // before objectParts copies Map or Set entries; record only pairs with a
-  // body, after their markers and headers match.
-  const peers = compared?.get(a)
-  if (peers?.has(b)) return true
-  const [aMarker, aHeader, aBody] = objectParts(a)
-  const [bMarker, bHeader, bBody] = objectParts(b)
-  if (
-    aMarker !== bMarker ||
-    !aHeader.every((value, index) => value === bHeader[index])
-  )
-    return false
-  if (!aBody || !bBody) return true
-  if (peers) peers.add(b)
-  else (compared ??= new Map()).set(a, new Set([b]))
-  const aKeys = enumerableKeys(aBody)
-  return (
-    aKeys.length === enumerableKeys(bBody).length &&
-    aKeys.every(
-      (key) =>
-        Object.prototype.propertyIsEnumerable.call(bBody, key) &&
-        compareHashValues(
-          aBody[key as keyof object],
-          bBody[key as keyof object],
-          signedZero,
-          compared,
-        ),
+  for (;;) {
+    // `Object.is` also makes NaN equal to NaN; row values tell -0 from 0.
+    if (!((!signedZero && left === right) || Object.is(left, right))) {
+      if (
+        left === null ||
+        right === null ||
+        typeof left !== `object` ||
+        typeof right !== `object` ||
+        isReferenceHashedObject(left) ||
+        isReferenceHashedObject(right) ||
+        // Arrays from another realm take the object marker but keep this check.
+        (Array.isArray(left) &&
+          Array.isArray(right) &&
+          left.length !== right.length)
+      )
+        return false
+
+      // Revisited pairs close cycles and avoid expanding shared subtrees. Check
+      // before objectParts copies Map or Set entries; record only pairs with a
+      // body, after their markers and headers match.
+      const peers = compared?.get(left)
+      if (!peers?.has(right)) {
+        const [aMarker, aHeader, aBody] = objectParts(left)
+        const [bMarker, bHeader, bBody] = objectParts(right)
+        if (
+          aMarker !== bMarker ||
+          !aHeader.every((value, index) => value === bHeader[index])
+        )
+          return false
+        if (aBody) {
+          if (peers) peers.add(right)
+          else (compared ??= new Map()).set(left, new Set([right]))
+          const aKeys = enumerableKeys(aBody)
+          const bKeys = enumerableKeys(bBody!)
+          if (aKeys.length !== bKeys.length) return false
+          if (aKeys.length > 0)
+            (stack ??= []).push([aBody, bBody!, aKeys, bKeys, 0])
+        }
+      }
+    }
+
+    const frame = stack?.at(-1)
+    if (!frame) return true
+    const [aBody, bBody, keys, bKeys] = frame
+    const key = keys[frame[4]]!
+    // The two bodies have as many keys, so they have the same keys when the
+    // second has every key of the first. Equal rows list a key at the same
+    // position, which settles it without a property lookup.
+    if (
+      bKeys[frame[4]++] !== key &&
+      !Object.prototype.propertyIsEnumerable.call(bBody, key)
     )
-  )
+      return false
+    if (frame[4] >= keys.length) stack!.pop()
+    left = aBody[key as keyof object]
+    right = bBody[key as keyof object]
+  }
 }
 
 let nextRefId = 1
@@ -361,20 +402,22 @@ export function structuralIdentity(
       if (depth >= MAX_IDENTITY_DEPTH || isReferenceHashedObject(value))
         return undefined
       const [marker, header, body] = objectParts(value)
-      // equalHashValues compares headers with ===, so a NaN header is never
-      // equal to another value's, and gets no identity.
+      // equalHashValues compares headers with ===: a NaN header is never
+      // equal to another value's, and a non-primitive header (a RegExp's
+      // `lastIndex` can hold any value) equals only itself. Neither gets an
+      // identity.
       let head = MARKER_TAGS.get(marker)!
       for (const part of header) {
-        if (Number.isNaN(part)) return undefined
-        head += structuralIdentity(part, depth + 1)
+        if (
+          Number.isNaN(part) ||
+          (part !== null &&
+            (typeof part === `object` || typeof part === `function`))
+        )
+          return undefined
+        head += structuralIdentity(part)
       }
       if (!body) return head
-      if (
-        Object.getOwnPropertySymbols(body).some((key) =>
-          Object.prototype.propertyIsEnumerable.call(body, key),
-        )
-      )
-        return undefined
+      if (enumerableSymbols(body).length > 0) return undefined
       let parts = ``
       for (const key of Object.keys(body).sort()) {
         const part = structuralIdentity(
