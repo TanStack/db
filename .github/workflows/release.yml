@@ -79,6 +79,8 @@ jobs:
             collections-3,
             collections-4,
             collections-5,
+            collections-6,
+            collections-7,
           ]
     env:
       TEST_GROUP: ${{ matrix.group }}

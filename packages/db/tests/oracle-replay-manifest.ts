@@ -131,7 +131,12 @@ const ownerGroups: ReadonlyArray<
   [
     `browser-db-sqlite-persistence/e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
     `adapter.powersync.batch-decode`,
-    `chromium mutations.chromium`,
+    `chromium`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
+    `adapter.powersync.batch-decode`,
+    `mutations.chromium`,
   ],
   [
     `electric-db-collection/tests/cross-adapter-receipt-oracle.property.test.ts`,
@@ -146,7 +151,12 @@ const ownerGroups: ReadonlyArray<
   [
     `powersync-db-collection/tests/batch-decode-conformance-oracle.property.test.ts`,
     `adapter.powersync`,
-    `batch-decode batch-decode.mutations`,
+    `batch-decode`,
+  ],
+  [
+    `powersync-db-collection/tests/batch-decode-mutation-refusal-oracle.property.test.ts`,
+    `adapter.powersync`,
+    `batch-decode.mutations`,
   ],
   [
     `db-adapter-conformance/tests/neon-sdk-oracle.property.test.ts`,
@@ -3064,6 +3074,7 @@ const ownerReplayConfigs = new Map([
     `reload-class-oracle.browser.test.ts`,
     `resume-row-projection-oracle.browser.test.ts`,
     `native-powersync-batch-decode-oracle.browser.test.ts`,
+    `native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
     `trailbase-mutation-events-oracle.browser.test.ts`,
     `native-powersync-initial-receipt-oracle.browser.test.ts`,
     `query-cross-adapter-oracle.browser.test.ts`,
