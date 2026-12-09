@@ -141,14 +141,14 @@ export function optimizeCollectionExpression<TKey extends string | number>(
   expression: BasicExpression<boolean>,
   collection: CollectionLike<any, TKey>,
 ): OptimizationResult<TKey> {
-  if (collection.indexes.size === 0) {
-    return { canOptimize: false, matchingKeys: new Set(), isExact: false }
-  }
+  // A collection without an index, or without an index runtime, optimizes
+  // nothing.
   return (
-    getCollectionIndexRuntime(collection)?.optimizeExpressionWithIndexes(
-      expression,
-      collection,
-    ) ?? { canOptimize: false, matchingKeys: new Set(), isExact: false }
+    (collection.indexes.size > 0 &&
+      getCollectionIndexRuntime(collection)?.optimizeExpressionWithIndexes(
+        expression,
+        collection,
+      )) || { canOptimize: false, matchingKeys: new Set(), isExact: false }
   )
 }
 
