@@ -10,6 +10,9 @@ import {
   normalizeValue,
 } from '../src/utils/comparison'
 import { DEFAULT_COMPARE_OPTIONS } from '../src/utils'
+import { compileExpression } from '../src/query/compiler/evaluators.js'
+import { eq, gt, gte, lt, lte } from '../src/query/builder/functions.js'
+import { PropRef } from '../src/query/ir.js'
 import {
   differs,
   oracleProperty,
@@ -1902,6 +1905,12 @@ describe(`collation, array and symbol order`, () => {
  *
  * Descending direction reverses every sign and no throw.
  *
+ * A WHERE comparison shares one rule with this order: `isUnorderable` names
+ * NaN and an invalid Date, which equal each other and exceed every other
+ * number and Date (PostgreSQL float semantics, the NaN ordering change
+ * #1582). The comparator no longer asks it, so the last property judges it
+ * where it is still used: the compiled `eq`, `gt`, `gte`, `lt` and `lte`.
+ *
  * The model is the list, written out, and the generated integer of each
  * operand; it never sees a value. The driver builds each operand from its
  * kind and integer, calls both public comparators forward and reversed, and
@@ -2022,6 +2031,7 @@ const kindStates = {
   numericStringAgainstNumber: `a numeric string below a number`,
   descending: `two classes in descending order`,
   scopesOnOneKind: `both scopes on one kind`,
+  scopesOnPlainObjects: `both scopes on two plain objects`,
   scopesOnNumberClass: `both scopes on a Date and a number`,
   scopesDescending: `both scopes in descending order`,
   twoBinaries: `two binary values of different bytes`,
@@ -2029,6 +2039,8 @@ const kindStates = {
   unorderedTemporal: `two unequal values of a Temporal type without a scan order`,
   calendarAndDuration: `a calendar Duration beside another Duration`,
   indexTemporalTypes: `two Temporal types in an index`,
+  invalidDateAndFinite: `an invalid Date beside a finite Date or number`,
+  twoNonFinite: `NaN beside an invalid Date`,
 } as const
 
 function reachedKindStates(history: KindHistory): Array<string> {
@@ -2096,6 +2108,12 @@ function reachedKindStates(history: KindHistory): Array<string> {
     enter(direction === `desc`, kindStates.scopesDescending)
   }
   enter(!mixed && scanOrders, kindStates.scopesOnOneKind)
+  enter(both(`Object`) && !mixed, kindStates.scopesOnPlainObjects)
+  enter(
+    has(`invalid Date`) && has(`Date`, `number`),
+    kindStates.invalidDateAndFinite,
+  )
+  enter(both(`NaN`, `invalid Date`) && mixed, kindStates.twoNonFinite)
   enter(mixed && temporals === 2, kindStates.twoTemporalTypes)
   enter(
     mixed && temporals === 2 && !has(`calendar Temporal.Duration`),
@@ -2143,6 +2161,23 @@ const agreeingKindPairs = allKindPairs
   .map(({ pair }) => pair)
 const indexOnlyKindPairs = allKindPairs
   .filter(indexOrdersAlone)
+  .map(({ pair }) => pair)
+// The WHERE grammar: NaN or an invalid Date beside a number, a Date, NaN or
+// an invalid Date.
+const whereKinds: ReadonlyArray<Kind> = [
+  `number`,
+  `Date`,
+  `NaN`,
+  `invalid Date`,
+]
+const nonFiniteKinds: ReadonlyArray<Kind> = [`NaN`, `invalid Date`]
+const nonFiniteKindPairs = allKindPairs
+  .filter(
+    ({ left, right }) =>
+      whereKinds.includes(left) &&
+      whereKinds.includes(right) &&
+      (nonFiniteKinds.includes(left) || nonFiniteKinds.includes(right)),
+  )
   .map(({ pair }) => pair)
 
 function arbitraryKindHistory(
@@ -2409,6 +2444,8 @@ describe(`order across kinds`, () => {
         kindStates.indexTemporalTypes,
         kindStates.scopesOnNumberClass,
         kindStates.scopesDescending,
+        kindStates.invalidDateAndFinite,
+        kindStates.twoNonFinite,
       ],
       constructed: [
         {
@@ -2619,6 +2656,7 @@ describe(`order across kinds`, () => {
       states: [
         kindStates.scopesOnNumberClass,
         kindStates.scopesOnOneKind,
+        kindStates.scopesOnPlainObjects,
         kindStates.scopesDescending,
       ],
       measured: [
@@ -2630,6 +2668,8 @@ describe(`order across kinds`, () => {
         kindStates.nonFiniteAndLaterClass,
         kindStates.numericStringAgainstNumber,
         kindStates.descending,
+        kindStates.invalidDateAndFinite,
+        kindStates.twoNonFinite,
       ],
       constructed: [
         {
@@ -2652,6 +2692,16 @@ describe(`order across kinds`, () => {
             ] as const)
             return { ...base, kinds: `${kind} and ${kind}` }
           },
+        },
+        {
+          // A plain object has no content order: both scopes order two of
+          // them by identity, and neither may throw.
+          name: `two plain objects in both scopes`,
+          enters: [kindStates.scopesOnPlainObjects],
+          build: (base): KindHistory => ({
+            ...base,
+            kinds: `Object and Object`,
+          }),
         },
         {
           name: `a string and a plain object in descending order`,
@@ -2679,6 +2729,19 @@ describe(`order across kinds`, () => {
         law: `scope agreement`,
         history: { constructed: `a Date and a number in both scopes` },
         corrupt: scanResult(`threw TypeError`),
+      },
+      {
+        name: `both scopes throw on two plain objects`,
+        law: `scope agreement`,
+        history: { constructed: `two plain objects in both scopes` },
+        corrupt: wrongKinds((seen) => ({
+          values: { forward: `threw TypeError`, reverse: `threw TypeError` },
+          index: {
+            ...seen.index,
+            forward: `threw TypeError`,
+            reverse: `threw TypeError`,
+          },
+        })),
       },
       {
         name: `an index ignores the descending direction`,
@@ -2866,6 +2929,123 @@ describe(`order across kinds`, () => {
           constructed: `a PlainDate beside another Temporal type in an index`,
         },
         corrupt: reversedIndex,
+      },
+    ],
+  })
+  // The WHERE path of the non-finite rule. Each history compares two row
+  // fields, so no literal is folded. The model reads the numeric values of
+  // the two kinds: a predicate holds when the values order that way.
+  oracleProperty({
+    id: `comparison.where-non-finite`,
+    law: {
+      statement: `For every two values of which one is NaN or an invalid Date and the other is a number, a Date, NaN or an invalid Date, the compiled eq, gt, gte, lt and lte return the result of the numeric class: NaN and an invalid Date equal each other and exceed every other number and Date.`,
+      authority: `The evaluator contract in src/query/compiler/evaluators.ts (NaN equality) and the published NaN ordering change (#1582) in packages/db/CHANGELOG.md: PostgreSQL float semantics for NaN and invalid Dates in WHERE and in order.`,
+      limits: `Integers and timestamps from -3 to 3; two row fields of one row. Pairs without NaN or an invalid Date belong to the evaluator owners.`,
+    },
+    owns: [`src/utils/comparison.ts#isUnorderable`],
+    histories: {
+      arbitrary: arbitraryKindHistory(nonFiniteKindPairs),
+      runs: campaignRuns,
+      fixedSeeds: [fixedSeed],
+      states: [kindStates.invalidDateAndFinite, kindStates.twoNonFinite],
+      measured: [
+        kindStates.nonFiniteAmongNumbers,
+        kindStates.scopesOnOneKind,
+        kindStates.scopesDescending,
+      ],
+      constructed: [
+        {
+          name: `an invalid Date beside a Date or a number in WHERE`,
+          enters: [kindStates.invalidDateAndFinite],
+          build: (base): KindHistory =>
+            kindsHistory(
+              base,
+              `invalid Date`,
+              pick(base, [`Date`, `number`]),
+              base.left,
+              base.right,
+            ),
+        },
+        {
+          name: `NaN beside an invalid Date in WHERE`,
+          enters: [kindStates.twoNonFinite],
+          build: (base): KindHistory =>
+            kindsHistory(base, `NaN`, `invalid Date`, base.left, base.right),
+        },
+      ],
+    },
+    model: (history) => {
+      const [leftKind, rightKind] = kindsOf(history)
+      const order = sign(
+        numericValue(leftKind, history.left) -
+          numericValue(rightKind, history.right),
+      )
+      return {
+        eq: order === 0,
+        gt: order > 0,
+        gte: order >= 0,
+        lt: order < 0,
+        lte: order <= 0,
+      }
+    },
+    reached: reachedKindStates,
+    driver: (plan, observe) => {
+      const [leftKind, rightKind] = kindsOf(plan)
+      const row = {
+        left: kindOperand(leftKind, plan.left),
+        right: kindOperand(rightKind, plan.right),
+      }
+      const left = new PropRef([`row`, `left`])
+      const right = new PropRef([`row`, `right`])
+      const result = (
+        compare: (
+          a: PropRef,
+          b: PropRef,
+        ) => Parameters<typeof compileExpression>[0],
+      ): unknown => {
+        try {
+          return compileExpression(compare(left, right))({ row })
+        } catch (error) {
+          return `threw ${error instanceof Error ? error.name : typeof error}`
+        }
+      }
+      observe(`evaluated`, {
+        eq: result(eq),
+        gt: result(gt),
+        gte: result(gte),
+        lt: result(lt),
+        lte: result(lte),
+      })
+    },
+    check: (_plan, trace, owed) =>
+      differs(
+        `evaluated`,
+        `where non-finite order`,
+        trace.find(({ checkpoint }) => checkpoint === `evaluated`)?.value,
+        owed,
+      ) ?? pass,
+    calibrations: [
+      {
+        name: `an invalid Date equals a finite value`,
+        law: `where non-finite order`,
+        history: {
+          constructed: `an invalid Date beside a Date or a number in WHERE`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) => ({
+            ...entry,
+            value: { eq: true, gt: false, gte: true, lt: false, lte: true },
+          })),
+      },
+      {
+        name: `NaN differs from an invalid Date`,
+        law: `where non-finite order`,
+        history: { constructed: `NaN beside an invalid Date in WHERE` },
+        corrupt: (trace) =>
+          trace.map((entry) => ({
+            ...entry,
+            value: { eq: false, gt: false, gte: false, lt: false, lte: false },
+          })),
       },
     ],
   })
