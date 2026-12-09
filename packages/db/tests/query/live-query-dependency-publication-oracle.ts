@@ -479,7 +479,11 @@ export async function driver(
       })
       trigger.publish()
       listener.unsubscribe()
-      if (failures.length > 0) throw failures[0]
+      // A start that throws is an observation the check judges.
+      if (failures.length > 0) {
+        observe(`start`, { thrown: String(failures[0]) })
+        return
+      }
       if (!joined) throw new Error(`the change publication did not run`)
     }
     if (deferredStart !== `preload-in-transaction`)
@@ -514,14 +518,19 @@ export async function driver(
         index === 0 && deferredStart === `preload-in-transaction`
           ? startDeferred
           : () => {}
-      if (splitOpening && index === 0) {
-        tx.mutate(opening)
-        for (const write of writes) tx.mutate(() => apply(write))
-      } else
-        tx.mutate(() => {
-          opening()
-          writes.forEach(apply)
-        })
+      try {
+        if (splitOpening && index === 0) {
+          tx.mutate(opening)
+          for (const write of writes) tx.mutate(() => apply(write))
+        } else
+          tx.mutate(() => {
+            opening()
+            writes.forEach(apply)
+          })
+      } catch (error) {
+        observe(`transaction ${index}`, { thrown: String(error) })
+        return
+      }
       observe(`transaction ${index}`, {
         collection: fromCollection.take(),
         effect: fromEffect.take(),
@@ -556,11 +565,11 @@ function owed(changed: boolean, batches: number): number | string {
   return changed ? 1 : `at most 1`
 }
 
-type Reading = {
-  collection: Published
-  effect: Published
-  rows: Array<JoinedRow>
-}
+type Reading =
+  | { collection: Published; effect: Published; rows: Array<JoinedRow> }
+  | { thrown: string }
+
+const thrownDifference = `a throw from the reader's start or the transaction`
 
 // When the readers have started, before the transactions, their rows equal
 // the join of the seed. How many batches carry those rows is not part of the
@@ -576,6 +585,8 @@ function checkStart(
     Reading | undefined
   if (actual === undefined)
     return differs(`start`, law, undefined, start, `the checkpoint is missing`)
+  if (`thrown` in actual)
+    return differs(`start`, law, actual.thrown, `no throw`, thrownDifference)
   return (
     differs(`start`, law, actual.rows, start, `the joined rows`) ??
     differs(
@@ -607,6 +618,11 @@ export function check(
     const checkpoint = `transaction ${index}`
     const actual = trace.find((entry) => entry.checkpoint === checkpoint)
       ?.value as Reading | undefined
+    if (actual !== undefined && `thrown` in actual)
+      return (
+        differs(checkpoint, law, actual.thrown, `no throw`, thrownDifference) ??
+        pass
+      )
     const verdict =
       actual === undefined
         ? differs(
