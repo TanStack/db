@@ -40,10 +40,14 @@ type RowVisitor<T extends object, TKey extends string | number> = (
   value: WithVirtualProps<T, TKey>,
 ) => void
 
-/** Visits the visible rows that pass `filterFn`, or every row without one. */
+/**
+ * Visits the visible rows that pass `filterFn`, or every row without one.
+ * With `keys`, it visits only their rows, in their order.
+ */
 type RowScan<T extends object, TKey extends string | number> = (
   filterFn: ((value: WithVirtualProps<T, TKey>) => boolean) | undefined,
   visit: RowVisitor<T, TKey>,
+  keys?: Iterable<TKey>,
 ) => void
 
 /**
@@ -110,10 +114,17 @@ export function currentStateAsChanges<
   options: CurrentStateAsChangesOptions = {},
   scanStoredRows?: StoredRowScan<T, TKey>,
 ): Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> | void {
-  const scanRows: RowScan<T, TKey> = (filterFn, visit) => {
+  const scanRows: RowScan<T, TKey> = (filterFn, visit, keys) => {
     const accept: RowVisitor<T, TKey> = (key, value) => {
       // If no filter function is provided, include all items
       if (filterFn?.(value) ?? true) visit(key, value)
+    }
+    if (keys) {
+      for (const key of keys) {
+        const value = collection.get(key)
+        if (value !== undefined) accept(key, value)
+      }
+      return
     }
     // Reject rows by a stored field before enriching them; survivors still
     // pass through the full predicate.
@@ -125,29 +136,20 @@ export function currentStateAsChanges<
     else for (const [key, value] of collection.entries()) accept(key, value)
   }
 
-  // Helper function to collect filtered results
-  const collectFilteredResults = (
+  // Collects the rows of one scan as inserts.
+  const collect = (
     filterFn?: (value: WithVirtualProps<T, TKey>) => boolean,
+    keys?: Iterable<TKey>,
   ): Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> => {
     const result: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
-    scanRows(filterFn, (key, value) => {
-      result.push({ type: `insert`, key, value })
-    })
+    scanRows(
+      filterFn,
+      (key, value) => {
+        result.push({ type: `insert`, key, value })
+      },
+      keys,
+    )
     return result
-  }
-
-  const collectByKeys = (
-    keys: Iterable<TKey>,
-    filter?: (value: WithVirtualProps<T, TKey>) => boolean,
-  ) => {
-    const changes: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
-    for (const key of keys) {
-      const value = collection.get(key)
-      if (value !== undefined && (filter?.(value) ?? true)) {
-        changes.push({ type: `insert`, key, value })
-      }
-    }
-    return changes
   }
 
   // Validate that limit without orderBy doesn't happen
@@ -176,18 +178,17 @@ export function currentStateAsChanges<
       scanRows,
     )
 
-    return orderedKeys && collectByKeys(orderedKeys)
+    return orderedKeys && collect(undefined, orderedKeys)
   }
 
   // If no orderBy OR orderBy optimization failed, use where clause optimization
   if (!options.where) {
     // No filtering, return all items
-    return collectFilteredResults()
+    return collect()
   }
 
   const expression = options.where
-  const scan = () =>
-    collectFilteredResults(createFilterFunctionFromExpression(expression))
+  const scan = () => collect(createFilterFunctionFromExpression(expression))
   try {
     // Try to optimize the query using indexes
     const optimizationResult = optimizeCollectionExpression(
@@ -202,7 +203,7 @@ export function currentStateAsChanges<
       const filterFn = optimizationResult.isExact
         ? undefined
         : createFilterFunctionFromExpression(expression)
-      return collectByKeys(optimizationResult.matchingKeys, filterFn)
+      return collect(filterFn, optimizationResult.matchingKeys)
     }
     if (!options.optimizedOnly) return scan()
   } catch (error) {
@@ -214,7 +215,7 @@ export function currentStateAsChanges<
       error,
     )
     const filter = createFilterFunctionFromExpression(expression)
-    if (!options.optimizedOnly) return collectFilteredResults(filter)
+    if (!options.optimizedOnly) return collect(filter)
   }
 }
 
