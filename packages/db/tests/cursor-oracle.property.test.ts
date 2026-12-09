@@ -3601,7 +3601,9 @@ oracleProperty({
  * reads the index returns only visible rows, each with its visible value:
  * the WHERE snapshot holds exactly the visible rows that pass WHERE, and an
  * ordered snapshot holds distinct such rows whose ranks are those of the
- * ordered prefix. The authority is the snapshot contract of
+ * ordered prefix. The index's `keyCount` is the number of visible rows, and
+ * each failed removal read writes one warning (warning 216 of
+ * `docs/errors.md`). The authority is the snapshot contract of
  * `cursor.indexed-snapshot` ("distinct visible rows that pass WHERE") and of
  * the WHERE publication owner, with the removal warning of `warnRemovalFailure`
  * that lets the removal go on. A caller that breaks the law sees a deleted
@@ -3614,14 +3616,15 @@ oracleProperty({
  * nested `meta` object, which the Collection keeps by reference, and makes a
  * fragile row's getter throw from the moment the driver removes it. It counts
  * those throws, so a state is reached only when a removal read did throw.
- * It silences `console.warn` and does not judge the warning.
+ * It counts the calls of `console.warn` after the index exists, and reads
+ * the public `keyCount` of the index that `createIndex` returned.
  *
  * Limits: one manual index on `meta.rank`, ascending; integer ranks 0 to 5;
  * WHERE `eq`, `gt` or `in` on that field; at most 10 synced rows and 3
  * removals, sync ones first and optimistic ones in one open transaction. An
  * update whose old row throws is not generated: the Collection compares the
  * old and new rows before the index sees them, outside this property. The
- * warning's text and count are not judged.
+ * warning's text is not judged.
  */
 type RemovalRow = { key: number; rank: number; fragile: boolean }
 type RemovalCase = {
@@ -3673,6 +3676,8 @@ function owedRemoval(plan: RemovalCase) {
   const failed = plan.rows.filter(
     ({ key, fragile }) => fragile && removed.has(key),
   )
+  // The index holds the visible rows, and each failed read warns once.
+  const index = { keyCount: visible.length, warnings: failed.length }
   const states: Array<string> = []
   if (failed.length > 0)
     states.push(
@@ -3694,7 +3699,7 @@ function owedRemoval(plan: RemovalCase) {
     )
   )
     states.push(removalStates.leads)
-  return { visible, passing, states }
+  return { visible, passing, index, states }
 }
 
 /** Drop a removal whose target is not a synced row. */
@@ -3770,10 +3775,11 @@ async function driveRemoval(
         nulls: `first` as const,
         stringSort: `locale` as const,
       }
-      collection.createIndex((entry) => entry.meta.rank, {
+      const index = collection.createIndex((entry) => entry.meta.rank, {
         indexType: plan.index === `BTreeIndex` ? BTreeIndex : BasicIndex,
         options: { compareOptions: { ...rankOptions, direction: `asc` } },
       })
+      warn.mockClear()
       const sizes = plan.removals.map(({ target, optimistic }) => {
         const before = removalThrows
         if (plan.rows.find(({ key }) => key === target)!.fragile)
@@ -3787,6 +3793,10 @@ async function driveRemoval(
         return removalThrows - before
       })
       observe(`removal throws`, sizes)
+      observe(`index`, {
+        keyCount: index.keyCount,
+        warnings: warn.mock.calls.length,
+      })
       const rank = new PropRef([`meta`, `rank`])
       const where =
         plan.comparison === `in`
@@ -3873,6 +3883,13 @@ function checkRemoval(
     )
   return (
     differs(
+      `index`,
+      removalLaw,
+      trace.find(({ checkpoint }) => checkpoint === `index`)?.value,
+      owed.index,
+      `the index counts other rows than the visible ones, or warns otherwise`,
+    ) ??
+    differs(
       entry.checkpoint,
       removalLaw,
       actual.where,
@@ -3939,9 +3956,9 @@ const failedLeader =
 oracleProperty({
   id: `cursor.failed-index-removal`,
   law: {
-    statement: `For every history in which an index read of a removed row throws, every snapshot that reads that index, a WHERE snapshot and an ordered snapshot with and without WHERE and a limit, returns only visible rows with their visible values: exactly the visible rows that pass WHERE, or distinct such rows in the ranks of the ordered prefix.`,
-    authority: `The snapshot contract of cursor.indexed-snapshot ("distinct visible rows that pass WHERE") and of the WHERE publication owner's indexed snapshot; warnRemovalFailure in src/indexes/base-index.ts lets the removal go on after the failed read, so the Collection drops the row.`,
-    limits: `One manual ascending BTreeIndex or BasicIndex on meta.rank, integer ranks 0 to 5, WHERE eq, gt or in on that field, at most 10 synced rows and 3 removals (sync deletes, then optimistic deletes in one open transaction). An update whose old row throws is not generated, and the removal warning is not judged.`,
+    statement: `For every history in which an index read of a removed row throws, every snapshot that reads that index, a WHERE snapshot and an ordered snapshot with and without WHERE and a limit, returns only visible rows with their visible values: exactly the visible rows that pass WHERE, or distinct such rows in the ranks of the ordered prefix; the index's keyCount is the number of visible rows, and each failed removal read writes one warning.`,
+    authority: `The snapshot contract of cursor.indexed-snapshot ("distinct visible rows that pass WHERE") and of the WHERE publication owner's indexed snapshot; IndexInterface.keyCount; warnRemovalFailure in src/indexes/base-index.ts and warning 216 of docs/errors.md, which let the removal go on after the failed read, so the Collection drops the row.`,
+    limits: `One manual ascending BTreeIndex or BasicIndex on meta.rank with the Collection's default compare options, integer ranks 0 to 5, WHERE eq, gt or in on that field, at most 10 synced rows and 3 removals (sync deletes, then optimistic deletes in one open transaction). An update whose old row throws is not generated, and the warning's text is not judged.`,
   },
   owns: [
     `src/collection/change-events.ts#currentStateAsChanges`,
@@ -4017,6 +4034,44 @@ oracleProperty({
                 value: {
                   ...(entry.value as RemovalObservation),
                   bounded: [[15, `no row`]],
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `counts the removed leader in the index`,
+      law: removalLaw,
+      history: {
+        constructed: `an optimistic delete of the leader fails its BasicIndex read`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `index`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as { keyCount: number; warnings: number }),
+                  keyCount: (entry.value as { keyCount: number }).keyCount + 1,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `drops the removal warning`,
+      law: removalLaw,
+      history: {
+        constructed: `an optimistic delete of the leader fails its BTreeIndex read`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `index`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as { keyCount: number; warnings: number }),
+                  warnings: 0,
                 },
               }
             : entry,
