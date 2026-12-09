@@ -1931,11 +1931,16 @@ describe(`collation, array and symbol order`, () => {
  * those calls. Which of two unequal `PlainMonthDay` values comes first is
  * production's choice; the check holds the reverse and the copies to it.
  *
+ * The index-only grammar also wraps each operand in a one-element array: an
+ * array orders by its first differing element, so in an index it owes the
+ * sign of its elements, and the element comparison keeps the index scope.
+ *
  * Limits: one value shape for each kind, built from an integer from -3 to 3
  * (a one-element array, a one-byte binary, a one-field object, Temporal
  * values in one month, numeric strings); `en` locale and lexical strings.
  * Functions, arrays whose elements mix kinds, cross-realm values and boxed
- * primitives are not generated. Two binary values, two `PlainMonthDay`
+ * primitives are not generated here; the total-order property after these
+ * three generates functions beside the other kinds. Two binary values, two `PlainMonthDay`
  * values and two calendar Durations are outside scope agreement: a scan
  * orders the first by identity and throws on the others.
  */
@@ -1964,6 +1969,10 @@ type KindHistory = {
   kinds: KindPair
   left: number
   right: number
+  // Each operand is the one-element array of its value. Only the index-only
+  // grammar sets it: an array orders by its first differing element, so the
+  // pair owes the sign of its elements.
+  inArray?: boolean
 }
 type OwedKindOrder = OrderSign | `either order` | `threw TypeError`
 
@@ -2047,6 +2056,8 @@ const kindStates = {
   indexTemporalTypes: `two Temporal types in an index`,
   invalidDateAndFinite: `an invalid Date beside a finite Date or number`,
   twoNonFinite: `NaN beside an invalid Date`,
+  unorderedInArrays: `two values without a scan order inside arrays`,
+  equalContentInArrays: `two copies of one content inside arrays`,
 } as const
 
 function reachedKindStates(history: KindHistory): Array<string> {
@@ -2145,6 +2156,15 @@ function reachedKindStates(history: KindHistory): Array<string> {
     enter(leftKind === `Binary` && left !== right, kindStates.twoBinaries)
     enter(leftKind !== `Binary` && left !== right, kindStates.unorderedTemporal)
   }
+  // Inside arrays the element comparison must keep the index scope: a scan
+  // throws on these elements, or orders two binary values by identity.
+  if (history.inArray === true && !scanOrders) {
+    enter(
+      mixed || (leftKind !== `Binary` && left !== right),
+      kindStates.unorderedInArrays,
+    )
+    enter(!mixed && left === right, kindStates.equalContentInArrays)
+  }
   return reached
 }
 
@@ -2196,14 +2216,18 @@ const nonFiniteKindPairs = allKindPairs
 
 function arbitraryKindHistory(
   pairs: ReadonlyArray<KindPair>,
+  inArrays = false,
 ): fc.Arbitrary<KindHistory> {
-  return fc.record({
+  const fields = {
     direction: fc.constantFrom(`asc` as const, `desc` as const),
     mode: fc.constantFrom(`lexical` as const, `locale` as const),
     kinds: fc.constantFrom(...pairs),
     left: arbitraryOrderNumber,
     right: arbitraryOrderNumber,
-  })
+  }
+  return inArrays
+    ? fc.record({ ...fields, inArray: fc.boolean() })
+    : fc.record(fields)
 }
 
 // Constructed histories keep the generated direction and string mode. `low`
@@ -2290,9 +2314,13 @@ function driveKinds(
       : { stringSort: `lexical` }),
   }
   const [leftKind, rightKind] = kindsOf(plan)
+  const operand = (kind: Kind, at: number) => {
+    const value = kindOperand(kind, at)
+    return plan.inArray === true ? [value] : value
+  }
   const operands = (): [unknown, unknown] => [
-    kindOperand(leftKind, plan.left),
-    kindOperand(rightKind, plan.right),
+    operand(leftKind, plan.left),
+    operand(rightKind, plan.right),
   ]
   const [left, right] = operands()
   const [leftCopy, rightCopy] = operands()
@@ -2428,6 +2456,229 @@ const indexResult = (result: KindSeen) =>
     ...seen,
     index: { forward: result, reverse: result, copies: result },
   }))
+
+/**
+ * The total order. The laws above judge one pair at a time, so a comparator
+ * can keep every pair's sign and still sort nothing: if `true` precedes a
+ * function, the function precedes `0`, and `0` precedes `true`, no sorted
+ * sequence of the three exists. An order by `typeof` name that carves bigint,
+ * boolean and number out as one class does exactly that, because `function`
+ * sorts between `boolean` and `number`.
+ *
+ * For every three values, the signs of their six ordered pairs must be those
+ * of one total preorder: each reversed pair has the opposite sign, and two
+ * steps that do not descend end where they did not descend. Functions, null
+ * and undefined join the kinds of the mixed-kind law here, because the law
+ * of consistency needs no place for them in the list.
+ *
+ * The model names, for each pair, whether a throw is allowed: only in a scan,
+ * and only for two Temporal values (`compareTemporalValues`). The driver
+ * builds the three operands, calls both public comparators on every ordered
+ * pair, and records each sign or the thrown error's name. The check judges
+ * the relation at that one checkpoint.
+ */
+type TripleKind = Kind | `function` | `null` | `undefined`
+type TripleHistory = {
+  direction: `asc` | `desc`
+  mode: `lexical` | `locale`
+  nulls: `first` | `last`
+  kinds: [TripleKind, TripleKind, TripleKind]
+  at: [number, number, number]
+}
+// The signs of one scope: `signs[i][j]` compares operand i with operand j.
+type TripleObservation = Record<`values` | `index`, Array<Array<KindSeen>>>
+
+const tripleKinds: ReadonlyArray<TripleKind> = [
+  ...kinds,
+  `function`,
+  `null`,
+  `undefined`,
+]
+const numericTypes: ReadonlyArray<TripleKind> = [`bigint`, `boolean`, `number`]
+
+// Two functions of different source text, so two functions need not tie.
+const tripleOperand = (kind: TripleKind, at: number): unknown =>
+  kind === `function`
+    ? at > 0
+      ? function positive() {
+          return at
+        }
+      : function other() {
+          return at
+        }
+    : kind === `null`
+      ? null
+      : kind === `undefined`
+        ? undefined
+        : kindOperand(kind, at)
+
+function owedTriple({ kinds: three }: TripleHistory) {
+  return {
+    // A scan may throw only between two Temporal values.
+    scanMayThrow: three.map((left) =>
+      three.map(
+        (right) =>
+          left !== `function` &&
+          right !== `function` &&
+          isTemporalKind(left as Kind) &&
+          isTemporalKind(right as Kind),
+      ),
+    ),
+  }
+}
+
+const tripleStates = {
+  functionAmongNumeric: `a function beside two numeric values of different types`,
+  nullishAmongKinds: `null or undefined beside two values of other kinds`,
+  laterTypeNames: `a symbol, a string and an object`,
+} as const
+
+function reachedTripleStates({ kinds: three }: TripleHistory): Array<string> {
+  const numeric = new Set(three.filter((kind) => numericTypes.includes(kind)))
+  const reached: Array<string> = []
+  if (three.includes(`function`) && numeric.size >= 2)
+    reached.push(tripleStates.functionAmongNumeric)
+  const nullish = three.filter(
+    (kind) => kind === `null` || kind === `undefined`,
+  )
+  if (nullish.length === 1 && new Set(three).size === 3)
+    reached.push(tripleStates.nullishAmongKinds)
+  if (
+    three.includes(`symbol`) &&
+    three.includes(`string`) &&
+    three.some((kind) => plainObjectKinds.includes(kind as never))
+  )
+    reached.push(tripleStates.laterTypeNames)
+  return reached
+}
+
+const arbitraryTripleKind = fc.constantFrom(...tripleKinds)
+const arbitraryTripleHistory: fc.Arbitrary<TripleHistory> = fc.record({
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+  mode: fc.constantFrom(`lexical` as const, `locale` as const),
+  nulls: fc.constantFrom(`first` as const, `last` as const),
+  kinds: fc.tuple(
+    arbitraryTripleKind,
+    arbitraryTripleKind,
+    arbitraryTripleKind,
+  ),
+  at: fc.tuple(
+    arbitraryOrderNumber,
+    arbitraryOrderNumber,
+    arbitraryOrderNumber,
+  ),
+})
+
+// Production path: both public comparators on every ordered pair of the
+// three operands, built once so that a symbol keeps its identity.
+function driveTriple(
+  plan: TripleHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): void {
+  const options: CompareOptions = {
+    direction: plan.direction,
+    nulls: plan.nulls,
+    ...(plan.mode === `locale`
+      ? { stringSort: `locale`, locale: `en` }
+      : { stringSort: `lexical` }),
+  }
+  const operands = plan.kinds.map((kind, at) =>
+    tripleOperand(kind, plan.at[at]!),
+  )
+  const signs = (compare: (a: unknown, b: unknown) => number) =>
+    operands.map((left) =>
+      operands.map((right): KindSeen => {
+        try {
+          const result: unknown = compare(left, right)
+          return typeof result === `number` && !Number.isNaN(result)
+            ? sign(result)
+            : `not a sign: ${String(result)}`
+        } catch (error) {
+          return `threw ${error instanceof Error ? error.name : typeof error}`
+        }
+      }),
+    )
+  observe(`compared`, {
+    values: signs(makeComparator(options)),
+    index: signs(makeComparator(options, `index`)),
+  } satisfies TripleObservation)
+}
+
+// The first pair, or chain of two pairs, that no total preorder allows.
+function totalOrderBreak(
+  signs: ReadonlyArray<ReadonlyArray<KindSeen>>,
+  mayThrow: (left: number, right: number) => boolean,
+): string | undefined {
+  const order = [0, 1, 2]
+  for (const left of order)
+    for (const right of order) {
+      if (left === right) continue
+      const forward = signs[left]![right]!
+      const reverse = signs[right]![left]!
+      if (typeof forward !== `number`) {
+        if (!mayThrow(left, right))
+          return `${left} against ${right}: ${forward}`
+        continue
+      }
+      if (typeof reverse === `number` && forward !== -reverse)
+        return `${left} against ${right} is ${forward}, reversed ${reverse}`
+    }
+  for (const a of order)
+    for (const b of order)
+      for (const c of order) {
+        if (a === b || b === c || a === c) continue
+        const [ab, bc, ac] = [signs[a]![b]!, signs[b]![c]!, signs[a]![c]!]
+        if (
+          typeof ab === `number` &&
+          typeof bc === `number` &&
+          typeof ac === `number` &&
+          ab <= 0 &&
+          bc <= 0 &&
+          ac > Math.min(ab, bc)
+        )
+          return `${a} <= ${b} (${ab}) and ${b} <= ${c} (${bc}) but ${a} against ${c} is ${ac}`
+      }
+  return undefined
+}
+
+function checkTotalOrder(
+  _plan: TripleHistory,
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  owed: ReturnType<typeof owedTriple>,
+) {
+  const seen = trace.find(({ checkpoint }) => checkpoint === `compared`)
+    ?.value as TripleObservation | undefined
+  if (!seen)
+    return differs(`compared`, `total order`, undefined, `the signs`) ?? pass
+  const broken =
+    totalOrderBreak(
+      seen.values,
+      (left, right) => owed.scanMayThrow[left]![right]!,
+    ) ?? totalOrderBreak(seen.index, () => false)
+  return (
+    differs(
+      `compared`,
+      `total order`,
+      broken ?? `a total preorder`,
+      `a total preorder`,
+    ) ?? pass
+  )
+}
+
+// A calibration overwrites chosen signs of one scope.
+function wrongTriple(
+  scope: keyof TripleObservation,
+  changes: ReadonlyArray<[number, number, KindSeen]>,
+) {
+  return (trace: ReadonlyArray<{ checkpoint: string; value: unknown }>) =>
+    trace.map((entry) => {
+      if (entry.checkpoint !== `compared`) return entry
+      const seen = entry.value as TripleObservation
+      const signs = seen[scope].map((row) => [...row])
+      for (const [left, right, result] of changes) signs[left]![right] = result
+      return { ...entry, value: { ...seen, [scope]: signs } }
+    })
+}
 
 describe(`order across kinds`, () => {
   oracleProperty({
@@ -2821,11 +3072,11 @@ describe(`order across kinds`, () => {
     law: {
       statement: `For every pair of non-null values that a scan comparator throws on or orders by identity, makeComparator(options, 'index') returns a sign that depends on content alone: two Temporal values of different types order by their classes, with a Duration that has calendar units after the other Durations; two binary values order by their bytes; two PlainMonthDay values, or two Durations with calendar units, tie exactly when their fields are equal and otherwise order one way; the reversed pair has the opposite sign and fresh copies have the same sign.`,
       authority: `An index stores every indexed value, so its comparator is total and cannot depend on identity (the index comparator contract of this owner). The classes are the list of the decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09. Byte order for binary values follows SQLite's BLOB order (memcmp, sqlite.org/datatype3.html, "Sort Order"); equal bytes tie as binary-ID equality requires (#779).`,
-      limits: `One-byte binary values, PlainMonthDay values in January, Durations of months only. Which of two unequal PlainMonthDay values or calendar Durations comes first is not claimed.`,
+      limits: `One-byte binary values, PlainMonthDay values in January, Durations of months only, each bare or as the one element of an array. Which of two unequal PlainMonthDay values or calendar Durations comes first is not claimed.`,
     },
     owns: [`src/utils/comparison.ts#makeComparator`],
     histories: {
-      arbitrary: arbitraryKindHistory(indexOnlyKindPairs),
+      arbitrary: arbitraryKindHistory(indexOnlyKindPairs, true),
       runs: campaignRuns,
       fixedSeeds: [fixedSeed],
       states: [
@@ -2834,6 +3085,8 @@ describe(`order across kinds`, () => {
         kindStates.unorderedTemporal,
         kindStates.calendarAndDuration,
         kindStates.indexTemporalTypes,
+        kindStates.unorderedInArrays,
+        kindStates.equalContentInArrays,
       ],
       measured: [
         kindStates.twoTemporalTypes,
@@ -2882,6 +3135,36 @@ describe(`order across kinds`, () => {
               base.left,
               base.right,
             ),
+        },
+        {
+          // An array compares its elements: in an index it must compare them
+          // as an index does, or it throws where the bare values order.
+          name: `two values without a scan order inside arrays`,
+          enters: [kindStates.unorderedInArrays],
+          build: (base): KindHistory => {
+            const [first, second] = pick(base, [
+              [`Temporal.PlainMonthDay`, `Temporal.PlainMonthDay`],
+              [`calendar Temporal.Duration`, `calendar Temporal.Duration`],
+              [`Temporal.Instant`, `Temporal.PlainDate`],
+            ] as const)
+            return {
+              ...kindsHistory(base, first, second, low(base), high(base)),
+              inArray: true,
+            }
+          },
+        },
+        {
+          name: `two copies of one content inside arrays`,
+          enters: [kindStates.equalContentInArrays],
+          build: (base): KindHistory => {
+            const kind = pick(base, unorderedInScan)
+            return {
+              ...base,
+              kinds: `${kind} and ${kind}`,
+              right: base.left,
+              inArray: true,
+            }
+          },
         },
         {
           name: `a PlainDate beside another Temporal type in an index`,
@@ -2969,8 +3252,111 @@ describe(`order across kinds`, () => {
         },
         corrupt: reversedIndex,
       },
+      {
+        name: `throws on arrays of values without a scan order`,
+        law: `index-only order`,
+        history: {
+          constructed: `two values without a scan order inside arrays`,
+        },
+        corrupt: indexResult(`threw TypeError`),
+      },
+      {
+        name: `orders arrays of equal content by identity`,
+        law: `index-only order`,
+        history: { constructed: `two copies of one content inside arrays` },
+        corrupt: wrongKinds((seen) => ({
+          ...seen,
+          index: { forward: -1, reverse: 1, copies: 1 },
+        })),
+      },
     ],
   })
+  oracleProperty({
+    id: `comparison.total-order`,
+    law: {
+      statement: `For every three values of any kinds, functions, symbols, null and undefined included, the signs that makeComparator(options) and makeComparator(options, 'index') return for their pairs form a total preorder: the reversed pair has the opposite sign, and a <= b with b <= c gives a <= c. Only the scan comparator may throw, and only on two Temporal values.`,
+      authority: `The comparator laws of this owner: reflexivity, deterministic sign, antisymmetry and transitivity under one resolved option set, here over values of different kinds. Array.prototype.sort orders only by a consistent comparator (ECMA-262, SortCompare), and an index stores every value, so its comparator is total. compareTemporalValues documents that a scan throws on Temporal values it cannot order.`,
+      limits: `Three values of the kinds of the mixed-kind law, a function, null or undefined, each built from an integer from -3 to 3; nulls first or last; both directions; lexical and en-locale strings. Which order the classes take is the mixed-kind law's; this law claims only that the signs are consistent.`,
+    },
+    owns: [`src/utils/comparison.ts#makeComparator`],
+    histories: {
+      arbitrary: arbitraryTripleHistory,
+      runs: campaignRuns,
+      fixedSeeds: [fixedSeed],
+      states: Object.values(tripleStates),
+      constructed: [
+        {
+          name: `a function beside a boolean and a number`,
+          enters: [tripleStates.functionAmongNumeric],
+          build: (base): TripleHistory => ({
+            ...base,
+            kinds: [`boolean`, `function`, `number`],
+          }),
+        },
+        {
+          name: `a function beside a bigint and a boolean`,
+          enters: [tripleStates.functionAmongNumeric],
+          build: (base): TripleHistory => ({
+            ...base,
+            kinds: [`function`, `bigint`, `boolean`],
+          }),
+        },
+        {
+          name: `undefined beside a function and a symbol`,
+          enters: [tripleStates.nullishAmongKinds],
+          build: (base): TripleHistory => ({
+            ...base,
+            kinds: [`symbol`, `undefined`, `function`],
+          }),
+        },
+        {
+          name: `a symbol, a string and a plain object`,
+          enters: [tripleStates.laterTypeNames],
+          build: (base): TripleHistory => ({
+            ...base,
+            kinds: [`Object`, `symbol`, `string`],
+          }),
+        },
+      ],
+    },
+    model: owedTriple,
+    reached: reachedTripleStates,
+    driver: driveTriple,
+    check: checkTotalOrder,
+    calibrations: [
+      {
+        name: `puts a function between a boolean and a number`,
+        law: `total order`,
+        history: { constructed: `a function beside a boolean and a number` },
+        // true < f, f < 0, and 0 < true: the cycle of a type-name order that
+        // carves the numeric class out of it.
+        corrupt: wrongTriple(`values`, [
+          [0, 1, -1],
+          [1, 0, 1],
+          [1, 2, -1],
+          [2, 1, 1],
+          [0, 2, 1],
+          [2, 0, -1],
+        ]),
+      },
+      {
+        name: `orders a function and a bigint one way in both directions`,
+        law: `total order`,
+        history: { constructed: `a function beside a bigint and a boolean` },
+        corrupt: wrongTriple(`index`, [
+          [0, 1, 1],
+          [1, 0, 1],
+        ]),
+      },
+      {
+        name: `throws in an index`,
+        law: `total order`,
+        history: { constructed: `undefined beside a function and a symbol` },
+        corrupt: wrongTriple(`index`, [[0, 2, `threw TypeError`]]),
+      },
+    ],
+  })
+
   // The WHERE path of the non-finite rule. Each history compares two row
   // fields, so no literal is folded. The model reads the numeric values of
   // the two kinds: a predicate holds when the values order that way.
@@ -3302,6 +3688,7 @@ const rowStates = {
   boundedScan: `a bounded scan that drops rows from its prefix`,
   arrived: `rows that arrive after the path is ready`,
   bounded: `a bounded read of fewer rows than the source holds`,
+  tieAcrossPages: `a bounded read that ends inside a group of tied rows`,
 } as const
 
 function reachedRowStates(
@@ -3353,6 +3740,21 @@ function reachedRowStates(
   )
   enter(heldCount(history) < rows.length, rowStates.arrived)
   enter(history.limit > 0 && history.limit < rows.length, rowStates.bounded)
+  // The bound falls between two rows that the law ties, so a later page
+  // from the last row read must load the rest of its group.
+  let through = 0
+  enter(
+    history.limit > 0 &&
+      orderGroups(
+        history,
+        rows.map((_, position) => position),
+      ).some((group) => {
+        const start = through
+        through += group.length
+        return start < history.limit && through > history.limit
+      }),
+    rowStates.tieAcrossPages,
+  )
   return reached
 }
 
@@ -4068,7 +4470,7 @@ describe(`order across kinds on every sorting path`, () => {
     law: {
       statement: rowsStatement,
       authority: rowsAuthority,
-      limits: `One requestLimitedSnapshot page without a cursor from an ascending BTreeIndex or BasicIndex of the ordered field, read through ReverseIndex for descending order; later pages, whose tie loading uses equality, are not judged here.`,
+      limits: `A requestLimitedSnapshot page without a cursor from an ascending BTreeIndex or BasicIndex of the ordered field, read through ReverseIndex for descending order, then one later page from the value of the last row read for the rest of the rows; the index holds every row before the first page.`,
     },
     owns: [
       `src/utils/comparison.ts#makeComparator`,
@@ -4084,6 +4486,7 @@ describe(`order across kinds on every sorting path`, () => {
         rowStates.stringAndObject,
         rowStates.bounded,
         rowStates.descending,
+        rowStates.tieAcrossPages,
       ],
       measured: otherRowStates([
         rowStates.numericAgainstTypeNames,
@@ -4091,6 +4494,7 @@ describe(`order across kinds on every sorting path`, () => {
         rowStates.stringAndObject,
         rowStates.bounded,
         rowStates.descending,
+        rowStates.tieAcrossPages,
       ]),
       constructed: [
         {
@@ -4124,15 +4528,28 @@ describe(`order across kinds on every sorting path`, () => {
           build: (base): RowsHistory =>
             withRows(base, bigintAboveNumber(base), { direction: `desc` }),
         },
+        {
+          // A number and a bigint of one value, or a boolean and the number
+          // it equals, and nothing else: the first page reads one of them,
+          // and the later page from its value owes the other.
+          name: `a page of one row of a numeric tie`,
+          enters: [rowStates.tieAcrossPages, rowStates.numericTie],
+          build: (base): RowsHistory => ({
+            ...base,
+            rows: numericTieRows(base),
+            limit: 1,
+          }),
+        },
       ],
     },
     model: owedRows,
     reached: reachedRowStates,
     driver: async (plan, observe) => {
+      const rows = rowValues(plan)
       const options = mockSyncCollectionOptions<ValueRow>({
         id: `mixed-kind-limited-source`,
         getKey: (row) => row.id,
-        initialData: rowValues(plan),
+        initialData: rows,
         autoIndex: `off`,
       })
       const source = createCollection(options)
@@ -4167,6 +4584,20 @@ describe(`order across kinds on every sorting path`, () => {
               error = failure
             }
             observe(`snapshot`, error === undefined ? delivered : thrown(error))
+            // The later page starts at the value of the last row read, as
+            // the live-query loader continues, and asks for every other row.
+            const last = rows.find(({ id }) => id === delivered.at(-1))
+            if (error === undefined && last && delivered.length < rows.length)
+              try {
+                subscription.requestLimitedSnapshot({
+                  orderBy: valueOrderBy(plan),
+                  limit: rows.length,
+                  minValues: [last.value],
+                })
+              } catch (failure) {
+                error = failure
+              }
+            observe(`paged`, error === undefined ? delivered : thrown(error))
           }),
         [() => subscription?.unsubscribe(), () => source.cleanup()],
       )
@@ -4176,7 +4607,13 @@ describe(`order across kinds on every sorting path`, () => {
         `snapshot`,
         seenAt(trace, `snapshot`),
         owedSequence(owed.all, seenAt(trace, `snapshot`), boundOf(plan)),
-      ) ?? pass,
+      ) ??
+      checkRows(
+        `paged`,
+        seenAt(trace, `paged`),
+        owedSequence(owed.all, seenAt(trace, `paged`)),
+      ) ??
+      pass,
     calibrations: [
       {
         name: `an ordered snapshot puts a bigint before a smaller number`,
@@ -4194,6 +4631,17 @@ describe(`order across kinds on every sorting path`, () => {
           trace.map((entry) =>
             entry.checkpoint === `snapshot`
               ? { ...entry, value: [`r0`] }
+              : entry,
+          ),
+      },
+      {
+        name: `a later page skips the rest of the boundary's tie`,
+        law: `mixed-kind order`,
+        history: { constructed: `a page of one row of a numeric tie` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `paged`
+              ? { ...entry, value: (entry.value as Array<string>).slice(0, 1) }
               : entry,
           ),
       },
