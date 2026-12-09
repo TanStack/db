@@ -17,7 +17,11 @@ import {
 import { withHistoryCleanup } from './optimistic-history-oracle.js'
 import { orderBy } from './cursor-order-terms.js'
 import { evaluateReferenceExpression } from './reference-expression-oracle.js'
-import type { CurrentStateAsChangesOptions } from '../src/types.js'
+import type { Collection } from '../src/collection/index.js'
+import type {
+  CollectionConfig,
+  CurrentStateAsChangesOptions,
+} from '../src/types.js'
 import type { Term } from './cursor-order-terms.js'
 import type {
   ConstructedHistory,
@@ -1026,22 +1030,55 @@ function expectedScan(
 
 // Construction requirements are test-only provenance, as in the
 // reverse-index oracle: the framework checks only seeded constructions, so
-// each generated construction carries its own entry claim to the check.
-const scanRequirements = new WeakMap<
-  ReadonlyHistory<ScanCase>,
-  ReadonlyArray<string>
->()
-function requireScanReach(
-  constructions: ReadonlyArray<ConstructedHistory<ScanCase>>,
-): ReadonlyArray<ConstructedHistory<ScanCase>> {
+// each generated construction carries its own entry claim to the check. The
+// scan and the indexed-snapshot properties share the map.
+const scanRequirements = new WeakMap<object, ReadonlyArray<string>>()
+function requireReach<TCase extends object>(
+  constructions: ReadonlyArray<ConstructedHistory<TCase>>,
+): ReadonlyArray<ConstructedHistory<TCase>> {
   return constructions.map((construction) => ({
     ...construction,
-    build: (history: ScanCase) => {
+    build: (history: TCase) => {
       const built = { ...construction.build(history) }
       scanRequirements.set(built, [...construction.enters])
       return built
     },
   }))
+}
+
+/** A constructed history's entry claim follows it into the resolved plan. */
+function carryRequirements<TPlan extends object>(
+  history: object,
+  plan: TPlan,
+): TPlan {
+  const required = scanRequirements.get(history)
+  if (required) scanRequirements.set(plan, required)
+  return plan
+}
+
+/**
+ * The verdict of `constructed reach`: a constructed history must enter every
+ * state that its construction names, as its `reach` observations show.
+ */
+function constructedReachVerdict(
+  history: object,
+  trace: ReadonlyArray<Observation>,
+): Verdict {
+  const reached = new Set(
+    trace
+      .filter(({ checkpoint }) => checkpoint === `reach`)
+      .map(({ value }) => value),
+  )
+  const missing = (scanRequirements.get(history) ?? []).filter(
+    (state) => !reached.has(state),
+  )
+  return missing.length === 0
+    ? pass
+    : violation(
+        `constructed states`,
+        `constructed history did not enter ${missing.join(`, `)}`,
+        `constructed reach`,
+      )
 }
 
 type ScanObservation = {
@@ -1071,6 +1108,86 @@ const storedScanRow = ({ key, rank, tag, extra }: ScanRow): StoredScanRow => ({
   ...(rank === undefined ? {} : { rank: rankText(rank) }),
 })
 
+/** The plan's WHERE: absent, `tag = 'x'`, or `tag = 'x' and extra = 1`. */
+function scanWhere(filter: ScanFilter): Func | undefined {
+  if (filter === `none`) return undefined
+  const tag = new Func(`eq`, [new PropRef([`tag`]), new Value(`x`)])
+  return filter === `tag`
+    ? tag
+    : new Func(`and`, [
+        tag,
+        new Func(`eq`, [new PropRef([`extra`]), new Value(1)]),
+      ])
+}
+
+/** The plan's rank order term: the `rank` field, or `coalesce` of it. */
+const scanOrderBy = <TCompare extends Term>(
+  { computed }: ReadonlyHistory<ScanCase>,
+  compareOptions: TCompare,
+) => [
+  {
+    expression: computed
+      ? new Func(`coalesce`, [new PropRef([`rank`])])
+      : new PropRef([`rank`]),
+    compareOptions,
+  },
+]
+
+/**
+ * Runs `read` over the public Collection of one plan. A sync transaction
+ * supplies the synced rows, `prepare` runs after preload fulfills, and one
+ * open optimistic transaction then applies the plan's changes. The
+ * transaction never commits; rollback in cleanup drops its state.
+ */
+async function openScanCollection(
+  history: ReadonlyHistory<ScanCase>,
+  config: Pick<
+    CollectionConfig<StoredScanRow, number>,
+    `autoIndex` | `defaultIndexType`
+  >,
+  read: (collection: Collection<StoredScanRow, number>) => void,
+  prepare: (collection: Collection<StoredScanRow, number>) => void = () => {},
+): Promise<void> {
+  const collection = createCollection<StoredScanRow, number>({
+    ...config,
+    getKey: (value) => value.key,
+    sync: {
+      sync: ({ begin, write, commit, markReady }) => {
+        begin()
+        for (const entry of history.rows)
+          write({ type: `insert`, value: storedScanRow(entry) })
+        commit()
+        markReady()
+      },
+    },
+  })
+  const transaction = createTransaction({
+    autoCommit: false,
+    mutationFn: async () => {},
+  })
+  await withHistoryCleanup(
+    async () => {
+      await collection.preload()
+      prepare(collection)
+      transaction.mutate(() => {
+        for (const change of history.changes) {
+          if (change.kind === `insert`)
+            collection.insert(storedScanRow(change.row))
+          else if (change.kind === `delete`) collection.delete(change.target)
+          else
+            collection.update(change.target, (draft) => {
+              const rank = rankText(change.rank)
+              if (rank === undefined) delete draft.rank
+              else draft.rank = rank
+            })
+        }
+      })
+      read(collection)
+    },
+    () => [() => transaction.rollback(), () => collection.cleanup()],
+  )
+}
+
 /**
  * Reads the snapshots of one history through `read`, the host's snapshot
  * function, and records them at one cut. The comparison count covers the
@@ -1086,31 +1203,15 @@ function observeSnapshots(
   observe: (checkpoint: string, value: unknown) => void,
 ): void {
   let comparisons = 0
-  const tag = new Func(`eq`, [new PropRef([`tag`]), new Value(`x`)])
-  const where =
-    history.filter === `none`
-      ? undefined
-      : history.filter === `tag`
-        ? tag
-        : new Func(`and`, [
-            tag,
-            new Func(`eq`, [new PropRef([`extra`]), new Value(1)]),
-          ])
-  const orderBy = [
-    {
-      expression: history.computed
-        ? new Func(`coalesce`, [new PropRef([`rank`])])
-        : new PropRef([`rank`]),
-      compareOptions: {
-        ...history.term,
-        stringSort: `custom` as const,
-        compare: (left: string, right: string) => {
-          comparisons++
-          return left < right ? -1 : left > right ? 1 : 0
-        },
-      },
+  const where = scanWhere(history.filter)
+  const orderBy = scanOrderBy(history, {
+    ...history.term,
+    stringSort: `custom` as const,
+    compare: (left: string, right: string) => {
+      comparisons++
+      return left < right ? -1 : left > right ? 1 : 0
     },
-  ]
+  })
   const snapshot = (
     limit: number | undefined,
     ordered = true,
@@ -1154,48 +1255,13 @@ async function driveScan(
   history: ReadonlyHistory<ScanCase>,
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
-  const collection = createCollection<StoredScanRow, number>({
-    getKey: (value) => value.key,
-    autoIndex: `off`,
-    sync: {
-      sync: ({ begin, write, commit, markReady }) => {
-        begin()
-        for (const entry of history.rows)
-          write({ type: `insert`, value: storedScanRow(entry) })
-        commit()
-        markReady()
-      },
-    },
-  })
-  // The transaction never commits; rollback in cleanup drops its state.
-  const transaction = createTransaction({
-    autoCommit: false,
-    mutationFn: async () => {},
-  })
-  await withHistoryCleanup(
-    async () => {
-      await collection.preload()
-      transaction.mutate(() => {
-        for (const change of history.changes) {
-          if (change.kind === `insert`)
-            collection.insert(storedScanRow(change.row))
-          else if (change.kind === `delete`) collection.delete(change.target)
-          else
-            collection.update(change.target, (draft) => {
-              const rank = rankText(change.rank)
-              if (rank === undefined) delete draft.rank
-              else draft.rank = rank
-            })
-        }
-      })
-      observeSnapshots(
-        history,
-        Array.from(collection.keys()),
-        (options) => collection.currentStateAsChanges(options),
-        observe,
-      )
-    },
-    () => [() => transaction.rollback(), () => collection.cleanup()],
+  await openScanCollection(history, { autoIndex: `off` }, (collection) =>
+    observeSnapshots(
+      history,
+      Array.from(collection.keys()),
+      (options) => collection.currentStateAsChanges(options),
+      observe,
+    ),
   )
 }
 
@@ -1278,22 +1344,9 @@ function checkScan(
       `${actual.boundedComparisons} order comparisons exceed ${expected.bound}`,
     ) ??
     pass
-  if (result.kind === `violation`) return result
-  const reached = new Set(
-    trace
-      .filter(({ checkpoint }) => checkpoint === `reach`)
-      .map(({ value }) => value),
-  )
-  const missing = (scanRequirements.get(history) ?? []).filter(
-    (state) => !reached.has(state),
-  )
-  return missing.length === 0
-    ? pass
-    : violation(
-        `constructed states`,
-        `constructed history did not enter ${missing.join(`, `)}`,
-        `constructed reach`,
-      )
+  return result.kind === `violation`
+    ? result
+    : constructedReachVerdict(history, trace)
 }
 
 const scanRank = fc.oneof(
@@ -1357,11 +1410,11 @@ function resolveScan(history: ReadonlyHistory<ScanCase>): ScanCase {
     if (change.kind === `insert`) return !visible.has(change.row.key)
     return visible.has(change.target)
   })
-  const plan = { ...history, rows: [...history.rows], changes }
-  // A constructed history's entry claim follows it into its plan.
-  const required = scanRequirements.get(history)
-  if (required) scanRequirements.set(plan, required)
-  return plan
+  return carryRequirements(history, {
+    ...history,
+    rows: [...history.rows],
+    changes,
+  })
 }
 
 // Bit-reversed ranks 0..63: no ordered run is longer than two, so a full
@@ -1517,7 +1570,7 @@ oracleProperty({
     runs: 100,
     fixedSeeds: [24910003],
     states: Object.values(scanStates),
-    constructed: requireScanReach(scanConstructions),
+    constructed: requireReach(scanConstructions),
   },
   resolve: resolveScan,
   model: (plan) => plan,
@@ -1610,15 +1663,12 @@ const hostStates: ReadonlyArray<string> = [
   scanStates.computed,
 ]
 function resolveHostScan(history: ReadonlyHistory<ScanCase>): ScanCase {
-  const plan = {
+  return carryRequirements(history, {
     ...history,
     rows: [...history.rows],
     changes: [],
     computed: true,
-  }
-  const required = scanRequirements.get(history)
-  if (required) scanRequirements.set(plan, required)
-  return plan
+  })
 }
 
 oracleProperty({
@@ -1637,7 +1687,7 @@ oracleProperty({
     runs: 100,
     fixedSeeds: [24910003],
     states: hostStates,
-    constructed: requireScanReach(
+    constructed: requireReach(
       scanConstructions.filter(({ enters }) =>
         enters.every((state) => hostStates.includes(state)),
       ),
@@ -1905,73 +1955,28 @@ async function driveIndexedScan(
     stringSort: `custom` as const,
     compare: indexCollation,
   }
-  const collection = createCollection<StoredScanRow, number>({
-    getKey: (value) => value.key,
-    autoIndex: history.index === `eager` ? `eager` : `off`,
-    defaultIndexType: BTreeIndex,
-    sync: {
-      sync: ({ begin, write, commit, markReady }) => {
-        begin()
-        for (const entry of history.rows)
-          write({ type: `insert`, value: storedScanRow(entry) })
-        commit()
-        markReady()
-      },
+  const where = scanWhere(history.filter)
+  const orderBy = [
+    ...scanOrderBy(history, rankOptions),
+    ...(history.then === `none`
+      ? []
+      : [
+          {
+            expression: new PropRef([`extra`]),
+            compareOptions: {
+              direction: history.then,
+              nulls: `first` as const,
+            },
+          },
+        ]),
+  ]
+  await openScanCollection(
+    history,
+    {
+      autoIndex: history.index === `eager` ? `eager` : `off`,
+      defaultIndexType: BTreeIndex,
     },
-  })
-  const transaction = createTransaction({
-    autoCommit: false,
-    mutationFn: async () => {},
-  })
-  await withHistoryCleanup(
-    async () => {
-      await collection.preload()
-      if (history.index === `manual`)
-        collection.createIndex((entry) => entry.rank, {
-          options: { compareOptions: { ...rankOptions, direction: `asc` } },
-        })
-      transaction.mutate(() => {
-        for (const change of history.changes) {
-          if (change.kind === `insert`)
-            collection.insert(storedScanRow(change.row))
-          else if (change.kind === `delete`) collection.delete(change.target)
-          else
-            collection.update(change.target, (draft) => {
-              const rank = rankText(change.rank)
-              if (rank === undefined) delete draft.rank
-              else draft.rank = rank
-            })
-        }
-      })
-      const tag = new Func(`eq`, [new PropRef([`tag`]), new Value(`x`)])
-      const where =
-        history.filter === `none`
-          ? undefined
-          : history.filter === `tag`
-            ? tag
-            : new Func(`and`, [
-                tag,
-                new Func(`eq`, [new PropRef([`extra`]), new Value(1)]),
-              ])
-      const orderBy = [
-        {
-          expression: history.computed
-            ? new Func(`coalesce`, [new PropRef([`rank`])])
-            : new PropRef([`rank`]),
-          compareOptions: rankOptions,
-        },
-        ...(history.then === `none`
-          ? []
-          : [
-              {
-                expression: new PropRef([`extra`]),
-                compareOptions: {
-                  direction: history.then,
-                  nulls: `first` as const,
-                },
-              },
-            ]),
-      ]
+    (collection) => {
       const snapshot = (options: CurrentStateAsChangesOptions): Snapshot => {
         try {
           return (
@@ -1998,7 +2003,13 @@ async function driveIndexedScan(
       for (const state of expectedIndexedScan(history, iteration).reached)
         observe(`reach`, state)
     },
-    () => [() => transaction.rollback(), () => collection.cleanup()],
+    // A manual index exists before the optimistic changes.
+    (collection) => {
+      if (history.index === `manual`)
+        collection.createIndex((entry) => entry.rank, {
+          options: { compareOptions: { ...rankOptions, direction: `asc` } },
+        })
+    },
   )
 }
 
@@ -2070,22 +2081,9 @@ function checkIndexedScan(
       `no index holds a where field, so optimizedOnly owes no snapshot`,
     ) ??
     pass
-  if (result.kind === `violation`) return result
-  const reached = new Set(
-    trace
-      .filter(({ checkpoint }) => checkpoint === `reach`)
-      .map(({ value }) => value),
-  )
-  const missing = (scanRequirements.get(history) ?? []).filter(
-    (state) => !reached.has(state),
-  )
-  return missing.length === 0
-    ? pass
-    : violation(
-        `constructed states`,
-        `constructed history did not enter ${missing.join(`, `)}`,
-        `constructed reach`,
-      )
+  return result.kind === `violation`
+    ? result
+    : constructedReachVerdict(history, trace)
 }
 
 // The scan grammar, an index mode, and a second order term. The inverse
@@ -2116,34 +2114,16 @@ const indexedScanCase: fc.Arbitrary<IndexedScanCase> = fc
 function resolveIndexedScan(
   history: ReadonlyHistory<IndexedScanCase>,
 ): IndexedScanCase {
-  const plan = {
+  return carryRequirements(history, {
     ...resolveScan(history),
     index: history.index,
     then: history.then,
-  }
-  const required = scanRequirements.get(history)
-  if (required) scanRequirements.set(plan, required)
-  return plan
+  })
 }
 
 // The generated index mode, or a manual index where the generated one is none.
 const someIndex = ({ index }: IndexedScanCase) =>
   index === `none` ? `manual` : index
-
-// As `requireScanReach`: each generated construction carries its own entry
-// claim to the check.
-function requireIndexedReach(
-  constructions: ReadonlyArray<ConstructedHistory<IndexedScanCase>>,
-): ReadonlyArray<ConstructedHistory<IndexedScanCase>> {
-  return constructions.map((construction) => ({
-    ...construction,
-    build: (history: IndexedScanCase) => {
-      const built = { ...construction.build(history) }
-      scanRequirements.set(built, [...construction.enters])
-      return built
-    },
-  }))
-}
 
 // Each construction enters the states it names, from any generated base.
 const indexedConstructions: ReadonlyArray<ConstructedHistory<IndexedScanCase>> =
@@ -2312,7 +2292,7 @@ oracleProperty({
     runs: 100,
     fixedSeeds: [24910003],
     states: Object.values(indexedStates),
-    constructed: requireIndexedReach(indexedConstructions),
+    constructed: requireReach(indexedConstructions),
   },
   resolve: resolveIndexedScan,
   model: (plan) => plan,
