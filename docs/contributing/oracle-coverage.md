@@ -10813,6 +10813,36 @@ the reverse-index and ordered-work owners. `CollectionStateManager.entriesPassin
 is judged for results only: its Collection histories read the clock.
 
 
+## Indexed snapshots, `optimizedOnly`, and the refused limit (#2491 slice 3, 2026-12-09)
+
+The cursor oracle's `cursor.indexed-snapshot` property reads the plans of
+`cursor.filtered-bounded-scan` through a BTreeIndex on the order field, with
+a second order term, and with `optimizedOnly`. A snapshot that the index
+answers holds distinct visible rows that pass WHERE, with the order values of
+the model's ordered prefix. An order of two terms, or a computed term, scans
+beside the index and owes the scan's stable order. An `optimizedOnly`
+snapshot is that same answer when an index answers it, and `undefined` when
+none does; the authority is `CollectionSubscription.requestSnapshot` and its
+`onUnoptimized` option. The index is manual and ascending, or the first read
+of an eager Collection creates it.
+
+The order of rows that tie under an index is not judged. A scan returns them
+in the Collection's iteration order and an index in key order, and no
+authority chooses; the review record states the finding.
+
+`cursor.refused-limit-message` enumerates the refused limit in a development
+build, a production build, and a runtime without `process`. The model is the
+frozen text of error site 94 and its code line; without `process` it allows
+either.
+
+The [review record](oracle-reviews/2026-12-09-indexed-snapshot-gaps.md) holds
+the mutant table, the gap comparison, the removed index-path filter, and the
+gap that remains open: an order read that throws.
+
+Limits: no index on a WHERE field, no BasicIndex, a numeric second order
+term only, and no throwing order read.
+
+
 ## Core indexed snapshot oracle review (2026-11-30)
 
 The cursor owner now keeps generated full ties and distinct leading values,
