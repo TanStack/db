@@ -23,8 +23,9 @@
  * Three parts make the reports necessary. The identity of a test is its title
  * under the titles of its `describe` blocks, and its source text with
  * whitespace collapsed; a computed title is its expression's source text, a
- * title or test function in a constant of the module is read from its
- * declaration, and a named test function's declaration is part of the text. The
+ * title or test function in a constant is read from the declaration that the
+ * call sees (the innermost one in scope, through a cast), and a named title's
+ * value and a named test function's declaration are part of the text. The
  * pool is every registration, at the merge-base and now, in every file that
  * the branch changed, so a test that leaves one file and arrives in another
  * unchanged is matched. The scope is the files a path judges: the edited file
@@ -73,8 +74,8 @@
  * oracle's driver and check. Lint cannot see reuse, so the maintainer decided
  * its syntactic form on 2026-12-09: a witness's test is exempt when its body
  * calls `oracleRoute`, the framework's marker for a receiving witness, whatever
- * the file imports (a call among the registration's other arguments does not
- * count); a known-defects file that imports a local oracle module,
+ * the file imports (a call among the registration's other arguments, or in a
+ * function that the body declares, does not count); a known-defects file that imports a local oracle module,
  * other than the oracle configuration, may gain `.fails` registrations. A
  * routed test in any other file is judged.
  *
@@ -223,8 +224,15 @@ const freshFileOf = (history) =>
 // ones.
 
 const WORDS = [`alpha`, `beta`, `reads rows`, `say "hi"`]
-// `named` keeps the title and the test function in constants of the module.
-const quote = fc.constantFrom(`single`, `template`, `computed`, `named`)
+// `named` keeps the title and the test function in constants of the module,
+// and `namedCast` passes that function through a TypeScript cast.
+const quote = fc.constantFrom(
+  `single`,
+  `template`,
+  `computed`,
+  `named`,
+  `namedCast`,
+)
 const word = fc.constantFrom(...WORDS)
 const importStyle = fc.constantFrom(`named`, `namespace`, `globals`, `local`)
 const weighted = (...choices) =>
@@ -267,9 +275,10 @@ const addition = fc.record({
   quote,
   word,
   where: fc.constantFrom(`top`, `describe`, `new-describe`),
-  // Whether the test's body calls `oracleRoute`, a witness's marker, or the
-  // registration passes the call as another argument.
-  routed: weighted([3, false], [1, true], [1, `argument`]),
+  // Whether the test's body calls `oracleRoute`, a witness's marker; the
+  // registration passes the call as another argument; or a helper in the body
+  // that the test never calls holds it.
+  routed: weighted([3, false], [1, true], [1, `argument`], [1, `nested`]),
 })
 
 const arbitrary = fc.record({
@@ -507,22 +516,28 @@ function predict(history) {
     }
   }
   const edited = { rows, fresh, split }[history.hookTarget]
-  // CI runs `pnpm lint:oracles`, whose first command lints every oracle file.
-  // `oracle/no-unit-test` reports each test that a new oracle file registers
-  // (maintainer decision, 2026-11-11), so that command fails first and the
-  // ratchet does not run.
+  // A new oracle file that calls `it` or `test` outside `oracleProperty`
+  // gets an `oracle/no-unit-test` report (maintainer decision, 2026-11-11;
+  // the plugin reports a conditional `test.skip` there too). Every path that
+  // lints the file fails for that report, beside the ratchet's own; its lines
+  // are set aside here. CI runs `pnpm lint:oracles`, whose first command
+  // lints every oracle file, so it fails there before the ratchet runs.
   const oracleFails =
-    history.fresh.kind === `oracle` && history.fresh.additions.some(registers)
+    history.fresh.kind === `oracle` && history.fresh.additions.length > 0
+  const linted = (lines, failing, lints = oracleFails) => ({
+    exit: lines.length > 0 || lints ? failing : 0,
+    reports: [...lines].sort(),
+  })
   return {
-    edit: hook(edited),
-    changed: outcome(all, 1),
-    named: outcome(
-      [...fresh, ...split, ...(history.stagedRows ? rows : [])],
-      1,
-    ),
+    edit: {
+      ...linted(edited, 2, oracleFails && history.hookTarget === `fresh`),
+      notice: `none`,
+    },
+    changed: linted(all, 1),
+    named: linted([...fresh, ...split, ...(history.stagedRows ? rows : [])], 1),
     ci: oracleFails ? { exit: 1, reports: [] } : outcome(all, 1),
     direct: outcome(all, 1),
-    stop: hook(history.stopActive ? [] : all),
+    stop: history.stopActive ? hook([]) : { ...linted(all, 2), notice: `none` },
   }
 }
 
@@ -563,11 +578,16 @@ function registration(form, title, quoting, body, style, routed = false) {
   const { prefix } = style
   // A condition that is not a literal, as `test.skip(isWebKit, reason)` has.
   if (form === `condition`) return `${prefix}test.skip(1 > 0, 'not here')`
-  // A constant's name comes from its title, so each test has its own.
-  const id = title.replace(/[^\w]+/g, `_`)
-  const named = quoting === `named` ? `${id}Title` : titleText(title, quoting)
+  // A constant's name comes from the test's position, the title's first word,
+  // so a renamed test keeps its constants and changes their value.
+  const id = title.split(` `)[0]
+  const constants = quoting === `named` || quoting === `namedCast`
+  const named = constants ? `${id}Title` : titleText(title, quoting)
   const statements = [
     ...(routed === true ? [`oracleRoute('fixed history')`] : []),
+    ...(routed === `nested`
+      ? [`const unusedRoute = () => oracleRoute('fixed history')`]
+      : []),
     ...(form === `each` || form === `table` ? [] : [`const value = 1`]),
     // JSX where the file may hold it, and otherwise a TypeScript cast that a
     // JSX parser rejects.
@@ -580,17 +600,24 @@ function registration(form, title, quoting, body, style, routed = false) {
   const testFunction = `${parameter} => {\n${block}}`
   // The test function, inline or in a constant, and any argument after it.
   const tail = [
-    quoting === `named` ? `${id}Check` : testFunction,
+    !constants
+      ? testFunction
+      : quoting === `namedCast` && style.types
+        ? `${id}Check as typeof ${id}Check`
+        : `${id}Check`,
     ...(routed === `argument` ? [`oracleRoute('fixed history')`] : []),
   ].join(`, `)
-  const declarations =
-    quoting === `named`
-      ? `const ${id}Title = '${title}'\nconst ${id}Check = ${testFunction}\n`
-      : ``
+  const declarations = constants
+    ? `const ${id}Title = '${title}'\nconst ${id}Check = ${testFunction}\n`
+    : ``
+  // Another function's declaration of the same name, after the test.
+  const shadow = constants
+    ? `\nfunction ${id}Shadow() {\n  const ${id}Check = () => {}\n}`
+    : ``
   if (form === `each`)
-    return `${declarations}${prefix}it.each([1, 2])(${named}, ${tail})`
+    return `${declarations}${prefix}it.each([1, 2])(${named}, ${tail})${shadow}`
   if (form === `table`)
-    return `${declarations}${prefix}it.each\`\n  value\n  \${1}\n  \${2}\n\`(${named}, ${tail})`
+    return `${declarations}${prefix}it.each\`\n  value\n  \${1}\n  \${2}\n\`(${named}, ${tail})${shadow}`
   const callee =
     form === `alias`
       ? `check`
@@ -602,7 +629,7 @@ function registration(form, title, quoting, body, style, routed = false) {
             ? `;(${prefix}it as typeof ${prefix}it)`
             : `;(${prefix}it)`
           : `${prefix}${CALLEE[form]}`
-  return `${declarations}${callee}(${named}, ${tail})`
+  return `${declarations}${callee}(${named}, ${tail})${shadow}`
 }
 
 const indent = (text) =>
@@ -625,6 +652,7 @@ function moduleText({
   forms,
   style,
   routed = false,
+  trailing = [],
 }) {
   const header = routed
     ? [`import { oracleRoute } from '@tanstack/oracles/route'`]
@@ -669,7 +697,7 @@ function moduleText({
       ({ name, tests }) =>
         `${describe}('${name}', () => {\n${tests.map(indent).join(`\n\n`)}\n})`,
     )
-  return [...header, ...top, ...blocks].join(`\n\n`) + `\n`
+  return [...header, ...top, ...blocks, ...trailing].join(`\n\n`) + `\n`
 }
 
 function rowsText(history, isHead) {
@@ -743,6 +771,16 @@ function rowsText(history, isHead) {
     forms,
     style,
     routed: isHead && rows.additions.some((added) => added.routed),
+    // A module-level constant with a describe-local test function's name,
+    // after the block, which the test does not use.
+    trailing: rows.tests
+      .map((test, index) => ({ test, id: `t${index}` }))
+      .filter(
+        ({ test }) =>
+          test.inDescribe &&
+          (test.quote === `named` || test.quote === `namedCast`),
+      )
+      .map(({ id }) => `const ${id}Check = () => {}`),
   })
   // An unclosed call, which no parser accepts.
   return isHead && rows.broken ? `${text}\nconst unfinished = (\n` : text
@@ -1334,6 +1372,29 @@ function statesOf(history) {
       tests.some((test) => test.quote === `named` && test.fate === `change`),
   )
   add(
+    `retitled-constant`,
+    live &&
+      tests.some(
+        (test) =>
+          (test.quote === `named` || test.quote === `namedCast`) &&
+          test.fate === `rename`,
+      ),
+  )
+  add(
+    `cast-named-function`,
+    live &&
+      isTypeScript(rows.ext) &&
+      !rows.groupRenamed &&
+      tests.some(
+        (test) => test.quote === `namedCast` && test.fate === `change`,
+      ),
+  )
+  add(
+    `nested-route-in-witness`,
+    (fresh.kind === `witnessLinked` || fresh.kind === `witnessUnlinked`) &&
+      freshTests.some((added) => added.routed === `nested`),
+  )
+  add(
     `route-outside-the-body`,
     (fresh.kind === `witnessLinked` || fresh.kind === `witnessUnlinked`) &&
       freshTests.some((added) => added.routed === `argument`),
@@ -1353,6 +1414,12 @@ function statesOf(history) {
   add(
     `oracle-fails-first`,
     fresh.kind === `oracle` && fresh.additions.some(registers),
+  )
+  add(
+    `oracle-lint-without-a-test`,
+    fresh.kind === `oracle` &&
+      fresh.additions.length > 0 &&
+      !fresh.additions.some(registers),
   )
   return states
 }
@@ -1398,10 +1465,12 @@ const constructions = [
   },
   {
     name: `changed-nested`,
+    // A literal title and an inline test function, so the call's own text is
+    // the only text that changes.
     build: (history) =>
       withFirstTest(
         history,
-        { inDescribe: true, fate: `change` },
+        { inDescribe: true, fate: `change`, quote: `single` },
         { groupRenamed: false },
       ),
   },
@@ -1638,12 +1707,36 @@ const constructions = [
   },
   {
     name: `named-function-changed`,
+    // Inside the describe block, beside a module-level constant of the same
+    // name that the module declares after it.
     build: (history) =>
       withFirstTest(
         history,
-        { quote: `named`, fate: `change` },
+        { quote: `named`, fate: `change`, inDescribe: true },
         { groupRenamed: false },
       ),
+  },
+  {
+    name: `retitled-constant`,
+    build: (history) =>
+      withFirstTest(history, { quote: `named`, fate: `rename` }),
+  },
+  {
+    name: `cast-named-function`,
+    build: (history) =>
+      withFirstTest(
+        history,
+        { quote: `namedCast`, fate: `change` },
+        {
+          groupRenamed: false,
+          ext: isTypeScript(history.rows.ext) ? history.rows.ext : `ts`,
+        },
+      ),
+  },
+  {
+    name: `nested-route-in-witness`,
+    build: (history) =>
+      withFresh(history, `witnessLinked`, { form: `test`, routed: `nested` }),
   },
   {
     name: `route-outside-the-body`,
@@ -1677,6 +1770,13 @@ const constructions = [
         { ext: history.rows.ext === `jsx` ? `jsx` : `mts` },
       ),
       stagedRows: true,
+    }),
+  },
+  {
+    name: `oracle-lint-without-a-test`,
+    build: (history) => ({
+      ...withFresh(history, `oracle`, { form: `condition` }),
+      hookTarget: `fresh`,
     }),
   },
   {
@@ -1847,8 +1947,9 @@ const mutants = [
     id: `identity-without-source`,
     history: { constructed: `changed-nested` },
     file: CHECK,
-    find: `source: [node, ...(named ? [run] : [])]`,
-    replace: `source: []`,
+    find: `          source: [
+            node,`,
+    replace: `          source: [`,
   },
   {
     id: `top-level-tests-only`,
@@ -2170,8 +2271,8 @@ const mutants = [
     id: `named-functions-unread`,
     history: { constructed: `named-function-changed` },
     file: CHECK,
-    find: `call.arguments.map(bound).find((argument) => isFunction(argument))`,
-    replace: `call.arguments.find((argument) => isFunction(argument))`,
+    find: `.map((argument) => bound(argument, call))`,
+    replace: `.map((argument) => argument)`,
   },
   {
     id: `named-titles-unread`,
@@ -2186,8 +2287,8 @@ const mutants = [
     id: `route-anywhere-in-the-call`,
     history: { constructed: `route-outside-the-body` },
     file: CHECK,
-    find: `[...nodes(testFunction(call)?.body)]`,
-    replace: `[...nodes(call.arguments)]`,
+    find: `return run !== undefined && callsRoute(run.body)`,
+    replace: `return callsRoute(call.arguments)`,
   },
   {
     id: `named-path-spelling-kept`,
@@ -2226,6 +2327,47 @@ const mutants = [
     file: `lint-staged.config.js`,
     find: `'*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}'`,
     replace: `'*.{ts,tsx,js,mjs}'`,
+  },
+  {
+    id: `route-in-nested-functions`,
+    history: { constructed: `nested-route-in-witness` },
+    file: CHECK,
+    find: `        !isFunction(value) &&
+`,
+    replace: ``,
+  },
+  {
+    id: `bindings-without-scopes`,
+    history: { constructed: `named-function-changed` },
+    file: CHECK,
+    find: `(found === undefined || start >= found.scope[0])`,
+    replace: `true`,
+  },
+  {
+    id: `bindings-from-other-functions`,
+    history: { constructed: `named-function-changed` },
+    file: CHECK,
+    find: `        start <= at.range[0] &&
+        at.range[1] <= end &&
+`,
+    replace: ``,
+  },
+  {
+    id: `casts-around-named-functions`,
+    history: { constructed: `cast-named-function` },
+    file: CHECK,
+    find: `    const value = unwrap(node)
+    if (value?.type !== \`Identifier\`) return value`,
+    replace: `    const value = node
+    if (value?.type !== \`Identifier\`) return value`,
+  },
+  {
+    id: `title-value-unread`,
+    history: { constructed: `retitled-constant` },
+    file: CHECK,
+    find: `            ...(namedTitle ? [title] : []),
+`,
+    replace: ``,
   },
   {
     id: `command-line-always-fails`,

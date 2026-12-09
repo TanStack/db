@@ -613,6 +613,26 @@ const STATES = [
 ]
 const counts = new Map(STATES.map((state) => [state, 0]))
 
+/**
+ * Whether the script reads support module A at either revision: an oracle
+ * file imports it, or imports support module B, which re-exports it. Only a
+ * module that the script reads has its JSX parsed.
+ */
+function supportIsRead(program) {
+  const { files } = program
+  return [`base`, `head`].some((revision) => {
+    const texts = renderFiles(program, revision)
+    const oracles = [files.oracle, OTHER_ORACLE].map(
+      (file) => texts.get(file) ?? ``,
+    )
+    return (
+      oracles.some((text) => text.includes(`support-a`)) ||
+      (oracles.some((text) => text.includes(`support-b`)) &&
+        (texts.get(files.reexport) ?? ``).includes(`support-a`))
+    )
+  })
+}
+
 /** Marks the states that the program enters. */
 function recordStates(program, observe) {
   const states = new Set()
@@ -666,7 +686,8 @@ function recordStates(program, observe) {
   if (files.supportExtension === `js`) states.add(`js-support`)
   if (
     files.jsx &&
-    (files.oracleExtension === `js` || files.supportExtension === `js`)
+    (files.oracleExtension === `js` ||
+      (files.supportExtension === `js` && supportIsRead(program)))
   )
     states.add(`jsx-in-javascript`)
   for (const state of states) {

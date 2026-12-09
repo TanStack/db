@@ -1027,31 +1027,42 @@ function continuedStop(program, event) {
 
 /**
  * What an edit hook or a named run owes without `main`, as `{ linted, blocks,
- * failure }`. It lints what it would lint with `main`. The unit-test ratchet
+ * failure }`, where `failure` is the channel of the failure line: `stderr`,
+ * `agent` (a Claude edit hook's `hookSpecificOutput.additionalContext`), or
+ * `none`. It lints what it would lint with `main`. The unit-test ratchet
  * compares with the merge-base, so when the files include a module it adds
- * the line that says it could not run. A hook that has only that line hands
- * it to the agent without blocking. A lockfile edit is compared with the
- * merge-base too, unless the settings module is edited as well, so then the
- * whole run fails in one line.
+ * the line that says it could not run, beside any lint reports on stderr. A
+ * hook that has only that line hands it to the agent without blocking. A
+ * lockfile edit is compared with the merge-base too, unless the settings
+ * module is edited as well, so then the whole run fails in one line.
  */
 function withoutMain(program, files, format) {
+  const alone = format === `text` ? `stderr` : `agent`
   if (files.includes(LOCKFILE) && !files.includes(SETTINGS))
-    return { linted: [], blocks: format === `text`, failure: true }
+    return { linted: [], blocks: format === `text`, failure: alone }
   const linted = predictSelected(program, files)
-  const failure = files.some((file) => /\.[cm]?[jt]sx?$/.test(file))
+  const fails = files.some((file) => /\.[cm]?[jt]sx?$/.test(file))
   return {
     linted,
-    blocks: linted.length > 0 || (format === `text` && failure),
-    failure,
+    blocks: linted.length > 0 || (format === `text` && fails),
+    failure: !fails ? `none` : linted.length > 0 ? `stderr` : alone,
   }
 }
 
-/** A run as `withoutMain` describes it. */
+/** A run as `withoutMain` describes it; any other channel is `elsewhere`. */
 function summarizedRun(run) {
+  const agent = run.stdout?.hookSpecificOutput?.additionalContext
+  const failure = run.stderr.includes(FAILURE_LINE)
+    ? `stderr`
+    : typeof agent === `string` && agent.split(`\n`).includes(FAILURE_LINE)
+      ? `agent`
+      : JSON.stringify(run).includes(FAILURE_PREFIX)
+        ? `elsewhere`
+        : `none`
   return {
     linted: reportedOracles(run.stderr).oracles,
     blocks: run.exit === `nonzero`,
-    failure: JSON.stringify(run).includes(FAILURE_PREFIX),
+    failure,
   }
 }
 

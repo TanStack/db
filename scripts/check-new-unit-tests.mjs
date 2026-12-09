@@ -18,8 +18,9 @@
  * variable made with `test.extend(...)`, count too.
  *
  * A computed title is identified by its source text. A title or a test
- * function held in a constant of the module is read from its declaration, and
- * a named test function's declaration is part of the test's text. A call with
+ * function held in a constant is read from the declaration that the call
+ * sees, the innermost one in scope, also through a cast, and a named title's
+ * value and a named test function's declaration are part of the test's text. A call with
  * a literal title, or with a title and a test function, registers a test;
  * `test.skip(condition, reason)` marks the test that it runs in, and does not.
  *
@@ -36,7 +37,8 @@
  * oracle file is judged here too: `oracle/no-unit-test` does not see a test
  * name imported from a local fixture module. In a `*-witness.*` file, a test
  * whose own test function calls `oracleRoute`, the framework's marker for a
- * receiving witness, is not judged. A `*-known-defects.*` file that imports a local
+ * receiving witness, is not judged; a call in a function that the body
+ * declares does not count. A `*-known-defects.*` file that imports a local
  * oracle module, other than the oracle configuration, may gain `.fails`
  * witnesses (maintainer decision, 2026-12-09).
  *
@@ -251,31 +253,67 @@ function testRegistrations(text, file) {
         roles.set(specifier.local.name, `namespace`)
     }
   }
-  // Only a call in the test function's own body marks a witness's test.
-  const routed = (call) =>
-    [...nodes(testFunction(call)?.body)].some(
-      (node) =>
-        node.type === `CallExpression` &&
-        node.callee.type === `Identifier` &&
-        routes.has(node.callee.name),
-    )
-
-  // The module's named values, so that `it(title, check)` reads the title and
-  // the test function from their declarations.
-  const bindings = new Map()
-  for (const node of nodes(ast.body)) {
-    if (node.type === `VariableDeclarator` && node.id.type === `Identifier`)
-      bindings.set(node.id.name, unwrap(node.init))
-    if (node.type === `FunctionDeclaration` && node.id !== null)
-      bindings.set(node.id.name, node)
+  // Only a call in the test function's own body marks a witness's test, not
+  // one in a function that the body declares.
+  const callsRoute = (value) =>
+    Array.isArray(value)
+      ? value.some(callsRoute)
+      : isNode(value) &&
+        !isFunction(value) &&
+        ((value.type === `CallExpression` &&
+          value.callee.type === `Identifier` &&
+          routes.has(value.callee.name)) ||
+          children(value).some(callsRoute))
+  const routed = (call) => {
+    const run = testFunction(call)
+    return run !== undefined && callsRoute(run.body)
   }
-  const bound = (node) =>
-    node?.type === `Identifier` && bindings.get(node.name) !== undefined
-      ? bindings.get(node.name)
-      : node
+
+  // The module's named values, each with the range of the scope that declares
+  // it, so that `it(title, check)` reads the title and the test function from
+  // the declarations that the call sees.
+  const declarations = []
+  const declare = (value, scope) => {
+    if (Array.isArray(value)) {
+      for (const child of value) declare(child, scope)
+      return
+    }
+    if (!isNode(value)) return
+    if (value.type === `VariableDeclarator` && value.id.type === `Identifier`)
+      declarations.push({
+        name: value.id.name,
+        value: unwrap(value.init),
+        scope,
+      })
+    if (value.type === `FunctionDeclaration` && value.id !== null)
+      declarations.push({ name: value.id.name, value, scope })
+    const inner =
+      value.type === `BlockStatement` || isFunction(value) ? value.range : scope
+    for (const child of children(value)) declare(child, inner)
+  }
+  declare(ast.body, ast.range)
+  /** What `node` names where `at` stands: the innermost declaration in scope. */
+  const bound = (node, at = node) => {
+    const value = unwrap(node)
+    if (value?.type !== `Identifier`) return value
+    let found
+    for (const declaration of declarations) {
+      const [start, end] = declaration.scope
+      if (
+        declaration.name === value.name &&
+        start <= at.range[0] &&
+        at.range[1] <= end &&
+        (found === undefined || start >= found.scope[0])
+      )
+        found = declaration
+    }
+    return found?.value ?? value
+  }
   // A registration's test function, inline or named.
   const testFunction = (call) =>
-    call.arguments.map(bound).find((argument) => isFunction(argument))
+    call.arguments
+      .map((argument) => bound(argument, call))
+      .find((argument) => isFunction(argument))
 
   /** The role and modifier names of a callee such as `it.skip.each(table)`. */
   const chainOf = (callee) => {
@@ -367,12 +405,20 @@ function testRegistrations(text, file) {
         return
       }
       if (kind === `test`) {
-        // A named test function's declaration is part of the test's text.
+        // A named title's value and a named test function's declaration are
+        // part of the test's text.
         const run = testFunction(node)
         const named = run !== undefined && !node.arguments.includes(run)
+        const title = bound(node.arguments[0], node)
+        const namedTitle =
+          title !== undefined && !node.arguments.includes(title)
         tests.push({
           key: [...path, titleOf(node.arguments[0], text, bound)].join(` > `),
-          source: [node, ...(named ? [run] : [])]
+          source: [
+            node,
+            ...(namedTitle ? [title] : []),
+            ...(named ? [run] : []),
+          ]
             .map((part) => text.slice(...part.range))
             .join(` `)
             .replace(/\s+/g, ` `),
