@@ -28,7 +28,6 @@ import {
   pass,
 } from './oracle-config.js'
 import { defaultOpts, lexicalOpts } from './comparison-options.js'
-import { rejection } from './calibration-rejection.js'
 import { nativeCampaignReceipt } from './native-campaign-receipt'
 import {
   checkWithOriginalFailure,
@@ -55,9 +54,12 @@ import {
   assertValidComparison,
   checkAntisymmetry,
   sign,
+  taggedOrderSign,
+  taggedOrderValues,
 } from './comparison-laws-oracle'
 import type { CompareOptions } from '../src/query/builder/types'
 import type { ComparisonFailure } from './comparison-failure-support'
+import type { NonFiniteInput } from './comparison-laws-oracle'
 /**
  * Comparison defines the order and equality domains used by queries and
  * indexes. The laws are reflexivity, deterministic sign, antisymmetry, and
@@ -426,152 +428,252 @@ describe(`ascComparator property-based tests`, () => {
 const comparisonAuthority =
   'OrderByOptions, CompareOptions and the comparison, binary normalization and non-finite ordering contracts stated by the named comparison-laws-oracle companion'
 
+/**
+ * The NaN and invalid-Date law below and the signed-infinity and Temporal
+ * laws after it share one observation: the raw number that a comparison
+ * returned, or a description of what it did instead. A NaN, a value that is
+ * not a number, and a throw are recorded as text, so the check can reject
+ * them; `-0` stays distinct from `0` in the recorded data.
+ */
+function comparisonResult(compare: () => unknown): number | string {
+  try {
+    const result = compare()
+    return typeof result === `number` && !Number.isNaN(result)
+      ? result
+      : `not a sign: ${String(result)}`
+  } catch (error) {
+    return `threw ${error instanceof Error ? error.name : typeof error}`
+  }
+}
+
+const valueAt = (
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  checkpoint: string,
+): unknown => trace.find((entry) => entry.checkpoint === checkpoint)?.value
+
+/**
+ * NaN and invalid Dates under the default order. The published NaN ordering
+ * change (#1582) gives them one shared position after every finite number or
+ * valid Date, with null first. The model is the companion's tagged order:
+ * `taggedOrderValues` builds the rows from the history's tags and finite
+ * epoch days, and `taggedOrderSign` ranks null, finite and non-finite tags and
+ * orders finite rows by their day. It never asks production which values are
+ * unorderable. Two non-finite rows owe an exact zero, which the transferred
+ * legacy check required; every other tie owes only a zero sign.
+ *
+ * Each history compares every ordered pair of its rows with `ascComparator`
+ * under the default options and records the raw results at `compared`. It
+ * then sorts the rows with the exported `defaultComparator` and records their
+ * ids at `sorted`, so a lost, duplicated or misplaced non-finite row shows.
+ * Three declared states keep the legacy witnesses: duplicate NaNs among
+ * several finite numbers, NaN beside null, and an invalid Date beside a valid
+ * one. Each has a constructed history that keeps the generated days.
+ */
+type NonFiniteCell = OrderSign | `tie`
+type NonFiniteOrder = {
+  results: Array<Array<NonFiniteCell>>
+  sorted: Array<string>
+}
+const nonFiniteStates = {
+  duplicateNaN: `duplicate NaN among finite numbers`,
+  nanBesideNull: `NaN beside null`,
+  invalidDate: `an invalid Date beside a valid Date`,
+} as const
+const nonFiniteLaw = `comparison.non-finite-witnesses`
+
+function owedNonFiniteOrder(input: NonFiniteInput): NonFiniteOrder {
+  const rows = taggedOrderValues(input)
+  return {
+    results: rows.map((a) =>
+      rows.map((b) => {
+        const order = taggedOrderSign(a, b)
+        const bothNonFinite =
+          a.category === `unordered` && b.category === `unordered`
+        return order === 0 && !bothNonFinite ? `tie` : order
+      }),
+    ),
+    sorted: [...rows].sort(taggedOrderSign).map((row) => row.id),
+  }
+}
+
+function reachedNonFiniteStates(input: NonFiniteInput): Array<string> {
+  const numbers = input.family === `number`
+  return [
+    ...(numbers && input.unorderedCount === 2 && input.finiteDays.length >= 2
+      ? [nonFiniteStates.duplicateNaN]
+      : []),
+    ...(numbers && input.includeNull ? [nonFiniteStates.nanBesideNull] : []),
+    ...(input.family === `date` ? [nonFiniteStates.invalidDate] : []),
+  ]
+}
+
+type NonFiniteOperand = number | Date | null
+function driveNonFiniteOrder(
+  plan: NonFiniteInput,
+  observe: (checkpoint: string, value: unknown) => void,
+  compare: (a: NonFiniteOperand, b: NonFiniteOperand) => number = (a, b) =>
+    ascComparator(a, b, DEFAULT_COMPARE_OPTIONS),
+  sortCompare: (
+    a: NonFiniteOperand,
+    b: NonFiniteOperand,
+  ) => number = defaultComparator,
+): void {
+  const rows = taggedOrderValues(plan)
+  observe(
+    `compared`,
+    rows.map((a) =>
+      rows.map((b) => comparisonResult(() => compare(a.value, b.value))),
+    ),
+  )
+  let sorted: Array<string> | string
+  try {
+    sorted = [...rows]
+      .sort((a, b) => sortCompare(a.value, b.value))
+      .map((row) => row.id)
+  } catch (error) {
+    sorted = `threw ${error instanceof Error ? error.name : typeof error}`
+  }
+  observe(`sorted`, sorted)
+}
+
+// A raw result becomes the model's vocabulary: its sign, `tie` for any zero
+// where the model owes only a zero sign, and the exact number where it owes
+// an exact zero, so `-0` there differs.
+function checkNonFiniteOrder(
+  _plan: NonFiniteInput,
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  owed: NonFiniteOrder,
+) {
+  const results = valueAt(trace, `compared`) as
+    Array<Array<number | string>> | undefined
+  const cells = results?.map((row, i) =>
+    row.map((result, j) =>
+      typeof result !== `number`
+        ? result
+        : owed.results[i]?.[j] === `tie` && result === 0
+          ? `tie`
+          : result < 0
+            ? -1
+            : result > 0
+              ? 1
+              : result,
+    ),
+  )
+  return (
+    differs(`compared`, nonFiniteLaw, cells, owed.results) ??
+    differs(`sorted`, nonFiniteLaw, valueAt(trace, `sorted`), owed.sorted) ??
+    pass
+  )
+}
+
+// Test-side tags for the wrong designs: a NaN or invalid Date, and a finite
+// number or valid Date.
+const isNonFiniteOperand = (value: NonFiniteOperand): boolean =>
+  typeof value === `number`
+    ? Number.isNaN(value)
+    : value instanceof Date && Number.isNaN(value.getTime())
+const isFiniteOperand = (value: NonFiniteOperand): boolean =>
+  value !== null && !isNonFiniteOperand(value)
+
 describe(`NaN and invalid Date default-order refinement`, () => {
   oracleProperty({
     id: `comparison.non-finite-witnesses`,
     law: {
       statement: `The default comparator refines the tagged finite and non-finite order: NaN and invalid Dates share one position after finite values, and null stays first.`,
       authority: comparisonAuthority,
-      limits: `The three fixed legacy witnesses: duplicate NaN among finite numbers, NaN with null, and one invalid Date beside a valid one.`,
+      limits: `Ascending default options; one to five distinct finite epoch days from -20000 to 20000 as numbers or valid Dates, one or two NaNs or invalid Dates, and optional null, in one family per history. The legacy witnesses (duplicate NaN among finite numbers, NaN with null, an invalid Date beside a valid one) are declared states. Mixed families and Temporal values are not generated.`,
     },
     owns: [`src/utils/comparison.ts`],
-    histories: [
-      `reconstructs the finite, duplicate NaN, null, and invalid Date witnesses`,
-    ],
-    label: (name) => name,
-    resolve: (name) => ({ name }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(
-        `comparison.non-finite-witnesses`,
-        plan,
-        observe,
-        () => {
-          assertNonFiniteOrder({
-            family: `number`,
-            finiteDays: [3, 1, 5],
-            unorderedCount: 2,
-            includeNull: false,
-          })
-          assertNonFiniteOrder({
-            family: `number`,
-            finiteDays: [5, 1],
-            unorderedCount: 1,
-            includeNull: true,
-          })
-          assertNonFiniteOrder({
-            family: `date`,
-            finiteDays: [19_358], // 2023-01-01, the legacy valid-Date operand.
-            unorderedCount: 1,
-            includeNull: false,
-          })
+    histories: {
+      arbitrary: arbitraryNonFiniteInput,
+      runs: campaignRuns,
+      fixedSeeds: [fixedSeed],
+      states: [
+        nonFiniteStates.duplicateNaN,
+        nonFiniteStates.nanBesideNull,
+        nonFiniteStates.invalidDate,
+      ],
+      constructed: [
+        {
+          name: `two NaNs among the generated numbers`,
+          enters: [nonFiniteStates.duplicateNaN],
+          build: (base): NonFiniteInput => {
+            const first = base.finiteDays[0]!
+            return {
+              ...base,
+              family: `number`,
+              unorderedCount: 2,
+              finiteDays:
+                base.finiteDays.length >= 2
+                  ? [...base.finiteDays]
+                  : [first, first === 20_000 ? first - 1 : first + 1],
+            }
+          },
         },
-      ),
-    check: forwardAssertionJudgment,
-    // Each calibration replays its old body: a wrong comparison or default
-    // sort must make the shared non-finite order check throw, and the wrong
-    // answer must have been reached.
+        {
+          name: `NaN beside null and the generated numbers`,
+          enters: [nonFiniteStates.nanBesideNull],
+          build: (base): NonFiniteInput => ({
+            ...base,
+            finiteDays: [...base.finiteDays],
+            family: `number`,
+            includeNull: true,
+          }),
+        },
+        {
+          name: `an invalid Date beside the generated Dates`,
+          enters: [nonFiniteStates.invalidDate],
+          build: (base): NonFiniteInput => ({
+            ...base,
+            finiteDays: [...base.finiteDays],
+            family: `date`,
+          }),
+        },
+      ],
+    },
+    model: owedNonFiniteOrder,
+    reached: reachedNonFiniteStates,
+    driver: (plan, observe) => driveNonFiniteOrder(plan, observe),
+    check: checkNonFiniteOrder,
+    // Each calibration is a mutant driver: the wrong comparison or the wrong
+    // default sort runs on a constructed history, and the check must reject
+    // its observations under this law.
     calibrations: [
       {
-        name: `rejects a wrong comparison that ties non-finite and finite values`,
-        law: `comparison.non-finite-witnesses`,
+        name: `rejects a wrong comparison that ties NaN and finite numbers`,
+        law: nonFiniteLaw,
+        history: { constructed: `two NaNs among the generated numbers` },
         driver: (plan, observe) =>
-          recordAssertionJudgment(
-            `comparison.non-finite-witnesses`,
-            plan,
-            observe,
-            () => {
-              const rejections: Array<Error> = []
-              for (const family of [`number`, `date`] as const) {
-                let reachedFault = false
-                const faultyComparator = (
-                  a: number | Date | null,
-                  b: number | Date | null,
-                ) => {
-                  const faultApplies =
-                    family === `number`
-                      ? typeof a === `number` &&
-                        Number.isNaN(a) &&
-                        typeof b === `number` &&
-                        Number.isFinite(b)
-                      : a instanceof Date &&
-                        Number.isNaN(a.getTime()) &&
-                        b instanceof Date &&
-                        Number.isFinite(b.getTime())
-                  if (faultApplies) {
-                    reachedFault = true
-                    return 0
-                  }
-                  return ascComparator(a, b, DEFAULT_COMPARE_OPTIONS)
-                }
-                rejections.push(
-                  rejection(
-                    () => true,
-                    () =>
-                      assertNonFiniteOrder(
-                        {
-                          family,
-                          finiteDays: [1],
-                          unorderedCount: 1,
-                          includeNull: false,
-                        },
-                        faultyComparator,
-                      ),
-                  ),
-                )
-                expect(reachedFault).toBe(true)
-              }
-              rejectAt(
-                `calibration: a comparison that ties non-finite and finite values`,
-                rejections[0]!,
-              )
-            },
+          driveNonFiniteOrder(plan, observe, (a, b) =>
+            isNonFiniteOperand(a) && isFiniteOperand(b)
+              ? 0
+              : ascComparator(a, b, DEFAULT_COMPARE_OPTIONS),
+          ),
+      },
+      {
+        name: `rejects a wrong comparison that ties invalid and valid Dates`,
+        law: nonFiniteLaw,
+        history: { constructed: `an invalid Date beside the generated Dates` },
+        driver: (plan, observe) =>
+          driveNonFiniteOrder(plan, observe, (a, b) =>
+            isNonFiniteOperand(a) && isFiniteOperand(b)
+              ? 0
+              : ascComparator(a, b, DEFAULT_COMPARE_OPTIONS),
           ),
       },
       {
         name: `rejects a default sort that ties NaN to finite values`,
-        law: `comparison.non-finite-witnesses`,
+        law: nonFiniteLaw,
+        history: { constructed: `two NaNs among the generated numbers` },
         driver: (plan, observe) =>
-          recordAssertionJudgment(
-            `comparison.non-finite-witnesses`,
+          driveNonFiniteOrder(
             plan,
             observe,
-            () => {
-              let reachedFault = false
-              const faultySort = (
-                a: number | Date | null,
-                b: number | Date | null,
-              ) => {
-                if (typeof a === `number` && Number.isNaN(a)) {
-                  reachedFault = true
-                  return 0
-                }
-                if (typeof b === `number` && Number.isNaN(b)) {
-                  reachedFault = true
-                  return 0
-                }
-                return defaultComparator(a, b)
-              }
-              const rejected = rejection(
-                () => true,
-                () =>
-                  assertNonFiniteOrder(
-                    {
-                      family: `number`,
-                      finiteDays: [3, 1, 5],
-                      unorderedCount: 2,
-                      includeNull: false,
-                    },
-                    (a, b) => ascComparator(a, b, DEFAULT_COMPARE_OPTIONS),
-                    faultySort,
-                  ),
-              )
-              expect(reachedFault).toBe(true)
-              rejectAt(
-                `calibration: a default sort that ties NaN to finite values`,
-                rejected,
-              )
-            },
+            (a, b) => ascComparator(a, b, DEFAULT_COMPARE_OPTIONS),
+            (a, b) =>
+              isNonFiniteOperand(a) || isNonFiniteOperand(b)
+                ? 0
+                : defaultComparator(a, b),
           ),
       },
     ],
@@ -636,40 +738,155 @@ describe(`makeComparator property-based tests`, () => {
     },
   )
 
+  /**
+   * Signed infinity is a valid comparison result, so a custom collation that
+   * returns it must reach the caller unchanged: a comparator that reduced
+   * every result to -1, 0 or 1 would still be antisymmetric but would lose
+   * the value. Every history compares two generated strings with
+   * `makeComparator` under ascending, nulls-first options and one custom
+   * collation, which returns -Infinity, 0 or Infinity by code-unit order.
+   *
+   * The model computes that collation's result from `codeUnitOrder`, so it
+   * never asks JavaScript's `<` or production. It owes the forward result
+   * exactly, the reverse result exactly, and an exact zero for a string
+   * compared with itself; the exact reverse is the antisymmetry this law
+   * names. The driver records each raw return, or the thrown error's name,
+   * at the `compared` checkpoint.
+   */
+  type CustomInfinityHistory = { left: string; right: string }
+  type CustomInfinityResults = {
+    forward: number | string
+    reverse: number | string
+    self: number | string
+  }
+  const customInfinityStates = {
+    before: `the custom collation returns -Infinity`,
+    after: `the custom collation returns Infinity`,
+    tie: `the custom collation returns 0`,
+  } as const
+  const infinityCollation = (left: string, right: string): number => {
+    const order = codeUnitOrder(left, right)
+    return order < 0 ? -Infinity : order > 0 ? Infinity : 0
+  }
+  const arbitraryCustomInfinityHistory: fc.Arbitrary<CustomInfinityHistory> =
+    fc.record({
+      left: fc.string({ maxLength: 4 }),
+      right: fc.string({ maxLength: 4 }),
+    })
+  const driveCustomInfinity = (
+    plan: CustomInfinityHistory,
+    observe: (checkpoint: string, value: unknown) => void,
+    options: CompareOptions = {
+      ...defaultOpts,
+      stringSort: `custom`,
+      compare: (a, b) => (a === b ? 0 : a < b ? -Infinity : Infinity),
+    },
+  ): void => {
+    const comparator = makeComparator(options)
+    observe(`compared`, {
+      forward: comparisonResult(() => comparator(plan.left, plan.right)),
+      reverse: comparisonResult(() => comparator(plan.right, plan.left)),
+      self: comparisonResult(() => comparator(plan.left, plan.left)),
+    } satisfies CustomInfinityResults)
+  }
+  // A string followed by one more character comes after it in code-unit
+  // order; the generated right string supplies that character.
+  const extendedText = (base: CustomInfinityHistory): string =>
+    base.left.slice(0, 3) + (base.right.slice(0, 1) || `a`)
+
   oracleProperty({
     id: `comparison.signed-infinity-custom`,
     law: {
       statement: `A comparator made with a valid custom string comparison preserves that comparison's signed infinity and stays antisymmetric.`,
       authority: comparisonAuthority,
-      limits: `One custom comparison over the strings a and b that returns -Infinity, 0 or Infinity.`,
+      limits: `Two generated strings of at most four characters under ascending, nulls-first options, and one custom comparison that returns -Infinity, 0 or Infinity by code-unit order; descending direction is not claimed.`,
     },
     owns: [`src/utils/comparison.ts`],
-    histories: [
-      `preserves signed infinity from a valid custom string comparator`,
-    ],
-    label: (name) => name,
-    resolve: (name) => ({ name }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(
-        `comparison.signed-infinity-custom`,
-        plan,
-        observe,
-        () => {
-          const comparator = makeComparator({
-            ...defaultOpts,
-            stringSort: `custom`,
-            compare: (a, b) => (a === b ? 0 : a < b ? -Infinity : Infinity),
-          })
-          expect(comparator(`a`, `b`)).toBe(-Infinity)
-          expect(comparator(`b`, `a`)).toBe(Infinity)
-          expect(comparator(`a`, `a`)).toBe(0)
-          expect(
-            checkAntisymmetry(comparator(`a`, `b`), comparator(`b`, `a`)),
-          ).toBe(true)
+    histories: {
+      arbitrary: arbitraryCustomInfinityHistory,
+      runs: campaignRuns,
+      fixedSeeds: [fixedSeed],
+      states: [
+        customInfinityStates.before,
+        customInfinityStates.after,
+        customInfinityStates.tie,
+      ],
+      constructed: [
+        {
+          name: `a string before its extension`,
+          enters: [customInfinityStates.before],
+          build: (base): CustomInfinityHistory => ({
+            left: base.left.slice(0, 3),
+            right: extendedText(base),
+          }),
         },
-      ),
-    check: forwardAssertionJudgment,
+        {
+          name: `an extension after its string`,
+          enters: [customInfinityStates.after],
+          build: (base): CustomInfinityHistory => ({
+            left: extendedText(base),
+            right: base.left.slice(0, 3),
+          }),
+        },
+        {
+          name: `one string on both sides`,
+          enters: [customInfinityStates.tie],
+          build: (base): CustomInfinityHistory => ({
+            left: base.left,
+            right: base.left,
+          }),
+        },
+      ],
+    },
+    model: ({ left, right }): CustomInfinityResults => ({
+      forward: infinityCollation(left, right),
+      reverse: infinityCollation(right, left),
+      self: 0,
+    }),
+    reached: ({ left, right }) => {
+      const order = infinityCollation(left, right)
+      return [
+        order < 0
+          ? customInfinityStates.before
+          : order > 0
+            ? customInfinityStates.after
+            : customInfinityStates.tie,
+      ]
+    },
+    driver: (plan, observe) => driveCustomInfinity(plan, observe),
+    check: (_plan, trace, owed) =>
+      differs(
+        `compared`,
+        `comparison.signed-infinity-custom`,
+        trace.find(({ checkpoint }) => checkpoint === `compared`)?.value,
+        owed,
+      ) ?? pass,
+    calibrations: [
+      {
+        name: `reduces signed infinity to -1`,
+        law: `comparison.signed-infinity-custom`,
+        history: { constructed: `a string before its extension` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `compared`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CustomInfinityResults),
+                    forward: -1,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `ignores the custom comparison`,
+        law: `comparison.signed-infinity-custom`,
+        history: { constructed: `an extension after its string` },
+        driver: (plan, observe) =>
+          driveCustomInfinity(plan, observe, lexicalOpts),
+      },
+    ],
   })
 })
 
@@ -910,114 +1127,329 @@ const arbitraryZonedDateTimeOrderInput: fc.Arbitrary<ZonedDateTimeOrderInput> =
       })),
   )
 
+/**
+ * The Temporal law as one property over both value types. The model is the
+ * pair of independent signs above: `modelPlainDateSign` orders the supplied
+ * ISO fields by year, then month, then day, and `modelNanosecondSign` orders
+ * the supplied nanosecond offsets from one fixed instant, whatever the zone.
+ * A tie owes an exact zero in both directions, as the transferred legacy
+ * check required. The driver builds two separate Temporal objects for every
+ * history, compares them forward and reversed with `ascComparator` under the
+ * default options, and records both raw results at `compared`.
+ *
+ * Six declared states keep the legacy pairs: the year decides against the
+ * month (2023-12-28 before 2024-01-01), the month decides, the day decides,
+ * one calendar date on two objects, one instant shown in two offset zones,
+ * and adjacent nanosecond instants inside one millisecond. Each constructed
+ * history takes its fields, offsets and zones from the generated base, and
+ * derives them from the other value type's fields when the base has that
+ * type.
+ */
+type TemporalHistory =
+  | { kind: `plain dates`; left: IsoDateFields; right: IsoDateFields }
+  | ({ kind: `zoned` } & ZonedDateTimeOrderInput)
+type TemporalOrder = { forward: OrderSign; reverse: OrderSign }
+const temporalStates = {
+  yearDecides: `the year decides against the month`,
+  monthDecides: `the month decides`,
+  dayDecides: `the day decides`,
+  sameDate: `one calendar date on two objects`,
+  oneInstantTwoZones: `one instant shown in two offset zones`,
+  adjacentInstants: `adjacent nanosecond instants inside one millisecond`,
+} as const
+const temporalLaw = `comparison.temporal-witnesses`
+const offsetZones: ReadonlyArray<OffsetZone> = [
+  `+00:00`,
+  `+05:30`,
+  `-05:00`,
+  `+14:00`,
+]
+const nanosecondsPerMillisecond = 1_000_000
+
+const arbitraryTemporalHistory: fc.Arbitrary<TemporalHistory> = fc.oneof(
+  fc.record({
+    kind: fc.constant(`plain dates` as const),
+    left: arbitraryIsoDateFields,
+    right: arbitraryIsoDateFields,
+  }),
+  fc.record({
+    kind: fc.constant(`zoned` as const),
+    leftNanoOffset: arbitraryNanoOffset,
+    rightNanoOffset: arbitraryNanoOffset,
+    leftZone: arbitraryOffsetZone,
+    rightZone: arbitraryOffsetZone,
+  }),
+)
+
+function owedTemporalOrder(history: TemporalHistory): TemporalOrder {
+  const order =
+    history.kind === `plain dates`
+      ? modelPlainDateSign(history.left, history.right)
+      : modelNanosecondSign(history.leftNanoOffset, history.rightNanoOffset)
+  return { forward: order, reverse: (0 - order) as OrderSign }
+}
+
+const millisecondOf = (nanoOffset: number) =>
+  Math.floor(nanoOffset / nanosecondsPerMillisecond)
+
+function reachedTemporalStates(history: TemporalHistory): Array<string> {
+  if (history.kind === `plain dates`) {
+    const { left, right } = history
+    if (left.year !== right.year)
+      return Math.sign(left.month - right.month) ===
+        -Math.sign(left.year - right.year)
+        ? [temporalStates.yearDecides]
+        : []
+    if (left.month !== right.month) return [temporalStates.monthDecides]
+    if (left.day !== right.day) return [temporalStates.dayDecides]
+    return [temporalStates.sameDate]
+  }
+  const { leftNanoOffset: left, rightNanoOffset: right } = history
+  return [
+    ...(left === right && history.leftZone !== history.rightZone
+      ? [temporalStates.oneInstantTwoZones]
+      : []),
+    ...(Math.abs(left - right) === 1 &&
+    millisecondOf(left) === millisecondOf(right)
+      ? [temporalStates.adjacentInstants]
+      : []),
+  ]
+}
+
+// The generated base's calendar fields, or fields derived from its offsets.
+function plainFieldsOf(base: TemporalHistory): [IsoDateFields, IsoDateFields] {
+  if (base.kind === `plain dates`) return [{ ...base.left }, { ...base.right }]
+  const fields = (offset: number): IsoDateFields => {
+    const n = Math.abs(offset)
+    return { year: 2000 + (n % 30), month: 1 + (n % 12), day: 1 + (n % 28) }
+  }
+  return [fields(base.leftNanoOffset), fields(base.rightNanoOffset)]
+}
+
+// The generated base's offsets and zones, or ones derived from its fields.
+function zonedOf(base: TemporalHistory): ZonedDateTimeOrderInput {
+  if (base.kind === `zoned`) return { ...base }
+  const offset = ({ year, month, day }: IsoDateFields) =>
+    ((year - 2000) * 12 + month) * 28 + day
+  return {
+    leftNanoOffset: offset(base.left),
+    rightNanoOffset: offset(base.right),
+    leftZone: offsetZones[base.left.month % 4]!,
+    rightZone: offsetZones[base.right.day % 4]!,
+  }
+}
+
+function plainDatesHistory(
+  left: IsoDateFields,
+  right: IsoDateFields,
+): TemporalHistory {
+  return { kind: `plain dates`, left, right }
+}
+
+function plainDateValue({ year, month, day }: IsoDateFields) {
+  return new Temporal.PlainDate(year, month, day)
+}
+
+// Production path: `ascComparator` under the default options, or a wrong
+// comparison in a calibration. Each history builds fresh objects.
+function driveTemporalOrder(
+  plan: TemporalHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+  compare: (left: unknown, right: unknown) => number = (left, right) =>
+    ascComparator(left, right, DEFAULT_COMPARE_OPTIONS),
+): void {
+  const [left, right] =
+    plan.kind === `plain dates`
+      ? [plainDateValue(plan.left), plainDateValue(plan.right)]
+      : [
+          zonedValue(plan.leftNanoOffset, plan.leftZone),
+          zonedValue(plan.rightNanoOffset, plan.rightZone),
+        ]
+  observe(`compared`, {
+    forward: comparisonResult(() => compare(left, right)),
+    reverse: comparisonResult(() => compare(right, left)),
+  })
+}
+
+// A raw result becomes its sign; a zero stays exact, so `-0` differs from the
+// owed zero of a tie.
+function checkTemporalOrder(
+  _plan: TemporalHistory,
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  owed: TemporalOrder,
+) {
+  const seen = valueAt(trace, `compared`) as
+    Record<keyof TemporalOrder, number | string> | undefined
+  const signOf = (result: number | string) =>
+    typeof result !== `number`
+      ? result
+      : result < 0
+        ? -1
+        : result > 0
+          ? 1
+          : result
+  return (
+    differs(
+      `compared`,
+      temporalLaw,
+      seen && { forward: signOf(seen.forward), reverse: signOf(seen.reverse) },
+      owed,
+    ) ?? pass
+  )
+}
+
 describe(`Temporal default-order refinement`, () => {
   oracleProperty({
     id: `comparison.temporal-witnesses`,
     law: {
       statement: `The default comparator orders ISO PlainDate values by their calendar fields and ZonedDateTime values by their instants across offset zones.`,
       authority: comparisonAuthority,
-      limits: `The fixed legacy PlainDate pairs and two ZonedDateTime pairs: one instant in two zones, and adjacent nanosecond instants.`,
+      limits: `ISO PlainDates from years 2000..2030 with days 1..28, and ZonedDateTimes within two seconds of a fixed instant in the offset zones +00:00, +05:30, -05:00 and +14:00, under ascending default options. Named zones, other calendars, other Temporal types and pairs of two Temporal types are not claimed.`,
     },
     owns: [`src/utils/comparison.ts`],
-    histories: [
-      `reconstructs the three PlainDate and one ZonedDateTime assertions`,
-    ],
-    label: (name) => name,
-    resolve: (name) => ({ name }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(
-        `comparison.temporal-witnesses`,
-        plan,
-        observe,
-        () => {
-          const jan = { year: 2024, month: 1, day: 1 }
-          const june = { year: 2024, month: 6, day: 1 }
-          assertPlainDateOrder({
-            left: { year: 2023, month: 12, day: 28 },
-            right: jan,
-          })
-          assertPlainDateOrder({ left: jan, right: june })
-          assertPlainDateOrder({
-            left: jan,
-            right: { year: 2024, month: 1, day: 2 },
-          })
-          assertPlainDateOrder({ left: jan, right: jan })
-          assertZonedDateTimeOrder({
-            leftNanoOffset: 0,
-            rightNanoOffset: 0,
-            leftZone: `+00:00`,
-            rightZone: `+05:30`,
-          })
-          assertZonedDateTimeOrder({
-            leftNanoOffset: 0,
-            rightNanoOffset: 1,
-            leftZone: `+05:30`,
-            rightZone: `+00:00`,
-          })
+    histories: {
+      arbitrary: arbitraryTemporalHistory,
+      runs: campaignRuns,
+      fixedSeeds: [fixedSeed],
+      states: [
+        temporalStates.yearDecides,
+        temporalStates.monthDecides,
+        temporalStates.dayDecides,
+        temporalStates.sameDate,
+        temporalStates.oneInstantTwoZones,
+        temporalStates.adjacentInstants,
+      ],
+      constructed: [
+        {
+          name: `December of one year and an earlier month of the next`,
+          enters: [temporalStates.yearDecides],
+          build: (base): TemporalHistory => {
+            const [left, right] = plainFieldsOf(base)
+            const year = Math.min(left.year, 2029)
+            const december = { year, month: 12, day: left.day }
+            const next = {
+              year: year + 1,
+              month: Math.min(right.month, 11),
+              day: right.day,
+            }
+            return left.day > right.day
+              ? plainDatesHistory(next, december)
+              : plainDatesHistory(december, next)
+          },
         },
-      ),
-    check: forwardAssertionJudgment,
-    // A wrong comparator must make the shared ZonedDateTime check throw.
+        {
+          name: `two months of one year`,
+          enters: [temporalStates.monthDecides],
+          build: (base): TemporalHistory => {
+            const [left, right] = plainFieldsOf(base)
+            const month =
+              right.month !== left.month ? right.month : (left.month % 12) + 1
+            return plainDatesHistory(left, {
+              year: left.year,
+              month,
+              day: right.day,
+            })
+          },
+        },
+        {
+          name: `two days of one month`,
+          enters: [temporalStates.dayDecides],
+          build: (base): TemporalHistory => {
+            const [left, right] = plainFieldsOf(base)
+            const day = right.day !== left.day ? right.day : (left.day % 28) + 1
+            return plainDatesHistory(left, { ...left, day })
+          },
+        },
+        {
+          name: `one calendar date on two objects`,
+          enters: [temporalStates.sameDate],
+          build: (base): TemporalHistory => {
+            const [left] = plainFieldsOf(base)
+            return plainDatesHistory(left, { ...left })
+          },
+        },
+        {
+          name: `one instant in two offset zones`,
+          enters: [temporalStates.oneInstantTwoZones],
+          build: (base): TemporalHistory => {
+            const zoned = zonedOf(base)
+            const rightZone =
+              zoned.rightZone !== zoned.leftZone
+                ? zoned.rightZone
+                : offsetZones[(offsetZones.indexOf(zoned.leftZone) + 1) % 4]!
+            return {
+              kind: `zoned`,
+              ...zoned,
+              rightNanoOffset: zoned.leftNanoOffset,
+              rightZone,
+            }
+          },
+        },
+        {
+          name: `adjacent nanoseconds inside one millisecond`,
+          enters: [temporalStates.adjacentInstants],
+          build: (base): TemporalHistory => {
+            const zoned = zonedOf(base)
+            const offset = zoned.leftNanoOffset
+            const withinMillisecond =
+              ((offset % nanosecondsPerMillisecond) +
+                nanosecondsPerMillisecond) %
+              nanosecondsPerMillisecond
+            const earlier =
+              withinMillisecond === nanosecondsPerMillisecond - 1
+                ? offset - 1
+                : offset
+            const forward = zoned.rightNanoOffset >= offset
+            return {
+              kind: `zoned`,
+              ...zoned,
+              leftNanoOffset: forward ? earlier : earlier + 1,
+              rightNanoOffset: forward ? earlier + 1 : earlier,
+            }
+          },
+        },
+      ],
+    },
+    model: owedTemporalOrder,
+    reached: reachedTemporalStates,
+    driver: (plan, observe) => driveTemporalOrder(plan, observe),
+    check: checkTemporalOrder,
+    // Each calibration is a mutant driver: a wrong comparison runs on the
+    // constructed history that distinguishes it.
     calibrations: [
       {
         name: `rejects text order for one instant shown in two zones`,
-        law: `comparison.temporal-witnesses`,
+        law: temporalLaw,
+        history: { constructed: `one instant in two offset zones` },
         driver: (plan, observe) =>
-          recordAssertionJudgment(
-            `comparison.temporal-witnesses`,
-            plan,
-            observe,
-            () => {
-              const sample: ZonedDateTimeOrderInput = {
-                leftNanoOffset: 0,
-                rightNanoOffset: 0,
-                leftZone: `+00:00`,
-                rightZone: `+05:30`,
-              }
-              const lexical = (left: unknown, right: unknown) =>
-                String(left).localeCompare(String(right))
-              rejectAt(
-                `calibration: text order for one instant shown in two zones`,
-                rejection(
-                  () => true,
-                  () => assertZonedDateTimeOrder(sample, lexical),
-                ),
-              )
-            },
+          driveTemporalOrder(plan, observe, (left, right) =>
+            String(left).localeCompare(String(right)),
           ),
       },
       {
         name: `rejects millisecond truncation across adjacent instants`,
-        law: `comparison.temporal-witnesses`,
+        law: temporalLaw,
+        history: { constructed: `adjacent nanoseconds inside one millisecond` },
         driver: (plan, observe) =>
-          recordAssertionJudgment(
-            `comparison.temporal-witnesses`,
-            plan,
-            observe,
-            () => {
-              const sample: ZonedDateTimeOrderInput = {
-                leftNanoOffset: 0,
-                rightNanoOffset: 1,
-                leftZone: `+05:30`,
-                rightZone: `+00:00`,
-              }
-              const truncated = (left: unknown, right: unknown) => {
-                const leftEpoch = (left as { epochNanoseconds: bigint })
-                  .epochNanoseconds
-                const rightEpoch = (right as { epochNanoseconds: bigint })
-                  .epochNanoseconds
-                return Number(leftEpoch / 1_000_000n - rightEpoch / 1_000_000n)
-              }
-              rejectAt(
-                `calibration: millisecond truncation across adjacent instants`,
-                rejection(
-                  () => true,
-                  () => assertZonedDateTimeOrder(sample, truncated),
-                ),
-              )
-            },
-          ),
+          driveTemporalOrder(plan, observe, (left, right) => {
+            const leftEpoch = (left as { epochNanoseconds: bigint })
+              .epochNanoseconds
+            const rightEpoch = (right as { epochNanoseconds: bigint })
+              .epochNanoseconds
+            return Number(leftEpoch / 1_000_000n - rightEpoch / 1_000_000n)
+          }),
+      },
+      {
+        name: `rejects month order before year order`,
+        law: temporalLaw,
+        history: {
+          constructed: `December of one year and an earlier month of the next`,
+        },
+        driver: (plan, observe) =>
+          driveTemporalOrder(plan, observe, (left, right) => {
+            const [a, b] = [left, right] as Array<IsoDateFields>
+            return a!.month - b!.month || a!.day - b!.day || a!.year - b!.year
+          }),
       },
     ],
   })

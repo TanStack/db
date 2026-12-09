@@ -2423,7 +2423,12 @@ uses the shared grammars and independent checks in
 `packages/db/tests/comparison-laws-oracle.ts` and owns the transferred
 same-realm NaN and invalid-Date default-order cases,
 plus ordinary PlainDate calendar and ZonedDateTime instant order. Its
-independent supplied values predict direct comparator signs and ties. The
+independent supplied values predict direct comparator signs and ties.
+`comparison.non-finite-witnesses`, `comparison.signed-infinity-custom` and
+`comparison.temporal-witnesses` run generated histories through a model,
+a driver that records raw comparator returns, and a check; the legacy
+witnesses are declared states with constructed histories, and no driver
+states an expected answer. The
 [round 5](oracle-reviews/comparison-unit-retirement-round-5.md) and
 [round 6](oracle-reviews/comparison-unit-retirement-round-6.md) ledgers name
 the retired examples. Cross-realm values, modified built-ins, and public
