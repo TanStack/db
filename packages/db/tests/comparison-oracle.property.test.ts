@@ -1890,7 +1890,7 @@ describe(`collation, array and symbol order`, () => {
  *   TypeError, as `compareTemporalValues` documents.
  * - Scope agreement: for every pair that a scan orders, the index comparator
  *   returns the same sign as the scan comparator, in both argument orders,
- *   except for two of bigint, boolean and number.
+ *   except for a bigint or a boolean beside a numeric value of another type.
  * - Index-only order: an index must store every value, so where a scan
  *   throws or orders by identity it returns a sign that depends on content
  *   alone. Two Temporal types order by class. Two binary values order by
@@ -1900,7 +1900,7 @@ describe(`collation, array and symbol order`, () => {
  *   reverses and fresh copies repeat. A Duration with calendar units is a
  *   class of its own after the other Durations. An index also keeps its
  *   earlier order inside the numeric class: every bigint, then every
- *   boolean, then numbers and Dates. An index whose values mix these types
+ *   boolean, then numbers and Dates by value. An index whose values mix these types
  *   serves no ordered read, so no query result shows that order.
  *
  * Descending direction reverses every sign and no throw.
@@ -1925,8 +1925,9 @@ describe(`collation, array and symbol order`, () => {
  * Functions, arrays whose elements mix kinds, cross-realm values and boxed
  * primitives are not generated. Two binary values, two `PlainMonthDay`
  * values and two calendar Durations are outside scope agreement: a scan
- * orders the first by identity and throws on the others. So are two of
- * bigint, boolean and number, which an index orders by type name.
+ * orders the first by identity and throws on the others. So is a bigint or
+ * a boolean beside a numeric value of another type, which an index orders
+ * by type name.
  */
 const kindClasses = [
   [`bigint`, `boolean`, `number`, `NaN`, `Date`, `invalid Date`],
@@ -2644,9 +2645,9 @@ describe(`order across kinds`, () => {
   oracleProperty({
     id: `comparison.scope-agreement`,
     law: {
-      statement: `For every pair of non-null values that a scan comparator orders, except two of bigint, boolean and number, makeComparator(options, 'index') returns the same sign as makeComparator(options) for the pair and for the reversed pair.`,
+      statement: `For every pair of non-null values that a scan comparator orders, except a bigint or a boolean beside a numeric value of another type, makeComparator(options, 'index') returns the same sign as makeComparator(options) for the pair and for the reversed pair.`,
       authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the unindexed sort must agree with the indexed one.`,
-      limits: `The value shapes of the mixed-kind law, with pairs of one kind added. Outside the law: two Temporal values of different types, two PlainMonthDay values and two Durations with calendar units, where a scan comparator throws; two binary values, which a scan orders by identity and an index by bytes; and two of bigint, boolean and number, which a scan orders by value and an index by type name.`,
+      limits: `The value shapes of the mixed-kind law, with pairs of one kind added. Outside the law: two Temporal values of different types, two PlainMonthDay values and two Durations with calendar units, where a scan comparator throws; two binary values, which a scan orders by identity and an index by bytes; and a bigint or a boolean beside a number, a Date or the other of the two, which a scan orders by value and an index by type name.`,
     },
     owns: [`src/utils/comparison.ts#makeComparator`],
     histories: {
@@ -2767,7 +2768,7 @@ describe(`order across kinds`, () => {
   oracleProperty({
     id: `comparison.index-only-order`,
     law: {
-      statement: `For every pair of non-null values that a scan comparator throws on or orders by identity, makeComparator(options, 'index') returns a sign that depends on content alone: two Temporal values of different types order by their classes, with a Duration that has calendar units after the other Durations; two binary values order by their bytes; two PlainMonthDay values, or two Durations with calendar units, tie exactly when their fields are equal and otherwise order one way; the reversed pair has the opposite sign and fresh copies have the same sign. For two of bigint, boolean and number it orders every bigint before every boolean before every number.`,
+      statement: `For every pair of non-null values that a scan comparator throws on or orders by identity, makeComparator(options, 'index') returns a sign that depends on content alone: two Temporal values of different types order by their classes, with a Duration that has calendar units after the other Durations; two binary values order by their bytes; two PlainMonthDay values, or two Durations with calendar units, tie exactly when their fields are equal and otherwise order one way; the reversed pair has the opposite sign and fresh copies have the same sign. Inside the numeric class it orders every bigint before every boolean before every number and Date.`,
       authority: `An index stores every indexed value, so its comparator is total and cannot depend on identity (the index comparator contract of this owner). The classes are the list of the decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09, which also leaves the index order unchanged: that is the authority for the type-name order of bigint, boolean and number. Byte order for binary values follows SQLite's BLOB order (memcmp, sqlite.org/datatype3.html, "Sort Order"); equal bytes tie as binary-ID equality requires (#779).`,
       limits: `One-byte binary values, PlainMonthDay values in January, Durations of months only. Which of two unequal PlainMonthDay values or calendar Durations comes first is not claimed.`,
     },

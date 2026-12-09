@@ -212,9 +212,118 @@ state the owed order.
   the locales `en` and `sv` with the `numeric` option, and one custom
   function; arrays of at most four integers or nulls, not nested;
   unregistered symbols. The sign of a string beside a number is not claimed.
-  The two open gaps need a law for a Date or a Temporal value beside a value
-  of another kind: today a number precedes either, another object orders
-  against either by first use, and an index orders a Date as its timestamp.
+  The two open gaps needed a law for a Date or a Temporal value beside a
+  value of another kind; the next section states it.
+
+## Order across kinds (2026-12-09)
+
+The maintainer decided on 2026-12-09 that values of different kinds order as
+SQLite and PostgreSQL order them, that the unindexed sort agrees with the
+indexed one, and that `ascComparator` uses the index rule for mixed kinds.
+This closes the two gaps that the section above left open.
+
+- **Law.** Four properties in the comparison owner, new, with that decision
+  as authority. `comparison.mixed-kind-order`: a scan orders two values of
+  different kinds by class (numeric, array, binary, plain object, each
+  Temporal type by name, string, symbol); numbers, bigints, booleans and
+  Dates are the numeric class and order by value, a Date as its timestamp,
+  with NaN and an invalid Date last; two Temporal types throw.
+  `comparison.scope-agreement`: the index scope returns the scan's sign for
+  every pair that a scan orders, except a bigint or a boolean beside a
+  numeric value of another type. `comparison.index-only-order`: where a scan
+  throws or orders by identity, an index orders by content, and it keeps the
+  type-name order bigint, boolean, number. `comparison.where-non-finite`:
+  the compiled `eq`, `gt`, `gte`, `lt` and `lte` treat NaN and an invalid
+  Date as equal to each other and greater than every number and Date; it
+  owns `isUnorderable`, which the comparator no longer calls. The design
+  grammar trigger "the work changes or simplifies an existing model" fired:
+  the model is one list of classes and one function with a rule for each
+  sentence.
+- **One changed statement.** The first oracle commit stated the index rule in
+  full for a scan: every bigint before every boolean before every number. On
+  the production change that law passed, and the on-demand window history of
+  the mixed-kind public-order owner failed: `expected [ 'four', 'three' ] to
+  deeply equal [ 'three', 'four' ]`, a `4n` published before a `3`. A
+  provider pages a column of numbers and bigints by value, as SQLite compares
+  INTEGER and REAL, and the cursor it receives (`canExpressCursorOrder`)
+  assumes that order. The scan law now keeps the numeric class one class, and
+  the index order of these types is unchanged and open (below).
+- **Reach.** Every declared state has one constructed history, entered by
+  five generated bases in the fixed-seed campaign and five in the random
+  campaign: ten states of the mixed-kind law, four of scope agreement, six of
+  the index-only law, two of the WHERE law.
+- **RED.** `pnpm --filter @tanstack/db exec vitest run
+  tests/comparison-oracle.property.test.ts` on the unchanged comparator
+  (`1fd3a377e` with the oracle commits): 28 failing units, 19 under
+  `mixed-kind order` and 9 under `scope agreement`. A scan put `10` before
+  `new Date(5)`, tied `5` with `'abc'`, put `'a'` before a plain object and
+  NaN after `'a'`; an index did not.
+- **GREEN.** The same command after the production change: 387 tests pass.
+  The eight oracle files of `vitest.index-scans.config.ts` pass.
+- **Mutants.** `pnpm gap-report --package packages/db --source
+  src/utils/comparison.ts --config vitest.index-scans.config.ts --seed
+  24910003 --contexts 4`:
+
+  | Run | Production | Function | Mutants | Killed | Gaps |
+  | --- | --- | --- | ---: | ---: | ---: |
+  | `8cad1e1e7316` | before | `ascComparator` | 84 | 82 | 2 |
+  | `acd4a2c1f23d` | after | `ascComparator` | 108 | 108 | 0 |
+  | `8cad1e1e7316` | before | `makeComparator` | 47 | 22 | 25 |
+  | `acd4a2c1f23d` | after | `makeComparator` | 4 | 4 | 0 |
+  | `8cad1e1e7316` | before | `indexObjectKind` | 17 | 7 | 10 |
+  | `acd4a2c1f23d` | after | `indexObjectKind` | 17 | 17 | 0 |
+  | `8cad1e1e7316` | before | `comparison.ts` | 293 | 184 | 109 |
+  | `acd4a2c1f23d` | after | `comparison.ts` | 274 | 219 | 55 |
+
+  The baseline run was taken two commits before `1fd3a377e`, with the same
+  production code. Of 204 keys in both runs, none that was killed survives;
+  89 keys are gone and all 70 new keys are killed. The new laws are the
+  first to reject 72 mutants: `mixed-kind order` 27, `index-only order` 28,
+  `scope agreement` 11, `where non-finite order` 6. The two survivors of the
+  section above (`&&` to `||` in the Date pair test and in the Temporal pair
+  test) have no code left: a Date now leaves through its timestamp, and a
+  Temporal value beside a plain object must order by kind. A first run of
+  the production change (`ee3e73d26d38`) left two `<` against `<=` survivors
+  on name comparisons that ran only for unequal names, one mutant that threw
+  in a driver of another owner, and the invalid-Date branch of
+  `isUnorderable` unreached; the last two oracle and production commits
+  close them. Twenty-seven calibrations, each bound to a constructed history, fail
+  under their named law. The 55 gaps that remain are in functions that this
+  change does not edit.
+- **Code weight.** `pnpm size:compare --base 1fd3a377e --exact-base
+  --packages db --files`: `utils/comparison.js` shrinks by 98
+  minified bytes; the typical app (eager) by 101 raw, 33 gzip and 29 Brotli.
+  The branch against `191f411cd`: the typical app (eager) is 161 gzip bytes
+  smaller. The index-scope wrapper of `makeComparator` is gone, and
+  `ascComparator` no longer calls `isUnorderable`.
+- **Work added to same-kind comparisons.** None for two numbers (the first
+  statement is unchanged) or for a nullish operand. Two strings under a
+  custom or locale collation skip the two `isUnorderable` calls that ran
+  before them. Two Dates take one recursive call that ends in the numeric
+  path. Two bigints, two booleans, two lexical strings and two arrays pay
+  two `instanceof Date` tests and one comparison of type names, in place of
+  two `isUnorderable` calls. Two plain objects and two binary values in a
+  scan pay two `indexObjectKind` calls before the identity order.
+- **Limits.** One value shape for each kind, built from an integer from -3
+  to 3. Functions, arrays whose elements mix kinds, cross-realm values and
+  boxed primitives are not generated. No public query result is observed:
+  the comparator returns are the checkpoint, and the mixed-kind
+  public-order owner stays the receiving witness.
+
+Open, for the maintainer:
+
+- An index orders bigint, boolean and number by type name (`10n` before
+  `2`); a scan, SQLite and PostgreSQL order a bigint and a number by value.
+  No query result shows the index order, because an index whose values mix
+  these types serves no ordered read or range. Joining the index to the
+  numeric class would make scope agreement hold for every pair that a scan
+  orders and would remove the `index ||` test in `ascComparator`.
+- `compareOrderByValues` in `db-sqlite-persistence-core` is a copy of the
+  earlier comparator. Its in-memory fallback still puts primitives before
+  objects and every number before a Date.
+- With mixed-kind order equal in both scopes, `supportsOrderOptimization`
+  could serve an ordered read from an index that mixes Dates, numbers and
+  strings. It refuses every mixed index today.
 
 ## The optimizer-throw fallback (2026-12-09)
 
