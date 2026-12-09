@@ -53,11 +53,7 @@ export function withoutPromotion<T>(): PipedOperator<T, T> {
       new DifferenceStreamWriter<T>(),
     )
     stream.graph.addOperator(
-      new WithoutPromotionOperator<T>(
-        stream.graph.getNextOperatorId(),
-        stream.connectReader(),
-        output.writer,
-      ),
+      new WithoutPromotionOperator<T>(stream.connectReader(), output.writer),
     )
     return output
   }

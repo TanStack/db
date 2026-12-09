@@ -33,7 +33,6 @@ export function concat<T, T2>(
       new DifferenceStreamWriter<T | T2>(),
     )
     const operator = new ConcatOperator<T, T2>(
-      stream.graph.getNextOperatorId(),
       stream.connectReader(),
       other.connectReader(),
       output.writer,

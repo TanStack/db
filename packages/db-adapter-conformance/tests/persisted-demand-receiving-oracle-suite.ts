@@ -15,9 +15,11 @@
  * model replays the delivered rows; provider pages can exceed query demand.
  *
  * Limits: one ordered source, four unique ranks, two-row windows, one default
- * coordinator. No row-count invalidation, live window membership changes,
- * retention expiry, arbitrary filters/cursors, or multi-tab claim. The primary
- * owner retains those laws; receiving extensions remain separately tracked.
+ * coordinator. The Realtime receiver crosses a covered restore with a value
+ * update or an insert that changes the window's membership. A third storage
+ * session judges both the ordered load's settlement and query readiness on
+ * the next launch. Retention expiry, arbitrary
+ * filters/cursors, and multi-tab claims remain outside this receiver.
  * These provider pages do not establish saved-suffix retention after a
  * nonexhausted prefix; that receiving path needs its own bounded witness.
  */
@@ -65,6 +67,22 @@ const states = [
   `restored source rows before deadline`,
   `changed-value late answer supplied after covered reopen`,
 ] as const
+const realtimeStates = [
+  `Realtime UPDATE after covered restore`,
+  `Realtime INSERT after covered restore`,
+  `storage reopened after Realtime delivery`,
+  `window holds other rows`,
+] as const
+const realtimeHistories: Array<DemandReceivingHistory> = (
+  [`UPDATE`, `INSERT`] as const
+).flatMap((event) =>
+  ([1, 2] as const).map((target) => ({
+    first: `covered`,
+    second: `held`,
+    waitMs: 0,
+    realtime: { event, target },
+  })),
+)
 const recordAt = (cut: DemandReceivingCut) => ({
   ...cut.record,
   queries: {
@@ -92,9 +110,12 @@ export function registerPersistedDemandReceiving(
     history: DemandReceivingHistory,
     id: string,
   ) => Promise<DemandReceivingResult>,
-  options: { owns: ReadonlyArray<string>; path: string },
+  options: { owns: ReadonlyArray<string>; path: string; realtime?: boolean },
 ) {
   let sequence = 0
+  const declaredStates = options.realtime
+    ? [...states, ...realtimeStates]
+    : [...states]
   const measured = new Map<DemandReceivingHistory, Set<string>>()
   // Wall-clock diagnostics explain a failed receiving cut. They are not
   // semantic observations: determinism compares the before/after wait facts,
@@ -105,7 +126,7 @@ export function registerPersistedDemandReceiving(
       `${property} measured enumerated reach`,
       JSON.stringify(
         Object.fromEntries(
-          states.map((state) => [
+          declaredStates.map((state) => [
             state,
             [...measured.values()].filter((set) => set.has(state)).length,
           ]),
@@ -117,24 +138,30 @@ export function registerPersistedDemandReceiving(
     id: property,
     owns: options.owns,
     law: {
-      statement: `An exact ordered demand whose online load settled with durable rows may settle from those rows after storage close/reopen and its own wait or upstream failure. Overlapping, unfinished, failed and never-requested demand establishes no such coverage. A late online answer replaces saved values at unchanged keys and ranks.`,
+      statement: `An exact ordered demand whose online load settled with durable rows may settle from those rows after storage close/reopen and its own wait or upstream failure. Overlapping, unfinished, failed and never-requested demand establishes no such coverage. Source changes apply to restored rows and SQLite. A value update retains exact window coverage. A change in window membership ends coverage on the next restore until the demand settles online.`,
       authority: `docs/guides/sqlite-persistence.md#on-demand-collections-offline; packages/db-sqlite-persistence-core/tests/persisted-demand-coverage-model-oracle.ts`,
-      limits: `${options.path}. Six first-run premises, two held-source waits and early source rejection, plus five late answers including changed values and a differently limited saved window. One rank order and finite window; no saved-suffix retention after a nonexhausted prefix, source deletion, retention expiry, changed membership, arbitrary filters/cursors, multi-tab or deployed-service claim.`,
+      limits: `${options.path}. Six first-run premises, two held-source waits and early source rejection, plus five late answers including changed values and a differently limited saved window. The Realtime receiver additionally varies event and position within the restored window before reopening again with the HTTP read held. One rank order and finite window; no saved-suffix retention after a nonexhausted prefix, source deletion, retention expiry, arbitrary filters/cursors, multi-tab or deployed-service claim.`,
     },
-    histories: { enumerated: receivingDemandHistories, states: [...states] },
+    histories: {
+      enumerated: options.realtime
+        ? [...receivingDemandHistories, ...realtimeHistories]
+        : receivingDemandHistories,
+      states: declaredStates,
+    },
     label: (h) =>
-      `${h.first}, ${h.second}, wait ${h.waitMs}${h.lateAnswer ? `, late answer${h.lateAnswer === `changed values` ? ` with changed values` : ``}` : ``}`,
+      `${h.first}, ${h.second}, wait ${h.waitMs}${h.lateAnswer ? `, late answer${h.lateAnswer === `changed values` ? ` with changed values` : ``}` : ``}${h.realtime ? `, Realtime ${h.realtime.event} at ${h.realtime.target}` : ``}`,
     model: () => undefined,
     driver: async (history, observe) => {
       const result = await receive(history, `${property}-${sequence++}`)
       const reached = new Set(result.reached)
       for (const cut of result.cuts)
-        coverageViolations(recordAt(cut), (state) => reached.add(state))
+        if (!cut.alreadyReady)
+          coverageViolations(recordAt(cut), (state) => reached.add(state))
       measured.set(history, reached)
       // Other primary-model states are legal diagnostics; the common receiver
       // declares only the subset its six premises require on every adapter.
       for (const state of reached)
-        if (states.some((declared) => declared === state))
+        if (declaredStates.some((declared) => declared === state))
           observe(`reach`, state)
       diagnostics.set(
         history,
@@ -175,7 +202,19 @@ export function registerPersistedDemandReceiving(
         )
       for (const cut of result.cuts) {
         const record = recordAt(cut)
-        const failures = coverageViolations(record)
+        // A change can invalidate saved coverage for the next launch while
+        // the existing ready query keeps consuming the source's live rows.
+        if (
+          cut.alreadyReady &&
+          record.queries.demand.observed.status !== `ready`
+        )
+          return violation(
+            cut.name,
+            `Live query left ready after Realtime delivery`,
+            `persisted demand coverage`,
+            { expected: `ready`, actual },
+          )
+        const failures = cut.alreadyReady ? [] : coverageViolations(record)
         if (failures.length)
           return violation(
             cut.name,
@@ -195,7 +234,9 @@ export function registerPersistedDemandReceiving(
             `persisted demand publication`,
             { expected: sourceWindow, actual },
           )
-        const expected = expectedObservations(record).demand!
+        const expected = cut.alreadyReady
+          ? { status: `ready` }
+          : expectedObservations(record).demand!
         // Readiness and row selection come from the same primary model. Its
         // value projection additionally rejects a graph that keeps old values
         // under unchanged keys after the online answer has applied.
@@ -235,7 +276,10 @@ export function registerPersistedDemandReceiving(
             { expected: durable, actual },
           )
       }
-      if (result.requests.length !== 2 || result.requests[1]! < 1)
+      if (
+        result.requests.length !== (history.realtime ? 3 : 2) ||
+        result.requests.slice(1).some((count) => count < 1)
+      )
         return violation(
           `receiving premise`,
           `Missing actual offline provider acquisition`,
@@ -247,6 +291,34 @@ export function registerPersistedDemandReceiving(
         : pass
     },
     calibrations: [
+      ...(options.realtime
+        ? [
+            {
+              name: `reopen preserves a Realtime update`,
+              history: {
+                enumerated: `covered, held, wait 0, Realtime UPDATE at 1`,
+              },
+              law: `persisted demand durability`,
+              difference: `Durable rows differ from authored provider facts`,
+              corrupt: (trace: ReadonlyArray<Observation>) =>
+                trace.map((item) => {
+                  if (item.checkpoint !== `result`) return item
+                  const result = item.value as DemandReceivingResult
+                  return {
+                    ...item,
+                    value: {
+                      ...result,
+                      cuts: result.cuts.map((cut) =>
+                        cut.name === `reopened after Realtime delivery`
+                          ? { ...cut, durable: result.beforeStartup }
+                          : cut,
+                      ),
+                    },
+                  }
+                }),
+            },
+          ]
+        : []),
       {
         name: `late online values replace the saved live-query values`,
         history: {

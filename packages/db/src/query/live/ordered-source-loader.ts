@@ -1110,6 +1110,13 @@ export class OrderedSourceLoader {
     continuesOrderedPrefixRepair = false,
     requestedCount?: number,
   ): Promise<void> | undefined {
+    // Valid authored bounds can have an int8-overflowing prefix or grow past
+    // it. An omitted count belongs to full-source work and never recurses.
+    if (requestedCount !== undefined && requestedCount >= 2 ** 63) {
+      this.abandonOrderedPrefixRepair()
+      this.loadFullSource(windowOperationGeneration)
+      return this.pending
+    }
     const isFullSource = kind === `full-source`
     const isOrderedRepair = kind === `ordered-repair`
     const isAuthoritativeRequest =

@@ -201,13 +201,12 @@ export function reconcileChangesForD2<
  * when its resolved string collation is a local custom comparator.
  */
 export function computeSubscriptionOrderByHints(
-  query: { orderBy?: OrderBy; limit?: number; offset?: number },
+  query: Pick<QueryIR, `orderBy` | `limit` | `offset`>,
   alias: string,
   queryCompareOptions: StringCollationConfig,
 ): { orderBy: OrderBy | undefined; limit: number | undefined } {
   const { orderBy, limit, offset } = query
-  const effectiveLimit =
-    limit !== undefined && offset !== undefined ? limit + offset : limit
+  const effectiveLimit = limit == null ? undefined : limit + (offset ?? 0)
 
   const normalizedOrderBy = orderBy
     ? normalizeOrderByPaths(orderBy, alias)

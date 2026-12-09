@@ -2630,16 +2630,6 @@ Development builds show this message, with `${...}` replaced by values:
 Source collection '${collectionId}' failed its first load
 ```
 
-<a id="error-261"></a>
-
-## Error 261: `query/validate-limit.ts`
-
-Development builds show this message, with `${...}` replaced by values:
-
-```text
-limit must be nonnegative
-```
-
 <a id="error-262"></a>
 
 ## Error 262: `live-query-observer.ts`

@@ -1,3 +1,4 @@
+import { normalizeWindowCount } from '@tanstack/db-ivm'
 import {
   CollectionRef,
   ConditionalSelect,
@@ -26,6 +27,7 @@ export type CollectionResolver = (
 type CloneContext = {
   clones: WeakMap<object, object>
   resolveDescriptor?: CollectionResolver
+  normalizeWindows?: true
 }
 
 /**
@@ -47,6 +49,11 @@ export function cloneQueryForPlacement(
   })
 }
 
+/** Canonicalizes authored SQL counts without changing lexical source identities. */
+export function normalizeQueryWindows(query: QueryIR): QueryIR {
+  return cloneQuery(query, { clones: new WeakMap(), normalizeWindows: true })
+}
+
 function cloneQuery(query: QueryIR, context: CloneContext): QueryIR {
   const { clones } = context
   const existing = clones.get(query)
@@ -54,6 +61,10 @@ function cloneQuery(query: QueryIR, context: CloneContext): QueryIR {
 
   const cloned: QueryIR = {
     ...query,
+    ...(context.normalizeWindows && {
+      limit: normalizeWindowCount(query.limit) ?? undefined,
+      offset: query.offset === null ? 0 : normalizeWindowCount(query.offset),
+    }),
   }
   clones.set(query, cloned)
 
@@ -87,6 +98,7 @@ function cloneSourceForPlacement(
   source: CollectionSourceRef | QueryRef,
   context: CloneContext,
 ): CollectionSourceRef | QueryRef {
+  if (context.normalizeWindows && source.type !== `queryRef`) return source
   if (source.type === `collectionRef`) {
     return new CollectionRef(source.collection, source.alias, source.bindingId)
   }

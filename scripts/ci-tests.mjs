@@ -139,6 +139,9 @@ const packageJobs = {
     pkg(direct, `tests/cursor-persisted-demand-oracle.property.test.ts`), // 105
     pkg(direct, `tests/persisted-initial-receipt-oracle.property.test.ts`), // 97
     pkg(powersync, baseline, `random`), // 82
+    // Supabase landed after the solve: 152 seconds on main, in the job with
+    // the most room.
+    pkg(`@tanstack/supabase-db-collection`), // 152
   ],
   'collections-4': [
     pkg(powersync, batchDecode, `other`), // 438

@@ -187,6 +187,11 @@
         "seconds": 195
       },
       {
+        "name": "pkg(supabase)",
+        "seconds": 152,
+        "typecheck": "supabase"
+      },
+      {
         "name": "pkg(e2e)",
         "seconds": 1,
         "typecheck": "e2e"

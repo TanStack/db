@@ -24,7 +24,6 @@ export interface IDifferenceStreamWriter<T> {
 }
 
 export interface ID2 {
-  getNextOperatorId: () => number
   newInput: <T>() => IStreamBuilder<T>
   addOperator: (operator: UnaryOperator<any> | BinaryOperator<any>) => void
   finalize: () => void

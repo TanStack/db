@@ -33,12 +33,11 @@ export class DistinctOperator<
   #nextCollisionKey = 0
 
   constructor(
-    id: number,
     input: DifferenceStreamReader<T>,
     output: DifferenceStreamWriter<KeyValue<number, GetValue<T>>>,
     by: (value: T) => unknown = (value: T) => value,
   ) {
-    super(id, input, output)
+    super(input, output)
     this.#by = by
   }
 

@@ -5,6 +5,7 @@
  */
 import { QueryClient, hashKey } from '@tanstack/query-core'
 import { createCollection } from '@tanstack/db'
+import fc from 'fast-check'
 import { persistedCollectionOptions } from '../../db-sqlite-persistence-core/src'
 import { queryCollectionOptions } from '../src/query'
 import {
@@ -35,6 +36,43 @@ export type QueryStartupHistory = PersistedStartupHistory & {
     | `cached-disabled`
     | `cached-pending`
 }
+// The record states the same legal language as the former chained render
+// grammar. A cached/initial answer is already available before restore, while
+// only a held fetch can cross restore or reach network-first fallback. Optional
+// fields are absent when that action was not authored, matching fixed replays.
+export const queryStartupHistoryArb: fc.Arbitrary<QueryStartupHistory> = fc
+  .record(
+    {
+      previous: fc.integer({ min: 0, max: 7 }),
+      next: fc.oneof(fc.constant(0), fc.integer({ min: 0, max: 7 })),
+      peer: fc.boolean(),
+      origin: fc.constantFrom(
+        `fetch` as const,
+        `initial-disabled` as const,
+        `initial-pending` as const,
+        `cached-disabled` as const,
+        `cached-pending` as const,
+      ),
+      response: fc.constantFrom(
+        `before-restore` as const,
+        `after-restore` as const,
+        `after-deadline` as const,
+      ),
+      mutation: fc.constant(`persisting` as const),
+      previousOwner: fc.constant(`none` as const),
+      initialRender: fc.constant(`network-first` as const),
+    },
+    { requiredKeys: [`previous`, `next`, `peer`, `origin`, `response`] },
+  )
+  .filter(
+    (h) =>
+      (!h.peer || h.previous !== 0) &&
+      (h.previousOwner === undefined || h.previous !== 0) &&
+      (h.origin === `fetch` || h.response === `before-restore`) &&
+      (h.response !== `after-deadline` ||
+        (h.initialRender === `network-first` && h.previous !== 0)),
+  )
+
 const baseQueryStartupHistories: Array<QueryStartupHistory> = [
   {
     origin: `fetch`,
@@ -137,8 +175,41 @@ const owners = (metadata: unknown, id: string) =>
     .map((owner) => (owner === hashKey([id]) ? `source` : owner))
     .sort()
 
-export const queryStartupAdapter: PersistedStartupAdapter<QueryStartupHistory> =
-  {
+interface StartupOptions {
+  id: string
+  client: QueryClient
+  disabled: boolean
+  pending: boolean
+  initialData?: Array<StartupRow>
+  queryFn: () => Promise<Array<StartupRow>>
+}
+
+function queryStartupOptions({
+  id,
+  client,
+  disabled,
+  pending,
+  initialData,
+  queryFn,
+}: StartupOptions) {
+  return queryCollectionOptions<StartupRow>({
+    id,
+    queryKey: [id],
+    queryClient: client,
+    getKey: (row) => row.id,
+    enabled: !disabled,
+    staleTime: pending ? 0 : Infinity,
+    ...(initialData ? { initialData } : {}),
+    queryFn,
+  })
+}
+
+export function createQueryStartupAdapter(
+  makeOptions: (
+    options: StartupOptions,
+  ) => ReturnType<typeof queryStartupOptions>,
+): PersistedStartupAdapter<QueryStartupHistory> {
+  return {
     scope: `scoped`,
     seedMetadata: (h, id, row) => ({
       queryCollection: {
@@ -177,16 +248,14 @@ export const queryStartupAdapter: PersistedStartupAdapter<QueryStartupHistory> =
         if (event.type === `updated` && event.action.type === `success`)
           fetch.completed = true
       })
-      const options = queryCollectionOptions<StartupRow>({
+      const options = makeOptions({
         id,
-        queryKey: [id],
-        queryClient: client,
-        getKey: (row) => row.id,
-        enabled: !disabled,
-        staleTime: pending ? 0 : Infinity,
-        ...(h.origin.startsWith(`initial`)
-          ? { initialData: startupRows(h.next, 2) }
-          : {}),
+        client,
+        disabled,
+        pending,
+        initialData: h.origin.startsWith(`initial`)
+          ? startupRows(h.next, 2)
+          : undefined,
         queryFn: async () => {
           fetch.calls++
           if (pending || h.response !== `before-restore`) await response
@@ -252,3 +321,7 @@ export const queryStartupAdapter: PersistedStartupAdapter<QueryStartupHistory> =
       }
     },
   }
+}
+
+export const queryStartupAdapter =
+  createQueryStartupAdapter(queryStartupOptions)

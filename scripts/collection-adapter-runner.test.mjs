@@ -53,9 +53,9 @@ test(`signals and setup failures remain failures without skipping later groups`,
 })
 
 test(`lists separate Node and actual browser command manifests without running them`, () => {
-  for (const [args, count] of [
-    [[], 10],
-    [[`--browser`], 5],
+  for (const [args, count, supabaseScript] of [
+    [[], 11, `test:oracles`],
+    [[`--browser`], 6, `test:oracles:browser`],
   ]) {
     const result = spawnSync(
       process.execPath,
@@ -69,7 +69,14 @@ test(`lists separate Node and actual browser command manifests without running t
       { encoding: `utf8` },
     )
     assert.equal(result.status, 0, result.stderr)
-    assert.equal(JSON.parse(result.stdout).length, count)
+    const manifest = JSON.parse(result.stdout)
+    assert.equal(manifest.length, count)
+    assert.deepEqual(
+      manifest.find(
+        ({ name }) => name === `supabase-db-collection:${supabaseScript}`,
+      )?.args,
+      [`--filter`, `@tanstack/supabase-db-collection`, `run`, supabaseScript],
+    )
   }
 })
 

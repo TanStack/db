@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/db",
-  "version": "1.0.0-rc.1.6",
+  "version": "1.0.0-rc.1.7",
   "description": "A reactive client store for building super fast apps on sync",
   "author": "Kyle Mathews",
   "license": "MIT",
@@ -71,7 +71,7 @@
   "devDependencies": {
     "@playwright/test": "^1.65.0",
     "@tanstack/config": "^0.22.2",
-    "@tanstack/oracles": "https://pkg.pr.new/TanStack/oracles/@tanstack/oracles@b3dbde0",
+    "@tanstack/oracles": "0.0.4",
     "@vitest/coverage-istanbul": "^5.1.0",
     "arktype": "^2.2.9",
     "fake-indexeddb": "^6.2.8",

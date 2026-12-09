@@ -31,8 +31,9 @@ import type { Arbitrary } from 'fast-check'
  * row with the same key.
  */
 
-// Only a comparison mismatch has semantic metadata. Invalid input, graph,
-// scheduling, model and fixture failures retain their original error kind.
+// Only a comparison mismatch has semantic metadata. Invalid input, graph
+// construction, scheduling, model and fixture failures keep their original
+// kind. A native recorder also compares completion of each valid graph drain.
 export class OracleComparisonMismatch extends Error {
   constructor(
     message: string,
@@ -94,7 +95,8 @@ export function weightedStateArbitrary<T>(
 
 // An optional native recorder exposes the same normalized observations and
 // independent recomputation that the existing assertion compares. It does not
-// change the judgment or capture graph, scheduler, model, or setup errors.
+// change the row judgment or capture scheduler, model, or setup errors.
+// A valid graph drain's unexpected exception is a completion-law observation.
 export type IncrementalizationComparisonRecorder = (
   checkpoint: string,
   value: {
@@ -263,6 +265,36 @@ function assertEqual<T>(
   }
 }
 
+// Inputs and independent expected results have already been validated before
+// this call. Only production execution is inside the catch; model/setup
+// exceptions retain their kind. Callers without a native recorder also retain
+// the original exception, as the ordinary checker calibrations require.
+function runGraphAt(
+  graph: D2,
+  law: string,
+  checkpoint: number,
+  observe?: IncrementalizationComparisonRecorder,
+): void {
+  try {
+    graph.run()
+  } catch (error) {
+    if (!observe || error instanceof OracleComparisonMismatch) throw error
+    const actual: Array<[string, number]> = [[String(error), 1]]
+    const expected: Array<[string, number]> = []
+    const completion = `${law}: valid graph completion`
+    observe(String(checkpoint), { law: completion, actual, expected })
+    const mismatch = new OracleComparisonMismatch(
+      `${completion} failed at ${checkpoint}: ${String(error)}`,
+      completion,
+      String(checkpoint),
+      actual,
+      expected,
+    )
+    mismatch.cause = error
+    throw mismatch
+  }
+}
+
 function validUnitPartitions<T>(
   state: State<T>,
   batch: Weighted<T>,
@@ -381,7 +413,7 @@ function runUnary<Input, Output>(
 
     for (const delivery of deliveries) {
       input.sendData(new MultiSet(delivery))
-      graph.run()
+      runGraphAt(graph, law.name, checkpoint, law.observeComparison)
       deliveriesCount++
     }
 
@@ -483,18 +515,18 @@ function runBinary<Left, Right, Output>(
     if (partition) {
       for (const delivery of leftDeliveries) {
         left.sendData(new MultiSet(delivery))
-        graph.run()
+        runGraphAt(graph, law.name, checkpoint, law.observeComparison)
         deliveriesCount++
       }
       for (const delivery of rightDeliveries) {
         right.sendData(new MultiSet(delivery))
-        graph.run()
+        runGraphAt(graph, law.name, checkpoint, law.observeComparison)
         deliveriesCount++
       }
     } else {
       left.sendData(new MultiSet(batch.left))
       right.sendData(new MultiSet(batch.right))
-      graph.run()
+      runGraphAt(graph, law.name, checkpoint, law.observeComparison)
       deliveriesCount++
     }
 
