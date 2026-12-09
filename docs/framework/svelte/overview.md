@@ -68,6 +68,19 @@ The `useLiveQuery` utility creates a live query that automatically updates your 
 
 **Note:** With Svelte 5, `useLiveQuery` returns reactive values through getters. Access `query.data` and `query.isLoading` directly (no `$` prefix needed).
 
+### Editing query results
+
+Treat rows read from `query.data` and `query.state` as read-only. The hook can
+borrow Collection row objects. Assigning to a nested field can change that
+borrowed data without a transaction or a change notification. Query result
+arrays are updated when DB publishes a new result; nested writes are not a
+supported way to update them.
+
+Use the source Collection's `update(key, draft => ...)` API to edit data.
+For forms, keep editable values in component `$state` and save them through
+`collection.update`. Do not bind inputs directly to fields of query result rows.
+See [Update](../../guides/mutations.md#update) for the draft API.
+
 ### useLiveInfiniteQuery
 
 For ordered, paginated data with live updates, use `useLiveInfiniteQuery`:

@@ -131,7 +131,12 @@ const ownerGroups: ReadonlyArray<
   [
     `browser-db-sqlite-persistence/e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
     `adapter.powersync.batch-decode`,
-    `chromium mutations.chromium`,
+    `chromium`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
+    `adapter.powersync.batch-decode`,
+    `mutations.chromium`,
   ],
   [
     `electric-db-collection/tests/cross-adapter-receipt-oracle.property.test.ts`,
@@ -146,7 +151,12 @@ const ownerGroups: ReadonlyArray<
   [
     `powersync-db-collection/tests/batch-decode-conformance-oracle.property.test.ts`,
     `adapter.powersync`,
-    `batch-decode batch-decode.mutations`,
+    `batch-decode`,
+  ],
+  [
+    `powersync-db-collection/tests/batch-decode-mutation-refusal-oracle.property.test.ts`,
+    `adapter.powersync`,
+    `batch-decode.mutations`,
   ],
   [
     `db-adapter-conformance/tests/neon-sdk-oracle.property.test.ts`,
@@ -723,6 +733,16 @@ const ownerGroups: ReadonlyArray<
     `solid-db/tests/row-materialization-oracle.test.tsx`,
     `solid`,
     `row-materialization native-parent-materialization descriptor-visibility live-getters shared-graph-calibration shared-graphs callable-fields reserved-fields array-methods`,
+  ],
+  [
+    `svelte-db/tests/result-consumer-history-oracle.svelte.test.ts`,
+    `svelte.result-consumer-history.list`,
+    `callback getter config collection client`,
+  ],
+  [
+    `svelte-db/tests/result-consumer-history-oracle.svelte.test.ts`,
+    `svelte.result-consumer-history.single`,
+    `callback getter config collection client`,
   ],
   [
     `svelte-db/tests/cache-options-oracle.svelte.test.ts`,
@@ -2977,6 +2997,7 @@ function directReplayTestName(property: string): string | undefined {
     }
   }
   if (
+    property.startsWith(`svelte.result-consumer-history.`) ||
     nativeReactProperties.has(property) ||
     property.startsWith(`react.ssr-effects-`)
   )
@@ -3058,6 +3079,7 @@ const ownerReplayConfigs = new Map([
     `reload-class-oracle.browser.test.ts`,
     `resume-row-projection-oracle.browser.test.ts`,
     `native-powersync-batch-decode-oracle.browser.test.ts`,
+    `native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
     `trailbase-mutation-events-oracle.browser.test.ts`,
     `native-powersync-initial-receipt-oracle.browser.test.ts`,
     `query-cross-adapter-oracle.browser.test.ts`,

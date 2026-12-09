@@ -117,6 +117,8 @@ jobs:
             collections-3,
             collections-4,
             collections-5,
+            collections-6,
+            collections-7,
             lint-rules,
             lint-scope,
           ]
@@ -156,6 +158,10 @@ jobs:
     if: always()
     needs: [lint, test-db, test-packages]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # The duration report reads this run's jobs.
+      actions: read
     steps:
       - name: Require lint and every test group to succeed
         env:
@@ -167,6 +173,10 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: Report job durations against the budget
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/ci-job-durations.mjs --budget-minutes 10
       - name: Setup Tools
         uses: tanstack/config/.github/setup@e4b48f16568324f76f467aa4c2aac2f05db632c3
       - name: Download DB reports

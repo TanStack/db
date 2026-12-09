@@ -1,6 +1,6 @@
 # PR CI
 
-The PR workflow runs fourteen test jobs independently. Each job builds its
+The PR workflow runs seventeen test jobs independently. Each job builds its
 selected packages and their workspace dependencies before running tests.
 Builds retain pnpm's dependency order; package tests run without that
 ordering. The DB jobs run one Vitest process with two workers. A package job
@@ -17,7 +17,7 @@ line prefixed by its entry.
 | `sqlite-core` | SQLite persistence core |
 | `sqlite-adapters` | Browser, Node, Electron, Cloudflare, React Native, Expo, Capacitor, and Tauri persistence |
 | `frameworks` | React, React Router, Preact, Solid, Vue, Svelte, and Angular |
-| `collections-1` to `collections-5` | Electric, Query, PowerSync, PowerSync Direct, RxDB, TrailBase, Convex, the adapter conformance package, and the shared E2E suite container |
+| `collections-1` to `collections-7` | Electric, Query, PowerSync, PowerSync Direct, RxDB, TrailBase, Convex, the adapter conformance package, and the shared E2E suite container |
 | `lint-rules` | The oracles of the repository scripts (`scripts/*.property.test.js`) except lint scope: run budgets and the release and publish scripts. The release workflow does not run this group. |
 | `lint-scope` | The lint hooks' scope oracle, whole: its file-wide reach ledger counts the histories of one process. The release workflow does not run this group. |
 
@@ -36,6 +36,28 @@ gives its time, and the job's last lines list every entry with its time.
 Split an oracle file into its parts when one file outlasts a job's budget, and
 list the longest entries first.
 
+Do not pack by hand. `scripts/ci-partition.json` holds each group's measured
+entry seconds, and `scripts/ci-partition.py` asks OR-Tools CP-SAT for the
+assignment with the lowest balanced load for each job count, then simulates
+the runner's list schedule and flags jobs over budget:
+
+```sh
+uv run --quiet --with ortools --python 3.12 scripts/ci-partition.py
+uv run --quiet --with ortools --python 3.12 scripts/ci-partition.py --group collections --jobs 7
+```
+
+Update the seconds from the latest run before solving, copy the chosen
+assignment into `scripts/ci-tests.mjs` with the seconds as trailing comments,
+and record the run and the before-and-after job times in the CI duration log,
+TanStack/db#2509. A file whose one part still outlasts a job is split by
+property into two wrapper files that register from the same suite, as the
+PowerSync batch-decode oracle is.
+
+Each workflow's final job runs `scripts/ci-job-durations.mjs`, which prints
+every job's run and queue time against the budget and raises a workflow
+warning for each job over it, so the pull request that pushes a job over
+budget sees it in its own run.
+
 Run a group locally after installing the locked dependencies:
 
 ```sh
@@ -51,12 +73,19 @@ cancellation, or a skipped matrix cannot produce a successful aggregate check.
 Other packages retain their existing coverage and typecheck configurations.
 Oracle campaigns and their run budgets are unchanged.
 
-The E2E workflow has three groups: browser/SSR/Query (including the optional
-Electric suites), Node/Electron persistence, and Cloudflare/mobile persistence.
-Each builds its dependencies once. Individual suites retain their serial
-execution where a shared database requires it. The final `Run E2E Tests` check
-requires all groups to succeed. Superseded runs are cancelled per PR. Existing
-Electric and mobile-runtime enablement conditions still apply.
+The E2E workflow has three suite groups and six receiver groups. The suite
+groups are browser/SSR/Query (including the optional Electric suites),
+Node/Electron persistence with the OPFS fairness suite, and Cloudflare/mobile
+persistence. Each builds its dependencies once. Individual suites retain their
+serial execution where a shared database requires it. The receiver groups,
+`adapter-browser-1` to `adapter-browser-6`, run the adapter oracle Chromium
+receivers of `packages/browser-db-sqlite-persistence` as `receiver` entries of
+`scripts/ci-tests.mjs`, one at a time, with the same remainder rule as the
+package jobs: a new receiver runs in `adapter-browser-3` without an edit. Each
+receiver group should finish in about 30 minutes, and none over 35. The final
+`Run E2E Tests` check requires all groups to succeed. Superseded runs are
+cancelled per PR. Existing Electric and mobile-runtime enablement conditions
+still apply.
 
 Preview publication and compressed-size comparison run independently. The size
 job compares DB and React DB in one pass, building the required dependencies
