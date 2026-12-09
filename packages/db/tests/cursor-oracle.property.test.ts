@@ -7,6 +7,7 @@ import { BTreeIndex } from '../src/indexes/btree-index.js'
 import { Func, PropRef, Value } from '../src/query/ir.js'
 import { createTransaction } from '../src/transactions.js'
 import { buildCursor } from '../src/utils/cursor.js'
+import { findIndexForField } from '../src/utils/index-optimization.js'
 import { differs, oracleProperty, pass, violation } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
@@ -18,6 +19,8 @@ import { withHistoryCleanup } from './optimistic-history-oracle.js'
 import { orderBy } from './cursor-order-terms.js'
 import { evaluateReferenceExpression } from './reference-expression-oracle.js'
 import type { Collection } from '../src/collection/index.js'
+import type { CompareOptions } from '../src/query/builder/types.js'
+import type { OrderBy } from '../src/query/ir.js'
 import type {
   CollectionConfig,
   CurrentStateAsChangesOptions,
@@ -1754,6 +1757,9 @@ oracleProperty({
  * // → undefined when none does
  * collection.currentStateAsChanges({ where, optimizedOnly: true })
  * // → undefined when no index holds a `where` field
+ * subscription.requestLimitedSnapshot({ orderBy: [rank], limit: k })
+ * // → delivers the rows of the indexed snapshot, nullish ranks at the null
+ * //   end that the order names
  * ```
  *
  * A snapshot ordered by one field can read an index on that field instead of
@@ -1774,6 +1780,11 @@ oracleProperty({
  * - **`optimizedOnly`.** The caller forbids the scan. The snapshot is
  *   `undefined` unless an index answers it, and the caller then decides how
  *   to scan (`CollectionSubscription.requestSnapshot`, `onUnoptimized`).
+ * - **The first page.** A subscription given that index reads its first
+ *   ordered page without a cursor (`requestLimitedSnapshot`), as the
+ *   live-query loader does. Under `nulls: 'last'` the nullish rows trail the
+ *   index, so a page that starts from the nullish group, as a later page
+ *   starts from its cursor's group, holds those rows and nothing after them.
  *
  * For every history, the indexed snapshot holds distinct rows that pass
  * `where`, and its sequence of order values is the sequence of the model's
@@ -1790,6 +1801,10 @@ oracleProperty({
  * `optimizedOnly` ordered snapshot first, so under eager indexing that read
  * must create its index. It then reads the bounded and the unbounded
  * snapshot, and the `optimizedOnly` snapshot with `where` and no order.
+ * Where an index on the rank field answers the order, it takes the reader
+ * that `findIndexForField` gives, sets it on a new subscription with the
+ * plan's `where`, and records the keys that the subscription delivers for
+ * its first page.
  *
  * Limits: a BTreeIndex on the `rank` field only, created after preload and
  * before the optimistic changes; no index on a `where` field; a second order
@@ -1797,6 +1812,9 @@ oracleProperty({
  * `cursor.filtered-bounded-scan`. The order of rows that tie under an index
  * is not judged. An order read that throws is not in the grammar. The
  * `optimizedOnly` snapshot without `where` and without an order is not read.
+ * The subscription reads one first page; later pages from a cursor, and the
+ * provider request that the page starts, belong to the cursor, paging and
+ * mixed-kind owners.
  */
 type IndexMode = `none` | `eager` | `manual`
 type IndexedScanCase = ScanCase & {
@@ -1815,6 +1833,7 @@ const indexedStates = {
   hiddenLeader: `an optimistic delete hides the leader of the index`,
   noWhereIndex: `no index holds a where field`,
   noOrderIndex: `no index answers the order`,
+  nullsLastPage: `a first subscription page from an index with nulls last holds nullish and ranked rows`,
 } as const
 
 const compareIndexed = (
@@ -1908,6 +1927,12 @@ function expectedIndexedScan(
       )
     )
       reached.push(indexedStates.hiddenLeader)
+    if (
+      term.nulls === `last` &&
+      passing.some(({ rank }) => rank == null) &&
+      passing.some(({ rank }) => rank != null)
+    )
+      reached.push(indexedStates.nullsLastPage)
   } else {
     reached.push(indexedStates.noOrderIndex)
     if (fieldOrder && unorderedByKey)
@@ -1933,12 +1958,53 @@ type IndexedObservation = {
   unbounded: Snapshot
   // Not read without `where`.
   optimizedWhere: Snapshot | null
+  // A subscription's first ordered page; not read without an index on the
+  // one order field.
+  page: Snapshot | null
 }
 
 // One collation for the index and for every read: an index answers an order
 // only under the same collation function.
 const indexCollation = (left: string, right: string) =>
   left < right ? -1 : left > right ? 1 : 0
+
+/**
+ * A subscription's first ordered page, as the live-query loader reads it:
+ * the reader that `findIndexForField` gives for the rank field, natively or
+ * through `ReverseIndex`, set with `setOrderByIndex`, then one
+ * `requestLimitedSnapshot` without a cursor. The page is the keys that the
+ * subscription delivers. Only an order of the one rank field has such a
+ * reader, so any other order, or a Collection without an index, reads none.
+ */
+function firstPage(
+  collection: Collection<StoredScanRow, number>,
+  history: ReadonlyHistory<IndexedScanCase>,
+  where: Func | undefined,
+  orderBy: OrderBy,
+  rankOptions: CompareOptions,
+): Snapshot | null {
+  const reader =
+    history.then === `none` && !history.computed
+      ? findIndexForField(collection, [`rank`], rankOptions)
+      : undefined
+  if (!reader) return null
+  const delivered: Array<number> = []
+  const subscription = collection.subscribeChanges(
+    (changes) => {
+      for (const change of changes) delivered.push(change.key)
+    },
+    { includeInitialState: false, whereExpression: where },
+  )
+  try {
+    subscription.setOrderByIndex(reader)
+    subscription.requestLimitedSnapshot({ orderBy, limit: history.limit })
+    return delivered
+  } catch (error) {
+    return `threw ${String(error)}`
+  } finally {
+    subscription.unsubscribe()
+  }
+}
 
 /**
  * The production path is the public Collection of `driveScan`, with the
@@ -1999,6 +2065,7 @@ async function driveIndexedScan(
         bounded: snapshot({ orderBy, limit: history.limit }),
         unbounded: snapshot({ orderBy }),
         optimizedWhere: where ? snapshot({ optimizedOnly: true }) : null,
+        page: firstPage(collection, history, where, orderBy, rankOptions),
       } satisfies IndexedObservation)
       for (const state of expectedIndexedScan(history, iteration).reached)
         observe(`reach`, state)
@@ -2028,10 +2095,10 @@ function checkIndexedScan(
   // rows with the same sequence of order values.
   const judge = (
     law: string,
-    snapshot: Snapshot,
+    snapshot: Snapshot | null,
     rows: ReadonlyArray<ScanRow>,
   ) => {
-    if (expected.route === `scan` || typeof snapshot === `string`)
+    if (expected.route === `scan` || !Array.isArray(snapshot))
       return differs(
         entry.checkpoint,
         law,
@@ -2080,6 +2147,15 @@ function checkIndexedScan(
       history.filter === `none` ? null : noSnapshot,
       `no index holds a where field, so optimizedOnly owes no snapshot`,
     ) ??
+    (expected.route === `index`
+      ? judge(`index order`, actual.page, expected.prefix)
+      : differs(
+          entry.checkpoint,
+          `index order`,
+          actual.page,
+          null,
+          `no index answers this order, so no subscription page is read`,
+        )) ??
     pass
   return result.kind === `violation`
     ? result
@@ -2250,6 +2326,23 @@ const indexedConstructions: ReadonlyArray<ConstructedHistory<IndexedScanCase>> =
       },
     },
     {
+      // Ranked rows lead and the nullish rows trail, so the first page owes
+      // ranked rows before any nullish one.
+      name: `a first subscription page from an index with nulls last`,
+      enters: [indexedStates.nullsLastPage],
+      build: (history): IndexedScanCase => ({
+        ...history,
+        index: someIndex(history),
+        term: { ...history.term, nulls: `last` },
+        then: `none`,
+        computed: false,
+        changes: [],
+        rows: [null, 5, undefined, 3, 9].map((rank, key) =>
+          passingRow(key, rank),
+        ),
+      }),
+    },
+    {
       name: `a computed order over a Collection with an index`,
       enters: [indexedStates.noOrderIndex],
       build: (history): IndexedScanCase => ({
@@ -2280,13 +2373,17 @@ const corruptIndexed =
 oracleProperty({
   id: `cursor.indexed-snapshot`,
   law: {
-    statement: `A snapshot that an index on its one order field answers returns distinct visible rows that pass WHERE with the order values of the ordered prefix; any other order returns the scan's stable ordered prefix; and an optimizedOnly snapshot is that same answer when an index answers it and undefined when none does.`,
-    authority: `The orderBy and limit contract of docs/guides/live-queries.md, as the mixed index order owner states it (an index is a route and cannot choose another public prefix, with tie order unspecified); the reverse index owner's reader order; the laws of cursor.filtered-bounded-scan for the scan; and for optimizedOnly, CollectionSubscription.requestSnapshot ("It can only fail if there is no index to fulfill the request and the optimizedOnly option is set to true"), its onUnoptimized option, and the WHERE publication owner's optimizedOnly snapshot.`,
-    limits: `A BTreeIndex on the rank field, manual and ascending or created by eager indexing, no index on a WHERE field, a second order term on the numeric extra field only, and the grammar of cursor.filtered-bounded-scan otherwise. The order of rows that tie under an index is not judged, an order read that throws is not generated, and the optimizedOnly snapshot without WHERE and order is not read.`,
+    statement: `A snapshot that an index on its one order field answers, read from the Collection or as a subscription's first ordered page, returns distinct visible rows that pass WHERE with the order values of the ordered prefix; any other order returns the scan's stable ordered prefix; and an optimizedOnly snapshot is that same answer when an index answers it and undefined when none does.`,
+    authority: `The orderBy and limit contract of docs/guides/live-queries.md, as the mixed index order owner states it (an index is a route and cannot choose another public prefix, with tie order unspecified); the reverse index owner's reader order; CollectionSubscription.requestLimitedSnapshot ("It uses that range index to load the items in the order of the index"; only a cursor page may load more than the limit); the laws of cursor.filtered-bounded-scan for the scan; and for optimizedOnly, CollectionSubscription.requestSnapshot ("It can only fail if there is no index to fulfill the request and the optimizedOnly option is set to true"), its onUnoptimized option, and the WHERE publication owner's optimizedOnly snapshot.`,
+    limits: `A BTreeIndex on the rank field, manual and ascending or created by eager indexing, no index on a WHERE field, a second order term on the numeric extra field only, and the grammar of cursor.filtered-bounded-scan otherwise. The order of rows that tie under an index is not judged, an order read that throws is not generated, and the optimizedOnly snapshot without WHERE and order is not read. The subscription reads one first page without a cursor; its later pages and its provider request are not judged.`,
   },
   // What this oracle owns: the snapshot function with its ordered-key
-  // selection, on the index route and on the scan beside an index.
-  owns: [`src/collection/change-events.ts#currentStateAsChanges`],
+  // selection, on the index route and on the scan beside an index, and a
+  // subscription's first ordered page from that index.
+  owns: [
+    `src/collection/change-events.ts#currentStateAsChanges`,
+    `src/collection/subscription.ts#CollectionSubscription.requestLimitedSnapshot`,
+  ],
   histories: {
     arbitrary: indexedScanCase,
     runs: 100,
@@ -2335,6 +2432,15 @@ oracleProperty({
         constructed: `the first read of an eager Collection orders by the field`,
       },
       corrupt: corruptIndexed(() => ({ optimizedFirst: noSnapshot })),
+    },
+    {
+      // The page that starts from the nullish group: the nullish rows alone.
+      name: `a first page returns the nullish rows of a nulls-last index`,
+      law: `index order`,
+      history: {
+        constructed: `a first subscription page from an index with nulls last`,
+      },
+      corrupt: corruptIndexed(() => ({ page: [0, 2] })),
     },
     {
       name: `scans a computed order that optimizedOnly forbids`,

@@ -10920,6 +10920,19 @@ none does; the authority is `CollectionSubscription.requestSnapshot` and its
 `onUnoptimized` option. The index is manual and ascending, or the first read
 of an eager Collection creates it.
 
+The same property also reads a subscription's first ordered page without a
+cursor: the reader that `findIndexForField` gives for the order field is set
+on a subscription with the plan's WHERE, and one
+`CollectionSubscription.requestLimitedSnapshot` delivers the page. It owes
+the indexed snapshot's answer. The property owns `requestLimitedSnapshot`
+for that page. A declared state reaches a first page from an index with
+`nulls: 'last'` over nullish and ranked rows, where a page that starts from
+the nullish group, as a cursor page starts from its boundary's group, holds
+only the nullish rows; the same start under `nulls: 'first'` holds the whole
+nullish group past the limit. Later pages, their cursor, and the provider
+request that a page starts stay with the cursor, paging and mixed-kind
+owners.
+
 The order of rows that tie under an index is not judged. A scan returns them
 in the Collection's iteration order and an index in key order, and no
 authority chooses; the review record states the finding.
