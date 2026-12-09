@@ -1174,7 +1174,7 @@ export class CollectionImpl<
     options: CurrentStateAsChangesOptions = {},
   ): Array<ChangeMessage<WithVirtualProps<TOutput, TKey>, TKey>> | void {
     return currentStateAsChanges(this, options, (prefilter, visit) =>
-      this._state.entriesPassing(prefilter, visit),
+      this._state.visitEntriesPassing(prefilter, visit),
     )
   }
 

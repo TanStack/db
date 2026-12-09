@@ -14,12 +14,12 @@ import type {
  * # Which rows does a stored-row scan visit, and which does it copy?
  *
  * This oracle owns the stored-row scan of a Collection's state, checked on
- * the calls that `collection._state.entriesPassing(prefilter, visit)` makes
+ * the calls that `collection._state.visitEntriesPassing(prefilter, visit)` makes
  * before it returns. It owns
- * `src/collection/state.ts#CollectionStateManager.entriesPassing`.
+ * `src/collection/state.ts#CollectionStateManager.visitEntriesPassing`.
  *
  * ```ts
- * collection._state.entriesPassing(prefilter, visit)
+ * collection._state.visitEntriesPassing(prefilter, visit)
  * // → visit(key, row) once for each visible row that passes `prefilter`,
  * //   in the order of collection.keys(), with the row's fields and `$key`
  * // → enrichWithVirtualProps runs for the visited rows and for no other row
@@ -42,7 +42,7 @@ import type {
  * visits exactly the visible rows that pass, each one time, in the
  * Collection's iteration order, with its own fields and its key as `$key`
  * (law `visits`). The scan copies the rows that it visits and no other row
- * (law `copies`). The first is the doc comment of `entriesPassing` and of
+ * (law `copies`). The first is the doc comment of `visitEntriesPassing` and of
  * `StoredRowScan`. The second is its sentence "Rows that fail are never
  * enriched", which is the stored-row part of the issue #2491 slice 3 work
  * target, "bounded work with index modes none and manual".
@@ -268,7 +268,7 @@ async function driveStoredScan(
       const visits: Exclude<StoredScanObservation[`visited`], string> = []
       let visited: StoredScanObservation[`visited`] = visits
       try {
-        state.entriesPassing(
+        state.visitEntriesPassing(
           (row) => accepted(history.accepts, (row as StoredRow).tag),
           (key, value) =>
             visits.push({
@@ -518,12 +518,12 @@ oracleProperty({
   id: `stored-row-scan.passing-rows`,
   law: {
     statement: `A stored-row scan visits exactly the visible rows that pass its prefilter, each one time, in the Collection's iteration order, with the row's fields and its key as $key, and it copies the rows that it visits and no other row.`,
-    authority: `The doc comment of CollectionStateManager.entriesPassing ("Visits the visible entries whose stored row passes prefilter, enriched with virtual properties. Rows that fail are never enriched.") and of StoredRowScan; the iteration-order tie rule of cursor.filtered-bounded-scan; and the issue #2491 slice 3 work target (bounded work with index modes none and manual).`,
+    authority: `The doc comment of CollectionStateManager.visitEntriesPassing ("Visits the visible entries whose stored row passes prefilter, enriched with virtual properties. Rows that fail are never enriched.") and of StoredRowScan; the iteration-order tie rule of cursor.filtered-bounded-scan; and the issue #2491 slice 3 work target (bounded work with index modes none and manual).`,
     limits: `A prefilter over one tag field with three values, at most 24 synced rows and three optimistic changes in one open transaction, no index. Copies are counted at enrichWithVirtualProps alone, and the number of prefilter calls is not judged. The public snapshot path belongs to cursor.filtered-bounded-scan.`,
   },
   // What this oracle owns: the stored-row scan alone. The snapshot function
   // that calls it has its own owners.
-  owns: [`src/collection/state.ts#CollectionStateManager.entriesPassing`],
+  owns: [`src/collection/state.ts#CollectionStateManager.visitEntriesPassing`],
   histories: {
     arbitrary: storedScanCase,
     runs: 100,

@@ -183,13 +183,13 @@ export function createIndexUsageTracker(collection: any): {
   }
   // The unindexed snapshot scan reads stored rows through the state.
   const state = collection._state
-  const originalEntriesPassing = state.entriesPassing
-  state.entriesPassing = function (
+  const originalVisitEntriesPassing = state.visitEntriesPassing
+  state.visitEntriesPassing = function (
     prefilter: (row: object) => boolean,
     visit: (key: unknown, value: unknown) => void,
   ) {
     recordFullScan()
-    originalEntriesPassing.call(this, prefilter, visit)
+    originalVisitEntriesPassing.call(this, prefilter, visit)
   }
 
   const restore = () => {
@@ -200,7 +200,7 @@ export function createIndexUsageTracker(collection: any): {
       if (rangeQuery) index.rangeQuery = rangeQuery
     }
     collection.entries = originalEntries
-    state.entriesPassing = originalEntriesPassing
+    state.visitEntriesPassing = originalVisitEntriesPassing
   }
 
   return { stats, restore }

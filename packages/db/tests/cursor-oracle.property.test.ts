@@ -1510,7 +1510,7 @@ oracleProperty({
   // that its unindexed paths read.
   owns: [
     `src/collection/change-events.ts#currentStateAsChanges`,
-    `src/collection/state.ts#CollectionStateManager.entriesPassing`,
+    `src/collection/state.ts#CollectionStateManager.visitEntriesPassing`,
   ],
   histories: {
     arbitrary: scanCase,
