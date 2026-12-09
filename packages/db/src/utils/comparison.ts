@@ -30,12 +30,10 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
   if (typeof a === `number` && typeof b === `number`)
     return a < b ? -1 : a > b ? 1 : +(a !== a) - +(b !== b)
 
-  const { nulls } = opts
-
-  // Handle null/undefined
-  if (a == null && b == null) return 0
-  if (a == null) return nulls === `first` ? -1 : 1
-  if (b == null) return nulls === `first` ? 1 : -1
+  // Handle null/undefined: two of them tie, and one of them takes the end
+  // that `nulls` names.
+  if (a == null || b == null)
+    return a == b ? 0 : (a == null) === (opts.nulls === `first`) ? -1 : 1
 
   // Handle NaN / invalid Dates. Following PostgreSQL float semantics, they are
   // all equal and sort greater than every other non-null value. This keeps the
