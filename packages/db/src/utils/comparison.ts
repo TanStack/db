@@ -77,17 +77,14 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
   }
 
   // Primitives precede objects, which precede symbols. Same-kind references
-  // share the runtime identity sequence; only an identical symbol skips it.
+  // order by the runtime identity sequence, where a reference equals itself.
   const aReferenceKind =
     typeof a === `symbol` ? 2 : typeof a === `object` ? 1 : 0
   const bReferenceKind =
     typeof b === `symbol` ? 2 : typeof b === `object` ? 1 : 0
-  if (aReferenceKind || bReferenceKind) {
-    if (aReferenceKind !== bReferenceKind)
-      return aReferenceKind > bReferenceKind ? 1 : -1
-    if (aReferenceKind === 2 && a === b) return 0
+  if (aReferenceKind !== bReferenceKind) return aReferenceKind - bReferenceKind
+  if (aReferenceKind)
     return getRuntimeReferenceIdentity(a)[2] - getRuntimeReferenceIdentity(b)[2]
-  }
 
   // For primitive values, use direct comparison
   if (a < b) return -1
