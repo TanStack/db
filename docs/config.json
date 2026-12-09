@@ -223,6 +223,14 @@
           "to": "reference/powersync-db-collection/functions/powerSyncCollectionOptions"
         },
         {
+          "label": "PowerSync In-Memory Collection",
+          "to": "reference/powersync-direct-db-collection/index"
+        },
+        {
+          "label": "powerSyncCollectionOptions",
+          "to": "reference/powersync-direct-db-collection/functions/powerSyncCollectionOptions"
+        },
+        {
           "label": "createIndexedDB",
           "to": "reference/functions/createIndexedDB"
         },

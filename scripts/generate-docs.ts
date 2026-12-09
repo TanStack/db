@@ -79,6 +79,24 @@ await generateReferenceDocs({
       exclude: [`packages/db/**/*`],
     },
     {
+      name: `powersync-direct-db-collection`,
+      entryPoints: [
+        resolve(
+          __dirname,
+          `../packages/powersync-direct-db-collection/src/index.ts`,
+        ),
+      ],
+      tsconfig: resolve(
+        __dirname,
+        `../packages/powersync-direct-db-collection/tsconfig.docs.json`,
+      ),
+      outputDir: resolve(
+        __dirname,
+        `../docs/reference/powersync-direct-db-collection`,
+      ),
+      exclude: [`packages/db/**/*`],
+    },
+    {
       name: `rxdb-db-collection`,
       entryPoints: [
         resolve(__dirname, `../packages/rxdb-db-collection/src/index.ts`),
