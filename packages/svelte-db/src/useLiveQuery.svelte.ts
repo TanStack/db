@@ -520,8 +520,8 @@ export function useLiveQuery(
   // Reactive state that gets updated granularly through change events
   const state = new SvelteMap<string | number, any>(initialSnapshot.state ?? [])
 
-  // Reactive data array that maintains sorted order
-  let internalData = $state<Array<any>>(snapshotRows(initialSnapshot.data))
+  // Replace the array reactively without wrapping borrowed rows.
+  let internalData = $state.raw<Array<any>>(snapshotRows(initialSnapshot.data))
 
   // The observer already derives status flags and health coherently. Keep its
   // snapshot, then project each metadata field through its own derived value

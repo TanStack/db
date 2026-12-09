@@ -725,6 +725,16 @@ const ownerGroups: ReadonlyArray<
     `row-materialization native-parent-materialization descriptor-visibility live-getters shared-graph-calibration shared-graphs callable-fields reserved-fields array-methods`,
   ],
   [
+    `svelte-db/tests/result-consumer-history-oracle.svelte.test.ts`,
+    `svelte.result-consumer-history.list`,
+    `callback getter config collection client`,
+  ],
+  [
+    `svelte-db/tests/result-consumer-history-oracle.svelte.test.ts`,
+    `svelte.result-consumer-history.single`,
+    `callback getter config collection client`,
+  ],
+  [
     `svelte-db/tests/cache-options-oracle.svelte.test.ts`,
     `svelte`,
     `cache-options`,
@@ -2972,6 +2982,7 @@ function directReplayTestName(property: string): string | undefined {
     }
   }
   if (
+    property.startsWith(`svelte.result-consumer-history.`) ||
     nativeReactProperties.has(property) ||
     property.startsWith(`react.ssr-effects-`)
   )
