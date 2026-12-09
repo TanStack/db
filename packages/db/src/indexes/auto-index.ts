@@ -20,7 +20,6 @@ export function ensureIndexForField<
   T extends Record<string, any>,
   TKey extends string | number,
 >(
-  fieldName: string,
   fieldPath: Array<string>,
   collection: CollectionImpl<T, TKey, any, any, any>,
   compareOptions?: CompareOptions,
@@ -97,20 +96,18 @@ export function ensureIndexForExpression<
 ): void {
   if (!shouldAutoIndex(collection) && !isDevModeEnabled()) return
 
-  const indexableExpressions = extractIndexableExpressions(expression)
-
-  for (const { fieldName, fieldPath } of indexableExpressions) {
-    ensureIndexForField(fieldName, fieldPath, collection)
+  for (const fieldPath of extractIndexableFieldPaths(expression)) {
+    ensureIndexForField(fieldPath, collection)
   }
 }
 
 /**
- * Extracts all indexable expressions from a where expression
+ * Extracts the field paths of all indexable expressions from a where expression
  */
-function extractIndexableExpressions(
+function extractIndexableFieldPaths(
   expression: BasicExpression,
-): Array<{ fieldName: string; fieldPath: Array<string> }> {
-  const results: Array<{ fieldName: string; fieldPath: Array<string> }> = []
+): Array<Array<string>> {
+  const results: Array<Array<string>> = []
 
   function extractFromExpression(expr: BasicExpression): void {
     if (expr.type !== `func`) {
@@ -145,10 +142,7 @@ function extractIndexableExpressions(
       return
     }
 
-    // For nested paths, use the full path joined with underscores as the field name
-    // For simple paths, use the first (and only) element
-    const fieldName = fieldPath.join(`_`)
-    results.push({ fieldName, fieldPath })
+    results.push(fieldPath)
   }
 
   extractFromExpression(expression)

@@ -200,7 +200,7 @@ function adviseIndexForExpression<
       return
     const first = func.args[0]
     if (first?.type !== `ref` || first.path.length === 0) return
-    ensureCollectionIndexForField(first.path.join(`_`), first.path, collection)
+    ensureCollectionIndexForField(first.path, collection)
   }
   visit(expression)
 }
@@ -209,7 +209,6 @@ export function ensureCollectionIndexForField<
   T extends Record<string, any>,
   TKey extends string | number,
 >(
-  fieldName: string,
   fieldPath: Array<string>,
   collection: CollectionImpl<T, TKey, any, any, any>,
   compareOptions?: CompareOptions,
@@ -217,7 +216,6 @@ export function ensureCollectionIndexForField<
 ): void {
   if (collection.config.autoIndex === `eager`) {
     getCollectionIndexRuntime(collection)?.ensureIndexForField(
-      fieldName,
       fieldPath,
       collection,
       compareOptions,

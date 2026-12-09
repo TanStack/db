@@ -795,13 +795,8 @@ function compileIncludesStage(
         if (lazyTargets.length > 0) {
           for (const target of lazyTargets) {
             lazySources.add(target.sourceId)
-            const targetFieldName = target.path[0]
-            if (targetFieldName) {
-              ensureCollectionIndexForField(
-                targetFieldName,
-                target.path,
-                target.collection,
-              )
+            if (target.path[0]) {
+              ensureCollectionIndexForField(target.path, target.collection)
             }
           }
 

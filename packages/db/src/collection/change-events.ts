@@ -314,7 +314,6 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
 
       // Ensure index exists for this field
       ensureCollectionIndexForField(
-        fieldPath[0]!,
         fieldPath,
         collection as CollectionImpl<T, TKey>,
         compareOpts,

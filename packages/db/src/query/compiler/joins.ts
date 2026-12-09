@@ -382,13 +382,8 @@ export function processJoins(
           activeSource === `main` ? mainPipeline : joinedPipeline
 
         for (const target of lazyTargets) {
-          const fieldName = target.path[0]
-          if (fieldName) {
-            ensureCollectionIndexForField(
-              fieldName,
-              target.path,
-              target.collection,
-            )
+          if (target.path[0]) {
+            ensureCollectionIndexForField(target.path, target.collection)
           }
         }
 
