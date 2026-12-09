@@ -2,4 +2,10 @@
 '@tanstack/svelte-db': patch
 ---
 
-Store `useLiveQuery` ordered rows in `$state.raw` instead of deep `$state` so `query.data` and nested row fields stay unproxied, preserve reference identity with `query.state`, and support `structuredClone`.
+Improve `useLiveQuery` performance for full-result reads by avoiding deep Svelte
+reactive storage for its replaced result array. Results continue to update
+reactive consumers after Collection writes.
+
+Treat query result rows as read-only. Direct edits to `query.data` fields can now
+modify borrowed Collection values without a transaction or notification. Keep
+form drafts in component state and save changes through `collection.update`.

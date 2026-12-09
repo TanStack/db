@@ -151,3 +151,12 @@ reject stale extra keys. Do not cite this revision's GREEN as covering those
 four distinctions. They are repaired and independently challenged in
 [the follow-up record](2026-12-08-svelte-review-follow-up.md), which preserves
 this revision's evidence and its historical process limits.
+
+## Superseding contract correction
+
+The maintainer clarified that this PR must not introduce new laws. The rawness,
+identity and structured-clone requirements described above were unapproved
+structural expectations. They have been removed. This record preserves the
+experiments at its stated revisions; it does not define the current contract.
+See [the correction](2026-12-08-svelte-contract-correction.md) for current
+semantic coverage, allowed implementation controls and completed Opus intake.

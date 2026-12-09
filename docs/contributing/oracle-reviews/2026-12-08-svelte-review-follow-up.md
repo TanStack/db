@@ -128,3 +128,12 @@ Current readiness is **unproven** pending final-head CI and the outstanding
 independent review. On the earlier head, the Preview job failed with the
 publishing service's `Check failed (404): There is no workflow defined ...`;
 that error is not a source-test failure. No CI-success claim is made here.
+
+## Superseding contract correction
+
+The maintainer clarified that this PR must not introduce new laws. The rawness,
+identity and structured-clone requirements described above were unapproved
+structural expectations. They have been removed. This record preserves the
+experiments at its stated revisions; it does not define the current contract.
+See [the correction](2026-12-08-svelte-contract-correction.md) for current
+semantic coverage, allowed implementation controls and completed Opus intake.

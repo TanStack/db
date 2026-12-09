@@ -909,6 +909,23 @@ describe(`named oracle replay manifest`, () => {
         expect(source).toContain(`react.ssr-effects-\${runtime.name}-\${path}`)
         expect(source).toContain(`\`${runtime}\``)
         expect(source).toContain(`\`${parts.join(`-`)}\``)
+      } else if (entry.property.startsWith(`svelte.result-consumer-history.`)) {
+        const [, , mode, input] = entry.property.split(`.`)
+        expect([`list`, `single`]).toContain(mode)
+        expect([
+          `callback`,
+          `getter`,
+          `config`,
+          `collection`,
+          `client`,
+        ]).toContain(input)
+        expect(source).toContain(
+          'id: `svelte.result-consumer-history.${mode}.${input}`',
+        )
+        expect(source).toContain(
+          'for (const mode of [`list`, `single`] as const)',
+        )
+        expect(source).toContain(`\`${input}\``)
       } else if (/^(utils|comparison)\.\d+$/.test(entry.property)) {
         // These oracles number their properties in file order.
         const [family] = entry.property.split(`.`)

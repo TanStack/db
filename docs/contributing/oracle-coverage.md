@@ -11089,36 +11089,36 @@ wrapper name, followed by `owns` entries for both registration functions on
 `aggregate.select-shapes`. `registerWrapper` has no caller in the repository
 and no public export, so it is dead code on `main`.
 
-### Svelte raw live-query results
+### Svelte reactive result consumers
 
 Within the Frameworks owner,
-`packages/svelte-db/tests/raw-result-oracle.svelte.test.ts` owns Svelte's
-raw-result refinement from #2490. Plain nested cloneable rows retain identity
-between `data` and keyed `state`, stay cloneable, and update `$derived` and
-`$effect` consumers after source writes. Ten receiving paths cross list and
-`findOne()` results with builder callback, getter, config, supplied live-query
-Collection and DbClient inputs. Rawness, cloneability, public result shape and
-selected values are captured separately inside each reactive consumer and in
-an untracked read. Each consumer's row references are compared with keyed state
-outside tracking; this avoids introducing state dependencies that could conceal
-a missing data signal. Exact state keys reject stale map entries. Direct builder
-callbacks have their own invocation reach; zero-argument getter probes cannot
-satisfy it. Every generated history reaches insertion, replacement,
-deletion, empty output, reinsertion, replacement after reinsertion and a second
-empty output, observed after `flushSync()` in a real Svelte effect root.
+`packages/svelte-db/tests/result-consumer-history-oracle.svelte.test.ts` checks
+existing selected-value, list/findOne shape, keyed-state and reactive-update
+promises after source commits and `flushSync()`. Ten receiving paths cross list
+and single results with builder callback, getter, config, supplied live-query
+Collection and DbClient inputs. Direct, `$derived` and `$effect` observations
+compare values independently with authored source writes. Exact keyed entries
+preserve both membership and key/value associations. Reactive data consumers
+never read keyed state, which could conceal a missing data notification.
 
-The shared row-snapshot oracle still allows framework proxies; its preservation
-law is unchanged. This Svelte owner judges plain inputs only. It does not reject
-caller-supplied proxies or claim SSR/hydration, browser timing, arbitrary value
-graphs, optimistic settlement or a performance ratio. Existing conformance and
-SSR owners retain those boundaries. Deep `$state`, in-place raw-array mutation
-and detached result-row mutants fail rawness, derived freshness and row identity,
-respectively. The oracle also calibrates rawness, identity, derived/effect
-freshness and cloning independently through its shared comparison.
+Generated histories exercise insertion, replacement, deletion, empty output,
+reinsertion and one to three distinct-key writes per sync transaction. A
+constructed history forces two changed rows in one transaction; reach requires
+both multiple authored writes and multiple delivered source changes. Callback
+reach requires consuming the actual supplied builder. The previous single-write
+histories remain legal and each property's run budget remains eight.
 
-The multi-model follow-up review rejected four previously surviving mutants:
-tracking-only proxies, a rejected direct callback route, array-shaped findOne
-results and stale keyed state. The getter path was retained when the actual
-builder callback was added. Review and speed evidence is in
-`oracle-reviews/2026-12-08-svelte-review-follow-up.md` and
-`oracle-reviews/2026-12-08-svelte-speed.md`.
+This owner adds no representation law: deep Svelte state, copied rows and
+tracking-only wrappers all pass the semantic comparison. Reference identity,
+proxy absence and structured cloning are not API guarantees introduced by this
+PR. The shared framework laws are unchanged. Inputs are bounded acyclic nested
+records/string arrays; SSR/hydration, arbitrary graphs, optimistic settlement,
+earlier publication cuts and timing guarantees are outside this campaign.
+Existing receiving and SSR owners retain those boundaries.
+
+Wrong implementations that lose reactive invalidation, return array-shaped
+single results, retain stale keyed rows or process only the first change in a
+batch fail the comparison. Review corrections and finite evidence are in
+`oracle-reviews/2026-12-08-svelte-contract-correction.md`; browser timing evidence
+is in `oracle-reviews/2026-12-08-svelte-speed.md`. Historical raw-result records
+are revision-bound and superseded by the contract correction.
