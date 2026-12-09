@@ -4663,8 +4663,9 @@ It runs the edit hook (under the checkout's real path or a symlink to it),
 turn that a stop hook has or has not continued) in a temporary repository,
 with or without an install, and compares each path's reports, coverage-map
 pointer, and exit status with the model. Each of its 46 states has a
-constructed history, reached in both campaigns, and each of its 43 source
-mutants (the `mutants` list in the file) fails it. The lint-scope oracle
+constructed history, reached in both campaigns, and each of its 44 source
+mutants (the `mutants` list in the file) fails it. Each history that the
+review of 2026-12-09 reported stays as a fixed history. The lint-scope oracle
 (`scripts.lint-scope`) sets the ratchet's `(unit-test-ratchet)` lines aside,
 by the same decision: the ratchet oracle owns them, and judges the exit
 status and every stderr line of the same command-line and hook paths, so a
@@ -4683,7 +4684,8 @@ repository's lint parse, so the throw only shows that this parser's options
 disagree with the repository's. Second, no gap report has run on the file.
 Each mutant costs a full campaign of about eleven minutes, and the oracle runs
 copies of the scripts in temporary repositories, which the gap tool's mutants
-may not reach. The 43 source mutants in the oracle file stand in for it.
+cannot reach: it serves its mutants through Vite's module graph. The 44
+source mutants in the oracle file stand in for it.
 
 The conversion also moved model-only reach censuses out of their oracle
 files: tests that sample a grammar at a fixed seed, with no production, and

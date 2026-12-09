@@ -519,7 +519,9 @@ function registration(form, title, quoting, body, style, routed = false) {
   const statements = [
     ...(routed ? [`oracleRoute('fixed history')`] : []),
     ...(form === `each` || form === `table` ? [] : [`const value = 1`]),
-    ...(style.jsx ? [`const node = <b />`] : []),
+    // JSX where the file may hold it, and otherwise a TypeScript cast that a
+    // JSX parser rejects.
+    ...(style.jsx ? [`const node = <b />`] : [`const typed = <number>value`]),
     `expect(value).toBe(${body})`,
   ]
   const block = statements.map((line) => `  ${line}\n`).join(``)
@@ -1510,6 +1512,109 @@ const reportedPullRequest = {
   installed: true,
 }
 
+// The histories that the review of 2026-12-09 reported, in this grammar. Each
+// failed on the check before its repair, and each stays as a regression.
+const reviewed = {
+  rows: { ...reportedPullRequest.rows, additions: [], tests: [] },
+  fresh: { kind: `none`, imports: `named`, additions: [] },
+  stagedRows: true,
+  hookTarget: `rows`,
+  hookSpelling: `real`,
+  stopActive: false,
+  installed: true,
+}
+const reviewedTest = {
+  form: `it`,
+  quote: `single`,
+  word: `alpha`,
+  inDescribe: true,
+  fate: `keep`,
+}
+const reviewedAddition = {
+  form: `it`,
+  quote: `single`,
+  word: `alpha`,
+  where: `top`,
+  routed: false,
+}
+const reviewedHistories = [
+  {
+    name: `a copy in a new file beside a test whose describe was renamed`,
+    history: {
+      ...reviewed,
+      rows: {
+        ...reviewed.rows,
+        tests: [{ ...reviewedTest, fate: `copy` }],
+        groupRenamed: true,
+      },
+      hookTarget: `split`,
+    },
+  },
+  {
+    name: `an it.each template table added`,
+    history: {
+      ...reviewed,
+      rows: {
+        ...reviewed.rows,
+        tests: [reviewedTest],
+        additions: [{ ...reviewedAddition, form: `table` }],
+      },
+    },
+  },
+  {
+    name: `a test added through a symlinked hook path`,
+    history: {
+      ...reviewed,
+      rows: {
+        ...reviewed.rows,
+        tests: [reviewedTest],
+        additions: [reviewedAddition],
+      },
+      hookSpelling: `link`,
+    },
+  },
+  {
+    name: `a test added to a JavaScript test file with JSX`,
+    history: {
+      ...reviewed,
+      rows: {
+        ...reviewed.rows,
+        ext: `js`,
+        tests: [reviewedTest],
+        additions: [reviewedAddition],
+      },
+    },
+  },
+  {
+    name: `a test added in a checkout without an install`,
+    history: {
+      ...reviewed,
+      rows: {
+        ...reviewed.rows,
+        tests: [reviewedTest],
+        additions: [reviewedAddition],
+      },
+      installed: false,
+    },
+  },
+  {
+    name: `an unrouted test beside a routed one in a witness file`,
+    history: {
+      ...reviewed,
+      rows: { ...reviewed.rows, tests: [reviewedTest] },
+      fresh: {
+        kind: `witnessUnlinked`,
+        imports: `named`,
+        additions: [
+          { ...reviewedAddition, form: `test`, routed: true },
+          { ...reviewedAddition, form: `test`, word: `beta` },
+        ],
+      },
+      hookTarget: `fresh`,
+    },
+  },
+]
+
 // Source mutants run a copy of the scripts under test, with one find replaced,
 // through the same driver and comparison. A find must match exactly once, so a
 // stale mutant fails instead of passing. Each one is a plausible wrong design,
@@ -1778,6 +1883,13 @@ const mutants = [
     replace: `void specifier`,
   },
   {
+    id: `jsx-in-every-file`,
+    history: { constructed: `new-test-file` },
+    file: CHECK,
+    find: `jsx: !/\\.[cm]?ts$/.test(file),`,
+    replace: `jsx: true,`,
+  },
+  {
     id: `jsx-only-in-x-files`,
     history: { constructed: `jsx-in-javascript` },
     file: CHECK,
@@ -1861,6 +1973,7 @@ oracleProperty({
         name: `tests added in a new describe block`,
         history: reportedPullRequest,
       },
+      ...reviewedHistories,
     ],
   },
   model: predict,

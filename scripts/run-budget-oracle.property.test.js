@@ -31,10 +31,10 @@
  * key is unique to its budget, except that a fixed seed can be shared with an
  * unrelated campaign in the second oracle file. Then the removal law treats
  * the seed as still present, and the model follows it. Star re-exports are not
- * generated. A JavaScript module may hold JSX. A count may be wrapped in
- * oracleRuns, except in `oracleProperty`, whose framework scales `runs`
- * itself. An `oracleProperty` call is generated
- * with inline `histories`; a `histories` object held in a constant, and an id
+ * generated. A JavaScript module may hold JSX, and then each TypeScript
+ * module holds an angle-bracket cast. A count may be wrapped in oracleRuns,
+ * except in `oracleProperty`, whose framework scales `runs` itself. An
+ * `oracleProperty` call is generated with inline `histories`; a `histories` object held in a constant, and an id
  * built by a template with expressions, are not. The model judges the
  * reported budget, its base value, and its head value or removal; it does not
  * predict the wording of a line.
@@ -438,8 +438,14 @@ function renderFiles(program, revision) {
   }
   const rendered = new Map()
   for (const [file, text] of modules) {
-    if (files.jsx && file.endsWith(`.js`))
-      text.line(`export const view = <b />`)
+    // JSX in a JavaScript module, and beside it a TypeScript cast, which a
+    // JSX parser rejects.
+    if (files.jsx)
+      text.line(
+        file.endsWith(`.js`)
+          ? `export const view = <b />`
+          : `export const typed = <number>1`,
+      )
     rendered.set(
       file,
       text.render(file === files.oracle && files.large ? LARGE_PADDING : 0),
