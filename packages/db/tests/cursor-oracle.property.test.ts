@@ -56,7 +56,9 @@ import type {
  * reads the same plans through an index and with `optimizedOnly`, and
  * `cursor.refused-limit-message` reads the refused limit in each build.
  * `cursor.where-snapshot-failure` owns what a WHERE snapshot does when one
- * of its reads fails. Its prose is beside it, at the end of the file.
+ * of its reads fails, and `cursor.throwing-order-read` what an ordered
+ * snapshot does when the read of an order term throws. Their prose is beside
+ * them, at the end of the file.
  */
 
 const fixedSeed = 20260930
@@ -1772,7 +1774,10 @@ const compareIndexed = (
   compareRank(left, right, term) ||
   (then === `none`
     ? 0
-    : compareValue(left.extra, right.extra, { direction: then, nulls: `first` }))
+    : compareValue(left.extra, right.extra, {
+        direction: then,
+        nulls: `first`,
+      }))
 
 // The order values of a row: rows with equal text tie on every order term.
 const orderValues = (
@@ -2140,138 +2145,141 @@ function requireIndexedReach(
 }
 
 // Each construction enters the states it names, from any generated base.
-const indexedConstructions: ReadonlyArray<
-  ConstructedHistory<IndexedScanCase>
-> = [
-  {
-    name: `the index leads with a row without the tag`,
-    enters: [indexedStates.rejectedLeader, indexedStates.noWhereIndex],
-    build: (history): IndexedScanCase => {
-      const { first, last } = edgeRanks(history.term)
-      return {
+const indexedConstructions: ReadonlyArray<ConstructedHistory<IndexedScanCase>> =
+  [
+    {
+      name: `the index leads with a row without the tag`,
+      enters: [indexedStates.rejectedLeader, indexedStates.noWhereIndex],
+      build: (history): IndexedScanCase => {
+        const { first, last } = edgeRanks(history.term)
+        return {
+          ...history,
+          index: someIndex(history),
+          then: `none`,
+          computed: false,
+          filter: `tag`,
+          changes: [],
+          rows: [
+            { key: 0, rank: first, tag: undefined, extra: 1 },
+            passingRow(1, last),
+            { key: 2, rank: first, tag: `y`, extra: 1 },
+          ],
+        }
+      },
+    },
+    {
+      name: `limit one cuts two rows of the leading rank in the index`,
+      enters: [indexedStates.tieCut],
+      build: (history): IndexedScanCase => {
+        const { first, last } = edgeRanks(history.term)
+        return {
+          ...history,
+          index: someIndex(history),
+          then: `none`,
+          computed: false,
+          limit: 1,
+          changes: [],
+          rows: [first, last, first].map((rank, key) => passingRow(key, rank)),
+        }
+      },
+    },
+    {
+      name: `three rows of one rank order by extra against their keys`,
+      enters: [indexedStates.leadingIndexOnly, indexedStates.noOrderIndex],
+      build: (history): IndexedScanCase => {
+        const { first, last } = edgeRanks(history.term)
+        return {
+          ...history,
+          index: someIndex(history),
+          then: history.then === `none` ? `desc` : history.then,
+          computed: false,
+          filter: history.filter === `tag and extra` ? `tag` : history.filter,
+          changes: [],
+          rows: [
+            { ...passingRow(0, first), extra: 0 },
+            passingRow(1, first),
+            { ...passingRow(2, first), extra: 0 },
+            passingRow(3, last),
+          ],
+        }
+      },
+    },
+    {
+      name: `the first read of an eager Collection orders by the field`,
+      enters: [indexedStates.eager],
+      build: (history): IndexedScanCase => ({
         ...history,
-        index: someIndex(history),
+        index: `eager`,
         then: `none`,
         computed: false,
-        filter: `tag`,
         changes: [],
-        rows: [
-          { key: 0, rank: first, tag: undefined, extra: 1 },
-          passingRow(1, last),
-          { key: 2, rank: first, tag: `y`, extra: 1 },
-        ],
-      }
+        rows: [5, 3, null, 3, 9].map((rank, key) => passingRow(key, rank)),
+      }),
     },
-  },
-  {
-    name: `limit one cuts two rows of the leading rank in the index`,
-    enters: [indexedStates.tieCut],
-    build: (history): IndexedScanCase => {
-      const { first, last } = edgeRanks(history.term)
-      return {
+    {
+      name: `a descending order over an ascending manual index`,
+      enters: [indexedStates.reversed],
+      build: (history): IndexedScanCase => ({
         ...history,
-        index: someIndex(history),
+        index: `manual`,
+        term: { ...history.term, direction: `desc` },
         then: `none`,
         computed: false,
-        limit: 1,
         changes: [],
-        rows: [first, last, first].map((rank, key) => passingRow(key, rank)),
-      }
+        rows: [5, 3, undefined, 3, 9, null].map((rank, key) =>
+          passingRow(key, rank),
+        ),
+      }),
     },
-  },
-  {
-    name: `three rows of one rank order by extra against their keys`,
-    enters: [indexedStates.leadingIndexOnly, indexedStates.noOrderIndex],
-    build: (history): IndexedScanCase => {
-      const { first, last } = edgeRanks(history.term)
-      return {
+    {
+      name: `an optimistic insert and update lead the index`,
+      enters: [indexedStates.optimisticLeader],
+      build: (history): IndexedScanCase => {
+        const { first, last } = edgeRanks(history.term)
+        return {
+          ...history,
+          index: someIndex(history),
+          then: `none`,
+          computed: false,
+          changes: [
+            { kind: `insert`, row: passingRow(100, first) },
+            { kind: `update`, target: 1, rank: first },
+          ],
+          rows: [0, 1, 2].map((key) => passingRow(key, last)),
+        }
+      },
+    },
+    {
+      name: `an optimistic delete removes the leader of the index`,
+      enters: [indexedStates.hiddenLeader],
+      build: (history): IndexedScanCase => {
+        const { first, last } = edgeRanks(history.term)
+        return {
+          ...history,
+          index: someIndex(history),
+          then: `none`,
+          computed: false,
+          changes: [{ kind: `delete`, target: 1 }],
+          rows: [
+            passingRow(0, last),
+            passingRow(1, first),
+            passingRow(2, last),
+          ],
+        }
+      },
+    },
+    {
+      name: `a computed order over a Collection with an index`,
+      enters: [indexedStates.noOrderIndex],
+      build: (history): IndexedScanCase => ({
         ...history,
         index: someIndex(history),
-        then: history.then === `none` ? `desc` : history.then,
-        computed: false,
-        filter: history.filter === `tag and extra` ? `tag` : history.filter,
+        computed: true,
         changes: [],
-        rows: [
-          { ...passingRow(0, first), extra: 0 },
-          passingRow(1, first),
-          { ...passingRow(2, first), extra: 0 },
-          passingRow(3, last),
-        ],
-      }
+        rows: [5, 3, 9].map((rank, key) => passingRow(key, rank)),
+      }),
     },
-  },
-  {
-    name: `the first read of an eager Collection orders by the field`,
-    enters: [indexedStates.eager],
-    build: (history): IndexedScanCase => ({
-      ...history,
-      index: `eager`,
-      then: `none`,
-      computed: false,
-      changes: [],
-      rows: [5, 3, null, 3, 9].map((rank, key) => passingRow(key, rank)),
-    }),
-  },
-  {
-    name: `a descending order over an ascending manual index`,
-    enters: [indexedStates.reversed],
-    build: (history): IndexedScanCase => ({
-      ...history,
-      index: `manual`,
-      term: { ...history.term, direction: `desc` },
-      then: `none`,
-      computed: false,
-      changes: [],
-      rows: [5, 3, undefined, 3, 9, null].map((rank, key) =>
-        passingRow(key, rank),
-      ),
-    }),
-  },
-  {
-    name: `an optimistic insert and update lead the index`,
-    enters: [indexedStates.optimisticLeader],
-    build: (history): IndexedScanCase => {
-      const { first, last } = edgeRanks(history.term)
-      return {
-        ...history,
-        index: someIndex(history),
-        then: `none`,
-        computed: false,
-        changes: [
-          { kind: `insert`, row: passingRow(100, first) },
-          { kind: `update`, target: 1, rank: first },
-        ],
-        rows: [0, 1, 2].map((key) => passingRow(key, last)),
-      }
-    },
-  },
-  {
-    name: `an optimistic delete removes the leader of the index`,
-    enters: [indexedStates.hiddenLeader],
-    build: (history): IndexedScanCase => {
-      const { first, last } = edgeRanks(history.term)
-      return {
-        ...history,
-        index: someIndex(history),
-        then: `none`,
-        computed: false,
-        changes: [{ kind: `delete`, target: 1 }],
-        rows: [passingRow(0, last), passingRow(1, first), passingRow(2, last)],
-      }
-    },
-  },
-  {
-    name: `a computed order over a Collection with an index`,
-    enters: [indexedStates.noOrderIndex],
-    build: (history): IndexedScanCase => ({
-      ...history,
-      index: someIndex(history),
-      computed: true,
-      changes: [],
-      rows: [5, 3, 9].map((rank, key) => passingRow(key, rank)),
-    }),
-  },
-]
+  ]
 
 const corruptIndexed =
   (change: (actual: IndexedObservation) => Partial<IndexedObservation>) =>
@@ -2478,9 +2486,7 @@ oracleProperty({
   },
   label: refusalLabel,
   model: ({ build }) =>
-    build === `no process`
-      ? Object.values(refusalText)
-      : [refusalText[build]],
+    build === `no process` ? Object.values(refusalText) : [refusalText[build]],
   driver: driveRefusal,
   check: (_history, trace, allowed) => {
     const refusal = trace.find(
@@ -2841,6 +2847,684 @@ oracleProperty({
         constructed: `the generated snapshot with a failing predicate compilation`,
       },
       corrupt: corruptFailure((snapshot) => ({ ...snapshot, warnings: 1 })),
+    },
+  ],
+})
+
+/**
+ * # Does a snapshot hide an order read that throws?
+ *
+ * This property owns what an ordered snapshot does when the read of an order
+ * term throws, checked at the return of `collection.currentStateAsChanges`.
+ * It owns `currentStateAsChanges` and, through it, `getOrderedKeys`.
+ *
+ * ```ts
+ * // row 1 is { key: 1, meta: { get rank() { throw failure } } }
+ * collection.currentStateAsChanges({ orderBy: [asc(row.meta.rank)] })
+ * // → throws `failure`, when the answer depends on row 1's rank
+ * // → throws `failure` or returns the one possible answer, when it does not
+ * collection.currentStateAsChanges({ where: eq(row.tag, 'x'), orderBy })
+ * // → returns the ordered rows, when row 1 fails `where`
+ * ```
+ *
+ * A stored row can hold a nested object whose getter throws. A root field
+ * cannot: the Collection reads every root field when it stores the row, so
+ * the write fails first. The plausible wrong answers are quiet ones. A scan
+ * that catches the error and orders the row as nullish, or leaves the row
+ * out, returns rows, and nothing tells the caller that the order is a guess.
+ * A WHERE read is different: a predicate that throws on a row rejects it.
+ *
+ * Three parts decide what is owed. **The ordered rows** are the visible rows
+ * that pass WHERE; only they have order terms. **The needed read**: an order
+ * term is read "only when a comparison needs it", so a snapshot may finish
+ * without one. **The possible answers** are the answers of the snapshot over
+ * every value that the throwing reads could have returned.
+ *
+ * The law: for every ordered snapshot, if two values of a throwing read give
+ * different answers, the snapshot throws the error of a throwing read of an
+ * ordered row. No implementation can return the right rows without that
+ * read, and Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: when
+ * reading an `orderBy` term throws, the snapshot throws that error; it does
+ * not sort the row as nullish and it does not skip the row. If every value
+ * gives one answer, the snapshot returns that answer or throws such an
+ * error: a lone ordered row, a zero limit, a second term of a row that no
+ * row ties on the first, and a tie group that the limit cuts need no read,
+ * and the decision does not forbid one. The error of a row that is not
+ * ordered is never owed. `cursor.filtered-bounded-scan` orders "the visible
+ * rows that pass WHERE", and PostgreSQL and SQLite, which the maintainer's
+ * tie-order decision of the same day follows, evaluate `ORDER BY` over the
+ * rows that WHERE keeps.
+ *
+ * The model does not sort around a hole. It replaces each throwing rank with
+ * each value that can change its place: null, a value below every rank, each
+ * rank, and a value above each rank. It filters and stable-sorts the plain
+ * rows once per assignment and collects the distinct answers. More than one
+ * answer owes an error; one answer is the allowed return. The driver stores
+ * each throwing row with a getter that throws that row's own `Error` object
+ * and reports a caught error by identity, so a wrapped or replaced error is
+ * not "that error". It observes `collection.keys()` as the tie-order premise
+ * and counts `console.warn` calls: an eager Collection tries to index a
+ * field term, the index reads every row when it is built, the build fails
+ * with a warning, and the snapshot scans. So no index ever orders a row
+ * whose read throws, and the eager history is the witness of that route.
+ *
+ * Limits: integer ranks 0 to 3, `null` and `undefined`; the throwing term is
+ * a nested field or `coalesce` of it, alone or after one integer field; WHERE
+ * is absent or one equality on another field; at most eight synced rows, two
+ * optimistic inserts and two optimistic deletes; at most two throwing rows;
+ * limits 1 to 3 plus the zero and unbounded snapshots. A WHERE that reads
+ * the throwing path has no owner for "a throwing predicate rejects the row",
+ * so it is outside. So are an `optimizedOnly` snapshot, a manual index (its
+ * `createIndex` throws), a write of a throwing row under an existing index
+ * (it crashes the Collection), the warning of the failed eager build, and a
+ * subscription's snapshot request.
+ */
+type ThrowRank = number | null | undefined | `throws`
+type ThrowRow = {
+  key: number
+  rank: ThrowRank
+  tag: `x` | `y`
+  group: number
+}
+type ThrowCase = {
+  term: Term
+  groupTerm: Term
+  // Order by `coalesce(meta.rank)` instead of the `meta.rank` field.
+  computed: boolean
+  // Order by the `group` field first, so the rank is the second term.
+  afterGroup: boolean
+  // WHERE `tag = 'x'`.
+  filtered: boolean
+  eager: boolean
+  limit: number
+  rows: Array<ThrowRow>
+  inserts: Array<ThrowRow>
+  deletes: Array<number>
+}
+
+const throwStates = {
+  field: `the answer depends on a field term whose read throws`,
+  computed: `the answer depends on a computed term whose read throws`,
+  second: `a tie on the first term needs a second term whose read throws`,
+  bounded: `a bounded answer depends on a term whose read throws`,
+  filtered: `the answer depends on the throwing read of a row that passes WHERE`,
+  optimistic: `the answer depends on the throwing read of an optimistic row`,
+  two: `two ordered rows throw their own errors`,
+  lone: `the only ordered row throws`,
+  untied: `no row ties the throwing row on the first term`,
+  cut: `the limit cuts the tie group of the throwing row`,
+  rejected: `WHERE rejects every row whose order read throws`,
+  hidden: `an optimistic delete hides the row whose order read throws`,
+  eager: `eager indexing cannot index the throwing row`,
+} as const
+
+const throwLaw = `throwing order read`
+const errorOfRow = (key: number) => `threw the error of row ${key}`
+
+/** The visible rows: synced rows less the deleted ones, then the inserts. */
+function visibleThrowRows(history: ReadonlyHistory<ThrowCase>) {
+  const rows = new Map(history.rows.map((entry) => [entry.key, entry]))
+  for (const key of history.deletes) rows.delete(key)
+  for (const entry of history.inserts) rows.set(entry.key, entry)
+  return rows
+}
+
+/**
+ * What one snapshot owes: the errors of the ordered rows that throw, and the
+ * possible answers. Each throwing rank takes every value that can change its
+ * place among the ranks of the plan, so two answers mean that no snapshot
+ * can be right without a throwing read.
+ */
+function owedThrowSnapshot(
+  history: ReadonlyHistory<ThrowCase>,
+  iteration: ReadonlyArray<number>,
+  limit: number | undefined,
+) {
+  const visible = visibleThrowRows(history)
+  const ordered = iteration
+    .flatMap((key) => visible.get(key) ?? [])
+    .filter((entry) => !history.filtered || entry.tag === `x`)
+  const throwing = ordered.filter(({ rank }) => rank === `throws`)
+  const ranks = [
+    ...new Set(
+      ordered.flatMap(({ rank }) => (typeof rank === `number` ? [rank] : [])),
+    ),
+  ].sort((left, right) => left - right)
+  // Ranks are integers, so a half step is strictly between two of them.
+  const candidates: Array<number | null> = [
+    null,
+    (ranks[0] ?? 0) - 1,
+    ...(ranks.length === 0 ? [0] : ranks.flatMap((rank) => [rank, rank + 0.5])),
+  ]
+  const terms = history.afterGroup
+    ? [history.groupTerm, history.term]
+    : [history.term]
+  const answers = new Map<string, Array<number>>()
+  const assign = (assigned: ReadonlyArray<number | null>) => {
+    if (assigned.length < throwing.length) {
+      for (const value of candidates) assign([...assigned, value])
+      return
+    }
+    const tuple = (entry: ThrowRow) => {
+      const rank =
+        entry.rank === `throws` ? assigned[throwing.indexOf(entry)] : entry.rank
+      return history.afterGroup ? [entry.group, rank] : [rank]
+    }
+    const answer = ordered
+      .slice()
+      .sort((left, right) => compareTuple(tuple(left), tuple(right), terms))
+      .slice(0, limit)
+      .map(({ key }) => key)
+    answers.set(answer.join(), answer)
+  }
+  assign([])
+  return {
+    ordered,
+    throwing,
+    errors: throwing.map(({ key }) => errorOfRow(key)),
+    answers: [...answers.values()],
+  }
+}
+
+/** The states a history enters, from the plan and the iteration order. */
+function enteredThrowStates(
+  history: ReadonlyHistory<ThrowCase>,
+  iteration: ReadonlyArray<number>,
+): Array<string> {
+  const visible = [...visibleThrowRows(history).values()]
+  const all = owedThrowSnapshot(history, iteration, undefined)
+  const bounded = owedThrowSnapshot(history, iteration, history.limit)
+  const depends = all.answers.length > 1
+  const inserted = new Set(history.inserts.map(({ key }) => key))
+  const throwsAt = (rows: ReadonlyArray<ThrowRow>) =>
+    rows.some(({ rank }) => rank === `throws`)
+  const reached: Array<string> = []
+  const enter = (state: string, entered: boolean) => {
+    if (entered) reached.push(state)
+  }
+  enter(throwStates.field, depends && !history.computed && !history.afterGroup)
+  enter(
+    throwStates.computed,
+    depends && history.computed && !history.afterGroup,
+  )
+  enter(throwStates.second, depends && history.afterGroup)
+  enter(throwStates.bounded, bounded.answers.length > 1)
+  enter(
+    throwStates.filtered,
+    depends && history.filtered && all.ordered.length < visible.length,
+  )
+  enter(
+    throwStates.optimistic,
+    depends && all.throwing.some(({ key }) => inserted.has(key)),
+  )
+  enter(throwStates.two, depends && all.throwing.length === 2)
+  enter(throwStates.lone, all.ordered.length === 1 && all.throwing.length === 1)
+  enter(
+    throwStates.untied,
+    !depends &&
+      history.afterGroup &&
+      all.throwing.length > 0 &&
+      all.ordered.length > 1,
+  )
+  enter(
+    throwStates.cut,
+    depends && bounded.answers.length === 1 && history.afterGroup,
+  )
+  enter(
+    throwStates.rejected,
+    all.throwing.length === 0 && all.ordered.length > 1 && throwsAt(visible),
+  )
+  enter(
+    throwStates.hidden,
+    !throwsAt(visible) && throwsAt(history.rows) && all.ordered.length > 1,
+  )
+  return reached
+}
+
+type ThrowSnapshot = Array<number> | string
+type ThrowObservation = {
+  iteration: Array<number>
+  bounded: ThrowSnapshot
+  unbounded: ThrowSnapshot
+  empty: ThrowSnapshot
+}
+
+/**
+ * The production path is the public Collection after preload fulfills: a
+ * sync transaction supplies the synced rows and one open optimistic
+ * transaction the inserts and deletes. A throwing row's `meta.rank` is a
+ * getter that throws that row's own error. The cut is each snapshot's
+ * return, and a caught error is reported as its row's only when it is that
+ * same object.
+ */
+async function driveThrowingOrder(
+  history: ReadonlyHistory<ThrowCase>,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  type Stored = {
+    key: number
+    tag: string
+    group: number
+    meta: { rank?: number | null }
+  }
+  const failures = new Map<number, Error>()
+  const stored = ({ key, rank, tag, group }: ThrowRow): Stored => {
+    if (rank !== `throws`)
+      return { key, tag, group, meta: rank === undefined ? {} : { rank } }
+    const failure = new Error(`the rank of row ${key} cannot be read`)
+    failures.set(key, failure)
+    return {
+      key,
+      tag,
+      group,
+      meta: {
+        get rank(): number {
+          throw failure
+        },
+      },
+    }
+  }
+  const collection = createCollection<Stored, number>({
+    getKey: (value) => value.key,
+    autoIndex: history.eager ? `eager` : `off`,
+    defaultIndexType: BTreeIndex,
+    sync: {
+      sync: ({ begin, write, commit, markReady }) => {
+        begin()
+        for (const entry of history.rows)
+          write({ type: `insert`, value: stored(entry) })
+        commit()
+        markReady()
+      },
+    },
+  })
+  const transaction = createTransaction({
+    autoCommit: false,
+    mutationFn: async () => {},
+  })
+  const warn = vi.spyOn(console, `warn`).mockImplementation(() => {})
+  await withHistoryCleanup(
+    async () => {
+      await collection.preload()
+      transaction.mutate(() => {
+        for (const key of history.deletes) collection.delete(key)
+        for (const entry of history.inserts) collection.insert(stored(entry))
+      })
+      const rank = new PropRef([`meta`, `rank`])
+      const orderBy = [
+        ...(history.afterGroup
+          ? [
+              {
+                expression: new PropRef([`group`]),
+                compareOptions: history.groupTerm,
+              },
+            ]
+          : []),
+        {
+          expression: history.computed ? new Func(`coalesce`, [rank]) : rank,
+          compareOptions: history.term,
+        },
+      ]
+      const where = history.filtered
+        ? new Func(`eq`, [new PropRef([`tag`]), new Value(`x`)])
+        : undefined
+      const snapshot = (limit: number | undefined): ThrowSnapshot => {
+        try {
+          return collection
+            .currentStateAsChanges({ where, orderBy, limit })!
+            .map(({ key }) => key)
+        } catch (error) {
+          for (const [key, failure] of failures)
+            if (error === failure) return errorOfRow(key)
+          return `threw ${String(error)}`
+        }
+      }
+      const iteration = Array.from(collection.keys())
+      observe(`snapshots returned`, {
+        iteration,
+        bounded: snapshot(history.limit),
+        unbounded: snapshot(undefined),
+        empty: snapshot(0),
+      } satisfies ThrowObservation)
+      for (const state of enteredThrowStates(history, iteration))
+        observe(`reach`, state)
+      // Production decides this state: the failed build of an eager index
+      // is the only warning of these snapshots.
+      if (history.eager && warn.mock.calls.length > 0)
+        observe(`reach`, throwStates.eager)
+    },
+    () => [
+      () => warn.mockRestore(),
+      () => transaction.rollback(),
+      () => collection.cleanup(),
+    ],
+  )
+}
+
+function checkThrowingOrder(
+  history: ReadonlyHistory<ThrowCase>,
+  trace: ReadonlyArray<Observation>,
+): Verdict {
+  const entry = trace.find(
+    ({ checkpoint }) => checkpoint === `snapshots returned`,
+  )
+  if (!entry)
+    return violation(`snapshots returned`, `no snapshot returned`, throwLaw)
+  const actual = entry.value as ThrowObservation
+  const judge = (
+    name: string,
+    seen: ThrowSnapshot,
+    limit: number | undefined,
+  ): Verdict | undefined => {
+    const owed = owedThrowSnapshot(history, actual.iteration, limit)
+    if (typeof seen === `string`)
+      return owed.errors.includes(seen)
+        ? undefined
+        : violation(
+            entry.checkpoint,
+            `the ${name} snapshot ${seen}; the ordered rows that throw owe ${owed.errors.join(`, `) || `no error`}`,
+            throwLaw,
+          )
+    if (owed.answers.length > 1)
+      return violation(
+        entry.checkpoint,
+        `the ${name} snapshot returned ${JSON.stringify(seen)} where its answer depends on a read that throws: ${owed.errors.join(`, `)}`,
+        throwLaw,
+      )
+    return differs(entry.checkpoint, throwLaw, seen, owed.answers[0])
+  }
+  return (
+    differs(
+      entry.checkpoint,
+      throwLaw,
+      actual.iteration.slice().sort((left, right) => left - right),
+      [...visibleThrowRows(history).keys()].sort((left, right) => left - right),
+      `the Collection iterates other keys than the visible rows`,
+    ) ??
+    judge(`bounded`, actual.bounded, history.limit) ??
+    judge(`unbounded`, actual.unbounded, undefined) ??
+    judge(`zero-limit`, actual.empty, 0) ??
+    pass
+  )
+}
+
+const throwRowFields = {
+  rank: fc.oneof(
+    { weight: 6, arbitrary: fc.integer({ min: 0, max: 3 }) },
+    { weight: 1, arbitrary: fc.constant(null) },
+    { weight: 1, arbitrary: fc.constant(undefined) },
+    { weight: 2, arbitrary: fc.constant(`throws` as const) },
+  ),
+  tag: fc.constantFrom(`x` as const, `y` as const),
+  group: fc.integer({ min: 0, max: 2 }),
+}
+// Synced keys are 0..11 and optimistic inserts use 100..101, so an insert
+// never collides with a synced row.
+const throwCase: fc.Arbitrary<ThrowCase> = fc.record({
+  term: termArbitrary,
+  groupTerm: termArbitrary,
+  computed: fc.boolean(),
+  afterGroup: fc.boolean(),
+  filtered: fc.boolean(),
+  eager: fc.boolean(),
+  limit: fc.integer({ min: 1, max: 3 }),
+  rows: fc.uniqueArray(
+    fc.record({ key: fc.integer({ min: 0, max: 11 }), ...throwRowFields }),
+    { maxLength: 8, selector: ({ key }) => key },
+  ),
+  inserts: fc.uniqueArray(
+    fc.record({ key: fc.integer({ min: 100, max: 101 }), ...throwRowFields }),
+    { maxLength: 2, selector: ({ key }) => key },
+  ),
+  deletes: fc.uniqueArray(fc.integer({ min: 0, max: 11 }), { maxLength: 2 }),
+})
+
+/**
+ * Keeps a delete only of a synced row, and at most two visible rows that
+ * throw: a later one reads `null`. A Collection without a visible throwing
+ * row is not eager, because its eager index would answer the snapshot, and
+ * an index owes no tie order.
+ */
+function resolveThrowingOrder(history: ReadonlyHistory<ThrowCase>): ThrowCase {
+  const synced = new Set(history.rows.map(({ key }) => key))
+  const deletes = history.deletes.filter((key) => synced.has(key))
+  let throwing = 0
+  const bound = (entry: ThrowRow): ThrowRow =>
+    entry.rank === `throws` && !deletes.includes(entry.key) && ++throwing > 2
+      ? { ...entry, rank: null }
+      : entry
+  const rows = history.rows.map(bound)
+  const inserts = history.inserts.map(bound)
+  return {
+    ...history,
+    rows,
+    inserts,
+    deletes,
+    eager: history.eager && throwing > 0,
+  }
+}
+
+const throwingRow = (key: number, group = 1, tag: `x` | `y` = `x`) =>
+  ({ key, rank: `throws`, tag, group }) satisfies ThrowRow
+const rankedRow = (key: number, rank: number, group = 1): ThrowRow => ({
+  key,
+  rank,
+  tag: `x`,
+  group,
+})
+// One throwing row between two ranked rows that all pass WHERE and tie on
+// the group: every snapshot with a positive limit depends on its rank.
+const throwingBase = (history: ThrowCase): ThrowCase => ({
+  ...history,
+  computed: false,
+  afterGroup: false,
+  filtered: false,
+  eager: false,
+  inserts: [],
+  deletes: [],
+  rows: [rankedRow(0, 2), throwingRow(1), rankedRow(2, 1)],
+})
+// The group that sorts strictly before group 1 under a term.
+const leadingGroup = (term: Term) => (term.direction === `asc` ? 0 : 2)
+
+const throwConstructions: ReadonlyArray<ConstructedHistory<ThrowCase>> = [
+  {
+    name: `a field term throws between two ranked rows`,
+    enters: [throwStates.field, throwStates.bounded],
+    build: (history): ThrowCase => throwingBase(history),
+  },
+  {
+    name: `a computed term throws between two ranked rows`,
+    enters: [throwStates.computed, throwStates.bounded],
+    build: (history): ThrowCase => ({
+      ...throwingBase(history),
+      computed: true,
+    }),
+  },
+  {
+    name: `a second term throws in a group of three`,
+    enters: [throwStates.second, throwStates.bounded],
+    build: (history): ThrowCase => ({
+      ...throwingBase(history),
+      computed: history.computed,
+      afterGroup: true,
+    }),
+  },
+  {
+    name: `a second term throws behind a row of the leading group`,
+    enters: [throwStates.second, throwStates.cut],
+    build: (history): ThrowCase => ({
+      ...throwingBase(history),
+      computed: history.computed,
+      afterGroup: true,
+      limit: 1,
+      rows: [
+        rankedRow(0, 2),
+        throwingRow(1),
+        rankedRow(2, 1, leadingGroup(history.groupTerm)),
+      ],
+    }),
+  },
+  {
+    name: `a second term throws in a group of its own`,
+    enters: [throwStates.untied],
+    build: (history): ThrowCase => ({
+      ...throwingBase(history),
+      computed: history.computed,
+      afterGroup: true,
+      rows: [rankedRow(0, 2, 0), throwingRow(1), rankedRow(2, 1, 2)],
+    }),
+  },
+  {
+    name: `the throwing row is alone`,
+    enters: [throwStates.lone],
+    build: (history): ThrowCase => ({
+      ...throwingBase(history),
+      computed: history.computed,
+      afterGroup: history.afterGroup,
+      rows: [throwingRow(1)],
+    }),
+  },
+  {
+    name: `the throwing row fails WHERE`,
+    enters: [throwStates.rejected],
+    build: (history): ThrowCase => ({
+      ...throwingBase(history),
+      computed: history.computed,
+      afterGroup: history.afterGroup,
+      filtered: true,
+      rows: [rankedRow(0, 2), throwingRow(1, 1, `y`), rankedRow(2, 1)],
+    }),
+  },
+  {
+    name: `the throwing row passes WHERE beside a row that fails it`,
+    enters: [throwStates.filtered, throwStates.bounded],
+    build: (history): ThrowCase => ({
+      ...throwingBase(history),
+      computed: history.computed,
+      filtered: true,
+      rows: [
+        rankedRow(0, 2),
+        throwingRow(1),
+        { ...rankedRow(2, 1), tag: `y` },
+        rankedRow(3, 1),
+      ],
+    }),
+  },
+  {
+    name: `an optimistic insert throws`,
+    enters: [throwStates.optimistic, throwStates.bounded],
+    build: (history): ThrowCase => ({
+      ...throwingBase(history),
+      computed: history.computed,
+      rows: [rankedRow(0, 2), rankedRow(2, 1)],
+      inserts: [throwingRow(100)],
+    }),
+  },
+  {
+    name: `an optimistic delete removes the throwing row`,
+    enters: [throwStates.hidden],
+    build: (history): ThrowCase => ({
+      ...throwingBase(history),
+      computed: history.computed,
+      afterGroup: history.afterGroup,
+      deletes: [1],
+    }),
+  },
+  {
+    name: `an eager Collection orders by the throwing field`,
+    enters: [throwStates.eager, throwStates.field, throwStates.bounded],
+    build: (history): ThrowCase => ({ ...throwingBase(history), eager: true }),
+  },
+  {
+    name: `two rows throw around a ranked row`,
+    enters: [throwStates.two, throwStates.bounded],
+    build: (history): ThrowCase => ({
+      ...throwingBase(history),
+      computed: history.computed,
+      rows: [throwingRow(0), rankedRow(1, 1), throwingRow(2)],
+    }),
+  },
+]
+
+const corruptThrowingOrder =
+  (wrong: Partial<ThrowObservation>) => (trace: ReadonlyArray<Observation>) =>
+    trace.map((entry) =>
+      entry.checkpoint === `snapshots returned`
+        ? {
+            ...entry,
+            value: { ...(entry.value as ThrowObservation), ...wrong },
+          }
+        : entry,
+    )
+
+oracleProperty({
+  id: `cursor.throwing-order-read`,
+  law: {
+    statement: `For every ordered snapshot, if two values of an order read that throws give different answers, currentStateAsChanges throws the error of a throwing read of a visible row that passes WHERE; if every value gives one answer, it returns that answer or throws such an error.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: when reading an orderBy term throws, the snapshot throws that error; it does not sort the row as nullish and it does not skip the row. Order terms are read "only when a comparison needs it" (getOrderedKeys). cursor.filtered-bounded-scan: the order applies to the visible rows that pass WHERE, as ORDER BY does in PostgreSQL and SQLite.`,
+    limits: `Integer ranks 0 to 3, null and undefined; the throwing term is a nested field or coalesce of it, alone or after one integer field; WHERE absent or one equality on another field; at most eight synced rows, two optimistic inserts, two optimistic deletes and two throwing rows; limits 1 to 3 plus the zero and unbounded snapshots. A WHERE that reads the throwing path, optimizedOnly, a manual index, a write of a throwing row under an index, the warning of a failed eager build, and a subscription's snapshot request are outside.`,
+  },
+  owns: [`src/collection/change-events.ts#currentStateAsChanges`],
+  histories: {
+    arbitrary: throwCase,
+    runs: 100,
+    fixedSeeds: [24910003],
+    states: Object.values(throwStates),
+    constructed: throwConstructions,
+  },
+  resolve: resolveThrowingOrder,
+  model: (plan) => plan,
+  driver: driveThrowingOrder,
+  check: (plan, trace) => checkThrowingOrder(plan, trace),
+  calibrations: [
+    {
+      name: `orders the throwing row as nullish and returns rows`,
+      law: throwLaw,
+      history: { constructed: `a field term throws between two ranked rows` },
+      corrupt: corruptThrowingOrder({ unbounded: [1, 2, 0] }),
+    },
+    {
+      name: `skips the throwing row of a computed term`,
+      law: throwLaw,
+      history: {
+        constructed: `a computed term throws between two ranked rows`,
+      },
+      corrupt: corruptThrowingOrder({ unbounded: [2, 0] }),
+    },
+    {
+      name: `returns a bounded prefix where the error is owed`,
+      law: throwLaw,
+      history: { constructed: `a field term throws between two ranked rows` },
+      corrupt: corruptThrowingOrder({ bounded: [] }),
+    },
+    {
+      name: `throws another error than the read threw`,
+      law: throwLaw,
+      history: { constructed: `a field term throws between two ranked rows` },
+      corrupt: corruptThrowingOrder({
+        unbounded: `threw Error: the rank of row 1 cannot be read`,
+      }),
+    },
+    {
+      name: `throws the error of a row that WHERE rejects`,
+      law: throwLaw,
+      history: { constructed: `the throwing row fails WHERE` },
+      corrupt: corruptThrowingOrder({ unbounded: errorOfRow(1) }),
+    },
+    {
+      name: `throws the error of a row that an optimistic delete hides`,
+      law: throwLaw,
+      history: {
+        constructed: `an optimistic delete removes the throwing row`,
+      },
+      corrupt: corruptThrowingOrder({ bounded: errorOfRow(1) }),
+    },
+    {
+      name: `returns a wrong order where no read is needed`,
+      law: throwLaw,
+      history: { constructed: `a second term throws in a group of its own` },
+      corrupt: corruptThrowingOrder({ unbounded: [1, 0, 2] }),
     },
   ],
 })
