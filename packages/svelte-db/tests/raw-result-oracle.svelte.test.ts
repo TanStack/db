@@ -8,8 +8,8 @@
  * This is a Svelte-specific refinement of the Frameworks coverage owner. Other
  * bindings may use proxies, as the shared row-snapshot oracle explicitly allows.
  * We judge enabled, single-source ordered queries at flushSync cuts, through
- * callback, config, supplied Collection and DbClient inputs. SSR, hydration,
- * disabled queries, arbitrary user proxies and performance ratios are outside
+ * builder callback, getter, config, supplied Collection and DbClient inputs.
+ * SSR, hydration, disabled queries, caller proxies and performance ratios are outside
  * this law. No timing threshold substitutes for observing wrapper identity.
  */
 import { types } from 'node:util'
@@ -30,11 +30,12 @@ import {
   pass,
   violation,
 } from '../../db/tests/oracle-config'
+import type { InitialQueryBuilder } from '@tanstack/db'
 import type { Observation } from '../../db/tests/oracle-config'
 
 type Row = { id: string; profile: { value: number }; tags: Array<string> }
 type Mode = `list` | `single`
-type Input = `callback` | `config` | `collection` | `client`
+type Input = `callback` | `getter` | `config` | `collection` | `client`
 type Write = { key: number; value: number; remove: boolean }
 type History = { count: number; value: number; writes: Array<Write> }
 
@@ -136,18 +137,49 @@ function selected(data: Row | Array<Row> | undefined): Array<Row> {
     tags: [...value.tags],
   }))
 }
-type Seen = {
+type Captured = {
+  shape: `array` | `row` | `absent`
   rows: Array<Row>
-  derived: Array<Row>
-  effect: Array<Row> | undefined
   raw: boolean
-  identity: boolean
   clone: Array<Row> | string
+  references: Array<Row>
+}
+type View = Omit<Captured, `references`> & { identity: boolean }
+type Seen = {
+  direct: View
+  derived: View
+  effect: View | undefined
+  stateKeys: Array<string | number>
+  directCallbackCalls: number
 }
 
-// A real Svelte effect root owns the public hook and both reactive consumers.
-// Read data itself before copying selected fields: normalization cannot hide a
-// proxy, detached row or structuredClone failure. Cleanup preserves failures.
+// Capture the promises where each consumer reads them. A getter that wraps
+// tracking callers must not escape through a later untracked read. Consumers
+// read data only: subscribing them to state would hide a missing data signal.
+function capture(data: Row | Array<Row> | undefined): Captured {
+  let clone: Captured[`clone`]
+  try {
+    clone = selected(structuredClone(data))
+  } catch (error) {
+    clone = String(error)
+  }
+  return {
+    shape: Array.isArray(data)
+      ? `array`
+      : data === undefined
+        ? `absent`
+        : `row`,
+    rows: selected(data),
+    raw: raw(data),
+    clone,
+    references: rowsOf(data),
+  }
+}
+
+// Mount the real hook in an effect root; read each consumer after flushSync.
+// Keep the previous zero-argument getter as its own receiving path. The direct
+// callback consumes the builder Svelte supplies; its zero-argument getter
+// probe throws before the invocation counter, so that probe cannot fake reach.
 function driver(mode: Mode, input: Input) {
   return async (
     history: History,
@@ -168,9 +200,10 @@ function driver(mode: Mode, input: Input) {
       lifetime.defer(() => client?.cleanup())
       lifetime.defer(() => source.cleanup({ dependents: true }))
       let read!: () => Seen
+      let directCallbackCalls = 0
       dispose = $effect.root(() => {
-        const build = () => {
-          const query = new Query()
+        const build = (q: InitialQueryBuilder) => {
+          const query = q
             .from({ row: source })
             .orderBy(({ row: value }) => value.id, `asc`)
           return mode === `single` ? query.findOne() : query
@@ -182,32 +215,38 @@ function driver(mode: Mode, input: Input) {
         const query = supplied
           ? useLiveQuery(supplied)
           : input === `callback`
-            ? useLiveQuery(build)
-            : useLiveQuery({ query: build, client })
-        const derived = $derived(selected(query.data))
-        let effect: Array<Row> | undefined
+            ? useLiveQuery((q: InitialQueryBuilder) => {
+                const result = build(q)
+                directCallbackCalls++
+                return result
+              })
+            : input === `getter`
+              ? useLiveQuery(() => build(new Query()))
+              : useLiveQuery({ query: build, client })
+        const derived = $derived(capture(query.data))
+        let effect: Captured | undefined
         $effect(() => {
-          effect = selected(query.data)
+          effect = capture(query.data)
         })
         read = () => {
-          const data = query.data
-          const rows = rowsOf(data)
-          let clone: Seen[`clone`]
-          try {
-            clone = selected(structuredClone(data))
-          } catch (error) {
-            clone = String(error)
+          // Resolve identity outside tracking, using the original consumer
+          // references. State reads must not add dependencies to the consumers.
+          const view = (seen: Captured): View => {
+            const { references, ...snapshot } = seen
+            return {
+              ...snapshot,
+              identity: references.every(
+                (value) => value === query.state.get(value.id),
+              ),
+            }
           }
           return {
-            rows: selected(data),
-            derived,
-            effect,
-            raw: raw(data),
-            identity: rows.every(
-              (value) => value === query.state.get(value.id),
-            ),
-            clone,
-          } satisfies Seen
+            direct: view(capture(query.data)),
+            derived: view(derived),
+            effect: effect ? view(effect) : undefined,
+            stateKeys: [...query.state.keys()].sort(),
+            directCallbackCalls,
+          }
         }
       })
       for (const step of steps(history)) {
@@ -223,11 +262,11 @@ function driver(mode: Mode, input: Input) {
   }
 }
 
-// Compare all channels at every modeled cut, including empty results. No
-// expected value comes from query.state: state supplies only the identity
-// relation, while authored writes determine every selected field independently.
+// Authored writes determine every selected value and exact keyed membership.
+// Judge public shape before normalization, including absent findOne results.
+// Each channel must independently preserve rawness, identity and cloning.
 function check(
-  _history: History,
+  mode: Mode,
   trace: ReadonlyArray<Observation>,
   expected: ReturnType<typeof model>,
 ) {
@@ -236,26 +275,110 @@ function check(
   for (const [index, wanted] of expected.entries()) {
     const entry = trace[index]!
     const seen = entry.value as Seen
-    const wrong =
+    const wrongCut =
       differs(
         wanted.checkpoint,
         `checkpoint order`,
         entry.checkpoint,
         wanted.checkpoint,
       ) ??
-      differs(wanted.checkpoint, `raw results`, seen.raw, true) ??
-      differs(wanted.checkpoint, `row identity`, seen.identity, true) ??
-      differs(wanted.checkpoint, `selected rows`, seen.rows, wanted.rows) ??
-      differs(wanted.checkpoint, `derived rows`, seen.derived, wanted.rows) ??
-      differs(wanted.checkpoint, `effect rows`, seen.effect, wanted.rows) ??
-      differs(wanted.checkpoint, `cloneable rows`, seen.clone, wanted.rows)
-    if (wrong) return wrong
+      differs(
+        wanted.checkpoint,
+        `keyed membership`,
+        seen.stateKeys,
+        wanted.rows.map((value) => value.id).sort(),
+      )
+    if (wrongCut) return wrongCut
+    for (const channel of [`direct`, `derived`, `effect`] as const) {
+      const value = seen[channel]
+      if (!value)
+        return violation(
+          wanted.checkpoint,
+          `consumer did not run`,
+          `${channel} observed`,
+        )
+      const shape =
+        mode === `list` ? `array` : wanted.rows.length ? `row` : `absent`
+      const wrong =
+        differs(wanted.checkpoint, `${channel} raw results`, value.raw, true) ??
+        differs(
+          wanted.checkpoint,
+          `${channel} result shape`,
+          value.shape,
+          shape,
+        ) ??
+        differs(
+          wanted.checkpoint,
+          `${channel} row identity`,
+          value.identity,
+          true,
+        ) ??
+        differs(
+          wanted.checkpoint,
+          `${channel} selected rows`,
+          value.rows,
+          wanted.rows,
+        ) ??
+        differs(
+          wanted.checkpoint,
+          `${channel} cloneable rows`,
+          value.clone,
+          wanted.rows,
+        )
+      if (wrong) return wrong
+    }
   }
   return pass
 }
+const cuts = [
+  `initial`,
+  `insert`,
+  `update`,
+  `delete`,
+  `empty`,
+  `reinsert`,
+  `replace reinserted`,
+  `empty again`,
+]
+const valueCalibrations = ([`direct`, `derived`, `effect`] as const).flatMap(
+  (channel) =>
+    ([`raw`, `identity`, `shape`, `rows`, `clone`] as const).map((field) => ({
+      name: `incorrect ${channel} ${field} observation`,
+      law: `${channel} ${field === `raw` ? `raw results` : field === `identity` ? `row identity` : field === `shape` ? `result shape` : field === `rows` ? `selected rows` : `cloneable rows`}`,
+      corrupt: (trace: ReadonlyArray<Observation>) => {
+        const at = trace.findIndex(
+          (entry) => (entry.value as Seen).direct.rows.length > 0,
+        )
+        if (at < 0) return undefined
+        return trace.map((entry, index) => {
+          if (index !== at) return entry
+          const seen = entry.value as Seen
+          const value = seen[channel]!
+          const wrong =
+            field === `raw` || field === `identity`
+              ? false
+              : field === `shape`
+                ? value.shape === `array`
+                  ? `row`
+                  : `array`
+                : []
+          return {
+            ...entry,
+            value: { ...seen, [channel]: { ...value, [field]: wrong } },
+          }
+        })
+      },
+    })),
+)
 
 for (const mode of [`list`, `single`] as const)
-  for (const input of [`callback`, `config`, `collection`, `client`] as const)
+  for (const input of [
+    `callback`,
+    `getter`,
+    `config`,
+    `collection`,
+    `client`,
+  ] as const)
     oracleProperty({
       id: `svelte.raw-result.${mode}.${input}`,
       law: {
@@ -269,27 +392,15 @@ for (const mode of [`list`, `single`] as const)
         runs: 8,
         fixedSeeds: [2490],
         states: [
-          `initial`,
-          `insert`,
-          `update`,
-          `delete`,
-          `empty`,
-          `reinsert`,
-          `replace reinserted`,
-          `empty again`,
+          ...cuts,
+          ...(input === `callback` ? [`builder callback invoked`] : []),
         ],
         constructed: [
           {
             name: `full source-write lifecycle`,
             enters: [
-              `initial`,
-              `insert`,
-              `update`,
-              `delete`,
-              `empty`,
-              `reinsert`,
-              `replace reinserted`,
-              `empty again`,
+              ...cuts,
+              ...(input === `callback` ? [`builder callback invoked`] : []),
             ],
             build: (history) => history,
           },
@@ -303,41 +414,35 @@ for (const mode of [`list`, `single`] as const)
       },
       model: (history) => model(history, mode),
       driver: driver(mode, input),
-      check,
-      reached: (_history, trace) =>
-        trace
+      check: (_history, trace, expected) => check(mode, trace, expected),
+      reached: (_history, trace) => [
+        ...trace
           .map((entry) => entry.checkpoint)
           .filter(
             (cut) => !cut.startsWith(`tail `) && !cut.startsWith(`drain `),
           ),
-      calibrations: (
-        [
-          [`raw`, `raw results`],
-          [`identity`, `row identity`],
-          [`derived`, `derived rows`],
-          [`effect`, `effect rows`],
-          [`clone`, `cloneable rows`],
-        ] as const
-      ).map(([field, law]) => ({
-        name: `incorrect ${field} observation`,
-        law,
-        corrupt: (trace: ReadonlyArray<Observation>) => {
-          const at = trace.findIndex(
-            (entry) => (entry.value as Seen).rows.length > 0,
-          )
-          if (at < 0) return undefined
-          return trace.map((entry, index) =>
-            index === at
-              ? {
-                  ...entry,
-                  value: {
-                    ...(entry.value as Seen),
-                    [field]:
-                      field === `raw` || field === `identity` ? false : [],
-                  },
-                }
-              : entry,
-          )
+        ...(input === `callback` &&
+        trace.some((entry) => (entry.value as Seen).directCallbackCalls > 0)
+          ? [`builder callback invoked`]
+          : []),
+      ],
+      calibrations: [
+        ...valueCalibrations,
+        {
+          name: `a stale key survives deletion`,
+          law: `keyed membership`,
+          corrupt: (trace: ReadonlyArray<Observation>) =>
+            trace.map((entry, index) =>
+              index === 0
+                ? {
+                    ...entry,
+                    value: {
+                      ...(entry.value as Seen),
+                      stateKeys: [...(entry.value as Seen).stateKeys, `stale`],
+                    },
+                  }
+                : entry,
+            ),
         },
-      })),
+      ],
     })

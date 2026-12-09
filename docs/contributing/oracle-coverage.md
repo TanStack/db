@@ -11095,9 +11095,15 @@ Within the Frameworks owner,
 `packages/svelte-db/tests/raw-result-oracle.svelte.test.ts` owns Svelte's
 raw-result refinement from #2490. Plain nested cloneable rows retain identity
 between `data` and keyed `state`, stay cloneable, and update `$derived` and
-`$effect` consumers after source writes. Eight receiving paths cross list and
-`findOne()` results with callback, config, supplied live-query Collection and
-DbClient inputs. Every generated history reaches insertion, replacement,
+`$effect` consumers after source writes. Ten receiving paths cross list and
+`findOne()` results with builder callback, getter, config, supplied live-query
+Collection and DbClient inputs. Rawness, cloneability, public result shape and
+selected values are captured separately inside each reactive consumer and in
+an untracked read. Each consumer's row references are compared with keyed state
+outside tracking; this avoids introducing state dependencies that could conceal
+a missing data signal. Exact state keys reject stale map entries. Direct builder
+callbacks have their own invocation reach; zero-argument getter probes cannot
+satisfy it. Every generated history reaches insertion, replacement,
 deletion, empty output, reinsertion, replacement after reinsertion and a second
 empty output, observed after `flushSync()` in a real Svelte effect root.
 
@@ -11109,3 +11115,10 @@ SSR owners retain those boundaries. Deep `$state`, in-place raw-array mutation
 and detached result-row mutants fail rawness, derived freshness and row identity,
 respectively. The oracle also calibrates rawness, identity, derived/effect
 freshness and cloning independently through its shared comparison.
+
+The multi-model follow-up review rejected four previously surviving mutants:
+tracking-only proxies, a rejected direct callback route, array-shaped findOne
+results and stale keyed state. The getter path was retained when the actual
+builder callback was added. Review and speed evidence is in
+`oracle-reviews/2026-12-08-svelte-review-follow-up.md` and
+`oracle-reviews/2026-12-08-svelte-speed.md`.
