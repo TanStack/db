@@ -14,6 +14,7 @@ export default {
       `tests/cursor-oracle.property.test.ts`,
       `tests/index-update-oracle.property.test.ts`,
       `tests/reverse-index-oracle.property.test.ts`,
+      `tests/stored-row-scan-oracle.property.test.ts`,
       `tests/query/custom-index-order-selection-oracle.test.ts`,
       `tests/query/mixed-index-order-oracle.test.ts`,
       `tests/query/where-predicate-publication-oracle.property.test.ts`,

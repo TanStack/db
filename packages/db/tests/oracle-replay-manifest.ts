@@ -1218,6 +1218,11 @@ const ownerGroups: ReadonlyArray<
     `scalar-continuation exact-width exact-local-order partial-width partial-local-order filtered-bounded-scan filtered-bounded-scan-host indexed-snapshot refused-limit-message repeat-construction`,
   ],
   [
+    `db/tests/stored-row-scan-oracle.property.test.ts`,
+    `stored-row-scan`,
+    `passing-rows`,
+  ],
+  [
     `db/tests/optimistic-history-outcomes-oracle.test.ts`,
     `collection-state`,
     `optimistic-outcomes`,
