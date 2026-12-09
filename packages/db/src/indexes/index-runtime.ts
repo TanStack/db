@@ -109,17 +109,18 @@ export function getIndexRuntimeFromConstructor<
 export function getCollectionIndexRuntime<
   TKey extends string | number = string | number,
 >(collection: CollectionLike<any, TKey>): IndexRuntime | undefined {
-  if (collection.indexes.size > 0) {
-    const first = collection.indexes.values().next().value as
-      IndexWithRuntime<TKey> | undefined
-    if (first?.[INDEX_RUNTIME]) return first[INDEX_RUNTIME]
-  }
-  const defaultType = (
-    collection as {
-      config?: { defaultIndexType?: IndexConstructorWithRuntime<TKey> }
-    }
-  ).config?.defaultIndexType
-  return defaultType?.[INDEX_RUNTIME]
+  // The first index supplies the runtime; a collection without one uses its
+  // default index type.
+  const first = collection.indexes.values().next().value as
+    IndexWithRuntime<TKey> | undefined
+  return (
+    first?.[INDEX_RUNTIME] ??
+    (
+      collection as {
+        config?: { defaultIndexType?: IndexConstructorWithRuntime<TKey> }
+      }
+    ).config?.defaultIndexType?.[INDEX_RUNTIME]
+  )
 }
 
 export function findCollectionIndex<TKey extends string | number>(
