@@ -188,7 +188,6 @@ export function currentStateAsChanges<
   }
 
   const expression = options.where
-  const scan = () => collect(createFilterFunctionFromExpression(expression))
   try {
     // Try to optimize the query using indexes
     const optimizationResult = optimizeCollectionExpression(
@@ -205,7 +204,8 @@ export function currentStateAsChanges<
         : createFilterFunctionFromExpression(expression)
       return collect(filterFn, optimizationResult.matchingKeys)
     }
-    if (!options.optimizedOnly) return scan()
+    if (!options.optimizedOnly)
+      return collect(createFilterFunctionFromExpression(expression))
   } catch (error) {
     // If anything goes wrong with the where clause, fall back to full scan
     console.warn(
