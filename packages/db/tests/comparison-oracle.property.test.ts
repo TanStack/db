@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect } from 'vitest'
+import { beforeEach, describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { Temporal } from 'temporal-polyfill'
 import {
@@ -13,6 +13,14 @@ import { DEFAULT_COMPARE_OPTIONS } from '../src/utils'
 import { compileExpression } from '../src/query/compiler/evaluators.js'
 import { eq, gt, gte, lt, lte } from '../src/query/builder/functions.js'
 import { PropRef } from '../src/query/ir.js'
+import { createCollection } from '../src/collection/index.js'
+import { BasicIndex } from '../src/indexes/basic-index.js'
+import { BTreeIndex } from '../src/indexes/btree-index.js'
+import { ReverseIndex } from '../src/indexes/reverse-index.js'
+import { Query } from '../src/query/index.js'
+import { createLiveQueryCollection } from '../src/query/live-query-collection.js'
+import { createPooledLiveQuery } from '../src/query/pooled-live-query.js'
+import { mockSyncCollectionOptions, withOracleCleanup } from './utils.js'
 import {
   differs,
   oracleProperty,
@@ -1845,10 +1853,14 @@ describe(`collation, array and symbol order`, () => {
 })
 
 /**
- * Order across kinds. This section owns the sign that `makeComparator(options)`
- * and `makeComparator(options, 'index')` return for two non-null values of
- * different kinds, and the sign an index returns where a scan has none. It
- * owns `src/utils/comparison.ts#makeComparator` and `#ascComparator`.
+ * Order across kinds. This section owns the order in which every sorting
+ * path puts two non-null values of different kinds: the sign that
+ * `makeComparator(options)` and `makeComparator(options, 'index')` return,
+ * the sign an index returns where a scan has none, and the row order of each
+ * production path that sorts with them. It owns
+ * `src/utils/comparison.ts#makeComparator` and `#ascComparator`, and through
+ * the path drivers below the ordered reads of the indexes, snapshots, live
+ * queries and subscriptions.
  *
  * ```ts
  * makeComparator(asc)(new Date(5), 10) // → negative: a Date orders as its timestamp among numbers
@@ -1857,6 +1869,7 @@ describe(`collation, array and symbol order`, () => {
  * makeComparator(asc)(instant, plainDate) // → throws TypeError
  * makeComparator(asc, 'index')(a, b) // → the sign of makeComparator(asc)(a, b), when the scan orders a and b
  * makeComparator(asc, 'index')(instant, plainDate) // → negative: Temporal types order by name
+ * index.takeFromStart(n) // → the rows in the order of the comparator, on every sorting path
  * ```
  *
  * A sort of one column must not depend on whether an index serves it. Before
@@ -1874,14 +1887,17 @@ describe(`collation, array and symbol order`, () => {
  * Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: when values of
  * different kinds meet in an ordering, TanStack DB follows SQLite and
  * PostgreSQL, the unindexed sort agrees with the indexed one, and
- * `ascComparator` uses the index rule for mixed kinds. The index rule is the
+ * `ascComparator` uses the index rule for mixed kinds. Sorting is consistent:
+ * every production path that orders values orders them the same way, so an
+ * index too orders bigint, boolean, number and Date by value, and the law
+ * has a production driver for each sorting path. The index rule is the
  * list above with the object kinds `Array`, `Binary`, `Object` and the
  * Temporal tags in code-unit order. It replaces "primitives precede
  * objects": a string now follows an object, and NaN follows the numeric
  * class only. SQLite compares INTEGER and REAL values numerically
  * (sqlite.org/datatype3.html, "Sort Order"), and a provider that pages a
  * column of numbers and bigints returns them in that order, so the numeric
- * class stays one class in a scan.
+ * class is one class in a scan and in an index.
  *
  * - Mixed-kind order: for every two non-null values of different kinds a
  *   scan comparator returns the sign of their classes' places; within the
@@ -1889,8 +1905,7 @@ describe(`collation, array and symbol order`, () => {
  *   values of different types have no scan order: the comparator throws a
  *   TypeError, as `compareTemporalValues` documents.
  * - Scope agreement: for every pair that a scan orders, the index comparator
- *   returns the same sign as the scan comparator, in both argument orders,
- *   except for a bigint or a boolean beside a numeric value of another type.
+ *   returns the same sign as the scan comparator, in both argument orders.
  * - Index-only order: an index must store every value, so where a scan
  *   throws or orders by identity it returns a sign that depends on content
  *   alone. Two Temporal types order by class. Two binary values order by
@@ -1898,10 +1913,7 @@ describe(`collation, array and symbol order`, () => {
  *   values, or two Durations with calendar units, tie exactly when their
  *   fields are equal, and otherwise order one way that the reversed call
  *   reverses and fresh copies repeat. A Duration with calendar units is a
- *   class of its own after the other Durations. An index also keeps its
- *   earlier order inside the numeric class: every bigint, then every
- *   boolean, then numbers and Dates by value. An index whose values mix these types
- *   serves no ordered read, so no query result shows that order.
+ *   class of its own after the other Durations.
  *
  * Descending direction reverses every sign and no throw.
  *
@@ -1925,9 +1937,7 @@ describe(`collation, array and symbol order`, () => {
  * Functions, arrays whose elements mix kinds, cross-realm values and boxed
  * primitives are not generated. Two binary values, two `PlainMonthDay`
  * values and two calendar Durations are outside scope agreement: a scan
- * orders the first by identity and throws on the others. So is a bigint or
- * a boolean beside a numeric value of another type, which an index orders
- * by type name.
+ * orders the first by identity and throws on the others.
  */
 const kindClasses = [
   [`bigint`, `boolean`, `number`, `NaN`, `Date`, `invalid Date`],
@@ -1977,9 +1987,6 @@ const numericValue = (kind: Kind, at: number): number =>
     : kind === `boolean`
       ? Number(at > 0)
       : at
-// An index's places inside the numeric class.
-const indexNumericPlace = (kind: Kind): number =>
-  kind === `bigint` ? 0 : kind === `boolean` ? 1 : 2
 const kindsOf = ({ kinds: pair }: KindHistory) =>
   pair.split(` and `) as [Kind, Kind]
 
@@ -2003,13 +2010,10 @@ function owedKindOrder(
         ? `threw TypeError`
         : classes !== 0
           ? sign(classes)
-          : scope === `index` &&
-              indexNumericPlace(leftKind) !== indexNumericPlace(rightKind)
-            ? sign(indexNumericPlace(leftKind) - indexNumericPlace(rightKind))
-            : sign(
-                numericValue(leftKind, history.left) -
-                  numericValue(rightKind, history.right),
-              )
+          : sign(
+              numericValue(leftKind, history.left) -
+                numericValue(rightKind, history.right),
+            )
   return typeof ascending === `number` && history.direction === `desc`
     ? sign(0 - ascending)
     : ascending
@@ -2019,7 +2023,7 @@ function owedKindOrder(
 // pairs that an earlier rule ordered differently: numbers before every Date,
 // primitives before objects, NaN after every value, and JavaScript's
 // relational operators on a numeric string. The numeric state names the pairs
-// that a scan orders by value and an index by type name.
+// whose values order against their type names, as an index once ordered them.
 const kindStates = {
   dateAmongNumbers: `a Date before a greater number`,
   nonFiniteAmongNumbers: `NaN or an invalid Date beside another numeric value`,
@@ -2137,8 +2141,7 @@ function reachedKindStates(history: KindHistory): Array<string> {
 // kinds that a scan decides, the pairs on which both scopes owe one sign, and
 // the pairs that an index orders in its own way. The two Durations are one
 // Temporal type, whose scan order belongs to `Temporal.Duration.compare`, so
-// that pair is an index-only pair. So is a pair of two of bigint, boolean and
-// number.
+// that pair is an index-only pair.
 const allKindPairs = kinds.flatMap((left) =>
   kinds.map((right) => ({
     left,
@@ -2154,9 +2157,7 @@ const mixedKindPairs = allKindPairs
 const indexOrdersAlone = ({ left, right }: { left: Kind; right: Kind }) =>
   left === right
     ? unorderedInScan.includes(left)
-    : (isTemporalKind(left) && isTemporalKind(right)) ||
-      (classOf(left) === classOf(right) &&
-        indexNumericPlace(left) !== indexNumericPlace(right))
+    : isTemporalKind(left) && isTemporalKind(right)
 const agreeingKindPairs = allKindPairs
   .filter((pair) => !indexOrdersAlone(pair))
   .map(({ pair }) => pair)
@@ -2645,9 +2646,9 @@ describe(`order across kinds`, () => {
   oracleProperty({
     id: `comparison.scope-agreement`,
     law: {
-      statement: `For every pair of non-null values that a scan comparator orders, except a bigint or a boolean beside a numeric value of another type, makeComparator(options, 'index') returns the same sign as makeComparator(options) for the pair and for the reversed pair.`,
-      authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the unindexed sort must agree with the indexed one.`,
-      limits: `The value shapes of the mixed-kind law, with pairs of one kind added. Outside the law: two Temporal values of different types, two PlainMonthDay values and two Durations with calendar units, where a scan comparator throws; two binary values, which a scan orders by identity and an index by bytes; and a bigint or a boolean beside a number, a Date or the other of the two, which a scan orders by value and an index by type name.`,
+      statement: `For every pair of non-null values that a scan comparator orders, makeComparator(options, 'index') returns the same sign as makeComparator(options) for the pair and for the reversed pair.`,
+      authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the unindexed sort must agree with the indexed one, and sorting is consistent: an index orders bigint, boolean, number and Date by value, as a scan does.`,
+      limits: `The value shapes of the mixed-kind law, with pairs of one kind added. Outside the law: two Temporal values of different types, two PlainMonthDay values and two Durations with calendar units, where a scan comparator throws; and two binary values, which a scan orders by identity and an index by bytes.`,
     },
     owns: [`src/utils/comparison.ts#makeComparator`],
     histories: {
@@ -2659,6 +2660,7 @@ describe(`order across kinds`, () => {
         kindStates.scopesOnOneKind,
         kindStates.scopesOnPlainObjects,
         kindStates.scopesDescending,
+        kindStates.numericKindsAgainstValues,
       ],
       measured: [
         kindStates.dateAmongNumbers,
@@ -2712,6 +2714,14 @@ describe(`order across kinds`, () => {
             direction: `desc`,
           }),
         },
+        {
+          // An index once ordered these by type name: every bigint, then
+          // every boolean, then every number.
+          name: `a bigint above a number in both scopes`,
+          enters: [kindStates.numericKindsAgainstValues],
+          build: (base): KindHistory =>
+            kindsHistory(base, `bigint`, `number`, high(base), low(base)),
+        },
       ],
     },
     model: (history) => owedKindOrder(history, `index`),
@@ -2753,6 +2763,12 @@ describe(`order across kinds`, () => {
         corrupt: reversedIndex,
       },
       {
+        name: `an index puts a bigint before a smaller number`,
+        law: `scope agreement`,
+        history: { constructed: `a bigint above a number in both scopes` },
+        corrupt: reversedIndex,
+      },
+      {
         name: `an index ties two unequal values of one kind`,
         law: `scope agreement`,
         history: { constructed: `two values of one kind in both scopes` },
@@ -2768,8 +2784,8 @@ describe(`order across kinds`, () => {
   oracleProperty({
     id: `comparison.index-only-order`,
     law: {
-      statement: `For every pair of non-null values that a scan comparator throws on or orders by identity, makeComparator(options, 'index') returns a sign that depends on content alone: two Temporal values of different types order by their classes, with a Duration that has calendar units after the other Durations; two binary values order by their bytes; two PlainMonthDay values, or two Durations with calendar units, tie exactly when their fields are equal and otherwise order one way; the reversed pair has the opposite sign and fresh copies have the same sign. Inside the numeric class it orders every bigint before every boolean before every number and Date.`,
-      authority: `An index stores every indexed value, so its comparator is total and cannot depend on identity (the index comparator contract of this owner). The classes are the list of the decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09, which also leaves the index order unchanged: that is the authority for the type-name order of bigint, boolean and number. Byte order for binary values follows SQLite's BLOB order (memcmp, sqlite.org/datatype3.html, "Sort Order"); equal bytes tie as binary-ID equality requires (#779).`,
+      statement: `For every pair of non-null values that a scan comparator throws on or orders by identity, makeComparator(options, 'index') returns a sign that depends on content alone: two Temporal values of different types order by their classes, with a Duration that has calendar units after the other Durations; two binary values order by their bytes; two PlainMonthDay values, or two Durations with calendar units, tie exactly when their fields are equal and otherwise order one way; the reversed pair has the opposite sign and fresh copies have the same sign.`,
+      authority: `An index stores every indexed value, so its comparator is total and cannot depend on identity (the index comparator contract of this owner). The classes are the list of the decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09. Byte order for binary values follows SQLite's BLOB order (memcmp, sqlite.org/datatype3.html, "Sort Order"); equal bytes tie as binary-ID equality requires (#779).`,
       limits: `One-byte binary values, PlainMonthDay values in January, Durations of months only. Which of two unequal PlainMonthDay values or calendar Durations comes first is not claimed.`,
     },
     owns: [`src/utils/comparison.ts#makeComparator`],
@@ -2783,7 +2799,6 @@ describe(`order across kinds`, () => {
         kindStates.unorderedTemporal,
         kindStates.calendarAndDuration,
         kindStates.indexTemporalTypes,
-        kindStates.numericKindsAgainstValues,
       ],
       measured: [
         kindStates.twoTemporalTypes,
@@ -2832,12 +2847,6 @@ describe(`order across kinds`, () => {
               base.left,
               base.right,
             ),
-        },
-        {
-          name: `a bigint above a number in an index`,
-          enters: [kindStates.numericKindsAgainstValues],
-          build: (base): KindHistory =>
-            kindsHistory(base, `bigint`, `number`, high(base), low(base)),
         },
         {
           name: `a PlainDate beside another Temporal type in an index`,
@@ -2907,12 +2916,6 @@ describe(`order across kinds`, () => {
         name: `puts a calendar Duration before a Duration`,
         law: `index-only order`,
         history: { constructed: `a calendar Duration beside a Duration` },
-        corrupt: reversedIndex,
-      },
-      {
-        name: `orders a bigint and a number by value in an index`,
-        law: `index-only order`,
-        history: { constructed: `a bigint above a number in an index` },
         corrupt: reversedIndex,
       },
       {
@@ -3047,6 +3050,1077 @@ describe(`order across kinds`, () => {
             ...entry,
             value: { eq: false, gt: false, gte: false, lt: false, lte: false },
           })),
+      },
+    ],
+  })
+})
+
+/**
+ * The same law on every sorting path. The properties above judge the
+ * comparator. The ones below judge each production path that orders rows
+ * with it, against the same model: an index's ordered reads, natively and
+ * through `ReverseIndex`; `currentStateAsChanges` with `orderBy`, on a scan
+ * and on an index; a live-query Collection's `orderBy`, with and without
+ * `limit`; a pooled live query's group order; and the ordered snapshot of a
+ * subscription. A path that sorts its own way breaks the law even when the
+ * comparator keeps it: before the decision an index put `10n` before `2`.
+ *
+ * A history is a set of rows whose values have different kinds, one row of
+ * each kind and at most one Temporal value, so every two rows have a scan
+ * order and both scopes owe one sign. The model sorts the rows with the pair
+ * rule above and groups the rows it ties: `2` and `2n`, `1` and `true`, NaN
+ * and an invalid Date. A path may put the rows of one group in any order;
+ * the check holds it to the order of the groups, and a bounded read to a
+ * prefix of that order. Each driver records the row ids that its path
+ * returns, or the name of the error it throws, at the checkpoint after the
+ * read. A path that holds rows before more rows arrive is read twice: after
+ * it is ready, and after the rest arrive in one sync transaction.
+ *
+ * Limits: no null values, which their own owners judge; one row of each
+ * kind, so the order within a kind belongs to the same-type properties. The
+ * cursor that `requestLimitedSnapshot` builds for a provider is a predicate
+ * that the provider evaluates and encodes no local order; the cursor owners
+ * judge it. The ordered snapshot reads one page from an index that the
+ * driver gives it; the planner gives it only an index whose values have one
+ * type domain, so the planner's admission is not judged here.
+ */
+type KindRow = { kind: Kind; at: number }
+type RowsHistory = {
+  direction: `asc` | `desc`
+  mode: `lexical` | `locale`
+  rows: Array<KindRow>
+  // How many rows a path holds before the rest arrive.
+  held: number
+  // A bound on the read; 0 reads every row.
+  limit: number
+  // The position of the row whose value bounds a read after a value.
+  from: number
+  route: `scan` | `index`
+  index: `BTreeIndex` | `BasicIndex`
+}
+
+// One row of each kind; all Temporal types share one key, so a history holds
+// at most one Temporal value.
+const rowKindKey = ({ kind }: KindRow) =>
+  isTemporalKind(kind) ? `Temporal` : kind
+const arbitraryRowsHistory: fc.Arbitrary<RowsHistory> = fc.record({
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+  mode: fc.constantFrom(`lexical` as const, `locale` as const),
+  rows: fc.uniqueArray(
+    fc.record({ kind: fc.constantFrom(...kinds), at: arbitraryOrderNumber }),
+    { minLength: 2, maxLength: 6, selector: rowKindKey },
+  ),
+  held: fc.integer({ min: 1, max: 6 }),
+  limit: fc.integer({ min: 0, max: 6 }),
+  from: fc.integer({ min: 0, max: 5 }),
+  route: fc.constantFrom(`scan` as const, `index` as const),
+  index: fc.constantFrom(`BTreeIndex` as const, `BasicIndex` as const),
+})
+
+const rowId = (position: number) => `r${position}`
+const heldCount = ({ rows, held }: RowsHistory) => Math.min(held, rows.length)
+const fromRow = ({ rows, from }: RowsHistory) => from % rows.length
+
+// The model: the pair rule of the mixed-kind law, applied to two rows. Every
+// two rows of this grammar have different kinds and at most one Temporal
+// value, so the rule owes a sign.
+function rowSign(history: RowsHistory, left: KindRow, right: KindRow): number {
+  const owed = owedKindOrder(
+    {
+      direction: history.direction,
+      mode: history.mode,
+      kinds: `${left.kind} and ${right.kind}`,
+      left: left.at,
+      right: right.at,
+    },
+    `values`,
+  )
+  if (typeof owed !== `number`)
+    throw new Error(`the row grammar admitted ${left.kind} and ${right.kind}`)
+  return owed
+}
+
+// The rows at `positions` in the owed order, as groups of tied rows.
+function orderGroups(
+  history: RowsHistory,
+  positions: ReadonlyArray<number>,
+): Array<Array<string>> {
+  const sorted = [...positions].sort((a, b) =>
+    rowSign(history, history.rows[a]!, history.rows[b]!),
+  )
+  const groups: Array<Array<number>> = []
+  for (const position of sorted) {
+    const group = groups[groups.length - 1]
+    if (
+      group &&
+      rowSign(history, history.rows[group[0]!]!, history.rows[position]!) === 0
+    )
+      group.push(position)
+    else groups.push([position])
+  }
+  return groups.map((group) => group.map(rowId))
+}
+
+type OwedRows = {
+  all: Array<Array<string>>
+  held: Array<Array<string>>
+  // The rows strictly after the `from` row, and the rows not before it.
+  after: Array<Array<string>>
+  notBefore: Array<string>
+}
+
+function owedRows(history: RowsHistory): OwedRows {
+  const positions = history.rows.map((_, position) => position)
+  const from = history.rows[fromRow(history)]!
+  const sideOfFrom = (position: number) =>
+    rowSign(history, history.rows[position]!, from)
+  return {
+    all: orderGroups(history, positions),
+    held: orderGroups(history, positions.slice(0, heldCount(history))),
+    after: orderGroups(
+      history,
+      positions.filter((position) => sideOfFrom(position) > 0),
+    ),
+    notBefore: positions
+      .filter((position) => sideOfFrom(position) >= 0)
+      .map(rowId)
+      .sort(),
+  }
+}
+
+// The owed ids in the order that the observation chose inside each group,
+// cut to `count`. An observation that keeps the law equals it.
+function owedSequence(
+  groups: Array<Array<string>>,
+  seen: unknown,
+  count = Infinity,
+): Array<string> {
+  const order = Array.isArray(seen) ? (seen as Array<unknown>) : []
+  const rank = (id: string) => {
+    const at = order.indexOf(id)
+    return at === -1 ? Infinity : at
+  }
+  return groups
+    .flatMap((group) => [...group].sort((a, b) => rank(a) - rank(b)))
+    .slice(0, count)
+}
+
+const boundOf = ({ limit, rows }: RowsHistory) =>
+  limit > 0 ? limit : rows.length
+
+// The value a row holds, built once per path so a symbol keeps its identity.
+const rowValues = (history: RowsHistory) =>
+  history.rows.map(({ kind, at }, position) => ({
+    id: rowId(position),
+    value: kindOperand(kind, at),
+  }))
+type ValueRow = ReturnType<typeof rowValues>[number]
+
+const rowOptions = (history: RowsHistory): CompareOptions => ({
+  direction: history.direction,
+  nulls: `first`,
+  ...(history.mode === `locale`
+    ? { stringSort: `locale`, locale: `en` }
+    : { stringSort: `lexical` }),
+})
+const valueOrderBy = (history: RowsHistory) => [
+  { expression: new PropRef([`value`]), compareOptions: rowOptions(history) },
+]
+
+function readIds(read: () => Iterable<string | number>): unknown {
+  try {
+    return [...read()].map(String)
+  } catch (error) {
+    return `threw ${error instanceof Error ? error.name : typeof error}`
+  }
+}
+
+// The row states. Each is a predicate of the history, apart from the index
+// route of a snapshot, which the snapshot driver records.
+const rowStates = {
+  numericAgainstTypeNames: `rows of bigint, boolean and number whose values order against their type names`,
+  numericTie: `two numeric rows of different kinds and one value`,
+  stringAndObject: `a string row beside an array, a binary or a plain object`,
+  descending: `rows in descending order`,
+  afterInside: `a read after a value with rows on both sides of it`,
+  servedByIndex: `an ordered snapshot that an index serves`,
+  boundedScan: `a bounded scan that drops rows from its prefix`,
+  arrived: `rows that arrive after the path is ready`,
+  bounded: `a bounded read of fewer rows than the source holds`,
+} as const
+
+function reachedRowStates(
+  history: RowsHistory,
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+): Array<string> {
+  const { rows } = history
+  const value = (row: KindRow) => numericValue(row.kind, row.at)
+  const of = (kind: Kind) => rows.find((row) => row.kind === kind)
+  const numericKinds = [`bigint`, `boolean`, `number`] as const
+  const typeOrderBroken = numericKinds.some((first, place) =>
+    numericKinds.slice(place + 1).some((second) => {
+      const a = of(first)
+      const b = of(second)
+      return a !== undefined && b !== undefined && value(a) > value(b)
+    }),
+  )
+  const numeric = rows.filter((row) => classOf(row.kind) === 0)
+  const tie = numeric.some((row, place) =>
+    numeric.slice(place + 1).some((other) => value(other) === value(row)),
+  )
+  const from = rows[fromRow(history)]!
+  const sides = rows.map((row) => rowSign(history, row, from))
+  const reached: Array<string> = []
+  const enter = (entered: boolean, state: string) => {
+    if (entered) reached.push(state)
+  }
+  enter(typeOrderBroken, rowStates.numericAgainstTypeNames)
+  enter(tie, rowStates.numericTie)
+  enter(
+    of(`string`) !== undefined &&
+      plainObjectKinds.some((kind) => of(kind) !== undefined),
+    rowStates.stringAndObject,
+  )
+  enter(history.direction === `desc`, rowStates.descending)
+  enter(sides.includes(-1) && sides.includes(1), rowStates.afterInside)
+  enter(
+    trace.some(
+      ({ checkpoint, value: route }) =>
+        checkpoint === `route` && route === `index`,
+    ),
+    rowStates.servedByIndex,
+  )
+  enter(
+    history.route === `scan` &&
+      history.limit > 0 &&
+      rows.length >= 2 * history.limit,
+    rowStates.boundedScan,
+  )
+  enter(heldCount(history) < rows.length, rowStates.arrived)
+  enter(history.limit > 0 && history.limit < rows.length, rowStates.bounded)
+  return reached
+}
+
+// Constructed histories put chosen rows first and keep the generated rows
+// whose kinds they leave free, up to six rows.
+function withRows(
+  base: RowsHistory,
+  chosen: Array<KindRow>,
+  changes: Partial<RowsHistory> = {},
+): RowsHistory {
+  const keys = new Set(chosen.map(rowKindKey))
+  return {
+    ...base,
+    rows: [
+      ...chosen,
+      ...base.rows.filter((row) => !keys.has(rowKindKey(row))),
+    ].slice(0, 6),
+    ...changes,
+  }
+}
+const rowLow = (base: RowsHistory) => Math.min(base.rows[0]!.at, 2)
+const rowHigh = (base: RowsHistory) =>
+  Math.max(base.rows[1]!.at, rowLow(base) + 1)
+const bigintAboveNumber = (base: RowsHistory): Array<KindRow> => [
+  { kind: `bigint`, at: rowHigh(base) },
+  { kind: `number`, at: rowLow(base) },
+]
+// A number and a bigint, or a number and a boolean, of one value.
+const numericTieRows = (base: RowsHistory): Array<KindRow> => {
+  const at = base.rows[0]!.at
+  return base.rows[1]!.at % 2 === 0
+    ? [
+        { kind: `number`, at },
+        { kind: `bigint`, at },
+      ]
+    : [
+        { kind: `boolean`, at },
+        { kind: `number`, at: Number(at > 0) },
+      ]
+}
+const stringAndObjectRows = (base: RowsHistory): Array<KindRow> => [
+  { kind: `string`, at: base.rows[0]!.at },
+  {
+    kind: plainObjectKinds[(base.rows[1]!.at + 3) % 3]!,
+    at: base.rows[1]!.at,
+  },
+]
+
+function checkRows(
+  checkpoint: string,
+  seen: unknown,
+  owed: unknown,
+): ReturnType<typeof differs> {
+  return differs(checkpoint, `mixed-kind order`, seen, owed)
+}
+const seenAt = (
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  checkpoint: string,
+) => trace.find((entry) => entry.checkpoint === checkpoint)?.value
+
+// A calibration replaces one recorded read with its reverse, or the
+// recorded reads of a checkpoint with a wrong value.
+function reverseRead(checkpoint: string, field?: string) {
+  return (trace: ReadonlyArray<{ checkpoint: string; value: unknown }>) =>
+    trace.map((entry) => {
+      if (entry.checkpoint !== checkpoint) return entry
+      if (field === undefined)
+        return {
+          ...entry,
+          value: [...(entry.value as Array<string>)].reverse(),
+        }
+      const value = entry.value as Record<string, Array<string>>
+      return {
+        ...entry,
+        value: { ...value, [field]: [...value[field]!].reverse() },
+      }
+    })
+}
+
+// A property measures every row state that it does not require.
+const otherRowStates = (required: ReadonlyArray<string>) =>
+  Object.values(rowStates).filter((state) => !required.includes(state))
+
+const rowCampaignRuns = 25
+// The row properties are new campaigns with their own seed and budget.
+const rowFixedSeed = 20261209
+const rowsAuthority = `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: ordering of values of different kinds follows SQLite and PostgreSQL, and sorting is consistent: every production path that orders values orders them the same way. An index joins the numeric class: bigint, boolean, number and Date (as its timestamp) order by value, with NaN and an invalid Date last in the class. The law has a production driver for each sorting path.`
+const rowsStatement = `For every set of rows whose non-null values have different kinds, every production path that orders the rows returns them in the order of the mixed-kind law: by their classes' places, and inside the numeric class by value, a Date as its timestamp and a boolean as 0 or 1, with NaN and an invalid Date tied last; rows that the law ties come in either order, descending direction reverses the order, and a bounded read returns a prefix of it.`
+
+describe(`order across kinds on every sorting path`, () => {
+  // The index path: the comparator in index scope, as BTreeIndex and
+  // BasicIndex store and read with it, and ReverseIndex over an index of the
+  // other direction, as the planner reads an index for the opposite order.
+  oracleProperty({
+    id: `comparison.mixed-kind-order.index`,
+    law: {
+      statement: rowsStatement,
+      authority: rowsAuthority,
+      limits: `takeFromStart, take after a stored value and rangeQuery from it, on BTreeIndex and BasicIndex built from the rows in one pass, natively and through ReverseIndex with nulls first; no update or removal, which the index-update owner judges.`,
+    },
+    owns: [
+      `src/utils/comparison.ts#makeComparator`,
+      `src/indexes/btree-index.ts#BTreeIndex.takeFromStart`,
+      `src/indexes/btree-index.ts#BTreeIndex.take`,
+      `src/indexes/btree-index.ts#BTreeIndex.rangeQuery`,
+      `src/indexes/basic-index.ts#BasicIndex.takeFromStart`,
+      `src/indexes/basic-index.ts#BasicIndex.take`,
+      `src/indexes/basic-index.ts#BasicIndex.rangeQuery`,
+      `src/indexes/reverse-index.ts#ReverseIndex.takeFromStart`,
+      `src/indexes/reverse-index.ts#ReverseIndex.take`,
+    ],
+    histories: {
+      arbitrary: arbitraryRowsHistory,
+      runs: campaignRuns,
+      fixedSeeds: [rowFixedSeed],
+      states: [
+        rowStates.numericAgainstTypeNames,
+        rowStates.numericTie,
+        rowStates.stringAndObject,
+        rowStates.descending,
+        rowStates.afterInside,
+      ],
+      measured: otherRowStates([
+        rowStates.numericAgainstTypeNames,
+        rowStates.numericTie,
+        rowStates.stringAndObject,
+        rowStates.descending,
+        rowStates.afterInside,
+      ]),
+      constructed: [
+        {
+          name: `a bigint above a number in an index`,
+          enters: [rowStates.numericAgainstTypeNames],
+          build: (base): RowsHistory => withRows(base, bigintAboveNumber(base)),
+        },
+        {
+          name: `two numeric rows of one value in an index`,
+          enters: [rowStates.numericTie],
+          build: (base): RowsHistory => withRows(base, numericTieRows(base)),
+        },
+        {
+          name: `a string beside an object in an index`,
+          enters: [rowStates.stringAndObject],
+          build: (base): RowsHistory =>
+            withRows(base, stringAndObjectRows(base)),
+        },
+        {
+          name: `a bigint above a number in a descending index`,
+          enters: [rowStates.numericAgainstTypeNames, rowStates.descending],
+          build: (base): RowsHistory =>
+            withRows(base, bigintAboveNumber(base), { direction: `desc` }),
+        },
+        {
+          // The number lies between the boolean and the bigint.
+          name: `a read after a number between two numeric rows`,
+          enters: [rowStates.afterInside],
+          build: (base): RowsHistory =>
+            withRows(
+              base,
+              [
+                { kind: `boolean`, at: -1 },
+                { kind: `number`, at: 1 },
+                { kind: `bigint`, at: base.rows[0]!.at > 0 ? 3 : 2 },
+              ],
+              { from: 1, direction: `asc` },
+            ),
+        },
+      ],
+    },
+    model: owedRows,
+    reached: reachedRowStates,
+    driver: (plan, observe) => {
+      const IndexType = plan.index === `BTreeIndex` ? BTreeIndex : BasicIndex
+      const options = rowOptions(plan)
+      const build = (compareOptions: CompareOptions) => {
+        const index = new IndexType<string>(
+          1,
+          new PropRef([`value`]),
+          undefined,
+          { compareOptions },
+        )
+        index.build(values.map((row) => [row.id, row] as const))
+        return index
+      }
+      const values = rowValues(plan)
+      const n = values.length
+      const from = values[fromRow(plan)]!.value
+      const native = build(options)
+      const reverse = new ReverseIndex(
+        build({
+          ...options,
+          direction: plan.direction === `asc` ? `desc` : `asc`,
+        }),
+        true,
+      )
+      observe(`index read`, {
+        native: readIds(() => native.takeFromStart(n)),
+        reversed: readIds(() => reverse.takeFromStart(n)),
+        after: readIds(() => native.take(n, from)),
+        reversedAfter: readIds(() => reverse.take(n, from)),
+        range: readIds(() =>
+          [...native.rangeQuery({ from, fromInclusive: true })].sort(),
+        ),
+      })
+    },
+    check: (_plan, trace, owed) => {
+      const seen = seenAt(trace, `index read`) as
+        Record<string, unknown> | undefined
+      return (
+        checkRows(`index read`, seen, {
+          native: owedSequence(owed.all, seen?.native),
+          reversed: owedSequence(owed.all, seen?.reversed),
+          after: owedSequence(owed.after, seen?.after),
+          reversedAfter: owedSequence(owed.after, seen?.reversedAfter),
+          range: owed.notBefore,
+        }) ?? pass
+      )
+    },
+    calibrations: [
+      {
+        name: `an index puts a bigint before a smaller number`,
+        law: `mixed-kind order`,
+        history: { constructed: `a bigint above a number in an index` },
+        corrupt: reverseRead(`index read`, `native`),
+      },
+      {
+        name: `a reversed index reads in the stored order`,
+        law: `mixed-kind order`,
+        history: {
+          constructed: `a bigint above a number in a descending index`,
+        },
+        corrupt: reverseRead(`index read`, `reversed`),
+      },
+      {
+        name: `a read after a value starts at the wrong end`,
+        law: `mixed-kind order`,
+        history: {
+          constructed: `a read after a number between two numeric rows`,
+        },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `index read`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as object),
+                    after: [`r0`],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `a range from a value leaves out its tied row`,
+        law: `mixed-kind order`,
+        history: { constructed: `two numeric rows of one value in an index` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `index read`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as Record<string, Array<string>>),
+                    range: (
+                      entry.value as Record<string, Array<string>>
+                    ).range!.filter((id) => id !== `r1`),
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  // The snapshot path: currentStateAsChanges with orderBy and an optional
+  // limit, on a Collection that scans its rows or that indexes the ordered
+  // field eagerly. The planner serves the read from the index only when its
+  // values have one type domain; the driver records which route ran.
+  oracleProperty({
+    id: `comparison.mixed-kind-order.snapshot`,
+    law: {
+      statement: rowsStatement,
+      authority: rowsAuthority,
+      limits: `currentStateAsChanges over a ready eager Collection with one orderBy term on a field; the index route only where the planner admits it, for values of one type domain.`,
+    },
+    owns: [
+      `src/utils/comparison.ts#makeComparator`,
+      `src/collection/change-events.ts#currentStateAsChanges`,
+    ],
+    histories: {
+      arbitrary: arbitraryRowsHistory,
+      runs: rowCampaignRuns,
+      fixedSeeds: [rowFixedSeed],
+      states: [
+        rowStates.numericAgainstTypeNames,
+        rowStates.numericTie,
+        rowStates.stringAndObject,
+        rowStates.servedByIndex,
+        rowStates.boundedScan,
+      ],
+      measured: otherRowStates([
+        rowStates.numericAgainstTypeNames,
+        rowStates.numericTie,
+        rowStates.stringAndObject,
+        rowStates.servedByIndex,
+        rowStates.boundedScan,
+      ]),
+      constructed: [
+        {
+          name: `a bigint above a number in a snapshot`,
+          enters: [rowStates.numericAgainstTypeNames],
+          build: (base): RowsHistory => withRows(base, bigintAboveNumber(base)),
+        },
+        {
+          name: `two numeric rows of one value in a snapshot`,
+          enters: [rowStates.numericTie],
+          build: (base): RowsHistory => withRows(base, numericTieRows(base)),
+        },
+        {
+          name: `a string beside an object in a snapshot`,
+          enters: [rowStates.stringAndObject],
+          build: (base): RowsHistory =>
+            withRows(base, stringAndObjectRows(base)),
+        },
+        {
+          // A number and NaN share the number domain, so the index serves.
+          name: `a number beside NaN through an index`,
+          enters: [rowStates.servedByIndex],
+          build: (base): RowsHistory => ({
+            ...base,
+            rows: [
+              { kind: `NaN`, at: base.rows[0]!.at },
+              { kind: `number`, at: base.rows[1]!.at },
+            ],
+            limit: 0,
+            route: `index`,
+          }),
+        },
+        {
+          name: `a bounded scan of a bigint above a number`,
+          enters: [rowStates.boundedScan, rowStates.numericAgainstTypeNames],
+          build: (base): RowsHistory =>
+            withRows(base, bigintAboveNumber(base), {
+              direction: `asc`,
+              limit: 1,
+              route: `scan`,
+            }),
+        },
+      ],
+    },
+    model: owedRows,
+    reached: reachedRowStates,
+    driver: async (plan, observe) => {
+      const options = mockSyncCollectionOptions<ValueRow>({
+        id: `mixed-kind-snapshot`,
+        getKey: (row) => row.id,
+        initialData: rowValues(plan),
+        autoIndex: plan.route === `index` ? `eager` : `off`,
+        defaultIndexType: plan.index === `BTreeIndex` ? BTreeIndex : BasicIndex,
+      })
+      const source = createCollection(options)
+      const reads = [
+        vi.spyOn(BTreeIndex.prototype, `takeFromStart`),
+        vi.spyOn(BTreeIndex.prototype, `takeReversedFromEnd`),
+        vi.spyOn(BasicIndex.prototype, `takeFromStart`),
+        vi.spyOn(BasicIndex.prototype, `takeReversedFromEnd`),
+      ]
+      await withOracleCleanup(async () => {
+        await source.stateWhenReady()
+        observe(
+          `snapshot`,
+          readIds(() =>
+            source
+              .currentStateAsChanges({
+                orderBy: valueOrderBy(plan),
+                ...(plan.limit > 0 ? { limit: plan.limit } : {}),
+              })!
+              .map((change) => change.key),
+          ),
+        )
+        observe(
+          `route`,
+          reads.some((read) => read.mock.calls.length > 0) ? `index` : `scan`,
+        )
+      }, [
+        ...reads.map((read) => () => read.mockRestore()),
+        () => source.cleanup(),
+      ])
+    },
+    check: (plan, trace, owed) =>
+      checkRows(
+        `snapshot`,
+        seenAt(trace, `snapshot`),
+        owedSequence(owed.all, seenAt(trace, `snapshot`), boundOf(plan)),
+      ) ?? pass,
+    calibrations: [
+      {
+        name: `a snapshot puts a bigint before a smaller number`,
+        law: `mixed-kind order`,
+        history: { constructed: `a bigint above a number in a snapshot` },
+        corrupt: reverseRead(`snapshot`),
+      },
+      {
+        name: `an indexed snapshot reads in the other direction`,
+        law: `mixed-kind order`,
+        history: { constructed: `a number beside NaN through an index` },
+        corrupt: reverseRead(`snapshot`),
+      },
+      {
+        name: `a bounded scan keeps a later row`,
+        law: `mixed-kind order`,
+        history: { constructed: `a bounded scan of a bigint above a number` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `snapshot`
+              ? { ...entry, value: [`r0`] }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  // The live-query path: a live-query Collection's orderBy, compiled to the
+  // D2 order-by operator, or with a limit to its top-k operator. On an
+  // indexed source with a limit the query loads its rows from the index
+  // through the subscription's ordered snapshot where the planner admits the
+  // index. The rest of the rows arrive in one sync transaction after preload.
+  oracleProperty({
+    id: `comparison.mixed-kind-order.live-query`,
+    law: {
+      statement: rowsStatement,
+      authority: rowsAuthority,
+      limits: `One orderBy term on a field of one source Collection, with or without a limit, on an eager source that scans or indexes eagerly; rows only arrive, in one later sync transaction.`,
+    },
+    owns: [
+      `src/utils/comparison.ts#makeComparator`,
+      `src/query/compiler/order-by.ts#processOrderBy`,
+    ],
+    histories: {
+      arbitrary: arbitraryRowsHistory,
+      runs: rowCampaignRuns,
+      fixedSeeds: [rowFixedSeed],
+      states: [
+        rowStates.numericAgainstTypeNames,
+        rowStates.numericTie,
+        rowStates.stringAndObject,
+        rowStates.arrived,
+        rowStates.bounded,
+      ],
+      measured: otherRowStates([
+        rowStates.numericAgainstTypeNames,
+        rowStates.numericTie,
+        rowStates.stringAndObject,
+        rowStates.arrived,
+        rowStates.bounded,
+      ]),
+      constructed: [
+        {
+          name: `a bigint above a number in a live query`,
+          enters: [rowStates.numericAgainstTypeNames],
+          build: (base): RowsHistory => withRows(base, bigintAboveNumber(base)),
+        },
+        {
+          name: `two numeric rows of one value in a live query`,
+          enters: [rowStates.numericTie],
+          build: (base): RowsHistory => withRows(base, numericTieRows(base)),
+        },
+        {
+          name: `a string beside an object in a live query`,
+          enters: [rowStates.stringAndObject],
+          build: (base): RowsHistory =>
+            withRows(base, stringAndObjectRows(base)),
+        },
+        {
+          // The number is ready first; the bigint arrives after preload.
+          name: `a bigint arrives above a ready number`,
+          enters: [rowStates.arrived, rowStates.numericAgainstTypeNames],
+          build: (base): RowsHistory => ({
+            ...withRows(base, bigintAboveNumber(base).reverse()),
+            held: 1,
+          }),
+        },
+        {
+          name: `a live query bounded to one row`,
+          enters: [rowStates.bounded, rowStates.numericAgainstTypeNames],
+          build: (base): RowsHistory =>
+            withRows(base, bigintAboveNumber(base), {
+              direction: `asc`,
+              limit: 1,
+            }),
+        },
+      ],
+    },
+    model: owedRows,
+    reached: reachedRowStates,
+    driver: async (plan, observe) => {
+      const rows = rowValues(plan)
+      const held = heldCount(plan)
+      const options = mockSyncCollectionOptions<ValueRow>({
+        id: `mixed-kind-live-source`,
+        getKey: (row) => row.id,
+        initialData: rows.slice(0, held),
+        autoIndex: plan.route === `index` ? `eager` : `off`,
+        defaultIndexType: plan.index === `BTreeIndex` ? BTreeIndex : BasicIndex,
+      })
+      const source = createCollection(options)
+      const live = createLiveQueryCollection((q) => {
+        const ordered = q
+          .from({ row: source })
+          .orderBy(({ row }) => row.value, rowOptions(plan))
+        return plan.limit > 0 ? ordered.limit(plan.limit) : ordered
+      })
+      const read = () => readIds(() => [...live.values()].map((row) => row.id))
+      await withOracleCleanup(async () => {
+        await live.preload()
+        observe(`preloaded`, read())
+        options.utils.begin()
+        for (const row of rows.slice(held))
+          options.utils.write({ type: `insert`, value: row })
+        options.utils.commit()
+        observe(`arrived`, read())
+      }, [() => live.cleanup(), () => source.cleanup()])
+    },
+    check: (plan, trace, owed) => {
+      const preloaded = seenAt(trace, `preloaded`)
+      const arrived = seenAt(trace, `arrived`)
+      return (
+        checkRows(
+          `live query`,
+          { preloaded, arrived },
+          {
+            preloaded: owedSequence(owed.held, preloaded, boundOf(plan)),
+            arrived: owedSequence(owed.all, arrived, boundOf(plan)),
+          },
+        ) ?? pass
+      )
+    },
+    calibrations: [
+      {
+        name: `a live query puts a bigint before a smaller number`,
+        law: `mixed-kind order`,
+        history: { constructed: `a bigint above a number in a live query` },
+        corrupt: reverseRead(`arrived`),
+      },
+      {
+        name: `an arriving bigint goes before a ready number`,
+        law: `mixed-kind order`,
+        history: { constructed: `a bigint arrives above a ready number` },
+        corrupt: reverseRead(`arrived`),
+      },
+      {
+        name: `a bounded live query keeps the later row`,
+        law: `mixed-kind order`,
+        history: { constructed: `a live query bounded to one row` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `arrived`
+              ? { ...entry, value: [`r0`] }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  // The pooled path: a pooled live query of one equality group orders the
+  // group's rows with its own row comparator. Every row is in the group.
+  oracleProperty({
+    id: `comparison.mixed-kind-order.pooled-live-query`,
+    law: {
+      statement: rowsStatement,
+      authority: rowsAuthority,
+      limits: `One orderBy term on a row field of a pooled view whose equality group holds every row; a pooled view takes no limit, so the limit is not read; rows only arrive, in one later sync transaction.`,
+    },
+    owns: [
+      `src/utils/comparison.ts#makeComparator`,
+      `src/query/pooled-live-query.ts#rowComparator`,
+    ],
+    histories: {
+      arbitrary: arbitraryRowsHistory,
+      runs: rowCampaignRuns,
+      fixedSeeds: [rowFixedSeed],
+      states: [
+        rowStates.numericAgainstTypeNames,
+        rowStates.numericTie,
+        rowStates.stringAndObject,
+        rowStates.arrived,
+      ],
+      measured: otherRowStates([
+        rowStates.numericAgainstTypeNames,
+        rowStates.numericTie,
+        rowStates.stringAndObject,
+        rowStates.arrived,
+      ]),
+      constructed: [
+        {
+          name: `a bigint above a number in a pooled view`,
+          enters: [rowStates.numericAgainstTypeNames],
+          build: (base): RowsHistory => withRows(base, bigintAboveNumber(base)),
+        },
+        {
+          name: `two numeric rows of one value in a pooled view`,
+          enters: [rowStates.numericTie],
+          build: (base): RowsHistory => withRows(base, numericTieRows(base)),
+        },
+        {
+          name: `a string beside an object in a pooled view`,
+          enters: [rowStates.stringAndObject],
+          build: (base): RowsHistory =>
+            withRows(base, stringAndObjectRows(base)),
+        },
+        {
+          name: `a bigint arrives above a pooled number`,
+          enters: [rowStates.arrived, rowStates.numericAgainstTypeNames],
+          build: (base): RowsHistory => ({
+            ...withRows(base, bigintAboveNumber(base).reverse()),
+            held: 1,
+          }),
+        },
+      ],
+    },
+    model: owedRows,
+    reached: reachedRowStates,
+    driver: async (plan, observe) => {
+      const rows = rowValues(plan).map((row) => ({ ...row, group: 1 }))
+      const held = heldCount(plan)
+      const options = mockSyncCollectionOptions<(typeof rows)[number]>({
+        id: `mixed-kind-pooled-source`,
+        getKey: (row) => row.id,
+        initialData: rows.slice(0, held),
+        autoIndex: `off`,
+      })
+      const source = createCollection(options)
+      const query = new Query()
+        .from({ row: source })
+        .where(({ row }) => eq(row.group, 1))
+        .orderBy(({ row }) => row.value, rowOptions(plan))
+      const view = createPooledLiveQuery(
+        query as unknown as Parameters<typeof createPooledLiveQuery>[0],
+      )!
+      const read = () => readIds(() => [...view.entries()].map(([key]) => key))
+      let subscription: { unsubscribe: () => void } | undefined
+      await withOracleCleanup(async () => {
+        await source.stateWhenReady()
+        subscription = view.subscribeChanges(() => {})
+        observe(`preloaded`, read())
+        options.utils.begin()
+        for (const row of rows.slice(held))
+          options.utils.write({ type: `insert`, value: row })
+        options.utils.commit()
+        observe(`arrived`, read())
+      }, [
+        () => subscription?.unsubscribe(),
+        () => view.cleanup(),
+        () => source.cleanup(),
+      ])
+    },
+    check: (_plan, trace, owed) => {
+      const preloaded = seenAt(trace, `preloaded`)
+      const arrived = seenAt(trace, `arrived`)
+      return (
+        checkRows(
+          `pooled view`,
+          { preloaded, arrived },
+          {
+            preloaded: owedSequence(owed.held, preloaded),
+            arrived: owedSequence(owed.all, arrived),
+          },
+        ) ?? pass
+      )
+    },
+    calibrations: [
+      {
+        name: `a pooled view puts a bigint before a smaller number`,
+        law: `mixed-kind order`,
+        history: { constructed: `a bigint above a number in a pooled view` },
+        corrupt: reverseRead(`arrived`),
+      },
+      {
+        name: `a pooled view keeps the arriving bigint first`,
+        law: `mixed-kind order`,
+        history: { constructed: `a bigint arrives above a pooled number` },
+        corrupt: reverseRead(`arrived`),
+      },
+    ],
+  })
+
+  // The subscription path: requestLimitedSnapshot reads one page from the
+  // index it was given, natively for the index's direction or through
+  // ReverseIndex for the other, as the live-query loader gives it.
+  oracleProperty({
+    id: `comparison.mixed-kind-order.limited-snapshot`,
+    law: {
+      statement: rowsStatement,
+      authority: rowsAuthority,
+      limits: `One requestLimitedSnapshot page without a cursor from an ascending BTreeIndex or BasicIndex of the ordered field, read through ReverseIndex for descending order; later pages, whose tie loading uses equality, are not judged here.`,
+    },
+    owns: [
+      `src/utils/comparison.ts#makeComparator`,
+      `src/collection/subscription.ts#CollectionSubscription.requestLimitedSnapshot`,
+    ],
+    histories: {
+      arbitrary: arbitraryRowsHistory,
+      runs: rowCampaignRuns,
+      fixedSeeds: [rowFixedSeed],
+      states: [
+        rowStates.numericAgainstTypeNames,
+        rowStates.numericTie,
+        rowStates.stringAndObject,
+        rowStates.bounded,
+        rowStates.descending,
+      ],
+      measured: otherRowStates([
+        rowStates.numericAgainstTypeNames,
+        rowStates.numericTie,
+        rowStates.stringAndObject,
+        rowStates.bounded,
+        rowStates.descending,
+      ]),
+      constructed: [
+        {
+          name: `a bigint above a number in an ordered snapshot`,
+          enters: [rowStates.numericAgainstTypeNames],
+          build: (base): RowsHistory => withRows(base, bigintAboveNumber(base)),
+        },
+        {
+          name: `two numeric rows of one value in an ordered snapshot`,
+          enters: [rowStates.numericTie],
+          build: (base): RowsHistory => withRows(base, numericTieRows(base)),
+        },
+        {
+          name: `a string beside an object in an ordered snapshot`,
+          enters: [rowStates.stringAndObject],
+          build: (base): RowsHistory =>
+            withRows(base, stringAndObjectRows(base)),
+        },
+        {
+          name: `an ordered snapshot of one row`,
+          enters: [rowStates.bounded, rowStates.numericAgainstTypeNames],
+          build: (base): RowsHistory =>
+            withRows(base, bigintAboveNumber(base), {
+              direction: `asc`,
+              limit: 1,
+            }),
+        },
+        {
+          name: `a descending ordered snapshot`,
+          enters: [rowStates.descending, rowStates.numericAgainstTypeNames],
+          build: (base): RowsHistory =>
+            withRows(base, bigintAboveNumber(base), { direction: `desc` }),
+        },
+      ],
+    },
+    model: owedRows,
+    reached: reachedRowStates,
+    driver: async (plan, observe) => {
+      const options = mockSyncCollectionOptions<ValueRow>({
+        id: `mixed-kind-limited-source`,
+        getKey: (row) => row.id,
+        initialData: rowValues(plan),
+        autoIndex: `off`,
+      })
+      const source = createCollection(options)
+      const delivered: Array<string> = []
+      let subscription: ReturnType<typeof source.subscribeChanges> | undefined
+      await withOracleCleanup(async () => {
+        await source.stateWhenReady()
+        const index = source.createIndex((row) => row.value, {
+          indexType: plan.index === `BTreeIndex` ? BTreeIndex : BasicIndex,
+          options: {
+            compareOptions: { ...rowOptions(plan), direction: `asc` },
+          },
+        })
+        subscription = source.subscribeChanges(
+          (changes) => {
+            for (const change of changes) delivered.push(String(change.key))
+          },
+          { includeInitialState: false },
+        )
+        subscription.setOrderByIndex(
+          plan.direction === `asc` ? index : new ReverseIndex(index, true),
+        )
+        let error: unknown
+        try {
+          subscription.requestLimitedSnapshot({
+            orderBy: valueOrderBy(plan),
+            limit: boundOf(plan),
+          })
+        } catch (thrown) {
+          error = thrown
+        }
+        observe(
+          `snapshot`,
+          error === undefined
+            ? delivered
+            : `threw ${error instanceof Error ? error.name : typeof error}`,
+        )
+      }, [() => subscription?.unsubscribe(), () => source.cleanup()])
+    },
+    check: (plan, trace, owed) =>
+      checkRows(
+        `snapshot`,
+        seenAt(trace, `snapshot`),
+        owedSequence(owed.all, seenAt(trace, `snapshot`), boundOf(plan)),
+      ) ?? pass,
+    calibrations: [
+      {
+        name: `an ordered snapshot puts a bigint before a smaller number`,
+        law: `mixed-kind order`,
+        history: {
+          constructed: `a bigint above a number in an ordered snapshot`,
+        },
+        corrupt: reverseRead(`snapshot`),
+      },
+      {
+        name: `a one-row snapshot takes the later row`,
+        law: `mixed-kind order`,
+        history: { constructed: `an ordered snapshot of one row` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `snapshot`
+              ? { ...entry, value: [`r0`] }
+              : entry,
+          ),
       },
     ],
   })
