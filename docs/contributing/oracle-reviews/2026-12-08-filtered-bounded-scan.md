@@ -828,18 +828,143 @@ unindexed read used to sort every row and drop the last one
 already returned `[]` (`takeFromStart(-1)`). If a negative limit should
 throw instead, that is a change to this early return.
 
+### Why the gap runner fails these owners at baseline (2026-12-09)
+
+Both provisional baselines above come from two defects of the gap runner
+in `@tanstack/oracles` (the pin of `752bd4d40`, `b3dbde0`). Neither is in an
+owner, a driver, or a Vitest or gap config of this repository. The
+upstream issues are drafted below and not filed.
+
+**A `value-undefined` site breaks an optional chain.** `addToBucket` adds a
+key to a group with `group.buckets?.get(exact)!.add(key)`. The runner does
+not make a call a `value-undefined` site when the call is the object of a
+property access, but the `!` between the call and `.add` hides that
+access. The call is wrapped in the switch helper, and the wrapper ends the
+optional chain:
+
+```ts
+// emitted for line 54, with no mutant active
+G.m(11) || G.v(G.m(12) ? void 0 : G.chain(13, group.buckets)?.get(exact))!.add(key)
+```
+
+Without `buckets`, the source short-circuits to `undefined`; the
+instrumented copy calls `undefined.add(key)` and throws a TypeError. Every
+second key of a value that has no buckets takes this path, so each
+BTreeIndex owner fails with no mutant active. With only that wrapper taken
+out of the runner's own instrumented copy (`instrument()` from
+`oracle-gaps/schemata.mjs`, a switch that evaluates the original code), the
+BTreeIndex units pass: `reverse-index-oracle.property.test.ts` 29 of 41
+units fail with the wrapper and 41 of 41 pass without it, and
+`index-update-oracle.property.test.ts` 22 of 512 fail with it and 512 pass
+without it. The smallest reproduction, run `bf5302a32693`:
+
+```ts
+// src/x.ts
+export function addTo(groups: { buckets?: Map<string, Set<string>> }, key: string): number {
+  groups.buckets?.get(key)!.add(key)
+  return 1
+}
+// tests/x-oracle.test.ts: an oracleProperty that owns src/x.ts#addTo,
+// calls addTo({}, key) and expects 1. It passes under Vitest; under
+// oracle-gaps every unit fails at baseline with
+// "Cannot read properties of undefined (reading 'add')".
+```
+
+Without the `!` (`groups.buckets?.get(key).add(key)`), the call is no site
+and the chain is kept. The fix belongs in the `value-undefined` site rule:
+it should see through a non-null expression (and parentheses) to the
+property access, and it should never wrap a link of an optional chain that
+a later link continues.
+
+**An `expect` in `afterAll` throws "Digest already called".**
+`capture-setup.mjs` digests the test's assertion hash in `finishTest` and
+creates the next one in the next `beforeEach`. A matcher that runs after
+the file's last test, such as an `expect` in `afterAll`, calls
+`digest.update` on the finished hash, and Node throws `Digest already
+called`. The matcher hook's `catch` calls `digest.update` again, so the
+error escapes and the file fails outside its tests. The two owners of
+`src/collection/subscription.ts` that do this are
+`source-health-oracle.test.ts` (`assertHealthReach` in `afterAll`) and
+`collection-subscription-lifecycle-history-oracle.property.test.ts` (two
+reach checks in `afterAll`). The smallest reproduction, run
+`3efa46db2b8e`, is one `oracleProperty` and:
+
+```ts
+afterAll(() => {
+  expect(1).toBe(1)
+})
+// oracle-gaps: baseline fail tests/x-oracle.test.ts: failed outside its
+// tests: ` Digest already called `
+```
+
+The fix is to record a matcher outside a test in its own hash, or not at
+all, and to make the hook's `catch` not touch the digest.
+
+**What judges the six `BTreeIndex.remove` mutants today.** No gap report
+does: while the runner's baseline fails, they stay `not-judged`, and the
+gaps stay open. Under the runner's own instrumented copy with the line-54
+wrapper taken out and each mutant switched on in turn, the
+`cursor.failed-index-removal` units fail: `warnRemovalFailure(key, error)`
+→ `;` (M29), `group.keys.has(key)` → `true` (M31), `false` (M32) and
+`undefined` (M33), and `group.keys.get(key)` → `undefined` (M34) each fail
+8 units under `visible rows only`; `this.valueMap.values()` → `undefined`
+(M30) fails 10 units with a TypeError out of the sync write. With no mutant
+switched on, all 21 units pass. This is the same judgment the gap report
+would make once the runner is fixed, but it is not a gap-report kill.
+
+### A sync update whose old row throws: a law question (2026-12-09)
+
+A probe (not committed) inserts rows 1 (rank 3, from a getter) and 2
+(rank 3), creates a `BTreeIndex` on `meta.rank`, makes row 1's getter
+throw, and syncs `update { key: 1, meta: { rank: 4 } }`:
+
+```text
+indexed: commit() throws "row 1 is gone"; status ready; size 2;
+  get(1).meta.rank 4; no change event, then or later;
+  where eq(rank, 3) → [[1, 4], [2, 3]]; where eq(rank, 4) → []
+  a later sync insert of key 3 commits and publishes; the two eq reads
+  are the same after it; keyCount 3
+unindexed: the same throw, value and missing event;
+  eq(rank, 3) → [[2, 3]]; eq(rank, 4) → [[1, 4]]
+optimistic: collection.update(1, d => { d.meta = { rank: 4 } }) throws
+  "row 1 is gone" from the draft before any state changes
+```
+
+`sameRowValue` runs after `syncedData` and the optimistic overlay have
+changed and before `updateIndexes`, the size, the events, and the receipts.
+So the throw leaves more than the index behind: subscribers never receive
+the update, and the commit returns no receipt. The optimistic path fails
+before it changes state, so it does not reach the defect.
+
+The snapshot law of `cursor.failed-index-removal` is broken in the indexed
+case under any outcome that keeps the index and the visible rows together.
+But no adopted law says which outcome is owed, and each choice needs a law
+that does not exist yet:
+
+1. The update applies and publishes, as a removal does after warning 216:
+   the comparison reports a row it cannot read as changed, and
+   `BTreeIndex.update` already falls back to remove and add. This makes a
+   throwing comparison a valid edge case, which no law states.
+2. The commit throws to the sync caller and changes nothing. Then the new
+   visible values must be computed and compared before `syncedData`
+   changes, which is a restructure of `commitNextPendingTransactionBatch`,
+   and the throwing row stays visible.
+3. The Collection fails (`status: error`) at the boundary, as an invariant
+   violation. This treats a throwing row value as a contract breach, while
+   the index layer treats the same read of a removed row as valid.
+
+The outcome belongs to the oracles that own `src/collection/state.ts`'s
+sync publication (`collection-subscription-lifecycle-publication-oracle`
+and `optimistic-history-oracle`), not to this slice. Once a decision names
+the outcome, `cursor.failed-index-removal` can take an update dimension
+whose snapshot law holds under it. Until then, neither an oracle nor
+production changes for it.
+
 ### Open
 
-- A sync update of a row whose old value throws on a read fails inside
-  `sameRowValue` (`commitNextPendingTransactionBatch`, `state.ts:1493`)
-  after the visible row changed and before the index did. The Collection
-  stays `ready` and an indexed `eq` on the old value returns the updated
-  row. This is outside the index and outside this slice; it needs a
-  decision by the state owners (crash the Collection, or compare without
-  reading user getters).
+- The law question above: a sync update whose old row throws on a read.
 - The `hasMinValue` → `true` survivor of `requestLimitedSnapshot` above.
-- The six `BTreeIndex.remove` mutants that the gap runner cannot judge
-  because its instrumented `btree-index.ts` fails the BTreeIndex owners at
-  baseline.
+- The six `BTreeIndex.remove` mutants that no gap report judges until the
+  runner defects above are fixed upstream.
 - A5 (the SQLite persistence comparator) stays with #2550, as agreed.
 

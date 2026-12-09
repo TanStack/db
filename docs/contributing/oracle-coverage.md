@@ -10996,8 +10996,13 @@ field, at most 10 rows and 3 deletes. An update whose old row throws is not
 generated: the Collection's row comparison (`sameRowValue` in
 `commitNextPendingTransactionBatch`) reads the old row first and throws out
 of the sync commit, which leaves the index behind the visible rows while the
-Collection stays ready. That is an open finding for the state owners, not
-judged here. The warning's text is not judged.
+Collection stays ready. That is an open law question for the state owners
+([the probe and the three candidate outcomes](oracle-reviews/2026-12-08-filtered-bounded-scan.md#a-sync-update-whose-old-row-throws-a-law-question-2026-12-09)),
+not judged here. The warning's text is not judged. The gap runner cannot
+judge the `BTreeIndex.remove` mutants yet: its instrumented `btree-index.ts`
+fails every BTreeIndex owner at baseline
+([cause and upstream reproduction](oracle-reviews/2026-12-08-filtered-bounded-scan.md#why-the-gap-runner-fails-these-owners-at-baseline-2026-12-09)),
+so those gaps stay open.
 
 ### A WHERE snapshot's failed read (2026-12-09)
 
