@@ -10878,10 +10878,10 @@ gap that remains open: an order read that throws.
 Limits: no index on a WHERE field, no BasicIndex, a numeric second order
 term only, and no throwing order read.
 
-### A WHERE snapshot's failed read (proposal, 2026-12-09)
+### A WHERE snapshot's failed read (2026-12-09)
 
-`cursor.where-snapshot-failure` is a proposed law. It awaits a maintainer
-decision, because it changes what a caller sees when an index type breaks
+The maintainer adopted the law of `cursor.where-snapshot-failure` on
+2026-12-09. It changes what a caller sees when an index type breaks
 `IndexInterface`. For every WHERE snapshot without an order in which an index
 read or the compilation of the predicate throws, `currentStateAsChanges`
 throws that error and writes no console warning, with and without
@@ -10894,7 +10894,7 @@ type is a `BTreeIndex` whose `lookup` and `rangeQuery` throw, one whose
 unknown function. It counts the index's throws and the calls of
 `console.warn` in each snapshot. Each campaign constructs each of the three
 states five times. The
-[review record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#the-optimizer-throw-fallback-proposal-2026-12-09)
+[review record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#the-optimizer-throw-fallback-2026-12-09)
 holds the triggers that were probed, the RED and GREEN results, and the
 mutant.
 

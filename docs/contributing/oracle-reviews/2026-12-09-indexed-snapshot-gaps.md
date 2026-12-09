@@ -134,7 +134,10 @@ merge-base; `@tanstack/db` +111 → +103 gzip; the typical app (eager) +220 →
   reverse index owner states the reader's own, so no authority says which a
   public snapshot owes. `cursor.indexed-snapshot` therefore judges the order
   values and the membership of an indexed snapshot, and not the order of
-  rows that tie.
+  rows that tie. Maintainer decision, 2026-12-09: tie order follows
+  PostgreSQL and SQLite. Both leave the order of rows that are equal on
+  every `ORDER BY` term unspecified, so a scan and an index may differ, and
+  a caller that needs one order adds a term that breaks the tie.
 
 ## Open
 

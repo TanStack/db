@@ -147,7 +147,7 @@ close them, and no allowance exists for them.
   limit (2), `optimizedOnly` on an unindexed WHERE (1), and the fallback after
   the index optimizer throws (12). `CurrentStateAsChangesOptions.optimizedOnly`
   has no documented contract, and no owner history makes the optimizer throw.
-  The proposal below removes the fallback and its 12 mutants.
+  The section below removes the fallback and its 12 mutants.
 - `getOrderedKeys`, 3: a multi-term order with an index on its first term,
   index creation under `autoIndex: 'eager'`, and a throwing getter on the
   order path. Its index-path closure `filterFn` is unchanged; its 6 gaps on
@@ -216,10 +216,10 @@ state the owed order.
   of another kind: today a number precedes either, another object orders
   against either by first use, and an index orders a Date as its timestamp.
 
-## The optimizer-throw fallback (proposal, 2026-12-09)
+## The optimizer-throw fallback (2026-12-09)
 
-This section is a proposal. It awaits a maintainer decision, because it
-changes what a caller sees when an index type breaks `IndexInterface`.
+The maintainer approved this removal on 2026-12-09. It changes what a caller
+sees when an index type breaks `IndexInterface`.
 
 The indexed WHERE path of `currentStateAsChanges` ran inside a `try`. Its
 `catch` warned "Error processing where clause, falling back to full scan"
