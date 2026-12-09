@@ -1020,10 +1020,11 @@ function requireScanReach(
 
 type ScanObservation = {
   iteration: Array<number>
-  bounded: Array<number>
+  // Keys, or the text of what the snapshot threw.
+  bounded: Array<number> | string
   boundedComparisons: number
-  unbounded: Array<number>
-  empty: Array<number>
+  unbounded: Array<number> | string
+  empty: Array<number> | string
 }
 
 /**
@@ -1094,26 +1095,33 @@ async function driveScan(
                 tag,
                 new Func(`eq`, [new PropRef([`extra`]), new Value(1)]),
               ])
-      const snapshot = (limit: number | undefined) =>
-        collection
-          .currentStateAsChanges({
-            where,
-            limit,
-            orderBy: [
-              {
-                expression: new PropRef([`rank`]),
-                compareOptions: {
-                  ...history.term,
-                  stringSort: `custom`,
-                  compare: (left: string, right: string) => {
-                    comparisons++
-                    return left < right ? -1 : left > right ? 1 : 0
+      // A snapshot that throws, or returns no array, is an observation for
+      // the check to reject. It is not a driver failure.
+      const snapshot = (limit: number | undefined): Array<number> | string => {
+        try {
+          return collection
+            .currentStateAsChanges({
+              where,
+              limit,
+              orderBy: [
+                {
+                  expression: new PropRef([`rank`]),
+                  compareOptions: {
+                    ...history.term,
+                    stringSort: `custom`,
+                    compare: (left: string, right: string) => {
+                      comparisons++
+                      return left < right ? -1 : left > right ? 1 : 0
+                    },
                   },
                 },
-              },
-            ],
-          })!
-          .map(({ key }) => key)
+              ],
+            })!
+            .map(({ key }) => key)
+        } catch (error) {
+          return `threw ${String(error)}`
+        }
+      }
       const iteration = Array.from(collection.keys())
       const bounded = snapshot(history.limit)
       const boundedComparisons = comparisons
@@ -1389,6 +1397,10 @@ oracleProperty({
       },
     ]),
   },
+  // The scan's shortcuts change no result, so the gap check judges them by
+  // work: a mutant that drops the prefilter, the direct synced-row walk, or
+  // the retained prefix evaluates more production sites.
+  work: { ratio: 1.1 },
   resolve: resolveScan,
   model: (plan) => plan,
   driver: driveScan,

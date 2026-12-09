@@ -165,6 +165,11 @@ function comparisonProperty<
         // utils/comparison.ts, which the comparison-laws-oracle companion's
         // checks and models judge through this file's properties.
         owns: [`src/utils/comparison.ts`],
+        // Two numbers compare without the general rules, with the same sign.
+        // No law can see that shortcut, so the gap check judges it by work:
+        // a mutant that drops it evaluates 1.714 times the production sites
+        // in the reflexivity campaign.
+        work: { ratio: 1.71 },
         histories: { arbitrary, runs: campaignRuns, fixedSeeds: [fixedSeed] },
         resolve: (history) => ({ history }),
         model: recordedAssertionJudgment,

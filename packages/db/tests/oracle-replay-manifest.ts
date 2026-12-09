@@ -1215,7 +1215,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/cursor-oracle.property.test.ts`,
     `cursor`,
-    `scalar-continuation exact-width exact-local-order partial-width partial-local-order repeat-construction`,
+    `scalar-continuation exact-width exact-local-order partial-width partial-local-order filtered-bounded-scan repeat-construction`,
   ],
   [
     `db/tests/optimistic-history-outcomes-oracle.test.ts`,

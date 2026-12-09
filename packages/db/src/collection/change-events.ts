@@ -118,7 +118,7 @@ export function currentStateAsChanges<
     // Reject rows by a stored field before enriching them; survivors still
     // pass through the full predicate.
     const prefilter =
-      filterFn && scanStoredRows && options.where
+      scanStoredRows && options.where
         ? compileStoredRowPrefilter(options.where)
         : undefined
     if (prefilter) scanStoredRows!(prefilter, accept)
