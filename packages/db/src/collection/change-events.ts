@@ -329,19 +329,14 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
       )
 
       if (index) {
-        // Use index optimization
-        const filterFn = (key: TKey): boolean => {
-          const value = collection.get(key)
-          if (value === undefined) {
-            return false
-          }
-          return whereFilter?.(value) ?? true
-        }
-
-        // Take the keys that match the filter and limit
-        // if no limit is provided `index.keyCount` is used,
-        // i.e. we will take all keys that match the filter
-        return index.takeFromStart(limit ?? index.keyCount, filterFn)
+        // Use index optimization: take the keys that match the filter and
+        // limit. If no limit is provided `index.keyCount` is used, i.e. we
+        // will take all keys that match the filter. An index holds exactly
+        // the visible keys, so each key it returns has a row.
+        return index.takeFromStart(
+          limit ?? index.keyCount,
+          whereFilter && ((key) => whereFilter(collection.get(key)!)),
+        )
       }
     }
   }
