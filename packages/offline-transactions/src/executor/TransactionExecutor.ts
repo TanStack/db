@@ -51,8 +51,11 @@ export class TransactionExecutor {
   }
 
   async execute(transaction: OfflineTransaction): Promise<void> {
-    this.assertHealthy()
+    // Queue the row before the health check. A stopped executor refuses to
+    // run it, but a row that is already in the outbox must still be waiting
+    // when a later recovery resumes the queue.
     this.scheduler.schedule(transaction)
+    this.assertHealthy()
     await this.executeAll()
   }
 
