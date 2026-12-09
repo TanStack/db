@@ -73,7 +73,14 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { failureLine, loadFailureLine } from './lint-load-failure.mjs'
@@ -411,8 +418,20 @@ function editedFiles(input) {
   }
   visit(input.tool_input ?? input.toolArgs ?? input)
   return [...found].map((file) =>
-    isAbsolute(file) ? file : resolve(base, file),
+    realSpelling(isAbsolute(file) ? file : resolve(base, file)),
   )
+}
+
+/**
+ * A path under its directory's real path. A harness can name a file through
+ * a symlink to the checkout, such as macOS's `/tmp`; the checkout's root and
+ * every file the scripts list use the real path.
+ */
+function realSpelling(file) {
+  const directory = dirname(file)
+  return existsSync(directory)
+    ? join(realpathSync(directory), basename(file))
+    : file
 }
 
 function createLinter() {
@@ -571,14 +590,20 @@ function tellAgent(message, input, exitTwo) {
  */
 function selectFiles(input) {
   if (options.all) return { scope: `all`, files: oracleFilesInTree() }
+  const select = (scope, touched) => ({
+    scope,
+    touched,
+    files: affectedOracleFiles(touched),
+  })
+  if (positionals.length > 0)
+    return select(
+      `named`,
+      positionals.map((file) => resolve(file)),
+    )
   const edited = options.event === `edit` && isHook ? editedFiles(input) : []
-  const [scope, touched] =
-    positionals.length > 0
-      ? [`named`, positionals.map((file) => resolve(file))]
-      : edited.length > 0
-        ? [`edited`, edited]
-        : [`changed`, changedFiles()]
-  return { scope, touched, files: affectedOracleFiles(touched) }
+  return edited.length > 0
+    ? select(`edited`, edited)
+    : select(`changed`, changedFiles())
 }
 
 /**

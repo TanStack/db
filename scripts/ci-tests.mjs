@@ -140,9 +140,14 @@ const packageJobs = {
   // both campaigns) counts only the histories of its own process.
   'lint-rules': [scripts(`publish-http-oracle.property.test.js`), scripts()],
   'lint-scope': [scripts(lintScope)],
-  // The unit-test ratchet runs four lint paths in a fresh repository per
-  // history, about six minutes locally, so it runs in a job of its own.
-  'unit-test-ratchet': [scripts(ratchet)],
+  // The unit-test ratchet runs five lint paths in a fresh repository per
+  // history: about 385 s locally in one process, and 215 s in three parts at
+  // once, in a job of its own.
+  'unit-test-ratchet': [
+    scripts(ratchet, `other`),
+    scripts(ratchet, `random`),
+    scripts(ratchet, `fixed`),
+  ],
 }
 
 const root = fileURLToPath(new URL(`../`, import.meta.url))

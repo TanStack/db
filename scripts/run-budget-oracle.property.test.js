@@ -31,8 +31,9 @@
  * key is unique to its budget, except that a fixed seed can be shared with an
  * unrelated campaign in the second oracle file. Then the removal law treats
  * the seed as still present, and the model follows it. Star re-exports are not
- * generated. A count may be wrapped in oracleRuns, except in `oracleProperty`,
- * whose framework scales `runs` itself. An `oracleProperty` call is generated
+ * generated. A JavaScript module may hold JSX. A count may be wrapped in
+ * oracleRuns, except in `oracleProperty`, whose framework scales `runs`
+ * itself. An `oracleProperty` call is generated
  * with inline `histories`; a `histories` object held in a constant, and an id
  * built by a template with expressions, are not. The model judges the
  * reported budget, its base value, and its head value or removal; it does not
@@ -141,6 +142,8 @@ const fileForms = fc.record({
     { weight: 1, arbitrary: fc.constant(`js`) },
   ),
   jsSpecifier: fc.boolean(),
+  // Whether each JavaScript module holds JSX, which a JavaScript file may.
+  jsx: fc.boolean(),
   large: fc.oneof(
     { weight: 2, arbitrary: fc.constant(false) },
     { weight: 1, arbitrary: fc.constant(true) },
@@ -435,6 +438,8 @@ function renderFiles(program, revision) {
   }
   const rendered = new Map()
   for (const [file, text] of modules) {
+    if (files.jsx && file.endsWith(`.js`))
+      text.line(`export const view = <b />`)
     rendered.set(
       file,
       text.render(file === files.oracle && files.large ? LARGE_PADDING : 0),
@@ -598,6 +603,7 @@ const STATES = [
   `large-base-file`,
   `js-oracle`,
   `js-support`,
+  `jsx-in-javascript`,
 ]
 const counts = new Map(STATES.map((state) => [state, 0]))
 
@@ -652,6 +658,11 @@ function recordStates(program, observe) {
   if (files.large) states.add(`large-base-file`)
   if (files.oracleExtension === `js`) states.add(`js-oracle`)
   if (files.supportExtension === `js`) states.add(`js-support`)
+  if (
+    files.jsx &&
+    (files.oracleExtension === `js` || files.supportExtension === `js`)
+  )
+    states.add(`jsx-in-javascript`)
   for (const state of states) {
     observe(`reach`, state)
     if (!isOracleDeterminismUnit(expect.getState().currentTestName))

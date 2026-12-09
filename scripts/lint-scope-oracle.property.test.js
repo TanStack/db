@@ -112,7 +112,9 @@
  * The pre-commit leg is covered only by the script's file selection: the glob in
  * lint-staged.config.js is not evaluated here. A session works in the launch
  * checkout or in one worktree at `.worktrees/wt`, and a launch checkout can hold
- * one scratch directory. The hooks always pass `cwd`, and the hook process runs
+ * one scratch directory. The edit hook's input names the checkout by its real
+ * path or through a symlink to the launch checkout; the other hooks use the
+ * real path. The hooks always pass `cwd`, and the hook process runs
  * in the launch checkout: a hook input without `cwd` is not generated, and
  * neither is a worktree outside the launch checkout or one whose branch has no
  * copy of the script. A plugin change is a lockfile edit together with the
@@ -394,6 +396,13 @@ const skeletonArbitrary = fc.record({
   // Whether a failure's stop hook input says that a stop hook already
   // continued this turn. Drawn last, so the fields above keep their draws.
   stopHookActive: fc.boolean(),
+  // The spelling of the checkout's path in the edit hook's input: its real
+  // path, or a symlink to it, as macOS's `/tmp` is. Drawn last, so the fields
+  // above keep their draws.
+  hookSpelling: fc.oneof(
+    { weight: 3, arbitrary: fc.constant(`real`) },
+    { weight: 1, arbitrary: fc.constant(`link`) },
+  ),
 })
 
 function programOf({ shape, ...skeleton }) {
@@ -740,6 +749,7 @@ function buildProgram(skeleton) {
         : `none`,
     faultValue: skeleton.faultValue,
     stopHookActive: skeleton.stopHookActive,
+    hookSpelling: skeleton.hookSpelling ?? `real`,
     edges,
     reexports,
     modules,
@@ -1781,6 +1791,13 @@ async function observedSelections(program) {
     const scopes = editedByScope(program)
     const own = join(checkout, `scripts`, `agent-lint-feedback.mjs`)
     const launchScript = join(launch, `scripts`, `agent-lint-feedback.mjs`)
+    // The edit hook's input may name the checkout through a symlink to the
+    // launch checkout, which holds it.
+    if (program.hookSpelling === `link`) symlinkSync(launch, `${launch}-link`)
+    const spelled = (path) =>
+      program.hookSpelling === `link`
+        ? `${launch}-link${path.slice(launch.length)}`
+        : path
     // The four runs read the checkouts and write nothing, so they run at once.
     // Every run settles before the launch checkout is removed, and the first
     // failure is thrown as before.
@@ -1802,8 +1819,8 @@ async function observedSelections(program) {
         launchScript,
         [`--format=claude`, `--event=edit`],
         JSON.stringify({
-          cwd: checkout,
-          tool_input: { file_path: pathOf(program.hookTarget) },
+          cwd: spelled(checkout),
+          tool_input: { file_path: spelled(pathOf(program.hookTarget)) },
         }),
         repository,
       ),
@@ -1831,6 +1848,7 @@ async function observedSelections(program) {
         : undefined,
     }
   } finally {
+    rmSync(`${launch}-link`, { force: true })
     rmSync(launch, { recursive: true, force: true })
   }
 }
@@ -1957,6 +1975,7 @@ const STATES = [
   `hook-production`,
   `hook-production-boundary`,
   `hook-rule`,
+  `linked-hook-path`,
   `worktree-session`,
   `worktree-own-rule`,
   `worktree-outer-plugin`,
@@ -2100,6 +2119,16 @@ function recordStates(program, observe) {
   states.add(`hook-${target?.kind ?? `rule`}`)
   if (target?.kind === `production` && states.has(`production-boundary`))
     states.add(`hook-production-boundary`)
+  // An edit named through a symlink selects what the real path selects: the
+  // import graph, the settings module, and the lockfile are all named by the
+  // checkout's real path.
+  if (
+    program.hookSpelling === `link` &&
+    program.dependencies === `installed` &&
+    program.fault === `none` &&
+    predictSelected(program, editedByScope(program).hook).length > 0
+  )
+    states.add(`linked-hook-path`)
   if (program.session === `worktree`) {
     states.add(`worktree-session`)
     if (program.outerInstall) {

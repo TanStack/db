@@ -221,10 +221,7 @@ budget is removed when its key is in no oracle file, or in a module that an
 oracle file imports, any more. A lowered or removed budget can be deliberate.
 Restore it, or explain the reason in the pull request.
 
-The hooks, `pnpm lint:changed`, the pre-commit hook, and CI also enforce the
-[unit-test ratchet](#add-no-new-unit-tests): they report each test that the
-branch adds or changes, in any file, and fail. The report points to the
-coverage map, where you find the oracle to extend instead.
+The same paths enforce the [unit-test ratchet](#add-no-new-unit-tests).
 
 Fix a report. Do not turn the rule off. The hooks, `pnpm lint:changed`, the
 pre-commit hook, and CI ignore `eslint-disable` comments for these rules. A
@@ -686,13 +683,15 @@ with modifiers such as `.each` or `.skip`, in each file that the branch
 changed, against the merge-base. In a test file (`.test.`, `.spec.`, or
 `.test-d.`) the names count however they are bound; in any other module, the
 names imported from `vitest` or `@playwright/test` count. A test that moved
-unchanged to another file or `describe` block is not new. Three kinds of
+unchanged to another file or `describe` block is not new; a copy of a test
+that stayed in its own file is. Three kinds of
 file have their own rules ([Name Oracle Files for Discovery](#name-oracle-files-for-discovery)).
 An oracle file is judged by `oracle/no-unit-test` as well, which reports every
-registration in it, new or not. A `*-witness.*`
-file that imports an oracle module is exempt, because it compares production
-with that oracle's check. A `*-known-defects.*` file that imports one may gain
-`it.fails` witnesses.
+registration in it, new or not. In a `*-witness.*` file, a test whose body
+calls `oracleRoute` is exempt, because it compares production with its oracle
+owner's check. A `*-known-defects.*` file that imports a local oracle module,
+other than the oracle configuration, may gain `it.fails` witnesses
+(maintainer decision, 2026-12-09).
 
 Isolate a failure with a scratch test if that helps, and do not commit it.
 Keep the reproduction as a fixed history of the oracle.

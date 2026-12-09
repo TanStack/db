@@ -17,19 +17,24 @@
  * `vitest` or `@playwright/test` count. An import under another name, and a
  * variable made with `test.extend(...)`, count too.
  *
+ * A computed title is identified by its source text.
+ *
  * The pool is every registration in every changed file, at the merge-base and
  * now. A test is matched by its identity in its own file, then by its source
- * text alone in any file, so a test moved unchanged to another file or under
- * a renamed `describe` block is not new. A test that is
- * left unmatched is changed when a leftover test at the merge-base has its
- * identity, and added otherwise.
+ * text in its own file, then by its source text alone in any file, so a test
+ * moved unchanged to another file or under a renamed `describe` block is not
+ * new, and a copy of a test that stayed is. A test that is left unmatched is
+ * changed when a leftover test at the merge-base has its identity, and added
+ * otherwise. Every path matches the whole pool the same way, so a path that
+ * judges some of the files reports what CI reports for them.
  *
  * AGENTS.md ("Name Oracle Files for Discovery") supplies the exemptions. An
  * oracle file is judged here too: `oracle/no-unit-test` does not see a test
- * name imported from a local fixture module. A `*-witness.*` file that imports
- * a module whose specifier contains `oracle` compares production with that
- * oracle's check, so its tests are not judged. A `*-known-defects.*` file that
- * imports one may gain `.fails` witnesses.
+ * name imported from a local fixture module. In a `*-witness.*` file, a test
+ * whose body calls `oracleRoute`, the framework's marker for a receiving
+ * witness, is not judged. A `*-known-defects.*` file that imports a local
+ * oracle module, other than the oracle configuration, may gain `.fails`
+ * witnesses (maintainer decision, 2026-12-09).
  *
  * scripts/agent-lint-feedback.mjs reports the edited, named, or changed files
  * through `unitTestReports`. Run directly (`pnpm lint:oracles` runs it), this
@@ -38,11 +43,35 @@
  *   node scripts/check-new-unit-tests.mjs
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { basename, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { parse } from '@typescript-eslint/parser'
-import { mergeBase } from './check-oracle-run-counts.mjs'
+import { failureLine, loadFailureLine } from './lint-load-failure.mjs'
+
+const checkoutRoot = resolve(fileURLToPath(new URL(`..`, import.meta.url)))
+// Importing this module, as the lint script does, must not run the check.
+const isMain =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+
+/** Writes one line in place of the reports, and fails the run. */
+function fail(line) {
+  process.stderr.write(`${line}\n`)
+  process.exitCode = 1
+}
+
+// A checkout without an install gets one line, not a stack trace (maintainer
+// decision, 2026-11-10: the lint "should never just crash"). An importer
+// reports the failure itself.
+let parse
+let mergeBase
+try {
+  ;({ parse } = await import(`@typescript-eslint/parser`))
+  ;({ mergeBase } = await import(`./check-oracle-run-counts.mjs`))
+} catch (error) {
+  if (!isMain) throw error
+  fail(loadFailureLine(error, realpathSync(checkoutRoot)))
+}
 
 const RULE = `unit-test-ratchet`
 const FRAMEWORKS = new Set([`vitest`, `@playwright/test`])
@@ -87,12 +116,34 @@ function git(root, args) {
   })
 }
 
-function textAt(root, revision, file) {
-  try {
-    return git(root, [`show`, `${revision}:${file}`])
-  } catch {
-    return undefined
-  }
+/**
+ * The text of each file at `base`, or undefined for a file that did not exist
+ * there. One `git cat-file` process reads them all, and any other answer for a
+ * file throws, so a test is never judged against a file that only seemed to be
+ * missing.
+ */
+function baseTexts(root, base, files) {
+  if (files.length === 0) return []
+  const output = execFileSync(`git`, [`cat-file`, `--batch`, `-z`], {
+    cwd: root,
+    input: files.map((file) => `${base}:${file}\0`).join(``),
+    maxBuffer: Infinity,
+    stdio: [`pipe`, `pipe`, `ignore`],
+  })
+  let at = 0
+  return files.map((file) => {
+    const end = output.indexOf(`\n`, at)
+    const header = output.toString(`utf8`, at, end)
+    at = end + 1
+    if (header === `${base}:${file} missing`) return undefined
+    const blob = /^[0-9a-f]+ blob (\d+)$/.exec(header)
+    if (blob === null)
+      throw new Error(`git cat-file answered "${header}" for ${file}`)
+    const size = Number(blob[1])
+    const text = output.toString(`utf8`, at, at + size)
+    at += size + 1
+    return text
+  })
 }
 
 /** Every file that differs from `base`, deleted and untracked files included. */
@@ -124,55 +175,70 @@ function titleOf(argument, text) {
   return text.slice(...argument.range)
 }
 
-/** Every node of a tree, depth first, without the parser's bookkeeping. */
-function* nodes(node) {
-  if (Array.isArray(node)) {
-    for (const child of node) yield* nodes(child)
-    return
-  }
-  if (
-    node === null ||
-    typeof node !== `object` ||
-    typeof node.type !== `string`
-  )
-    return
-  yield node
-  for (const [field, child] of Object.entries(node)) {
-    if (field !== `parent` && field !== `loc` && field !== `range`)
-      yield* nodes(child)
+const isNode = (value) =>
+  value !== null && typeof value === `object` && typeof value.type === `string`
+
+/** A node's child values, without the parser's bookkeeping. */
+const children = (node) =>
+  Object.entries(node)
+    .filter(
+      ([field]) => field !== `parent` && field !== `loc` && field !== `range`,
+    )
+    .map(([, child]) => child)
+
+/** Every node of a tree, depth first. */
+function* nodes(value) {
+  if (Array.isArray(value)) {
+    for (const child of value) yield* nodes(child)
+  } else if (isNode(value)) {
+    yield value
+    for (const child of children(value)) yield* nodes(child)
   }
 }
 
 /**
- * The test registrations of a module, as `{ key, source, line, fails }`, and
- * whether the module imports an oracle module. A test's body is not searched
+ * The test registrations of a module, as `{ key, source, line, fails, routed }`,
+ * and whether the module imports a local oracle module. A test's body is not searched
  * for more tests.
  */
-export function testRegistrations(text, file) {
+function testRegistrations(text, file) {
   const ast = parse(text, {
     range: true,
     loc: true,
-    jsx: /x$/.test(file),
+    // TypeScript's own extensions forbid JSX, so `<T>value` stays a cast.
+    jsx: !/\.[cm]?ts$/.test(file),
     sourceType: `module`,
   })
   const testFile = isTestFile(file)
   // The role of each local name: `test`, `suite`, or `namespace`.
   const roles = new Map(testFile ? Object.entries(ROLES) : [])
+  // The local names of `oracleRoute`, a receiving witness's marker.
+  const routes = new Set()
   let linked = false
   for (const node of ast.body) {
     const source = node.source?.value
     if (typeof source !== `string`) continue
-    if (source.includes(`oracle`)) linked = true
+    if (isOracleModule(source)) linked = true
     if (node.type !== `ImportDeclaration`) continue
     const framework = FRAMEWORKS.has(source)
     for (const specifier of node.specifiers) {
+      const imported = specifier.imported?.name ?? specifier.imported?.value
+      if (specifier.type === `ImportSpecifier` && imported === `oracleRoute`)
+        routes.add(specifier.local.name)
       if (specifier.type === `ImportSpecifier` && (framework || testFile)) {
-        const role = ROLES[specifier.imported.name ?? specifier.imported.value]
+        const role = ROLES[imported]
         if (role !== undefined) roles.set(specifier.local.name, role)
       } else if (specifier.type === `ImportNamespaceSpecifier` && framework)
         roles.set(specifier.local.name, `namespace`)
     }
   }
+  const routed = (call) =>
+    [...nodes(call.arguments)].some(
+      (node) =>
+        node.type === `CallExpression` &&
+        node.callee.type === `Identifier` &&
+        routes.has(node.callee.name),
+    )
 
   /** The role and modifier names of a callee such as `it.skip.each(table)`. */
   const chainOf = (callee) => {
@@ -187,6 +253,8 @@ export function testRegistrations(text, file) {
         names.unshift(node.property.name)
         node = unwrap(node.object)
       } else if (node.type === `CallExpression`) node = unwrap(node.callee)
+      // `it.each` with a template table: it.each`a | b`(title, fn).
+      else if (node.type === `TaggedTemplateExpression`) node = unwrap(node.tag)
       else break
     }
     const role = node.type === `Identifier` ? roles.get(node.name) : undefined
@@ -201,7 +269,8 @@ export function testRegistrations(text, file) {
     (node) =>
       node.type === `VariableDeclarator` && node.id.type === `Identifier`,
   )
-  for (let changed = true; changed;) {
+  let changed = true
+  while (changed) {
     changed = false
     for (const { id, init } of declarators) {
       const value = unwrap(init)
@@ -251,12 +320,7 @@ export function testRegistrations(text, file) {
       for (const child of node) visit(child, path, parent)
       return
     }
-    if (
-      node === null ||
-      typeof node !== `object` ||
-      typeof node.type !== `string`
-    )
-      return
+    if (!isNode(node)) return
     // `it.each(table)` is the callee of the registration, not one itself.
     if (node.type === `CallExpression` && parent?.callee !== node) {
       const kind = kindOf(node)
@@ -270,44 +334,63 @@ export function testRegistrations(text, file) {
           source: text.slice(...node.range).replace(/\s+/g, ` `),
           line: node.loc.start.line,
           fails: chainOf(node.callee).names.includes(`fails`),
+          routed: routed(node),
         })
         return
       }
     }
-    for (const [field, child] of Object.entries(node)) {
-      if (field !== `parent` && field !== `loc` && field !== `range`)
-        visit(child, path, node)
-    }
+    for (const child of children(node)) visit(child, path, node)
   }
   visit(ast.body, [], undefined)
   return { tests, linked }
 }
 
-/** Whether a registration in `file` is exempt from the ratchet. */
+/**
+ * Whether a module specifier names a local oracle module: a relative path
+ * whose file name contains `oracle`, other than the oracle configuration,
+ * which holds no oracle's check.
+ */
+const isOracleModule = (source) =>
+  source.startsWith(`.`) &&
+  /oracle/.test(basename(source)) &&
+  !/^oracle-config(?:\.|$)/.test(basename(source))
+
+/**
+ * Whether a registration in `file` is exempt from the ratchet (maintainer
+ * decision, 2026-12-09): a witness's test that calls `oracleRoute`, and an
+ * `it.fails` in a known-defects file that imports a local oracle module.
+ */
 function exempt(file, linked, test) {
-  if (!linked) return false
   const name = basename(file)
-  if (name.includes(`-witness.`)) return true
-  return name.includes(`-known-defects.`) && test.fails
+  if (name.includes(`-witness.`)) return test.routed
+  return name.includes(`-known-defects.`) && linked && test.fails
 }
 
 /**
- * A file's registrations at the merge-base and now. A merge-base version that
- * does not parse has none; a current one that does not parse is reported.
+ * Each file's registrations at the merge-base and now. A current version that
+ * does not parse is reported. A merge-base version that does not parse throws:
+ * the repository's lint parses every committed file, so this parser's options
+ * disagree with the repository's, and no comparison would be right.
  */
-function loadFile(root, base, file) {
-  const before = textAt(root, base, file)
+function loadFiles(root, base, files) {
+  const before = baseTexts(root, base, files)
+  return files.map((file, index) => loadFile(root, file, before[index]))
+}
+
+function loadFile(root, file, before) {
   const path = resolve(root, file)
   const after = existsSync(path) ? readFileSync(path, `utf8`) : undefined
   const read = (text) =>
     text !== undefined && mayRegister(file, text)
       ? testRegistrations(text, file)
       : { tests: [], linked: false }
-  let baseTests = []
+  let baseTests
   try {
     baseTests = read(before).tests
-  } catch {
-    // Committed code that does not parse registers nothing to compare with.
+  } catch (error) {
+    throw new Error(
+      `${file} could not be parsed at the merge-base (${error.message})`,
+    )
   }
   try {
     const { tests, linked } = read(after)
@@ -324,48 +407,51 @@ function loadFile(root, base, file) {
   }
 }
 
+// A test is matched by its identity in its own file, then by its source text
+// in its own file, then by its source text in any file. A test that stayed in
+// its own file is the original, so a copy of it elsewhere is new. The first
+// two passes judge each file alone.
+const LOCAL_PASSES = [
+  (test) => `${test.file}\0${test.key}\0${test.source}`,
+  (test) => `${test.file}\0${test.source}`,
+]
+const PASSES = [...LOCAL_PASSES, (test) => test.source]
+
+const byPath = (a, b) => (a.file < b.file ? -1 : 1)
+
 /**
  * The current registrations that the pool does not match, each with the verb
  * `changes` when a leftover merge-base test has its identity, and `adds`
  * otherwise. Exempt registrations take part in matching and are not returned.
+ * Files are matched in path order, so when several files gain a test that
+ * left its own file, the first holds it, whichever files a path judges.
  */
-function unmatched(entries) {
-  let heads = entries.flatMap(({ file, head }) =>
+function unmatched(entries, passes = PASSES) {
+  const files = [...entries].sort(byPath)
+  let heads = files.flatMap(({ file, head }) =>
     head.map((test) => ({ ...test, file })),
   )
-  let bases = entries.flatMap(({ file, base }) =>
+  let bases = files.flatMap(({ file, base }) =>
     base.map((test) => ({ ...test, file })),
   )
-  const signatures = [
-    (test) => `${test.file}\0${test.key}\0${test.source}`,
-    (test) => test.source,
-  ]
-  for (const signature of signatures) {
-    const waiting = new Map()
-    for (const test of bases) {
-      const queue = waiting.get(signature(test)) ?? []
-      queue.push(test)
-      waiting.set(signature(test), queue)
-    }
+  for (const signature of passes) {
+    const waiting = Map.groupBy(bases, signature)
     const matched = new Set()
     heads = heads.filter((test) => {
-      const match = waiting.get(signature(test))?.pop()
+      const match = waiting.get(signature(test))?.shift()
       if (match === undefined) return true
       matched.add(match)
       return false
     })
     bases = bases.filter((test) => !matched.has(test))
   }
-  const changeable = new Map()
-  for (const test of bases)
-    changeable.set(test.key, (changeable.get(test.key) ?? 0) + 1)
+  const changeable = Map.groupBy(bases, (test) => test.key)
   return heads
     .filter((test) => !test.exempt)
-    .map((test) => {
-      const count = changeable.get(test.key) ?? 0
-      if (count > 0) changeable.set(test.key, count - 1)
-      return { ...test, verb: count > 0 ? `changes` : `adds` }
-    })
+    .map((test) => ({
+      ...test,
+      verb: changeable.get(test.key)?.pop() === undefined ? `adds` : `changes`,
+    }))
 }
 
 const GUIDANCE =
@@ -394,7 +480,7 @@ export function unitTestReports(root, options = {}) {
   const base = mergeBase(root)
   const changed = changedPaths(root, base).filter(judgedPath)
   const judged = new Set(scope ?? changed)
-  const entries = [...judged].map((file) => loadFile(root, base, file))
+  const entries = loadFiles(root, base, [...judged])
   const reports = entries.flatMap(({ file, error }) =>
     error === undefined
       ? []
@@ -405,14 +491,20 @@ export function unitTestReports(root, options = {}) {
           },
         ],
   )
-  let found = unmatched(entries)
-  if (found.length > 0 && scope !== undefined) {
-    const others = changed
-      .filter((file) => !judged.has(file))
-      .map((file) => loadFile(root, base, file))
-    found = unmatched([...entries, ...others])
-  }
-  for (const test of found) {
+  // A test that its own file matches is matched on every path; any other
+  // needs the whole pool, so that each path matches as CI does.
+  const pool =
+    scope !== undefined && unmatched(entries, LOCAL_PASSES).length > 0
+      ? [
+          ...entries,
+          ...loadFiles(
+            root,
+            base,
+            changed.filter((file) => !judged.has(file)),
+          ),
+        ]
+      : entries
+  for (const test of unmatched(pool)) {
     if (!judged.has(test.file)) continue
     reports.push({
       file: test.file,
@@ -433,15 +525,12 @@ export function unitTestReportLine({ file, line, message }) {
   return `${where} ${message} (${RULE})`
 }
 
-const isMain =
-  process.argv[1] !== undefined &&
-  import.meta.url === pathToFileURL(process.argv[1]).href
-
-if (isMain) {
-  const root = resolve(fileURLToPath(new URL(`..`, import.meta.url)))
-  const reports = unitTestReports(root)
-  if (reports.length > 0) {
-    console.error(reports.map(unitTestReportLine).join(`\n`))
-    process.exitCode = 1
-  } else console.log(`unit-test ratchet: no added or changed tests`)
+if (isMain && parse !== undefined) {
+  try {
+    const reports = unitTestReports(checkoutRoot)
+    if (reports.length > 0) fail(reports.map(unitTestReportLine).join(`\n`))
+    else console.log(`unit-test ratchet: no added or changed tests`)
+  } catch (error) {
+    fail(failureLine(error))
+  }
 }
