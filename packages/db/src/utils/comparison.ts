@@ -74,8 +74,9 @@ export const ascComparator = (
 
   // Values of different types order by the type name. In a scan, bigint,
   // boolean and number are one numeric class, ordered by value below.
-  if (aType !== bType && (index || !numericTypePair.test(aType + bType)))
-    return aType < bType ? -1 : 1
+  const typeOrder = aType < bType ? -1 : aType > bType ? 1 : 0
+  if (typeOrder && (index || !numericTypePair.test(aType + bType)))
+    return typeOrder
 
   if (aType === `object`) {
     // if a and b are both arrays, compare them element by element
@@ -97,7 +98,8 @@ export const ascComparator = (
     if (index || !temporal) {
       const aKind = indexObjectKind(a)
       const bKind = indexObjectKind(b)
-      if (aKind !== bKind) return aKind < bKind ? -1 : 1
+      if (aKind < bKind) return -1
+      if (aKind > bKind) return 1
       // Binary content and unordered Temporal values use their exact keys
       // for stable storage order.
       if (
