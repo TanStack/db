@@ -3763,10 +3763,12 @@ async function driveRemoval(
   await withHistoryCleanup(
     async () => {
       await collection.preload()
+      // The Collection's default options: the indexed WHERE reads only an
+      // index of those options, and the ordered read only one of its own.
       const rankOptions = {
         direction: plan.direction,
         nulls: `first` as const,
-        stringSort: `lexical` as const,
+        stringSort: `locale` as const,
       }
       collection.createIndex((entry) => entry.meta.rank, {
         indexType: plan.index === `BTreeIndex` ? BTreeIndex : BasicIndex,
@@ -3911,17 +3913,21 @@ const removalCase: fc.Arbitrary<RemovalCase> = fc.record({
 })
 
 // A fragile row of the leading rank, removed, beside generated rows of other
-// keys. The literal keeps it inside WHERE, and the limit keeps it inside the
-// prefix.
+// keys. The generated comparison keeps it inside WHERE through its literal
+// (`gt` cannot hold the lowest rank, so that case compares by `eq`), and the
+// limit keeps it inside the prefix.
 const failedLeader =
   (index: RemovalCase[`index`], optimistic: boolean) =>
   (base: RemovalCase): RemovalCase => {
     const rank = base.direction === `asc` ? 0 : 5
+    const comparison =
+      base.comparison === `gt` && rank === 0 ? `eq` : base.comparison
     return {
       ...base,
       index,
-      comparison: `in`,
-      literal: base.direction === `asc` ? 0 : 4,
+      comparison,
+      // `in` holds the literal and the next rank; `gt` holds the ranks above.
+      literal: comparison === `eq` || rank === 0 ? rank : 4,
       rows: [
         { key: 15, rank, fragile: true },
         ...base.rows.filter(({ key }) => key !== 15).slice(0, 9),
