@@ -154,7 +154,8 @@ close them, and no allowance exists for them.
 - `CollectionStateManager.entriesPassing`, 1: a scan that ignores the
   prefilter returns the same rows. Only work separates it, and every history
   that builds a Collection reads `performance.now()` in `lifecycle.ts`, so the
-  gap check judges no work there.
+  gap check judges no work there. Closed on 2026-12-09 by the stored-row scan
+  owner; see the follow-up below.
 
 ## Comparator order laws
 
@@ -223,3 +224,123 @@ and unbounded snapshots. No index: indexed traversal and its tie order stay
 with the reverse-index and ordered-work owners. The gap selection has seven
 owners; a full-package gap run did not finish on the shared host, and six
 oracle files fail its instrumented baseline there before any mutant runs.
+
+## Follow-up: the stored-row scan (2026-12-09)
+
+Commit `862c86a3b` adds `stored-row-scan.passing-rows` in
+`packages/db/tests/stored-row-scan-oracle.property.test.ts`. Production does
+not change.
+
+### Why the mutant survived
+
+The gap check marks a test as clocked when, during the test, a frame of the
+test or of production reads the clock or makes a timer
+(`oracle-gaps/capture-setup.mjs`, `__oracleGapsClock`). It judges work only in
+a test that no run marks (`oracle-gaps/classify.mjs`, `baseline.work` and
+`rose`). One history of the scan property makes these calls, all inside its
+test:
+
+| Call | Site | When |
+| --- | --- | --- |
+| `performance.now()` | `cleanup-queue.ts:6`, from `lifecycle.ts:573` | sync start and preload settlement, two reads with `gcTime: 0` |
+| `performance.now()` and `setTimeout` | `cleanup-queue.ts:6` and `:82`, from `lifecycle.ts:609` | three more reads and one timer with the default `gcTime` |
+| `new Date()` | `transactions.ts:390` | `createTransaction` |
+| `new Date()` | `mutations.ts:305` and `:444` | each optimistic insert and update |
+
+A fake clock in the driver does not help. `vi.useFakeTimers` reads
+`Date.now()` and makes one real `setTimeout` when it installs, with the
+driver's frame on the stack, so the installation itself marks the test. The
+gap check gave the mutant the class `not-observed` in both arms of that
+experiment, with and without a fake `performance.now` (runs `8b2cbee52db8` and
+`d191d212dc39`).
+
+### The repair
+
+The repair belongs to the oracle's observations. The scan's contract is about
+its own calls, and no public snapshot shows them: the snapshot tests every row
+again, and a Collection copies each row when sync writes it, so a stored row
+cannot count its reads. The new owner calls
+`collection._state.entriesPassing` on a real Collection and records the rows
+that `visit` receives and the keys that `enrichWithVirtualProps` runs for. An
+explicit count is an ordinary law. It needs no judgment of work, so the clock
+does not matter.
+
+- **Law.** A stored-row scan visits exactly the visible rows that pass its
+  prefilter, each one time, in the Collection's iteration order, with the
+  row's fields and its key as `$key` (`visits`). It copies the rows that it
+  visits and no other row (`copies`). Authority: the doc comment of
+  `CollectionStateManager.entriesPassing` and of `StoredRowScan`, the
+  iteration-order tie rule of `cursor.filtered-bounded-scan`, and the slice 3
+  work target of issue #2491.
+- **Reach.** Eight declared states and six constructed histories. Each
+  campaign runs every construction five times. Entries per campaign, fixed
+  seed and random alike: no optimistic state 10, beside optimistic state 20,
+  failing insert 5, passing insert 5, update to failing 5, update to passing
+  5, delete without an upsert 5, every row fails 5. The 100 generated
+  histories of the fixed seed add 39, 26, 18, 14, 0, 1, 3 and 20.
+- **GREEN.** `pnpm --filter @tanstack/db exec vitest run
+  tests/stored-row-scan-oracle.property.test.ts` passes 28 tests. No RED
+  exists: production is correct, and the oracle is new.
+- **Mutants.** The scan that ignores its prefilter (`if (true || prefilter(row))`)
+  fails all 14 campaign units under `visits`. The scan that copies each row
+  before it tests it fails all 14 under `copies`. Five calibrations reject a
+  missing reach observation, a visited failing row, a reversed visit order, a
+  visited deleted row, and a copied failing row.
+- **Gap check.** `pnpm gap-report --package packages/db --source
+  src/collection/state.ts --config vitest.index-scans.config.ts --seed
+  24910003 --contexts 4`, baseline run `7dd8eb4c7d1e` (seven owners) against
+  run `60a7d6034891` (eight owners). Both have the same 930 keys.
+
+  | | Killed | Gaps | `entriesPassing` killed |
+  | --- | ---: | ---: | ---: |
+  | `008d082f8` | 167 | 736 | 9 of 10 |
+  | `862c86a3b` | 168 | 735 | 10 of 10 |
+
+  No key that the baseline killed survives. The one new kill is the
+  prefilter mutant, under `visits`. Two mutants in other functions changed
+  from `crashed` to `timeout`; neither was a kill.
+- **Limits.** One tag field with three values, at most 24 synced rows, three
+  optimistic changes in one open transaction. A copy that does not go through
+  `enrichWithVirtualProps` is not counted. The number of prefilter calls is
+  not judged.
+
+### Candidates not taken
+
+- **A clock-free host that is the real state manager.** A real Collection
+  cannot be built without the calls in the table above, and the explicit
+  counts make clock freedom unnecessary for this law.
+- **A lazy clock read at sync start.** Deferring the read at `lifecycle.ts:573`
+  to the time a cleanup is scheduled would unclock no history that opens a
+  transaction or mutates: `createTransaction` and each mutation call
+  `new Date()` for a timestamp that they store. It would add production bytes
+  for a test-only effect, so it is not proposed.
+
+### The wider clocked class
+
+A fake clock that is installed outside any test does unclock a
+Collection-backed property. Experiment, not on this branch: install
+`vi.useFakeTimers` with `Date`, the timers and `performance` from `beforeAll`
+in the cursor oracle file, and declare `work: { ratio: 1 }` on
+`cursor.filtered-bounded-scan`. With the cursor oracle as the only owner, the
+prefilter mutant is then killed under `work bound` (run `36b884c7108e`). With
+all eight owners, a rerun of the 363 mutants that survive today in `state.ts`
+(344) and `change-events.ts` (19) gave (run `0d7f96de8bc6`, a partial run):
+
+| | Rerun | Killed under `work bound` | Class changed to `extra-work` |
+| --- | ---: | ---: | ---: |
+| `state.ts` | 344 | 66 | 0 |
+| `change-events.ts` | 19 | 0 | 1 |
+
+The 66 are in 17 functions of `state.ts`: 17 in
+`collectOptimisticChanges`, 11 in `commitNextPendingTransactionBatch`, 10 in
+`enrichWithVirtualPropsSnapshot`, 8 in `acceptSyncTransaction`, and 20 in 13
+others, one of which is the prefilter mutant. In the functions that slice 3
+changed, the only other effect is in `getOrderedKeys`: the mutant that takes
+the single-term index path for a multi-term order (`orderBy.length === 1` to
+`true`) does 1.010 times the work in `cursor.local-order-fixed`, which
+declares no bound. `currentStateAsChanges` has no such mutant.
+
+This experiment is a measurement. A file-wide fake `performance.now` stops
+the framework's shrink budget for every property of the file, and the 65
+other kills are outside the functions that slice 3 changed, so neither the
+clock nor the bound is on this branch.

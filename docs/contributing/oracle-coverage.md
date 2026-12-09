@@ -10810,7 +10810,43 @@ Limits: one string order term, WHERE absent or one or two equality conjuncts,
 at most 72 synced rows and three optimistic changes, limits 1 to 3 plus the
 zero and unbounded snapshots. Indexed traversal and its tie order stay with
 the reverse-index and ordered-work owners. `CollectionStateManager.entriesPassing`
-is judged for results only: its Collection histories read the clock.
+is judged here for results only: its Collection histories read the clock. The
+stored-row scan owner below judges the rows it visits and copies.
+
+## Stored-row scan (#2491 slice 3, 2026-12-09)
+
+[`stored-row-scan.passing-rows`](../../packages/db/tests/stored-row-scan-oracle.property.test.ts)
+owns `CollectionStateManager.entriesPassing`. The scan visits exactly the
+visible rows that pass its prefilter, each one time, in the Collection's
+iteration order, with the row's fields and its key as `$key` (law `visits`).
+It copies the rows that it visits and no other row (law `copies`). The
+authority is the doc comment of `entriesPassing` and the #2491 slice 3 work
+target.
+
+A snapshot tests every row again after the scan, and a Collection copies each
+row when sync writes it. So no public snapshot shows a scan that ignores its
+prefilter, and the gap check judged that mutant by work alone, which it does
+not judge in a test that reads the clock. The driver therefore calls
+`collection._state.entriesPassing` on a real Collection with its own prefilter
+and visitor, and counts copies at `enrichWithVirtualProps`. These are explicit
+observations, so the law holds whether or not the test reads the clock.
+
+The model builds the visible rows from the plan (synced rows, then each
+optimistic change) and filters them by the plan's accepted tags. Each campaign
+constructs every declared state at least five times: a failing synced row with
+no optimistic state and beside it, a failing and a passing optimistic insert,
+an optimistic update that moves a row to either side of the prefilter, an
+optimistic delete of a passing row with no upsert, and a Collection whose
+every row fails.
+
+Limits: one tag field with three values, at most 24 synced rows and three
+optimistic changes in one open transaction. A copy that does not go through
+`enrichWithVirtualProps` is not counted, and the number of prefilter calls is
+not judged. The public snapshot path stays with `cursor.filtered-bounded-scan`.
+The owner runs in `test:oracles` and in the `vitest.index-scans.config.ts` gap
+selection. The
+[review record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#follow-up-the-stored-row-scan-2026-12-09)
+holds the mutant results and the clock findings.
 
 
 ## Indexed snapshots, `optimizedOnly`, and the refused limit (#2491 slice 3, 2026-12-09)
