@@ -70,9 +70,17 @@ inferred merely to reject it.
 
 ### useLiveQuery.svelte.ts:M1 — snapshotRows:46 — crashed
 
-Original: `Array.isArray(data)`
+Original:
 
-Replacement: `true`
+```ts
+Array.isArray(data)
+```
+
+Replacement:
+
+```ts
+true
+```
 
 Stable key:
 
@@ -84,9 +92,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M5 — snapshotRows:47 — crashed
 
-Original: `data === undefined ? [] : [data]`
+Original:
 
-Replacement: `undefined`
+```ts
+data === undefined ? [] : [data]
+```
+
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -98,9 +114,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M8 — toValue:108 — crashed
 
-Original: `typeof value === `function``
+Original:
 
-Replacement: `false`
+```ts
+typeof value === `function`
+```
+
+Replacement:
+
+```ts
+false
+```
 
 Stable key:
 
@@ -112,9 +136,17 @@ Baseline outcome: `crashed`.
 
 ### useLiveQuery.svelte.ts:M17 — useLiveQuery:363 — survived
 
-Original: `isCollection(unwrappedParam)`
+Original:
 
-Replacement: `undefined`
+```ts
+isCollection(unwrappedParam)
+```
+
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -126,9 +158,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M19 — useLiveQuery:366 — survived
 
-Original: `?.`
+Original:
 
-Replacement: `.`
+```ts
+?.
+```
+
+Replacement:
+
+```ts
+.
+```
 
 Stable key:
 
@@ -140,9 +180,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M21 — useLiveQuery:369 — survived
 
-Original: `inputIsCollection`
+Original:
 
-Replacement: `false`
+```ts
+inputIsCollection
+```
+
+Replacement:
+
+```ts
+false
+```
 
 Stable key:
 
@@ -154,9 +202,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M22 — useLiveQuery:373 — survived
 
-Original: `?.`
+Original:
 
-Replacement: `.`
+```ts
+?.
+```
+
+Replacement:
+
+```ts
+.
+```
 
 Stable key:
 
@@ -168,9 +224,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M23 — useLiveQuery:375 — survived
 
-Original: `syncMode === `on-demand``
+Original:
 
-Replacement: `true`
+```ts
+syncMode === `on-demand`
+```
+
+Replacement:
+
+```ts
+true
+```
 
 Stable key:
 
@@ -182,9 +246,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M24 — useLiveQuery:375 — survived
 
-Original: `syncMode === `on-demand``
+Original:
 
-Replacement: `false`
+```ts
+syncMode === `on-demand`
+```
+
+Replacement:
+
+```ts
+false
+```
 
 Stable key:
 
@@ -196,9 +268,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M25 — useLiveQuery:375 — survived
 
-Original: `===`
+Original:
 
-Replacement: `!==`
+```ts
+===
+```
+
+Replacement:
+
+```ts
+!==
+```
 
 Stable key:
 
@@ -210,15 +290,23 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M26 — useLiveQuery:376 — unreached
 
-Original: `console.warn(
+Original:
+
+```ts
+console.warn(
           `[useLiveQuery] Warning: Passing a collection with syncMode "on-demand" directly to useLiveQuery ` +
             `will not load any data. In on-demand mode, data is only loaded when queries with predicates request it.\n\n` +
             `Instead, use a query builder function:\n` +
             `  const { data } = useLiveQuery((q) => q.from({ c: myCollection }).select(({ c }) => c))\n\n` +
             `Or switch to syncMode "eager" if you want all data to sync automatically.`,
-        )`
+        )
+```
 
-Replacement: `;`
+Replacement:
+
+```ts
+;
+```
 
 Stable key:
 
@@ -230,9 +318,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M27 — useLiveQuery:386 — survived
 
-Original: `unwrappedParam.status === `idle``
+Original:
 
-Replacement: `true`
+```ts
+unwrappedParam.status === `idle`
+```
+
+Replacement:
+
+```ts
+true
+```
 
 Stable key:
 
@@ -244,9 +340,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M28 — useLiveQuery:386 — survived
 
-Original: `unwrappedParam.status === `idle``
+Original:
 
-Replacement: `false`
+```ts
+unwrappedParam.status === `idle`
+```
+
+Replacement:
+
+```ts
+false
+```
 
 Stable key:
 
@@ -258,9 +362,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M29 — useLiveQuery:386 — survived
 
-Original: `===`
+Original:
 
-Replacement: `!==`
+```ts
+===
+```
+
+Replacement:
+
+```ts
+!==
+```
 
 Stable key:
 
@@ -272,9 +384,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M30 — useLiveQuery:387 — survived
 
-Original: `unwrappedParam.startSyncImmediate()`
+Original:
 
-Replacement: `;`
+```ts
+unwrappedParam.startSyncImmediate()
+```
+
+Replacement:
+
+```ts
+;
+```
 
 Stable key:
 
@@ -286,7 +406,10 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M31 — useLiveQuery:389 — crashed
 
-Original: `(previous = {
+Original:
+
+```ts
+(previous = {
         collection: unwrappedParam,
         client: dbClient,
         queryHash: getStableValueHash(
@@ -295,9 +418,14 @@ Original: `(previous = {
         ),
         onPreload: () => {},
         move: undefined,
-      })`
+      })
+```
 
-Replacement: `undefined`
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -309,9 +437,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M33 — useLiveQuery:391 — survived
 
-Original: `client: dbClient`
+Original:
 
-Replacement: ``
+```ts
+client: dbClient
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -323,12 +459,20 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M34 — useLiveQuery:392 — survived
 
-Original: `queryHash: getStableValueHash(
+Original:
+
+```ts
+queryHash: getStableValueHash(
           [`collection`, unwrappedParam.id],
           `queryKey`,
-        )`
+        )
+```
 
-Replacement: ``
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -340,12 +484,20 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M35 — useLiveQuery:392 — survived
 
-Original: `getStableValueHash(
+Original:
+
+```ts
+getStableValueHash(
           [`collection`, unwrappedParam.id],
           `queryKey`,
-        )`
+        )
+```
 
-Replacement: `undefined`
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -357,9 +509,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M36 — onPreload:396 — crashed
 
-Original: `onPreload: () => {}`
+Original:
 
-Replacement: ``
+```ts
+onPreload: () => {}
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -371,9 +531,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M37 — useLiveQuery:397 — survived
 
-Original: `move: undefined`
+Original:
 
-Replacement: ``
+```ts
+move: undefined
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -385,9 +553,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M38 — useLiveQuery:402 — survived
 
-Original: `deps.map((dep) => toValue(dep))`
+Original:
 
-Replacement: `undefined`
+```ts
+deps.map((dep) => toValue(dep))
+```
+
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -399,9 +575,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M39 — useLiveQuery:402 — survived
 
-Original: `toValue(dep)`
+Original:
 
-Replacement: `undefined`
+```ts
+toValue(dep)
+```
+
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -413,9 +597,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M40 — useLiveQuery:407 — survived
 
-Original: `?.`
+Original:
 
-Replacement: `.`
+```ts
+?.
+```
+
+Replacement:
+
+```ts
+.
+```
 
 Stable key:
 
@@ -427,9 +619,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M52 — useLiveQuery:420 — crashed
 
-Original: `previous`
+Original:
 
-Replacement: `undefined`
+```ts
+previous
+```
+
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -441,7 +641,10 @@ Baseline outcome: `crashed`.
 
 ### useLiveQuery.svelte.ts:M57 — useLiveQuery:432 — survived
 
-Original: `identifyLiveQuery(
+Original:
+
+```ts
+identifyLiveQuery(
               preparedValue,
               {
                 claims: sourceIdClaims,
@@ -449,9 +652,14 @@ Original: `identifyLiveQuery(
                 bindingName: `useLiveQuery`,
               },
               getLiveQueryHash,
-            )`
+            )
+```
 
-Replacement: `undefined`
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -463,9 +671,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M59 — useLiveQuery:436 — survived
 
-Original: `client: dbClient`
+Original:
 
-Replacement: ``
+```ts
+client: dbClient
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -477,9 +693,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M60 — useLiveQuery:437 — survived
 
-Original: `bindingName: `useLiveQuery``
+Original:
 
-Replacement: ``
+```ts
+bindingName: `useLiveQuery`
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -491,9 +715,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M63 — useLiveQuery:446 — survived
 
-Original: `!`
+Original:
 
-Replacement: ``
+```ts
+!
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -505,9 +737,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M64 — useLiveQuery:446 — survived
 
-Original: `?.`
+Original:
 
-Replacement: `.`
+```ts
+?.
+```
+
+Replacement:
+
+```ts
+.
+```
 
 Stable key:
 
@@ -519,16 +759,24 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M65 — useLiveQuery:447 — unreached
 
-Original: `getStableValueHash(
+Original:
+
+```ts
+getStableValueHash(
                 [
                   `deps`,
                   dependencyValues,
                   derivedHash ?? getLiveQueryHash(preparedValue),
                 ],
                 `queryKey`,
-              )`
+              )
+```
 
-Replacement: `undefined`
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -540,9 +788,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M66 — useLiveQuery:451 — unreached
 
-Original: `??`
+Original:
 
-Replacement: `&&`
+```ts
+??
+```
+
+Replacement:
+
+```ts
+&&
+```
 
 Stable key:
 
@@ -554,9 +810,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M67 — useLiveQuery:451 — unreached
 
-Original: `getLiveQueryHash(preparedValue)`
+Original:
 
-Replacement: `undefined`
+```ts
+getLiveQueryHash(preparedValue)
+```
+
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -568,9 +832,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M70 — useLiveQuery:460 — unreached
 
-Original: `!(error instanceof UnhashableQueryIRError)`
+Original:
 
-Replacement: `true`
+```ts
+!(error instanceof UnhashableQueryIRError)
+```
+
+Replacement:
+
+```ts
+true
+```
 
 Stable key:
 
@@ -582,9 +854,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M71 — useLiveQuery:460 — unreached
 
-Original: `!(error instanceof UnhashableQueryIRError)`
+Original:
 
-Replacement: `false`
+```ts
+!(error instanceof UnhashableQueryIRError)
+```
+
+Replacement:
+
+```ts
+false
+```
 
 Stable key:
 
@@ -596,9 +876,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M72 — useLiveQuery:460 — unreached
 
-Original: `!`
+Original:
 
-Replacement: ``
+```ts
+!
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -610,9 +898,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M73 — useLiveQuery:461 — unreached
 
-Original: `queryKey?.length`
+Original:
 
-Replacement: `true`
+```ts
+queryKey?.length
+```
+
+Replacement:
+
+```ts
+true
+```
 
 Stable key:
 
@@ -624,9 +920,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M74 — useLiveQuery:461 — unreached
 
-Original: `queryKey?.length`
+Original:
 
-Replacement: `false`
+```ts
+queryKey?.length
+```
+
+Replacement:
+
+```ts
+false
+```
 
 Stable key:
 
@@ -638,9 +942,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M75 — useLiveQuery:461 — unreached
 
-Original: `?.`
+Original:
 
-Replacement: `.`
+```ts
+?.
+```
+
+Replacement:
+
+```ts
+.
+```
 
 Stable key:
 
@@ -652,9 +964,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M77 — useLiveQuery:465 — survived
 
-Original: `isCollection(preparedValue)`
+Original:
 
-Replacement: `false`
+```ts
+isCollection(preparedValue)
+```
+
+Replacement:
+
+```ts
+false
+```
 
 Stable key:
 
@@ -666,9 +986,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M78 — useLiveQuery:465 — survived
 
-Original: `isCollection(preparedValue)`
+Original:
 
-Replacement: `undefined`
+```ts
+isCollection(preparedValue)
+```
+
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -680,9 +1008,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M80 — useLiveQuery:471 — survived
 
-Original: `gcTime: DEFAULT_GC_TIME_MS`
+Original:
 
-Replacement: ``
+```ts
+gcTime: DEFAULT_GC_TIME_MS
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -694,9 +1030,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M81 — useLiveQuery:472 — survived
 
-Original: `pool: dbClient ? false : undefined`
+Original:
 
-Replacement: ``
+```ts
+pool: dbClient ? false : undefined
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -708,11 +1052,19 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M88 — onWindowChange:478 — survived
 
-Original: `onWindowChange: (move) => {
-            commitWindow = move
-          }`
+Original:
 
-Replacement: ``
+```ts
+onWindowChange: (move) => {
+            commitWindow = move
+          }
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -724,9 +1076,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M89 — useLiveQuery:488 — survived
 
-Original: `&&`
+Original:
 
-Replacement: `||`
+```ts
+&&
+```
+
+Replacement:
+
+```ts
+||
+```
 
 Stable key:
 
@@ -738,9 +1098,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M90 — useLiveQuery:488 — survived
 
-Original: `!`
+Original:
 
-Replacement: ``
+```ts
+!
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -752,9 +1120,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M91 — useLiveQuery:488 — survived
 
-Original: `isCollection(preparedValue)`
+Original:
 
-Replacement: `undefined`
+```ts
+isCollection(preparedValue)
+```
+
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -766,9 +1142,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M92 — useLiveQuery:489 — survived
 
-Original: `releaseDeferredOnReclaim(collection, deferredCollections)`
+Original:
 
-Replacement: `undefined`
+```ts
+releaseDeferredOnReclaim(collection, deferredCollections)
+```
+
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -780,9 +1164,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M99 — useLiveQuery:494 — survived
 
-Original: `isCollection(preparedValue)`
+Original:
 
-Replacement: `undefined`
+```ts
+isCollection(preparedValue)
+```
+
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -794,9 +1186,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M104 — onPreload:501 — survived
 
-Original: `cancelReclaimRelease?.()`
+Original:
 
-Replacement: `;`
+```ts
+cancelReclaimRelease?.()
+```
+
+Replacement:
+
+```ts
+;
+```
 
 Stable key:
 
@@ -808,9 +1208,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M105 — onPreload:502 — survived
 
-Original: `resumeDeferredLiveQueryCollections(deferredCollections)`
+Original:
 
-Replacement: `;`
+```ts
+resumeDeferredLiveQueryCollections(deferredCollections)
+```
+
+Replacement:
+
+```ts
+;
+```
 
 Stable key:
 
@@ -822,9 +1230,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M106 — useLiveQuery:506 — unreached
 
-Original: `rejectLiveQueryInput(deferredCollections, error)`
+Original:
 
-Replacement: `undefined`
+```ts
+rejectLiveQueryInput(deferredCollections, error)
+```
+
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -836,9 +1252,17 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M115 — useLiveQuery:521 — survived
 
-Original: `??`
+Original:
 
-Replacement: `&&`
+```ts
+??
+```
+
+Replacement:
+
+```ts
+&&
+```
 
 Stable key:
 
@@ -850,9 +1274,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M120 — syncFromObserver:538 — survived
 
-Original: `changes && changes.length > 0`
+Original:
 
-Replacement: `false`
+```ts
+changes && changes.length > 0
+```
+
+Replacement:
+
+```ts
+false
+```
 
 Stable key:
 
@@ -864,9 +1296,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M122 — syncFromObserver:538 — survived
 
-Original: `>`
+Original:
 
-Replacement: `>=`
+```ts
+>
+```
+
+Replacement:
+
+```ts
+>=
+```
 
 Stable key:
 
@@ -878,9 +1318,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M133 — useLiveQuery:576 — survived
 
-Original: `nextResolved !== currentResolved`
+Original:
 
-Replacement: `true`
+```ts
+nextResolved !== currentResolved
+```
+
+Replacement:
+
+```ts
+true
+```
 
 Stable key:
 
@@ -892,9 +1340,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M134 — useLiveQuery:576 — crashed
 
-Original: `nextResolved !== currentResolved`
+Original:
 
-Replacement: `false`
+```ts
+nextResolved !== currentResolved
+```
+
+Replacement:
+
+```ts
+false
+```
 
 Stable key:
 
@@ -906,9 +1362,17 @@ Baseline outcome: `crashed`.
 
 ### useLiveQuery.svelte.ts:M135 — useLiveQuery:576 — crashed
 
-Original: `!==`
+Original:
 
-Replacement: `===`
+```ts
+!==
+```
+
+Replacement:
+
+```ts
+===
+```
 
 Stable key:
 
@@ -920,9 +1384,17 @@ Baseline outcome: `crashed`.
 
 ### useLiveQuery.svelte.ts:M136 — useLiveQuery:577 — survived
 
-Original: `currentObserver.dispose()`
+Original:
 
-Replacement: `;`
+```ts
+currentObserver.dispose()
+```
+
+Replacement:
+
+```ts
+;
+```
 
 Stable key:
 
@@ -934,12 +1406,20 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M137 — useLiveQuery:579 — crashed
 
-Original: `createLiveQueryObserver(
+Original:
+
+```ts
+createLiveQueryObserver(
         nextResolved.collection,
         nextResolved,
-      )`
+      )
+```
 
-Replacement: `undefined`
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -951,9 +1431,17 @@ Baseline outcome: `crashed`.
 
 ### useLiveQuery.svelte.ts:M138 — useLiveQuery:583 — survived
 
-Original: `syncFromObserver(currentObserver)`
+Original:
 
-Replacement: `;`
+```ts
+syncFromObserver(currentObserver)
+```
+
+Replacement:
+
+```ts
+;
+```
 
 Stable key:
 
@@ -965,9 +1453,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M141 — useLiveQuery:592 — survived
 
-Original: `currentResolved.onPreload()`
+Original:
 
-Replacement: `;`
+```ts
+currentResolved.onPreload()
+```
+
+Replacement:
+
+```ts
+;
+```
 
 Stable key:
 
@@ -979,9 +1475,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M142 — useLiveQuery:593 — survived
 
-Original: `syncFromObserver(observer)`
+Original:
 
-Replacement: `;`
+```ts
+syncFromObserver(observer)
+```
+
+Replacement:
+
+```ts
+;
+```
 
 Stable key:
 
@@ -993,9 +1497,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M143 — useLiveQuery:595 — unreached
 
-Original: `observer.dispose()`
+Original:
 
-Replacement: `;`
+```ts
+observer.dispose()
+```
+
+Replacement:
+
+```ts
+;
+```
 
 Stable key:
 
@@ -1007,11 +1519,19 @@ Baseline outcome: `unreached`.
 
 ### useLiveQuery.svelte.ts:M144 — useLiveQuery:600 — survived
 
-Original: `() => {
-      observer.dispose()
-    }`
+Original:
 
-Replacement: `undefined`
+```ts
+() => {
+      observer.dispose()
+    }
+```
+
+Replacement:
+
+```ts
+undefined
+```
 
 Stable key:
 
@@ -1023,9 +1543,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M145 — useLiveQuery:601 — survived
 
-Original: `observer.dispose()`
+Original:
 
-Replacement: `;`
+```ts
+observer.dispose()
+```
+
+Replacement:
+
+```ts
+;
+```
 
 Stable key:
 
@@ -1037,9 +1565,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M156 — useLiveQuery:636 — survived
 
-Original: `enumerable: true`
+Original:
 
-Replacement: ``
+```ts
+enumerable: true
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -1051,9 +1587,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M157 — useLiveQuery:636 — survived
 
-Original: `true`
+Original:
 
-Replacement: `false`
+```ts
+true
+```
+
+Replacement:
+
+```ts
+false
+```
 
 Stable key:
 
@@ -1065,9 +1609,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M158 — useLiveQuery:637 — survived
 
-Original: `configurable: true`
+Original:
 
-Replacement: ``
+```ts
+configurable: true
+```
+
+Replacement:
+
+```ts
+
+```
 
 Stable key:
 
@@ -1079,9 +1631,17 @@ Baseline outcome: `survived`.
 
 ### useLiveQuery.svelte.ts:M159 — useLiveQuery:637 — survived
 
-Original: `true`
+Original:
 
-Replacement: `false`
+```ts
+true
+```
+
+Replacement:
+
+```ts
+false
+```
 
 Stable key:
 
@@ -1091,3 +1651,15 @@ src/useLiveQuery.svelte.ts#useLiveQuery:bool-flip:Object . defineProperty ( resu
 
 Baseline outcome: `survived`.
 
+
+## Subsequent maintainer allowance
+
+After the scan, Kyle Mathews approved handling these anchored gaps in another
+PR and requested a handoff issue. Follow-up: [#2541](https://github.com/TanStack/db/issues/2541).
+This allowance applies to PR #2514 and this report's 70 anchored gaps. It does
+not declare them killed or adopt any new API laws. The issue retains the exact
+inventory, reproduction, measured baseline and the work for the next session.
+
+A documentation correction displays all original/replacement expressions in
+fenced code blocks so source backticks survive rendering and copying. Their
+text is checked against all 70 pairs in the saved final report.

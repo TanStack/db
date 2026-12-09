@@ -49,7 +49,10 @@ harness were retained under `/tmp/pr2514-oracle-fix` and
 
 The driver now varies one to three distinct-key writes in one sync transaction.
 Repeated keys begin another transaction. A constructed history derives two
-changed rows from the generated payload and preserves the arbitrary tail.
+changed rows from the generated payload and keeps the first four arbitrary
+tail writes, staying inside the grammar's six-write bound. Fifth and sixth tail
+writes remain covered by the ordinary generated campaign, but are not retained
+by this batch construction.
 Declared multi-change reach requires both multiple writes and multiple delivered
 source changes. The source recorder attaches after initial mount, so it cannot
 preload the query and hide startup behavior. Lifecycle suffix counts show
@@ -130,3 +133,18 @@ key and its baseline outcome. These are not claimed closed or dismissed as
 pre-existing. The repository's changed-function allowance gate remains open
 until the maintainer decides whether these anchored gaps block this one-line
 performance change. No new API law is proposed to reject allowed designs.
+
+## Subsequent maintainer decision and final local validation
+
+Kyle Mathews approved addressing the anchored gaps separately and requested
+[#2541](https://github.com/TanStack/db/issues/2541) as the next-session handoff.
+This resolves the pending allowance gate for #2514 without closing the gaps or
+introducing new laws. The issue retains the exact report and reproduction.
+
+The normal final Svelte package run passed 17 files and 1,183 tests, with no type
+errors. The replay suite passed 125 tests. These complement the gap runner's
+15-file baseline; they are distinct runner totals, not additional mutation kills.
+
+CodeRabbit's follow-up correctly identified the batch constructor's four-write
+tail prefix and code-span quoting in the gap report. Documentation is corrected;
+production, grammar, model, observations, assertions and run budgets are unchanged.
