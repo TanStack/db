@@ -81,6 +81,8 @@ it(`keeps rejecting new transactions while the removal still fails`, async () =>
 class FlakyStorage extends FakeStorageAdapter {
   failDeletes = false
   failSetsFor: string | undefined
+  holdSetsFor: string | undefined
+  releaseHeldSet: (() => void) | undefined
   deleteCalls: Array<string> = []
 
   override async delete(key: string): Promise<void> {
@@ -95,6 +97,11 @@ class FlakyStorage extends FakeStorageAdapter {
   }
 
   override async set(key: string, value: string): Promise<void> {
+    if (this.holdSetsFor && key.endsWith(this.holdSetsFor)) {
+      await new Promise<void>((resolve) => {
+        this.releaseHeldSet = resolve
+      })
+    }
     if (this.failSetsFor && key.endsWith(this.failSetsFor)) {
       throw new DOMException(
         `The quota has been exceeded.`,
@@ -169,5 +176,48 @@ it(`resumes queued work when recovery succeeds but the new commit cannot be stor
       env.mutationCalls.map((call) => call.transaction.mutations[0].key),
     ).toEqual([`a`, `b`])
   })
+  env.executor.dispose()
+})
+
+it(`runs a row admitted while another removal failed once the executor recovers`, async () => {
+  vi.spyOn(console, `warn`).mockImplementation(() => {})
+  vi.spyOn(console, `error`).mockImplementation(() => {})
+  const storage = new FlakyStorage()
+  const env = createTestOfflineEnvironment({ storage })
+  await env.waitForLeader()
+
+  // `x` passes the health check, then waits on its own outbox write.
+  const x = env.executor.createOfflineTransaction({
+    mutationFnName: env.mutationFnName,
+    autoCommit: false,
+  })
+  storage.holdSetsFor = x.id
+  x.mutate(() =>
+    env.collection.insert({
+      id: `x`,
+      value: `x`,
+      completed: false,
+      updatedAt: new Date(),
+    }),
+  )
+  const xCommit = x.commit()
+  await vi.waitFor(() => expect(storage.releaseHeldSet).toBeDefined())
+
+  // Meanwhile `a` settles and its removal fails, which stops the executor.
+  storage.failDeletes = true
+  await expect(commitItem(env, `a`)).rejects.toThrow(/QuotaExceededError/)
+
+  // `x` is now stored, but the stopped executor refuses to run it.
+  storage.holdSetsFor = undefined
+  storage.releaseHeldSet?.()
+  storage.failDeletes = false
+
+  // The next commit recovers the executor, which must also run `x`.
+  await commitItem(env, `c`)
+  await xCommit
+  expect(
+    env.mutationCalls.map((call) => call.transaction.mutations[0].key).sort(),
+  ).toEqual([`a`, `c`, `x`])
+  expect(await storage.keys()).toEqual([])
   env.executor.dispose()
 })
