@@ -17,7 +17,11 @@
  * `vitest` or `@playwright/test` count. An import under another name, and a
  * variable made with `test.extend(...)`, count too.
  *
- * A computed title is identified by its source text.
+ * A computed title is identified by its source text. A title or a test
+ * function held in a constant of the module is read from its declaration, and
+ * a named test function's declaration is part of the test's text. A call with
+ * a literal title, or with a title and a test function, registers a test;
+ * `test.skip(condition, reason)` marks the test that it runs in, and does not.
  *
  * The pool is every registration in every changed file, at the merge-base and
  * now. A test is matched by its identity in its own file, then by its source
@@ -31,8 +35,8 @@
  * AGENTS.md ("Name Oracle Files for Discovery") supplies the exemptions. An
  * oracle file is judged here too: `oracle/no-unit-test` does not see a test
  * name imported from a local fixture module. In a `*-witness.*` file, a test
- * whose body calls `oracleRoute`, the framework's marker for a receiving
- * witness, is not judged. A `*-known-defects.*` file that imports a local
+ * whose own test function calls `oracleRoute`, the framework's marker for a
+ * receiving witness, is not judged. A `*-known-defects.*` file that imports a local
  * oracle module, other than the oracle configuration, may gain `.fails`
  * witnesses (maintainer decision, 2026-12-09).
  *
@@ -44,7 +48,7 @@
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
-import { basename, relative, resolve } from 'node:path'
+import { basename, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { failureLine, loadFailureLine } from './lint-load-failure.mjs'
 
@@ -157,7 +161,17 @@ function changedPaths(root, base) {
 
 const isFunction = (node) =>
   node?.type === `ArrowFunctionExpression` ||
-  node?.type === `FunctionExpression`
+  node?.type === `FunctionExpression` ||
+  node?.type === `FunctionDeclaration`
+
+// A string or template literal, which only a title is.
+const isTitle = (node) =>
+  (node?.type === `Literal` && typeof node.value === `string`) ||
+  node?.type === `TemplateLiteral`
+
+// The modifiers with which `test.skip(condition, reason)` and its kind mark
+// the test that they run in.
+const CONDITIONS = new Set([`fail`, `fixme`, `skip`, `slow`])
 
 const unwrap = (node) =>
   node?.type === `TSAsExpression` ||
@@ -166,12 +180,17 @@ const unwrap = (node) =>
     ? unwrap(node.expression)
     : node
 
-function titleOf(argument, text) {
-  if (argument?.type === `Literal` && typeof argument.value === `string`)
-    return argument.value
-  if (argument?.type === `TemplateLiteral` && argument.expressions.length === 0)
-    return argument.quasis[0].value.cooked
-  if (argument === undefined || isFunction(argument)) return ``
+/**
+ * A registration's title: a literal's string, also through a constant of the
+ * module, and otherwise the title expression's source text.
+ */
+function titleOf(argument, text, bound = (node) => node) {
+  const value = bound(argument)
+  if (value?.type === `Literal` && typeof value.value === `string`)
+    return value.value
+  if (value?.type === `TemplateLiteral` && value.expressions.length === 0)
+    return value.quasis[0].value.cooked
+  if (argument === undefined || isFunction(value)) return ``
   return text.slice(...argument.range)
 }
 
@@ -232,13 +251,31 @@ function testRegistrations(text, file) {
         roles.set(specifier.local.name, `namespace`)
     }
   }
+  // Only a call in the test function's own body marks a witness's test.
   const routed = (call) =>
-    [...nodes(call.arguments)].some(
+    [...nodes(testFunction(call)?.body)].some(
       (node) =>
         node.type === `CallExpression` &&
         node.callee.type === `Identifier` &&
         routes.has(node.callee.name),
     )
+
+  // The module's named values, so that `it(title, check)` reads the title and
+  // the test function from their declarations.
+  const bindings = new Map()
+  for (const node of nodes(ast.body)) {
+    if (node.type === `VariableDeclarator` && node.id.type === `Identifier`)
+      bindings.set(node.id.name, unwrap(node.init))
+    if (node.type === `FunctionDeclaration` && node.id !== null)
+      bindings.set(node.id.name, node)
+  }
+  const bound = (node) =>
+    node?.type === `Identifier` && bindings.get(node.name) !== undefined
+      ? bindings.get(node.name)
+      : node
+  // A registration's test function, inline or named.
+  const testFunction = (call) =>
+    call.arguments.map(bound).find((argument) => isFunction(argument))
 
   /** The role and modifier names of a callee such as `it.skip.each(table)`. */
   const chainOf = (callee) => {
@@ -300,18 +337,15 @@ function testRegistrations(text, file) {
     if (!names.every((name) => MODIFIERS.has(name) || name === `describe`))
       return undefined
     if (role === `suite` || names.includes(`describe`)) return `suite`
-    // A test has a title, or a title expression and then a function;
-    // `test.skip(condition, reason)` has neither.
-    const [first, ...rest] = call.arguments
-    const titled =
-      (first?.type === `Literal` && typeof first.value === `string`) ||
-      first?.type === `TemplateLiteral`
-    if (
-      titled ||
-      (first !== undefined && !isFunction(first) && rest.some(isFunction))
-    )
-      return `test`
-    return undefined
+    // A test has a title and a test function, either of them named, or a
+    // literal title alone. `test.skip(condition, reason)` marks the test that
+    // it runs in: it has a reason, or nothing, after its condition.
+    const [first, second] = call.arguments
+    if (isTitle(first)) return `test`
+    const conditional = names.some((name) => CONDITIONS.has(name))
+    if (second === undefined || (conditional && isTitle(second)))
+      return undefined
+    return `test`
   }
 
   const tests = []
@@ -325,13 +359,23 @@ function testRegistrations(text, file) {
     if (node.type === `CallExpression` && parent?.callee !== node) {
       const kind = kindOf(node)
       if (kind === `suite`) {
-        visit(node.arguments, [...path, titleOf(node.arguments[0], text)], node)
+        visit(
+          node.arguments,
+          [...path, titleOf(node.arguments[0], text, bound)],
+          node,
+        )
         return
       }
       if (kind === `test`) {
+        // A named test function's declaration is part of the test's text.
+        const run = testFunction(node)
+        const named = run !== undefined && !node.arguments.includes(run)
         tests.push({
-          key: [...path, titleOf(node.arguments[0], text)].join(` > `),
-          source: text.slice(...node.range).replace(/\s+/g, ` `),
+          key: [...path, titleOf(node.arguments[0], text, bound)].join(` > `),
+          source: [node, ...(named ? [run] : [])]
+            .map((part) => text.slice(...part.range))
+            .join(` `)
+            .replace(/\s+/g, ` `),
           line: node.loc.start.line,
           fails: chainOf(node.callee).names.includes(`fails`),
           routed: routed(node),
@@ -473,7 +517,10 @@ export function unitTestReports(root, options = {}) {
       ? undefined
       : [
           ...new Set(
-            options.files.map((file) => relative(root, resolve(file))),
+            // Git names files with `/` on every platform.
+            options.files.map((file) =>
+              relative(root, resolve(file)).split(sep).join(`/`),
+            ),
           ),
         ].filter(judgedPath)
   if (scope?.length === 0) return []

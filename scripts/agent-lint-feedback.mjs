@@ -250,8 +250,10 @@ function git(...args) {
 }
 
 function repositoryFiles(...outputs) {
+  // Git's NUL-separated output names each file as it is, where its default
+  // output quotes a name with a character outside ASCII.
   return outputs
-    .flatMap((output) => output.split(`\n`))
+    .flatMap((output) => output.split(`\0`))
     .filter(Boolean)
     .map((file) => join(root, file))
 }
@@ -265,7 +267,7 @@ function repositoryFiles(...outputs) {
  */
 function oracleFilesInTree() {
   return repositoryFiles(
-    git(`ls-files`, `--cached`, `--others`, `--exclude-standard`),
+    git(`ls-files`, `-z`, `--cached`, `--others`, `--exclude-standard`),
   ).filter((file) => isOracleFile(file))
 }
 
@@ -380,8 +382,8 @@ function affectedOracleFiles(files) {
 function changedFiles() {
   const base = mergeBase(root)
   return repositoryFiles(
-    git(`diff`, `--name-only`, `--diff-filter=ACMR`, base),
-    git(`ls-files`, `--others`, `--exclude-standard`),
+    git(`diff`, `--name-only`, `-z`, `--diff-filter=ACMR`, base),
+    git(`ls-files`, `-z`, `--others`, `--exclude-standard`),
   )
 }
 
@@ -598,7 +600,7 @@ function selectFiles(input) {
   if (positionals.length > 0)
     return select(
       `named`,
-      positionals.map((file) => resolve(file)),
+      positionals.map((file) => realSpelling(resolve(file))),
     )
   const edited = options.event === `edit` && isHook ? editedFiles(input) : []
   return edited.length > 0
@@ -607,15 +609,25 @@ function selectFiles(input) {
 }
 
 /**
- * The unit-test ratchet's reports for the named, edited, or changed files.
- * `--all` lints oracle files only; `pnpm lint:oracles` runs
- * check-new-unit-tests.mjs for the whole branch.
+ * The unit-test ratchet's reports for the named, edited, or changed files, as
+ * `{ text, failed }`. `--all` lints oracle files only; `pnpm lint:oracles`
+ * runs check-new-unit-tests.mjs for the whole branch. The ratchet compares
+ * with the merge-base. When it cannot, as without `main`, `text` is the one
+ * line that says why, and it joins the lint reports in place of its own, so
+ * those reports still reach the agent and the ratchet is not read as passed.
  */
 function unitTestReport(scope, touched) {
-  if (scope === `all`) return ``
-  return unitTestReports(root, { files: touched })
-    .map(unitTestReportLine)
-    .join(`\n`)
+  if (scope === `all`) return { text: ``, failed: false }
+  try {
+    return {
+      text: unitTestReports(root, { files: touched })
+        .map(unitTestReportLine)
+        .join(`\n`),
+      failed: false,
+    }
+  } catch (error) {
+    return { text: failureLine(error), failed: true }
+  }
 }
 
 /**
@@ -650,14 +662,16 @@ if (failure !== undefined) {
   // one line, as a load failure is.
   try {
     const { scope, touched, files } = selectFiles(input)
-    const report = [
-      reportText(await lint(createLinter(), files)),
-      unitTestReport(scope, touched),
-      runBudgetReport(scope),
-    ]
-      .filter(Boolean)
-      .join(`\n`)
-    respond(report, input, scope, outerPlugin)
+    const lintReport = reportText(await lint(createLinter(), files))
+    const ratchet = unitTestReport(scope, touched)
+    if (ratchet.failed && lintReport === ``)
+      respond(ratchet.text, input, `unavailable`, outerPlugin)
+    else {
+      const report = [lintReport, ratchet.text, runBudgetReport(scope)]
+        .filter(Boolean)
+        .join(`\n`)
+      respond(report, input, scope, outerPlugin)
+    }
   } catch (error) {
     respond(failureLine(error), input, `unavailable`, outerPlugin)
   }

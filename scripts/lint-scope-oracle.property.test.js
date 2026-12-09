@@ -68,7 +68,11 @@
  * outer plugin lints, or while it finds the merge-base, puts the line that
  * names that plugin before the failure line. A form
  * that lints no file cannot meet the rule's error, so it answers as a clean
- * run does.
+ * run does. Without `main`, an edit hook or a named run still lints what it
+ * would lint with `main`, and only the unit-test ratchet, which compares with
+ * the merge-base, adds its failure line beside those reports; a hook with that
+ * line alone hands it to the agent without blocking. An oracle file whose name
+ * holds a character that git quotes is selected like any other.
  *
  * Authority: AGENTS.md "Lint feedback while you work" says the hooks and
  * `pnpm lint:changed` return the oracle reports for the files that were edited,
@@ -403,6 +407,13 @@ const skeletonArbitrary = fc.record({
     { weight: 3, arbitrary: fc.constant(`real`) },
     { weight: 1, arbitrary: fc.constant(`link`) },
   ),
+  // Whether the last of two or more oracle files has a name with a character
+  // that git quotes in its default output. Drawn last, so the fields above
+  // keep their draws.
+  quotedName: fc.oneof(
+    { weight: 3, arbitrary: fc.constant(false) },
+    { weight: 1, arbitrary: fc.constant(true) },
+  ),
 })
 
 function programOf({ shape, ...skeleton }) {
@@ -514,6 +525,14 @@ const constructions = [
     fault,
     stopHookActive: true,
   })),
+  // Without `main`, an edit to an oracle file still lints it.
+  (skeleton) => ({
+    ...skeleton,
+    dependencies: `installed`,
+    worktreeInstall: `own`,
+    fault: `no-main`,
+    hookKind: `oracle`,
+  }),
 ]
 
 function quietOuter(skeleton) {
@@ -634,7 +653,11 @@ function buildProgram(skeleton) {
   const oracles = skeleton.oracles.map((oracle, index) => ({
     // The rule skips basenames that start with `oracle-`, which are its own
     // machinery, so generated oracle files use another prefix.
-    name: `case-${index}-oracle.test.${oracle.extension}`,
+    name: `${
+      skeleton.quotedName && index > 0 && index === skeleton.oracles.length - 1
+        ? `cäse`
+        : `case`
+    }-${index}-oracle.test.${oracle.extension}`,
     kind: `oracle`,
     untracked: oracle.untracked,
     // An untracked file is new, so it has no separate edit.
@@ -1002,6 +1025,36 @@ function continuedStop(program, event) {
   )
 }
 
+/**
+ * What an edit hook or a named run owes without `main`, as `{ linted, blocks,
+ * failure }`. It lints what it would lint with `main`. The unit-test ratchet
+ * compares with the merge-base, so when the files include a module it adds
+ * the line that says it could not run. A hook that has only that line hands
+ * it to the agent without blocking. A lockfile edit is compared with the
+ * merge-base too, unless the settings module is edited as well, so then the
+ * whole run fails in one line.
+ */
+function withoutMain(program, files, format) {
+  if (files.includes(LOCKFILE) && !files.includes(SETTINGS))
+    return { linted: [], blocks: format === `text`, failure: true }
+  const linted = predictSelected(program, files)
+  const failure = files.some((file) => /\.[cm]?[jt]sx?$/.test(file))
+  return {
+    linted,
+    blocks: linted.length > 0 || (format === `text` && failure),
+    failure,
+  }
+}
+
+/** A run as `withoutMain` describes it. */
+function summarizedRun(run) {
+  return {
+    linted: reportedOracles(run.stderr).oracles,
+    blocks: run.exit === `nonzero`,
+    failure: JSON.stringify(run).includes(FAILURE_PREFIX),
+  }
+}
+
 /** The run that each failure owes, by the form's name. */
 function predictFaults(program) {
   const runs = {}
@@ -1028,6 +1081,10 @@ function predictFaults(program) {
     : [FAILURE_LINE]
   const cliThrown = { ...CLI_FAILURE, stderr: thrown }
   if (fault === `no-main`) {
+    const scopes = editedByScope(program)
+    runs[`claude-edit`] = withoutMain(program, scopes.hook, `hook`)
+    if (scopes.named.length > 0)
+      runs.named = withoutMain(program, scopes.named, `text`)
     runs.changed = cliThrown
     runs[`run-budgets`] = CLI_FAILURE
     for (const format of HOOK_FORMATS)
@@ -1720,6 +1777,18 @@ function observedFaults(program, repository) {
     }
   }
   if (fault === `no-main`) {
+    const { named } = editedByScope(program)
+    runs[`claude-edit`] = summarizedRun(hook(`claude`, `edit`))
+    if (named.length > 0)
+      runs.named = summarizedRun(
+        runRaw(
+          checkout,
+          own,
+          [`--format=text`, ...named.map((name) => pathOf(name))],
+          ``,
+          repository,
+        ),
+      )
     runs.changed = runRaw(checkout, own, [`--format=text`], ``, repository)
     runs[`run-budgets`] = runBudgets(repository)
     for (const format of HOOK_FORMATS)
@@ -1976,6 +2045,8 @@ const STATES = [
   `hook-production-boundary`,
   `hook-rule`,
   `linked-hook-path`,
+  `quoted-oracle-name`,
+  `no-main-edit-lints`,
   `worktree-session`,
   `worktree-own-rule`,
   `worktree-outer-plugin`,
@@ -2034,6 +2105,12 @@ function recordStates(program, observe) {
   }
   if (program.fault !== `none`) {
     states.add(`${program.fault}-fault`)
+    if (
+      program.fault === `no-main` &&
+      withoutMain(program, editedByScope(program).hook, `hook`).linted.length >
+        0
+    )
+      states.add(`no-main-edit-lints`)
     if (program.outerInstall && program.fault === `lint-error`)
       states.add(`outer-plugin-lint-error`)
     if (continuedStop(program, `stop`))
@@ -2119,6 +2196,14 @@ function recordStates(program, observe) {
   states.add(`hook-${target?.kind ?? `rule`}`)
   if (target?.kind === `production` && states.has(`production-boundary`))
     states.add(`hook-production-boundary`)
+  // A name that git quotes in its default output is read in its own spelling.
+  if (
+    program.oracles.some((oracle) => oracle.name.startsWith(`cäse`)) &&
+    [...Object.values(editedByScope(program))].some((files) =>
+      predictSelected(program, files).some((name) => name.startsWith(`cäse`)),
+    )
+  )
+    states.add(`quoted-oracle-name`)
   // An edit named through a symlink selects what the real path selects: the
   // import graph, the settings module, and the lockfile are all named by the
   // checkout's real path.
@@ -2203,6 +2288,7 @@ const constructedStates = [
   `outer-plugin-lint-error`,
   `unknown-option-continued-stop`,
   `no-main-continued-stop`,
+  `no-main-edit-lints`,
 ]
 
 oracleProperty({

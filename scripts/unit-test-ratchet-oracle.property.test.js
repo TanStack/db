@@ -22,13 +22,18 @@
  *
  * Three parts make the reports necessary. The identity of a test is its title
  * under the titles of its `describe` blocks, and its source text with
- * whitespace collapsed; a computed title is its expression's source text. The
+ * whitespace collapsed; a computed title is its expression's source text, a
+ * title or test function in a constant of the module is read from its
+ * declaration, and a named test function's declaration is part of the text. The
  * pool is every registration, at the merge-base and now, in every file that
  * the branch changed, so a test that leaves one file and arrives in another
  * unchanged is matched. The scope is the files a path judges: the edited file
  * for the edit hook, under whatever spelling of its path the harness passes,
- * the named files for the pre-commit hook, and every changed file for
- * `pnpm lint:changed`, the stop hook, and CI (`pnpm lint:oracles`).
+ * the files that the repository's lint-staged configuration gives the
+ * pre-commit hook, and every changed file for `pnpm lint:changed`, the stop
+ * hook, CI (`pnpm lint:oracles`, the command in package.json), and the check
+ * run on its own. Git names a changed file with a character outside ASCII as
+ * it is.
  *
  * The law (ratchet): for every branch, each test registration in a scope file
  * that the pool does not match, by identity in its own file, then by source
@@ -45,13 +50,17 @@
  * 2, and the other paths exit 1; a stop hook that already continued the turn
  * lets it end. A registration is a call of `it` or `test`, with a modifier
  * such as `.each(table)`, a template table, or `.skip`, inside any `describe`
- * or `test.describe`; `test.skip(condition, reason)` is not one. In a test
+ * or `test.describe`, with a literal title, or a title and a test function;
+ * `test.skip(condition, reason)` is not one. In a test
  * file (`.test.`, `.spec.`, or `.test-d.`) the names count however they are
  * bound, Vitest globals included; in any other module only names imported
  * from `vitest` or `@playwright/test` count. An import under another name, a
  * namespace import, a cast callee, and `test.extend(...)` count too. A
  * checkout without an install judges nothing, and each path says so in one
- * line instead of crashing (maintainer decision, 2026-11-10).
+ * line instead of crashing (maintainer decision, 2026-11-10): a hook hands
+ * that line to the agent as JSON on stdout. CI's command lints every oracle
+ * file first, so a new oracle file that registers a test fails it there,
+ * through `oracle/no-unit-test`, before the ratchet runs.
  *
  * Authority: decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no new
  * unit tests anywhere in the repository, and a branch that adds or edits one
@@ -64,14 +73,15 @@
  * oracle's driver and check. Lint cannot see reuse, so the maintainer decided
  * its syntactic form on 2026-12-09: a witness's test is exempt when its body
  * calls `oracleRoute`, the framework's marker for a receiving witness, whatever
- * the file imports; a known-defects file that imports a local oracle module,
+ * the file imports (a call among the registration's other arguments does not
+ * count); a known-defects file that imports a local oracle module,
  * other than the oracle configuration, may gain `.fails` registrations. A
  * routed test in any other file is judged.
  *
  * The model reads the draws, never the files: each test's fate and form, each
  * file's kind, and the path's scope. The driver writes the base and head into
- * a temporary git repository with copies of the scripts under test, runs the
- * five paths there, and reads each report back as its verb, file, identity,
+ * a temporary git repository with copies of the scripts under test and of the
+ * lint-staged configuration, runs the six paths there, and reads each report back as its verb, file, identity,
  * and whether it points to the coverage map. The check compares every path's
  * reports and exit status with the model.
  *
@@ -81,9 +91,12 @@
  * merge-base file that does not parse, which throws: the repository's lint
  * parses every committed file. A module that is not a test file and takes
  * `it` from a local fixture module, or from Vitest globals, is not judged:
- * only its framework imports are visible to a syntactic check. Edits to hooks and helpers that
- * tests call are not judged, only registrations. The pre-commit path judges
- * the named files as they are in the working tree. Reports from the oracle lint
+ * only its framework imports are visible to a syntactic check. Edits to
+ * hooks and helpers that tests call are not judged, only registrations; a
+ * named test function is read only from a declaration in the same module. The
+ * pre-commit path judges the named files as they are in the working tree.
+ * Windows path separators are converted to git's, but no Windows run checks
+ * it. Reports from the oracle lint
  * rules on oracle files are set aside; the lint-scope oracle owns them.
  * The model does not predict a report's line or wording beyond the pointer.
  */
@@ -100,7 +113,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import fc from 'fast-check'
 import { afterAll, beforeAll } from 'vitest'
@@ -120,7 +133,15 @@ const SCRIPTS = [
   FEEDBACK,
   `scripts/check-oracle-run-counts.mjs`,
   `scripts/lint-load-failure.mjs`,
+  `scripts/check-registration-exceptions.mjs`,
 ]
+const SHELL = `/bin/sh`
+// The pre-commit hook's configuration, copied into each repository.
+const LINT_STAGED = `lint-staged.config.js`
+// The command that CI runs (`pnpm lint:oracles`), as the repository defines it.
+const CI_COMMAND = JSON.parse(
+  readFileSync(join(repoRoot, `package.json`), `utf8`),
+).scripts[`lint:oracles`]
 const COVERAGE_MAP = `docs/contributing/oracle-coverage.md`
 
 const rowsFile = (ext) => `packages/app/tests/rows.test.${ext}`
@@ -172,6 +193,12 @@ const KINDS = {
   oracle: { file: `packages/app/tests/fresh-oracle.test.ts`, module: `vitest` },
 }
 
+/** The new file's path, with a character that git quotes when drawn. */
+const freshFileOf = (history) =>
+  history.freshName === `unicode`
+    ? KINDS[history.fresh.kind].file.replace(`/fresh`, `/frésh`)
+    : KINDS[history.fresh.kind].file
+
 // -- 1. Grammar ---------------------------------------------------------------
 //
 // The existing test file, rows, holds one to three tests. Each has a fate at
@@ -196,7 +223,8 @@ const KINDS = {
 // ones.
 
 const WORDS = [`alpha`, `beta`, `reads rows`, `say "hi"`]
-const quote = fc.constantFrom(`single`, `template`, `computed`)
+// `named` keeps the title and the test function in constants of the module.
+const quote = fc.constantFrom(`single`, `template`, `computed`, `named`)
 const word = fc.constantFrom(...WORDS)
 const importStyle = fc.constantFrom(`named`, `namespace`, `globals`, `local`)
 const weighted = (...choices) =>
@@ -239,13 +267,14 @@ const addition = fc.record({
   quote,
   word,
   where: fc.constantFrom(`top`, `describe`, `new-describe`),
-  // Whether the test's body calls `oracleRoute`, a witness's marker.
-  routed: weighted([3, false], [1, true]),
+  // Whether the test's body calls `oracleRoute`, a witness's marker, or the
+  // registration passes the call as another argument.
+  routed: weighted([3, false], [1, true], [1, `argument`]),
 })
 
 const arbitrary = fc.record({
   rows: fc.record({
-    ext: fc.constantFrom(`ts`, `tsx`, `js`),
+    ext: fc.constantFrom(`ts`, `tsx`, `mts`, `js`, `jsx`),
     module: fc.constantFrom(`vitest`, `playwright`),
     imports: importStyle,
     tests: fc.array(baseTest, { minLength: 1, maxLength: 3 }),
@@ -261,7 +290,11 @@ const arbitrary = fc.record({
   }),
   stagedRows: fc.boolean(),
   hookTarget: weighted([3, `rows`], [2, `fresh`], [1, `split`]),
+  // The spelling of the checkout's path that the edit hook and the
+  // pre-commit hook pass.
   hookSpelling: weighted([3, `real`], [1, `link`]),
+  // Whether the new file's name holds a character that git quotes.
+  freshName: weighted([3, `ascii`], [1, `unicode`]),
   stopActive: weighted([3, false], [1, true]),
   installed: weighted([9, true], [1, false]),
 })
@@ -333,9 +366,12 @@ function titleText(title, style) {
   return style === `template` ? `\`${title}\`` : `'${title}'`
 }
 
-/** A title as the ratchet identifies it. */
+/** A title as the ratchet identifies it: a constant's title is its string. */
 const shown = (title, style) =>
   style === `computed` ? titleText(title, style) : title
+
+// Only a call of `oracleRoute` in the test's own body marks a witness's test.
+const routedBody = (added) => added.routed === true
 
 const registers = (added) => added.form !== `condition`
 
@@ -421,8 +457,8 @@ const judgedTest = {
   spec: () => true,
   helper: () => true,
   unrelated: () => false,
-  witnessLinked: (added) => !added.routed,
-  witnessUnlinked: (added) => !added.routed,
+  witnessLinked: (added) => !routedBody(added),
+  witnessUnlinked: (added) => !routedBody(added),
   knownDefectsLinked: (added) => added.form !== `fails`,
   knownDefectsConfig: () => true,
   knownDefectsUnlinked: () => true,
@@ -437,7 +473,7 @@ function freshReports(history) {
       ? [
           report(
             `adds`,
-            KINDS[kind].file,
+            freshFileOf(history),
             additionKey(
               added,
               shown(freshAddedTitle(added, index), added.quote),
@@ -458,27 +494,35 @@ function predict(history) {
     exit: lines.length > 0 ? failing : 0,
     reports: [...lines].sort(),
   })
+  const hook = (lines, notice = `none`) => ({ ...outcome(lines, 2), notice })
   if (!history.installed) {
     const skipped = outcome([`skipped`], 1)
-    const hook = outcome([], 2)
     return {
-      edit: hook,
+      edit: hook([], `skipped`),
       changed: skipped,
       named: skipped,
       ci: skipped,
-      stop: hook,
+      direct: skipped,
+      stop: hook([], history.stopActive ? `none` : `skipped`),
     }
   }
   const edited = { rows, fresh, split }[history.hookTarget]
+  // CI runs `pnpm lint:oracles`, whose first command lints every oracle file.
+  // `oracle/no-unit-test` reports each test that a new oracle file registers
+  // (maintainer decision, 2026-11-11), so that command fails first and the
+  // ratchet does not run.
+  const oracleFails =
+    history.fresh.kind === `oracle` && history.fresh.additions.some(registers)
   return {
-    edit: outcome(edited, 2),
+    edit: hook(edited),
     changed: outcome(all, 1),
     named: outcome(
       [...fresh, ...split, ...(history.stagedRows ? rows : [])],
       1,
     ),
-    ci: outcome(all, 1),
-    stop: outcome(history.stopActive ? [] : all, 2),
+    ci: oracleFails ? { exit: 1, reports: [] } : outcome(all, 1),
+    direct: outcome(all, 1),
+    stop: hook(history.stopActive ? [] : all),
   }
 }
 
@@ -497,6 +541,8 @@ const CALLEE = {
   fails: `it.fails`,
 }
 
+const isTypeScript = (ext) => /^[cm]?tsx?$/.test(ext)
+
 /**
  * How a module writes its registrations: `prefix` is a namespace import's
  * name and dot, `jsx` puts JSX in each body, and `types` allows a TypeScript
@@ -509,15 +555,19 @@ function styleOf({ module, imports, ext = `ts` }) {
         ? `pw.`
         : `vt.`
       : ``
-  return { prefix, jsx: ext !== `ts`, types: ext !== `js` }
+  // TypeScript's own extensions forbid JSX; JavaScript's forbid casts.
+  return { prefix, jsx: !/^[cm]?ts$/.test(ext), types: isTypeScript(ext) }
 }
 
 function registration(form, title, quoting, body, style, routed = false) {
-  const named = titleText(title, quoting)
   const { prefix } = style
-  if (form === `condition`) return `${prefix}test.skip(true, 'not here')`
+  // A condition that is not a literal, as `test.skip(isWebKit, reason)` has.
+  if (form === `condition`) return `${prefix}test.skip(1 > 0, 'not here')`
+  // A constant's name comes from its title, so each test has its own.
+  const id = title.replace(/[^\w]+/g, `_`)
+  const named = quoting === `named` ? `${id}Title` : titleText(title, quoting)
   const statements = [
-    ...(routed ? [`oracleRoute('fixed history')`] : []),
+    ...(routed === true ? [`oracleRoute('fixed history')`] : []),
     ...(form === `each` || form === `table` ? [] : [`const value = 1`]),
     // JSX where the file may hold it, and otherwise a TypeScript cast that a
     // JSX parser rejects.
@@ -525,10 +575,22 @@ function registration(form, title, quoting, body, style, routed = false) {
     `expect(value).toBe(${body})`,
   ]
   const block = statements.map((line) => `  ${line}\n`).join(``)
+  const parameter =
+    form === `each` ? `(value)` : form === `table` ? `({ value })` : `()`
+  const testFunction = `${parameter} => {\n${block}}`
+  // The test function, inline or in a constant, and any argument after it.
+  const tail = [
+    quoting === `named` ? `${id}Check` : testFunction,
+    ...(routed === `argument` ? [`oracleRoute('fixed history')`] : []),
+  ].join(`, `)
+  const declarations =
+    quoting === `named`
+      ? `const ${id}Title = '${title}'\nconst ${id}Check = ${testFunction}\n`
+      : ``
   if (form === `each`)
-    return `${prefix}it.each([1, 2])(${named}, (value) => {\n${block}})`
+    return `${declarations}${prefix}it.each([1, 2])(${named}, ${tail})`
   if (form === `table`)
-    return `${prefix}it.each\`\n  value\n  \${1}\n  \${2}\n\`(${named}, ({ value }) => {\n${block}})`
+    return `${declarations}${prefix}it.each\`\n  value\n  \${1}\n  \${2}\n\`(${named}, ${tail})`
   const callee =
     form === `alias`
       ? `check`
@@ -540,7 +602,7 @@ function registration(form, title, quoting, body, style, routed = false) {
             ? `;(${prefix}it as typeof ${prefix}it)`
             : `;(${prefix}it)`
           : `${prefix}${CALLEE[form]}`
-  return `${callee}(${named}, () => {\n${block}})`
+  return `${declarations}${callee}(${named}, ${tail})`
 }
 
 const indent = (text) =>
@@ -843,6 +905,25 @@ function reportsOf(stderr, directory) {
 }
 
 /**
+ * The ratchet's commands that the repository's lint-staged configuration
+ * gives for `files`, matched by lint-staged's own matcher.
+ */
+async function preCommitCommands(directory, files, configFile) {
+  const [{ default: config }, { generateTasks }] = await Promise.all([
+    import(pathToFileURL(configFile).href),
+    import(
+      pathToFileURL(
+        join(repoRoot, `node_modules/lint-staged/lib/generateTasks.js`),
+      ).href
+    ),
+  ])
+  return generateTasks({ config, cwd: directory, files })
+    .filter(({ fileList }) => fileList.length > 0)
+    .flatMap(({ commands, fileList }) => [commands(fileList)].flat())
+    .filter((command) => command.startsWith(`node ${FEEDBACK} `))
+}
+
+/**
  * Runs the five paths in a fresh repository. `mutant` names a script and a
  * replacement that must match exactly once; the copy under test carries it.
  */
@@ -871,23 +952,35 @@ async function observePaths(history, mutant) {
   }
   const { rows } = history
   const split = splitFile(rows.ext)
+  // A file's text, with the mutant's replacement when it names the file.
+  const mutated = (file, text) => {
+    if (mutant?.file !== file) return text
+    if (text.split(mutant.find).length !== 2)
+      throw new Error(`mutant ${mutant.id} must match exactly once`)
+    return text.replace(mutant.find, mutant.replace)
+  }
   try {
     symlinkSync(directory, link)
     await git(`init`, `-q`, `-b`, `main`)
-    write(`package.json`, JSON.stringify({ name: `root`, type: `module` }))
+    write(
+      `package.json`,
+      JSON.stringify({
+        name: `root`,
+        type: `module`,
+        scripts: { 'lint:oracles': mutated(`package.json`, CI_COMMAND) },
+      }),
+    )
     write(`.gitignore`, `node_modules\n`)
     for (const script of SCRIPTS) {
       const source = join(repoRoot, script)
       // Before the check exists, its paths observe its absence.
       if (!existsSync(source)) continue
-      let text = readFileSync(source, `utf8`)
-      if (mutant?.file === script) {
-        if (text.split(mutant.find).length !== 2)
-          throw new Error(`mutant ${mutant.id} must match exactly once`)
-        text = text.replace(mutant.find, mutant.replace)
-      }
-      write(script, text)
+      write(script, mutated(script, readFileSync(source, `utf8`)))
     }
+    write(
+      LINT_STAGED,
+      mutated(LINT_STAGED, readFileSync(join(repoRoot, LINT_STAGED), `utf8`)),
+    )
     write(SETTINGS, SETTINGS_TEXT)
     write(
       ORACLE_MODULE,
@@ -910,7 +1003,10 @@ async function observePaths(history, mutant) {
     const splitHead = splitText(history)
     if (splitHead !== undefined) write(split, splitHead)
     const fresh = freshText(history)
-    const freshFile = KINDS[history.fresh.kind]?.file ?? KINDS.ordinary.file
+    const freshFile =
+      KINDS[history.fresh.kind] === undefined
+        ? KINDS.ordinary.file
+        : freshFileOf(history)
     if (fresh !== undefined) write(freshFile, fresh)
 
     // A path's exit status and output. Only a failure to start it throws: an
@@ -934,9 +1030,11 @@ async function observePaths(history, mutant) {
       split,
     }[history.hookTarget]
     const hookRoot = history.hookSpelling === `link` ? link : directory
-    // The files a pre-commit hook passes: an unchanged fixture module, so the
+    // The files that a commit stages: an unchanged fixture module, so the
     // list is never empty, and the changed files that still exist, with rows
-    // left out unless the history stages it.
+    // left out unless the history stages it. The pre-commit hook passes them
+    // through the repository's lint-staged configuration, under the spelling
+    // of the checkout's path that the history draws.
     const staged = [
       FIXTURES.vitest,
       fresh !== undefined ? freshFile : undefined,
@@ -944,8 +1042,29 @@ async function observePaths(history, mutant) {
       history.stagedRows && rows.fate !== `deleted` && changesRows(rows)
         ? rowsHeadFile(rows)
         : undefined,
-    ].filter((file) => file !== undefined)
-    const [edit, changed, named, ci, stop] = await Promise.all([
+    ]
+      .filter((file) => file !== undefined)
+      .map((file) => join(hookRoot, file))
+    // lint-staged names files under its own directory, so a pre-commit hook
+    // that runs under the symlink passes that spelling.
+    const preCommit = await preCommitCommands(
+      hookRoot,
+      staged,
+      join(directory, LINT_STAGED),
+    )
+    const shell = (command) =>
+      new Promise((resolve, reject) => {
+        execFile(
+          SHELL,
+          [`-c`, command],
+          { cwd: directory, encoding: `utf8`, maxBuffer: 64 * 1024 * 1024 },
+          (error, stdout, stderr) => {
+            if (error !== null && typeof error.code !== `number`) reject(error)
+            else resolve({ code: error?.code ?? 0, stdout, stderr })
+          },
+        )
+      })
+    const [edit, changed, named, ci, stop, direct] = await Promise.all([
       node(
         [FEEDBACK, `--format=claude`, `--event=edit`],
         JSON.stringify({
@@ -954,8 +1073,15 @@ async function observePaths(history, mutant) {
         }),
       ),
       node([FEEDBACK, `--format=text`]),
-      node([FEEDBACK, `--format=text`, ...staged]),
-      node([CHECK]),
+      // Each command that lint-staged would run, in order; a failure stops it.
+      preCommit.reduce(
+        async (previous, command) => {
+          const result = await previous
+          return result.code === 0 ? shell(command) : result
+        },
+        Promise.resolve({ code: 0, stdout: ``, stderr: `` }),
+      ),
+      shell(mutated(`package.json`, CI_COMMAND)),
       node(
         [FEEDBACK, `--format=claude`, `--event=stop`],
         JSON.stringify({
@@ -963,17 +1089,28 @@ async function observePaths(history, mutant) {
           stop_hook_active: history.stopActive,
         }),
       ),
+      // The check run on its own, as its header documents.
+      node([CHECK]),
     ])
     const observed = ({ code, stderr }) => ({
       exit: code,
       reports: reportsOf(stderr, directory),
     })
+    // A hook hands a line that it cannot act on to the agent as JSON on
+    // stdout, beside its exit status and stderr.
+    const hooked = (result) => ({
+      ...observed(result),
+      notice: result.stdout.includes(`oracle lint skipped: dependencies`)
+        ? `skipped`
+        : `none`,
+    })
     return {
-      edit: observed(edit),
+      edit: hooked(edit),
       changed: observed(changed),
       named: observed(named),
       ci: observed(ci),
-      stop: observed(stop),
+      stop: hooked(stop),
+      direct: observed(direct),
     }
   } finally {
     rmSync(link, { force: true })
@@ -986,7 +1123,7 @@ async function observePaths(history, mutant) {
 const LAW = `ratchet`
 
 function compare(actual, expected) {
-  for (const path of [`edit`, `changed`, `named`, `ci`, `stop`]) {
+  for (const path of [`edit`, `changed`, `named`, `ci`, `stop`, `direct`]) {
     const verdict = differs(
       `paths completed`,
       LAW,
@@ -1096,16 +1233,17 @@ function statesOf(history) {
   const freshTests = fresh.additions.filter(registers)
   add(
     `linked-witness`,
-    fresh.kind === `witnessLinked` && freshTests.some((added) => added.routed),
+    fresh.kind === `witnessLinked` && freshTests.some(routedBody),
   )
   add(
     `unlinked-witness`,
     fresh.kind === `witnessUnlinked` &&
-      freshTests.some((added) => !added.routed),
+      freshTests.some((added) => !routedBody(added)),
   )
   add(
     `unrouted-linked-witness`,
-    fresh.kind === `witnessLinked` && freshTests.some((added) => !added.routed),
+    fresh.kind === `witnessLinked` &&
+      freshTests.some((added) => !routedBody(added)),
   )
   add(
     `config-only-known-defect`,
@@ -1114,7 +1252,7 @@ function statesOf(history) {
   )
   add(
     `routed-outside-witness`,
-    live && additions.some((added) => added.routed && registers(added)),
+    live && additions.some((added) => routedBody(added) && registers(added)),
   )
   const freshForms = new Set(fresh.additions.map((added) => added.form))
   add(
@@ -1163,7 +1301,7 @@ function statesOf(history) {
   add(
     `cast-callee`,
     live &&
-      rows.ext !== `js` &&
+      isTypeScript(rows.ext) &&
       additions.some((added) => added.form === `cast`),
   )
   add(
@@ -1184,6 +1322,38 @@ function statesOf(history) {
   )
   add(`stop-blocks`, !history.stopActive && owed.length > 0)
   add(`stop-released`, history.stopActive && owed.length > 0)
+  add(
+    `named-test-function`,
+    live &&
+      additions.some((added) => added.quote === `named` && registers(added)),
+  )
+  add(
+    `named-function-changed`,
+    live &&
+      !rows.groupRenamed &&
+      tests.some((test) => test.quote === `named` && test.fate === `change`),
+  )
+  add(
+    `route-outside-the-body`,
+    (fresh.kind === `witnessLinked` || fresh.kind === `witnessUnlinked`) &&
+      freshTests.some((added) => added.routed === `argument`),
+  )
+  add(
+    `quoted-file-name`,
+    history.freshName === `unicode` && freshReports(history).length > 0,
+  )
+  add(
+    `linked-pre-commit-path`,
+    history.hookSpelling === `link` && predict(history).named.exit !== 0,
+  )
+  add(
+    `jsx-or-mts-file`,
+    history.stagedRows && rowsOwe && [`jsx`, `mts`].includes(rows.ext),
+  )
+  add(
+    `oracle-fails-first`,
+    fresh.kind === `oracle` && fresh.additions.some(registers),
+  )
   return states
 }
 
@@ -1420,7 +1590,7 @@ const constructions = [
       withAddition(
         history,
         { form: `cast` },
-        { ext: history.rows.ext === `js` ? `ts` : history.rows.ext },
+        { ext: isTypeScript(history.rows.ext) ? history.rows.ext : `ts` },
       ),
   },
   {
@@ -1461,6 +1631,57 @@ const constructions = [
   {
     name: `stop-released`,
     build: (history) => ({ ...withAddition(history, {}), stopActive: true }),
+  },
+  {
+    name: `named-test-function`,
+    build: (history) => withAddition(history, { quote: `named` }),
+  },
+  {
+    name: `named-function-changed`,
+    build: (history) =>
+      withFirstTest(
+        history,
+        { quote: `named`, fate: `change` },
+        { groupRenamed: false },
+      ),
+  },
+  {
+    name: `route-outside-the-body`,
+    build: (history) =>
+      withFresh(history, `witnessLinked`, {
+        form: `test`,
+        routed: `argument`,
+      }),
+  },
+  {
+    name: `quoted-file-name`,
+    build: (history) => ({
+      ...withFresh(history, `ordinary`, {}),
+      freshName: `unicode`,
+    }),
+  },
+  {
+    name: `linked-pre-commit-path`,
+    build: (history) => ({
+      ...withAddition(history, {}),
+      stagedRows: true,
+      hookSpelling: `link`,
+    }),
+  },
+  {
+    name: `jsx-or-mts-file`,
+    build: (history) => ({
+      ...withAddition(
+        history,
+        {},
+        { ext: history.rows.ext === `jsx` ? `jsx` : `mts` },
+      ),
+      stagedRows: true,
+    }),
+  },
+  {
+    name: `oracle-fails-first`,
+    build: (history) => withFresh(history, `oracle`, {}),
   },
   {
     name: `not-installed`,
@@ -1508,6 +1729,7 @@ const reportedPullRequest = {
   stagedRows: true,
   hookTarget: `rows`,
   hookSpelling: `real`,
+  freshName: `ascii`,
   stopActive: false,
   installed: true,
 }
@@ -1520,6 +1742,7 @@ const reviewed = {
   stagedRows: true,
   hookTarget: `rows`,
   hookSpelling: `real`,
+  freshName: `ascii`,
   stopActive: false,
   installed: true,
 }
@@ -1624,16 +1847,17 @@ const mutants = [
     id: `identity-without-source`,
     history: { constructed: `changed-nested` },
     file: CHECK,
-    find: `source: text.slice(...node.range).replace(/\\s+/g, \` \`),`,
-    replace: `source: \`\`,`,
+    find: `source: [node, ...(named ? [run] : [])]`,
+    replace: `source: []`,
   },
   {
     id: `top-level-tests-only`,
     history: { constructed: `added-in-describe` },
     file: CHECK,
-    find: `        visit(node.arguments, [...path, titleOf(node.arguments[0], text)], node)
-`,
-    replace: ``,
+    find: `        visit(
+          node.arguments,`,
+    replace: `        void (
+          node.arguments,`,
   },
   {
     id: `copies-match-one-base-test`,
@@ -1804,10 +2028,11 @@ const mutants = [
   },
   {
     id: `edit-hook-skips-the-ratchet`,
-    history: { constructed: `added-top` },
+    // The edit hook names rows, which gains a test.
+    history: { constructed: `linked-hook-path` },
     file: FEEDBACK,
-    find: `if (scope === \`all\`) return \`\``,
-    replace: `if (scope !== \`changed\`) return \`\``,
+    find: `if (scope === \`all\`) return { text: \`\`, failed: false }`,
+    replace: `if (scope !== \`changed\`) return { text: \`\`, failed: false }`,
   },
   {
     id: `edit-judges-every-changed-file`,
@@ -1820,7 +2045,7 @@ const mutants = [
     id: `pre-commit-judges-every-changed-file`,
     history: { constructed: `partial-stage` },
     file: FEEDBACK,
-    find: `positionals.map((file) => resolve(file)),`,
+    find: `positionals.map((file) => realSpelling(resolve(file))),`,
     replace: `changedFiles(),`,
   },
   {
@@ -1863,8 +2088,8 @@ const mutants = [
     id: `conditional-skip-registers`,
     history: { constructed: `conditional-skip` },
     file: CHECK,
-    find: `(first !== undefined && !isFunction(first) && rest.some(isFunction))`,
-    replace: `first !== undefined`,
+    find: `if (second === undefined || (conditional && isTitle(second)))`,
+    replace: `if (second === undefined)`,
   },
   {
     id: `computed-titles-blank`,
@@ -1923,8 +2148,8 @@ const mutants = [
     id: `stop-skips-the-ratchet`,
     history: { constructed: `stop-blocks` },
     file: FEEDBACK,
-    find: `if (scope === \`all\`) return \`\``,
-    replace: `if (scope === \`all\` || options.event === \`stop\`) return \`\``,
+    find: `if (scope === \`all\`) return { text: \`\`, failed: false }`,
+    replace: `if (scope === \`all\` || options.event === \`stop\`) return { text: \`\`, failed: false }`,
   },
   {
     id: `stop-never-released`,
@@ -1932,6 +2157,75 @@ const mutants = [
     file: FEEDBACK,
     find: `(event === \`stop\` && input.stop_hook_active === true)`,
     replace: `false`,
+  },
+  {
+    id: `registration-needs-a-function`,
+    history: { constructed: `named-test-function` },
+    file: CHECK,
+    find: `if (isTitle(first)) return \`test\``,
+    replace: `if (isTitle(first)) return \`test\`
+    if (!isFunction(second)) return undefined`,
+  },
+  {
+    id: `named-functions-unread`,
+    history: { constructed: `named-function-changed` },
+    file: CHECK,
+    find: `call.arguments.map(bound).find((argument) => isFunction(argument))`,
+    replace: `call.arguments.find((argument) => isFunction(argument))`,
+  },
+  {
+    id: `named-titles-unread`,
+    history: { constructed: `named-test-function` },
+    file: CHECK,
+    find: `  const value = bound(argument)
+`,
+    replace: `  const value = argument
+`,
+  },
+  {
+    id: `route-anywhere-in-the-call`,
+    history: { constructed: `route-outside-the-body` },
+    file: CHECK,
+    find: `[...nodes(testFunction(call)?.body)]`,
+    replace: `[...nodes(call.arguments)]`,
+  },
+  {
+    id: `named-path-spelling-kept`,
+    history: { constructed: `linked-pre-commit-path` },
+    file: FEEDBACK,
+    find: `positionals.map((file) => realSpelling(resolve(file))),`,
+    replace: `positionals.map((file) => resolve(file)),`,
+  },
+  {
+    id: `quoted-git-paths`,
+    history: { constructed: `quoted-file-name` },
+    file: FEEDBACK,
+    find: `git(\`ls-files\`, \`-z\`, \`--others\`, \`--exclude-standard\`),`,
+    replace: `git(\`ls-files\`, \`--others\`, \`--exclude-standard\`),`,
+  },
+  {
+    id: `hook-notice-dropped`,
+    history: { constructed: `not-installed` },
+    file: FEEDBACK,
+    find: `    tellAgent(withNotice(report), input, false)
+`,
+    replace: `    void input
+`,
+  },
+  {
+    id: `ci-command-skips-the-ratchet`,
+    // A new ordinary test file, so no oracle file fails CI's first command.
+    history: { constructed: `new-test-file` },
+    file: `package.json`,
+    find: ` && node scripts/check-new-unit-tests.mjs`,
+    replace: ``,
+  },
+  {
+    id: `pre-commit-skips-jsx-and-mts`,
+    history: { constructed: `jsx-or-mts-file` },
+    file: `lint-staged.config.js`,
+    find: `'*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}'`,
+    replace: `'*.{ts,tsx,js,mjs}'`,
   },
   {
     id: `command-line-always-fails`,
