@@ -10753,6 +10753,51 @@ empty bucket for a matching B-tree equality conjunct fails both generated
 campaigns and the fixed matching-row history.
 
 
+## Filtered, bounded snapshot scans (#2491 slice 3, 2026-12-08)
+
+The cursor oracle's `cursor.filtered-bounded-scan` property extends its
+public-snapshot law. An unindexed `Collection.currentStateAsChanges` returns
+the stable ordered prefix of the visible rows that pass WHERE. A snapshot with
+limit `k` over `m` passing rows makes at most `m * (1 + 2 * ceil(log2(2k)))`
+order comparisons. A limit without an order is refused. The comparison bound
+is the #2491 slice 3 work target for index mode `none`; it admits a heap, a
+sorted buffer or periodic truncation, and rejects a full sort.
+
+The model filters and stable-sorts plain rows built from the plan: the synced
+rows, then each optimistic change. The driver observes `collection.keys()` as
+the tie-order premise, and the check requires that sequence to hold exactly
+the model's visible keys. A counting custom collation supplies the comparison
+count. The driver records what a snapshot throws.
+
+Each campaign constructs every declared state five times: 64 distinct ranks
+under limit one, a later row that enters the retained prefix, one that lands
+inside it, one that ties its last row, a row that WHERE rejects and that would
+lead, a row that only the second conjunct rejects, an optimistic row that
+leads, an optimistic delete of the synced leader, and a computed order
+expression with a nullish rank.
+
+`cursor.filtered-bounded-scan-host` runs the same model and check over a Map
+host through the exported `currentStateAsChanges`. A Collection reads
+`performance.now()` when its sync starts (`lifecycle.ts`), and the gap check
+does not judge the work of a test that reads the clock. The host reads none,
+so `work: { ratio: 1 }` judges the stored-row prefilter and the retained
+prefix there. The comparison owner declares `work: { ratio: 1.71 }` for the
+direct numeric comparison in `ascComparator`.
+
+`vitest.index-scans.config.ts` selects the seven owners for the gap check:
+comparison, cursor, index update, reverse index, custom index order, mixed
+index order and WHERE publication. The
+[review record](oracle-reviews/2026-12-08-filtered-bounded-scan.md) holds the
+RED and GREEN results, the gap comparison, and the gaps that remain open in
+the changed functions.
+
+Limits: one string order term, WHERE absent or one or two equality conjuncts,
+at most 72 synced rows and three optimistic changes, limits 1 to 3 plus the
+zero and unbounded snapshots. Indexed traversal and its tie order stay with
+the reverse-index and ordered-work owners. `CollectionStateManager.entriesPassing`
+is judged for results only: its Collection histories read the clock.
+
+
 ## Core indexed snapshot oracle review (2026-11-30)
 
 The cursor owner now keeps generated full ties and distinct leading values,

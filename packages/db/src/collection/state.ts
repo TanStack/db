@@ -417,9 +417,9 @@ export class CollectionStateManager<
         ? this.syncedData
         : this
     for (const key of rows.keys()) {
-      const row = rows.get(key)
-      if (row && prefilter(row))
-        visit(key, this.enrichWithVirtualProps(row, key))
+      // Every key that either source yields has a row.
+      const row = rows.get(key)!
+      if (prefilter(row)) visit(key, this.enrichWithVirtualProps(row, key))
     }
   }
 
