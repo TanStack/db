@@ -801,7 +801,23 @@ Arca. Keys are compared with the baseline runs at `752bd4d40`.
   mutant applied); `values()` → `undefined` throws a TypeError out of the
   sync write. This is a gap-runner problem with this source set, which
   predates these fixes; it is reported here, not closed.
-RLS-RESULTS
+- `CollectionSubscription.requestLimitedSnapshot` alone, with its 17
+  owners (the eight above and the nine oracle files that own
+  `src/collection/subscription.ts`), `--source src/collection/subscription.ts
+  --only <its mutants>`: run `25a655c2aa36` at `752bd4d40` (107 mutants, 61
+  killed, 46 gaps) and run `0c3c8e40639f` at `93b27447a` (103 mutants, 58
+  killed, 45 gaps). Both are provisional: two owner files fail outside their
+  tests in the runner (`Digest already called`). Of 95 shared keys none that
+  was killed before survives; 7 of the 8 new keys, in the rewritten tie
+  load, are killed. The 44 gaps that the two runs share predate these
+  fixes. One new key survives (`not-observed`): `hasMinValue` → `true` on
+  the tie load. Without a cursor the mutant reads the index's nullish
+  group and then the rows after it, which is the first page whenever nulls
+  sort first. It differs only for an index with nulls last that holds null
+  rows, and no owner reads such a first page; the old `eq` form of the
+  branch was killed by nulls-first histories. It stays open: the history
+  that kills it is a first `requestLimitedSnapshot` page, without a cursor,
+  from an index with `nulls: 'last'` over rows with null values.
 
 ### A decision for the maintainer
 
@@ -821,5 +837,9 @@ throw instead, that is a change to this early return.
   row. This is outside the index and outside this slice; it needs a
   decision by the state owners (crash the Collection, or compare without
   reading user getters).
+- The `hasMinValue` → `true` survivor of `requestLimitedSnapshot` above.
+- The six `BTreeIndex.remove` mutants that the gap runner cannot judge
+  because its instrumented `btree-index.ts` fails the BTreeIndex owners at
+  baseline.
 - A5 (the SQLite persistence comparator) stays with #2550, as agreed.
 
