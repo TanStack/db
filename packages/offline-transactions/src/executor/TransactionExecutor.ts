@@ -32,6 +32,7 @@ export class TransactionExecutor {
   // The settled transaction whose outbox removal failed, with its settled
   // phase, so that recovery retries only the removal and never re-sends it.
   private stuckRemoval: OfflineTransaction | null = null
+  private recovery: Promise<void> | null = null
 
   constructor(
     scheduler: KeyScheduler,
@@ -360,21 +361,33 @@ export class TransactionExecutor {
     if (this.fatalError) throw this.fatalError
   }
 
-  /**
-   * Throws the storage error that stopped the executor, after retrying the
-   * removal that caused it. Once storage works again the retry succeeds,
-   * clears the error and lets queued and new transactions run. Only a new
-   * commit triggers this; online notifications and timers do not retry it.
-   */
   get isStopped(): boolean {
     return this.fatalError !== null
   }
 
-  async recover(): Promise<void> {
-    if (!this.fatalError) return
+  /**
+   * Throws the storage error that stopped the executor, after retrying the
+   * removal that caused it. Once storage works again the retry succeeds,
+   * clears the error and resumes the queued work, then new transactions run.
+   * Concurrent callers share one retry. Only a new commit triggers this;
+   * online notifications and timers do not retry it.
+   */
+  recover(): Promise<void> {
+    if (!this.fatalError) return Promise.resolve()
     const stuck = this.stuckRemoval
-    if (!stuck || this.isExecuting) throw this.fatalError
-    await this.removeSettledTransaction(stuck, true)
+    if (!stuck || this.isExecuting) return Promise.reject(this.fatalError)
+    this.recovery ??= this.removeSettledTransaction(stuck, true)
+      .then(() => {
+        // The commit that triggered this may still fail to admit its own
+        // transaction, so the queue it held must not wait for that.
+        this.executeAll().catch((error) => {
+          console.warn(`Failed to resume queued transactions:`, error)
+        })
+      })
+      .finally(() => {
+        this.recovery = null
+      })
+    return this.recovery
   }
 
   private getTerminalError(transaction: OfflineTransaction): Error {
