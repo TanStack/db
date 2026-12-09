@@ -134,10 +134,12 @@ export function currentStateAsChanges<
   ): Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> => {
     const result: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
     if (keys) {
-      // A loop of its own: an indexed read pays no call per row.
+      // A loop of its own: an indexed read pays no call per row. The keys
+      // come from an index or from a scan of the visible rows, and an index
+      // holds exactly the visible keys, so each key has a row.
       for (const key of keys) {
-        const value = collection.get(key)
-        if (value !== undefined && (filterFn?.(value) ?? true))
+        const value = collection.get(key)!
+        if (filterFn?.(value) ?? true)
           result.push({ type: `insert`, key, value })
       }
     } else {
