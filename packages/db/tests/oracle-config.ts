@@ -1112,6 +1112,7 @@ const staticOracleProperties = [
   `opfs.request-order`,
   `opfs.terminal-event`,
   `sqlite-persistence.boolean-arity`,
+  `sqlite-persistence.mixed-kind-order`,
 ] as const
 
 const publicationProperties = [

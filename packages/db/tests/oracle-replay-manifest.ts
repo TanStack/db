@@ -1960,6 +1960,11 @@ const ownerGroups: ReadonlyArray<
     `sqlite-persistence`,
     `boolean-arity`,
   ],
+  [
+    `db-sqlite-persistence-core/tests/sqlite-mixed-kind-order-oracle.test.ts`,
+    `sqlite-persistence`,
+    `mixed-kind-order`,
+  ],
   [`db/tests/btree-map-oracle.test.ts`, `btree-map`, `history`],
   [
     `db/tests/indexed-db/persistence-oracle.test.ts`,
