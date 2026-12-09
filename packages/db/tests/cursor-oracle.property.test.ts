@@ -2,6 +2,7 @@ import { fc } from '@fast-check/vitest'
 import { describe, expect, vi } from 'vitest'
 import { currentStateAsChanges } from '../src/collection/change-events.js'
 import { createCollection } from '../src/collection/index.js'
+import { BasicIndex } from '../src/indexes/basic-index.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
 import { Func, PropRef, Value } from '../src/query/ir.js'
 import { createTransaction } from '../src/transactions.js'
@@ -3562,6 +3563,541 @@ oracleProperty({
       law: throwLaw,
       history: { constructed: `a second term throws in a group of its own` },
       corrupt: corruptThrowingOrder({ unbounded: [1, 0, 2] }),
+    },
+  ],
+})
+
+/**
+ * # Does a row whose index read fails on removal leave a key behind?
+ *
+ * This property owns what a snapshot returns after a removal whose index
+ * expression throws, checked at the return of `currentStateAsChanges`. It
+ * owns that function and the removal of `BTreeIndex` and `BasicIndex`.
+ *
+ * ```ts
+ * collection.createIndex((row) => row.meta.rank, { indexType: BTreeIndex })
+ * // row 1's `meta.rank` throws once row 1 is deleted
+ * collection.currentStateAsChanges({ where: gt(row.meta.rank, 0) })
+ * // → the visible rows that pass WHERE, without row 1
+ * collection.currentStateAsChanges({ orderBy: [row.meta.rank], limit: 2 })
+ * // → the first two visible rows by rank, each with its visible value
+ * ```
+ *
+ * Why can a deleted row come back? An index finds the entry to remove by
+ * evaluating its expression on the removed row. When that read throws, the
+ * index warns (warning 216) and the removal goes on, so the Collection drops
+ * the row. If the index keeps the entry, a read that trusts the index
+ * returns the key with an `undefined` value: an indexed WHERE answers with
+ * the index's keys, and an ordered read takes its keys from the index.
+ *
+ * Two parts decide the result. **The entry** is the value the index stored
+ * for a key when it added the row; the removed row cannot name it again.
+ * **The route** is the snapshot's read of that index: the keys of an
+ * indexed WHERE, or the ordered walk of an order on the indexed field, with
+ * and without WHERE and a limit.
+ *
+ * For every history of synced rows, some of whose index reads throw once
+ * they are removed by a sync or an optimistic delete, every snapshot that
+ * reads the index returns only visible rows, each with its visible value:
+ * the WHERE snapshot holds exactly the visible rows that pass WHERE, and an
+ * ordered snapshot holds distinct such rows whose ranks are those of the
+ * ordered prefix. The index's `keyCount` is the number of visible rows, and
+ * each failed removal read writes one warning (warning 216 of
+ * `docs/errors.md`). The authority is the snapshot contract of
+ * `cursor.indexed-snapshot` ("distinct visible rows that pass WHERE") and of
+ * the WHERE publication owner, with the removal warning of `warnRemovalFailure`
+ * that lets the removal go on. A caller that breaks the law sees a deleted
+ * key, often with an `undefined` value, or a row the limit should have kept
+ * out.
+ *
+ * The model is the plan's rows less the removed ones, filtered by the WHERE
+ * comparison and sorted by rank. Rows of one rank may come in any order, as
+ * the indexed snapshot owner allows. The driver stores each row's rank in a
+ * nested `meta` object, which the Collection keeps by reference, and makes a
+ * fragile row's getter throw from the moment the driver removes it. It counts
+ * those throws, so a state is reached only when a removal read did throw.
+ * It counts the calls of `console.warn` after the index exists, and reads
+ * the public `keyCount` of the index that `createIndex` returned.
+ *
+ * Limits: one manual index on `meta.rank`, ascending; integer ranks 0 to 5;
+ * WHERE `eq`, `gt` or `in` on that field; at most 10 synced rows and 3
+ * removals, sync ones first and optimistic ones in one open transaction. An
+ * update whose old row throws is not generated: the Collection compares the
+ * old and new rows before the index sees them, outside this property. The
+ * warning's text is not judged.
+ */
+type RemovalRow = { key: number; rank: number; fragile: boolean }
+type RemovalCase = {
+  index: `BTreeIndex` | `BasicIndex`
+  direction: `asc` | `desc`
+  comparison: `eq` | `gt` | `in`
+  literal: number
+  limit: number
+  rows: Array<RemovalRow>
+  removals: Array<{ target: number; optimistic: boolean }>
+}
+// Each entry is a row's key and the rank of the value returned, or `no row`.
+type RemovalSnapshot = Array<[number, number | `no row`]> | string
+type RemovalObservation = {
+  where: RemovalSnapshot
+  ordered: RemovalSnapshot
+  bounded: RemovalSnapshot
+  orderedWhere: RemovalSnapshot
+  boundedWhere: RemovalSnapshot
+}
+
+const removalStates = {
+  bTree: `a removal whose index read throws, in a BTreeIndex`,
+  basic: `a removal whose index read throws, in a BasicIndex`,
+  optimistic: `an optimistic delete whose index read throws`,
+  passesWhere: `a row whose index read failed on removal passes WHERE`,
+  leads: `a row whose index read failed on removal sorts inside the limit`,
+} as const
+const removalLaw = `visible rows only`
+
+const passesRemovalWhere = (
+  rank: number,
+  { comparison, literal }: Pick<RemovalCase, `comparison` | `literal`>,
+) =>
+  comparison === `eq`
+    ? rank === literal
+    : comparison === `gt`
+      ? rank > literal
+      : rank === literal || rank === literal + 1
+
+function owedRemoval(plan: RemovalCase) {
+  const removed = new Set(plan.removals.map(({ target }) => target))
+  const byRank = (left: RemovalRow, right: RemovalRow) =>
+    plan.direction === `asc` ? left.rank - right.rank : right.rank - left.rank
+  const visible = plan.rows.filter(({ key }) => !removed.has(key)).sort(byRank)
+  const passing = visible.filter(({ rank }) => passesRemovalWhere(rank, plan))
+  // A failed removal matters where the stale key could be read: a row the
+  // WHERE keeps, or one that would sort inside the limit.
+  const failed = plan.rows.filter(
+    ({ key, fragile }) => fragile && removed.has(key),
+  )
+  // The index holds the visible rows, and each failed read warns once.
+  const index = { keyCount: visible.length, warnings: failed.length }
+  const states: Array<string> = []
+  if (failed.length > 0)
+    states.push(
+      plan.index === `BTreeIndex` ? removalStates.bTree : removalStates.basic,
+    )
+  if (
+    plan.removals.some(
+      ({ target, optimistic }) =>
+        optimistic && failed.some(({ key }) => key === target),
+    )
+  )
+    states.push(removalStates.optimistic)
+  if (failed.some(({ rank }) => passesRemovalWhere(rank, plan)))
+    states.push(removalStates.passesWhere)
+  if (
+    failed.some(
+      (entry) =>
+        visible.filter((other) => byRank(other, entry) < 0).length < plan.limit,
+    )
+  )
+    states.push(removalStates.leads)
+  return { visible, passing, index, states }
+}
+
+/** Drop a removal whose target is not a synced row. */
+function resolveRemoval(history: ReadonlyHistory<RemovalCase>): RemovalCase {
+  const keys = new Set(history.rows.map(({ key }) => key))
+  return {
+    ...history,
+    rows: [...history.rows],
+    removals: history.removals.filter(({ target }) => keys.has(target)),
+  }
+}
+
+/**
+ * The production path is the public Collection after preload fulfills, with
+ * the index created through `createIndex` before the removals. Sync deletes
+ * run as their own sync transactions, then the optimistic deletes in one
+ * open transaction. The cut is each snapshot's return.
+ */
+async function driveRemoval(
+  plan: RemovalCase,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  const retired = new Set<number>()
+  let removalThrows = 0
+  const stored = (source: RemovalRow) => ({
+    key: source.key,
+    meta: source.fragile
+      ? {
+          get rank() {
+            if (retired.has(source.key)) {
+              removalThrows++
+              throw new Error(`row ${source.key} is gone`)
+            }
+            return source.rank
+          },
+        }
+      : { rank: source.rank },
+  })
+  // The sync functions, kept for the deletes after preload.
+  let sync:
+    | {
+        begin: () => void
+        write: (message: { type: `delete`; key: number }) => void
+        commit: () => void
+      }
+    | undefined
+  const collection = createCollection<ReturnType<typeof stored>, number>({
+    getKey: (value) => value.key,
+    autoIndex: `off`,
+    sync: {
+      sync: (params) => {
+        sync = params
+        params.begin()
+        for (const source of plan.rows)
+          params.write({ type: `insert`, value: stored(source) })
+        params.commit()
+        params.markReady()
+      },
+    },
+  })
+  const transaction = createTransaction({
+    autoCommit: false,
+    mutationFn: async () => {},
+  })
+  const warn = vi.spyOn(console, `warn`).mockImplementation(() => {})
+  await withHistoryCleanup(
+    async () => {
+      await collection.preload()
+      // The Collection's default options: the indexed WHERE reads only an
+      // index of those options, and the ordered read only one of its own.
+      const rankOptions = {
+        direction: plan.direction,
+        nulls: `first` as const,
+        stringSort: `locale` as const,
+      }
+      const index = collection.createIndex((entry) => entry.meta.rank, {
+        indexType: plan.index === `BTreeIndex` ? BTreeIndex : BasicIndex,
+        options: { compareOptions: { ...rankOptions, direction: `asc` } },
+      })
+      warn.mockClear()
+      const sizes = plan.removals.map(({ target, optimistic }) => {
+        const before = removalThrows
+        if (plan.rows.find(({ key }) => key === target)!.fragile)
+          retired.add(target)
+        if (optimistic) transaction.mutate(() => collection.delete(target))
+        else {
+          sync!.begin()
+          sync!.write({ type: `delete`, key: target })
+          sync!.commit()
+        }
+        return removalThrows - before
+      })
+      observe(`removal throws`, sizes)
+      observe(`index`, {
+        keyCount: index.keyCount,
+        warnings: warn.mock.calls.length,
+      })
+      const rank = new PropRef([`meta`, `rank`])
+      const where =
+        plan.comparison === `in`
+          ? new Func(`in`, [rank, new Value([plan.literal, plan.literal + 1])])
+          : new Func(plan.comparison, [rank, new Value(plan.literal)])
+      const order = [{ expression: rank, compareOptions: rankOptions }]
+      const snapshot = (
+        options: CurrentStateAsChangesOptions,
+      ): RemovalSnapshot => {
+        try {
+          return (
+            collection
+              .currentStateAsChanges(options)
+              ?.map(({ key, value }): [number, number | `no row`] => {
+                // A stale index key comes back without a row.
+                const found = value as typeof value | undefined
+                return [key, found === undefined ? `no row` : found.meta.rank]
+              }) ?? noSnapshot
+          )
+        } catch (error) {
+          return `threw ${String(error)}`
+        }
+      }
+      const byKey = (seen: RemovalSnapshot) =>
+        typeof seen === `string`
+          ? seen
+          : seen.slice().sort(([left], [right]) => left - right)
+      observe(`snapshots returned`, {
+        where: byKey(snapshot({ where })),
+        ordered: snapshot({ orderBy: order }),
+        bounded: snapshot({ orderBy: order, limit: plan.limit }),
+        orderedWhere: snapshot({ orderBy: order, where }),
+        boundedWhere: snapshot({ orderBy: order, where, limit: plan.limit }),
+      } satisfies RemovalObservation)
+      // The rows are readable again before cleanup rolls the optimistic
+      // deletes back into the index.
+      retired.clear()
+    },
+    () => [
+      () => transaction.rollback(),
+      () => collection.cleanup(),
+      () => warn.mockRestore(),
+    ],
+  )
+}
+
+function checkRemoval(
+  plan: RemovalCase,
+  trace: ReadonlyArray<Observation>,
+  owed: ReturnType<typeof owedRemoval>,
+): Verdict {
+  const entry = trace.find(
+    ({ checkpoint }) => checkpoint === `snapshots returned`,
+  )
+  if (!entry)
+    return violation(`snapshots returned`, `no snapshot returned`, removalLaw)
+  const actual = entry.value as RemovalObservation
+  const passing = new Map(
+    owed.passing.map((candidate) => [candidate.key, candidate]),
+  )
+  const visible = new Map(
+    owed.visible.map((candidate) => [candidate.key, candidate]),
+  )
+  // An ordered snapshot owes distinct visible rows with their visible ranks,
+  // in the ranks of the model's prefix.
+  const ordered = (
+    seen: RemovalSnapshot,
+    rows: ReadonlyArray<RemovalRow>,
+    owners: ReadonlyMap<number, RemovalRow>,
+  ) =>
+    differs(
+      entry.checkpoint,
+      removalLaw,
+      typeof seen === `string`
+        ? seen
+        : seen.map(([key, rank], at) =>
+            owners.get(key)?.rank !== rank
+              ? `${key} is not a visible row with that rank (${rank})`
+              : seen.findIndex(([other]) => other === key) !== at
+                ? `${key} repeats`
+                : rank,
+          ),
+      rows.map(({ rank }) => rank),
+    )
+  return (
+    differs(
+      `index`,
+      removalLaw,
+      trace.find(({ checkpoint }) => checkpoint === `index`)?.value,
+      owed.index,
+      `the index counts other rows than the visible ones, or warns otherwise`,
+    ) ??
+    differs(
+      entry.checkpoint,
+      removalLaw,
+      actual.where,
+      owed.passing
+        .map(({ key, rank }): [number, number] => [key, rank])
+        .sort(([left], [right]) => left - right),
+      `the WHERE snapshot holds other rows than the visible rows that pass WHERE`,
+    ) ??
+    ordered(actual.ordered, owed.visible, visible) ??
+    ordered(actual.bounded, owed.visible.slice(0, plan.limit), visible) ??
+    ordered(actual.orderedWhere, owed.passing, passing) ??
+    ordered(actual.boundedWhere, owed.passing.slice(0, plan.limit), passing) ??
+    pass
+  )
+}
+
+const removalCase: fc.Arbitrary<RemovalCase> = fc.record({
+  index: fc.constantFrom(`BTreeIndex` as const, `BasicIndex` as const),
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+  comparison: fc.constantFrom(`eq` as const, `gt` as const, `in` as const),
+  literal: fc.integer({ min: 0, max: 5 }),
+  limit: fc.integer({ min: 1, max: 3 }),
+  rows: fc.uniqueArray(
+    fc.record({
+      key: fc.integer({ min: 0, max: 15 }),
+      rank: fc.integer({ min: 0, max: 5 }),
+      fragile: fc.boolean(),
+    }),
+    { maxLength: 10, selector: ({ key }) => key },
+  ),
+  removals: fc.uniqueArray(
+    fc.record({
+      target: fc.integer({ min: 0, max: 15 }),
+      optimistic: fc.boolean(),
+    }),
+    { maxLength: 3, selector: ({ target }) => target },
+  ),
+})
+
+// A fragile row of the leading rank, removed, beside generated rows of other
+// keys. The generated comparison keeps it inside WHERE through its literal
+// (`gt` cannot hold the lowest rank, so that case compares by `eq`), and the
+// limit keeps it inside the prefix.
+const failedLeader =
+  (index: RemovalCase[`index`], optimistic: boolean) =>
+  (base: RemovalCase): RemovalCase => {
+    const rank = base.direction === `asc` ? 0 : 5
+    const comparison =
+      base.comparison === `gt` && rank === 0 ? `eq` : base.comparison
+    return {
+      ...base,
+      index,
+      comparison,
+      // `in` holds the literal and the next rank; `gt` holds the ranks above.
+      literal: comparison === `eq` || rank === 0 ? rank : 4,
+      rows: [
+        { key: 15, rank, fragile: true },
+        ...base.rows.filter(({ key }) => key !== 15).slice(0, 9),
+      ],
+      removals: [{ target: 15, optimistic }],
+    }
+  }
+
+oracleProperty({
+  id: `cursor.failed-index-removal`,
+  law: {
+    statement: `For every history in which an index read of a removed row throws, every snapshot that reads that index, a WHERE snapshot and an ordered snapshot with and without WHERE and a limit, returns only visible rows with their visible values: exactly the visible rows that pass WHERE, or distinct such rows in the ranks of the ordered prefix; the index's keyCount is the number of visible rows, and each failed removal read writes one warning.`,
+    authority: `The snapshot contract of cursor.indexed-snapshot ("distinct visible rows that pass WHERE") and of the WHERE publication owner's indexed snapshot; IndexInterface.keyCount; warnRemovalFailure in src/indexes/base-index.ts and warning 216 of docs/errors.md, which let the removal go on after the failed read, so the Collection drops the row.`,
+    limits: `One manual ascending BTreeIndex or BasicIndex on meta.rank with the Collection's default compare options, integer ranks 0 to 5, WHERE eq, gt or in on that field, at most 10 synced rows and 3 removals (sync deletes, then optimistic deletes in one open transaction). An update whose old row throws is not generated, and the warning's text is not judged.`,
+  },
+  owns: [
+    `src/collection/change-events.ts#currentStateAsChanges`,
+    `src/indexes/btree-index.ts#BTreeIndex.remove`,
+    `src/indexes/basic-index.ts#BasicIndex.remove`,
+  ],
+  histories: {
+    arbitrary: removalCase,
+    runs: 50,
+    fixedSeeds: [24910003],
+    states: Object.values(removalStates),
+    constructed: [
+      {
+        name: `a sync delete of the leader fails its BTreeIndex read`,
+        enters: [
+          removalStates.bTree,
+          removalStates.passesWhere,
+          removalStates.leads,
+        ],
+        build: failedLeader(`BTreeIndex`, false),
+      },
+      {
+        name: `a sync delete of the leader fails its BasicIndex read`,
+        enters: [
+          removalStates.basic,
+          removalStates.passesWhere,
+          removalStates.leads,
+        ],
+        build: failedLeader(`BasicIndex`, false),
+      },
+      {
+        name: `an optimistic delete of the leader fails its BTreeIndex read`,
+        enters: [removalStates.bTree, removalStates.optimistic],
+        build: failedLeader(`BTreeIndex`, true),
+      },
+      {
+        name: `an optimistic delete of the leader fails its BasicIndex read`,
+        enters: [removalStates.basic, removalStates.optimistic],
+        build: failedLeader(`BasicIndex`, true),
+      },
+    ],
+  },
+  resolve: resolveRemoval,
+  model: owedRemoval,
+  // A state counts only when each removal of a fragile row did throw.
+  reached: (plan, trace, owed) => {
+    const throws = trace.find(
+      ({ checkpoint }) => checkpoint === `removal throws`,
+    )?.value as Array<number> | undefined
+    const fragile = new Set(
+      plan.rows.filter((entry) => entry.fragile).map(({ key }) => key),
+    )
+    return plan.removals.every(
+      ({ target }, at) => !fragile.has(target) || (throws?.[at] ?? 0) > 0,
+    )
+      ? owed.states
+      : []
+  },
+  driver: driveRemoval,
+  check: checkRemoval,
+  calibrations: [
+    {
+      name: `returns the removed leader with no row`,
+      law: removalLaw,
+      history: {
+        constructed: `a sync delete of the leader fails its BTreeIndex read`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `snapshots returned`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as RemovalObservation),
+                  bounded: [[15, `no row`]],
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `counts the removed leader in the index`,
+      law: removalLaw,
+      history: {
+        constructed: `an optimistic delete of the leader fails its BasicIndex read`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `index`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as { keyCount: number; warnings: number }),
+                  keyCount: (entry.value as { keyCount: number }).keyCount + 1,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `drops the removal warning`,
+      law: removalLaw,
+      history: {
+        constructed: `an optimistic delete of the leader fails its BTreeIndex read`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `index`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as { keyCount: number; warnings: number }),
+                  warnings: 0,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `answers WHERE with the removed leader's key`,
+      law: removalLaw,
+      history: {
+        constructed: `a sync delete of the leader fails its BasicIndex read`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `snapshots returned`) return entry
+          const value = entry.value as RemovalObservation
+          return {
+            ...entry,
+            value: {
+              ...value,
+              where: [
+                ...(value.where as Array<[number, number | `no row`]>),
+                [15, `no row`],
+              ],
+            },
+          }
+        }),
     },
   ],
 })

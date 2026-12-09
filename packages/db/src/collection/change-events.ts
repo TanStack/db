@@ -278,7 +278,11 @@ export function createFilteredCallback<
  * @param orderBy - The order by clause
  * @param limit - Optional limit on number of keys to return
  * @param whereFilter - Optional filter function to apply while traversing
- * @returns Array of keys in sorted order
+ * @param optimizedOnly - Return `undefined` instead of scanning when no index
+ *   answers the order
+ * @param scanRows - Visits the rows that pass a filter, for a scan
+ * @returns Array of keys in sorted order, or `undefined` when
+ *   `optimizedOnly` is set and no index answers the order
  */
 function getOrderedKeys<T extends object, TKey extends string | number>(
   collection: CollectionLike<WithVirtualProps<T, TKey>, TKey>,
@@ -330,6 +334,8 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
   if (optimizedOnly) {
     return
   }
+  // A limit of zero or less returns no row, so it reads none.
+  if (limit! <= 0) return []
 
   // Evaluate each ordering term only when a comparison needs it.
   const clauses = orderBy.map((clause) => {
@@ -361,8 +367,9 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
 
   // A bounded scan holds at most twice its limit. At that size it keeps only
   // the ordered prefix, and a later row enters only when it sorts before the
-  // last row of that prefix: a row that ties it stays behind it.
-  const keep = limit! > 0 ? limit! : Infinity
+  // last row of that prefix: a row that ties it stays behind it. Without a
+  // limit it keeps every row.
+  const keep = limit ?? Infinity
   let last: (typeof rows)[number] | undefined
   scanRows(whereFilter, (key, value) => {
     const row = { key, value: value as Record<string, unknown>, terms: [] }

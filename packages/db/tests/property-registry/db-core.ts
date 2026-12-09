@@ -44,6 +44,7 @@ export const properties: ReadonlyArray<string> = [
   `comparison.mixed-kind-order`,
   `comparison.scope-agreement`,
   `comparison.index-only-order`,
+  `comparison.total-order`,
   `comparison.where-non-finite`,
   `comparison.mixed-kind-order.index`,
   `comparison.mixed-kind-order.snapshot`,

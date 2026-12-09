@@ -80,7 +80,10 @@ export class BTreeIndex<
       value = this.evaluateIndexExpression(item)
     } catch (error) {
       warnRemovalFailure(key, error)
-      return
+      // The removed row no longer yields its value, but the group that
+      // holds the key stored it, so the index still drops the key.
+      for (const group of this.valueMap.values())
+        if (group.keys.has(key)) value = group.keys.get(key)
     }
     const exact = normalizeValue(value)
     this.removeFromBucket(key, exact)

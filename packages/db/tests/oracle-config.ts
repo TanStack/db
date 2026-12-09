@@ -887,6 +887,7 @@ const staticOracleProperties = [
   `cursor.refused-limit-message`,
   `cursor.where-snapshot-failure`,
   `cursor.throwing-order-read`,
+  `cursor.failed-index-removal`,
   `cursor.repeat-construction`,
   `stored-row-scan.passing-rows`,
   `index-update.reference-model`,

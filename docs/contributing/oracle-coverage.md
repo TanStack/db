@@ -2460,7 +2460,13 @@ the numeric class).
 `comparison.index-only-order`: where a scan throws or orders by identity an
 index orders by content (Temporal types by class, binary values by bytes,
 `PlainMonthDay` values and calendar Durations by a repeatable order that ties
-on equal fields).
+on equal fields), bare or as the one element of an array, whose elements an
+index compares in its own scope.
+`comparison.total-order`: for three values of any kinds, functions, symbols,
+null and undefined included, the signs of both scopes form one total
+preorder; only a scan may throw, and only on two Temporal values. Before the
+review fixes of 2026-12-09, an order by `typeof` name that carved out the
+numeric class put a function between `boolean` and `number`, a cycle.
 Each declared state has a constructed history that five generated bases
 enter in each campaign. The same maintainer decision requires one driver for
 each sorting path, so five more properties share the mixed-kind law and its
@@ -2473,7 +2479,7 @@ optional limit, on a scan and on an eager index where the planner admits it),
 `.live-query` (a live-query Collection's `orderBy`, with and without limit,
 rows arriving after preload), `.pooled-live-query` (a pooled view's group
 order) and `.limited-snapshot` (one `requestLimitedSnapshot` page from a given
-index). Before the index joined the numeric class, the index, ordered-snapshot
+index, then a later page from the value of the last row read). Before the index joined the numeric class, the index, ordered-snapshot
 and scope-agreement drivers failed (an index put `10n`, `true` and `0.5`
 before `2`); the scan, live-query and pooled drivers passed, because those
 paths sort in the values scope. The on-demand window history of the
@@ -2481,14 +2487,17 @@ mixed-kind public-order owner remains the receiving witness of the numeric
 class for a paging provider. Not judged here, with their reasons: the
 planner's admission (`BaseIndex.supportsOrderOptimization` and
 `canOptimizeRangeFor`) still refuses an ordered read or a range over values
-of more than one type domain, so no query reads a mixed numeric column from
-an index; a later `requestLimitedSnapshot` page loads the rows that tie its
-boundary with `eq`, which misses a row that the comparator ties but `eq`
-does not (`2` beside `2n`), so admitting mixed numeric domains needs that
-load changed first; and the cursor that `buildCursor` sends a provider is a
+of more than one type domain when the planner chooses the index; an index
+that a live query admitted on numbers can still hold bigints written later,
+and a later `requestLimitedSnapshot` page then loads the rows that tie its
+boundary from the index's comparator group (`rangeQuery`), not with `eq`,
+which missed `2n` beside `2` before the review fixes of 2026-12-09; and the
+cursor that `buildCursor` sends a provider is a
 predicate that the provider evaluates, owned by the cursor owners. Rows with
-null values belong to the null-placement owners. Functions, arrays whose elements mix kinds,
-cross-realm values and boxed primitives are outside the grammar. The SQLite
+null values belong to the null-placement owners. Arrays whose elements mix
+kinds, cross-realm values and boxed primitives are outside the grammar;
+functions are only in `comparison.total-order`, which claims no place for
+them in the class list. The SQLite
 persistence adapter's in-memory fallback (`compareOrderByValues` in
 `db-sqlite-persistence-core`) keeps its own copy of the earlier rule and is
 not judged here.
@@ -10958,6 +10967,37 @@ Limits: at most two throwing rows, integer ranks, WHERE absent or one
 equality or comparison on another field. A WHERE that reads the throwing path,
 `optimizedOnly`, a manual index, a failing index write, and a subscription's
 snapshot request are outside.
+
+### An index read that fails on removal (2026-12-09)
+
+`cursor.failed-index-removal` owns what a snapshot returns after a delete
+whose index expression throws on the removed row: `BTreeIndex` and
+`BasicIndex` warn (warning 216) and must still drop the key, so that an
+indexed WHERE snapshot holds exactly the visible rows that pass WHERE and an
+ordered snapshot, with and without WHERE and a limit, holds distinct such
+rows in the ranks of the ordered prefix. The index's public `keyCount` is
+the number of visible rows, and each failed removal read writes one warning.
+The authority is the snapshot contract of `cursor.indexed-snapshot`,
+`IndexInterface.keyCount`, and the removal warning of `warnRemovalFailure`,
+which lets the removal go on. The model is the plan's
+rows less the removed ones, filtered and sorted by rank. The driver stores
+each rank in a nested getter that throws once its row is removed, by a sync
+delete or an optimistic delete, and counts the throws, so a state is reached
+only when a removal read threw. Both index types, both delete kinds, a
+failed row inside WHERE and inside the limit are declared states with
+constructed histories in both campaigns. Before the fix both indexes kept
+the key and the snapshots returned it without a row. The
+[review record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#review-fixes-2026-12-09)
+holds the evidence.
+
+Limits: one manual ascending index on `meta.rank` with the Collection's
+default compare options, integer ranks, WHERE `eq`, `gt` or `in` on that
+field, at most 10 rows and 3 deletes. An update whose old row throws is not
+generated: the Collection's row comparison (`sameRowValue` in
+`commitNextPendingTransactionBatch`) reads the old row first and throws out
+of the sync commit, which leaves the index behind the visible rows while the
+Collection stays ready. That is an open finding for the state owners, not
+judged here. The warning's text is not judged.
 
 ### A WHERE snapshot's failed read (2026-12-09)
 

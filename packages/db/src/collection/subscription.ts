@@ -2,8 +2,8 @@ import {
   ensureCollectionIndexForExpression,
   getIndexRuntimeFromReader,
 } from '../indexes/index-runtime.js'
-import { and, eq } from '../query/builder/functions.js'
-import { PropRef, Value, getPropRefPropertyPath } from '../query/ir.js'
+import { and } from '../query/builder/functions.js'
+import { PropRef, getPropRefPropertyPath } from '../query/ir.js'
 import { EventEmitter } from '../event-emitter.js'
 import { compileExpression } from '../query/compiler/evaluators.js'
 import { sameRowValue } from '../utils.js'
@@ -1689,33 +1689,17 @@ export class CollectionSubscription
     // so if minValue is 3 then the previous snapshot may not have included all 3s
     // e.g. if it was offset 0 and limit 3 it would only have loaded the first 3
     //      so we load all rows equal to minValue first, to be sure we don't skip any duplicate values
-    let keys: Array<string | number> = []
+    let keys: Array<string | number>
     if (hasMinValue) {
-      // First, get all items with the same FIRST COLUMN value as minValue
-      // This provides wide bounds for the local index
-      const { expression } = orderBy[0]!
-      const allRowsWithMinValue = this.collection.currentStateAsChanges({
-        where: eq(expression, new Value(minValueForIndex)),
-      })
+      // First, the rows that tie minValue in the FIRST COLUMN's order. The
+      // index's comparator decides a tie, not WHERE equality: `2n` ties `2`
+      // in the order, so `eq` would leave it behind the cursor.
+      keys = [
+        ...index.rangeQuery({ from: minValueForIndex, to: minValueForIndex }),
+      ].filter(filterFn)
 
-      if (allRowsWithMinValue) {
-        const keysWithMinValue = allRowsWithMinValue
-          .map((change) => change.key)
-          .filter(filterFn)
-
-        // Add items with the minValue first
-        keys.push(...keysWithMinValue)
-
-        // Then get items greater than minValue
-        const keysGreaterThanMin = index.take(
-          limit - keys.length,
-          minValueForIndex!,
-          filterFn,
-        )
-        keys.push(...keysGreaterThanMin)
-      } else {
-        keys = index.take(limit, minValueForIndex!, filterFn)
-      }
+      // Then get items greater than minValue
+      keys.push(...index.take(limit - keys.length, minValueForIndex!, filterFn))
     } else {
       // No min value provided, start from the beginning
       keys = index.takeFromStart(limit, filterFn)

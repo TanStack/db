@@ -110,7 +110,10 @@ filter without a WHERE, and the row's WHERE otherwise.
 - A Collection updates its indexes in the step that changes its visible
   rows, before it publishes. `index-update.exact-identity` owns that law, and
   a failed index update crashes the Collection. So an index returns no key
-  without a row. On the code before the change, the mutant that never takes
+  without a row. (Correction, 2026-12-09: a removal whose index read throws
+  only warned, and both built-in indexes kept the key. The review fixes in
+  the [filtered, bounded scan record](2026-12-08-filtered-bounded-scan.md#review-fixes-2026-12-09)
+  make the indexes drop it, and `cursor.failed-index-removal` judges it.) On the code before the change, the mutant that never takes
   the guard passed every history of `cursor.indexed-snapshot`, with optimistic
   inserts, updates and deletes under a manual and an eager index.
 - Each index treats a missing filter as "accept"
