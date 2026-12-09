@@ -82,6 +82,8 @@ class FlakyStorage extends FakeStorageAdapter {
   failDeletes = false
   failSetsFor: string | undefined
   holdSetsFor: string | undefined
+  failMarkerWrites = false
+  holdMarkerWrites = false
   releaseHeldSet: (() => void) | undefined
   deleteCalls: Array<string> = []
 
@@ -97,6 +99,19 @@ class FlakyStorage extends FakeStorageAdapter {
   }
 
   override async set(key: string, value: string): Promise<void> {
+    if (value.includes(`"deletion-pending"`)) {
+      if (this.failMarkerWrites) {
+        throw new DOMException(
+          `The quota has been exceeded.`,
+          `QuotaExceededError`,
+        )
+      }
+      if (this.holdMarkerWrites) {
+        await new Promise<void>((resolve) => {
+          this.releaseHeldSet = resolve
+        })
+      }
+    }
     if (this.holdSetsFor && key.endsWith(this.holdSetsFor)) {
       await new Promise<void>((resolve) => {
         this.releaseHeldSet = resolve
@@ -219,5 +234,35 @@ it(`runs a row admitted while another removal failed once the executor recovers`
     env.mutationCalls.map((call) => call.transaction.mutations[0].key).sort(),
   ).toEqual([`a`, `c`, `x`])
   expect(await storage.keys()).toEqual([])
+  env.executor.dispose()
+})
+
+it(`does not touch the outbox when leadership is lost during a recovery`, async () => {
+  vi.spyOn(console, `warn`).mockImplementation(() => {})
+  vi.spyOn(console, `error`).mockImplementation(() => {})
+  const storage = new FlakyStorage()
+  const env = createTestOfflineEnvironment({ storage })
+  await env.waitForLeader()
+
+  // The provider acknowledges `a`, but the deletion-pending marker write fails.
+  storage.failMarkerWrites = true
+  await expect(commitItem(env, `a`)).rejects.toThrow(/QuotaExceededError/)
+  const aId = env.mutationCalls[0]!.transaction.id
+  storage.failMarkerWrites = false
+  storage.deleteCalls = []
+
+  // A later commit starts recovery, and its marker write is still pending
+  // when another tab becomes the leader.
+  storage.holdMarkerWrites = true
+  const c = commitItem(env, `c`).catch((error: unknown) => error)
+  await vi.waitFor(() => expect(storage.releaseHeldSet).toBeDefined())
+  env.leader.releaseLeadership()
+  storage.holdMarkerWrites = false
+  storage.releaseHeldSet?.()
+  await c
+
+  // The old leader must not delete the row that the new leader now owns.
+  expect(storage.deleteCalls.filter((key) => key.endsWith(aId))).toEqual([])
+  expect(await storage.keys()).toContain(`tx:${aId}`)
   env.executor.dispose()
 })
