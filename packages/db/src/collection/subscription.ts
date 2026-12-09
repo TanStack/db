@@ -464,18 +464,10 @@ export class CollectionSubscription
     const joins = open?.syncRunGeneration === syncRunGeneration
     const replayState = joins
       ? open
-      : this.createTruncateReplayState(() => {
-          const currentRows = this.collection.currentStateAsChanges({
-            optimizedOnly: false,
-          })
-          return new Map(
-            // The API returns void for unavailable snapshots, not just undefined.
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-            (currentRows ?? [])
-              .filter((change) => change.type !== `delete`)
-              .map((change) => [change.key, change.value]),
-          )
-        })
+      : this.createTruncateReplayState(
+          // The visible rows, as an unfiltered snapshot would insert them.
+          () => new Map(this.collection.entries()),
+        )
     if (joins) {
       open.pendingSetups++
       if (open.failed) {
