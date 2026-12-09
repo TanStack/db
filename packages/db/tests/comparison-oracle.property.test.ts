@@ -66,7 +66,9 @@ import type { ComparisonFailure } from './comparison-failure-support'
  * intentionally assigns those a creation-order ID. The non-finite model uses
  * input tags and finite epoch-day values, rather than the production
  * unorderable classifier. It covers number-only and Date-only sorts with
- * optional null; it does not claim mixed-type order or query/index paths.
+ * optional null. The last section of this file states the order of two values
+ * of different kinds and how the index scope relates to the values scope;
+ * query and index receiving paths are not claimed.
  * The order axioms hold for any consistent order, so the last section states
  * which order is owed: the configured collation for two strings, the first
  * differing element for two arrays, and identity for symbols, which follow
@@ -168,7 +170,7 @@ function comparisonProperty<
           authority:
             'OrderByOptions, CompareOptions and the comparison, binary normalization and non-finite ordering contracts stated by the named comparison-laws-oracle companion',
           limits:
-            'The unchanged bounded same-type and normalization grammars; unrelated object identity order, mixed-type order and query/index receiving paths remain outside this owner.',
+            'The unchanged bounded same-type and normalization grammars; unrelated object identity order and query/index receiving paths remain outside these properties, and the order across kinds section owns mixed-type order.',
         },
         // What this oracle owns: the comparison and normalization functions in
         // utils/comparison.ts, which the comparison-laws-oracle companion's
@@ -1061,8 +1063,8 @@ describe(`Temporal default-order refinement`, () => {
  * locales `en` and `sv`, and the `numeric` option; arrays of at most four
  * integers or nulls, not nested; unregistered symbols. The sign of a string
  * beside a number is not claimed, only that the custom function is not
- * called. The order of a Date, a Temporal value or another object beside a
- * value of another kind has no stated contract and is not claimed.
+ * called. The order of two values of different kinds belongs to the order
+ * across kinds section below.
  */
 type OrderPair =
   | { kind: `strings`; left: string; right: string }
@@ -1520,7 +1522,7 @@ describe(`collation, array and symbol order`, () => {
     law: {
       statement: `For every two strings the comparator returns the sign of the configured collation: code-unit order under lexical, the Intl.Collator order of the locale and its options under locale, and the supplied function's result under custom; the custom function is called with each compared pair of strings and with no other value.`,
       authority: `StringCollationConfig in packages/db/src/types.ts: lexical is "simple character-by-character comparison", locale is "locale-aware sorting" with locale and localeOptions, and custom is compare(a: string, b: string).`,
-      limits: `Strings of at most three of the characters a, B, ä, z, 0, 1 and 9; the locales en and sv with the numeric option; one custom function that orders by length. The sign of a string beside a number is not claimed.`,
+      limits: `Strings of at most three of the characters a, B, ä, z, 0, 1 and 9; the locales en and sv with the numeric option; one custom function that orders by length. The sign of a string beside a number belongs to comparison.mixed-kind-order.`,
     },
     owns: [`src/utils/comparison.ts#ascComparator`],
     histories: {
@@ -1834,6 +1836,1003 @@ describe(`collation, array and symbol order`, () => {
           ...seen,
           forward: `threw TypeError`,
         })),
+      },
+    ],
+  })
+})
+
+/**
+ * Order across kinds. This section owns the sign that `makeComparator(options)`
+ * and `makeComparator(options, 'index')` return for two non-null values of
+ * different kinds, and the sign an index returns where a scan has none. It
+ * owns `src/utils/comparison.ts#makeComparator` and `#ascComparator`.
+ *
+ * ```ts
+ * makeComparator(asc)(new Date(5), 10) // → negative: a Date orders as its timestamp among numbers
+ * makeComparator(asc)(10n, 2) // → negative: every bigint precedes every number
+ * makeComparator(asc)('a', { x: 1 }) // → positive: a string follows every object
+ * makeComparator(asc)(instant, plainDate) // → throws TypeError
+ * makeComparator(asc, 'index')(a, b) // → the sign of makeComparator(asc)(a, b), when the scan orders a and b
+ * makeComparator(asc, 'index')(instant, plainDate) // → negative: Temporal types order by name
+ * ```
+ *
+ * A sort of one column must not depend on whether an index serves it. Before
+ * this law a scan put `10` before `new Date(5)` and an index put it after,
+ * and a scan ordered a Date beside a plain object by which of the two the
+ * runtime met first, so the same rows sorted differently in two sessions.
+ *
+ * Three parts decide a pair. The class is the value's place in one list:
+ * bigint, boolean, function, number, array, binary, plain object, each
+ * Temporal type by name, string, symbol. The number class holds numbers and
+ * Dates: a Date takes the place of its timestamp, and NaN and an invalid
+ * Date tie after every other member. The scope is `values` for a scan and a
+ * live query, or `index`.
+ *
+ * Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: when values of
+ * different kinds meet in an ordering, the unindexed sort agrees with the
+ * indexed one, and `ascComparator` uses the index rule for mixed kinds. That
+ * rule is the list above: the `typeof` names in code-unit order, with the
+ * object kinds `Array`, `Binary`, `Object` and the Temporal tags in code-unit
+ * order in the place of `object`. It replaces "primitives precede objects":
+ * a string now follows an object, and NaN follows numbers only.
+ *
+ * - Mixed-kind order: for every two non-null values of different classes a
+ *   scan comparator returns the sign of their classes' places; within the
+ *   number class it returns the sign of the two positions. Two Temporal
+ *   values of different types have no scan order: the comparator throws a
+ *   TypeError, as `compareTemporalValues` documents.
+ * - Scope agreement: for every pair that a scan orders, the index comparator
+ *   returns the same sign as the scan comparator, in both argument orders.
+ * - Index-only order: an index must store every value, so where a scan
+ *   throws or orders by identity it returns a sign that depends on content
+ *   alone. Two Temporal types order by class. Two binary values order by
+ *   their bytes, as SQLite orders BLOBs (`memcmp`). Two `PlainMonthDay`
+ *   values, or two Durations with calendar units, tie exactly when their
+ *   fields are equal, and otherwise order one way that the reversed call
+ *   reverses and fresh copies repeat. A Duration with calendar units is a
+ *   class of its own after the other Durations.
+ *
+ * Descending direction reverses every sign and no throw.
+ *
+ * The model is the list, written out, and the generated integer of each
+ * operand; it never sees a value. The driver builds each operand from its
+ * kind and integer, calls both public comparators forward and reversed, and
+ * calls the index comparator once more on fresh copies. A throw is recorded
+ * as the error's name. The check compares at the single checkpoint after
+ * those calls. Which of two unequal `PlainMonthDay` values comes first is
+ * production's choice; the check holds the reverse and the copies to it.
+ *
+ * Limits: one value shape for each kind, built from an integer from -3 to 3
+ * (a one-element array, a one-byte binary, a one-field object, Temporal
+ * values in one month, numeric strings); `en` locale and lexical strings.
+ * Arrays whose elements mix kinds, cross-realm values and boxed primitives
+ * are not generated. The list differs from SQLite's storage classes for
+ * bigint, boolean and number, which SQLite compares as one numeric class;
+ * this owner states the list as decided. Two binary values, two
+ * `PlainMonthDay` values and two calendar Durations are outside scope
+ * agreement: a scan orders the first by identity and throws on the others.
+ */
+const kindClasses = [
+  [`bigint`],
+  [`boolean`],
+  [`function`],
+  [`number`, `NaN`, `Date`, `invalid Date`],
+  [`Array`],
+  [`Binary`],
+  [`Object`],
+  [`Temporal.Duration`],
+  [`calendar Temporal.Duration`],
+  [`Temporal.Instant`],
+  [`Temporal.PlainDate`],
+  [`Temporal.PlainDateTime`],
+  [`Temporal.PlainMonthDay`],
+  [`Temporal.PlainTime`],
+  [`Temporal.PlainYearMonth`],
+  [`Temporal.ZonedDateTime`],
+  [`string`],
+  [`symbol`],
+] as const
+type Kind = (typeof kindClasses)[number][number]
+type KindPair = `${Kind} and ${Kind}`
+type KindHistory = {
+  direction: `asc` | `desc`
+  mode: `lexical` | `locale`
+  kinds: KindPair
+  left: number
+  right: number
+}
+type OwedKindOrder = OrderSign | `either order` | `threw TypeError`
+
+const kinds: ReadonlyArray<Kind> = kindClasses.flat()
+const classOf = (kind: Kind): number =>
+  kindClasses.findIndex((members) =>
+    (members as ReadonlyArray<Kind>).includes(kind),
+  )
+const isTemporalKind = (kind: Kind): boolean => kind.includes(`Temporal`)
+// The kinds whose values a scan orders by identity or cannot order.
+const unorderedInScan: ReadonlyArray<Kind> = [
+  `Binary`,
+  `calendar Temporal.Duration`,
+  `Temporal.PlainMonthDay`,
+]
+// NaN and an invalid Date share the place after every generated integer.
+const numberPosition = (kind: Kind, at: number): number =>
+  kind === `NaN` || kind === `invalid Date` ? 4 : at
+const kindsOf = ({ kinds: pair }: KindHistory) =>
+  pair.split(` and `) as [Kind, Kind]
+
+// One rule for each sentence of the laws. Equal kinds reach it only in the
+// index-only grammar: bytes order a binary pair, and equal integers build
+// equal fields.
+function owedKindOrder(
+  history: KindHistory,
+  scope: `values` | `index`,
+): OwedKindOrder {
+  const [leftKind, rightKind] = kindsOf(history)
+  const classes = classOf(leftKind) - classOf(rightKind)
+  const ascending: OwedKindOrder =
+    leftKind === rightKind
+      ? leftKind === `Binary` || history.left === history.right
+        ? sign(history.left - history.right)
+        : `either order`
+      : scope === `values` &&
+          isTemporalKind(leftKind) &&
+          isTemporalKind(rightKind)
+        ? `threw TypeError`
+        : classes !== 0
+          ? sign(classes)
+          : sign(
+              numberPosition(leftKind, history.left) -
+                numberPosition(rightKind, history.right),
+            )
+  return typeof ascending === `number` && history.direction === `desc`
+    ? sign(0 - ascending)
+    : ascending
+}
+
+// Each state is a predicate of the history. The mixed-kind states name the
+// pairs that an earlier rule ordered differently: numbers before every Date,
+// primitives before objects, NaN after every value, and JavaScript's
+// relational operators across numeric kinds and numeric strings.
+const kindStates = {
+  dateAmongNumbers: `a Date before a greater number`,
+  nonFiniteAmongNumbers: `NaN or an invalid Date beside a Date or a number`,
+  dateAndObject: `a Date beside another object`,
+  temporalAndObject: `a Temporal value beside an array, a binary or a plain object`,
+  twoTemporalTypes: `two Temporal types`,
+  stringAndObject: `a string beside an object`,
+  nonFiniteAndLaterClass: `NaN or an invalid Date beside a later class`,
+  numericKindsAgainstValues: `two of bigint, boolean and number whose values order against their classes`,
+  numericStringAgainstNumber: `a numeric string below a number`,
+  descending: `two classes in descending order`,
+  scopesOnOneKind: `both scopes on one kind`,
+  scopesOnNumberClass: `both scopes on a Date and a number`,
+  scopesDescending: `both scopes in descending order`,
+  twoBinaries: `two binary values of different bytes`,
+  equalContent: `two values of equal content`,
+  unorderedTemporal: `two unequal values of a Temporal type without a scan order`,
+  calendarAndDuration: `a calendar Duration beside another Duration`,
+  indexTemporalTypes: `two Temporal types in an index`,
+} as const
+
+function reachedKindStates(history: KindHistory): Array<string> {
+  const [leftKind, rightKind] = kindsOf(history)
+  const { left, right, direction } = history
+  const has = (...members: Array<Kind>) =>
+    members.includes(leftKind) || members.includes(rightKind)
+  const both = (...members: Array<Kind>) =>
+    members.includes(leftKind) && members.includes(rightKind)
+  const of = (kind: Kind) => (leftKind === kind ? left : right)
+  const classes = [classOf(leftKind), classOf(rightKind)]
+  const objects = classes.filter(
+    (place) => place >= classOf(`Array`) && place < classOf(`string`),
+  ).length
+  const temporals = [leftKind, rightKind].filter(isTemporalKind).length
+  const numberClass = classOf(`number`)
+  const nonFinite = [leftKind, rightKind].filter(
+    (kind) => kind === `NaN` || kind === `invalid Date`,
+  ).length
+  const mixed = leftKind !== rightKind
+  const scanOrders = mixed ? temporals < 2 : !unorderedInScan.includes(leftKind)
+  const reached: Array<string> = []
+  const enter = (entered: boolean, state: string) => {
+    if (entered) reached.push(state)
+  }
+  if (mixed && scanOrders) {
+    enter(
+      both(`Date`, `number`) && of(`Date`) < of(`number`),
+      kindStates.dateAmongNumbers,
+    )
+    enter(
+      nonFinite === 1 && classes[0] === classes[1],
+      kindStates.nonFiniteAmongNumbers,
+    )
+    enter(
+      has(`Date`, `invalid Date`) && objects === 1,
+      kindStates.dateAndObject,
+    )
+    enter(
+      temporals === 1 && has(`Array`, `Binary`, `Object`),
+      kindStates.temporalAndObject,
+    )
+    enter(has(`string`) && objects === 1, kindStates.stringAndObject)
+    enter(
+      nonFinite === 1 && Math.max(...classes) > numberClass,
+      kindStates.nonFiniteAndLaterClass,
+    )
+    enter(
+      (both(`bigint`, `number`) && of(`bigint`) > of(`number`)) ||
+        (both(`boolean`, `number`) && of(`number`) < 0) ||
+        (both(`bigint`, `boolean`) && of(`bigint`) > 1),
+      kindStates.numericKindsAgainstValues,
+    )
+    enter(
+      both(`string`, `number`) && of(`string`) < of(`number`),
+      kindStates.numericStringAgainstNumber,
+    )
+    enter(
+      direction === `desc` && classes[0] !== classes[1],
+      kindStates.descending,
+    )
+    enter(both(`Date`, `number`), kindStates.scopesOnNumberClass)
+    enter(direction === `desc`, kindStates.scopesDescending)
+  }
+  enter(!mixed && scanOrders, kindStates.scopesOnOneKind)
+  enter(mixed && temporals === 2, kindStates.twoTemporalTypes)
+  enter(
+    mixed && temporals === 2 && !has(`calendar Temporal.Duration`),
+    kindStates.indexTemporalTypes,
+  )
+  enter(
+    both(`calendar Temporal.Duration`, `Temporal.Duration`) && mixed,
+    kindStates.calendarAndDuration,
+  )
+  if (!mixed && unorderedInScan.includes(leftKind)) {
+    enter(left === right, kindStates.equalContent)
+    enter(leftKind === `Binary` && left !== right, kindStates.twoBinaries)
+    enter(leftKind !== `Binary` && left !== right, kindStates.unorderedTemporal)
+  }
+  return reached
+}
+
+// The grammar. A pair of kinds is one string, so every history is a record
+// of primitives. Each law has its own list of pairs: the pairs of different
+// kinds that a scan decides, the pairs on which both scopes owe one sign, and
+// the pairs that only an index orders. The two Durations are one Temporal
+// type, whose scan order belongs to `Temporal.Duration.compare`, so that
+// pair is an index-only pair.
+const allKindPairs = kinds.flatMap((left) =>
+  kinds.map((right) => ({
+    left,
+    right,
+    pair: `${left} and ${right}` as const,
+  })),
+)
+const durationPair = ({ left, right }: { left: Kind; right: Kind }) =>
+  left !== right && left.endsWith(`Duration`) && right.endsWith(`Duration`)
+const mixedKindPairs = allKindPairs
+  .filter((pair) => pair.left !== pair.right && !durationPair(pair))
+  .map(({ pair }) => pair)
+const agreeingKindPairs = allKindPairs
+  .filter(({ left, right }) =>
+    left === right
+      ? !unorderedInScan.includes(left)
+      : !(isTemporalKind(left) && isTemporalKind(right)),
+  )
+  .map(({ pair }) => pair)
+const indexOnlyKindPairs = allKindPairs
+  .filter(({ left, right }) =>
+    left === right
+      ? unorderedInScan.includes(left)
+      : isTemporalKind(left) && isTemporalKind(right),
+  )
+  .map(({ pair }) => pair)
+
+function arbitraryKindHistory(
+  pairs: ReadonlyArray<KindPair>,
+): fc.Arbitrary<KindHistory> {
+  return fc.record({
+    direction: fc.constantFrom(`asc` as const, `desc` as const),
+    mode: fc.constantFrom(`lexical` as const, `locale` as const),
+    kinds: fc.constantFrom(...pairs),
+    left: arbitraryOrderNumber,
+    right: arbitraryOrderNumber,
+  })
+}
+
+// Constructed histories keep the generated direction and string mode. `low`
+// and `high` are two generated integers in order, apart by at least one; the
+// generated order of the base's integers picks which kind is the left one.
+function kindsHistory(
+  base: KindHistory,
+  first: Kind,
+  second: Kind,
+  firstAt: number,
+  secondAt: number,
+): KindHistory {
+  return base.left <= base.right
+    ? {
+        ...base,
+        kinds: `${first} and ${second}`,
+        left: firstAt,
+        right: secondAt,
+      }
+    : {
+        ...base,
+        kinds: `${second} and ${first}`,
+        left: secondAt,
+        right: firstAt,
+      }
+}
+const low = (base: KindHistory) => Math.min(base.left, base.right, 2)
+const high = (base: KindHistory) =>
+  Math.max(base.left, base.right, low(base) + 1)
+// A generated choice among kinds that enter one state.
+const pick = <T>(base: KindHistory, choices: ReadonlyArray<T>): T =>
+  choices[(base.left + base.right + 6) % choices.length]!
+const plainObjectKinds = [`Array`, `Binary`, `Object`] as const
+const scanTemporalKinds = kinds.filter(isTemporalKind)
+
+type KindSeen = OrderSign | string
+type KindObservation = {
+  values: { forward: KindSeen; reverse: KindSeen }
+  index: { forward: KindSeen; reverse: KindSeen; copies: KindSeen }
+}
+
+// One value of each kind from the history's integer. Days, months and hours
+// add four, so they stay inside one month, one year and one day.
+function kindOperand(kind: Kind, at: number): unknown {
+  const instant = Temporal.Instant.fromEpochMilliseconds(at)
+  const builders: Record<Kind, () => unknown> = {
+    bigint: () => BigInt(at),
+    boolean: () => at > 0,
+    function: () => () => at,
+    number: () => at,
+    NaN: () => Number.NaN,
+    Date: () => new Date(at),
+    'invalid Date': () => new Date(Number.NaN),
+    Array: () => [at],
+    Binary: () => new Uint8Array([at + 3]),
+    Object: () => ({ at }),
+    'Temporal.Duration': () => Temporal.Duration.from({ seconds: at }),
+    'calendar Temporal.Duration': () =>
+      Temporal.Duration.from({ months: at + 4 }),
+    'Temporal.Instant': () => instant,
+    'Temporal.PlainDate': () => new Temporal.PlainDate(2020, 1, at + 4),
+    'Temporal.PlainDateTime': () => new Temporal.PlainDateTime(2020, 1, at + 4),
+    'Temporal.PlainMonthDay': () => new Temporal.PlainMonthDay(1, at + 4),
+    'Temporal.PlainTime': () => new Temporal.PlainTime(at + 4),
+    'Temporal.PlainYearMonth': () => new Temporal.PlainYearMonth(2020, at + 4),
+    'Temporal.ZonedDateTime': () => instant.toZonedDateTimeISO(`UTC`),
+    string: () => String(at),
+    symbol: () => Symbol(String(at)),
+  }
+  return builders[kind]()
+}
+
+// Production path: the public `makeComparator` in both scopes, under the
+// history's direction and string mode. The checkpoint follows the five calls.
+function driveKinds(
+  plan: KindHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+  make: typeof makeComparator = makeComparator,
+): void {
+  const options: CompareOptions = {
+    direction: plan.direction,
+    nulls: `first`,
+    ...(plan.mode === `locale`
+      ? { stringSort: `locale`, locale: `en` }
+      : { stringSort: `lexical` }),
+  }
+  const [leftKind, rightKind] = kindsOf(plan)
+  const operands = (): [unknown, unknown] => [
+    kindOperand(leftKind, plan.left),
+    kindOperand(rightKind, plan.right),
+  ]
+  const [left, right] = operands()
+  const [leftCopy, rightCopy] = operands()
+  const signOf = (
+    compare: (a: unknown, b: unknown) => number,
+    a: unknown,
+    b: unknown,
+  ): KindSeen => {
+    try {
+      const result: unknown = compare(a, b)
+      return typeof result === `number` && !Number.isNaN(result)
+        ? sign(result)
+        : `not a sign: ${String(result)}`
+    } catch (error) {
+      return `threw ${error instanceof Error ? error.name : typeof error}`
+    }
+  }
+  const values = make(options)
+  const index = make(options, `index`)
+  observe(`compared`, {
+    values: {
+      forward: signOf(values, left, right),
+      reverse: signOf(values, right, left),
+    },
+    index: {
+      forward: signOf(index, left, right),
+      reverse: signOf(index, right, left),
+      copies: signOf(index, leftCopy, rightCopy),
+    },
+  } satisfies KindObservation)
+}
+
+function seenKinds(
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+): KindObservation | undefined {
+  return trace.find(({ checkpoint }) => checkpoint === `compared`)?.value as
+    KindObservation | undefined
+}
+
+// A sign is owed forward and its opposite reversed; a throw is owed both
+// ways. For `either order` the owed forward sign is the non-zero one that
+// production returned.
+function owedBothWays(owed: OwedKindOrder, seen: KindSeen | undefined) {
+  const forward = owed === `either order` ? (seen === 1 ? 1 : -1) : owed
+  return {
+    forward,
+    reverse: typeof forward === `number` ? sign(0 - forward) : forward,
+  }
+}
+
+function checkMixedKindOrder(
+  _plan: KindHistory,
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  owed: OwedKindOrder,
+) {
+  const seen = seenKinds(trace)?.values
+  return (
+    differs(
+      `compared`,
+      `mixed-kind order`,
+      seen,
+      owedBothWays(owed, seen?.forward),
+    ) ?? pass
+  )
+}
+
+// The relation: whatever sign the scan comparator returned is owed by the
+// index comparator. A scan result that is not a sign breaks the law as well,
+// because every pair of this grammar has a scan order.
+function checkScopeAgreement(
+  _plan: KindHistory,
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+) {
+  const seen = seenKinds(trace)
+  const owed = (value: KindSeen | undefined) =>
+    typeof value === `number` ? value : `the scan comparator's sign`
+  return (
+    differs(
+      `compared`,
+      `scope agreement`,
+      seen && { forward: seen.index.forward, reverse: seen.index.reverse },
+      {
+        forward: owed(seen?.values.forward),
+        reverse: owed(seen?.values.reverse),
+      },
+    ) ?? pass
+  )
+}
+
+function checkIndexOnlyOrder(
+  _plan: KindHistory,
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  owed: OwedKindOrder,
+) {
+  const seen = seenKinds(trace)?.index
+  const bothWays = owedBothWays(owed, seen?.forward)
+  return (
+    differs(`compared`, `index-only order`, seen, {
+      ...bothWays,
+      copies: bothWays.forward,
+    }) ?? pass
+  )
+}
+
+// A calibration replaces the recorded observation with a wrong one.
+function wrongKinds(change: (seen: KindObservation) => KindObservation) {
+  return (trace: ReadonlyArray<{ checkpoint: string; value: unknown }>) =>
+    trace.map((entry) =>
+      entry.checkpoint === `compared`
+        ? { ...entry, value: change(entry.value as KindObservation) }
+        : entry,
+    )
+}
+const reversedScan = wrongKinds((seen) => ({
+  ...seen,
+  values: { forward: seen.values.reverse, reverse: seen.values.forward },
+}))
+const scanResult = (result: KindSeen) =>
+  wrongKinds((seen) => ({
+    ...seen,
+    values: { forward: result, reverse: result },
+  }))
+const reversedIndex = wrongKinds((seen) => ({
+  ...seen,
+  index: {
+    forward: seen.index.reverse,
+    reverse: seen.index.forward,
+    copies: seen.index.reverse,
+  },
+}))
+const indexResult = (result: KindSeen) =>
+  wrongKinds((seen) => ({
+    ...seen,
+    index: { forward: result, reverse: result, copies: result },
+  }))
+
+describe(`order across kinds`, () => {
+  oracleProperty({
+    id: `comparison.mixed-kind-order`,
+    law: {
+      statement: `For every two non-null values of different classes a scan comparator returns the sign of their classes' places in the list bigint, boolean, function, number, array, binary, plain object, each Temporal type by name, string, symbol; a Date takes the place of its timestamp among numbers, and NaN and an invalid Date tie after every other number and Date; two Temporal values of different types throw a TypeError; descending direction reverses each sign.`,
+      authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: when values of different kinds meet in an ordering, the unindexed sort agrees with the indexed one, and ascComparator uses the index rule for mixed kinds. compareTemporalValues documents that mixed Temporal types throw.`,
+      limits: `One value shape for each kind, built from an integer from -3 to 3; numeric strings; lexical and en-locale string modes. Arrays whose elements mix kinds, cross-realm values and boxed primitives are not generated. A Duration with calendar units beside another Duration is one Temporal type and is not claimed here.`,
+    },
+    owns: [`src/utils/comparison.ts#makeComparator`],
+    histories: {
+      arbitrary: arbitraryKindHistory(mixedKindPairs),
+      runs: campaignRuns,
+      fixedSeeds: [fixedSeed],
+      states: [
+        kindStates.dateAmongNumbers,
+        kindStates.nonFiniteAmongNumbers,
+        kindStates.dateAndObject,
+        kindStates.temporalAndObject,
+        kindStates.twoTemporalTypes,
+        kindStates.stringAndObject,
+        kindStates.nonFiniteAndLaterClass,
+        kindStates.numericKindsAgainstValues,
+        kindStates.numericStringAgainstNumber,
+        kindStates.descending,
+      ],
+      measured: [
+        kindStates.indexTemporalTypes,
+        kindStates.scopesOnNumberClass,
+        kindStates.scopesDescending,
+      ],
+      constructed: [
+        {
+          name: `a Date below a number`,
+          enters: [kindStates.dateAmongNumbers],
+          build: (base): KindHistory =>
+            kindsHistory(base, `Date`, `number`, low(base), high(base)),
+        },
+        {
+          name: `NaN or an invalid Date beside a finite member`,
+          enters: [kindStates.nonFiniteAmongNumbers],
+          build: (base): KindHistory =>
+            kindsHistory(
+              base,
+              pick(base, [`NaN`, `invalid Date`]),
+              pick(base, [`Date`, `number`]),
+              base.left,
+              base.right,
+            ),
+        },
+        {
+          name: `a Date beside an array, a binary or a plain object`,
+          enters: [kindStates.dateAndObject],
+          build: (base): KindHistory =>
+            kindsHistory(
+              base,
+              `Date`,
+              pick(base, plainObjectKinds),
+              base.left,
+              base.right,
+            ),
+        },
+        {
+          name: `a Temporal value beside an array, a binary or a plain object`,
+          enters: [kindStates.temporalAndObject],
+          build: (base): KindHistory =>
+            kindsHistory(
+              base,
+              pick(base, scanTemporalKinds),
+              pick(base, plainObjectKinds),
+              base.left,
+              base.right,
+            ),
+        },
+        {
+          name: `an Instant beside another Temporal type`,
+          enters: [kindStates.twoTemporalTypes],
+          build: (base): KindHistory =>
+            kindsHistory(
+              base,
+              `Temporal.Instant`,
+              pick(base, [
+                `Temporal.PlainDate`,
+                `Temporal.Duration`,
+                `Temporal.ZonedDateTime`,
+              ]),
+              base.left,
+              base.right,
+            ),
+        },
+        {
+          name: `a string beside an array, a binary or a plain object`,
+          enters: [kindStates.stringAndObject],
+          build: (base): KindHistory =>
+            kindsHistory(
+              base,
+              `string`,
+              pick(base, plainObjectKinds),
+              base.left,
+              base.right,
+            ),
+        },
+        {
+          name: `NaN beside a string, a symbol or a plain object`,
+          enters: [kindStates.nonFiniteAndLaterClass],
+          build: (base): KindHistory =>
+            kindsHistory(
+              base,
+              `NaN`,
+              pick(base, [`string`, `symbol`, `Object`]),
+              base.left,
+              base.right,
+            ),
+        },
+        {
+          name: `a bigint above a number`,
+          enters: [kindStates.numericKindsAgainstValues],
+          build: (base): KindHistory =>
+            kindsHistory(base, `bigint`, `number`, high(base), low(base)),
+        },
+        {
+          name: `a numeric string below a number`,
+          enters: [kindStates.numericStringAgainstNumber],
+          build: (base): KindHistory =>
+            kindsHistory(base, `string`, `number`, low(base), high(base)),
+        },
+        {
+          name: `a boolean beside a symbol in descending order`,
+          enters: [kindStates.descending],
+          build: (base): KindHistory => ({
+            ...kindsHistory(base, `boolean`, `symbol`, base.left, base.right),
+            direction: `desc`,
+          }),
+        },
+      ],
+    },
+    model: (history) => owedKindOrder(history, `values`),
+    reached: reachedKindStates,
+    driver: driveKinds,
+    check: checkMixedKindOrder,
+    calibrations: [
+      {
+        name: `puts every number before a Date`,
+        law: `mixed-kind order`,
+        history: { constructed: `a Date below a number` },
+        corrupt: reversedScan,
+      },
+      {
+        name: `puts NaN before a finite Date or number`,
+        law: `mixed-kind order`,
+        history: {
+          constructed: `NaN or an invalid Date beside a finite member`,
+        },
+        corrupt: reversedScan,
+      },
+      {
+        name: `orders a Date beside an object by first use`,
+        law: `mixed-kind order`,
+        history: {
+          constructed: `a Date beside an array, a binary or a plain object`,
+        },
+        corrupt: reversedScan,
+      },
+      {
+        name: `throws on a Temporal value beside a plain object`,
+        law: `mixed-kind order`,
+        history: {
+          constructed: `a Temporal value beside an array, a binary or a plain object`,
+        },
+        corrupt: scanResult(`threw TypeError`),
+      },
+      {
+        name: `orders two Temporal types in a scan`,
+        law: `mixed-kind order`,
+        history: { constructed: `an Instant beside another Temporal type` },
+        corrupt: wrongKinds((seen) => ({
+          ...seen,
+          values: { forward: -1, reverse: 1 },
+        })),
+      },
+      {
+        name: `puts a string before an object`,
+        law: `mixed-kind order`,
+        history: {
+          constructed: `a string beside an array, a binary or a plain object`,
+        },
+        corrupt: reversedScan,
+      },
+      {
+        name: `puts NaN after every value`,
+        law: `mixed-kind order`,
+        history: {
+          constructed: `NaN beside a string, a symbol or a plain object`,
+        },
+        corrupt: reversedScan,
+      },
+      {
+        name: `orders a bigint and a number by value`,
+        law: `mixed-kind order`,
+        history: { constructed: `a bigint above a number` },
+        corrupt: reversedScan,
+      },
+      {
+        name: `reads a numeric string as its number`,
+        law: `mixed-kind order`,
+        history: { constructed: `a numeric string below a number` },
+        corrupt: reversedScan,
+      },
+      {
+        name: `ties a string and a number`,
+        law: `mixed-kind order`,
+        history: { constructed: `a numeric string below a number` },
+        corrupt: scanResult(0),
+      },
+      {
+        name: `ignores the descending direction`,
+        law: `mixed-kind order`,
+        history: {
+          constructed: `a boolean beside a symbol in descending order`,
+        },
+        corrupt: reversedScan,
+      },
+    ],
+  })
+
+  oracleProperty({
+    id: `comparison.scope-agreement`,
+    law: {
+      statement: `For every pair of non-null values that a scan comparator orders, makeComparator(options, 'index') returns the same sign as makeComparator(options) for the pair and for the reversed pair.`,
+      authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the unindexed sort must agree with the indexed one.`,
+      limits: `The value shapes of the mixed-kind law, with pairs of one kind added. Outside the law: two Temporal values of different types, two PlainMonthDay values and two Durations with calendar units, where a scan comparator throws, and two binary values, which a scan orders by identity and an index by bytes.`,
+    },
+    owns: [`src/utils/comparison.ts#makeComparator`],
+    histories: {
+      arbitrary: arbitraryKindHistory(agreeingKindPairs),
+      runs: campaignRuns,
+      fixedSeeds: [fixedSeed],
+      states: [
+        kindStates.scopesOnNumberClass,
+        kindStates.scopesOnOneKind,
+        kindStates.scopesDescending,
+      ],
+      measured: [
+        kindStates.dateAmongNumbers,
+        kindStates.nonFiniteAmongNumbers,
+        kindStates.dateAndObject,
+        kindStates.temporalAndObject,
+        kindStates.stringAndObject,
+        kindStates.nonFiniteAndLaterClass,
+        kindStates.numericKindsAgainstValues,
+        kindStates.numericStringAgainstNumber,
+        kindStates.descending,
+      ],
+      constructed: [
+        {
+          name: `a Date and a number in both scopes`,
+          enters: [kindStates.scopesOnNumberClass],
+          build: (base): KindHistory =>
+            kindsHistory(base, `Date`, `number`, low(base), high(base)),
+        },
+        {
+          name: `two values of one kind in both scopes`,
+          enters: [kindStates.scopesOnOneKind],
+          build: (base): KindHistory => {
+            const kind = pick(base, [
+              `string`,
+              `Date`,
+              `bigint`,
+              `Array`,
+              `Temporal.PlainDate`,
+              `Object`,
+            ] as const)
+            return { ...base, kinds: `${kind} and ${kind}` }
+          },
+        },
+        {
+          name: `a string and a plain object in descending order`,
+          enters: [kindStates.scopesDescending],
+          build: (base): KindHistory => ({
+            ...kindsHistory(base, `string`, `Object`, base.left, base.right),
+            direction: `desc`,
+          }),
+        },
+      ],
+    },
+    model: (history) => owedKindOrder(history, `index`),
+    reached: reachedKindStates,
+    driver: driveKinds,
+    check: checkScopeAgreement,
+    calibrations: [
+      {
+        name: `an index puts a Date after a greater number`,
+        law: `scope agreement`,
+        history: { constructed: `a Date and a number in both scopes` },
+        corrupt: reversedIndex,
+      },
+      {
+        name: `a scan throws where an index orders`,
+        law: `scope agreement`,
+        history: { constructed: `a Date and a number in both scopes` },
+        corrupt: scanResult(`threw TypeError`),
+      },
+      {
+        name: `an index ignores the descending direction`,
+        law: `scope agreement`,
+        history: {
+          constructed: `a string and a plain object in descending order`,
+        },
+        corrupt: reversedIndex,
+      },
+      {
+        name: `an index ties two unequal values of one kind`,
+        law: `scope agreement`,
+        history: { constructed: `two values of one kind in both scopes` },
+        corrupt: wrongKinds((seen) => ({
+          ...seen,
+          values: { forward: -1, reverse: 1 },
+          index: { ...seen.index, forward: 0, reverse: 0 },
+        })),
+      },
+    ],
+  })
+
+  oracleProperty({
+    id: `comparison.index-only-order`,
+    law: {
+      statement: `For every pair of non-null values that a scan comparator throws on or orders by identity, makeComparator(options, 'index') returns a sign that depends on content alone: two Temporal values of different types order by their classes, with a Duration that has calendar units after the other Durations; two binary values order by their bytes; two PlainMonthDay values, or two Durations with calendar units, tie exactly when their fields are equal and otherwise order one way; the reversed pair has the opposite sign and fresh copies have the same sign.`,
+      authority: `An index stores every indexed value, so its comparator is total and cannot depend on identity (the index comparator contract of this owner). The classes are the decision's list (Kyle Mathews, GitHub KyleAMathews, 2026-12-09). Byte order for binary values follows SQLite's BLOB order (memcmp, sqlite.org/datatype3.html, "Sort Order"); equal bytes tie as binary-ID equality requires (#779).`,
+      limits: `One-byte binary values, PlainMonthDay values in January, Durations of months only. Which of two unequal PlainMonthDay values or calendar Durations comes first is not claimed.`,
+    },
+    owns: [`src/utils/comparison.ts#makeComparator`],
+    histories: {
+      arbitrary: arbitraryKindHistory(indexOnlyKindPairs),
+      runs: campaignRuns,
+      fixedSeeds: [fixedSeed],
+      states: [
+        kindStates.twoBinaries,
+        kindStates.equalContent,
+        kindStates.unorderedTemporal,
+        kindStates.calendarAndDuration,
+        kindStates.indexTemporalTypes,
+      ],
+      measured: [kindStates.twoTemporalTypes],
+      constructed: [
+        {
+          name: `two binary values of different bytes`,
+          enters: [kindStates.twoBinaries],
+          build: (base): KindHistory =>
+            kindsHistory(base, `Binary`, `Binary`, low(base), high(base)),
+        },
+        {
+          name: `two copies of one content`,
+          enters: [kindStates.equalContent],
+          build: (base): KindHistory => {
+            const kind = pick(base, unorderedInScan)
+            return {
+              ...base,
+              kinds: `${kind} and ${kind}`,
+              right: base.left,
+            }
+          },
+        },
+        {
+          name: `two unequal PlainMonthDay values or calendar Durations`,
+          enters: [kindStates.unorderedTemporal],
+          build: (base): KindHistory => {
+            const kind = pick(base, [
+              `Temporal.PlainMonthDay`,
+              `calendar Temporal.Duration`,
+            ] as const)
+            return kindsHistory(base, kind, kind, low(base), high(base))
+          },
+        },
+        {
+          name: `a calendar Duration beside a Duration`,
+          enters: [kindStates.calendarAndDuration],
+          build: (base): KindHistory =>
+            kindsHistory(
+              base,
+              `calendar Temporal.Duration`,
+              `Temporal.Duration`,
+              base.left,
+              base.right,
+            ),
+        },
+        {
+          name: `a PlainDate beside another Temporal type in an index`,
+          enters: [kindStates.indexTemporalTypes],
+          build: (base): KindHistory =>
+            kindsHistory(
+              base,
+              `Temporal.PlainDate`,
+              pick(base, [
+                `Temporal.Instant`,
+                `Temporal.PlainMonthDay`,
+                `Temporal.Duration`,
+                `Temporal.ZonedDateTime`,
+              ]),
+              base.left,
+              base.right,
+            ),
+        },
+      ],
+    },
+    model: (history) => owedKindOrder(history, `index`),
+    reached: reachedKindStates,
+    driver: driveKinds,
+    check: checkIndexOnlyOrder,
+    calibrations: [
+      {
+        name: `orders binary values against their bytes`,
+        law: `index-only order`,
+        history: { constructed: `two binary values of different bytes` },
+        corrupt: reversedIndex,
+      },
+      {
+        name: `orders fresh copies of binary values the other way`,
+        law: `index-only order`,
+        history: { constructed: `two binary values of different bytes` },
+        corrupt: wrongKinds((seen) => ({
+          ...seen,
+          index: { ...seen.index, copies: seen.index.reverse },
+        })),
+      },
+      {
+        name: `orders two copies of one content`,
+        law: `index-only order`,
+        history: { constructed: `two copies of one content` },
+        corrupt: wrongKinds((seen) => ({
+          ...seen,
+          index: { forward: -1, reverse: 1, copies: -1 },
+        })),
+      },
+      {
+        name: `ties two unequal PlainMonthDay values or calendar Durations`,
+        law: `index-only order`,
+        history: {
+          constructed: `two unequal PlainMonthDay values or calendar Durations`,
+        },
+        corrupt: indexResult(0),
+      },
+      {
+        name: `throws on a PlainMonthDay pair in an index`,
+        law: `index-only order`,
+        history: {
+          constructed: `two unequal PlainMonthDay values or calendar Durations`,
+        },
+        corrupt: indexResult(`threw TypeError`),
+      },
+      {
+        name: `puts a calendar Duration before a Duration`,
+        law: `index-only order`,
+        history: { constructed: `a calendar Duration beside a Duration` },
+        corrupt: reversedIndex,
+      },
+      {
+        name: `throws on two Temporal types in an index`,
+        law: `index-only order`,
+        history: {
+          constructed: `a PlainDate beside another Temporal type in an index`,
+        },
+        corrupt: indexResult(`threw TypeError`),
+      },
+      {
+        name: `orders two Temporal types against their names`,
+        law: `index-only order`,
+        history: {
+          constructed: `a PlainDate beside another Temporal type in an index`,
+        },
+        corrupt: reversedIndex,
       },
     ],
   })
