@@ -130,34 +130,33 @@ export function makeComparator(
   const compare = opts.direction === `asc` ? ascComparator : descComparator
   if (scope !== `index`) return (a, b) => compare(a, b, opts)
 
-  const direction = opts.direction === `asc` ? 1 : -1
   return (a, b) => {
     // An index needs one stable domain for each native comparison law. In
     // particular, Date order cannot be mixed with reference-object order.
     if (a != null && b != null) {
+      // Descending order reverses every rule below. The placement of a
+      // nullish value does not depend on the direction.
+      if (compare === descComparator) [a, b] = [b, a]
       if (a instanceof Date) a = a.getTime()
       if (b instanceof Date) b = b.getTime()
       const aType = typeof a
       const bType = typeof b
-      if (aType !== bType) return (aType < bType ? -1 : 1) * direction
+      if (aType !== bType) return aType < bType ? -1 : 1
       if (aType === `object`) {
         const aKind = indexObjectKind(a)
         const bKind = indexObjectKind(b)
-        if (aKind !== bKind) return (aKind < bKind ? -1 : 1) * direction
+        if (aKind !== bKind) return aKind < bKind ? -1 : 1
         // Binary content and unordered Temporal values use their exact keys
         // for stable storage order.
         if (
           aKind === `Binary` ||
           aKind === `Temporal.Duration.calendar` ||
           aKind === `Temporal.PlainMonthDay`
-        ) {
-          const left = normalizeValue(a)
-          const right = normalizeValue(b)
-          return (left < right ? -1 : left > right ? 1 : 0) * direction
-        }
+        )
+          return compareValues(normalizeValue(a), normalizeValue(b))
       }
     }
-    return compare(a, b, opts)
+    return ascComparator(a, b, opts)
   }
 }
 
