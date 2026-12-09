@@ -28,11 +28,11 @@ const numericTypePair = /^(?:number|bigint|boolean){2}$/
  *
  * Two non-null values of different kinds order by kind: the `typeof` name,
  * then the object kind of `indexObjectKind`. A Date orders as its timestamp
- * among numbers. A scan (`index` unset) and an index share this rule, so a
- * sort does not depend on whether an index serves it. They differ where a
- * scan has no content order (two binary values, two Temporal types), and
- * for bigint, boolean and number: a scan orders these three by value, as
- * SQLite and a paging provider do, and an index by type name.
+ * among numbers, and bigint, boolean and number order by value, as SQLite
+ * and a paging provider do. A scan (`index` unset) and an index share this
+ * rule, so a sort does not depend on whether an index serves it. They differ
+ * only where a scan has no content order: two binary values, two Temporal
+ * types.
  */
 export const ascComparator = (
   a: any,
@@ -72,11 +72,10 @@ export const ascComparator = (
     )
   }
 
-  // Values of different types order by the type name. In a scan, bigint,
-  // boolean and number are one numeric class, ordered by value below.
+  // Values of different types order by the type name. Bigint, boolean and
+  // number are one numeric class, ordered by value below.
   const typeOrder = aType < bType ? -1 : aType > bType ? 1 : 0
-  if (typeOrder && (index || !numericTypePair.test(aType + bType)))
-    return typeOrder
+  if (typeOrder && !numericTypePair.test(aType + bType)) return typeOrder
 
   if (aType === `object`) {
     // if a and b are both arrays, compare them element by element
