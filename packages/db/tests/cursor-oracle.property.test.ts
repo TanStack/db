@@ -1,7 +1,8 @@
 import { fc } from '@fast-check/vitest'
-import { describe, expect } from 'vitest'
+import { describe, expect, vi } from 'vitest'
 import { currentStateAsChanges } from '../src/collection/change-events.js'
 import { createCollection } from '../src/collection/index.js'
+import { BTreeIndex } from '../src/indexes/btree-index.js'
 import { Func, PropRef, Value } from '../src/query/ir.js'
 import { createTransaction } from '../src/transactions.js'
 import { buildCursor } from '../src/utils/cursor.js'
@@ -51,7 +52,9 @@ import type {
  * snapshot law to a WHERE filter, optimistic state, and larger Collections,
  * and adds the comparison bound of a bounded scan. Its prose is beside it.
  * `cursor.filtered-bounded-scan-host` runs the same law over a plain host,
- * where the gap check can judge the scan's work.
+ * where the gap check can judge the scan's work. `cursor.indexed-snapshot`
+ * reads the same plans through an index and with `optimizedOnly`, and
+ * `cursor.refused-limit-message` reads the refused limit in each build.
  */
 
 const fixedSeed = 20260930
@@ -1668,6 +1671,861 @@ oracleProperty({
                   boundedComparisons: comparisonBound(64, 1) + 1,
                 },
               }
+            : entry,
+        ),
+    },
+  ],
+})
+
+// ---------------------------------------------------------------------------
+// Indexed snapshots and `optimizedOnly` (issue #2491, slice 3 gap closure).
+// This block shares the plan, the visible-row model and the stored rows of
+// `cursor.filtered-bounded-scan` above. Its grammar, driver and check are its
+// own, so the unindexed properties keep their laws, states and budgets.
+// ---------------------------------------------------------------------------
+
+/**
+ * # Does an index change the rows that a snapshot returns?
+ *
+ * ```ts
+ * collection.currentStateAsChanges({ where, orderBy: [rank], limit: k })
+ * // → through an index on `rank`: the first k rows that pass `where`, in
+ * //   `rank` order; rows of one rank in any order
+ * collection.currentStateAsChanges({ where, orderBy: [rank, extra], limit: k })
+ * // → ordered by both terms, in the scan's stable order: an index on `rank`
+ * //   alone does not answer it
+ * collection.currentStateAsChanges({ orderBy: [rank], optimizedOnly: true })
+ * // → the same rows when an index answers the order
+ * // → undefined when none does
+ * collection.currentStateAsChanges({ where, optimizedOnly: true })
+ * // → undefined when no index holds a `where` field
+ * ```
+ *
+ * A snapshot ordered by one field can read an index on that field instead of
+ * scanning. Why may it not read that index for `orderBy: [rank, extra]`? The
+ * index holds no `extra`, so it returns three rows of one rank in key order,
+ * and `extra` values 0, 1, 0 come back unordered.
+ *
+ * Three parts decide the result:
+ *
+ * - **The route.** An index answers an order of exactly one term that is a
+ *   field. It exists before the read (`manual`), or the read creates it
+ *   (`autoIndex: 'eager'`). A manual index is ascending, so a descending
+ *   order walks it in reverse. Any other order scans, and then the laws of
+ *   `cursor.filtered-bounded-scan` hold, here with a second order term.
+ * - **The filter.** The index holds every visible row. A row that `where`
+ *   rejects must not take a place in the first `k`, and an optimistic row
+ *   takes its place by its visible value.
+ * - **`optimizedOnly`.** The caller forbids the scan. The snapshot is
+ *   `undefined` unless an index answers it, and the caller then decides how
+ *   to scan (`CollectionSubscription.requestSnapshot`, `onUnoptimized`).
+ *
+ * For every history, the indexed snapshot holds distinct rows that pass
+ * `where`, and its sequence of order values is the sequence of the model's
+ * ordered prefix. The order of rows with equal order values is free: the
+ * scan keeps the Collection's iteration order, a forward index walk returns
+ * ascending keys, and a reverse walk returns descending keys for non-null
+ * values. The mixed index order owner calls that order unspecified, and the
+ * reverse index owner states the reader's own. A wrong route shows as a row
+ * that `where` rejects, a missing row, or order values out of sequence.
+ *
+ * The model is the filter and the stable sort of the plan's visible rows. It
+ * names the route from the plan alone: the index mode, the number of order
+ * terms, and whether the first term is the field. The driver reads the
+ * `optimizedOnly` ordered snapshot first, so under eager indexing that read
+ * must create its index. It then reads the bounded and the unbounded
+ * snapshot, and the `optimizedOnly` snapshot with `where` and no order.
+ *
+ * Limits: a BTreeIndex on the `rank` field only, created after preload and
+ * before the optimistic changes; no index on a `where` field; a second order
+ * term on the numeric `extra` field only; the rest of the grammar of
+ * `cursor.filtered-bounded-scan`. The order of rows that tie under an index
+ * is not judged. An order read that throws is not in the grammar. The
+ * `optimizedOnly` snapshot without `where` and without an order is not read.
+ */
+type IndexMode = `none` | `eager` | `manual`
+type IndexedScanCase = ScanCase & {
+  index: IndexMode
+  // The direction of a second order term on `extra`, or no second term.
+  then: `none` | `asc` | `desc`
+}
+
+const indexedStates = {
+  rejectedLeader: `where rejects the row that leads the index`,
+  tieCut: `the limit cuts a group of equal ranks in the index`,
+  leadingIndexOnly: `an index holds only the first of two order terms`,
+  eager: `eager indexing must create the index in the first read`,
+  reversed: `a descending order reads the ascending index`,
+  optimisticLeader: `an optimistic row leads the index`,
+  hiddenLeader: `an optimistic delete hides the leader of the index`,
+  noWhereIndex: `no index holds a where field`,
+  noOrderIndex: `no index answers the order`,
+} as const
+
+const compareIndexed = (
+  left: ScanRow,
+  right: ScanRow,
+  { term, then }: ReadonlyHistory<IndexedScanCase>,
+) =>
+  compareRank(left, right, term) ||
+  (then === `none`
+    ? 0
+    : compareValue(left.extra, right.extra, { direction: then, nulls: `first` }))
+
+// The order values of a row: rows with equal text tie on every order term.
+const orderValues = (
+  entry: ScanRow,
+  { then }: ReadonlyHistory<IndexedScanCase>,
+) => `${entry.rank ?? `nullish`}${then === `none` ? `` : `, ${entry.extra}`}`
+
+/**
+ * The model's answer for one iteration order. `route` is `index` when an
+ * index answers the order: one order term, a field, and an index mode.
+ */
+function expectedIndexedScan(
+  history: ReadonlyHistory<IndexedScanCase>,
+  iteration: ReadonlyArray<number>,
+) {
+  const visible = visibleRows(history)
+  const { term, filter, limit, index, then, computed } = history
+  const inOrder = iteration.flatMap((key) => visible.get(key) ?? [])
+  const passing = inOrder.filter((entry) => passesFilter(entry, filter))
+  const sorted = (rows: ReadonlyArray<ScanRow>) =>
+    rows.slice().sort((left, right) => compareIndexed(left, right, history))
+  const ordered = sorted(passing)
+  const fieldOrder = index !== `none` && !computed
+  const route = fieldOrder && then === `none` ? `index` : `scan`
+  const rejected = sorted(
+    inOrder.filter((entry) => !passesFilter(entry, filter)),
+  )[0]
+  const syncedLeader = sorted(
+    history.rows.filter((entry) => passesFilter(entry, filter)),
+  )[0]
+  const optimistic = new Set(
+    history.changes.flatMap((change) =>
+      change.kind === `insert`
+        ? [change.row.key]
+        : change.kind === `update`
+          ? [change.target]
+          : [],
+    ),
+  )
+  // Rows of one rank whose `extra` values rise and fall in key order: no
+  // walk of an index on `rank`, in either key direction, orders them.
+  const unorderedByKey = passing.some(({ rank }) => {
+    const extras = passing
+      .filter((entry) => (entry.rank ?? null) === (rank ?? null))
+      .sort((left, right) => left.key - right.key)
+      .map(({ extra }) => extra)
+    const steps = extras.slice(1).map((extra, at) => extra - extras[at]!)
+    return steps.some((step) => step > 0) && steps.some((step) => step < 0)
+  })
+  const reached: Array<string> = []
+  if (route === `index`) {
+    if (
+      rejected &&
+      (!ordered[0] || compareIndexed(rejected, ordered[0], history) < 0)
+    )
+      reached.push(indexedStates.rejectedLeader)
+    if (
+      ordered[limit] &&
+      compareIndexed(ordered[limit - 1]!, ordered[limit], history) === 0
+    )
+      reached.push(indexedStates.tieCut)
+    if (index === `eager` && ordered.length > 0)
+      reached.push(indexedStates.eager)
+    if (
+      index === `manual` &&
+      term.direction === `desc` &&
+      new Set(passing.map(({ rank }) => rank ?? null)).size > 1
+    )
+      reached.push(indexedStates.reversed)
+    if (ordered[0] && optimistic.has(ordered[0].key))
+      reached.push(indexedStates.optimisticLeader)
+    if (
+      syncedLeader &&
+      history.changes.some(
+        (change) =>
+          change.kind === `delete` && change.target === syncedLeader.key,
+      )
+    )
+      reached.push(indexedStates.hiddenLeader)
+  } else {
+    reached.push(indexedStates.noOrderIndex)
+    if (fieldOrder && unorderedByKey)
+      reached.push(indexedStates.leadingIndexOnly)
+  }
+  if (filter !== `none`) reached.push(indexedStates.noWhereIndex)
+  return {
+    route,
+    visibleKeys: [...visible.keys()].sort((left, right) => left - right),
+    passing: new Map(passing.map((entry) => [entry.key, entry])),
+    all: ordered,
+    prefix: ordered.slice(0, limit),
+    reached,
+  }
+}
+
+const noSnapshot = `no snapshot`
+type Snapshot = Array<number> | string
+type IndexedObservation = {
+  iteration: Array<number>
+  optimizedFirst: Snapshot
+  bounded: Snapshot
+  unbounded: Snapshot
+  // Not read without `where`.
+  optimizedWhere: Snapshot | null
+}
+
+// One collation for the index and for every read: an index answers an order
+// only under the same collation function.
+const indexCollation = (left: string, right: string) =>
+  left < right ? -1 : left > right ? 1 : 0
+
+/**
+ * The production path is the public Collection of `driveScan`, with the
+ * history's index mode. A manual index exists before the optimistic changes,
+ * so they reach it as changes. The cut is each snapshot's return. A snapshot
+ * that throws, or returns no array, is an observation for the check.
+ */
+async function driveIndexedScan(
+  history: ReadonlyHistory<IndexedScanCase>,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  const rankOptions = {
+    ...history.term,
+    stringSort: `custom` as const,
+    compare: indexCollation,
+  }
+  const collection = createCollection<StoredScanRow, number>({
+    getKey: (value) => value.key,
+    autoIndex: history.index === `eager` ? `eager` : `off`,
+    defaultIndexType: BTreeIndex,
+    sync: {
+      sync: ({ begin, write, commit, markReady }) => {
+        begin()
+        for (const entry of history.rows)
+          write({ type: `insert`, value: storedScanRow(entry) })
+        commit()
+        markReady()
+      },
+    },
+  })
+  const transaction = createTransaction({
+    autoCommit: false,
+    mutationFn: async () => {},
+  })
+  await withHistoryCleanup(
+    async () => {
+      await collection.preload()
+      if (history.index === `manual`)
+        collection.createIndex((entry) => entry.rank, {
+          options: { compareOptions: { ...rankOptions, direction: `asc` } },
+        })
+      transaction.mutate(() => {
+        for (const change of history.changes) {
+          if (change.kind === `insert`)
+            collection.insert(storedScanRow(change.row))
+          else if (change.kind === `delete`) collection.delete(change.target)
+          else
+            collection.update(change.target, (draft) => {
+              const rank = rankText(change.rank)
+              if (rank === undefined) delete draft.rank
+              else draft.rank = rank
+            })
+        }
+      })
+      const tag = new Func(`eq`, [new PropRef([`tag`]), new Value(`x`)])
+      const where =
+        history.filter === `none`
+          ? undefined
+          : history.filter === `tag`
+            ? tag
+            : new Func(`and`, [
+                tag,
+                new Func(`eq`, [new PropRef([`extra`]), new Value(1)]),
+              ])
+      const orderBy = [
+        {
+          expression: history.computed
+            ? new Func(`coalesce`, [new PropRef([`rank`])])
+            : new PropRef([`rank`]),
+          compareOptions: rankOptions,
+        },
+        ...(history.then === `none`
+          ? []
+          : [
+              {
+                expression: new PropRef([`extra`]),
+                compareOptions: {
+                  direction: history.then,
+                  nulls: `first` as const,
+                },
+              },
+            ]),
+      ]
+      const snapshot = (options: CurrentStateAsChangesOptions): Snapshot => {
+        try {
+          return (
+            collection
+              .currentStateAsChanges({ where, ...options })
+              ?.map(({ key }) => key) ?? noSnapshot
+          )
+        } catch (error) {
+          return `threw ${String(error)}`
+        }
+      }
+      const iteration = Array.from(collection.keys())
+      observe(`snapshots returned`, {
+        iteration,
+        optimizedFirst: snapshot({
+          orderBy,
+          limit: history.limit,
+          optimizedOnly: true,
+        }),
+        bounded: snapshot({ orderBy, limit: history.limit }),
+        unbounded: snapshot({ orderBy }),
+        optimizedWhere: where ? snapshot({ optimizedOnly: true }) : null,
+      } satisfies IndexedObservation)
+      for (const state of expectedIndexedScan(history, iteration).reached)
+        observe(`reach`, state)
+    },
+    () => [() => transaction.rollback(), () => collection.cleanup()],
+  )
+}
+
+function checkIndexedScan(
+  history: ReadonlyHistory<IndexedScanCase>,
+  trace: ReadonlyArray<Observation>,
+): Verdict {
+  const entry = trace.find(
+    ({ checkpoint }) => checkpoint === `snapshots returned`,
+  )
+  if (!entry)
+    return violation(`snapshots returned`, `no snapshot returned`, `order`)
+  const actual = entry.value as IndexedObservation
+  const expected = expectedIndexedScan(history, actual.iteration)
+  // The scan owes the exact stable order. The index owes distinct passing
+  // rows with the same sequence of order values.
+  const judge = (
+    law: string,
+    snapshot: Snapshot,
+    rows: ReadonlyArray<ScanRow>,
+  ) => {
+    if (expected.route === `scan` || typeof snapshot === `string`)
+      return differs(
+        entry.checkpoint,
+        law,
+        snapshot,
+        rows.map(({ key }) => key),
+      )
+    return differs(
+      entry.checkpoint,
+      law,
+      snapshot.map((key, at) => {
+        const found = expected.passing.get(key)
+        return !found
+          ? `${key} does not pass where`
+          : snapshot.indexOf(key) !== at
+            ? `${key} repeats`
+            : orderValues(found, history)
+      }),
+      rows.map((found) => orderValues(found, history)),
+      `the snapshot's order values differ from the ordered prefix`,
+    )
+  }
+  const routeLaw = expected.route === `index` ? `index order` : `order`
+  const result =
+    differs(
+      entry.checkpoint,
+      `order`,
+      actual.iteration.slice().sort((left, right) => left - right),
+      expected.visibleKeys,
+      `the Collection iterates other keys than the visible rows`,
+    ) ??
+    (expected.route === `index`
+      ? judge(`optimized only`, actual.optimizedFirst, expected.prefix)
+      : differs(
+          entry.checkpoint,
+          `optimized only`,
+          actual.optimizedFirst,
+          noSnapshot,
+          `no index answers this order, so optimizedOnly owes no snapshot`,
+        )) ??
+    judge(routeLaw, actual.bounded, expected.prefix) ??
+    judge(routeLaw, actual.unbounded, expected.all) ??
+    differs(
+      entry.checkpoint,
+      `optimized only`,
+      actual.optimizedWhere,
+      history.filter === `none` ? null : noSnapshot,
+      `no index holds a where field, so optimizedOnly owes no snapshot`,
+    ) ??
+    pass
+  if (result.kind === `violation`) return result
+  const reached = new Set(
+    trace
+      .filter(({ checkpoint }) => checkpoint === `reach`)
+      .map(({ value }) => value),
+  )
+  const missing = (scanRequirements.get(history) ?? []).filter(
+    (state) => !reached.has(state),
+  )
+  return missing.length === 0
+    ? pass
+    : violation(
+        `constructed states`,
+        `constructed history did not enter ${missing.join(`, `)}`,
+        `constructed reach`,
+      )
+}
+
+// The scan grammar, an index mode, and a second order term. The inverse
+// lets a constructed history go back through the arbitrary.
+const indexedScanCase: fc.Arbitrary<IndexedScanCase> = fc
+  .tuple(
+    scanCase,
+    // Weighted so that a quarter of the generated histories take the index.
+    fc.oneof(
+      { weight: 1, arbitrary: fc.constant(`none` as const) },
+      { weight: 2, arbitrary: fc.constant(`eager` as const) },
+      { weight: 2, arbitrary: fc.constant(`manual` as const) },
+    ),
+    fc.oneof(
+      { weight: 3, arbitrary: fc.constant(`none` as const) },
+      { weight: 1, arbitrary: fc.constant(`asc` as const) },
+      { weight: 1, arbitrary: fc.constant(`desc` as const) },
+    ),
+  )
+  .map(
+    ([base, index, then]): IndexedScanCase => ({ ...base, index, then }),
+    (value) => {
+      const { index, then, ...base } = value as IndexedScanCase
+      return [base, index, then]
+    },
+  )
+
+function resolveIndexedScan(
+  history: ReadonlyHistory<IndexedScanCase>,
+): IndexedScanCase {
+  const plan = {
+    ...resolveScan(history),
+    index: history.index,
+    then: history.then,
+  }
+  const required = scanRequirements.get(history)
+  if (required) scanRequirements.set(plan, required)
+  return plan
+}
+
+// The generated index mode, or a manual index where the generated one is none.
+const someIndex = ({ index }: IndexedScanCase) =>
+  index === `none` ? `manual` : index
+
+// As `requireScanReach`: each generated construction carries its own entry
+// claim to the check.
+function requireIndexedReach(
+  constructions: ReadonlyArray<ConstructedHistory<IndexedScanCase>>,
+): ReadonlyArray<ConstructedHistory<IndexedScanCase>> {
+  return constructions.map((construction) => ({
+    ...construction,
+    build: (history: IndexedScanCase) => {
+      const built = { ...construction.build(history) }
+      scanRequirements.set(built, [...construction.enters])
+      return built
+    },
+  }))
+}
+
+// Each construction enters the states it names, from any generated base.
+const indexedConstructions: ReadonlyArray<
+  ConstructedHistory<IndexedScanCase>
+> = [
+  {
+    name: `the index leads with a row without the tag`,
+    enters: [indexedStates.rejectedLeader, indexedStates.noWhereIndex],
+    build: (history): IndexedScanCase => {
+      const { first, last } = edgeRanks(history.term)
+      return {
+        ...history,
+        index: someIndex(history),
+        then: `none`,
+        computed: false,
+        filter: `tag`,
+        changes: [],
+        rows: [
+          { key: 0, rank: first, tag: undefined, extra: 1 },
+          passingRow(1, last),
+          { key: 2, rank: first, tag: `y`, extra: 1 },
+        ],
+      }
+    },
+  },
+  {
+    name: `limit one cuts two rows of the leading rank in the index`,
+    enters: [indexedStates.tieCut],
+    build: (history): IndexedScanCase => {
+      const { first, last } = edgeRanks(history.term)
+      return {
+        ...history,
+        index: someIndex(history),
+        then: `none`,
+        computed: false,
+        limit: 1,
+        changes: [],
+        rows: [first, last, first].map((rank, key) => passingRow(key, rank)),
+      }
+    },
+  },
+  {
+    name: `three rows of one rank order by extra against their keys`,
+    enters: [indexedStates.leadingIndexOnly, indexedStates.noOrderIndex],
+    build: (history): IndexedScanCase => {
+      const { first, last } = edgeRanks(history.term)
+      return {
+        ...history,
+        index: someIndex(history),
+        then: history.then === `none` ? `desc` : history.then,
+        computed: false,
+        filter: history.filter === `tag and extra` ? `tag` : history.filter,
+        changes: [],
+        rows: [
+          { ...passingRow(0, first), extra: 0 },
+          passingRow(1, first),
+          { ...passingRow(2, first), extra: 0 },
+          passingRow(3, last),
+        ],
+      }
+    },
+  },
+  {
+    name: `the first read of an eager Collection orders by the field`,
+    enters: [indexedStates.eager],
+    build: (history): IndexedScanCase => ({
+      ...history,
+      index: `eager`,
+      then: `none`,
+      computed: false,
+      changes: [],
+      rows: [5, 3, null, 3, 9].map((rank, key) => passingRow(key, rank)),
+    }),
+  },
+  {
+    name: `a descending order over an ascending manual index`,
+    enters: [indexedStates.reversed],
+    build: (history): IndexedScanCase => ({
+      ...history,
+      index: `manual`,
+      term: { ...history.term, direction: `desc` },
+      then: `none`,
+      computed: false,
+      changes: [],
+      rows: [5, 3, undefined, 3, 9, null].map((rank, key) =>
+        passingRow(key, rank),
+      ),
+    }),
+  },
+  {
+    name: `an optimistic insert and update lead the index`,
+    enters: [indexedStates.optimisticLeader],
+    build: (history): IndexedScanCase => {
+      const { first, last } = edgeRanks(history.term)
+      return {
+        ...history,
+        index: someIndex(history),
+        then: `none`,
+        computed: false,
+        changes: [
+          { kind: `insert`, row: passingRow(100, first) },
+          { kind: `update`, target: 1, rank: first },
+        ],
+        rows: [0, 1, 2].map((key) => passingRow(key, last)),
+      }
+    },
+  },
+  {
+    name: `an optimistic delete removes the leader of the index`,
+    enters: [indexedStates.hiddenLeader],
+    build: (history): IndexedScanCase => {
+      const { first, last } = edgeRanks(history.term)
+      return {
+        ...history,
+        index: someIndex(history),
+        then: `none`,
+        computed: false,
+        changes: [{ kind: `delete`, target: 1 }],
+        rows: [passingRow(0, last), passingRow(1, first), passingRow(2, last)],
+      }
+    },
+  },
+  {
+    name: `a computed order over a Collection with an index`,
+    enters: [indexedStates.noOrderIndex],
+    build: (history): IndexedScanCase => ({
+      ...history,
+      index: someIndex(history),
+      computed: true,
+      changes: [],
+      rows: [5, 3, 9].map((rank, key) => passingRow(key, rank)),
+    }),
+  },
+]
+
+const corruptIndexed =
+  (change: (actual: IndexedObservation) => Partial<IndexedObservation>) =>
+  (trace: ReadonlyArray<Observation>) =>
+    trace.map((entry) =>
+      entry.checkpoint === `snapshots returned`
+        ? {
+            ...entry,
+            value: {
+              ...(entry.value as IndexedObservation),
+              ...change(entry.value as IndexedObservation),
+            },
+          }
+        : entry,
+    )
+
+oracleProperty({
+  id: `cursor.indexed-snapshot`,
+  law: {
+    statement: `A snapshot that an index on its one order field answers returns distinct visible rows that pass WHERE with the order values of the ordered prefix; any other order returns the scan's stable ordered prefix; and an optimizedOnly snapshot is that same answer when an index answers it and undefined when none does.`,
+    authority: `The orderBy and limit contract of docs/guides/live-queries.md, as the mixed index order owner states it (an index is a route and cannot choose another public prefix, with tie order unspecified); the reverse index owner's reader order; the laws of cursor.filtered-bounded-scan for the scan; and for optimizedOnly, CollectionSubscription.requestSnapshot ("It can only fail if there is no index to fulfill the request and the optimizedOnly option is set to true"), its onUnoptimized option, and the WHERE publication owner's optimizedOnly snapshot.`,
+    limits: `A BTreeIndex on the rank field, manual and ascending or created by eager indexing, no index on a WHERE field, a second order term on the numeric extra field only, and the grammar of cursor.filtered-bounded-scan otherwise. The order of rows that tie under an index is not judged, an order read that throws is not generated, and the optimizedOnly snapshot without WHERE and order is not read.`,
+  },
+  // What this oracle owns: the snapshot function with its ordered-key
+  // selection, on the index route and on the scan beside an index.
+  owns: [`src/collection/change-events.ts#currentStateAsChanges`],
+  histories: {
+    arbitrary: indexedScanCase,
+    runs: 100,
+    fixedSeeds: [24910003],
+    states: Object.values(indexedStates),
+    constructed: requireIndexedReach(indexedConstructions),
+  },
+  resolve: resolveIndexedScan,
+  model: (plan) => plan,
+  driver: driveIndexedScan,
+  check: (plan, trace) => checkIndexedScan(plan, trace),
+  calibrations: [
+    {
+      name: `omits the observation of an indexed state`,
+      law: `constructed reach`,
+      history: { constructed: `the index leads with a row without the tag` },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    },
+    {
+      name: `returns the indexed leader that WHERE rejects`,
+      law: `index order`,
+      history: { constructed: `the index leads with a row without the tag` },
+      corrupt: corruptIndexed(() => ({ unbounded: [0, 1] })),
+    },
+    {
+      name: `returns one row of a rank twice`,
+      law: `index order`,
+      history: {
+        constructed: `limit one cuts two rows of the leading rank in the index`,
+      },
+      corrupt: corruptIndexed(() => ({ unbounded: [0, 0, 1] })),
+    },
+    {
+      name: `returns the rows of one rank in key order under two order terms`,
+      law: `order`,
+      history: {
+        constructed: `three rows of one rank order by extra against their keys`,
+      },
+      corrupt: corruptIndexed(() => ({ unbounded: [0, 1, 2, 3] })),
+    },
+    {
+      name: `finds no index in the first read of an eager Collection`,
+      law: `optimized only`,
+      history: {
+        constructed: `the first read of an eager Collection orders by the field`,
+      },
+      corrupt: corruptIndexed(() => ({ optimizedFirst: noSnapshot })),
+    },
+    {
+      name: `scans a computed order that optimizedOnly forbids`,
+      law: `optimized only`,
+      history: {
+        constructed: `a computed order over a Collection with an index`,
+      },
+      corrupt: corruptIndexed(({ bounded }) => ({ optimizedFirst: bounded })),
+    },
+    {
+      name: `scans a WHERE that optimizedOnly forbids`,
+      law: `optimized only`,
+      history: { constructed: `the index leads with a row without the tag` },
+      corrupt: corruptIndexed(() => ({ optimizedWhere: [1] })),
+    },
+  ],
+})
+
+/**
+ * # What does a refused limit say in each build?
+ *
+ * ```ts
+ * collection.currentStateAsChanges({ limit: 2 })
+ * // → throws Error "limit cannot be used without orderBy" in a development build
+ * // → throws Error "TanStack DB error 94: <docs URL>#error-94" in a production build
+ * // → throws one of those two Errors in a runtime without `process`
+ * ```
+ *
+ * A limit names a prefix, and only an order defines one, so every limit
+ * without an order is refused, zero included. The refusal is error site 94.
+ * Its development text is frozen in `fixtures/error-site-messages.json`, and
+ * its production form is the code line of the error message contract
+ * (`production-error-messages-oracle.test.ts`). The switch reads
+ * `process.env.NODE_ENV`. An unbundled browser has no `process`: the build
+ * probe in `src/error-message.ts` exists so that the switch still yields a
+ * library message there, and not the failure of the read itself. Which of
+ * the two messages such a runtime shows is not stated, so the model allows
+ * both.
+ *
+ * The histories are every build with limits 0 and 2, with and without
+ * `where`. The driver sets the build for the one synchronous snapshot call:
+ * `NODE_ENV` for the two builds, and an undefined `process` global for the
+ * runtime without one. A browser has no such binding at all; either way the
+ * read throws. The check compares the text of what the snapshot threw.
+ *
+ * Limits: the message of the refusal only; one row; the production path is
+ * the public Collection. That a production bundle drops the development text
+ * belongs to the bundle check of the error message owner.
+ */
+type RefusalBuild = `development` | `production` | `no process`
+type RefusalCase = { build: RefusalBuild; limit: number; filtered: boolean }
+
+const refusalText = {
+  development: `Error: limit cannot be used without orderBy`,
+  production: `Error: TanStack DB error 94: https://tanstack.com/db/latest/docs/errors#error-94`,
+}
+const refusalStates = {
+  production: `a production build refuses a limit`,
+  noProcess: `a runtime without process refuses a limit`,
+}
+const refusalLabel = ({ build, limit, filtered }: RefusalCase) =>
+  `${build}, limit ${limit}${filtered ? `, where` : ``}`
+
+async function driveRefusal(
+  history: ReadonlyHistory<RefusalCase>,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  const collection = createCollection<StoredScanRow, number>({
+    getKey: (value) => value.key,
+    autoIndex: `off`,
+    sync: {
+      sync: ({ begin, write, commit, markReady }) => {
+        begin()
+        write({ type: `insert`, value: storedScanRow(passingRow(0, 1)) })
+        commit()
+        markReady()
+      },
+    },
+  })
+  await withHistoryCleanup(
+    async () => {
+      await collection.preload()
+      const options = {
+        limit: history.limit,
+        where: history.filtered
+          ? new Func(`eq`, [new PropRef([`tag`]), new Value(`x`)])
+          : undefined,
+      }
+      if (history.build === `no process`) vi.stubGlobal(`process`, undefined)
+      else vi.stubEnv(`NODE_ENV`, history.build)
+      let refusal: string
+      try {
+        refusal = `returned ${collection.currentStateAsChanges(options)?.length} rows`
+      } catch (error) {
+        refusal = String(error)
+      } finally {
+        vi.unstubAllGlobals()
+        vi.unstubAllEnvs()
+      }
+      observe(`limit refused`, refusal)
+      if (history.build === `production`)
+        observe(`reach`, refusalStates.production)
+      if (history.build === `no process`)
+        observe(`reach`, refusalStates.noProcess)
+    },
+    () => [() => collection.cleanup()],
+  )
+}
+
+const refusalCases: Array<RefusalCase> = (
+  [`development`, `production`, `no process`] as const
+).flatMap((build) =>
+  [0, 2].flatMap((limit) =>
+    [false, true].map((filtered) => ({ build, limit, filtered })),
+  ),
+)
+
+oracleProperty({
+  id: `cursor.refused-limit-message`,
+  law: {
+    statement: `A limit without an order is refused with the frozen development text in a development build, with the code line of error 94 in a production build, and with one of those two messages in a runtime without process.`,
+    authority: `Collection.currentStateAsChanges and its refusal; the error message contract (maintainer decisions of 2026-10-07, production-error-messages-oracle.test.ts) with site 94 of fixtures/error-site-messages.json and docs/errors.md#error-94; and for a runtime without process, the build probe of src/error-message.ts ("The pure probe supports unbundled browsers") with the unbundled-browser check of collection-config-bundle.test.ts.`,
+    limits: `The refusal's message for limits 0 and 2, with and without WHERE, over one row; process is an undefined global, where a browser has no binding. Bundle erasure of the development text is the error message owner's.`,
+  },
+  // What this oracle owns: the refusal at the head of the snapshot function.
+  owns: [`src/collection/change-events.ts#currentStateAsChanges`],
+  histories: {
+    enumerated: refusalCases,
+    states: Object.values(refusalStates),
+  },
+  label: refusalLabel,
+  model: ({ build }) =>
+    build === `no process`
+      ? Object.values(refusalText)
+      : [refusalText[build]],
+  driver: driveRefusal,
+  check: (_history, trace, allowed) => {
+    const refusal = trace.find(
+      ({ checkpoint }) => checkpoint === `limit refused`,
+    )?.value
+    return allowed.includes(refusal as string)
+      ? pass
+      : violation(
+          `limit refused`,
+          `the snapshot ${String(refusal)}; expected ${allowed.join(` or `)}`,
+          `refused limit message`,
+        )
+  },
+  calibrations: [
+    {
+      name: `shows the development text in a production build`,
+      law: `refused limit message`,
+      history: { enumerated: `production, limit 2` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `limit refused`
+            ? { ...entry, value: refusalText.development }
+            : entry,
+        ),
+    },
+    {
+      name: `fails on the missing process instead of refusing`,
+      law: `refused limit message`,
+      history: { enumerated: `no process, limit 2` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `limit refused`
+            ? {
+                ...entry,
+                value: `TypeError: Cannot read properties of undefined (reading 'env')`,
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `accepts a limit of zero without an order`,
+      law: `refused limit message`,
+      history: { enumerated: `development, limit 0` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `limit refused`
+            ? { ...entry, value: `returned 0 rows` }
             : entry,
         ),
     },

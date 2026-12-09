@@ -872,6 +872,8 @@ const staticOracleProperties = [
   `cursor.partial-local-order`,
   `cursor.filtered-bounded-scan`,
   `cursor.filtered-bounded-scan-host`,
+  `cursor.indexed-snapshot`,
+  `cursor.refused-limit-message`,
   `cursor.repeat-construction`,
   `index-update.reference-model`,
   `index-update.nullish-membership`,
