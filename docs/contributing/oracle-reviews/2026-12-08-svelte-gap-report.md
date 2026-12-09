@@ -72,13 +72,13 @@ inferred merely to reject it.
 
 Original:
 
-```ts
+```text
 Array.isArray(data)
 ```
 
 Replacement:
 
-```ts
+```text
 true
 ```
 
@@ -94,13 +94,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 data === undefined ? [] : [data]
 ```
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -116,13 +116,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 typeof value === `function`
 ```
 
 Replacement:
 
-```ts
+```text
 false
 ```
 
@@ -138,13 +138,13 @@ Baseline outcome: `crashed`.
 
 Original:
 
-```ts
+```text
 isCollection(unwrappedParam)
 ```
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -160,13 +160,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 ?.
 ```
 
 Replacement:
 
-```ts
+```text
 .
 ```
 
@@ -182,13 +182,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 inputIsCollection
 ```
 
 Replacement:
 
-```ts
+```text
 false
 ```
 
@@ -204,13 +204,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 ?.
 ```
 
 Replacement:
 
-```ts
+```text
 .
 ```
 
@@ -226,13 +226,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 syncMode === `on-demand`
 ```
 
 Replacement:
 
-```ts
+```text
 true
 ```
 
@@ -248,13 +248,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 syncMode === `on-demand`
 ```
 
 Replacement:
 
-```ts
+```text
 false
 ```
 
@@ -270,13 +270,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 ===
 ```
 
 Replacement:
 
-```ts
+```text
 !==
 ```
 
@@ -292,7 +292,7 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 console.warn(
           `[useLiveQuery] Warning: Passing a collection with syncMode "on-demand" directly to useLiveQuery ` +
             `will not load any data. In on-demand mode, data is only loaded when queries with predicates request it.\n\n` +
@@ -304,7 +304,7 @@ console.warn(
 
 Replacement:
 
-```ts
+```text
 ;
 ```
 
@@ -320,13 +320,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 unwrappedParam.status === `idle`
 ```
 
 Replacement:
 
-```ts
+```text
 true
 ```
 
@@ -342,13 +342,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 unwrappedParam.status === `idle`
 ```
 
 Replacement:
 
-```ts
+```text
 false
 ```
 
@@ -364,13 +364,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 ===
 ```
 
 Replacement:
 
-```ts
+```text
 !==
 ```
 
@@ -386,13 +386,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 unwrappedParam.startSyncImmediate()
 ```
 
 Replacement:
 
-```ts
+```text
 ;
 ```
 
@@ -408,7 +408,7 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 (previous = {
         collection: unwrappedParam,
         client: dbClient,
@@ -423,7 +423,7 @@ Original:
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -439,13 +439,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 client: dbClient
 ```
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -461,7 +461,7 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 queryHash: getStableValueHash(
           [`collection`, unwrappedParam.id],
           `queryKey`,
@@ -470,7 +470,7 @@ queryHash: getStableValueHash(
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -486,7 +486,7 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 getStableValueHash(
           [`collection`, unwrappedParam.id],
           `queryKey`,
@@ -495,7 +495,7 @@ getStableValueHash(
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -511,13 +511,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 onPreload: () => {}
 ```
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -533,13 +533,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 move: undefined
 ```
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -555,13 +555,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 deps.map((dep) => toValue(dep))
 ```
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -577,13 +577,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 toValue(dep)
 ```
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -599,13 +599,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 ?.
 ```
 
 Replacement:
 
-```ts
+```text
 .
 ```
 
@@ -621,13 +621,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 previous
 ```
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -643,7 +643,7 @@ Baseline outcome: `crashed`.
 
 Original:
 
-```ts
+```text
 identifyLiveQuery(
               preparedValue,
               {
@@ -657,7 +657,7 @@ identifyLiveQuery(
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -673,13 +673,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 client: dbClient
 ```
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -695,13 +695,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 bindingName: `useLiveQuery`
 ```
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -717,13 +717,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 !
 ```
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -739,13 +739,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 ?.
 ```
 
 Replacement:
 
-```ts
+```text
 .
 ```
 
@@ -761,7 +761,7 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 getStableValueHash(
                 [
                   `deps`,
@@ -774,7 +774,7 @@ getStableValueHash(
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -790,13 +790,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 ??
 ```
 
 Replacement:
 
-```ts
+```text
 &&
 ```
 
@@ -812,13 +812,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 getLiveQueryHash(preparedValue)
 ```
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -834,13 +834,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 !(error instanceof UnhashableQueryIRError)
 ```
 
 Replacement:
 
-```ts
+```text
 true
 ```
 
@@ -856,13 +856,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 !(error instanceof UnhashableQueryIRError)
 ```
 
 Replacement:
 
-```ts
+```text
 false
 ```
 
@@ -878,13 +878,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 !
 ```
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -900,13 +900,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 queryKey?.length
 ```
 
 Replacement:
 
-```ts
+```text
 true
 ```
 
@@ -922,13 +922,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 queryKey?.length
 ```
 
 Replacement:
 
-```ts
+```text
 false
 ```
 
@@ -944,13 +944,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 ?.
 ```
 
 Replacement:
 
-```ts
+```text
 .
 ```
 
@@ -966,13 +966,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 isCollection(preparedValue)
 ```
 
 Replacement:
 
-```ts
+```text
 false
 ```
 
@@ -988,13 +988,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 isCollection(preparedValue)
 ```
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -1010,13 +1010,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 gcTime: DEFAULT_GC_TIME_MS
 ```
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -1032,13 +1032,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 pool: dbClient ? false : undefined
 ```
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -1054,7 +1054,7 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 onWindowChange: (move) => {
             commitWindow = move
           }
@@ -1062,7 +1062,7 @@ onWindowChange: (move) => {
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -1078,13 +1078,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 &&
 ```
 
 Replacement:
 
-```ts
+```text
 ||
 ```
 
@@ -1100,13 +1100,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 !
 ```
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -1122,13 +1122,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 isCollection(preparedValue)
 ```
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -1144,13 +1144,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 releaseDeferredOnReclaim(collection, deferredCollections)
 ```
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -1166,13 +1166,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 isCollection(preparedValue)
 ```
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -1188,13 +1188,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 cancelReclaimRelease?.()
 ```
 
 Replacement:
 
-```ts
+```text
 ;
 ```
 
@@ -1210,13 +1210,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 resumeDeferredLiveQueryCollections(deferredCollections)
 ```
 
 Replacement:
 
-```ts
+```text
 ;
 ```
 
@@ -1232,13 +1232,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 rejectLiveQueryInput(deferredCollections, error)
 ```
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -1254,13 +1254,13 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 ??
 ```
 
 Replacement:
 
-```ts
+```text
 &&
 ```
 
@@ -1276,13 +1276,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 changes && changes.length > 0
 ```
 
 Replacement:
 
-```ts
+```text
 false
 ```
 
@@ -1298,13 +1298,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 >
 ```
 
 Replacement:
 
-```ts
+```text
 >=
 ```
 
@@ -1320,13 +1320,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 nextResolved !== currentResolved
 ```
 
 Replacement:
 
-```ts
+```text
 true
 ```
 
@@ -1342,13 +1342,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 nextResolved !== currentResolved
 ```
 
 Replacement:
 
-```ts
+```text
 false
 ```
 
@@ -1364,13 +1364,13 @@ Baseline outcome: `crashed`.
 
 Original:
 
-```ts
+```text
 !==
 ```
 
 Replacement:
 
-```ts
+```text
 ===
 ```
 
@@ -1386,13 +1386,13 @@ Baseline outcome: `crashed`.
 
 Original:
 
-```ts
+```text
 currentObserver.dispose()
 ```
 
 Replacement:
 
-```ts
+```text
 ;
 ```
 
@@ -1408,7 +1408,7 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 createLiveQueryObserver(
         nextResolved.collection,
         nextResolved,
@@ -1417,7 +1417,7 @@ createLiveQueryObserver(
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -1433,13 +1433,13 @@ Baseline outcome: `crashed`.
 
 Original:
 
-```ts
+```text
 syncFromObserver(currentObserver)
 ```
 
 Replacement:
 
-```ts
+```text
 ;
 ```
 
@@ -1455,13 +1455,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 currentResolved.onPreload()
 ```
 
 Replacement:
 
-```ts
+```text
 ;
 ```
 
@@ -1477,13 +1477,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 syncFromObserver(observer)
 ```
 
 Replacement:
 
-```ts
+```text
 ;
 ```
 
@@ -1499,13 +1499,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 observer.dispose()
 ```
 
 Replacement:
 
-```ts
+```text
 ;
 ```
 
@@ -1521,7 +1521,7 @@ Baseline outcome: `unreached`.
 
 Original:
 
-```ts
+```text
 () => {
       observer.dispose()
     }
@@ -1529,7 +1529,7 @@ Original:
 
 Replacement:
 
-```ts
+```text
 undefined
 ```
 
@@ -1545,13 +1545,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 observer.dispose()
 ```
 
 Replacement:
 
-```ts
+```text
 ;
 ```
 
@@ -1567,13 +1567,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 enumerable: true
 ```
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -1589,13 +1589,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 true
 ```
 
 Replacement:
 
-```ts
+```text
 false
 ```
 
@@ -1611,13 +1611,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 configurable: true
 ```
 
 Replacement:
 
-```ts
+```text
 
 ```
 
@@ -1633,13 +1633,13 @@ Baseline outcome: `survived`.
 
 Original:
 
-```ts
+```text
 true
 ```
 
 Replacement:
 
-```ts
+```text
 false
 ```
 
