@@ -8,9 +8,9 @@ import type { CompareOptions } from '../query/builder/types'
  * Whether a value has no IEEE-754 natural order: `NaN`, or an invalid Date
  * (whose timestamp is `NaN`). The query engine follows PostgreSQL float
  * semantics for these values — they are all equal to one another and greater
- * than every other (non-null) value — so the comparator and the WHERE
- * evaluator treat them explicitly instead of letting `NaN` compare unequal to
- * everything (which has no consistent order and cannot be indexed or sorted).
+ * than every other number — so the comparator and the WHERE evaluator treat
+ * them explicitly instead of letting `NaN` compare unequal to everything
+ * (which has no consistent order and cannot be indexed or sorted).
  */
 export function isUnorderable(value: any): boolean {
   return (
@@ -19,14 +19,29 @@ export function isUnorderable(value: any): boolean {
   )
 }
 
+const numericTypePair = /^(?:number|bigint|boolean){2}$/
+
 /**
  * Universal comparison function for all data types
  * Handles null/undefined, strings, arrays, dates, objects, and primitives
  * Always sorts null/undefined values first
+ *
+ * Two non-null values of different kinds order by kind: the `typeof` name,
+ * then the object kind of `indexObjectKind`. A Date orders as its timestamp
+ * among numbers. A scan (`index` unset) and an index share this rule, so a
+ * sort does not depend on whether an index serves it. They differ where a
+ * scan has no content order (two binary values, two Temporal types), and
+ * for bigint, boolean and number: a scan orders these three by value, as
+ * SQLite and a paging provider do, and an index by type name.
  */
-export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
-  // Two numbers need no other rule. NaN equals itself and follows every other
-  // number, as the general rule below orders it.
+export const ascComparator = (
+  a: any,
+  b: any,
+  opts: CompareOptions,
+  index?: boolean,
+): number => {
+  // Two numbers need no other rule. Following PostgreSQL float semantics, NaN
+  // equals itself and follows every other number, which keeps the order total.
   if (typeof a === `number` && typeof b === `number`)
     return a < b ? -1 : a > b ? 1 : +(a !== a) - +(b !== b)
 
@@ -35,16 +50,10 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
   if (a == null || b == null)
     return a == b ? 0 : (a == null) === (opts.nulls === `first`) ? -1 : 1
 
-  // Handle NaN / invalid Dates. Following PostgreSQL float semantics, they are
-  // all equal and sort greater than every other non-null value. This keeps the
-  // order total (NaN would otherwise compare equal to everything), so such
-  // values can be sorted and stored in tree-based indexes.
-  const aUnordered = isUnorderable(a)
-  const bUnordered = isUnorderable(b)
-  if (aUnordered || bUnordered) return +aUnordered - +bUnordered
-
+  const aType = typeof a
+  const bType = typeof b
   // If both values are strings, apply the configured string collation.
-  if (typeof a === `string` && typeof b === `string`) {
+  if (aType === `string` && bType === `string`) {
     if (opts.stringSort === `custom`) {
       return opts.compare(a, b)
     }
@@ -52,44 +61,64 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
       return a.localeCompare(b, opts.locale, opts.localeOptions)
     }
     // For lexical sort we rely on direct comparison for primitive values
+  } else if (a instanceof Date || b instanceof Date) {
+    // A Date orders as its timestamp: beside another Date, a number, or a
+    // value of another kind. An invalid Date takes the place of NaN.
+    return ascComparator(
+      a instanceof Date ? a.getTime() : a,
+      b instanceof Date ? b.getTime() : b,
+      opts,
+      index,
+    )
   }
 
-  // if a and b are both arrays, compare them element by element
-  if (Array.isArray(a) && Array.isArray(b)) {
-    for (let i = 0; i < Math.min(a.length, b.length); i++) {
-      const result = ascComparator(a[i], b[i], opts)
-      if (result !== 0) {
-        return result
+  // Values of different types order by the type name. In a scan, bigint,
+  // boolean and number are one numeric class, ordered by value below.
+  if (aType !== bType && (index || !numericTypePair.test(aType + bType)))
+    return aType < bType ? -1 : 1
+
+  if (aType === `object`) {
+    // if a and b are both arrays, compare them element by element
+    if (Array.isArray(a) && Array.isArray(b)) {
+      for (let i = 0; i < Math.min(a.length, b.length); i++) {
+        const result = ascComparator(a[i], b[i], opts)
+        if (result !== 0) {
+          return result
+        }
       }
+      // All elements are equal up to the minimum length
+      return a.length - b.length
     }
-    // All elements are equal up to the minimum length
-    return a.length - b.length
+
+    // Two Temporal values have a scan order only through
+    // compareTemporalValues, which throws on two types. An index must store
+    // every value, so it orders them by kind as it orders other objects.
+    const temporal = isTemporal(a) && isTemporal(b)
+    if (index || !temporal) {
+      const aKind = indexObjectKind(a)
+      const bKind = indexObjectKind(b)
+      if (aKind !== bKind) return aKind < bKind ? -1 : 1
+      // Binary content and unordered Temporal values use their exact keys
+      // for stable storage order.
+      if (
+        index &&
+        (aKind === `Binary` ||
+          aKind === `Temporal.Duration.calendar` ||
+          aKind === `Temporal.PlainMonthDay`)
+      )
+        return compareValues(normalizeValue(a), normalizeValue(b))
+    }
+    if (temporal) return compareTemporalValues(a, b)
   }
 
-  // If both are dates, compare them
-  if (a instanceof Date && b instanceof Date) {
-    return a.getTime() - b.getTime()
-  }
-
-  // If both are Temporal objects, use compareTemporalValues for correct semantic ordering
-  if (isTemporal(a) && isTemporal(b)) {
-    return compareTemporalValues(a, b)
-  }
-
-  // Primitives precede objects, which precede symbols. Same-kind references
-  // order by the runtime identity sequence, where a reference equals itself.
-  const aReferenceKind =
-    typeof a === `symbol` ? 2 : typeof a === `object` ? 1 : 0
-  const bReferenceKind =
-    typeof b === `symbol` ? 2 : typeof b === `object` ? 1 : 0
-  if (aReferenceKind !== bReferenceKind) return aReferenceKind - bReferenceKind
-  if (aReferenceKind)
+  // References of one kind order by the runtime identity sequence, where a
+  // reference equals itself.
+  if (aType === `object` || aType === `symbol`)
     return getRuntimeReferenceIdentity(a)[2] - getRuntimeReferenceIdentity(b)[2]
 
-  // For primitive values, use direct comparison
-  if (a < b) return -1
-  if (a > b) return 1
-  return 0
+  // For primitive values, use direct comparison. NaN follows a bigint or a
+  // boolean as it follows a number.
+  return a < b ? -1 : a > b ? 1 : +(a !== a) - +(b !== b)
 }
 
 /**
@@ -100,10 +129,11 @@ export const descComparator = (
   a: unknown,
   b: unknown,
   opts: CompareOptions,
+  index?: boolean,
 ): number => {
   return a == null || b == null
     ? ascComparator(a, b, opts)
-    : ascComparator(b, a, opts)
+    : ascComparator(b, a, opts, index)
 }
 
 export function indexObjectKind(value: any): string {
@@ -125,36 +155,7 @@ export function makeComparator(
   scope: `values` | `index` = `values`,
 ): (a: any, b: any) => number {
   const compare = opts.direction === `asc` ? ascComparator : descComparator
-  if (scope !== `index`) return (a, b) => compare(a, b, opts)
-
-  return (a, b) => {
-    // An index needs one stable domain for each native comparison law. In
-    // particular, Date order cannot be mixed with reference-object order.
-    if (a != null && b != null) {
-      // Descending order reverses every rule below. The placement of a
-      // nullish value does not depend on the direction.
-      if (compare === descComparator) [a, b] = [b, a]
-      if (a instanceof Date) a = a.getTime()
-      if (b instanceof Date) b = b.getTime()
-      const aType = typeof a
-      const bType = typeof b
-      if (aType !== bType) return aType < bType ? -1 : 1
-      if (aType === `object`) {
-        const aKind = indexObjectKind(a)
-        const bKind = indexObjectKind(b)
-        if (aKind !== bKind) return aKind < bKind ? -1 : 1
-        // Binary content and unordered Temporal values use their exact keys
-        // for stable storage order.
-        if (
-          aKind === `Binary` ||
-          aKind === `Temporal.Duration.calendar` ||
-          aKind === `Temporal.PlainMonthDay`
-        )
-          return compareValues(normalizeValue(a), normalizeValue(b))
-      }
-    }
-    return ascComparator(a, b, opts)
-  }
+  return (a, b) => compare(a, b, opts, scope === `index`)
 }
 
 /**
