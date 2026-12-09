@@ -19,6 +19,17 @@ const ownerGroups: ReadonlyArray<
   readonly [string, string, string] | readonly [string, string, string, string]
 > = [
   [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `provider-window-reentrancy`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `offset-admission-replay-pending-negative offset-admission-replay-pending-valid offset-admission-builder-negative offset-admission-builder-valid offset-admission-unstarted-negative offset-admission-unstarted-valid offset-admission-ready-negative offset-admission-ready-valid offset-admission-initial-pending-negative offset-admission-initial-pending-valid offset-admission-move-pending-negative offset-admission-move-pending-valid numeric-findOne numeric-builder numeric-ready numeric-unstarted numeric-scan numeric-authored-builder numeric-authored-findOne numeric-indexed numeric-controller numeric-raw-IR`,
+    `db/tests/query/limit-admission-oracle.ts`,
+  ],
+  [
     `browser-db-sqlite-persistence/tests/host-quiescence-oracle.test.ts`,
     `browser`,
     `host-quiescence`,
@@ -1521,7 +1532,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/ordered-source-loader-state-oracle.test.ts`,
     `ordered-loader`,
-    `request-authority unproven-report replay-continuation replay-settlement replay-retirement retirement-invalidation retirement-receiver`,
+    `request-authority resumed-repair-failure unproven-report replay-continuation replay-settlement replay-retirement retirement-invalidation retirement-receiver`,
   ],
   [
     `db-sqlite-persistence-core/tests/sqlite-core-adapter-cli-runtime.test.ts`,
@@ -1917,7 +1928,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/operators/topk-support-window-oracle.test.ts`,
     `ivm`,
-    `topk-support-window topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy`,
+    `topk-hook-pending-support topk-comparator-row-admission topk-support-window topk-default-support topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy topk-small-flush-result-support topk-small-flush-native-return`,
   ],
   [
     `db-sqlite-persistence-core/tests/sqlite-boolean-arity-oracle.test.ts`,
@@ -2568,7 +2579,24 @@ const replayTestNames = new Map([
   [`ivm.hash-reference-leaves`, `ivm\\.hash-reference-leaves > random seed`],
   [`ivm.hash-value`, `ivm\\.hash-value > random seed`],
   [`ivm.incrementalization-law`, `ivm\\.incrementalization-law > random seed`],
+  [
+    `ivm.topk-comparator-row-admission`,
+    `ivm\\.topk-comparator-row-admission > random seed`,
+  ],
+  [
+    `ivm.topk-hook-pending-support`,
+    `ivm\\.topk-hook-pending-support > random seed`,
+  ],
+  [
+    `ivm.topk-small-flush-result-support`,
+    `ivm\\.topk-small-flush-result-support > random seed`,
+  ],
+  [
+    `ivm.topk-small-flush-native-return`,
+    `ivm\\.topk-small-flush-native-return > random seed`,
+  ],
   [`ivm.topk-support-window`, `ivm\\.topk-support-window > random seed`],
+  [`ivm.topk-default-support`, `ivm\\.topk-default-support > random seed`],
   [`ivm.topk-numeric-window`, `ivm\\.topk-numeric-window > random seed`],
   [
     `ivm.topk-negative-window-array`,
@@ -2923,7 +2951,12 @@ function directReplayTestName(property: string): string | undefined {
     ].includes(property)
   )
     return `${property.replaceAll(`.`, `\\.`)}.*random seed`
-  if (property.startsWith(`pagination.limit-admission-`))
+  if (property.startsWith(`pagination.numeric-`))
+    return `${property.replaceAll(`.`, `\\.`)} > random seed`
+  if (
+    property.startsWith(`pagination.limit-admission-`) ||
+    property.startsWith(`pagination.offset-admission-`)
+  )
     return `${property.replaceAll(`.`, `\\.`)} > random seed`
   if (property.startsWith(`framework.`)) {
     switch (property.split(`.`).at(-1)) {

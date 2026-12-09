@@ -356,7 +356,7 @@ function moveExistingWindow(
     query.singleResult ||
     !query.orderBy?.length ||
     oldQuery.limit === undefined ||
-    limit === undefined ||
+    limit == null ||
     !Number.isSafeInteger(limit) ||
     limit < 0 ||
     !Number.isSafeInteger(offset) ||

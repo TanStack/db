@@ -914,16 +914,18 @@ describe(`named oracle replay manifest`, () => {
         const [family] = entry.property.split(`.`)
         expect(source).toContain(`\`${family}.\${id}\``)
       } else if (
-        entry.property.startsWith(`pagination.limit-admission-`) &&
+        /^pagination\.(limit|offset)-admission-/.test(entry.property) &&
         // The fixed admission histories name their property literally.
         entry.property !== `pagination.limit-admission-fixed`
       ) {
+        const field = entry.property.split(`.`)[1]!.split(`-`)[0]!
         const suffix = entry.property.slice(
-          `pagination.limit-admission-`.length,
+          `pagination.${field}-admission-`.length,
         )
         const separator = suffix.lastIndexOf(`-`)
         const path = suffix.slice(0, separator)
         const admission = suffix.slice(separator + 1)
+        expect([`limit`, `offset`]).toContain(field)
         expect([
           `builder`,
           `unstarted`,
@@ -934,9 +936,20 @@ describe(`named oracle replay manifest`, () => {
         ]).toContain(path)
         expect([`negative`, `valid`]).toContain(admission)
         expect(source).toContain(`\`${path}\``)
+        expect(source).toContain(
+          'for (const field of [`limit`, `offset`] as const)',
+        )
         expect(source).toContain(`for (const negative of [false, true])`)
         expect(source).toContain(
-          'pagination.limit-admission-${path}-${negative ? `negative` : `valid`}',
+          'pagination.${field}-admission-${path}-${negative ? `negative` : `valid`}',
+        )
+      } else if (entry.property.startsWith(`pagination.numeric-`)) {
+        const receiver = entry.property
+          .slice(`pagination.numeric-`.length)
+          .replace(`-`, ` `)
+        expect(source).toContain(`\`${receiver}\``)
+        expect(source).toContain(
+          'pagination.numeric-${registeredReceiver.replace(` `, `-`)}',
         )
       } else if (entry.property.startsWith(`pagination.matrix.`)) {
         const [, , familyCell] = entry.property.split(`.`)

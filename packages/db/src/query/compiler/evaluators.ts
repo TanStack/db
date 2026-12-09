@@ -13,7 +13,7 @@ import {
   getBuiltInFuncCompiler,
   isCaseWhenConditionTrue,
 } from './func-evaluators.js'
-import type { BasicExpression, Func, PropRef } from '../ir.js'
+import type { BasicExpression, PropRef } from '../ir.js'
 import type { NamespacedRow } from '../../types.js'
 
 export { isCaseWhenConditionTrue }
@@ -52,27 +52,6 @@ export function compileExpression(
   expr: BasicExpression,
   isSingleRow: boolean = false,
 ): CompiledExpression | CompiledSingleRowExpression {
-  const compiledFn = compileExpressionInternal(expr, isSingleRow)
-  return compiledFn
-}
-
-/**
- * Compiles a single-row expression into an optimized evaluator function.
- */
-export function compileSingleRowExpression(
-  expr: BasicExpression,
-): CompiledSingleRowExpression {
-  const compiledFn = compileExpressionInternal(expr, true)
-  return compiledFn as CompiledSingleRowExpression
-}
-
-/**
- * Internal unified expression compiler that handles both namespaced and single-row evaluation
- */
-function compileExpressionInternal(
-  expr: BasicExpression,
-  isSingleRow: boolean,
-): (data: any) => any {
   switch (expr.type) {
     case `val`: {
       // For constant values, return a function that just returns the value
@@ -86,13 +65,29 @@ function compileExpressionInternal(
     }
 
     case `func`: {
-      // For functions, use the unified compiler
-      return compileFunction(expr, isSingleRow)
+      // Compile every argument before resolving the function, as for received IR.
+      const compiledArgs = expr.args.map((arg) =>
+        compileExpression(arg, isSingleRow),
+      )
+      const compiler = getBuiltInFuncCompiler(expr.name)
+      if (!compiler) {
+        throw new UnknownFunctionError(expr.name)
+      }
+      return compiler(compiledArgs, expr)
     }
 
     default:
       throw new UnknownExpressionTypeError((expr as any).type)
   }
+}
+
+/**
+ * Compiles a single-row expression into an optimized evaluator function.
+ */
+export function compileSingleRowExpression(
+  expr: BasicExpression,
+): CompiledSingleRowExpression {
+  return compileExpression(expr, true) as CompiledSingleRowExpression
 }
 
 /**
@@ -113,34 +108,25 @@ function compileRef(ref: PropRef): CompiledExpression {
   const projectedBindingKey = ref.bindingId
     ? JSON.stringify([ref.bindingId, propertyPath])
     : undefined
-  const projectedParentValue = projectedBindingKey
-    ? (row: NamespacedRow) =>
-        getParentContextProjectedValue(
-          getNamespacedRouteMetadata(row, namespace)?.parentContext,
-          projectedBindingKey,
-        )
-    : undefined
-
-  const readFromRoot = (root: any) => {
+  const readFromRow: CompiledExpression = (namespacedRow) => {
+    const root = namespacedRow[namespace]
     if (propertyPath.length === 0) return root
     if (propertyPath.length === 1) return root?.[propertyPath[0]!]
-    let value: any = root
-    for (const prop of propertyPath) {
-      if (value == null) return value
-      value = value[prop]
-    }
-    return value
+    return readPropertyPath(root, propertyPath)
   }
 
-  if (namespace === `$selected` || !projectedParentValue) {
-    return (namespacedRow) => readFromRoot((namespacedRow as any)[namespace])
+  if (namespace === `$selected` || !projectedBindingKey) {
+    return readFromRow
   }
 
   return (namespacedRow) => {
-    const projected = projectedParentValue(namespacedRow)
+    const projected = getParentContextProjectedValue(
+      getNamespacedRouteMetadata(namespacedRow, namespace)?.parentContext,
+      projectedBindingKey,
+    )
     return projected !== PARENT_PROJECTION_NOT_FOUND
       ? projected
-      : readFromRoot(namespacedRow[namespace])
+      : readFromRow(namespacedRow)
   }
 }
 
@@ -151,29 +137,17 @@ function compileSingleRowRef(ref: PropRef): CompiledSingleRowExpression {
   const propertyPath = getPropRefPropertyPath(ref)
 
   // This function works for all path lengths including empty path
-  return (item) => {
-    let value: any = item
-    for (const prop of propertyPath) {
-      if (value == null) {
-        return value
-      }
-      value = value[prop]
-    }
-    return value
-  }
+  return (item) => readPropertyPath(item, propertyPath)
 }
 
-/**
- * Compiles a function expression for both namespaced and single-row evaluation
- */
-function compileFunction(func: Func, isSingleRow: boolean): (data: any) => any {
-  // Pre-compile all arguments using the appropriate compiler
-  const compiledArgs = func.args.map((arg) =>
-    compileExpressionInternal(arg, isSingleRow),
-  )
-  const compiler = getBuiltInFuncCompiler(func.name)
-  if (!compiler) {
-    throw new UnknownFunctionError(func.name)
+/** Walk the retained path with the same nullish short circuit in both modes. */
+function readPropertyPath(
+  value: unknown,
+  propertyPath: ReadonlyArray<string>,
+): unknown {
+  for (const prop of propertyPath) {
+    if (value == null) return value
+    value = (value as Record<string, unknown>)[prop]
   }
-  return compiler(compiledArgs, func)
+  return value
 }

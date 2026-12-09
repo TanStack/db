@@ -8323,6 +8323,31 @@ growth belongs to the shared receiving owner above.
 [Numeric evidence](oracle-reviews/2026-10-30-topk-numeric-windows.md) records
 RED, GREEN, reach, replay and mutants.
 
+The support-window owner constructs initial loads and occupied mixed
+batches around the 16-insert cutoff. Its ordered drivers compare each group's
+selected ranks against an independent ordering, using row IDs as authored sort
+keys. The large batch inserts before, between, and after installed rows.
+Each graph drain checks the signed output relation, the reported window size,
+and the opaque fractional indices remembered while source support survives,
+including after a hidden row returns on the same graph. Source removal clears
+that remembered index. The grouped path uses two independent groups. A stripped
+development probe proves that occupied interleaved merges execute; history-only
+prediction must agree with the observed branch in each campaign. Generated
+histories also move the window from inside a comparator, with selection checked
+after graph drain. This preserves prior settled-window behavior without an
+intermediate-publication claim. The driver records a legal graph drain's
+completion so runtime failures are compared rather than reported only as
+uncaught crashes. Comparator-call counts, on the monotone initial batch and on
+tail-only batches over more than 500 installed rows, are diagnostic under the
+2026-12-07 observation-freedom decision (A2); they bound no comparison. At every
+batch checkpoint, both ordered drivers require one
+authored sort-key extraction per admitted or retracted row and zero for
+retained rows. A raw
+five-key receiving path also compares moved rows and the emitted delta count
+with independent rank-set differences for adjacent overlapping windows. This
+observes work before orderBy consolidation can cancel excess deltas; it does
+not bound comparator calls or elapsed time for arbitrary window moves.
+
 ### Projection and negative-window gaps from removal review (2026-11-02)
 
 The shared framework owner now includes
@@ -8354,55 +8379,69 @@ Generated guarded replay seed 2316,
 property `framework.angular.result-shape`, path `28` reproduces the defect;
 finite paths `1` and `25` preserve nonempty offset-0/offset-1 evidence.
 
-The existing top-K support-window owner adds a negative-offset grammar through
-direct array top-K, one-group top-K and public orderBy. Under the maintainer's
-2026-11-02 absolute-rank decision, nonnegative widths select the installed ranks
-in `[offset, offset + limit)`, including intervals crossing zero. Generated
-histories reach wholly negative/zero-width/crossing-zero windows, negative
-source edits, partial moves, nonnegative returns and offsets below negative
-cardinality. Signed rows, order, values, multiplicity and size remain observed.
-The direct and orderBy size getters also count with an always-true predicate,
-which must equal the selected row count. Negative widths, fractional bounds,
-multiple groups, varying prefix predicates and downstream acquisition remain
-outside this grammar; existing support/numeric budgets and their prior evidence
-remain unchanged.
+The top-K support-window and pagination admission owners use PostgreSQL
+numeric-to-bigint LIMIT/OFFSET conversion independently (maintainer decision,
+2026-12-01). Counts round to the nearest integer with halves away from zero;
+negative rounded counts, non-finite inputs and bigint overflow reject before
+state or demand changes. Small negative fractions rounding to zero are valid.
+Representable nonnegative JavaScript counts below `2 ** 63` remain valid.
+SQL null removes LIMIT or resets OFFSET to zero; omitted move fields inherit
+the newest requested window. Count conversion retains the separate query-shape
+constraint: ordinary OFFSET needs orderBy even when null converts to zero;
+unordered findOne accepts offset zero and its fixed compiled cap, including zero. This supersedes the 2026-11-02 signed-offset and
+explicit-Infinity input laws. `getWindow()` retains numeric Infinity as the
+reported unlimited representation, translated to null at internal authored
+receivers.
 
-The negative-width question has a maintainer decision (2026-11-02): public
-`.limit(negative)` and `utils.setWindow({ limit: negative })` must throw
-synchronously before changing the authored query or live window. The pagination
-owner's [limit admission companion](../../packages/db/tests/query/limit-admission-oracle.ts)
-checks that sign law, the documented RangeError class, and unchanged rows,
-bounds, status, request errors,
-publications, acquisitions, releases, aborts and prior operation outcome. Each
-generated history exercises limit-only and combined moves before startup,
-after readiness, during initial loading, during an unfinished move and during
-source replay; builder construction is a separate path. Rejected operations
-are followed by partial valid moves and source updates. Valid zero, -0,
-positive integer, Infinity and negative-offset neighbors use independent
-rank selection; every pending candidate has its own held fixture.
-The settlement recorder follows the admitted operation to fulfillment or
-rejection and compares its exact error at a named checkpoint. Each generated
-move-pending negative history also crosses successful and failed acquisitions;
-failure must retain the previous window and rows before a partial retry.
-Every pending campaign reaches successful settlement in 21 histories, and both
-negative move campaigns reach failed settlement in 21. A one-second diagnostic
-budget detects stalled controlled work without imposing a one-task product cut.
-Request-generation corruption fails the settlement comparison; corruption of
-the rollback window after a failed acquisition fails the partial-next-use check.
+The pagination owner's [admission companion](../../packages/db/tests/query/limit-admission-oracle.ts)
+retains its six admission and settlement paths and run budgets, and adds the
+same independent law for OFFSET. Both bounds cross builder, unstarted, ready,
+initial-pending, move-pending and replay-pending cuts. Rejection preserves rows,
+settled bounds, status, request errors, publications, acquisitions, releases,
+aborts and prior operation outcomes. Generated replay histories also overlap
+two partial moves in both field orders, replace replay, fail replay, restart a
+source sync run, and check each returned operation before a valid next use.
+Failed null resets additionally precede a successful source truncate replay
+and a partial next use without reloading the live query, so a stale requested
+limit cannot be hidden by rebuilding the live-query state.
+Public reads retain the settled window while later partial requests inherit
+the current requested window. Each required state reaches five constructed
+and twenty generated histories in both fixed and random campaigns.
 
-This is a public admission contract for ordinary ordered list queries, not a
-negative-width result law for raw IVM operators. The original counterexample
-remains: `TopKArray(5, -2)`, installed values 0/4/6/8/10, then insertion of 2,
-emits moveIn 10/moveOut 6 while reporting size 0. It remains outside the raw
-operator's supported nonnegative-width law. NaN, positive fractional widths,
-raw authored IR, framework error timing and provider delivery are outside the
-new admission evidence. Existing findOne, order and reentrancy error precedence
-remains separate. All 24 fixed/random admission campaigns reach every declared
-state in 21 histories each; unchanged production fails all six negative
-receivers, and eight mutant mutations fail the intended comparisons. See the
-[admission evidence](oracle-reviews/2026-11-02-negative-limit-admission.md).
+Numeric receiving histories share that owner and its independent decimal
+rational model. They cross the query builder, authored BaseQueryBuilder list
+and singleResult constructors, ready/unstarted live queries,
+unindexed/indexed on-demand sources, authored QueryIR, ordered findOne and the
+window controller. Generated histories cover independent half rounding,
+rounded zero, negative halves, non-finite values, large valid counts, overflow,
+null resets and omitted fields. Direct compiler checks include unordered and
+singleton LIMIT null, nested authored windows, unchanged authored objects and
+cache identity. Shared-child joined roots use one cache to distinguish a pushed
+predicate from its unfiltered authored origin. A finite provider prefix of `2 ** 62` grows past bigint range
+and uses the existing full-source capability; the independently valid authored
+window remains intact. Controller release restores an unlimited baseline. The
+controller receiving histories also vary omitted, fractional, non-finite,
+signed-zero, negative and safe-integer-boundary page-size options under the
+separate documented default-twenty rule. Initial and expanded public pages,
+page parameters, lookahead and physical windows are compared before baseline
+restoration. PostgreSQL count rounding does not apply to page-size options.
+Authored constructors report
+canonical windows before startup and after acquisition, normalize before the
+singleResult cap, preserve the caller's IR/source identity, and create no new
+provider demand on refusal. Limit-only overflow, infinite and negative-half
+constructions use a valid zero offset to keep each refusal independently visible.
 
-**Repaired operator defects:** negative-window rows, size, source edits and
+The earlier [admission evidence](oracle-reviews/2026-11-02-negative-limit-admission.md)
+and [signed-window record](oracle-reviews/2026-11-02-removal-oracle-gaps.md)
+remain historical evidence for their former domain. Current receiving evidence
+is recorded in [PostgreSQL window counts](oracle-reviews/2026-12-02-postgresql-window-counts.md).
+The current grammar uses twelve finite rows and controlled in-memory provider
+settlement. It does not claim a backend SQL parser, framework error timing or
+all possible query trees. Existing findOne, order and reentrancy priorities
+remain separate laws and are preserved.
+
+**Historical repaired operator defects (the signed-offset law is superseded):**
+negative-window rows, size, source edits and
 return moves now agree with absolute ranks on all three paths. Each path's
 fixed/random campaign reaches all eight declared states in 101 histories
 (one example and 100 generated). Restoring relative slicing, the old size rule
@@ -10734,3 +10773,318 @@ BasicIndex, BTreeIndex and comparator-group BTreeIndex. Missing-state
 calibrations reject omitted paths. These extend the existing owners; no new
 oracle is introduced. See the [review evidence](oracle-reviews/2026-11-30-core-index-oracle-review.md)
 for source-mutant results, finite limits and the pinned gap runner's unresolved baseline failure.
+
+### TopK main integration (2026-12-01)
+
+The support-window owner also drives omitted-options construction, custom
+subclass dispatch after input consolidation, and grouped hook isolation from
+its original generated typed-key histories. Each legal constructor, graph drain,
+and size read must produce its promised observation; runtime exceptions cannot
+silently truncate a comparison. The generated batch grammar now puts multiple
+new rows between the same two retained rows, and reveals appended tail rows
+before discarding the graph.
+
+The same generated histories also replace and restore the raw prototype hook
+before and after construction on both raw and grouped receivers. Raw custom
+hooks receive four public arguments; grouped execution retains the original
+implementation independently of those replacements. Each of the four required
+receiving states reaches five constructed histories in each campaign, with
+the existing 100-history budgets and seed 409033 preserved. The former dynamic
+prototype lookup fails 72 registered checks. Capturing the original hook passes
+all 3,913 IVM tests; the original defect and separate raw-bypass and grouped
+dynamic-dispatch controls fail the intended shared comparison. The
+[integration record](oracle-reviews/2026-12-01-topk-main-integration.md)
+retains the mutation-report scope and remaining evidence limits.
+
+### TopK construction and occupied-merge receiving (2026-12-01)
+
+The existing support-window owner also drives `orderByWithFractionalIndex`
+without options. Generated typed-key histories retain the same signed relation
+and construction-completion comparison. The grouped receiver calls its size
+getter with false and partial predicates; both retain the aggregate selected
+count across two groups. An additional occupied 17-row batch preserves a genuine
+merge when the cutoff comparison changes. The histories remain in place;
+comparison counts are diagnostic under the 2026-12-07 decision below.
+
+### TopK gap closure decisions (2026-12-01)
+
+The six remaining TopK/default-order mutation outcomes require closure.
+
+The shared TopK state now uses rank search to recognize a sorted tail batch,
+uniform midpoint allocation for new fractional indices, and monotone prefix
+and suffix traversal for moved windows. The existing support-window oracles
+judge selection and surviving indices without requiring particular opaque
+index strings. Moved-window delta counts are diagnostic under the 2026-12-07
+decision below. Integration evidence is recorded with the
+[review record](oracle-reviews/2026-12-01-topk-main-integration.md).
+
+### Default-order key conservation and retained indices (2026-12-01)
+
+The existing [support-window owner](../../packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts)
+also checks default-comparator receiving paths through ungrouped and one-group
+ordered factories. Signed full-window membership, unit output and continuously
+supported fractional indices are checked after each input turn, deletion before
+bulk, a mixed retraction/admission batch and final drain. Six generated
+extraction families include coercive scalar ties, cyclic mixed scalars, equal
+Dates, boxed values, non-finite numbers and nullish scalars. Every family has
+a required randomized construction and both campaigns keep 100 generated
+histories. Existing typed-key and probe-bound histories remain unchanged.
+
+Equal-time Date order follows the existing #957 row-key tie rule and established
+Date value comparison. A same-reference extractor also observes identity ties
+without coercion. Key conservation follows the #2116 decision; no global
+mixed-kind type precedence or arbitrary in-place mutation guarantee is added.
+Three authored reverts reject the old comparator, retained-row re-sort and
+comparator-only deletion. The [integration record](oracle-reviews/2026-12-01-topk-main-integration.md)
+keeps exact RED/GREEN, reach, replay, mutation and size checkpoints.
+
+### TopK comparator row-admission refusal (2026-12-02)
+
+Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-02: registered
+comparator-triggered window moves remain supported; calling the same operator's
+`processElement` from its comparator throws before changing row state. This
+is a row-admission boundary, not a general comparator purity requirement.
+
+Decision TOPK-GLOBAL-HOOK-1 by Kyle Mathews (GitHub KyleAMathews), 2026-12-06:
+global standard-library patches that inject reentrant callbacks into TopK's
+private storage are unsupported. Authored comparators, registered window moves,
+extractors, raw TopK prototype hooks, instance-local authored input arrays and
+actual caller-result reentry retain their existing promises. Targeted global
+numeric-setter fixtures remain witnesses of actual caller-result reentry; they
+do not promise callbacks from private storage. The [decision record](oracle-reviews/2026-12-02-topk-comparator-row-admission.md#private-storage-and-global-hooks-2026-12-06)
+adds no storage-edit guard, and no histories, checks or run budgets change.
+
+The existing [support-window owner](../../packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts)
+receives raw and two-group operators, attempts fresh-key insertion and
+installed-key deletion during generated small/bulk occupied updates, catches
+the refusal, then compares outer completion, signed rows, retained indices and
+size. Both empty and prefilled caller results receive repeated attempts before
+the comparator returns, and grouped targets cover the current and another group. Repeating the refused operation outside the comparator observes hidden
+support mutation or a comparison guard that failed to clear. A second operator
+remains writable during that callback; subsequent finite/empty/reopened windows
+retain the same support law. Both campaigns retain their existing run budgets;
+the new refusal property uses 100 histories and seed 409033. No existing
+comparator-window-move or raw-hook promise is weakened. These histories do not
+claim recovery after an uncaught comparator failure. The [decision/evidence record](oracle-reviews/2026-12-02-topk-comparator-row-admission.md)
+records the changed law, full zero-gap run `5970c7159d4d`, independent
+review controls and receiving limits.
+
+### TopK native-hook support and immediate results (2026-12-02)
+
+The existing support-window owner also judges effective commands from graph
+inputs minus actual validated hook interceptions plus authored ordinary native
+calls. It preserves full graph/window rows and size, retained anchor indices
+through hiding/reopening, later replacement and source reuse. The adopted raw
+hook guarantees preserve four arguments, the exact receiver, immediate native
+results, grouped isolation and replacement between runs. Within-run getter
+frequency remains unspecified.
+
+A static receiver checks immediate native/super-call results. The conditional
+receiver additionally inserts and withdraws a fresh disjoint marker before its
+other full-window hook commands and observes the supplied result at each native
+return. Its expected marker support comes only from authored input facts.
+Six randomized constructions cover before/between/after retained anchors with
+and without forwarding; mixed-path reach remains measured, not required.
+
+On source `72a863af` and owner `9ff75e93`, full gap report `5b54abe09942`
+judges 226 mutants: 220 law kills, six unchanged development-probe outcomes,
+zero production gaps and no lost prior role. Exact generic-delay,
+conditional-delay and retained-renumber controls fail their intended shared
+comparisons. The [evidence record](oracle-reviews/2026-12-02-topk-native-hook-results.md)
+names authority, generated reach, source-bound RED/GREEN, unchanged budgets,
+full retention and the bounded marker/rank observations. This adds no oracle
+file or receiving-host claim.
+
+Version 1, 2026-12-07: the same
+[support-window owner](../../packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts)
+adds eight penultimate-retirement/changed-row-readmission states: two/three-row
+groups, raw/grouped operators and separate/shared caller results. Each reaches
+five constructed histories in both campaigns; all old histories, model/check,
+100-run budgets and 6,312 registration identities remain. Unchanged actual-root
+and private-refactor full suites each pass 6,344 checks. The valid outgoing-first
+alternative passes 1,425 hook checks and all new reach. A late outgoing-slot read
+fails the sixteen intended law units at outer return; the wrong-penultimate
+control fails only an earlier checkpoint/completion law, not the composite cut.
+The [versioned integration evidence](oracle-reviews/2026-12-01-topk-main-integration.md#penultimate-retirement-and-changed-row-readmission-v1-2026-12-07)
+records adopted authority, exact sources, portable commands, the all-skipped
+setup attempt and nested-cause reporting limits. No production RED, new owner,
+full mutation coverage or public closure claim follows from this strengthening.
+
+Version 1, 2026-12-07: the same primary owner also observes the outer raw
+`getSize(counts)` return/error when a constant-true predicate changes source
+support under unchanged finite bounds. The documented leading-window-prefix
+contract requires an integer in `[0, limit]`, without choosing freshness or
+callback frequency. Twenty-four constructed cells cover widths 1/2/3, full
+retirement/readmission with same/different keys, retained peers, continuous
+support, prior replacement and leaving empty. All reach five histories in each
+campaign after repair; old exact nonmutating prefix checks and budgets remain.
+Actual-root RED precedes the one-state getter and current-length loop repair;
+GREEN passes 6,446 full-package checks and retains all prior 6,344 identities.
+Independent old-getter and old-loop mutants fail their intended outer-return
+capacity/completion laws, with product errors recorded and neighbors passing.
+The [versioned evidence](oracle-reviews/2026-12-01-topk-main-integration.md#counts-prefix-across-source-replacement-v1-2026-12-07)
+keeps blocked clean calibrations and earlier capture diagnostics separate.
+Full changed-function mutation coverage, shipped size and performance remain
+unmeasured; this introduces no oracle owner or new freshness policy.
+
+### Ordered-loader replacement repair after a later request failure
+
+The existing `ordered-source-loader-state-oracle.test.ts` owner distinguishes
+new full-source debt raised after a replacement repair starts from another
+replacement for the same debt. Its directed fixed/random campaigns each reach
+100 generated and five constructed histories. The original CI replay and all
+172 owner tests pass on unchanged loader production; removing the stale-step
+guard still fails the intended comparison. This corrects the oracle's causal
+classification under the existing architecture laws. See the
+[CI repair evidence](oracle-reviews/2026-12-05-ordered-loader-authority-ci.md)
+for the source hashes, controls and controlled-loader limits.
+
+### TopK extractor receiver isolation
+
+The existing support-window owner also checks authored numeric-rank windows
+when an extractor conditionally writes to five dynamic-receiver fields. Raw
+and one-group factories retain source support, selected size and surviving
+indices through input, occupied bulk updates, moves and hidden-anchor reveals.
+Each of the ten receiving states has five constructed histories per campaign;
+original budgets and registration identities remain. Capturing the extractor
+and invoking it unbound removes leaked internal configuration. The
+[integration record](oracle-reviews/2026-12-01-topk-main-integration.md#extractor-receiver-isolation)
+records the actual-checkout public-row RED/GREEN and exact-source 6,248-test
+package result. Receiver identity stays unspecified. Canonical mutation,
+performance and compressed-size closure remain pending on the final source.
+
+### TopK nested comparator admission (2026-12-06)
+
+The existing [support-window owner](../../packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts)
+now attempts same-operator insertion and deletion inside an outer comparator
+after an optional peer flush. Its small/bulk generated histories include both
+typed fifth-argument and ordinary four-argument setup. Eight new required
+states concern public admission and later ordinary completion; handle exposure,
+requested flush and inner comparisons are measured only. Each new state reaches
+five histories per construction in fixed and fresh campaigns. The original
+42 refusal states, model, grammar, seeds and run budgets remain.
+
+The actual checkout rejects the old reset-to-false comparator guard at the
+immediate public refusal comparison, then passes the full package after saving
+and restoring the previous guard on normal return. The
+[integration evidence](oracle-reviews/2026-12-01-topk-main-integration.md#nested-comparator-row-admission-refusal-2026-12-06)
+records source hashes, exact registration retention, RED/GREEN, nearby legal
+controls and mutant distinctions. No state-handle exposure, deferred setup,
+comparison schedule or recovery after an uncaught comparator failure is
+promised. The new evidence does not establish canonical mutation closure,
+provider/framework transfer, compressed size or runtime performance.
+
+### TopK PR scope split (2026-12-07)
+
+Independent Index, join/factory, reducer, MultiSet, structural-identity,
+optimistic-state, reference/identity/optimizer, controller-lifecycle and
+Supabase work, including each complete stronger oracle and its evidence, is
+preserved on local branch `codex/2491-preserved-correctness`. This is a scope
+transfer, not a contract retirement or a mutation-gap allowance. Existing
+TopK, numeric admission, deferred-window restart and provider-window-reentry
+histories and their budgets remain in this PR. Controller numeric ownership
+follows the retained coordinator methods. Historical broad integration
+measurements describe their recorded source compositions and do not establish
+the narrowed branch's runtime, size or mutation results.
+
+The [scope-split record](oracle-reviews/2026-12-07-topk-scope-split.md) records
+6,261 passing IVM checks, retention of all 4,879 TopK/orderBy identities, and
+2,735 passing DB window checks on the narrowed composition. Both typechecks and
+changed-file lint pass. Its app size remains positive by 752 gzip and 746
+Brotli bytes; final runtime and mutation closure remain outstanding.
+
+
+The scope split also lost an existing structural-identity model correction.
+Its symbol-aware unary-cycle guard and generated neighboring histories are
+restored in the existing owner, without hashing production or law changes.
+The [restoration record](oracle-reviews/2026-12-07-structural-cycle-model-restoration.md)
+records the failing original replay, 92 passing repaired checks, five histories
+per construction in each campaign, a rejected production mutant and failed
+missing-reach controls. Other transferred structural work remains separate.
+
+
+### TopK observation freedom (2026-12-07)
+
+Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-07: option getter access
+count, order and capture phase, exact comparator-call constants, and the minimum
+encoding of a moved-window delta are implementation choices. The existing
+[support-window owner](../../packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts)
+records those measurements diagnostically. Its getter fixtures return stable
+authored configuration while the same global/grouped selected-row checks run.
+A balanced redundant delta pair is allowed when the accumulated signed relation,
+unit live weight, selected rows/size and surviving fractional indices agree.
+
+All history constructions, fixed seeds, run budgets, required receiving states,
+calibrations, extraction/cache checks and source-work mutation comparisons stay.
+Canonical pre-start `getWindow()` remains required by its public documentation
+and the adopted PostgreSQL count interpretation. Runtime speedups and negative
+gzip/Brotli remain separate PR acceptance gates. Historical kills due only to
+the retired exact counters are not current semantic mutation evidence. The
+[observation repair record](oracle-reviews/2026-12-07-topk-observation-freedom.md)
+records permitted-alternative controls, wrong-answer controls and validation
+limits; this decision grants no blanket mutation-coverage closure.
+
+
+### TopK public native setup and optional handles (2026-12-07)
+
+The existing four-argument native-return law permits immediate setup without
+exposed state handles. The support-window and shared result drivers now enact
+that freedom: a driver-only adapter defaults to public four-argument calls,
+and the optional peer-flush diagnostic adapter no longer infers a fifth public
+parameter. The unused standalone typed-fifth diagnostic is removed; it owned
+no assertion. All existing property IDs, history budgets, required states and
+comparisons remain. Eight ordinary facade controls accept public-only raw and
+grouped setup and reject omitted native changes using the shared comparison.
+The [repair record](oracle-reviews/2026-12-07-topk-internal-setup-freedom.md)
+retains the static old-driver rejection, clean 6,271-check run, stopped mutation
+attempt and remaining evidence limits. This changes no public native-call law
+and retires no adopted state-handle guarantee, because none was promised.
+
+
+### Supabase nullable count compatibility (2026-12-07)
+
+The existing shared queryOnce aggregate owner adds null LIMIT and OFFSET under
+the adopted PostgreSQL count rule. Four additional constructions preserve zero
+LIMIT as empty and exercise legal singleton zero-offset queries. Both controlled
+campaigns reach five histories per construction. Original identities, budgets,
+server eligibility and the real-stack receiver remain. Two serializer guards
+resolve the wider core IR types without adding a private-layout law. The
+[CI compatibility record](oracle-reviews/2026-12-07-supabase-null-count-ci.md)
+records public-owner GREEN before/after, separate type-level RED/GREEN, build
+success and unrun real-provider/mutation limits.
+
+
+### Publication context and wrapper names: open owner gaps (2026-12-08)
+
+The final ownership trace for #2501 found two gaps on `main`. This pull request
+restores both functions to their form on `main`, so it owes neither gap. Both
+are recorded here with their needed witnesses.
+
+`src/scheduler.ts#getActivePublicationContext` supplies the default scheduler
+context for a live-query graph run outside an optimistic transaction
+(`src/query/live/graph-scheduler.ts`). The coherent-publication owner
+(`includes-publication.plain-write-checkpoints`) rejects a mutant that returns
+a wrong context id. A mutant that always returns `undefined` passes it, and
+also passes the subscription-lifecycle publication owner. That mutant is
+publicly observable. Take one source joined to itself
+(`from({ a: S }).join({ b: S }, ({ a, b }) => eq(a.id, b.id))`) and make one
+plain sync commit that updates the shared row from `v: 1` to `v: 2`.
+Production delivers one callback with `{ av: 2, bv: 2 }`. The mutant first
+delivers a torn `{ av: 2, bv: 1 }`, which breaks "Coherent publication" in the
+live-query ARCHITECTURE.md. The owner's Q1 joins distinct Collections, and its
+Q2 reads only Q1. **Needed witness:** a shared-source shape, such as a
+self-join or a Q2 that reads both Q1 and Q1's source, in the owner's
+publication shape cells. The owner is the includes publication oracle.
+
+`src/query/builder/wrapper-identity.ts#registerIncludeWrapper` and
+`#registerCaseWhenWrapper` have no `owns` entry. The aggregate select owner
+(`aggregate.select-shapes`) kills a dropped registration, a dropped include
+query or runtime, and dropped or reversed `caseWhen` arguments through public
+selects. A wrong include kind fails `includes-functional-projection`. The
+registered **name** is observed nowhere: it appears only in error text such as
+"toArray() cannot be used inside expressions". The aggregate admission
+comparison checks only whether compilation throws, and ordinary tests check the
+text. **Needed witness:** an admission-error observation that includes the
+wrapper name, followed by `owns` entries for both registration functions on
+`aggregate.select-shapes`. `registerWrapper` has no caller in the repository
+and no public export, so it is dead code on `main`.
