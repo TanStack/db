@@ -55,6 +55,8 @@ import type {
  * where the gap check can judge the scan's work. `cursor.indexed-snapshot`
  * reads the same plans through an index and with `optimizedOnly`, and
  * `cursor.refused-limit-message` reads the refused limit in each build.
+ * `cursor.where-snapshot-failure` owns what a WHERE snapshot does when one
+ * of its reads fails. Its prose is beside it, at the end of the file.
  */
 
 const fixedSeed = 20260930
@@ -2528,6 +2530,317 @@ oracleProperty({
             ? { ...entry, value: `returned 0 rows` }
             : entry,
         ),
+    },
+  ],
+})
+
+/**
+ * # Does a WHERE snapshot report a failed read, or hide it behind a scan?
+ *
+ * ```ts
+ * collection.createIndex((row) => row.rank, { indexType: FailingIndex })
+ * collection.currentStateAsChanges({ where: eq(row.rank, 3) })
+ * // → throws the error that the index threw; `console.warn` is not called
+ * collection.currentStateAsChanges({ where: and(eq(row.rank, 3), nope(row.rank)) })
+ * // → throws "Unknown function: nope"; `console.warn` is not called
+ * ```
+ *
+ * A WHERE snapshot without an order has two readers that can fail. **The
+ * index read** asks each index whether it covers the compared field, and
+ * then asks it for the keys of the compared value. An index type is user
+ * code behind `IndexInterface`, so either answer can throw. **The compiled
+ * predicate** is built from the WHERE expression, and an expression that
+ * names an unknown function cannot compile.
+ *
+ * The plausible wrong answer is a full scan with a warning. After a failed
+ * index read, the scan returns the right rows, so the caller sees a snapshot
+ * and a broken index stays in the Collection for the ordered snapshot and
+ * for the next write. After a failed compilation, the scan fails the same
+ * way: the caller sees the warning "falling back to full scan" and then the
+ * error of a scan that never ran.
+ *
+ * The law: for every WHERE snapshot without an order in which the index read
+ * or the compilation of the predicate throws, `currentStateAsChanges` throws
+ * that error and writes no console warning, with and without
+ * `optimizedOnly`. An index that throws from a read contradicts
+ * `IndexInterface`, and AGENTS.md ("Separate Valid Edge Cases from Contract
+ * Contradictions") requires a contradictory collaborator signal to throw at
+ * the boundary and forbids a silent fallback. A caller that breaks the law
+ * sees rows and a warning where the error is owed.
+ *
+ * The model reads only the fault of the plan and names the error that the
+ * caller is owed: the text that the driver's index throws, or the text of
+ * `UnknownFunctionError`. The driver builds a public Collection with one
+ * index on `rank`. Its index type is a `BTreeIndex` whose value reads or
+ * whose field match throw, or a plain `BTreeIndex` under a predicate that
+ * cannot compile. It counts the throws of the index and the calls of
+ * `console.warn` during each snapshot, and it reports an index state only
+ * when the index did throw. The cut is each snapshot's return.
+ *
+ * Limits: one index on an integer field; a WHERE that compares that field
+ * with integer literals by `eq`, `in`, `gt`, a `gt` and `lt` pair, or a
+ * disjunction of two `eq`, each of which the snapshot serves from the index;
+ * at most 12 synced rows and no optimistic state. A snapshot with an order,
+ * a subscription's snapshot request, a failing write to an index, and a
+ * `get` or `entries` of the host that throws are outside this property.
+ */
+type SnapshotFault =
+  `index value read` | `index field match` | `predicate compilation`
+type FailureCase = {
+  fault: SnapshotFault
+  comparison: `eq` | `in` | `gt` | `gt and lt` | `eq or eq`
+  literal: number
+  rows: Array<{ key: number; rank: number }>
+}
+
+const failureStates: Record<SnapshotFault, string> = {
+  'index value read': `the index throws when the snapshot asks for a value's keys`,
+  'index field match': `the index throws when the snapshot asks whether it covers the field`,
+  'predicate compilation': `the predicate names an unknown function`,
+}
+const indexFailure = `the index cannot answer`
+
+// The error that the caller is owed, as the driver prints a thrown error.
+const owedFailure = ({ fault }: ReadonlyHistory<FailureCase>) =>
+  fault === `predicate compilation`
+    ? `threw QueryCompilationError: Unknown function: nope`
+    : `threw Error: ${indexFailure}`
+
+type FailureSnapshot = {
+  // Sorted keys, the text of what the snapshot threw, or `no result`.
+  outcome: Array<number> | string
+  warnings: number
+  indexThrows: number
+}
+type FailureObservation = {
+  scanning: FailureSnapshot
+  optimizedOnly: FailureSnapshot
+}
+
+/**
+ * A `BTreeIndex` with one failing reader. The value reads are `lookup` and
+ * `rangeQuery`; the field match is `matchesField`. Writes to the index keep
+ * the inherited behavior, so the Collection builds it without error.
+ */
+function failingIndexType(fault: SnapshotFault, onThrow: () => void) {
+  const fail = (): never => {
+    onThrow()
+    throw new Error(indexFailure)
+  }
+  if (fault === `index value read`)
+    return class extends BTreeIndex<number> {
+      lookup(): Set<number> {
+        return fail()
+      }
+      rangeQuery(): Set<number> {
+        return fail()
+      }
+    }
+  if (fault === `index field match`)
+    return class extends BTreeIndex<number> {
+      matchesField(): boolean {
+        return fail()
+      }
+    }
+  return BTreeIndex
+}
+
+function failureWhere({
+  fault,
+  comparison,
+  literal,
+}: ReadonlyHistory<FailureCase>) {
+  const rank = new PropRef([`rank`])
+  const compare = (name: string, value: unknown) =>
+    new Func(name, [rank, new Value(value)])
+  const indexed =
+    comparison === `in`
+      ? compare(`in`, [literal, literal + 1])
+      : comparison === `gt and lt`
+        ? new Func(`and`, [compare(`gt`, literal), compare(`lt`, literal + 3)])
+        : comparison === `eq or eq`
+          ? new Func(`or`, [compare(`eq`, literal), compare(`eq`, literal + 1)])
+          : compare(comparison, literal)
+  return fault === `predicate compilation`
+    ? new Func(`and`, [indexed, new Func(`nope`, [rank])])
+    : indexed
+}
+
+/**
+ * The production path is the public Collection after preload fulfills, with
+ * the index created through `createIndex`. Each snapshot is read with a
+ * fresh count of index throws and warnings.
+ */
+async function driveFailure(
+  history: ReadonlyHistory<FailureCase>,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  let indexThrows = 0
+  const collection = createCollection<{ key: number; rank: number }, number>({
+    getKey: (value) => value.key,
+    autoIndex: `off`,
+    sync: {
+      sync: ({ begin, write, commit, markReady }) => {
+        begin()
+        for (const entry of history.rows)
+          write({ type: `insert`, value: { ...entry } })
+        commit()
+        markReady()
+      },
+    },
+  })
+  const warn = vi.spyOn(console, `warn`).mockImplementation(() => {})
+  await withHistoryCleanup(
+    async () => {
+      await collection.preload()
+      collection.createIndex((entry) => entry.rank, {
+        indexType: failingIndexType(history.fault, () => indexThrows++),
+      })
+      const where = failureWhere(history)
+      const snapshot = (optimizedOnly: boolean): FailureSnapshot => {
+        indexThrows = 0
+        warn.mockClear()
+        let outcome: FailureSnapshot[`outcome`]
+        try {
+          outcome =
+            collection
+              .currentStateAsChanges({ where, optimizedOnly })
+              ?.map(({ key }) => key)
+              .sort((left, right) => left - right) ?? `no result`
+        } catch (error) {
+          outcome = `threw ${String(error)}`
+        }
+        return { outcome, warnings: warn.mock.calls.length, indexThrows }
+      }
+      const observation: FailureObservation = {
+        scanning: snapshot(false),
+        optimizedOnly: snapshot(true),
+      }
+      observe(`snapshots returned`, observation)
+      // An index state is entered only when the index threw in both reads.
+      if (
+        history.fault === `predicate compilation` ||
+        (observation.scanning.indexThrows > 0 &&
+          observation.optimizedOnly.indexThrows > 0)
+      )
+        observe(`reach`, failureStates[history.fault])
+    },
+    () => [() => warn.mockRestore(), () => collection.cleanup()],
+  )
+}
+
+function checkFailure(
+  history: ReadonlyHistory<FailureCase>,
+  trace: ReadonlyArray<Observation>,
+): Verdict {
+  const law = `failure propagates`
+  const entry = trace.find(
+    ({ checkpoint }) => checkpoint === `snapshots returned`,
+  )
+  if (!entry)
+    return violation(`snapshots returned`, `no snapshot returned`, law)
+  const actual = entry.value as FailureObservation
+  const owed = { outcome: owedFailure(history), warnings: 0 }
+  const seen = ({ outcome, warnings }: FailureSnapshot) => ({
+    outcome,
+    warnings,
+  })
+  return (
+    differs(entry.checkpoint, law, seen(actual.scanning), owed) ??
+    differs(
+      entry.checkpoint,
+      law,
+      seen(actual.optimizedOnly),
+      owed,
+      `the optimizedOnly snapshot hides the failure`,
+    ) ??
+    pass
+  )
+}
+
+const failureCase: fc.Arbitrary<FailureCase> = fc.record({
+  fault: fc.constantFrom(
+    `index value read` as const,
+    `index field match` as const,
+    `predicate compilation` as const,
+  ),
+  comparison: fc.constantFrom(
+    `eq` as const,
+    `in` as const,
+    `gt` as const,
+    `gt and lt` as const,
+    `eq or eq` as const,
+  ),
+  literal: fc.integer({ min: 0, max: 5 }),
+  rows: fc.uniqueArray(
+    fc.record({
+      key: fc.integer({ min: 0, max: 15 }),
+      rank: fc.integer({ min: 0, max: 7 }),
+    }),
+    { maxLength: 12, selector: ({ key }) => key },
+  ),
+})
+
+const corruptFailure =
+  (wrong: (history: FailureSnapshot) => FailureSnapshot) =>
+  (trace: ReadonlyArray<Observation>) =>
+    trace.map((entry) =>
+      entry.checkpoint === `snapshots returned`
+        ? {
+            ...entry,
+            value: {
+              ...(entry.value as FailureObservation),
+              scanning: wrong((entry.value as FailureObservation).scanning),
+            },
+          }
+        : entry,
+    )
+
+oracleProperty({
+  id: `cursor.where-snapshot-failure`,
+  law: {
+    statement: `For every WHERE snapshot without an order in which an index read or the compilation of the predicate throws, currentStateAsChanges throws that error and writes no console warning, with and without optimizedOnly.`,
+    authority: `AGENTS.md, "Separate Valid Edge Cases from Contract Contradictions": a contradictory collaborator signal throws at the boundary and is never converted into a silent fallback. IndexInterface: matchesField, lookup and rangeQuery return their answers. UnknownFunctionError for a function that the predicate compiler does not know.`,
+    limits: `One custom index on an integer field; a WHERE that compares that field with integer literals by eq, in, gt, a gt and lt pair, or two eq under or; at most 12 synced rows; no optimistic state. A snapshot with an order, a subscription's snapshot request, a failing index write, and a failing get or entries of the host are outside.`,
+  },
+  owns: [`src/collection/change-events.ts#currentStateAsChanges`],
+  histories: {
+    arbitrary: failureCase,
+    runs: 50,
+    fixedSeeds: [24910003],
+    states: Object.values(failureStates),
+    // Each construction keeps the generated comparison, literal and rows.
+    constructed: (Object.keys(failureStates) as Array<SnapshotFault>).map(
+      (fault) => ({
+        name: `the generated snapshot with a failing ${fault}`,
+        enters: [failureStates[fault]],
+        build: (history: FailureCase): FailureCase => ({ ...history, fault }),
+      }),
+    ),
+  },
+  model: (plan) => plan,
+  driver: driveFailure,
+  check: (plan, trace) => checkFailure(plan, trace),
+  calibrations: [
+    {
+      name: `returns the scanned rows with a warning after a failed index read`,
+      law: `failure propagates`,
+      history: {
+        constructed: `the generated snapshot with a failing index value read`,
+      },
+      corrupt: corruptFailure((snapshot) => ({
+        ...snapshot,
+        outcome: [],
+        warnings: 1,
+      })),
+    },
+    {
+      name: `warns before it throws the compilation error`,
+      law: `failure propagates`,
+      history: {
+        constructed: `the generated snapshot with a failing predicate compilation`,
+      },
+      corrupt: corruptFailure((snapshot) => ({ ...snapshot, warnings: 1 })),
     },
   ],
 })
