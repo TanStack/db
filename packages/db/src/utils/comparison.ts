@@ -80,7 +80,8 @@ export const ascComparator = (
 
   // Values of different classes order by the class name. The numeric class
   // orders by value below.
-  if (aType !== bType) return aType < bType ? -1 : 1
+  if (aType < bType) return -1
+  if (aType > bType) return 1
 
   if (aType === `object`) {
     // if a and b are both arrays, compare them element by element
