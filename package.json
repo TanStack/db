@@ -58,7 +58,7 @@
     "@svitejs/changesets-changelog-github-compact": "^1.2.0",
     "@tanstack/eslint-config": "0.3.4",
     "@tanstack/eslint-plugin-oracles": "0.0.1",
-    "@tanstack/oracles": "0.0.4",
+    "@tanstack/oracles": "0.0.5",
     "@tanstack/typedoc-config": "0.3.5",
     "@tanstack/vite-config": "0.5.2",
     "@testing-library/jest-dom": "^6.9.1",
