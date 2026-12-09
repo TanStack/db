@@ -10,7 +10,12 @@ import {
   normalizeValue,
 } from '../src/utils/comparison'
 import { DEFAULT_COMPARE_OPTIONS } from '../src/utils'
-import { oracleProperty, oracleReplayRequested } from './oracle-config.js'
+import {
+  differs,
+  oracleProperty,
+  oracleReplayRequested,
+  pass,
+} from './oracle-config.js'
 import { defaultOpts, lexicalOpts } from './comparison-options.js'
 import { rejection } from './calibration-rejection.js'
 import { nativeCampaignReceipt } from './native-campaign-receipt'
@@ -62,6 +67,10 @@ import type { ComparisonFailure } from './comparison-failure-support'
  * input tags and finite epoch-day values, rather than the production
  * unorderable classifier. It covers number-only and Date-only sorts with
  * optional null; it does not claim mixed-type order or query/index paths.
+ * The order axioms hold for any consistent order, so the last section states
+ * which order is owed: the configured collation for two strings, the first
+ * differing element for two arrays, and identity for symbols, which follow
+ * numbers. Its models read only the generated history.
  * Equality laws separately cover normalized value classes and changed-byte
  * controls. Comparator signs reject NaN and non-number results before
  * reduction. Signed infinity is a valid comparator result, including for
@@ -1009,4 +1018,823 @@ describe(`Temporal default-order refinement`, () => {
     `ZonedDateTime order refines supplied instants across offset zones`,
     assertZonedDateTimeOrder,
   )
+})
+
+/**
+ * Collation, array and symbol order. The laws above hold for any consistent
+ * order: a comparator that ranks arrays by length alone, or strings by code
+ * unit under every mode, is reflexive, antisymmetric and transitive. These
+ * three properties state which order is owed.
+ *
+ * For two strings the configured collation decides. `StringCollationConfig`
+ * names the three: lexical is "simple character-by-character comparison",
+ * locale is "locale-aware sorting" with its `locale` and `localeOptions`,
+ * which are the arguments of `Intl.Collator`, and custom is the supplied
+ * `compare(a: string, b: string)`. That signature also bounds the custom
+ * function's calls: it receives two strings, so a pair with a number never
+ * reaches it. For two arrays the first position where the elements differ
+ * decides, and an array that is a proper prefix of the other comes first,
+ * under either null placement. The prefix and equal-copy rules are this
+ * owner's earlier array laws; "the first difference decides" follows
+ * PostgreSQL's array comparison, as the query engine's value order does
+ * elsewhere, and is the sentence this section adds. For symbols the retained
+ * unit example in `comparison.test.ts` is the authority: a symbol ties only
+ * with itself, two symbols order one way and the reverse the other way on
+ * every call, and a symbol follows a number.
+ *
+ * The model reads only the history. Code-unit order is computed from
+ * `charCodeAt`, locale order from an `Intl.Collator` built from the history's
+ * locale and options, and the custom order from the history's own function,
+ * which orders by length so that it agrees with neither. Array order is the
+ * first non-zero element sign, else the sign of the length difference.
+ * Symbols are indexes into three symbols that the driver creates for each run,
+ * so the model knows identity without holding a symbol. Which of two symbols
+ * comes first is the runtime's choice: the check accepts either order and
+ * holds the reverse and the repeated call to it.
+ *
+ * The driver calls `ascComparator` forward, reversed and forward again, and
+ * records each sign, or the thrown error's name, with every pair the custom
+ * function received. A throw is an observation, so a comparator that throws
+ * on a symbol beside a number breaks the symbol law instead of the run.
+ *
+ * Limits: strings over seven characters of the Basic Multilingual Plane, the
+ * locales `en` and `sv`, and the `numeric` option; arrays of at most four
+ * integers or nulls, not nested; unregistered symbols. The sign of a string
+ * beside a number is not claimed, only that the custom function is not
+ * called. The order of a Date, a Temporal value or another object beside a
+ * value of another kind has no stated contract and is not claimed.
+ */
+type OrderPair =
+  | { kind: `strings`; left: string; right: string }
+  | { kind: `string and number`; text: string; number: number; first: boolean }
+  | {
+      kind: `arrays`
+      left: Array<number | null>
+      right: Array<number | null>
+    }
+  | { kind: `symbols`; left: number; right: number }
+  | {
+      kind: `symbol and number`
+      symbol: number
+      number: number
+      first: boolean
+    }
+type OrderHistory = {
+  nulls: `first` | `last`
+  mode: `lexical` | `locale` | `custom`
+  locale: `en` | `sv`
+  numeric: boolean
+  pair: OrderPair
+}
+type OrderSign = -1 | 0 | 1
+type OwedOrder = {
+  law: string
+  sign: OrderSign | `either order` | `unclaimed`
+  customCalls: Array<[string, string]>
+}
+
+// Lexical order: the first differing UTF-16 code unit, else the shorter string.
+function codeUnitOrder(left: string, right: string): number {
+  for (let index = 0; index < left.length && index < right.length; index++) {
+    const difference = left.charCodeAt(index) - right.charCodeAt(index)
+    if (difference !== 0) return difference
+  }
+  return left.length - right.length
+}
+
+// The custom collation of every history. Length order agrees with neither
+// code units nor a locale, so a result from another mode shows.
+const byLength = (left: string, right: string): number =>
+  left.length - right.length
+
+function collationSign(
+  left: string,
+  right: string,
+  { mode, locale, numeric }: Pick<OrderHistory, `mode` | `locale` | `numeric`>,
+): OrderSign {
+  const collations = {
+    lexical: codeUnitOrder,
+    locale: new Intl.Collator(locale, { numeric }).compare,
+    custom: byLength,
+  }
+  return sign(collations[mode](left, right))
+}
+
+// Null placement and integer order for one array position.
+function elementSign(
+  left: number | null,
+  right: number | null,
+  nulls: OrderHistory[`nulls`],
+): OrderSign {
+  if (left === null || right === null)
+    return left === right ? 0 : (left === null) === (nulls === `first`) ? -1 : 1
+  return sign(left - right)
+}
+
+// `at` is the first position where the elements differ, or -1 when one array
+// is a prefix of the other; the lengths decide only then.
+function arrayOrder(
+  left: ReadonlyArray<number | null>,
+  right: ReadonlyArray<number | null>,
+  nulls: OrderHistory[`nulls`],
+): { at: number; sign: OrderSign } {
+  const shared = Math.min(left.length, right.length)
+  const signs = left
+    .slice(0, shared)
+    .map((element, index) => elementSign(element, right[index]!, nulls))
+  const at = signs.findIndex((elementOrder) => elementOrder !== 0)
+  return { at, sign: at < 0 ? sign(left.length - right.length) : signs[at]! }
+}
+
+function owedOrder({ pair, ...options }: OrderHistory): OwedOrder {
+  switch (pair.kind) {
+    case `strings`:
+      return {
+        law: `string collation`,
+        sign: collationSign(pair.left, pair.right, options),
+        // One call for each of the driver's three comparisons.
+        customCalls:
+          options.mode === `custom`
+            ? [
+                [pair.left, pair.right],
+                [pair.right, pair.left],
+                [pair.left, pair.right],
+              ]
+            : [],
+      }
+    case `string and number`:
+      return { law: `string collation`, sign: `unclaimed`, customCalls: [] }
+    case `arrays`:
+      return {
+        law: `array order`,
+        sign: arrayOrder(pair.left, pair.right, options.nulls).sign,
+        customCalls: [],
+      }
+    case `symbols`:
+      return {
+        law: `symbol order`,
+        sign: pair.left === pair.right ? 0 : `either order`,
+        customCalls: [],
+      }
+    case `symbol and number`:
+      return {
+        law: `symbol order`,
+        sign: pair.first ? 1 : -1,
+        customCalls: [],
+      }
+  }
+}
+
+// Each state is a predicate of the history alone. The string states compare
+// the model's own orders: a mode, a locale or an option matters only for a
+// pair that the alternatives order differently.
+const orderStates = {
+  localeDisagrees: `locale mode where collation and code units disagree`,
+  lexicalDisagrees: `lexical mode where collation and code units disagree`,
+  localeDecides: `the locale decides`,
+  optionsDecide: `the locale options decide`,
+  customDecides: `custom mode where length and code units disagree`,
+  customMeetsNumber: `custom mode with a string and a number`,
+  elementAgainstLengths: `an element decides against the lengths`,
+  elementAtEqualLengths: `an element decides at equal lengths`,
+  nullElement: `a null element decides`,
+  prefixNullsLast: `a proper prefix under nulls last`,
+  sameSymbol: `one symbol`,
+  twoSymbols: `two symbols`,
+  symbolAndNumber: `a symbol and a number`,
+} as const
+
+function reachedOrderStates(history: OrderHistory): Array<string> {
+  const { pair, mode, nulls } = history
+  const reached: Array<string> = []
+  const enter = (entered: boolean, state: string) => {
+    if (entered) reached.push(state)
+  }
+  if (pair.kind === `strings`) {
+    const { left, right } = pair
+    const units = sign(codeUnitOrder(left, right))
+    const collated = (changes: Partial<OrderHistory>) =>
+      collationSign(left, right, { ...history, mode: `locale`, ...changes })
+    const disagrees = collated({}) !== units
+    enter(mode === `locale` && disagrees, orderStates.localeDisagrees)
+    enter(mode === `lexical` && disagrees, orderStates.lexicalDisagrees)
+    enter(
+      mode === `locale` &&
+        collated({ locale: `en` }) !== collated({ locale: `sv` }),
+      orderStates.localeDecides,
+    )
+    enter(
+      mode === `locale` &&
+        collated({ numeric: true }) !== collated({ numeric: false }),
+      orderStates.optionsDecide,
+    )
+    enter(
+      mode === `custom` && sign(byLength(left, right)) !== units,
+      orderStates.customDecides,
+    )
+  }
+  enter(
+    pair.kind === `string and number` && mode === `custom`,
+    orderStates.customMeetsNumber,
+  )
+  if (pair.kind === `arrays`) {
+    const { left, right } = pair
+    const { at } = arrayOrder(left, right, nulls)
+    const lengths = sign(left.length - right.length)
+    const longer = lengths < 0 ? right : left
+    enter(
+      at >= 0 && elementSign(left[at]!, right[at]!, nulls) === -lengths,
+      orderStates.elementAgainstLengths,
+    )
+    enter(at >= 0 && lengths === 0, orderStates.elementAtEqualLengths)
+    enter(
+      at >= 0 && (left[at] === null || right[at] === null),
+      orderStates.nullElement,
+    )
+    // The longer array's next element is not null, so an undefined read past
+    // the shorter array's end would follow it under nulls last.
+    enter(
+      at < 0 &&
+        lengths !== 0 &&
+        nulls === `last` &&
+        longer[Math.min(left.length, right.length)] !== null,
+      orderStates.prefixNullsLast,
+    )
+  }
+  if (pair.kind === `symbols`)
+    reached.push(
+      pair.left === pair.right
+        ? orderStates.sameSymbol
+        : orderStates.twoSymbols,
+    )
+  enter(pair.kind === `symbol and number`, orderStates.symbolAndNumber)
+  return reached
+}
+
+// The grammar. Seven characters give the strings their boundaries: `a` and
+// `B` order by case-insensitive letter under a locale and by code unit
+// otherwise, `ä` precedes `z` in English and follows it in Swedish, and the
+// digits order `10` after `9` only with the numeric option. Integers from -3
+// to 3 make equal array elements common.
+const arbitraryOrderText = fc.string({
+  unit: fc.constantFrom(`a`, `B`, `ä`, `z`, `0`, `1`, `9`),
+  maxLength: 3,
+})
+const arbitraryOrderNumber = fc.integer({ min: -3, max: 3 })
+const arbitraryOrderElements = fc.array(
+  fc.oneof(arbitraryOrderNumber, fc.constant(null)),
+  { maxLength: 4 },
+)
+const arbitrarySymbolIndex = fc.integer({ min: 0, max: 2 })
+
+function arbitraryOrderHistory(
+  pair: fc.Arbitrary<OrderPair>,
+): fc.Arbitrary<OrderHistory> {
+  return fc.record({
+    nulls: fc.constantFrom(`first` as const, `last` as const),
+    mode: fc.constantFrom(
+      `lexical` as const,
+      `locale` as const,
+      `custom` as const,
+    ),
+    locale: fc.constantFrom(`en` as const, `sv` as const),
+    numeric: fc.boolean(),
+    pair,
+  })
+}
+
+const arbitraryStringOrderHistory = arbitraryOrderHistory(
+  fc.oneof(
+    fc.record({
+      kind: fc.constant(`strings` as const),
+      left: arbitraryOrderText,
+      right: arbitraryOrderText,
+    }),
+    fc.record({
+      kind: fc.constant(`string and number` as const),
+      text: arbitraryOrderText,
+      number: arbitraryOrderNumber,
+      first: fc.boolean(),
+    }),
+  ),
+)
+const arbitraryArrayOrderHistory = arbitraryOrderHistory(
+  fc.record({
+    kind: fc.constant(`arrays` as const),
+    left: arbitraryOrderElements,
+    right: arbitraryOrderElements,
+  }),
+)
+const arbitrarySymbolOrderHistory = arbitraryOrderHistory(
+  fc.oneof(
+    fc.record({
+      kind: fc.constant(`symbols` as const),
+      left: arbitrarySymbolIndex,
+      right: arbitrarySymbolIndex,
+    }),
+    fc.record({
+      kind: fc.constant(`symbol and number` as const),
+      symbol: arbitrarySymbolIndex,
+      number: arbitraryOrderNumber,
+      first: fc.boolean(),
+    }),
+  ),
+)
+
+// Constructed histories keep the generated options that their state does not
+// fix, and build their operands on a generated stem.
+function orderText(base: OrderHistory): string {
+  return base.pair.kind === `strings`
+    ? base.pair.left
+    : base.pair.kind === `string and number`
+      ? base.pair.text
+      : ``
+}
+function orderStem(base: OrderHistory): Array<number | null> {
+  return base.pair.kind === `arrays` ? base.pair.left.slice(0, 2) : []
+}
+function orderSymbol(base: OrderHistory): number {
+  return base.pair.kind === `symbols`
+    ? base.pair.left
+    : base.pair.kind === `symbol and number`
+      ? base.pair.symbol
+      : 0
+}
+function stringsHistory(
+  base: OrderHistory,
+  mode: OrderHistory[`mode`],
+  left: string,
+  right: string,
+): OrderHistory {
+  return { ...base, mode, pair: { kind: `strings`, left, right } }
+}
+function arraysHistory(
+  base: OrderHistory,
+  left: Array<number | null>,
+  right: Array<number | null>,
+): OrderHistory {
+  return { ...base, pair: { kind: `arrays`, left, right } }
+}
+
+type OrderObservation = {
+  forward: OrderSign | string
+  reverse: OrderSign | string
+  repeat: OrderSign | string
+  customCalls: Array<[unknown, unknown]>
+}
+
+function orderOperands(
+  pair: OrderPair,
+  symbols: ReadonlyArray<symbol>,
+): [unknown, unknown] {
+  switch (pair.kind) {
+    case `strings`:
+      return [pair.left, pair.right]
+    case `string and number`:
+      return pair.first ? [pair.text, pair.number] : [pair.number, pair.text]
+    case `arrays`:
+      return [[...pair.left], [...pair.right]]
+    case `symbols`:
+      return [symbols[pair.left], symbols[pair.right]]
+    case `symbol and number`:
+      return pair.first
+        ? [symbols[pair.symbol], pair.number]
+        : [pair.number, symbols[pair.symbol]]
+  }
+}
+
+// Production path: the exported `ascComparator` under the history's options.
+// Each return is the checkpoint; the three calls are recorded together.
+function driveOrder(
+  plan: OrderHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+  compare: typeof ascComparator = ascComparator,
+): void {
+  const customCalls: OrderObservation[`customCalls`] = []
+  // A custom function can be handed a value that is not a string only by a
+  // wrong comparator; the record keeps its type, which is data.
+  const received = (value: unknown) =>
+    typeof value === `string` || typeof value === `number`
+      ? value
+      : { received: typeof value }
+  const collation =
+    plan.mode === `custom`
+      ? {
+          stringSort: `custom` as const,
+          compare: (left: string, right: string) => {
+            customCalls.push([received(left), received(right)])
+            return byLength(left, right)
+          },
+        }
+      : plan.mode === `locale`
+        ? {
+            stringSort: `locale` as const,
+            locale: plan.locale,
+            localeOptions: { numeric: plan.numeric },
+          }
+        : { stringSort: `lexical` as const }
+  const options: CompareOptions = {
+    direction: `asc`,
+    nulls: plan.nulls,
+    ...collation,
+  }
+  const [left, right] = orderOperands(plan.pair, [
+    Symbol(`first`),
+    Symbol(`second`),
+    Symbol(`third`),
+  ])
+  const signOf = (a: unknown, b: unknown): OrderSign | string => {
+    try {
+      const result: unknown = compare(a, b, options)
+      return typeof result === `number` && !Number.isNaN(result)
+        ? result < 0
+          ? -1
+          : result > 0
+            ? 1
+            : 0
+        : `not a sign: ${String(result)}`
+    } catch (error) {
+      return `threw ${error instanceof Error ? error.name : typeof error}`
+    }
+  }
+  observe(`compared`, {
+    forward: signOf(left, right),
+    reverse: signOf(right, left),
+    repeat: signOf(left, right),
+    customCalls,
+  } satisfies OrderObservation)
+}
+
+// The custom function's calls are owed for every history. The signs are owed
+// unless the model claims none; for two symbols the owed forward sign is
+// whichever non-zero sign production returned first.
+function checkOrder(
+  _plan: OrderHistory,
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  owed: OwedOrder,
+) {
+  const seen = trace.find(({ checkpoint }) => checkpoint === `compared`)
+    ?.value as OrderObservation | undefined
+  const calls = differs(
+    `compared`,
+    `custom collation calls`,
+    seen?.customCalls,
+    owed.customCalls,
+  )
+  if (calls || owed.sign === `unclaimed`) return calls ?? pass
+  const forward =
+    owed.sign === `either order` ? (seen?.forward === 1 ? 1 : -1) : owed.sign
+  return (
+    differs(
+      `compared`,
+      owed.law,
+      seen && {
+        forward: seen.forward,
+        reverse: seen.reverse,
+        repeat: seen.repeat,
+      },
+      { forward, reverse: 0 - forward, repeat: forward },
+    ) ?? pass
+  )
+}
+
+// A calibration replaces the recorded observation with a wrong one.
+function wrongOrder(change: (seen: OrderObservation) => OrderObservation) {
+  return (trace: ReadonlyArray<{ checkpoint: string; value: unknown }>) =>
+    trace.map((entry) =>
+      entry.checkpoint === `compared`
+        ? { ...entry, value: change(entry.value as OrderObservation) }
+        : entry,
+    )
+}
+const reversedOrder = wrongOrder((seen) => ({
+  ...seen,
+  forward: seen.reverse,
+  reverse: seen.forward,
+  repeat: seen.reverse,
+}))
+
+describe(`collation, array and symbol order`, () => {
+  oracleProperty({
+    id: `comparison.string-collation`,
+    law: {
+      statement: `For every two strings the comparator returns the sign of the configured collation: code-unit order under lexical, the Intl.Collator order of the locale and its options under locale, and the supplied function's result under custom; the custom function is called with each compared pair of strings and with no other value.`,
+      authority: `StringCollationConfig in packages/db/src/types.ts: lexical is "simple character-by-character comparison", locale is "locale-aware sorting" with locale and localeOptions, and custom is compare(a: string, b: string).`,
+      limits: `Strings of at most three of the characters a, B, ä, z, 0, 1 and 9; the locales en and sv with the numeric option; one custom function that orders by length. The sign of a string beside a number is not claimed.`,
+    },
+    owns: [`src/utils/comparison.ts#ascComparator`],
+    histories: {
+      arbitrary: arbitraryStringOrderHistory,
+      runs: campaignRuns,
+      fixedSeeds: [fixedSeed],
+      states: [
+        orderStates.localeDisagrees,
+        orderStates.lexicalDisagrees,
+        orderStates.localeDecides,
+        orderStates.optionsDecide,
+        orderStates.customDecides,
+        orderStates.customMeetsNumber,
+      ],
+      constructed: [
+        {
+          name: `a and B under a locale`,
+          enters: [orderStates.localeDisagrees],
+          build: (base): OrderHistory => {
+            const tail = orderText(base).slice(0, 2)
+            return stringsHistory(base, `locale`, `a${tail}`, `B${tail}`)
+          },
+        },
+        {
+          name: `a and B under lexical order`,
+          enters: [orderStates.lexicalDisagrees],
+          build: (base): OrderHistory => {
+            const tail = orderText(base).slice(0, 2)
+            return stringsHistory(base, `lexical`, `a${tail}`, `B${tail}`)
+          },
+        },
+        {
+          name: `ä and z under the generated locale`,
+          enters: [orderStates.localeDecides],
+          build: (base): OrderHistory => {
+            const tail = orderText(base).slice(0, 2)
+            return stringsHistory(base, `locale`, `ä${tail}`, `z${tail}`)
+          },
+        },
+        {
+          name: `10 and 9 under the generated numeric option`,
+          enters: [orderStates.optionsDecide],
+          build: (base): OrderHistory => {
+            const head = orderText(base).slice(0, 1)
+            return stringsHistory(base, `locale`, `${head}10`, `${head}9`)
+          },
+        },
+        {
+          name: `z and a longer string under the custom function`,
+          enters: [orderStates.customDecides],
+          build: (base): OrderHistory =>
+            stringsHistory(
+              base,
+              `custom`,
+              `z`,
+              `a${orderText(base)}a`.slice(0, 3),
+            ),
+        },
+        {
+          name: `a string and a number under the custom function`,
+          enters: [orderStates.customMeetsNumber],
+          build: (base): OrderHistory => ({
+            ...base,
+            mode: `custom`,
+            pair: {
+              kind: `string and number`,
+              text: orderText(base),
+              number:
+                base.pair.kind === `string and number` ? base.pair.number : 1,
+              first: base.numeric,
+            },
+          }),
+        },
+      ],
+    },
+    model: owedOrder,
+    reached: reachedOrderStates,
+    driver: driveOrder,
+    check: checkOrder,
+    calibrations: [
+      {
+        name: `orders a and B by code unit under a locale`,
+        law: `string collation`,
+        history: { constructed: `a and B under a locale` },
+        corrupt: reversedOrder,
+      },
+      {
+        name: `orders a and B by locale under lexical order`,
+        law: `string collation`,
+        history: { constructed: `a and B under lexical order` },
+        corrupt: reversedOrder,
+      },
+      {
+        name: `ignores the locale`,
+        law: `string collation`,
+        history: { constructed: `ä and z under the generated locale` },
+        corrupt: reversedOrder,
+      },
+      {
+        name: `ignores the locale options`,
+        law: `string collation`,
+        history: { constructed: `10 and 9 under the generated numeric option` },
+        corrupt: reversedOrder,
+      },
+      {
+        name: `calls the custom function with a number`,
+        law: `custom collation calls`,
+        history: {
+          constructed: `a string and a number under the custom function`,
+        },
+        corrupt: wrongOrder((seen) => ({ ...seen, customCalls: [[`a`, 1]] })),
+      },
+      {
+        name: `skips the custom function for two strings`,
+        law: `custom collation calls`,
+        history: {
+          constructed: `z and a longer string under the custom function`,
+        },
+        corrupt: wrongOrder((seen) => ({ ...seen, customCalls: [] })),
+      },
+    ],
+  })
+
+  oracleProperty({
+    id: `comparison.array-order`,
+    law: {
+      statement: `For every two arrays the first position where their elements differ decides the order, by that position's element order; when one array is a prefix of the other, the shorter one comes first and equal arrays tie, under either null placement.`,
+      authority: `This owner's array laws (equal copies tie, a proper prefix comes first), CompareOptions nulls for an element, and PostgreSQL array comparison, which the query engine's value order follows, for the first difference.`,
+      limits: `Arrays of at most four elements, each an integer from -3 to 3 or null; no nested array, string, Date or object element.`,
+    },
+    owns: [`src/utils/comparison.ts#ascComparator`],
+    histories: {
+      arbitrary: arbitraryArrayOrderHistory,
+      runs: campaignRuns,
+      fixedSeeds: [fixedSeed],
+      states: [
+        orderStates.elementAgainstLengths,
+        orderStates.elementAtEqualLengths,
+        orderStates.nullElement,
+        orderStates.prefixNullsLast,
+      ],
+      constructed: [
+        {
+          name: `the shorter array has the greater element`,
+          enters: [orderStates.elementAgainstLengths],
+          build: (base): OrderHistory => {
+            const stem = orderStem(base)
+            return arraysHistory(base, [...stem, 2], [...stem, 1, 1])
+          },
+        },
+        {
+          name: `arrays of one length differ after a shared stem`,
+          enters: [orderStates.elementAtEqualLengths],
+          build: (base): OrderHistory => {
+            const stem = orderStem(base)
+            return arraysHistory(base, [...stem, 1, 0], [...stem, 2, 0])
+          },
+        },
+        {
+          name: `a null element meets a number`,
+          enters: [orderStates.nullElement],
+          build: (base): OrderHistory => {
+            const stem = orderStem(base)
+            return arraysHistory(base, [...stem, null, 3], [...stem, 1])
+          },
+        },
+        {
+          name: `a stem and its extension under nulls last`,
+          enters: [orderStates.prefixNullsLast],
+          build: (base): OrderHistory => {
+            const stem = orderStem(base)
+            return { ...arraysHistory(base, stem, [...stem, 1]), nulls: `last` }
+          },
+        },
+      ],
+    },
+    model: owedOrder,
+    reached: reachedOrderStates,
+    driver: driveOrder,
+    check: checkOrder,
+    calibrations: [
+      {
+        name: `orders arrays by length alone`,
+        law: `array order`,
+        history: { constructed: `the shorter array has the greater element` },
+        corrupt: reversedOrder,
+      },
+      {
+        name: `ties arrays of one length`,
+        law: `array order`,
+        history: {
+          constructed: `arrays of one length differ after a shared stem`,
+        },
+        corrupt: wrongOrder((seen) => ({
+          ...seen,
+          forward: 0,
+          reverse: 0,
+          repeat: 0,
+        })),
+      },
+      {
+        name: `places a null element against the option`,
+        law: `array order`,
+        history: { constructed: `a null element meets a number` },
+        corrupt: reversedOrder,
+      },
+      {
+        name: `puts an extension before its stem under nulls last`,
+        law: `array order`,
+        history: { constructed: `a stem and its extension under nulls last` },
+        corrupt: reversedOrder,
+      },
+    ],
+  })
+
+  oracleProperty({
+    id: `comparison.symbol-order`,
+    law: {
+      statement: `A symbol ties only with itself; two symbols order one way, the reverse the other way, and the same way on a repeated call; a symbol follows a number.`,
+      authority: `The retained unit example "gives symbols a stable total order" in packages/db/tests/comparison.test.ts, which the round 5 and round 6 retirement ledgers keep as the symbol contract.`,
+      limits: `Three unregistered symbols created for each history and integers from -3 to 3. Which of two symbols comes first is not claimed, nor a symbol beside a string, an object or a registered symbol.`,
+    },
+    owns: [`src/utils/comparison.ts#ascComparator`],
+    histories: {
+      arbitrary: arbitrarySymbolOrderHistory,
+      runs: campaignRuns,
+      fixedSeeds: [fixedSeed],
+      states: [
+        orderStates.sameSymbol,
+        orderStates.twoSymbols,
+        orderStates.symbolAndNumber,
+      ],
+      constructed: [
+        {
+          name: `the generated symbol beside itself`,
+          enters: [orderStates.sameSymbol],
+          build: (base): OrderHistory => {
+            const symbol = orderSymbol(base)
+            return {
+              ...base,
+              pair: { kind: `symbols`, left: symbol, right: symbol },
+            }
+          },
+        },
+        {
+          name: `the generated symbol beside the next one`,
+          enters: [orderStates.twoSymbols],
+          build: (base): OrderHistory => {
+            const symbol = orderSymbol(base)
+            return {
+              ...base,
+              pair: { kind: `symbols`, left: symbol, right: (symbol + 1) % 3 },
+            }
+          },
+        },
+        {
+          name: `the generated symbol beside a number`,
+          enters: [orderStates.symbolAndNumber],
+          build: (base): OrderHistory => ({
+            ...base,
+            pair: {
+              kind: `symbol and number`,
+              symbol: orderSymbol(base),
+              number:
+                base.pair.kind === `symbol and number` ? base.pair.number : 0,
+              first: base.numeric,
+            },
+          }),
+        },
+      ],
+    },
+    model: owedOrder,
+    reached: reachedOrderStates,
+    driver: driveOrder,
+    check: checkOrder,
+    calibrations: [
+      {
+        name: `orders a symbol against itself`,
+        law: `symbol order`,
+        history: { constructed: `the generated symbol beside itself` },
+        corrupt: wrongOrder((seen) => ({ ...seen, forward: -1, reverse: 1 })),
+      },
+      {
+        name: `ties two symbols`,
+        law: `symbol order`,
+        history: { constructed: `the generated symbol beside the next one` },
+        corrupt: wrongOrder((seen) => ({
+          ...seen,
+          forward: 0,
+          reverse: 0,
+          repeat: 0,
+        })),
+      },
+      {
+        name: `orders two symbols the same way in both directions`,
+        law: `symbol order`,
+        history: { constructed: `the generated symbol beside the next one` },
+        corrupt: wrongOrder((seen) => ({ ...seen, reverse: seen.forward })),
+      },
+      {
+        name: `puts a symbol before a number`,
+        law: `symbol order`,
+        history: { constructed: `the generated symbol beside a number` },
+        corrupt: reversedOrder,
+      },
+      {
+        name: `throws on a symbol beside a number`,
+        law: `symbol order`,
+        history: { constructed: `the generated symbol beside a number` },
+        corrupt: wrongOrder((seen) => ({
+          ...seen,
+          forward: `threw TypeError`,
+        })),
+      },
+    ],
+  })
 })
