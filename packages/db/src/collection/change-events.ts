@@ -7,7 +7,7 @@ import {
   supportsOrderedIndexStructure,
   supportsOrderedRange,
 } from '../indexes/index-runtime.js'
-import { getPropRefPropertyPath } from '../query/ir.js'
+import { PropRef, getPropRefPropertyPath } from '../query/ir.js'
 import {
   equalityConjunct,
   equalityKey,
@@ -354,11 +354,11 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
   const clauses = orderBy.map((clause) => {
     const { expression } = clause
     return {
-      extract:
-        expression.type === `ref`
-          ? (row: Record<string, unknown>) =>
-              readPath(row, expression.path, true)
-          : compileSingleRowExpression(expression),
+      // A field reference reads its whole path in the row, as the index path
+      // above does.
+      extract: compileSingleRowExpression(
+        expression.type === `ref` ? new PropRef(expression.path) : expression,
+      ),
       compare: makeComparator(buildCompareOptions(clause, collection)),
     }
   })
