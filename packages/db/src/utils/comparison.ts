@@ -19,15 +19,21 @@ export function isUnorderable(value: any): boolean {
   )
 }
 
-const numericTypePair = /^(?:number|bigint|boolean){2}$/
+// The class of a non-null value: its `typeof` name, except that bigint,
+// boolean and number are one numeric class, which orders by value. One name
+// keeps the order total: `function` sorts between `boolean` and `number`.
+const typeClass = (value: unknown): string => {
+  const type = typeof value
+  return type === `boolean` || type === `number` ? `bigint` : type
+}
 
 /**
  * Universal comparison function for all data types
  * Handles null/undefined, strings, arrays, dates, objects, and primitives
- * Always sorts null/undefined values first
+ * Sorts null/undefined values to the end that `opts.nulls` names
  *
- * Two non-null values of different kinds order by kind: the `typeof` name,
- * then the object kind of `indexObjectKind`. A Date orders as its timestamp
+ * Two non-null values of different kinds order by kind: the class of
+ * `typeClass`, then the object kind of `indexObjectKind`. A Date orders as its timestamp
  * among numbers, and bigint, boolean and number order by value, as SQLite
  * and a paging provider do. A scan (`index` unset) and an index share this
  * rule, so a sort does not depend on whether an index serves it. They differ
@@ -50,8 +56,8 @@ export const ascComparator = (
   if (a == null || b == null)
     return a == b ? 0 : (a == null) === (opts.nulls === `first`) ? -1 : 1
 
-  const aType = typeof a
-  const bType = typeof b
+  const aType = typeClass(a)
+  const bType = typeClass(b)
   // If both values are strings, apply the configured string collation.
   if (aType === `string` && bType === `string`) {
     if (opts.stringSort === `custom`) {
@@ -72,16 +78,16 @@ export const ascComparator = (
     )
   }
 
-  // Values of different types order by the type name. Bigint, boolean and
-  // number are one numeric class, ordered by value below.
-  const typeOrder = aType < bType ? -1 : aType > bType ? 1 : 0
-  if (typeOrder && !numericTypePair.test(aType + bType)) return typeOrder
+  // Values of different classes order by the class name. The numeric class
+  // orders by value below.
+  if (aType !== bType) return aType < bType ? -1 : 1
 
   if (aType === `object`) {
     // if a and b are both arrays, compare them element by element
     if (Array.isArray(a) && Array.isArray(b)) {
       for (let i = 0; i < Math.min(a.length, b.length); i++) {
-        const result = ascComparator(a[i], b[i], opts)
+        // An index orders each element as it orders a bare value.
+        const result = ascComparator(a[i], b[i], opts, index)
         if (result !== 0) {
           return result
         }
