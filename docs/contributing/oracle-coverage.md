@@ -10872,11 +10872,43 @@ frozen text of error site 94 and its code line; without `process` it allows
 either.
 
 The [review record](oracle-reviews/2026-12-09-indexed-snapshot-gaps.md) holds
-the mutant table, the gap comparison, the removed index-path filter, and the
-gap that remains open: an order read that throws.
+the mutant table, the gap comparison, and the removed index-path filter.
 
 Limits: no index on a WHERE field, no BasicIndex, a numeric second order
-term only, and no throwing order read.
+term only, and no throwing order read; `cursor.throwing-order-read` below
+owns that read.
+
+### An order read that throws (2026-12-09)
+
+Maintainer decision, 2026-12-09: when reading an `orderBy` term throws, the
+snapshot throws that error; it does not sort the row as nullish and it does
+not skip the row. `cursor.throwing-order-read` owns it over
+`currentStateAsChanges`. If two values of the throwing read give different
+answers, the snapshot throws the error of a throwing read of a visible row
+that passes WHERE. If every value gives one answer (a lone ordered row, a
+zero limit, an untied second term, a tie group that the limit cuts), it
+returns that answer or throws such an error, because order terms are read
+only when a comparison needs them. The error of a row that WHERE rejects or
+that an optimistic delete hides is never owed.
+
+The model replaces each throwing rank with every value that can change its
+place, filters and stable-sorts the plain rows once per assignment, and
+collects the distinct answers. The driver stores a nested getter that throws
+the row's own `Error` and reports a caught error by identity. Each campaign
+constructs each of the fourteen states five times, with a field and a
+computed term, alone and as a second term, with and without a limit, on
+synced and optimistic rows, and in an eager Collection, whose index build
+fails so that the snapshot scans. WHERE is absent, an equality that the
+stored-row prefilter tests, or a comparison that only the full predicate
+tests. The
+[review record](oracle-reviews/2026-12-09-indexed-snapshot-gaps.md#an-order-read-that-throws-2026-12-09)
+holds the neighbouring cases, the four authored mutants
+(`scripts/oracle-mutants/throwing-order-read`), and the gap run.
+
+Limits: at most two throwing rows, integer ranks, WHERE absent or one
+equality or comparison on another field. A WHERE that reads the throwing path,
+`optimizedOnly`, a manual index, a failing index write, and a subscription's
+snapshot request are outside.
 
 ### A WHERE snapshot's failed read (2026-12-09)
 
