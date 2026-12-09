@@ -9,6 +9,6 @@ title: TableChanges
 type TableChanges = ReadonlyMap<string, Record<string, unknown> | null>;
 ```
 
-Defined in: node\_modules/.pnpm/@powersync+standalone-client@0.1.1\_@powersync+common@2.5.0\_react@19.3.1/node\_modules/@powersync/standalone-client/lib/client.d.ts:59
+Defined in: node\_modules/.pnpm/@powersync+standalone-client@0.1.3\_react@19.3.1/node\_modules/@powersync/standalone-client/lib/client.d.ts:59
 
 A row change for one table: a row value, or `null` for deleted rows.

@@ -12,6 +12,6 @@ type SyncStatus = Readonly<{
 }>;
 ```
 
-Defined in: node\_modules/.pnpm/@powersync+standalone-client@0.1.1\_@powersync+common@2.5.0\_react@19.3.1/node\_modules/@powersync/standalone-client/lib/client.d.ts:12
+Defined in: node\_modules/.pnpm/@powersync+standalone-client@0.1.3\_react@19.3.1/node\_modules/@powersync/standalone-client/lib/client.d.ts:12
 
 Global status of the sync client.

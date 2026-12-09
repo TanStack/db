@@ -1592,7 +1592,7 @@ importers:
         version: 0.21.0(@powersync/common@2.5.0)(better-sqlite3@12.11.1)
       '@powersync/web':
         specifier: 2.6.0
-        version: 2.6.0(@powersync/common@2.5.0)(@powersync/shared-internals@1.6.0(@powersync/common@2.5.0))
+        version: 2.6.0(@powersync/common@2.5.0)(@powersync/shared-internals@1.6.1(@powersync/common@2.5.0))
       '@types/debug':
         specifier: ^4.1.13
         version: 4.1.13
@@ -1607,7 +1607,7 @@ importers:
     dependencies:
       '@powersync/standalone-client':
         specifier: ^0.1.1
-        version: 0.1.1(@powersync/common@2.5.0)(react@19.3.1)
+        version: 0.1.3(react@19.3.1)
       '@tanstack/db':
         specifier: workspace:*
         version: link:../db
@@ -5452,16 +5452,16 @@ packages:
     peerDependencies:
       '@powersync/common': 2.0.0
 
-  '@powersync/shared-internals@1.6.0':
-    resolution: {integrity: sha512-UduDSVv9qfonIezOklBUR6c3KNlwOQ8/XCsTDwrBUXnVv4wmAZuIDO7C2hX2KKcQGKn+rU0Z5R9uPtgl1uK7Vg==}
+  '@powersync/shared-internals@1.6.1':
+    resolution: {integrity: sha512-ynrF6g9mrBSnYfcsNX54WL3vaSuAkm2jAvMbKnrZ82PlReU467xP4nyJ+TB4ikgJJztXSVmswS2UQtzU3FirLQ==}
     peerDependencies:
-      '@powersync/common': ^2.5.0
+      '@powersync/common': ^2.5.1
     peerDependenciesMeta:
       '@powersync/common':
         optional: true
 
-  '@powersync/standalone-client@0.1.1':
-    resolution: {integrity: sha512-SSCFzNJ7GvqOyK4edl7Ymot53mheEYCNJcefxoEOAu3qV+8YeRkvGME8GVlm2Ye2A7bJXRuDdAupzenFhWCFjQ==}
+  '@powersync/standalone-client@0.1.3':
+    resolution: {integrity: sha512-/x+9/nDSJyTxB4dtwxp/C1Fv3PxDMvF4Uc7/SMVOwFx/wsoxepNK5LsPiX3if4ITlCovR1SxEyUW5yyLFdt5hA==}
     peerDependencies:
       react: '*'
     peerDependenciesMeta:
@@ -17719,23 +17719,23 @@ snapshots:
     dependencies:
       '@powersync/common': 2.5.0
 
-  '@powersync/shared-internals@1.6.0(@powersync/common@2.5.0)':
+  '@powersync/shared-internals@1.6.1(@powersync/common@2.5.0)':
     optionalDependencies:
       '@powersync/common': 2.5.0
 
-  '@powersync/standalone-client@0.1.1(@powersync/common@2.5.0)(react@19.3.1)':
+  '@powersync/standalone-client@0.1.3(react@19.3.1)':
     dependencies:
-      '@powersync/shared-internals': 1.6.0(@powersync/common@2.5.0)
+      '@powersync/shared-internals': 1.6.1(@powersync/common@2.5.0)
     optionalDependencies:
       react: 19.3.1
     transitivePeerDependencies:
       - '@powersync/common'
 
-  '@powersync/web@2.6.0(@powersync/common@2.5.0)(@powersync/shared-internals@1.6.0(@powersync/common@2.5.0))':
+  '@powersync/web@2.6.0(@powersync/common@2.5.0)(@powersync/shared-internals@1.6.1(@powersync/common@2.5.0))':
     dependencies:
       '@journeyapps/wa-sqlite': 2.0.10
       '@powersync/common': 2.5.0
-      '@powersync/shared-internals': 1.6.0(@powersync/common@2.5.0)
+      '@powersync/shared-internals': 1.6.1(@powersync/common@2.5.0)
       comlink: 4.4.2
       commander: 12.1.0
 
