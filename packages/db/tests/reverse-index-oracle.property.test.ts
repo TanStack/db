@@ -3,10 +3,10 @@ import { BTreeIndex } from '../src/indexes/btree-index.js'
 import { ReverseIndex } from '../src/indexes/reverse-index.js'
 import { PropRef } from '../src/query/ir.js'
 import { differs, oracleProperty, pass, violation } from './oracle-config.js'
-import { declareOracle } from './oracle-declaration.js'
 import type {
   ConstructedHistory,
   Observation,
+  ReadonlyHistory,
   Verdict,
 } from './oracle-config.js'
 
@@ -125,7 +125,11 @@ type ReadCase = {
 }
 
 // Construction requirements are test-only provenance, not index state.
-const constructionRequirements = new WeakMap<ReadCase, ReadonlyArray<string>>()
+// A literal `build` result is read-only (ReadonlyHistory), so the key is too.
+const constructionRequirements = new WeakMap<
+  ReadonlyHistory<ReadCase>,
+  ReadonlyArray<string>
+>()
 
 // The pinned framework checks only seeded construction identities. Associate
 // every generated and shrunk output with its obligation as well. Fresh objects
@@ -280,12 +284,6 @@ const readCase: fc.Arbitrary<ReadCase> = fc.record({
   n: fc.integer({ min: 0, max: 6 }),
   cursor: fc.option(fc.record({ from: value }), { nil: undefined }),
   rejected: fc.uniqueArray(fc.integer({ min: 0, max: 15 }), { maxLength: 6 }),
-})
-
-declareOracle({
-  check: [checkRead],
-  model: [modelOrder, after, expectedRead, modelRead],
-  grammar: [readCase],
 })
 
 // The four large regressions have a separate finite grammar. They retain the

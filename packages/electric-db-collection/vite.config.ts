@@ -8,7 +8,7 @@ const config = defineConfig({
     server: { deps: { inline: [`@tanstack/oracles`] } },
     name: packageJson.name,
     include: [`tests/**/*.test.ts`],
-    exclude: [`e2e/**/*`],
+    exclude: [`e2e/**/*`, `tests/*.browser.test.ts`],
     environment: `jsdom`,
     coverage: { enabled: true, provider: `istanbul`, include: [`src/**/*`] },
     typecheck: {
@@ -16,7 +16,13 @@ const config = defineConfig({
       include: [`tests/**/*.test.ts`, `tests/**/*.test-d.ts`],
       // oracleProperty registers runtime tests that the type-test collector
       // cannot discover. These files remain in the TypeScript program.
-      exclude: [`tests/documented-mutations-oracle.test.ts`],
+      exclude: [
+        `tests/*.browser.test.ts`,
+        `tests/documented-mutations-oracle.test.ts`,
+        `tests/electric-descriptor-isolation-oracle.test.ts`,
+        `tests/electric-sdk-delivery-oracle.property.test.ts`,
+        `tests/cross-adapter-*.property.test.ts`,
+      ],
     },
   },
 })

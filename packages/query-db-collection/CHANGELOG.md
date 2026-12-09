@@ -1,5 +1,17 @@
 # @tanstack/query-db-collection
 
+## 1.5.4
+
+### Patch Changes
+
+- Reduce the initial JavaScript download for eager React and Query DB apps. Load on-demand and persisted Query sync as needed. Preserve refetch settlement during startup and support built-in functions in manually constructed query expressions. ([#2500](https://github.com/TanStack/db/pull/2500))
+
+## 1.5.3
+
+### Patch Changes
+
+- Make the TypeScript peer dependency optional so JavaScript consumers do not automatically install the compiler. Keep the existing minimum version requirement for projects that install TypeScript. ([#2417](https://github.com/TanStack/db/pull/2417))
+
 ## 1.5.2
 
 ### Patch Changes

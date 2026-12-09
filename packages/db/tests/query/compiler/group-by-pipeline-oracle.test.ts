@@ -1,12 +1,11 @@
 import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { expect } from 'vitest'
-import { coalesce } from '../../../src/query/builder/functions.js'
+import { add, coalesce, gt } from '../../../src/query/builder/functions.js'
 import { processGroupBy } from '../../../src/query/compiler/group-by.js'
 import { grouping } from '../../../src/query/compiler/grouping.js'
 import { createValueIdentity } from '../../../src/query/equality-value-identity.js'
-import { Aggregate, Func, PropRef, Value } from '../../../src/query/ir.js'
+import { Aggregate, PropRef, Value } from '../../../src/query/ir.js'
 import { oracleProperty, pass, violation } from '../../oracle-config.js'
-import { declareOracle } from '../../oracle-declaration.js'
 import type { Observation, Verdict } from '../../oracle-config.js'
 import type { Select } from '../../../src/query/ir.js'
 import type { KeyedNamespacedRow } from '../../../src/types.js'
@@ -137,10 +136,7 @@ function driveGroupHistory(
           [totalAlias]:
             selection === `plain`
               ? total
-              : new Func(`add`, [
-                  coalesce(total, 0),
-                  grouped ? groupRef : new Value(0),
-                ]),
+              : add(coalesce(total, 0), grouped ? groupRef : new Value(0)),
         }
   let actual = new MultiSet<Result>()
   processGroupBy(
@@ -152,16 +148,13 @@ function driveGroupHistory(
       ? [
           selection === `none`
             ? new Value(true)
-            : new Func(`gt`, [
-                new PropRef([`$selected`, totalAlias]),
-                new Value(5),
-              ]),
+            : gt(new PropRef([`$selected`, totalAlias]), new Value(5)),
         ]
       : having === `false` || having === `null`
         ? [
             having === `false`
               ? new Value(false)
-              : new Func<boolean>(`gt`, [new Value(null), new Value(5)]),
+              : gt(new Value(null), new Value(5)),
           ]
         : undefined,
     select,
@@ -256,12 +249,6 @@ function checkGroupHistory(
   }
   return pass
 }
-
-declareOracle({
-  model: [expectedGroupRows, modelGroupHistory],
-  check: [compareGroupRows, checkGroupHistory],
-  grammar: [cases, snapshots],
-})
 
 oracleProperty({
   id: `compiler.group-by.batch`,

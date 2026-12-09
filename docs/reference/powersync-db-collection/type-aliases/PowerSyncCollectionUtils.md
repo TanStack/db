@@ -9,7 +9,7 @@ title: PowerSyncCollectionUtils
 type PowerSyncCollectionUtils<TTable> = object;
 ```
 
-Defined in: [definitions.ts:321](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/definitions.ts#L321)
+Defined in: [definitions.ts:323](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/definitions.ts#L323)
 
 Collection-level utilities for PowerSync.
 
@@ -27,7 +27,7 @@ Collection-level utilities for PowerSync.
 getMeta: () => PowerSyncCollectionMeta<TTable>;
 ```
 
-Defined in: [definitions.ts:322](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/definitions.ts#L322)
+Defined in: [definitions.ts:324](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/definitions.ts#L324)
 
 #### Returns
 

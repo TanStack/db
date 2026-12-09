@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/browser-db-sqlite-persistence",
-  "version": "1.0.0-rc.1.5",
+  "version": "1.0.0-rc.1.7",
   "description": "Browser wa-sqlite persisted collection adapter for TanStack DB",
   "author": "TanStack Team",
   "license": "MIT",
@@ -20,10 +20,11 @@
   ],
   "scripts": {
     "build": "vite build",
+    "test:build": "node ../../scripts/check-built-package.mjs --profile node16 --exclude-entrypoints ./wa-sqlite.wasm ./opfs-worker.js",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",
-    "test:oracles": "vitest --run --coverage.enabled=false tests/shared-driver-fairness-oracle.test.ts tests/opfs-page-lifecycle-oracle.test.ts tests/opfs-open-outcome-oracle.test.ts tests/opfs-worker-diagnostics-oracle.test.ts tests/opfs-request-order-oracle.test.ts tests/per-collection-coordinator-oracle.test.ts tests/persisted-options.test.ts",
+    "test:oracles": "vitest --run --coverage.enabled=false tests/shared-driver-fairness-oracle.test.ts tests/host-quiescence-oracle.test.ts tests/opfs-page-lifecycle-oracle.test.ts tests/opfs-open-outcome-oracle.test.ts tests/opfs-worker-diagnostics-oracle.test.ts tests/opfs-request-order-oracle.test.ts tests/per-collection-coordinator-oracle.test.ts tests/persisted-options.test.ts",
     "test:oracles:adapters-browser": "vitest --run --config vitest.adapter-oracles.config.ts",
     "test:opfs-fairness": "playwright test --config playwright.opfs.config.ts",
     "test:opfs-electric": "playwright test --config playwright.opfs-electric.config.ts",

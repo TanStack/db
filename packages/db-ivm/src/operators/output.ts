@@ -14,12 +14,11 @@ export class OutputOperator<T> extends UnaryOperator<T> {
   #fn: (data: MultiSet<T>) => void
 
   constructor(
-    id: number,
     inputA: DifferenceStreamReader<T>,
     outputWriter: DifferenceStreamWriter<T>,
     fn: (data: MultiSet<T>) => void,
   ) {
-    super(id, inputA, outputWriter)
+    super(inputA, outputWriter)
     this.#fn = fn
   }
 

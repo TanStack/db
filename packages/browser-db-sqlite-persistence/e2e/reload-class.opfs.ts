@@ -19,6 +19,7 @@ import {
   observeReload,
   reloadViolations,
 } from '../../db-sqlite-persistence-core/tests/reload-class-oracle'
+import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import type { BrowserWASQLiteDatabase } from '../src/index'
 import type {
   ReloadHistory,
@@ -41,6 +42,7 @@ export type ReloadClassResult =
 declare global {
   interface Window {
     __tanstackReloadClassOracle?: ReloadClassResult
+    runReloadClassHistory?: typeof runReloadClassHistory
   }
 }
 
@@ -101,19 +103,27 @@ function chromiumHost(databaseName: string): {
   }
 }
 
+async function runReloadClassHistory(
+  history: ReloadHistory,
+): Promise<Array<string>> {
+  // OPFS database names near 63 characters fail to open; keep them short.
+  const databaseName = `rc-${crypto.randomUUID().slice(0, 12)}.sqlite`
+  const { host, close } = chromiumHost(databaseName)
+  return withOracleCleanup(
+    async () => reloadViolations(history, await observeReload(host, history)),
+    [close],
+  )
+}
+
 async function run(): Promise<void> {
   const status = document.querySelector<HTMLOutputElement>(`#oracle-status`)
   const results = []
-  for (const [index, [name, history]] of fixedReloadHistories.entries()) {
-    // OPFS database names near 63 characters fail to open; keep them short.
-    const databaseName = `rc-${index}-${crypto.randomUUID().slice(0, 8)}.sqlite`
-    const { host, close } = chromiumHost(databaseName)
+  for (const [name, history] of fixedReloadHistories) {
     try {
-      const observation = await observeReload(host, history)
       results.push({
         name,
         history,
-        violations: reloadViolations(history, observation),
+        violations: await runReloadClassHistory(history),
       })
     } catch (error) {
       window.__tanstackReloadClassOracle = {
@@ -123,8 +133,6 @@ async function run(): Promise<void> {
       }
       if (status) status.value = `failed-before-checkpoint`
       return
-    } finally {
-      await close()
     }
   }
   window.__tanstackReloadClassOracle = {
@@ -135,4 +143,5 @@ async function run(): Promise<void> {
   if (status) status.value = `complete`
 }
 
-void run()
+window.runReloadClassHistory = runReloadClassHistory
+if (document.querySelector(`#oracle-status`)) void run()

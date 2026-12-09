@@ -15,7 +15,6 @@ import {
   wrappingSteps,
   wrappingSyncHistory,
 } from '../../db/tests/optimistic-history-oracle'
-import { declareOracle } from '../../db/tests/oracle-declaration'
 import { oracleProperty } from '../../db/tests/oracle-property'
 import { persistedCollectionOptions } from '../src'
 import type { CollectionConfig } from '@tanstack/db'
@@ -188,7 +187,7 @@ const insertThenUpdateBehindHeldStore: Array<OptimisticStep> = [
 // ---------------------------------------------------------------------------
 
 /** A wrapping history's generated body, without its settle-and-observe tail. */
-const bodyOf = (history: { steps: Array<OptimisticStep> }) =>
+const bodyOf = (history: { readonly steps: ReadonlyArray<OptimisticStep> }) =>
   history.steps.slice(0, history.steps.length - wrappingSteps([]).length)
 const row = (id: number, a: number): HistoryRow => ({ id, a, b: 0, c: 0 })
 
@@ -264,11 +263,6 @@ const abortReleasingHold = (
     { type: `release-store` },
   ]
 }
-
-declareOracle({
-  check: [checkOptimisticHistory],
-  model: [optimisticHistoryModel],
-})
 
 oracleProperty({
   id: `sqlite-persistence.optimistic-history`,

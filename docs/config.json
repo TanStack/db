@@ -72,28 +72,40 @@
       "label": "Collections",
       "children": [
         {
-          "label": "Convex Collection",
-          "to": "collections/convex-collection"
-        },
-        {
           "label": "Query Collection",
           "to": "collections/query-collection"
+        },
+        {
+          "label": "Neon Realtime Collection",
+          "to": "collections/neon-realtime-collection"
         },
         {
           "label": "Electric Collection",
           "to": "collections/electric-collection"
         },
         {
+          "label": "Convex Collection",
+          "to": "collections/convex-collection"
+        },
+        {
           "label": "TrailBase Collection",
           "to": "collections/trailbase-collection"
+        },
+        {
+          "label": "Supabase Collection",
+          "to": "collections/supabase-collection"
         },
         {
           "label": "RxDB Collection",
           "to": "collections/rxdb-collection"
         },
         {
-          "label": "PowerSync Collection",
+          "label": "PowerSync SQLite Collection",
           "to": "collections/powersync-collection"
+        },
+        {
+          "label": "PowerSync In-Memory Collection",
+          "to": "collections/powersync-direct-collection"
         },
         {
           "label": "IndexedDB Collection",
@@ -203,7 +215,7 @@
           "to": "reference/rxdb-db-collection/functions/rxdbCollectionOptions"
         },
         {
-          "label": "PowerSync Collection",
+          "label": "PowerSync SQLite Collection",
           "to": "reference/powersync-db-collection/index"
         },
         {
@@ -217,6 +229,18 @@
         {
           "label": "indexedDBCollectionOptions",
           "to": "reference/functions/indexedDBCollectionOptions"
+        },
+        {
+          "label": "Supabase DB Collection",
+          "to": "reference/supabase-db-collection/index"
+        },
+        {
+          "label": "supabaseCollectionOptions",
+          "to": "reference/supabase-db-collection/functions/supabaseCollectionOptions"
+        },
+        {
+          "label": "experimental_queryOnce",
+          "to": "reference/supabase-db-collection/functions/experimental_queryOnce"
         }
       ],
       "frameworks": [

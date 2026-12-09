@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/tauri-db-sqlite-persistence",
-  "version": "1.0.0-rc.1.5",
+  "version": "1.0.0-rc.1.7",
   "description": "Tauri SQLite persisted collection adapter for TanStack DB",
   "author": "TanStack Team",
   "license": "MIT",
@@ -18,6 +18,7 @@
   ],
   "scripts": {
     "build": "vite build",
+    "test:build": "node ../../scripts/check-built-package.mjs --profile node16",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",
