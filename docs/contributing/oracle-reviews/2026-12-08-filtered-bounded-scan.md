@@ -325,6 +325,131 @@ Open, for the maintainer:
   could serve an ordered read from an index that mixes Dates, numbers and
   strings. It refuses every mixed index today.
 
+## The index joins the numeric class (2026-12-09)
+
+The maintainer decided on 2026-12-09 that sorting is consistent: every
+production path that orders values orders them the same way, an index too
+orders bigint, boolean, number and Date by value (NaN and an invalid Date
+last), and the law has a production driver for each sorting path. This
+closes the first open item above.
+
+- **Law.** The mixed-kind law, changed with that decision as authority.
+  `comparison.scope-agreement` loses its exception for a bigint or a boolean
+  beside a numeric value of another type; `comparison.index-only-order`
+  loses the type-name order of bigint, boolean and number. The model loses
+  `indexNumericPlace`. Five new properties judge the same law, with the same
+  model, through a driver for each sorting path: `.index` (BTreeIndex and
+  BasicIndex `takeFromStart`, `take`, `rangeQuery`, natively and through
+  `ReverseIndex`), `.snapshot` (`currentStateAsChanges` with `orderBy`, on a
+  scan and on an eager index), `.live-query` (`orderBy` with and without
+  `limit`, rows arriving after preload), `.pooled-live-query` and
+  `.limited-snapshot` (one `requestLimitedSnapshot` page). A history is a set
+  of up to six rows of different kinds, at most one Temporal value; the model
+  groups the rows that the pair rule ties, and the check accepts any order
+  inside a group and a prefix for a bounded read. The design grammar trigger
+  "the work changes or simplifies an existing model" fired: the model loses a
+  branch, and the row model is the pair rule applied to a sort.
+- **Sorting paths.** The comparator, `src/utils/comparison.ts`
+  (`makeComparator`, `ascComparator`, `descComparator`): the comparator
+  properties. The index scope, `src/indexes/base-index.ts` (`compareFn`), as
+  `BTreeIndex` (`src/indexes/btree-index.ts`, its tree and
+  `take`/`takeFromStart`/`rangeQuery`) and `BasicIndex` store and read with
+  it, and `ReverseIndex` (`src/indexes/reverse-index.ts`): `.index`.
+  `getOrderedKeys` in `src/collection/change-events.ts`, on the index route
+  and the bounded and full scan: `.snapshot`. `processOrderBy` in
+  `src/query/compiler/order-by.ts` (the clause comparators and the source-row
+  comparator of the loader), compiled to the D2 order-by and top-k operators:
+  `.live-query`. `rowComparator` in `src/query/pooled-live-query.ts`:
+  `.pooled-live-query`. `requestLimitedSnapshot` in
+  `src/collection/subscription.ts`: `.limited-snapshot`. `@tanstack/db-ivm`
+  orders rows only with the comparator it receives; `compareKeys` orders
+  keys, not values. `buildCursor` in `src/utils/cursor.ts` builds a predicate
+  that the provider evaluates and encodes no local order: the cursor owners
+  judge it. `compareValues` serves the WHERE operators, which
+  `comparison.where-non-finite` and the WHERE owners judge.
+- **Reach.** Every declared state has a constructed history entered by five
+  bases in each campaign. Generated histories in the fixed and the random
+  campaign (100 runs for `.index`, 25 for the others) entered the RED state,
+  rows of bigint, boolean and number whose values order against their type
+  names: `.index` 9 and 7, `.snapshot` 2 and 0, `.live-query` 2 and 1,
+  `.pooled-live-query` 2 and 2, `.limited-snapshot` 2 and 3; scope agreement
+  1 and 0. "An ordered snapshot that an index serves" (values of one type
+  domain) is reached only by its constructed history.
+- **RED.** `pnpm --filter @tanstack/db exec vitest run --config
+  vitest.index-scans.config.ts tests/comparison-oracle.property.test.ts` on
+  `7c9aec8b8` with the oracle commit `99e0f99a6`: 34 failing units, 16 in
+  `.index`, 13 in `.limited-snapshot` and 5 in scope agreement. An index of
+  `10n`, `2`, `true` and `0.5` read `10n`, `true`, `0.5`, `2`. The snapshot,
+  live-query and pooled drivers passed: those paths sort in the values
+  scope.
+- **GREEN.** The same command after `e24f64fbf`, and the eight oracle files
+  of the config: 1415 tests pass (1419 after `f5d73121f`). The full
+  `@tanstack/db` suite at `4fc38d2db`: 441 files, 58686 tests pass, no type
+  errors.
+- **Mutants.** The original defect (`index ||` restored) fails 33 units in
+  the same three properties. Hand mutants of the paths that passed RED each
+  fail their driver: a reversed pooled row comparator (12 units), an orderBy
+  clause comparator that ignores the direction (11), an unsorted scan (9).
+  A bounded scan that admits a row tying its last row (`>=` to `>`)
+  survives: it changes only the order of tied rows, which the law leaves
+  free. Gap runs, `pnpm gap-report --package packages/db --source
+  src/utils/comparison.ts,src/collection/change-events.ts --config
+  vitest.index-scans.config.ts --seed 24910003 --contexts 4`, on one Arclet:
+
+  | Run | Commit | Function | Mutants | Killed | Gaps |
+  | --- | --- | --- | ---: | ---: | ---: |
+  | `eb9ebe66653b` | `7c9aec8b8` | `ascComparator` | 108 | 108 | 0 |
+  | `174c755e10e6` | `4fc38d2db` | `ascComparator` | 107 | 107 | 0 |
+  | `eb9ebe66653b` | `7c9aec8b8` | `descComparator` | 4 | 4 | 0 |
+  | `174c755e10e6` | `4fc38d2db` | `descComparator` | 4 | 4 | 0 |
+  | `eb9ebe66653b` | `7c9aec8b8` | `makeComparator` | 4 | 4 | 0 |
+  | `174c755e10e6` | `4fc38d2db` | `makeComparator` | 4 | 4 | 0 |
+  | `eb9ebe66653b` | `7c9aec8b8` | both files | 450 | 380 | 70 |
+  | `174c755e10e6` | `4fc38d2db` | both files | 449 | 379 | 70 |
+
+  Of 444 keys in both runs, one that was killed survived:
+  `indexObjectKind:binary-swap` (`||` for `&&` in the calendar test), which
+  the baseline killed only by a random history of scope agreement (two
+  Durations of negative seconds, whose field text orders against their
+  values). `f5d73121f` keeps that pair as a constructed history and a
+  calibration. Four `makeCheckedComparator` mutants that the baseline left
+  unreached crashed the new index drivers; the row drivers now record a
+  production error as the path's answer, and a checked comparator that
+  returns undefined fails 41 units under the mixed-kind law. Six keys of the
+  removed `index ||` condition are gone; the five keys of the new condition
+  are killed. One `makeCheckedComparator` key went from unreached to killed.
+  A partial run of the same command with `--contexts 1 --only` on those
+  eight keys (`utils/comparison.ts:M126`–`M129`, `M139`–`M141`, `M144`) at
+  `f5d73121f`, run `7ef73a43b32f` on Classic Arca: 8 killed, 0 gaps. The
+  `indexObjectKind` survivor falls to `scope agreement`, the four crashed
+  `makeCheckedComparator` mutants to `mixed-kind order`. A full rerun at
+  `f5d73121f` was not taken.
+- **Code weight.** `pnpm size:compare --files` against `191f411cd`: the
+  typical app (eager) is 479 raw and 175 gzip bytes smaller (474 and 170
+  before this change); `utils/comparison.js` shrinks by 138 bytes in all.
+  The `index ||` test is gone; the `index` argument stays, because the
+  Temporal and binary branches of an index still need it.
+- **Work added to a hot path.** None. The numbers-only path stays the first
+  statement of `ascComparator`, and the change removes one test from the
+  mixed-type branch.
+- **Limits.** One row of each kind and no nulls; within-kind order belongs to
+  the same-type properties. The snapshot index route only for values of one
+  type domain, because the planner admits no other. One
+  `requestLimitedSnapshot` page without a cursor.
+
+Open, for the maintainer:
+
+- `BaseIndex.supportsOrderOptimization` and `canOptimizeRangeFor` still
+  refuse an ordered read or a range over values of more than one type
+  domain. An index of mixed numeric values now orders them as a scan does,
+  so admission could treat bigint, boolean, number and Date as one domain.
+  Before that, a later `requestLimitedSnapshot` page must load the rows that
+  tie its boundary by the comparator: it loads them with `eq`, which misses
+  `2n` beside a boundary of `2`, and `index.take` then skips the tie. No
+  query reaches this today; a direct `setOrderByIndex` call does.
+- `compareOrderByValues` in `db-sqlite-persistence-core` is unchanged (out
+  of scope; an issue is being filed).
+
 ## The optimizer-throw fallback (2026-12-09)
 
 The maintainer approved this removal on 2026-12-09. It changes what a caller
