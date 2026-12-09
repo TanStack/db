@@ -70,7 +70,8 @@ not a timing claim.
   property cannot run on the parent: it calls the stored-row scan interface
   that this change redefines, so its failures there are not RED evidence.
 - **GREEN.** The same command passes all 135 tests on this branch. The whole
-  `@tanstack/db` suite passes at `764fb2be7`: 440 files, 58,244 tests.
+  `@tanstack/db` suite passes at `764fb2be7` and, after the code-weight
+  refactors below, at `5b765dc5d`: 440 files, 58,244 tests.
 - **Mutants.** `pnpm gap-report --package packages/db --source
   src/collection/change-events.ts,src/utils/comparison.ts --config
   vitest.index-scans.config.ts --seed 24910003 --contexts 4`, on the parent and
@@ -88,13 +89,34 @@ not a timing claim.
 
 ## Code weight
 
-`pnpm size:compare` against `191f411cd`: `@tanstack/db` grows by 111 bytes
-gzip and 66 bytes Brotli. The typical app (eager) grows by 220 raw bytes, 108
-gzip and 159 Brotli; its lazy chunk does not change. Per file, the growth is
-in `change-events.js` (+128 raw) and `comparison.js` (+79 raw).
+`pnpm size:compare` against `191f411cd`, at `5b765dc5d`: `@tanstack/db`
+shrinks by 113 bytes gzip and 180 bytes Brotli. The typical app (eager)
+shrinks by 189 raw bytes, 80 gzip and 25 Brotli; its lazy chunk does not
+change in raw bytes.
 
-The bounded selection and the numeric comparison are new branches, and this
-change found no equal reduction in the functions that it touches:
+The bounded selection and the numeric comparison alone grew the package by
+111 bytes gzip and the typical app by 220 raw bytes. These refactors of the
+code around them pay for that growth. None changes a result:
+
+| Refactor | Raw bytes |
+| --- | ---: |
+| `ascComparator` places nulls with one rule | -46 |
+| One collector and one filter test for key scans and row scans | -51 |
+| `optimizeCollectionExpression` states the unoptimized result once | -50 |
+| `ensureIndexForField` loses a field name that nothing read | -137 |
+| An index comparator reverses with one swap | -45 |
+| The single-use `scan` helper is inline | -10 |
+| An order term that is a field reference uses the single-row compiler | -26 |
+| `getCollectionIndexRuntime` is one expression | -44 |
+| A replay's baseline rows come from the collection's entries | -108 |
+| `auto-index.ts` loses its unreachable advice path | -121 |
+
+The typical app ships 29 bytes of the fourth row and none of the last: it
+does not load `auto-index.js` or the includes compiler. Brotli moved by up to 100 bytes in either
+direction between steps that each removed raw bytes, so the Brotli numbers
+are less stable than the raw and gzip numbers.
+
+Tried and not kept:
 
 - One scan loop over `keys()` and `get()` for both sources removed the
   synced-row branch, but it measured 1.00× on the filtered scan against 0.66×
@@ -104,6 +126,13 @@ change found no equal reduction in the functions that it touches:
 - Compiling the WHERE filter one time for the three paths that use it would
   move the throw of an expression that cannot compile ahead of the index
   path. That changes behavior, so the paths stay separate.
+- Without the empty-index tests of `findCollectionIndex` and
+  `optimizeCollectionExpression` (-40 raw, -3 gzip in the typical app), a
+  collection without an index reaches the index optimizer, and with it the
+  fallback after the optimizer throws. The tests stay.
+- One result array for every path of `currentStateAsChanges` (-47 raw) would
+  hold the rows of a scan that threw when the fallback scans again. Each
+  scan keeps its own array.
 
 ## Open gaps in the changed functions
 
