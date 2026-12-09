@@ -2428,6 +2428,21 @@ independent supplied values predict direct comparator signs and ties. The
 [round 6](oracle-reviews/comparison-unit-retirement-round-6.md) ledgers name
 the retired examples. Mixed-kind order, cross-realm values, modified built-ins,
 and public indexed reads are outside this transfer.
+Three more properties state which order `ascComparator` owes, because the
+order axioms also hold for a wrong but consistent order.
+`comparison.string-collation` predicts the sign of two strings under each
+`StringCollationConfig` mode: code units for lexical, an `Intl.Collator` of
+the history's locale and `numeric` option for locale, and the supplied
+function for custom, which must receive each compared pair of strings and no
+other value. `comparison.array-order` predicts the first differing element,
+then the lengths, for arrays of integers and nulls under either null
+placement. `comparison.symbol-order` holds the retained unit example for
+symbols over generated pairs: a symbol ties only with itself, two symbols
+order oppositely and repeatably, and a symbol follows a number. Each declared
+state has a constructed history, and each law has a calibration bound to one.
+The sign of a string beside a number, nested arrays, registered symbols, and
+the order of a Date, a Temporal value or another object beside a value of
+another kind are not claimed: the last has no stated contract.
 
 The [deep-equality oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/utils-oracle.property.test.ts)
 owns the transferred same-realm Date and RegExp equality boundaries: equal

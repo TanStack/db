@@ -139,11 +139,10 @@ Tried and not kept:
 These mutants survive on the parent and on this branch. This change does not
 close them, and no allowance exists for them.
 
-- `ascComparator`, 18: the locale collation branch, element-wise array
-  comparison, the Date and Temporal pair checks, and the order of primitives,
-  objects and symbols. The comparison owner checks order axioms, which a
-  length-only array comparison also satisfies. Killing these needs reference
-  orders for arrays, locale strings and reference kinds in that owner.
+- `ascComparator`, 2 of 18 (see "Comparator order laws" below): the Date
+  pair check and the Temporal pair check, each with `&&` replaced by `||`.
+  Both change only a Date or a Temporal value beside a value of another kind,
+  and no contract states that order.
 - `currentStateAsChanges`, 15: the production-only message of the refused
   limit (2), `optimizedOnly` on an unindexed WHERE (1), and the fallback after
   the index optimizer throws (12). `CurrentStateAsChangesOptions.optimizedOnly`
@@ -156,6 +155,64 @@ close them, and no allowance exists for them.
   prefilter returns the same rows. Only work separates it, and every history
   that builds a Collection reads `performance.now()` in `lifecycle.ts`, so the
   gap check judges no work there.
+
+## Comparator order laws
+
+The 18 gaps of `ascComparator` were open because the comparison owner checked
+order axioms, which a wrong but consistent order also satisfies. Three
+properties in `packages/db/tests/comparison-oracle.property.test.ts` now
+state the owed order.
+
+- **Law.** `comparison.string-collation`: two strings order by the configured
+  collation, and a custom function receives each compared pair of strings
+  and no other value. Authority: `StringCollationConfig` (lexical, locale
+  with `locale` and `localeOptions`, custom `compare(a: string, b: string)`).
+  `comparison.array-order`: the first differing element decides, then the
+  lengths, under either null placement. Authority: the owner's earlier array
+  laws (equal copies tie, a proper prefix comes first) and `CompareOptions`
+  nulls; "the first difference decides" follows PostgreSQL array comparison
+  and is this change's proposal. `comparison.symbol-order`: a symbol ties only
+  with itself, two symbols order oppositely and repeatably, and a symbol
+  follows a number. Authority: the retained unit example "gives symbols a
+  stable total order" in `comparison.test.ts`. The design grammar trigger
+  "three or more gaps in one function" fired; the model is one pure function
+  from the history with one branch for each pair kind.
+- **Reach.** Thirteen declared states: six for strings, four for arrays,
+  three for symbols. Each is entered by five constructed histories in the
+  fixed-seed campaign and five in the random campaign.
+- **Before and after.** No RED: production already met the three laws.
+  `pnpm --filter @tanstack/db exec vitest run
+  tests/comparison-oracle.property.test.ts` passes 274 tests before and after
+  the production edit.
+- **Mutants.** `pnpm gap-report --package packages/db --source
+  src/utils/comparison.ts --config vitest.index-scans.config.ts --seed
+  24910003 --contexts 4`, `ascComparator` only:
+
+  | Run | Production | Mutants | Killed | Gaps |
+  | --- | --- | ---: | ---: | ---: |
+  | `565097473531` | `008d082f8`, earlier owner | 98 | 80 | 18 |
+  | `e325a07aab95` | `008d082f8`, three new laws | 98 | 93 | 5 |
+  | `d85870ff26a3` | reference kinds simplified | 90 | 88 | 2 |
+
+  The new laws kill 13: `custom collation calls` 1, `string collation` 3,
+  `array order` 4, `symbol order` 5. Three survivors of the second run could
+  change no sign: `>` against `>=` between kinds that differ, and two on the
+  separate exit for an identical symbol, whose identity sequence already
+  gives zero. The production edit removes that code: the kinds order by their
+  difference, and the outer test and the symbol exit are gone. Of 292 keys
+  shared with the first run, none that was killed survives; 14 keys are gone
+  and all 6 new keys are killed. Fifteen calibrations, each bound to a
+  constructed history, fail under their named law.
+- **Code weight.** `pnpm size:compare --base HEAD --exact-base --packages db`
+  for the production edit: `@tanstack/db` shrinks by 23 minified bytes, 12
+  gzip and 37 Brotli; the typical app (eager) by 23 raw and 9 gzip.
+- **Limits.** Strings over seven characters of the Basic Multilingual Plane,
+  the locales `en` and `sv` with the `numeric` option, and one custom
+  function; arrays of at most four integers or nulls, not nested;
+  unregistered symbols. The sign of a string beside a number is not claimed.
+  The two open gaps need a law for a Date or a Temporal value beside a value
+  of another kind: today a number precedes either, another object orders
+  against either by first use, and an index orders a Date as its timestamp.
 
 ## Limits
 
