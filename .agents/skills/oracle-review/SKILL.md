@@ -64,7 +64,8 @@ applicability, and migration cost. Existing behavior does not establish its own
 correctness; a preference does not establish a contract violation.
 
 Audit the change for the shortcuts that
-[the scoring section](../../../AGENTS.md#how-oracle-work-is-scored) penalizes.
+[the requirements for oracle-owned changes](../../../AGENTS.md#changing-behavior-in-an-oracle-owned-area)
+rule out.
 Report each one as a finding:
 
 - A production change without a RED result from the extended oracle on the

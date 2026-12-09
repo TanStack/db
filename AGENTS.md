@@ -72,13 +72,12 @@ Run `pnpm lint:changed` and typecheck the affected packages.
 
 <!-- END @tanstack/oracles -->
 
-## How oracle work is scored
+## Changing behavior in an oracle-owned area
 
-Every behavior change in an area that an oracle owns has two possible paths.
-The maintainer runs hostile auditors on every pull request. The auditors look
-for the shortcuts listed below and report each one. Pick the path with this in
-mind: a shortcut does not finish the task sooner. It moves the work into
-review, where it costs more.
+A change in an area that an oracle owns is done when it meets the
+requirements below, and every pull request is reviewed against them. Take the
+oracle-first path because it is cheaper overall: a shortcut moves the same
+work into review rounds, where each fix tends to break a neighboring law.
 
 ### Installed oracle skills
 
@@ -143,7 +142,7 @@ inherit a clean model of the subsystem that they can extend in place.
 Change production first, then adjust the oracle until it passes: relax a
 comparison, add an exclusion, change a model rule to match the new output, or
 add one fixed history. The tests pass, but nothing shows that the oracle can
-see the defect class. Auditors find the gap. Each finding costs a fix, a new
+see the defect class. Review finds the gap. Each finding costs a fix, a new
 witness, and another review round, and the next fix often breaks a
 neighboring law that the oracle still cannot see.
 
@@ -154,9 +153,7 @@ its first run, and the fix that followed made the rule smaller. The result is
 usually the same code, after much more work, rework, and maintainer
 frustration.
 
-### Extra credit
-
-Work earns extra credit for:
+### Strong evidence includes
 
 - an oracle improvement that has proof: a declared reach, a RED result on the
   parent commit, a GREEN result, and a mutant that fails.
@@ -165,10 +162,7 @@ Work earns extra credit for:
 - a production change that is clean and light in shipped bytes, especially one
   that removes states, branches, or recovery paths.
 
-### Penalties
-
-Auditors penalize these shortcuts heavily, and a pull request that contains one
-is not ready:
+### A pull request is not ready if it contains any of these
 
 - **Production first:** a production change in an oracle-owned area without a
   RED result from the extended oracle on the code before the change.
