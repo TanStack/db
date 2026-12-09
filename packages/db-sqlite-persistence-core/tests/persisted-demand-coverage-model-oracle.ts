@@ -73,7 +73,7 @@ import type { CollectionStatus, LoadSubsetOptions } from '@tanstack/db'
  *   SQLite whether or not a load asked for it.
  * - To read a load's rows, the model evaluates the load's own filter, cursor,
  *   order, and limit over those rows. Ties break by key, as the SQLite
- *   adapter's `ORDER BY ..., key ASC` does.
+ *   adapter's in-memory order does.
  * - A record holds a row count and, for a limited load, its row keys. The
  *   production record holds the same facts; the model computes them itself.
  * - Two loads have the same demand when their request data asks for the same
