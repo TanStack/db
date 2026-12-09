@@ -69,7 +69,8 @@ not a timing claim.
   optimistic-state checks of that property pass on the parent. The host
   property cannot run on the parent: it calls the stored-row scan interface
   that this change redefines, so its failures there are not RED evidence.
-- **GREEN.** The same command passes all 135 tests on this branch.
+- **GREEN.** The same command passes all 135 tests on this branch. The whole
+  `@tanstack/db` suite passes at `764fb2be7`: 440 files, 58,244 tests.
 - **Mutants.** `pnpm gap-report --package packages/db --source
   src/collection/change-events.ts,src/utils/comparison.ts --config
   vitest.index-scans.config.ts --seed 24910003 --contexts 4`, on the parent and
@@ -84,6 +85,25 @@ not a timing claim.
   survived on the parent are killed. All 48 new keys are killed. The eight
   mutants that remove the stored-row prefilter or the retained prefix change
   no result; the work bound of the host property kills them.
+
+## Code weight
+
+`pnpm size:compare` against `191f411cd`: `@tanstack/db` grows by 111 bytes
+gzip and 66 bytes Brotli. The typical app (eager) grows by 220 raw bytes, 108
+gzip and 159 Brotli; its lazy chunk does not change. Per file, the growth is
+in `change-events.js` (+128 raw) and `comparison.js` (+79 raw).
+
+The bounded selection and the numeric comparison are new branches, and this
+change found no equal reduction in the functions that it touches:
+
+- One scan loop over `keys()` and `get()` for both sources removed the
+  synced-row branch, but it measured 1.00× on the filtered scan against 0.66×
+  with the branch. The branch stays.
+- The index-scope numeric shortcut, the `filterFn &&` test of the prefilter,
+  and the `row &&` guard of the stored-row scan are removed.
+- Compiling the WHERE filter one time for the three paths that use it would
+  move the throw of an expression that cannot compile ahead of the index
+  path. That changes behavior, so the paths stay separate.
 
 ## Open gaps in the changed functions
 
