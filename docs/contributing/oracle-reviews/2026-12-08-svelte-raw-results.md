@@ -141,3 +141,13 @@ and missing generated reactive/identity observations described above, and fixed
 both. No known reachable violation remains inside the stated raw-result domain.
 This does not establish whole-PR readiness until the final pushed head's CI
 finishes. Approval holds on the fork's workflows were explicitly released.
+
+## Follow-up correction to this revision's coverage claims
+
+The independent multi-model review found that this revision's `callback` input
+actually exercised a zero-argument getter. It also found rawness was observed
+outside tracking, result shape was normalized away, and map identity did not
+reject stale extra keys. Do not cite this revision's GREEN as covering those
+four distinctions. They are repaired and independently challenged in
+[the follow-up record](2026-12-08-svelte-review-follow-up.md), which preserves
+this revision's evidence and its historical process limits.
