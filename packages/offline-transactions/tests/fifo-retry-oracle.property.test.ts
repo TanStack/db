@@ -43,6 +43,10 @@ import type { OfflineTransaction } from '../src/types'
  *   the outbox deletion. If recording the `deletion-pending` phase or
  *   removing the row fails, the caller rejects with the storage error and
  *   the executor stops: it processes no queued peer.
+ * - A stopped executor recovers on the next commit once storage works: it
+ *   retries the failed removal without calling the provider again, then runs
+ *   the queued rows in creation order. The settled caller is not settled
+ *   twice.
  *
  * Fault injection: each transaction's attempt plan is part of the history.
  * The provider fails a planned number of times with a retriable error, then
@@ -193,6 +197,33 @@ function playOut({ plans }: History, untilRetry: boolean): State {
   return { calls, outbox: [...remaining], settled }
 }
 
+/**
+ * What the public observations show once storage works again and the stopped
+ * executor has recovered: the settled row is removed without a provider call
+ * or a second settlement, and the rows behind it run to the end.
+ */
+function recoveredState(history: History): State {
+  const { plans } = history
+  const base = playOut(history, false)
+  const stop = plans.findIndex(
+    (entry) => entry.final === `success` && entry.storageFault !== `none`,
+  )
+  if (stop < 0) return base
+  const calls = [...base.calls]
+  const settled = [...base.settled]
+  for (let index = stop + 1; index < plans.length; index++) {
+    const { failures, final } = plans[index]!
+    for (let attempt = 0; attempt <= failures; attempt++)
+      calls.push(idOf(index))
+    settled.push(
+      final === `permanent`
+        ? { id: idOf(index), outcome: `rejected`, message: permanent(index) }
+        : { id: idOf(index), outcome: `fulfilled` },
+    )
+  }
+  return { calls, outbox: [], settled }
+}
+
 /** Timers an executor with nothing left to run may hold: none (idle law). */
 const idleTimers = 0
 
@@ -207,6 +238,7 @@ function fifoModel(history: History) {
     [`just before deadline`, queued],
     [`at deadline`, playOut(history, true)],
     [`after every retry`, playOut(history, false)],
+    [`after recovery`, recoveredState(history)],
   ])
 }
 
@@ -226,20 +258,21 @@ const measuredStates = [
 /**
  * Which probe-bound states a history enters, from its plans alone. The
  * executor plays the plans in order and stops at the first storage fault
- * (`stop`), so only the plans up to it run. A plan at `index` has a queued
- * peer when `index < last`: the rows behind it are still waiting.
+ * (`stop`) and, once storage works again, recovers and plays the rest, so
+ * every plan runs. Only the first fault is a fault: storage then works. A
+ * plan at `index` has a queued peer when `index < last`: the rows behind it
+ * are still waiting.
  */
 function predictedStates({ plans }: History): Record<string, boolean> {
   const last = plans.length - 1
   const stop = plans.findIndex(
     (entry) => entry.final === `success` && entry.storageFault !== `none`,
   )
-  const played = stop < 0 ? plans : plans.slice(0, stop + 1)
   return {
-    [retryBeforePeer]: played.some(
+    [retryBeforePeer]: plans.some(
       (entry, index) => entry.failures > 0 && index < last,
     ),
-    [permanentBeforePeer]: played.some(
+    [permanentBeforePeer]: plans.some(
       (entry, index) => entry.final === `permanent` && index < last,
     ),
     [phaseWriteFault]: stop >= 0 && plans[stop]!.storageFault === `phase`,
@@ -273,11 +306,14 @@ async function driveFifo(
     // A storage fault stops the executor, which logs the failed retry batch.
     warn = vi.spyOn(console, `warn`).mockImplementation(() => {})
     // Fails the planned phase write or deletion for one transaction.
+    // Set once the stopped executor is asked to recover: storage works again.
+    let healed = false
     const storage = new (class extends FakeStorageAdapter {
       override async set(key: string, value: string): Promise<void> {
         const index = plans.findIndex((_, i) => key.endsWith(idOf(i)))
         if (
           index >= 0 &&
+          !healed &&
           plans[index]!.storageFault === `phase` &&
           value.includes(`"deletion-pending"`)
         )
@@ -286,7 +322,7 @@ async function driveFifo(
       }
       override async delete(key: string): Promise<void> {
         const index = plans.findIndex((_, i) => key.endsWith(idOf(i)))
-        if (index >= 0 && plans[index]!.storageFault === `delete`) {
+        if (index >= 0 && !healed && plans[index]!.storageFault === `delete`) {
           observe(`reach`, deletionFault)
           throw new Error(storageFailure(index))
         }
@@ -368,6 +404,14 @@ async function driveFifo(
       await vi.advanceTimersToNextTimerAsync()
     await record(`after every retry`)
     if ((await outbox.getAll()).length === 0) observe(`reach`, `queue drained`)
+    // Storage works again. A new commit recovers a stopped executor before it
+    // admits work, then the queue runs on.
+    healed = true
+    await executor.recover()
+    await executor.executeAll()
+    for (let step = 0; step < TIMER_STEPS && vi.getTimerCount() > 0; step++)
+      await vi.advanceTimersToNextTimerAsync()
+    await record(`after recovery`)
     observe(`idle`, vi.getTimerCount())
   } catch (error) {
     primary = error
@@ -467,7 +511,7 @@ const ok: Plan = { failures: 0, final: `success`, storageFault: `none` }
 oracleProperty({
   id: `offline.fifo-retry`,
   law: {
-    statement: `The executor runs transactions one at a time in creation order: a ready tail waits for a delayed or retrying head, eligible work runs when its deadline passes, a permanent failure lets queued rows continue, a failed phase write or deletion rejects its caller with the storage error and stops the queue, and an executor with nothing left to run holds no timer.`,
+    statement: `The executor runs transactions one at a time in creation order: a ready tail waits for a delayed or retrying head, eligible work runs when its deadline passes, a permanent failure lets queued rows continue, a failed phase write or deletion rejects its caller with the storage error and stops the queue until the next commit finds storage working, which removes the settled row without another provider call and runs the queued rows, and an executor with nothing left to run holds no timer.`,
     authority: `packages/offline-transactions/README.md: FIFO Sequential Processing, Retry decisions, and offline-execution settlement; the eligibility boundary from KeyScheduler-oracle.property.test.ts; the idle law is the maintainer's decision of 2026-11-06 (an idle spin is a bad bug)`,
     limits: `An online executor with one mutation function, no retry hooks, and jitter off; no leadership changes; no storage fault on a permanent failure's removal; backoff lengths are not judged, and timer counts and polling strategy only once nothing is left to run; at most 1000 retry timers after the deadline; liveness on a controlled clock, not wall-clock latency.`,
   },
@@ -476,6 +520,7 @@ oracleProperty({
   owns: [
     `src/executor/TransactionExecutor.ts#TransactionExecutor.executeAll`,
     `src/executor/TransactionExecutor.ts#TransactionExecutor.clear`,
+    `src/executor/TransactionExecutor.ts#TransactionExecutor.recover`,
   ],
   histories: {
     arbitrary: fifoHistory,
