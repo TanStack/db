@@ -115,3 +115,18 @@ receiving paths and committed `flushSync` checkpoints. Other framework drivers,
 SSR/hydration, optimistic settlement and earlier publication cuts keep their
 existing owners. The optimization's benchmark is workload-specific and has no
 DOM rendering. Identity and cloning are not maintained contract claims.
+
+## Paired gap evidence
+
+The final non-provisional report (`aeb5c81bed19`, final-report directory) passes
+all seven baseline oracle files and has no nondeterministic tests. Across 161
+mutations it records 91 registered kills, 49 survivors, 12 unreached and nine
+production crashes. The main comparison (`95299541cf04`) had 86 kills and 75
+gaps. All 160 shared stable keys preserve prior kills; the one new initializer
+key is killed. All 70 remaining gap keys were already gaps in the baseline.
+
+The [anchored inventory](2026-12-08-svelte-gap-report.md) retains every remaining
+key and its baseline outcome. These are not claimed closed or dismissed as
+pre-existing. The repository's changed-function allowance gate remains open
+until the maintainer decides whether these anchored gaps block this one-line
+performance change. No new API law is proposed to reject allowed designs.
