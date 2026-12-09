@@ -2863,7 +2863,7 @@ oracleProperty({
  * collection.currentStateAsChanges({ orderBy: [asc(row.meta.rank)] })
  * // → throws `failure`, when the answer depends on row 1's rank
  * // → throws `failure` or returns the one possible answer, when it does not
- * collection.currentStateAsChanges({ where: eq(row.tag, 'x'), orderBy })
+ * collection.currentStateAsChanges({ where: gt(row.group, 0), orderBy })
  * // → returns the ordered rows, when row 1 fails `where`
  * ```
  *
@@ -2907,10 +2907,13 @@ oracleProperty({
  * field term, the index reads every row when it is built, the build fails
  * with a warning, and the snapshot scans. So no index ever orders a row
  * whose read throws, and the eager history is the witness of that route.
+ * WHERE is an equality, which the stored-row prefilter tests before the scan
+ * visits a row, or a comparison, which only the full predicate tests. The
+ * second is where a scan that reads order terms before WHERE shows.
  *
  * Limits: integer ranks 0 to 3, `null` and `undefined`; the throwing term is
  * a nested field or `coalesce` of it, alone or after one integer field; WHERE
- * is absent or one equality on another field; at most eight synced rows, two
+ * is absent, one equality, or one comparison, on another field; at most eight synced rows, two
  * optimistic inserts and two optimistic deletes; at most two throwing rows;
  * limits 1 to 3 plus the zero and unbounded snapshots. A WHERE that reads
  * the throwing path has no owner for "a throwing predicate rejects the row",
@@ -2933,8 +2936,9 @@ type ThrowCase = {
   computed: boolean
   // Order by the `group` field first, so the rank is the second term.
   afterGroup: boolean
-  // WHERE `tag = 'x'`.
-  filtered: boolean
+  // WHERE `tag = 'x'`, which the stored-row prefilter also tests, or
+  // `group > 0`, which only the full predicate tests.
+  filter: `none` | `tag` | `group`
   eager: boolean
   limit: number
   rows: Array<ThrowRow>
@@ -2954,12 +2958,19 @@ const throwStates = {
   untied: `no row ties the throwing row on the first term`,
   cut: `the limit cuts the tie group of the throwing row`,
   rejected: `WHERE rejects every row whose order read throws`,
+  compared: `only the full predicate rejects the row whose order read throws`,
   hidden: `an optimistic delete hides the row whose order read throws`,
   eager: `eager indexing cannot index the throwing row`,
 } as const
 
 const throwLaw = `throwing order read`
 const errorOfRow = (key: number) => `threw the error of row ${key}`
+
+// SQL equality and comparison over non-null fields.
+const passesThrowFilter = (
+  { tag, group }: ThrowRow,
+  filter: ThrowCase[`filter`],
+) => (filter === `tag` ? tag === `x` : filter === `none` || group > 0)
 
 /** The visible rows: synced rows less the deleted ones, then the inserts. */
 function visibleThrowRows(history: ReadonlyHistory<ThrowCase>) {
@@ -2983,7 +2994,7 @@ function owedThrowSnapshot(
   const visible = visibleThrowRows(history)
   const ordered = iteration
     .flatMap((key) => visible.get(key) ?? [])
-    .filter((entry) => !history.filtered || entry.tag === `x`)
+    .filter((entry) => passesThrowFilter(entry, history.filter))
   const throwing = ordered.filter(({ rank }) => rank === `throws`)
   const ranks = [
     ...new Set(
@@ -3049,10 +3060,7 @@ function enteredThrowStates(
   )
   enter(throwStates.second, depends && history.afterGroup)
   enter(throwStates.bounded, bounded.answers.length > 1)
-  enter(
-    throwStates.filtered,
-    depends && history.filtered && all.ordered.length < visible.length,
-  )
+  enter(throwStates.filtered, depends && all.ordered.length < visible.length)
   enter(
     throwStates.optimistic,
     depends && all.throwing.some(({ key }) => inserted.has(key)),
@@ -3073,6 +3081,13 @@ function enteredThrowStates(
   enter(
     throwStates.rejected,
     all.throwing.length === 0 && all.ordered.length > 1 && throwsAt(visible),
+  )
+  enter(
+    throwStates.compared,
+    history.filter === `group` &&
+      all.throwing.length === 0 &&
+      all.ordered.length > 1 &&
+      throwsAt(visible),
   )
   enter(
     throwStates.hidden,
@@ -3165,9 +3180,12 @@ async function driveThrowingOrder(
           compareOptions: history.term,
         },
       ]
-      const where = history.filtered
-        ? new Func(`eq`, [new PropRef([`tag`]), new Value(`x`)])
-        : undefined
+      const where =
+        history.filter === `none`
+          ? undefined
+          : history.filter === `tag`
+            ? new Func(`eq`, [new PropRef([`tag`]), new Value(`x`)])
+            : new Func(`gt`, [new PropRef([`group`]), new Value(0)])
       const snapshot = (limit: number | undefined): ThrowSnapshot => {
         try {
           return collection
@@ -3265,7 +3283,7 @@ const throwCase: fc.Arbitrary<ThrowCase> = fc.record({
   groupTerm: termArbitrary,
   computed: fc.boolean(),
   afterGroup: fc.boolean(),
-  filtered: fc.boolean(),
+  filter: fc.constantFrom(`none` as const, `tag` as const, `group` as const),
   eager: fc.boolean(),
   limit: fc.integer({ min: 1, max: 3 }),
   rows: fc.uniqueArray(
@@ -3318,7 +3336,7 @@ const throwingBase = (history: ThrowCase): ThrowCase => ({
   ...history,
   computed: false,
   afterGroup: false,
-  filtered: false,
+  filter: `none`,
   eager: false,
   inserts: [],
   deletes: [],
@@ -3392,8 +3410,19 @@ const throwConstructions: ReadonlyArray<ConstructedHistory<ThrowCase>> = [
       ...throwingBase(history),
       computed: history.computed,
       afterGroup: history.afterGroup,
-      filtered: true,
+      filter: `tag`,
       rows: [rankedRow(0, 2), throwingRow(1, 1, `y`), rankedRow(2, 1)],
+    }),
+  },
+  {
+    name: `the throwing row fails a comparison in WHERE`,
+    enters: [throwStates.rejected, throwStates.compared],
+    build: (history): ThrowCase => ({
+      ...throwingBase(history),
+      computed: history.computed,
+      afterGroup: history.afterGroup,
+      filter: `group`,
+      rows: [rankedRow(0, 2), throwingRow(1, 0), rankedRow(2, 1)],
     }),
   },
   {
@@ -3402,11 +3431,11 @@ const throwConstructions: ReadonlyArray<ConstructedHistory<ThrowCase>> = [
     build: (history): ThrowCase => ({
       ...throwingBase(history),
       computed: history.computed,
-      filtered: true,
+      filter: history.filter === `group` ? `group` : `tag`,
       rows: [
         rankedRow(0, 2),
         throwingRow(1),
-        { ...rankedRow(2, 1), tag: `y` },
+        { ...rankedRow(2, 1, 0), tag: `y` },
         rankedRow(3, 1),
       ],
     }),
@@ -3463,7 +3492,7 @@ oracleProperty({
   law: {
     statement: `For every ordered snapshot, if two values of an order read that throws give different answers, currentStateAsChanges throws the error of a throwing read of a visible row that passes WHERE; if every value gives one answer, it returns that answer or throws such an error.`,
     authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: when reading an orderBy term throws, the snapshot throws that error; it does not sort the row as nullish and it does not skip the row. Order terms are read "only when a comparison needs it" (getOrderedKeys). cursor.filtered-bounded-scan: the order applies to the visible rows that pass WHERE, as ORDER BY does in PostgreSQL and SQLite.`,
-    limits: `Integer ranks 0 to 3, null and undefined; the throwing term is a nested field or coalesce of it, alone or after one integer field; WHERE absent or one equality on another field; at most eight synced rows, two optimistic inserts, two optimistic deletes and two throwing rows; limits 1 to 3 plus the zero and unbounded snapshots. A WHERE that reads the throwing path, optimizedOnly, a manual index, a write of a throwing row under an index, the warning of a failed eager build, and a subscription's snapshot request are outside.`,
+    limits: `Integer ranks 0 to 3, null and undefined; the throwing term is a nested field or coalesce of it, alone or after one integer field; WHERE absent, one equality, or one comparison, on another field; at most eight synced rows, two optimistic inserts, two optimistic deletes and two throwing rows; limits 1 to 3 plus the zero and unbounded snapshots. A WHERE that reads the throwing path, optimizedOnly, a manual index, a write of a throwing row under an index, the warning of a failed eager build, and a subscription's snapshot request are outside.`,
   },
   owns: [`src/collection/change-events.ts#currentStateAsChanges`],
   histories: {
@@ -3511,6 +3540,14 @@ oracleProperty({
       law: throwLaw,
       history: { constructed: `the throwing row fails WHERE` },
       corrupt: corruptThrowingOrder({ unbounded: errorOfRow(1) }),
+    },
+    {
+      name: `reads the order term of a row before a comparison rejects it`,
+      law: throwLaw,
+      history: {
+        constructed: `the throwing row fails a comparison in WHERE`,
+      },
+      corrupt: corruptThrowingOrder({ bounded: errorOfRow(1) }),
     },
     {
       name: `throws the error of a row that an optimistic delete hides`,

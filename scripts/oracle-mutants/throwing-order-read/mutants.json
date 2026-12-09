@@ -1,0 +1,34 @@
+[
+  {
+    "id": "order-read-swallowed-as-undefined",
+    "source": "src/collection/change-events.ts",
+    "find": "      extract: compileSingleRowExpression(\n        expression.type === `ref` ? new PropRef(expression.path) : expression,\n      ),",
+    "replace": "      extract: ((read) => (row: Record<string, unknown>) => {\n        try {\n          return read(row)\n        } catch {\n          return undefined\n        }\n      })(compileSingleRowExpression(\n        expression.type === `ref` ? new PropRef(expression.path) : expression,\n      )),",
+    "intent": "catch an order read that throws and order the row as nullish",
+    "author": "throwing_order_read_test_agent"
+  },
+  {
+    "id": "order-read-rethrown-as-another-error",
+    "source": "src/collection/change-events.ts",
+    "find": "      extract: compileSingleRowExpression(\n        expression.type === `ref` ? new PropRef(expression.path) : expression,\n      ),",
+    "replace": "      extract: ((read) => (row: Record<string, unknown>) => {\n        try {\n          return read(row)\n        } catch (error) {\n          throw new Error(String(error))\n        }\n      })(compileSingleRowExpression(\n        expression.type === `ref` ? new PropRef(expression.path) : expression,\n      )),",
+    "intent": "replace the error of a throwing order read with a new error of the same text",
+    "author": "throwing_order_read_test_agent"
+  },
+  {
+    "id": "order-read-skips-the-row",
+    "source": "src/collection/change-events.ts",
+    "find": "    if (last && compare(row, last) >= 0) return\n",
+    "replace": "    try {\n      for (const { extract } of clauses) extract(row.value)\n    } catch {\n      return\n    }\n    if (last && compare(row, last) >= 0) return\n",
+    "intent": "leave a row whose order read throws out of the snapshot",
+    "author": "throwing_order_read_test_agent"
+  },
+  {
+    "id": "order-read-before-where",
+    "source": "src/collection/change-events.ts",
+    "find": "  scanRows(whereFilter, (key, value) => {\n",
+    "replace": "  scanRows(undefined, (key, value) => {\n    for (const { extract } of clauses) extract(value as Record<string, unknown>)\n    if (whereFilter && !whereFilter(value)) return\n",
+    "intent": "read the order terms of a row before WHERE rejects it",
+    "author": "throwing_order_read_test_agent"
+  }
+]
