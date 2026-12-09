@@ -334,8 +334,8 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
   if (optimizedOnly) {
     return
   }
-  // A zero limit returns no row, so it reads none.
-  if (limit === 0) return []
+  // A limit of zero or less returns no row, so it reads none.
+  if (limit! <= 0) return []
 
   // Evaluate each ordering term only when a comparison needs it.
   const clauses = orderBy.map((clause) => {
@@ -365,11 +365,11 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
     return 0
   }
 
-  // A scan with a positive limit holds at most twice that limit. At that size
-  // it keeps only the ordered prefix, and a later row enters only when it
-  // sorts before the last row of that prefix: a row that ties it stays behind
-  // it. Without a positive limit it keeps every row.
-  const keep = limit! > 0 ? limit! : Infinity
+  // A bounded scan holds at most twice its limit. At that size it keeps only
+  // the ordered prefix, and a later row enters only when it sorts before the
+  // last row of that prefix: a row that ties it stays behind it. Without a
+  // limit it keeps every row.
+  const keep = limit ?? Infinity
   let last: (typeof rows)[number] | undefined
   scanRows(whereFilter, (key, value) => {
     const row = { key, value: value as Record<string, unknown>, terms: [] }
