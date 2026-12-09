@@ -760,12 +760,6 @@
     "template": "Live query graph failed",
     "literals": ["Live query graph failed"]
   },
-  "213": {
-    "file": "collection/change-events.ts",
-    "template": "${collection.id ? `[${collection.id}] ` : ``}Error processing where clause, falling back to full scan:",
-    "literals": ["Error processing where clause, falling back to full scan:"],
-    "kind": "warning"
-  },
   "214": {
     "file": "collection/cleanup-queue.ts",
     "template": "Error in CleanupQueue task:",

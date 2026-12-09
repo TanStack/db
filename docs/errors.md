@@ -2260,16 +2260,6 @@ Development builds show this message, with `${...}` replaced by values:
 Live query graph failed
 ```
 
-<a id="warning-213"></a>
-
-## Warning 213: `collection/change-events.ts`
-
-Development builds show this message, with `${...}` replaced by values:
-
-```text
-${collection.id ? `[${collection.id}] ` : ``}Error processing where clause, falling back to full scan:
-```
-
 <a id="error-214"></a>
 
 ## Error 214: `collection/cleanup-queue.ts`

@@ -15,7 +15,7 @@ import {
 } from '../query/equality-conjunct.js'
 import { makeComparator } from '../utils/comparison.js'
 import { buildCompareOptions } from '../query/compiler/order-by'
-import { codedMessage, codedWarning, devBuild } from '../error-message.js'
+import { codedMessage, devBuild } from '../error-message.js'
 import type {
   ChangeMessage,
   CollectionLike,
@@ -188,35 +188,23 @@ export function currentStateAsChanges<
   }
 
   const expression = options.where
-  try {
-    // Try to optimize the query using indexes
-    const optimizationResult = optimizeCollectionExpression(
-      expression,
-      collection,
-    )
+  // Try to optimize the query using indexes
+  const optimizationResult = optimizeCollectionExpression(
+    expression,
+    collection,
+  )
 
-    if (optimizationResult.canOptimize) {
-      // Use index optimization. When the index lookup is inexact, the keys
-      // are a superset of the true result (some conditions could not be
-      // served by an index), so re-check each row against the full expression.
-      const filterFn = optimizationResult.isExact
-        ? undefined
-        : createFilterFunctionFromExpression(expression)
-      return collect(filterFn, optimizationResult.matchingKeys)
-    }
-    if (!options.optimizedOnly)
-      return collect(createFilterFunctionFromExpression(expression))
-  } catch (error) {
-    // If anything goes wrong with the where clause, fall back to full scan
-    console.warn(
-      devBuild() && process.env.NODE_ENV !== `production`
-        ? `${collection.id ? `[${collection.id}] ` : ``}Error processing where clause, falling back to full scan:`
-        : codedWarning(213, { id: collection.id }),
-      error,
-    )
-    const filter = createFilterFunctionFromExpression(expression)
-    if (!options.optimizedOnly) return collect(filter)
+  if (optimizationResult.canOptimize) {
+    // Use index optimization. When the index lookup is inexact, the keys
+    // are a superset of the true result (some conditions could not be
+    // served by an index), so re-check each row against the full expression.
+    const filterFn = optimizationResult.isExact
+      ? undefined
+      : createFilterFunctionFromExpression(expression)
+    return collect(filterFn, optimizationResult.matchingKeys)
   }
+  if (!options.optimizedOnly)
+    return collect(createFilterFunctionFromExpression(expression))
 }
 
 /**
