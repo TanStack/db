@@ -13,7 +13,7 @@ Implementation of powerSyncCollectionOptions that handles both schema and non-sc
 function powerSyncCollectionOptions<TTable>(config): EnhancedPowerSyncCollectionConfig<TTable, OptionalExtractedTable<TTable>, never>;
 ```
 
-Defined in: [powersync.ts:89](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/powersync.ts#L89)
+Defined in: [powersync.ts:90](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/powersync.ts#L90)
 
 Creates a PowerSync collection configuration with basic default validation.
 Input and Output types are the SQLite column types.
@@ -66,7 +66,7 @@ const collection = createCollection(
 function powerSyncCollectionOptions<TTable, TSchema>(config): CollectionConfig<InferPowerSyncOutputType<TTable, TSchema>, string, TSchema, PowerSyncCollectionUtils<TTable>> & object & object;
 ```
 
-Defined in: [powersync.ts:146](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/powersync.ts#L146)
+Defined in: [powersync.ts:147](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/powersync.ts#L147)
 
 Creates a PowerSync collection configuration with schema validation.
 
@@ -141,7 +141,7 @@ const collection = createCollection(
 function powerSyncCollectionOptions<TTable, TSchema>(config): CollectionConfig<InferPowerSyncOutputType<TTable, TSchema>, string, TSchema, PowerSyncCollectionUtils<TTable>> & object & object;
 ```
 
-Defined in: [powersync.ts:214](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/powersync.ts#L214)
+Defined in: [powersync.ts:215](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/powersync.ts#L215)
 
 Creates a PowerSync collection configuration with schema validation.
 

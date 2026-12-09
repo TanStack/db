@@ -115,7 +115,7 @@ Persists a Transaction to the PowerSync SQLite database.
 protected getMutationCollectionMeta(mutation): PowerSyncCollectionMeta<any>;
 ```
 
-Defined in: [PowerSyncTransactor.ts:340](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/PowerSyncTransactor.ts#L340)
+Defined in: [PowerSyncTransactor.ts:353](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/PowerSyncTransactor.ts#L353)
 
 #### Parameters
 
@@ -139,7 +139,7 @@ protected handleDelete(
 ): Promise<PendingOperation | null>;
 ```
 
-Defined in: [PowerSyncTransactor.ts:258](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/PowerSyncTransactor.ts#L258)
+Defined in: [PowerSyncTransactor.ts:271](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/PowerSyncTransactor.ts#L271)
 
 #### Parameters
 
@@ -171,7 +171,7 @@ protected handleInsert(
 ): Promise<PendingOperation | null>;
 ```
 
-Defined in: [PowerSyncTransactor.ts:180](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/PowerSyncTransactor.ts#L180)
+Defined in: [PowerSyncTransactor.ts:193](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/PowerSyncTransactor.ts#L193)
 
 #### Parameters
 
@@ -204,7 +204,7 @@ protected handleOperationWithCompletion(
 ): Promise<PendingOperation | null>;
 ```
 
-Defined in: [PowerSyncTransactor.ts:301](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/PowerSyncTransactor.ts#L301)
+Defined in: [PowerSyncTransactor.ts:314](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/PowerSyncTransactor.ts#L314)
 
 Helper function which wraps a persistence operation by:
 - Fetching the mutation's collection's SQLite table details
@@ -245,7 +245,7 @@ protected handleUpdate(
 ): Promise<PendingOperation | null>;
 ```
 
-Defined in: [PowerSyncTransactor.ts:216](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/PowerSyncTransactor.ts#L216)
+Defined in: [PowerSyncTransactor.ts:229](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/PowerSyncTransactor.ts#L229)
 
 #### Parameters
 
@@ -273,7 +273,7 @@ Defined in: [PowerSyncTransactor.ts:216](https://github.com/TanStack/db/blob/mai
 protected processMutationMetadata(mutation): string | null;
 ```
 
-Defined in: [PowerSyncTransactor.ts:359](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/PowerSyncTransactor.ts#L359)
+Defined in: [PowerSyncTransactor.ts:372](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/PowerSyncTransactor.ts#L372)
 
 Processes collection mutation metadata for persistence to the database.
 We only support storing string metadata.
