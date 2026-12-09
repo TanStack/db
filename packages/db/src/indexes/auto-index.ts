@@ -3,19 +3,18 @@ import { indexableOperations } from '../query/builder/functions.js'
 import { hasVirtualPropPath } from '../virtual-props'
 import { findIndexForField } from '../utils/index-optimization.js'
 import { codedWarning, devBuild } from '../error-message.js'
-import { checkCollectionSizeForIndex, isDevModeEnabled } from './index-registry'
 import type { CompareOptions } from '../query/builder/types'
 import type { BasicExpression } from '../query/ir'
 import type { CollectionImpl } from '../collection/index.js'
 import type { IndexReader } from './base-index.js'
 
-function shouldAutoIndex(collection: CollectionImpl<any, any, any, any, any>) {
-  // Only proceed if auto-indexing is enabled
-  // Note: autoIndex: 'eager' without defaultIndexType is caught at construction time
-  // in CollectionImpl, so we don't need to check for it here.
-  return collection.config.autoIndex === `eager`
-}
-
+/**
+ * Creates an index for a field that has none. The index runtime calls this
+ * only for a collection whose `autoIndex` is `eager`; index advice for other
+ * collections lives in `index-runtime.ts`.
+ * Note: autoIndex: 'eager' without defaultIndexType is caught at construction time
+ * in CollectionImpl, so we don't need to check for it here.
+ */
 export function ensureIndexForField<
   T extends Record<string, any>,
   TKey extends string | number,
@@ -28,11 +27,6 @@ export function ensureIndexForField<
   if (hasVirtualPropPath(fieldPath)) {
     return
   }
-  const autoIndex = shouldAutoIndex(collection)
-  if (!autoIndex && !isDevModeEnabled()) {
-    return
-  }
-
   const compareOpts = compareOptions ?? {
     ...DEFAULT_COMPARE_OPTIONS,
     ...collection.compareOptions,
@@ -48,15 +42,6 @@ export function ensureIndexForField<
 
   if (existingIndex) {
     return // Index already exists
-  }
-
-  if (!autoIndex) {
-    checkCollectionSizeForIndex(
-      collection.id || `unknown`,
-      collection.size,
-      fieldPath,
-    )
-    return
   }
 
   // Create a new index for this field using the collection's createIndex method
@@ -86,7 +71,7 @@ export function ensureIndexForField<
   }
 }
 
-/** Check indexable WHERE fields for eager indexes or development advice. */
+/** Creates eager indexes for the indexable WHERE fields. */
 export function ensureIndexForExpression<
   T extends Record<string, any>,
   TKey extends string | number,
@@ -94,8 +79,6 @@ export function ensureIndexForExpression<
   expression: BasicExpression,
   collection: CollectionImpl<T, TKey, any, any, any>,
 ): void {
-  if (!shouldAutoIndex(collection) && !isDevModeEnabled()) return
-
   for (const fieldPath of extractIndexableFieldPaths(expression)) {
     ensureIndexForField(fieldPath, collection)
   }
