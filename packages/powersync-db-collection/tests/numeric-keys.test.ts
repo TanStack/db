@@ -305,9 +305,15 @@ describe(`a row that fails deserialization`, () => {
     expect(openTransactions()).toBe(0)
     expect(collection.size).toBe(0)
 
+    // A refused row fails this sync run; later loads keep its original cause.
     invalid.clear()
-    await collection._sync.loadSubset({ where: categoryEquals(`x`) })
-    expect(collection.size).toBe(2)
+    await expect(
+      Promise.resolve(
+        collection._sync.loadSubset({ where: categoryEquals(`x`) }),
+      ),
+    ).rejects.toThrow(`Failed to validate incoming data for products`)
+    expect(openTransactions()).toBe(0)
+    expect(collection.size).toBe(0)
   })
 
   // A JavaScript caller can omit numericIds for a schema that outputs number
