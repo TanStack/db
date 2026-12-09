@@ -10878,6 +10878,31 @@ gap that remains open: an order read that throws.
 Limits: no index on a WHERE field, no BasicIndex, a numeric second order
 term only, and no throwing order read.
 
+### A WHERE snapshot's failed read (proposal, 2026-12-09)
+
+`cursor.where-snapshot-failure` is a proposed law. It awaits a maintainer
+decision, because it changes what a caller sees when an index type breaks
+`IndexInterface`. For every WHERE snapshot without an order in which an index
+read or the compilation of the predicate throws, `currentStateAsChanges`
+throws that error and writes no console warning, with and without
+`optimizedOnly`. Its authority is the fail-fast rule of `AGENTS.md`
+("Separate Valid Edge Cases from Contract Contradictions").
+
+The driver gives a public Collection one index on an integer field. The index
+type is a `BTreeIndex` whose `lookup` and `rangeQuery` throw, one whose
+`matchesField` throws, or a plain `BTreeIndex` under a predicate that names an
+unknown function. It counts the index's throws and the calls of
+`console.warn` in each snapshot. Each campaign constructs each of the three
+states five times. The
+[review record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#the-optimizer-throw-fallback-proposal-2026-12-09)
+holds the triggers that were probed, the RED and GREEN results, and the
+mutant.
+
+Limits: five comparison shapes on the indexed field, integer literals, at
+most 12 synced rows, no optimistic state. An ordered snapshot and a
+subscription's snapshot request never had the catch and are outside this
+property.
+
 
 ## Core indexed snapshot oracle review (2026-11-30)
 

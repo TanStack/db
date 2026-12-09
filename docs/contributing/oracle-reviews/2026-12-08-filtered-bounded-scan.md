@@ -147,6 +147,7 @@ close them, and no allowance exists for them.
   limit (2), `optimizedOnly` on an unindexed WHERE (1), and the fallback after
   the index optimizer throws (12). `CurrentStateAsChangesOptions.optimizedOnly`
   has no documented contract, and no owner history makes the optimizer throw.
+  The proposal below removes the fallback and its 12 mutants.
 - `getOrderedKeys`, 3: a multi-term order with an index on its first term,
   index creation under `autoIndex: 'eager'`, and a throwing getter on the
   order path. Its index-path closure `filterFn` is unchanged; its 6 gaps on
@@ -214,6 +215,103 @@ state the owed order.
   The two open gaps need a law for a Date or a Temporal value beside a value
   of another kind: today a number precedes either, another object orders
   against either by first use, and an index orders a Date as its timestamp.
+
+## The optimizer-throw fallback (proposal, 2026-12-09)
+
+This section is a proposal. It awaits a maintainer decision, because it
+changes what a caller sees when an index type breaks `IndexInterface`.
+
+The indexed WHERE path of `currentStateAsChanges` ran inside a `try`. Its
+`catch` warned "Error processing where clause, falling back to full scan"
+(warning 213) and scanned every row. The catch came with the first index
+change ([#257](https://github.com/TanStack/db/pull/257), `dcfef51d4`). No
+test, issue or document asks for it, and no other index read has one: the
+ordered snapshot (`getOrderedKeys`) and the subscription's snapshot requests
+let an index error reach the caller.
+
+A probe through `Collection.currentStateAsChanges`, with a `BTreeIndex`, a
+`BasicIndex` and no index, found these outcomes on `008d082f8`:
+
+| Input | Outcome with the catch |
+| --- | --- |
+| `eq`, `in`, ranges and range pairs with symbol, BigInt, string, `null` and mixed-domain literals | Rows, no throw, no warning |
+| A predicate with an unknown function, alone or under `and` | Warning 213, then `QueryCompilationError` |
+| A malformed expression (`and` without arguments, a `null` argument, a function as `where`) | Warning 213, then `TypeError` or `QueryCompilationError` |
+| A literal whose prototype read throws (a revoked `Proxy`) | Warning 213, then that error |
+| 4,000 nested `and` | Warning 213, then `RangeError` |
+| A custom index type whose `lookup` or `matchesField` throws | Warning 213, and the rows of a full scan |
+| A row with a throwing enumerable getter | The sync write throws; no snapshot |
+
+No built-in index and no legal literal makes the optimizer throw. Every
+error except a throwing custom index throws again from the scan, so the catch
+adds only the warning and a second attempt. A custom index that throws from a
+read contradicts `IndexInterface`. The four conditions of `AGENTS.md` for
+recovery code do not hold: the condition does not occur in valid operation,
+no public contract defines the recovery, the recovery hides a broken index
+from the caller, and no test or oracle proved it.
+
+What changes for a caller:
+
+- A custom index type that throws from `matchesField`, `lookup` or
+  `rangeQuery` during a WHERE snapshot without an order: the snapshot throws
+  that error. Before, it returned the rows of a full scan and logged warning
+  213. `subscribeChanges` with `includeInitialState` and a WHERE reads the
+  same snapshot, so it throws there too.
+- A WHERE expression that cannot compile, or is malformed: the same error as
+  before, without warning 213 in front of it.
+- Warning 213 no longer exists. Its entry leaves `docs/errors.md`.
+
+Evidence:
+
+- **Law.** New, proposed: `cursor.where-snapshot-failure`. For every WHERE
+  snapshot without an order in which an index read or the compilation of the
+  predicate throws, `currentStateAsChanges` throws that error and writes no
+  console warning, with and without `optimizedOnly`. Authority: `AGENTS.md`,
+  "Separate Valid Edge Cases from Contract Contradictions". No design grammar
+  trigger fired: one law, one model branch.
+- **Reach.** Three declared states: the index throws on a value read, the
+  index throws on the field match, and the predicate names an unknown
+  function. Each is entered by five constructed histories in the fixed-seed
+  campaign and five in the random campaign. The generated campaigns entered
+  them 17, 15 and 18 times (seed 24910003) and 16, 11 and 23 times (random).
+  The driver reports an index state only when the index threw.
+- **RED.** On `730b98122` (the property over unchanged production),
+  `pnpm --filter @tanstack/db exec vitest run tests/cursor-oracle.property.test.ts`
+  fails 10 units of the property: both campaigns, the three constructed
+  states in each, and both calibrations, whose clean run fails. The shrunk
+  history is one `eq` on an empty Collection: the snapshot returns `[]` with
+  one warning where "the index cannot answer" is owed. The other 141 tests
+  pass.
+- **GREEN.** On `ea6370d0a` the same command passes all 151 tests. The whole
+  `@tanstack/db` suite passes there: 440 files, 58,260 tests.
+- **Mutant.** A hand mutant that keeps a catch, warns, and throws the error
+  again fails the same 10 units on the warning count alone. Two calibrations
+  reject a scanned result with a warning and a warning before the thrown
+  error.
+- **Gaps.** `pnpm gap-report --package packages/db --source
+  src/collection/change-events.ts --config vitest.index-scans.config.ts
+  --seed 24910003 --contexts 4`, run `b852c228da58`, against the
+  `change-events.ts` mutants of run `565097473531` on `008d082f8`:
+
+  | | Mutants | Killed | Gaps |
+  | --- | ---: | ---: | ---: |
+  | `008d082f8` | 199 | 159 | 40 |
+  | `ea6370d0a` | 187 | 159 | 28 |
+
+  All 187 keys are shared and keep their outcome. The 12 keys that leave are
+  the unreached mutants of the catch. `currentStateAsChanges` keeps three
+  gaps: the two on the production-only message of the refused limit, and the
+  one on `optimizedOnly`.
+- **Code weight.** `pnpm size:compare` against `191f411cd`: the typical app
+  (eager) grows by 69 raw bytes, 44 gzip and 107 Brotli, where the branch
+  before this change grew by 220, 108 and 159. `@tanstack/db` grows by 64
+  bytes gzip, where it grew by 111.
+- **Limits.** One custom index on an integer field; `eq`, `in`, `gt`, a `gt`
+  and `lt` pair, and two `eq` under `or`; integer literals; at most 12 synced
+  rows; no optimistic state. The property does not cover a failing index
+  write, a host whose `get` or `entries` throws, a hostile literal, or the
+  ordered snapshot and the subscription's own index reads, which never had
+  the catch.
 
 ## Limits
 
