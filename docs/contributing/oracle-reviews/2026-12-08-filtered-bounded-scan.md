@@ -676,3 +676,150 @@ This experiment is a measurement. A file-wide fake `performance.now` stops
 the framework's shrink budget for every property of the file, and the 65
 other kills are outside the functions that slice 3 changed, so neither the
 clock nor the bound is on this branch.
+
+## Review fixes (2026-12-09)
+
+A review of `752bd4d40` confirmed six defects against adopted laws. Each was
+fixed oracle first: oracle commit `60868b9b0` (strengthened in `02e58c136`
+and `e77c4e272`), then production commits `c15ded3b6`, `ef668a05c`,
+`48cd3635d` and `cbd830c8c`. The gap checks then led to `8b3c522f6`,
+`4ba2d9975` and `93b27447a` (see "Gap runs"). RED is the oracle commit on the production of `752bd4d40`: 41
+units of the four extended properties fail, and every other unit of
+`comparison-oracle.property.test.ts` and `cursor-oracle.property.test.ts`
+passes (`pnpm --filter @tanstack/db exec vitest run
+tests/comparison-oracle.property.test.ts tests/cursor-oracle.property.test.ts`).
+GREEN is the same command at `cbd830c8c`: 809 units
+pass (534 and 275). Each mutant below puts the original code back on top of
+the fix; the A1 mutants are also the RED of the strengthened driver of
+`02e58c136`.
+
+| Finding | Law and authority | RED on `752bd4d40` | Fix | Mutant |
+| --- | --- | --- | --- | --- |
+| A1: an index keeps a key whose removal read throws | `cursor.failed-index-removal` (new): a snapshot that reads an index returns only visible rows with their visible values, the index's `keyCount` is the number of visible rows, and each failed removal read warns once. Authority: the snapshot contract of `cursor.indexed-snapshot`, `IndexInterface.keyCount`, and `warnRemovalFailure` with warning 216, which let the removal go on | all 4 constructed histories and both generated campaigns: the indexed WHERE and the ordered snapshots return key 15 with no row | `BTreeIndex.remove` takes the value from the group that holds the key; `BasicIndex.remove` drops the key from the sorted value that holds it | the original `return` in either index: 7 units fail under `visible rows only`, first at the WHERE snapshot |
+| A2: an index compares array elements in the scan scope | `comparison.index-only-order`, its grammar widened inside its domain to one-element arrays (states "two values without a scan order inside arrays", "two copies of one content inside arrays") | arrays of PlainMonthDay values and calendar Durations throw; arrays of equal bytes order by identity | the array recursion passes `index` | dropping `index` from the recursion: 23 units fail under `index-only order` |
+| A3 and A7: `function` sorts inside the numeric class | `comparison.total-order` (new): the signs of three values of any kinds form one total preorder in both scopes. Authority: this owner's transitivity and antisymmetry laws over one option set, ECMA-262 SortCompare's consistent comparator, and an index's total comparator | `true < f`, `f < 0`, `0 < true` in both scopes | `typeClass` maps bigint, boolean and number to one class name, compared once; the regex and the string concatenation are gone | the `typeof`-name order with the numeric regex: 4 units fail under `total order` |
+| A4: a later cursor page misses a tie of another numeric type | `comparison.mixed-kind-order.limited-snapshot`, its driver extended with a later page from the last row's value (state "a bounded read that ends inside a group of tied rows"); its limits no longer exclude later pages | the page after `2` never loads `2n`, and the random campaign found `Date(-2)` beside `-2n` | the boundary ties come from the index's comparator group, `index.rangeQuery({ from: v, to: v })`, instead of `eq` | the `eq` tie load: 4 units fail under `mixed-kind order` |
+| A6: a zero limit scans and sorts every row | work only; `cursor.filtered-bounded-scan-host` reads `limit: 0` in every history under the framework's work bound | none: the answer was right | `getOrderedKeys` returns `[]` for a limit of zero or less after the `optimizedOnly` check, and a scan keeps `limit ?? Infinity` rows | see the gap runs below |
+
+### A4 through a public live query
+
+The reviewer's history reproduces. A source of numbers `0, 4, 0, 1, 4` has
+an index admitted while the column holds numbers only (manual `BTreeIndex`,
+manual `BasicIndex`, or `autoIndex: 'eager'`). A live query orders it
+ascending with `limit(3)` and moves its window to `{ offset: 1, limit: 2 }`.
+Two sync updates write `3n` and `4n`, the window moves to the same place
+again, and then to `{ offset: 4, limit: 1 }`: the window is empty where a
+row of value `4` is owed. With numbers in the updates it holds `r4:4`. The
+same holds descending. A row that arrives by the change stream reaches the
+top-k operator directly, so only rows that the loader must read from the
+index after the boundary can be lost. The probe is not committed; the
+limited-snapshot driver holds the law.
+
+### Cleanups
+
+- B1, the Temporal branch as `if (temporal && !index) return
+  compareTemporalValues(a, b)` before the kind compare: not applied. The
+  minified module grows from 3438 to 3451 bytes (1481 to 1485 gzip).
+- B2, `limit && limit > 0` for `limit! > 0`: not applied as proposed, +3
+  bytes minified (+2 gzip). `4ba2d9975` removed the `keep` assertions
+  anyway: `const keep = limit ?? Infinity` after the early return. One
+  `limit! <= 0` remains, which costs no shipped byte.
+- B3, `if (scanStoredRows && prefilter)`: not applied, +3 bytes minified
+  (+2 gzip).
+- B4 and B6: the bounded-scan comment states the zero and unbounded cases,
+  the `getOrderedKeys` JSDoc documents `optimizedOnly`, `scanRows` and the
+  `undefined` result, and the comparator's doc says that `opts.nulls` places
+  null and undefined.
+
+### Hot paths
+
+Nothing runs before the numbers-only fast path of `ascComparator`. After it
+and the nullish test, every comparison calls `typeClass` on both values in
+place of `typeof`: one more comparison against `boolean` and `number` for
+each. A cross-kind comparison no longer builds a string and runs a regex on
+it, and two values of one class take one `<` and one `>` test, as before. The bounded selection loop, `entriesPassing`
+and the keyed loop of `collect` are unchanged. `getOrderedKeys` adds one
+`limit === 0` test per unindexed ordered snapshot. The index removal search
+runs only after a removal read throws.
+
+### Code weight
+
+`pnpm size:compare --files` against `191f411cd`, at `4ba2d9975`: `app` eager
+251787 → 251195 (−592 raw), 82866 → 82660 (−206 gzip), 73622 → 73595 (−27
+brotli); before these fixes it was −479 raw and −175 gzip. In the package
+bundle `utils/comparison.js` is −126, `collection/change-events.js` −35 and
+`collection/subscription.js` −241 bytes minified against the base;
+`indexes/btree-index.js` grows by 62 and `indexes/basic-index.js` by 105,
+which is the removal search (`93b27447a` then drops its guard), and neither
+index is in the `app` scenario.
+
+### Gap runs
+
+Seed 24910003, the eight owners of `vitest.index-scans.config.ts`, on Classic
+Arca. Keys are compared with the baseline runs at `752bd4d40`.
+
+- `--source src/utils/comparison.ts,src/collection/change-events.ts`:
+  baseline run `1a05d68c64d2` (449 mutants, 65 gaps); final run
+  `229a2e17ec95` at `93b27447a` (459 mutants, 394 killed, 2 crashed, 65
+  gaps). Of 428 shared keys none that was killed before survives; all 31
+  new keys are killed. No gap is left in `ascComparator` (109 mutants),
+  `typeClass` (4), `getOrderedKeys` (51), `currentStateAsChanges` (33),
+  `collect`, `scanRows`, `accept`, `makeComparator` or `descComparator`.
+  The 65 gaps are in functions that these fixes did not change.
+  An intermediate run (`844218142f73`, at `cbd830c8c`) found two gaps in
+  changed functions, which led to two commits. `aType < bType` under
+  `aType !== bType` could not be told from `<=`: `8b3c522f6` uses two
+  one-sided tests. The `limit! > 0` test of `keep` was reachable only by
+  limits where `>` and `>=` agree once a zero limit returns early, which
+  moved the work-bound kill of the old key
+  (`getOrderedKeys:binary-swap:const keep = …`) to the early return:
+  `4ba2d9975` makes the return cover every limit below one and keeps
+  `limit ?? Infinity` rows.
+- `--source src/indexes/btree-index.ts,src/indexes/basic-index.ts,src/collection/subscription.ts`:
+  baseline run `0b63be55f111` at `752bd4d40` (1547 mutants, 1080 gaps);
+  final run `3204b9a9f5c1` at `93b27447a` (1552 mutants, 475 killed, 1072
+  gaps). Of 1535 shared keys none that was killed before survives, and 8
+  more are killed. `BasicIndex.remove` has no gap (2 before: the warning
+  and the key count, now observed by `e77c4e272`; `93b27447a` removed the
+  `at >= 0` guard that decided nothing).
+  Both runs are provisional: with `btree-index.ts` instrumented, the
+  BTreeIndex-backed owners fail at baseline (126 blocked units at
+  `752bd4d40`, 136 at `93b27447a`: `cursor.indexed-snapshot`,
+  `reverse-index.reads`, the BTreeIndex WHERE publication and index-update
+  properties, and the BTreeIndex units of `cursor.failed-index-removal`).
+  The six mutants of the new lines of `BTreeIndex.remove` (keys
+  `src/indexes/btree-index.ts#BTreeIndex.remove:…` for
+  `warnRemovalFailure(key, error)` → `;`, `this.valueMap.values()` →
+  `undefined`, `group.keys.has(key)` → `true`, `false`, `undefined`, and
+  `group.keys.get(key)` → `undefined`) are therefore judged only by a
+  `determinism` unit, and the report calls them `not-judged`
+  (`--only indexes/btree-index.ts:M32`, run `816be58cd4e5`, the same).
+  Run directly, without the gap runner's instrumentation, each of the five
+  that can run fails 8 units of `cursor.failed-index-removal` under its law
+  (`pnpm --filter @tanstack/db exec vitest run
+  tests/cursor-oracle.property.test.ts -t failed-index-removal` with the
+  mutant applied); `values()` → `undefined` throws a TypeError out of the
+  sync write. This is a gap-runner problem with this source set, which
+  predates these fixes; it is reported here, not closed.
+RLS-RESULTS
+
+### A decision for the maintainer
+
+`4ba2d9975` defines a negative limit. The query builder refuses one, but
+`currentStateAsChanges({ orderBy, limit: -1 })` is reachable directly. An
+unindexed read used to sort every row and drop the last one
+(`slice(0, -1)`); it now returns `[]`, as a zero limit does. An indexed read
+already returned `[]` (`takeFromStart(-1)`). If a negative limit should
+throw instead, that is a change to this early return.
+
+### Open
+
+- A sync update of a row whose old value throws on a read fails inside
+  `sameRowValue` (`commitNextPendingTransactionBatch`, `state.ts:1493`)
+  after the visible row changed and before the index did. The Collection
+  stays `ready` and an indexed `eq` on the old value returns the updated
+  row. This is outside the index and outside this slice; it needs a
+  decision by the state owners (crash the Collection, or compare without
+  reading user getters).
+- A5 (the SQLite persistence comparator) stays with #2550, as agreed.
+
