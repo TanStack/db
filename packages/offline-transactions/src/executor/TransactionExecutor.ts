@@ -29,6 +29,9 @@ export class TransactionExecutor {
   private offlineExecutor: TransactionSignaler
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   private fatalError: Error | null = null
+  // The settled transaction whose outbox removal failed, with its settled
+  // phase, so that recovery retries only the removal and never re-sends it.
+  private stuckRemoval: OfflineTransaction | null = null
 
   constructor(
     scheduler: KeyScheduler,
@@ -327,6 +330,8 @@ export class TransactionExecutor {
       }
       await this.outbox.remove(transaction.id)
       this.scheduler.markCompleted(transaction)
+      this.fatalError = null
+      this.stuckRemoval = null
     } catch (error) {
       const storageError = toError(error)
       // Development-only oracle probe; a production build removes it. The
@@ -341,6 +346,10 @@ export class TransactionExecutor {
           this.scheduler.getPendingCount() > 1,
         )
       this.fatalError = storageError
+      this.stuckRemoval = transaction
+      // The provider call already settled. Keep the settled phase in memory so
+      // a retry only removes the row, as a restarted executor would.
+      this.scheduler.updateTransaction(transaction)
       this.scheduler.markFailed(transaction)
       this.clearRetryTimer()
       throw storageError
@@ -349,6 +358,23 @@ export class TransactionExecutor {
 
   assertHealthy(): void {
     if (this.fatalError) throw this.fatalError
+  }
+
+  /**
+   * Throws the storage error that stopped the executor, after retrying the
+   * removal that caused it. Once storage works again the retry succeeds,
+   * clears the error and lets queued and new transactions run. Only a new
+   * commit triggers this; online notifications and timers do not retry it.
+   */
+  get isStopped(): boolean {
+    return this.fatalError !== null
+  }
+
+  async recover(): Promise<void> {
+    if (!this.fatalError) return
+    const stuck = this.stuckRemoval
+    if (!stuck || this.isExecuting) throw this.fatalError
+    await this.removeSettledTransaction(stuck, true)
   }
 
   private getTerminalError(transaction: OfflineTransaction): Error {
