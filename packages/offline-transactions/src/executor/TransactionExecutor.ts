@@ -308,6 +308,7 @@ export class TransactionExecutor {
   private async removeSettledTransaction(
     transaction: OfflineTransaction,
     persistMarker: boolean,
+    fenced = false,
   ): Promise<void> {
     // Read by this function's development-only oracle probes, as above.
     const probing =
@@ -332,6 +333,10 @@ export class TransactionExecutor {
           }
         }
       }
+      // A recovery is new work, not issued work finishing. If this tab lost
+      // leadership meanwhile, the new leader owns the row.
+      if (fenced && !this.offlineExecutor.isOfflineEnabled)
+        throw new Error(`Leadership was lost during recovery`)
       await this.outbox.remove(transaction.id)
       this.scheduler.markCompleted(transaction)
       this.fatalError = null
@@ -378,8 +383,9 @@ export class TransactionExecutor {
   recover(): Promise<void> {
     if (!this.fatalError) return Promise.resolve()
     const stuck = this.stuckRemoval
-    if (!stuck || this.isExecuting) return Promise.reject(this.fatalError)
-    this.recovery ??= this.removeSettledTransaction(stuck, true)
+    if (!stuck || this.isExecuting || !this.offlineExecutor.isOfflineEnabled)
+      return Promise.reject(this.fatalError)
+    this.recovery ??= this.removeSettledTransaction(stuck, true, true)
       .then(() => {
         // The commit that triggered this may still fail to admit its own
         // transaction, so the queue it held must not wait for that.
