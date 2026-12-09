@@ -11088,3 +11088,24 @@ text. **Needed witness:** an admission-error observation that includes the
 wrapper name, followed by `owns` entries for both registration functions on
 `aggregate.select-shapes`. `registerWrapper` has no caller in the repository
 and no public export, so it is dead code on `main`.
+
+### Svelte raw live-query results
+
+Within the Frameworks owner,
+`packages/svelte-db/tests/raw-result-oracle.svelte.test.ts` owns Svelte's
+raw-result refinement from #2490. Plain nested cloneable rows retain identity
+between `data` and keyed `state`, stay cloneable, and update `$derived` and
+`$effect` consumers after source writes. Eight receiving paths cross list and
+`findOne()` results with callback, config, supplied live-query Collection and
+DbClient inputs. Every generated history reaches insertion, replacement,
+deletion, empty output, reinsertion, replacement after reinsertion and a second
+empty output, observed after `flushSync()` in a real Svelte effect root.
+
+The shared row-snapshot oracle still allows framework proxies; its preservation
+law is unchanged. This Svelte owner judges plain inputs only. It does not reject
+caller-supplied proxies or claim SSR/hydration, browser timing, arbitrary value
+graphs, optimistic settlement or a performance ratio. Existing conformance and
+SSR owners retain those boundaries. Deep `$state`, in-place raw-array mutation
+and detached result-row mutants fail rawness, derived freshness and row identity,
+respectively. The oracle also calibrates rawness, identity, derived/effect
+freshness and cloning independently through its shared comparison.

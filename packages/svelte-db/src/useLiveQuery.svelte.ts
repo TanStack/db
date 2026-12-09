@@ -520,7 +520,7 @@ export function useLiveQuery(
   // Reactive state that gets updated granularly through change events
   const state = new SvelteMap<string | number, any>(initialSnapshot.state ?? [])
 
-  // Shallow reactive array that preserves raw row object identities & order
+  // Replace the array reactively without wrapping borrowed rows.
   let internalData = $state.raw<Array<any>>(snapshotRows(initialSnapshot.data))
 
   // The observer already derives status flags and health coherently. Keep its
