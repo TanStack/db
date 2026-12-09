@@ -42,12 +42,10 @@ type RowVisitor<T extends object, TKey extends string | number> = (
 
 /**
  * Visits the visible rows that pass `filterFn`, or every row without one.
- * With `keys`, it visits only their rows, in their order.
  */
 type RowScan<T extends object, TKey extends string | number> = (
   filterFn: ((value: WithVirtualProps<T, TKey>) => boolean) | undefined,
   visit: RowVisitor<T, TKey>,
-  keys?: Iterable<TKey>,
 ) => void
 
 /**
@@ -114,17 +112,10 @@ export function currentStateAsChanges<
   options: CurrentStateAsChangesOptions = {},
   scanStoredRows?: StoredRowScan<T, TKey>,
 ): Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> | void {
-  const scanRows: RowScan<T, TKey> = (filterFn, visit, keys) => {
+  const scanRows: RowScan<T, TKey> = (filterFn, visit) => {
     const accept: RowVisitor<T, TKey> = (key, value) => {
       // If no filter function is provided, include all items
       if (filterFn?.(value) ?? true) visit(key, value)
-    }
-    if (keys) {
-      for (const key of keys) {
-        const value = collection.get(key)
-        if (value !== undefined) accept(key, value)
-      }
-      return
     }
     // Reject rows by a stored field before enriching them; survivors still
     // pass through the full predicate.
@@ -142,13 +133,18 @@ export function currentStateAsChanges<
     keys?: Iterable<TKey>,
   ): Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> => {
     const result: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
-    scanRows(
-      filterFn,
-      (key, value) => {
+    if (keys) {
+      // A loop of its own: an indexed read pays no call per row.
+      for (const key of keys) {
+        const value = collection.get(key)
+        if (value !== undefined && (filterFn?.(value) ?? true))
+          result.push({ type: `insert`, key, value })
+      }
+    } else {
+      scanRows(filterFn, (key, value) => {
         result.push({ type: `insert`, key, value })
-      },
-      keys,
-    )
+      })
+    }
     return result
   }
 
