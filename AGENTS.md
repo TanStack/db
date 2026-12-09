@@ -221,6 +221,11 @@ budget is removed when its key is in no oracle file, or in a module that an
 oracle file imports, any more. A lowered or removed budget can be deliberate.
 Restore it, or explain the reason in the pull request.
 
+The hooks, `pnpm lint:changed`, the pre-commit hook, and CI also enforce the
+[unit-test ratchet](#add-no-new-unit-tests): they report each test that the
+branch adds or changes, in any file, and fail. The report points to the
+coverage map, where you find the oracle to extend instead.
+
 Fix a report. Do not turn the rule off. The hooks, `pnpm lint:changed`, the
 pre-commit hook, and CI ignore `eslint-disable` comments for these rules. A
 true exception needs a maintainer to change the rule in a reviewed pull
@@ -666,10 +671,36 @@ comment and short explanations beside its code. A focused regression may remain
 short, but it does not waive this requirement for an oracle or replace
 applicable oracle coverage.
 
+### Add No New Unit Tests
+
+No branch adds a unit test, or changes one, anywhere in the repository: the
+unit-test ratchet (maintainer decision, 2026-12-08). An existing test may stay
+as it is, or be removed. Behavior that needs a new case gets it from an
+oracle: a fixed history, a generator dimension, a model rule, or an
+observation of the oracle that owns the behavior, or a new oracle.
+
+`scripts/check-new-unit-tests.mjs` enforces the ratchet, and every lint path
+runs it: the edit hook, the stop hook, `pnpm lint:changed`, the pre-commit
+hook, and CI (`pnpm lint:oracles`). It judges every call of `it` or `test`,
+with modifiers such as `.each` or `.skip`, in each file that the branch
+changed, against the merge-base. In a test file (`.test.`, `.spec.`, or
+`.test-d.`) the names count however they are bound; in any other module, the
+names imported from `vitest` or `@playwright/test` count. A test that moved
+unchanged to another file or `describe` block is not new. Three kinds of
+file have their own rules ([Name Oracle Files for Discovery](#name-oracle-files-for-discovery)).
+An oracle file is judged by `oracle/no-unit-test` as well, which reports every
+registration in it, new or not. A `*-witness.*`
+file that imports an oracle module is exempt, because it compares production
+with that oracle's check. A `*-known-defects.*` file that imports one may gain
+`it.fails` witnesses.
+
+Isolate a failure with a scratch test if that helps, and do not commit it.
+Keep the reproduction as a fixed history of the oracle.
+
 ### Always Add Tests for Bugs
 
-**Key Principle:** Reproduce a bug in a test before fixing it, then follow the
-[applicable oracle coverage requirements](#require-applicable-oracle-coverage).
+**Key Principle:** Reproduce a bug through its oracle before fixing it, and
+follow the [applicable oracle coverage requirements](#require-applicable-oracle-coverage).
 The evidence must show:
 
 - The bug is actually fixed
@@ -679,15 +710,12 @@ The evidence must show:
 **Example:**
 
 ```typescript
-// Found a bug with fetchSnapshot resolving after up-to-date message
-// First isolate the failure in a focused regression:
-test('ignores snapshot that resolves after up-to-date message', async () => {
-  // Reproduce the corner case
-  // Verify it's handled correctly
-})
-
-// Then extend the applicable primary oracle so the law is exercised across
-// nearby legal histories.
+// Found a bug with fetchSnapshot resolving after up-to-date message.
+// Replay the trace through the owning oracle's model, driver, and check:
+histories: {
+  fixed: [{ name: `snapshot resolves after up-to-date`, history: trace }],
+  // Then add the generator dimension that reaches nearby legal histories.
+}
 ```
 
 ### Treat Every Review Bug as a Test Gap
@@ -771,17 +799,12 @@ oracle owner only when the boundary requires a different independent judgment.
 Add a receiving witness when a claim crosses an adapter, framework, provider, or
 other integration boundary.
 
-For a bug fix, use a focused regression to isolate and shrink the failure, then
-keep it as a fixed regression for the broader oracle. Verify that the expanded
-oracle fails without the fix and passes with it. Keep valuable unit tests as
-supplemental coverage, but do not treat them as a substitute for applicable
-oracle coverage. If no existing oracle applies, create one when the behavior
-admits a practical independent model. For a change that is not a bug fix, a
-focused test alone is acceptable only when an oracle is not practical for the
-behavior. The pull request must identify the relevant coverage-map entry and
-explain why extending its oracle owner, creating a new independent oracle, or
-adding a receiving witness is not practical. Bug fixes cannot use this
-focused-test-only exception. They must provide evidence that closes the entire
+For a bug fix, keep the shrunk failure as a fixed regression for the broader
+oracle. Verify that the expanded oracle fails without the fix and passes with
+it. Existing unit tests stay as supplemental coverage; they are not a
+substitute for applicable oracle coverage, and a branch adds none
+([the unit-test ratchet](#add-no-new-unit-tests)). If no existing oracle
+applies, create one. Bug fixes must provide evidence that closes the entire
 declared bug class.
 
 ### Keep Unit Tests Out of Oracles
@@ -798,9 +821,9 @@ comparison that the generated campaign uses: a fixed history
 the same driver, model, and check when the grammar cannot produce it. It must
 not carry a separate expected answer or its own assertions. A checker
 calibration is a `calibrations` entry that supplies a wrong observation or a
-mutant driver to that same comparison. Put supplemental unit tests, and
-expectations that step only the model, in ordinary test files; they do not
-discharge an oracle-owned coverage obligation.
+mutant driver to that same comparison. Existing supplemental unit tests, and
+expectations that step only the model, stay in ordinary test files; they do
+not discharge an oracle-owned coverage obligation, and a branch adds none.
 
 For compile-time contracts, generate legal TypeScript inputs and check their
 public types against a reusable independent type law, with an `oracleProperty`
@@ -820,8 +843,9 @@ An oracle file holds only oracle tests, and it registers them only through
 `oracleProperty`, which takes the check, model, history grammar, and driver.
 Its fixed regressions and cases are its histories, its calibrations are its
 `calibrations`, and its reach checks are its declared states. Every other
-test belongs in an ordinary test file, including a test that compares
-production with a hand-written value and a test that steps only the model.
+existing test stays in an ordinary test file, including a test that compares
+production with a hand-written value and a test that steps only the model; a
+branch adds no new one ([the unit-test ratchet](#add-no-new-unit-tests)).
 The `oracle/no-unit-test` lint rule reports every other registration in a file
 whose name contains `oracle` (maintainer decision, 2026-11-11).
 

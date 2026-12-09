@@ -212,6 +212,10 @@ that each CI job stays under 10 minutes:
 - `scripts.lint-scope` (`scripts/lint-scope-oracle.property.test.js`): 2
   bases. Each base builds checkouts and runs ESLint in child processes; 5
   bases cost about 840 s of CI time on its file.
+- `scripts.unit-test-ratchet` (`scripts/unit-test-ratchet-oracle.property.test.js`):
+  1 base. Each history builds a repository and runs four lint paths in child
+  processes; the file takes about 360 s locally, in its own CI job
+  (`unit-test-ratchet`).
 
 `scripts/ci-tests.mjs` splits the package jobs so that each stays under 10
 minutes; see [PR CI](ci.md).
@@ -4618,6 +4622,57 @@ fails when a file's report count differs from its recorded count, or when
 the list grows against the merge-base. An entry is removed when its retiring
 work lands: F33 for the censuses, and extracting the multi-tab driver for
 the two witnesses.
+
+No branch adds or changes a unit test anywhere in the repository: the
+unit-test ratchet, by maintainer decision (2026-12-08). An existing test may
+stay as it is, or be removed. `scripts/check-new-unit-tests.mjs` compares the
+test registrations of every file that the branch changed with the merge-base,
+and reports each added or changed test with a pointer to this map. The edit
+hook reports the edited file at once, the pre-commit hook the staged files,
+and the stop hook, `pnpm lint:changed`, and `pnpm lint:oracles` (CI) every
+changed file; each fails on a report. A test is its title under its
+`describe` titles plus its source text; a test moved unchanged to another
+file or `describe` block is matched, so it is not new. In a test file
+(`.test.`, `.spec.`, `.test-d.`) `it` and `test` count however they are
+bound; in any other module, such as the `db-collection-e2e` suite modules,
+only names imported from `vitest` or `@playwright/test` count. Oracle files
+are judged too, because `oracle/no-unit-test` does not see a test name imported
+from a local fixture module; a `*-witness.*` file that imports an oracle
+module is exempt, and a `*-known-defects.*` file that imports one may gain
+`it.fails` witnesses. A unit-test-only change to
+`packages/svelte-db/tests/useLiveQuery.svelte.test.ts` (#2514) passed every
+lint path before this rule.
+`scripts/unit-test-ratchet-oracle.property.test.js` owns the rule
+(`scripts.unit-test-ratchet`). It generates an existing test file whose
+tests are kept, changed, removed, renamed, duplicated, or moved to another
+file, under a `describe` block that may be renamed, with new tests in seven
+registration forms (including an aliased import and `test.extend`), written
+for Vitest or Playwright with framework, global, or fixture-module names, and
+edited, renamed, or deleted; and a new file of ten kinds (ordinary, type
+test, Playwright spec, helper module, unrelated module, linked and unlinked
+witness, linked and unlinked known-defects file, oracle file). It runs the
+edit hook, `lint:changed`, the pre-commit scope, and the CI script in a
+temporary repository, and compares each path's reports, coverage-map pointer,
+and exit status with the model; each of its 29 states has a constructed
+history, reached in both campaigns. Twenty-four source mutants fail it:
+identity without source text, `describe` blocks skipped, one base test
+matching every copy, test files only, type tests or specs not counted as test
+files, imports matched by local name, `test.extend` not followed, framework
+imports only (globals missed), test names counted in every module, a witness
+exempt by name alone or never exempt, every known-defects test exempt or
+`it.fails` never exempt, moves matched within a file only, identity-only
+matching, deleted files left out of the pool, every test reported as added,
+`test.describe` read as a test, oracle files skipped, a report without the
+coverage-map pointer, an edit hook that skips the ratchet, and an edit or
+pre-commit run that judges every changed file. The lint-scope oracle
+(`scripts.lint-scope`) sets the ratchet's `(unit-test-ratchet)` lines aside,
+by the same decision: the ratchet oracle owns them, and each one there
+accompanies an `oracle/no-unit-test` report that lint-scope still judges.
+The ratchet oracle sets the oracle lint rules' lines aside in turn. Limits: only
+registrations are judged, not helpers or hooks that tests call; a module that
+is not a test file and takes `it` from a local fixture module or from Vitest
+globals is not judged; titles computed at run time, registrations through a
+helper's parameter, and namespace imports are not generated.
 
 The conversion also moved model-only reach censuses out of their oracle
 files: tests that sample a grammar at a fixed seed, with no production, and

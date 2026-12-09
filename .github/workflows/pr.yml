@@ -119,6 +119,7 @@ jobs:
             collections-5,
             lint-rules,
             lint-scope,
+            unit-test-ratchet,
           ]
     env:
       TEST_GROUP: ${{ matrix.group }}

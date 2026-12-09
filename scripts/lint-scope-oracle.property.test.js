@@ -1175,6 +1175,7 @@ let pluginPackage
 let settingsFile
 let feedbackScript
 let runCountScript
+let ratchetScript
 let loadFailureModule
 let gitignoreFile
 
@@ -1191,6 +1192,7 @@ beforeAll(() => {
     process.env.LINT_SCOPE_SCRIPT ??
     join(repoRoot, `scripts`, `agent-lint-feedback.mjs`)
   runCountScript = join(repoRoot, `scripts`, `check-oracle-run-counts.mjs`)
+  ratchetScript = join(repoRoot, `scripts`, `check-new-unit-tests.mjs`)
   loadFailureModule = join(repoRoot, `scripts`, `lint-load-failure.mjs`)
   gitignoreFile =
     process.env.LINT_SCOPE_GITIGNORE ?? join(repoRoot, `.gitignore`)
@@ -1321,6 +1323,10 @@ function repositoryOf(program) {
   writeFileSync(
     join(launch, `scripts`, `lint-load-failure.mjs`),
     readFileSync(loadFailureModule, `utf8`),
+  )
+  writeFileSync(
+    join(launch, `scripts`, `check-new-unit-tests.mjs`),
+    readFileSync(ratchetScript, `utf8`),
   )
   for (const module of program.modules) {
     if (!module.untracked)
@@ -1466,11 +1472,18 @@ function spawnCli(cwd, script, args, input) {
   })
 }
 
+const ratchetLine = / \(unit-test-ratchet\)$/
+
 function interpretCli(result, args, { launch, checkout }) {
   const named = (line) =>
     line.split(checkout).join(`<checkout>`).split(launch).join(`<launch>`)
   const isNotice = (line) => line.startsWith(NOTICE_PREFIX)
-  const all = result.stderr.split(`\n`).filter(Boolean)
+  // The unit-test ratchet's reports belong to scripts.unit-test-ratchet, which
+  // judges them; the oracle files that a scope lints are judged by the
+  // plugin's reports, which accompany each of them here.
+  const all = result.stderr
+    .split(`\n`)
+    .filter((line) => line !== `` && !ratchetLine.test(line))
   const lines = all.filter((line) => !isNotice(line))
   const notices = all.filter(isNotice)
   const hook = args.includes(`--format=claude`)

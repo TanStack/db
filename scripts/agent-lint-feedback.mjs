@@ -18,6 +18,12 @@
  *                  oracle file, and the pre-commit hook the staged files it
  *                  passes as arguments
  *
+ * Every mode except `--all` also reports the unit-test ratchet
+ * (scripts/check-new-unit-tests.mjs): each test that the branch adds or
+ * changes in the edited, named, or changed files. No new unit tests are
+ * accepted, so the report sends the author to the oracle that owns the
+ * behavior. `pnpm lint:oracles` runs the check itself for the whole branch.
+ *
  * Every mode runs only the `oracle/` rules, and ignores inline directives.
  * The rules have no inline exception, and ESLint cannot protect one rule from
  * an `eslint-disable` comment, so this pass is where they are enforced. The
@@ -183,14 +189,16 @@ const delegate =
  */
 async function loadLint() {
   try {
-    const [parser, eslint, plugin, rule, runBudgets] = await Promise.all([
-      import(`@typescript-eslint/parser`),
-      import(`eslint`),
-      import(`@tanstack/eslint-plugin-oracles`),
-      import(`@tanstack/eslint-plugin-oracles/rules/no-unit-test`),
-      // The run-budget module imports the parser too.
-      import(`./check-oracle-run-counts.mjs`),
-    ])
+    const [parser, eslint, plugin, rule, runBudgets, ratchet] =
+      await Promise.all([
+        import(`@typescript-eslint/parser`),
+        import(`eslint`),
+        import(`@tanstack/eslint-plugin-oracles`),
+        import(`@tanstack/eslint-plugin-oracles/rules/no-unit-test`),
+        // The run-budget and ratchet modules import the parser too.
+        import(`./check-oracle-run-counts.mjs`),
+        import(`./check-new-unit-tests.mjs`),
+      ])
     // The real path of the plugin that loaded.
     const pluginDirectory = dirname(
       fileURLToPath(
@@ -206,6 +214,7 @@ async function loadLint() {
       oraclePlugin: plugin.default,
       resolveImportedTestModule: rule.resolveImportedTestModule,
       ...runBudgets,
+      ...ratchet,
     }
   } catch (error) {
     return { unavailable: loadFailureLine(error, scriptRoot) }
@@ -225,6 +234,8 @@ const {
   mergeBase,
   outerPlugin,
   unavailable,
+  unitTestReportLine,
+  unitTestReports,
 } = delegate || failure !== undefined ? {} : await loadLint()
 
 function git(...args) {
@@ -560,16 +571,26 @@ function tellAgent(message, input, exitTwo) {
  */
 function selectFiles(input) {
   if (options.all) return { scope: `all`, files: oracleFilesInTree() }
-  if (positionals.length > 0) {
-    return {
-      scope: `named`,
-      files: affectedOracleFiles(positionals.map((file) => resolve(file))),
-    }
-  }
   const edited = options.event === `edit` && isHook ? editedFiles(input) : []
-  return edited.length > 0
-    ? { scope: `edited`, files: affectedOracleFiles(edited) }
-    : { scope: `changed`, files: affectedOracleFiles(changedFiles()) }
+  const [scope, touched] =
+    positionals.length > 0
+      ? [`named`, positionals.map((file) => resolve(file))]
+      : edited.length > 0
+        ? [`edited`, edited]
+        : [`changed`, changedFiles()]
+  return { scope, touched, files: affectedOracleFiles(touched) }
+}
+
+/**
+ * The unit-test ratchet's reports for the named, edited, or changed files.
+ * `--all` lints oracle files only; `pnpm lint:oracles` runs
+ * check-new-unit-tests.mjs for the whole branch.
+ */
+function unitTestReport(scope, touched) {
+  if (scope === `all`) return ``
+  return unitTestReports(root, { files: touched })
+    .map(unitTestReportLine)
+    .join(`\n`)
 }
 
 /**
@@ -603,9 +624,10 @@ if (failure !== undefined) {
   // A missing main branch, or an error thrown while linting, is reported in
   // one line, as a load failure is.
   try {
-    const { scope, files } = selectFiles(input)
+    const { scope, touched, files } = selectFiles(input)
     const report = [
       reportText(await lint(createLinter(), files)),
+      unitTestReport(scope, touched),
       runBudgetReport(scope),
     ]
       .filter(Boolean)

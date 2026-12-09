@@ -53,6 +53,7 @@ const liveSource = `tests/eager-live-source-conformance-oracle.property.test.ts`
 const startup = `tests/persisted-startup-conformance-oracle.property.test.ts`
 const reference = `tests/reference-adapter-oracle.property.test.ts`
 const lintScope = `lint-scope-oracle.property.test.js`
+const ratchet = `unit-test-ratchet-oracle.property.test.js`
 const packageJobs = {
   'ivm-offline': [
     pkg(`@tanstack/offline-transactions`),
@@ -139,6 +140,9 @@ const packageJobs = {
   // both campaigns) counts only the histories of its own process.
   'lint-rules': [scripts(`publish-http-oracle.property.test.js`), scripts()],
   'lint-scope': [scripts(lintScope)],
+  // The unit-test ratchet runs four lint paths in a fresh repository per
+  // history, about six minutes locally, so it runs in a job of its own.
+  'unit-test-ratchet': [scripts(ratchet)],
 }
 
 const root = fileURLToPath(new URL(`../`, import.meta.url))
