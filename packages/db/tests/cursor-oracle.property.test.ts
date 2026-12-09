@@ -810,6 +810,8 @@ describe(`buildCursor properties`, () => {
  * // → the first k rows that pass `where`, in `orderBy` order
  * // → rows equal on every order term keep the Collection's iteration order
  * // → at most m * (1 + 2 * ceil(log2(2k))) order comparisons, for m passing rows
+ * collection.currentStateAsChanges({ limit: k })
+ * // → throws "limit cannot be used without orderBy"
  * ```
  *
  * A Collection without an index on the order field scans its visible rows.
@@ -842,7 +844,12 @@ describe(`buildCursor properties`, () => {
  * against `k`. The constructed 64-row history arranges distinct ranks in
  * bit-reversed order, which has no ordered run longer than two.
  *
- * Limits: one order term, string ranks, `null` and `undefined`; `where` is
+ * A limit names a prefix, and only an order defines one, so a limit without
+ * an order is refused. The driver records what each snapshot throws, so a
+ * snapshot that throws where rows are owed fails the order law.
+ *
+ * Limits: one order term, the rank field or `coalesce` of it, string ranks,
+ * `null` and `undefined`; `where` is
  * absent, one equality, or a conjunction of two equalities with non-null
  * literals; at most 72 synced rows and three optimistic changes in one open
  * transaction; no index, so indexed traversal and its tie order stay with
@@ -862,6 +869,9 @@ type OptimisticChange =
 type ScanFilter = `none` | `tag` | `tag and extra`
 type ScanCase = {
   term: Term
+  // Order by `coalesce(rank)` instead of the `rank` field: the same order,
+  // through a computed expression.
+  computed: boolean
   filter: ScanFilter
   limit: number
   rows: Array<ScanRow>
@@ -911,6 +921,7 @@ const scanStates = {
   secondConjunct: `the second conjunct rejects the row that would lead`,
   optimisticLeader: `an optimistic row leads`,
   hiddenLeader: `an optimistic delete hides the synced leader`,
+  computed: `a computed order expression with a nullish rank`,
 } as const
 
 /**
@@ -980,6 +991,8 @@ function expectedScan(
     reached.push(scanStates.secondConjunct)
   if (ordered[0] && optimistic.has(ordered[0].key))
     reached.push(scanStates.optimisticLeader)
+  if (history.computed && passing.some(({ rank }) => rank == null))
+    reached.push(scanStates.computed)
   if (
     syncedLeader &&
     !visible.has(syncedLeader.key) &&
@@ -1025,6 +1038,7 @@ type ScanObservation = {
   boundedComparisons: number
   unbounded: Array<number> | string
   empty: Array<number> | string
+  limitWithoutOrder: Array<number> | string
 }
 
 /**
@@ -1097,25 +1111,31 @@ async function driveScan(
               ])
       // A snapshot that throws, or returns no array, is an observation for
       // the check to reject. It is not a driver failure.
-      const snapshot = (limit: number | undefined): Array<number> | string => {
+      const orderBy = [
+        {
+          expression: history.computed
+            ? new Func(`coalesce`, [new PropRef([`rank`])])
+            : new PropRef([`rank`]),
+          compareOptions: {
+            ...history.term,
+            stringSort: `custom` as const,
+            compare: (left: string, right: string) => {
+              comparisons++
+              return left < right ? -1 : left > right ? 1 : 0
+            },
+          },
+        },
+      ]
+      const snapshot = (
+        limit: number | undefined,
+        ordered = true,
+      ): Array<number> | string => {
         try {
           return collection
             .currentStateAsChanges({
               where,
               limit,
-              orderBy: [
-                {
-                  expression: new PropRef([`rank`]),
-                  compareOptions: {
-                    ...history.term,
-                    stringSort: `custom`,
-                    compare: (left: string, right: string) => {
-                      comparisons++
-                      return left < right ? -1 : left > right ? 1 : 0
-                    },
-                  },
-                },
-              ],
+              orderBy: ordered ? orderBy : undefined,
             })!
             .map(({ key }) => key)
         } catch (error) {
@@ -1131,6 +1151,7 @@ async function driveScan(
         boundedComparisons,
         unbounded: snapshot(undefined),
         empty: snapshot(0),
+        limitWithoutOrder: snapshot(history.limit, false),
       } satisfies ScanObservation)
       for (const state of expectedScan(history, iteration).reached)
         observe(`reach`, state)
@@ -1161,6 +1182,12 @@ function checkScan(
     differs(entry.checkpoint, `order`, actual.bounded, expected.prefix) ??
     differs(entry.checkpoint, `order`, actual.unbounded, expected.all) ??
     differs(entry.checkpoint, `order`, actual.empty, []) ??
+    differs(
+      entry.checkpoint,
+      `limit needs order`,
+      actual.limitWithoutOrder,
+      `threw Error: limit cannot be used without orderBy`,
+    ) ??
     differs(
       entry.checkpoint,
       `comparison bound`,
@@ -1202,6 +1229,7 @@ const scanRowFields = {
 // among the rows visible before it; `resolveScan` turns it into a key.
 const scanCase: fc.Arbitrary<ScanCase> = fc.record({
   term: termArbitrary,
+  computed: fc.boolean(),
   filter: fc.constantFrom(
     `none` as const,
     `tag` as const,
@@ -1275,9 +1303,9 @@ const edgeRanks = (term: Term) =>
 oracleProperty({
   id: `cursor.filtered-bounded-scan`,
   law: {
-    statement: `An unindexed snapshot returns the stable ordered prefix of the visible rows that pass WHERE, and a bounded one makes at most m * (1 + 2 * ceil(log2(2k))) order comparisons for m passing rows and limit k.`,
-    authority: `Collection.currentStateAsChanges where, orderBy, and limit; stable Array.prototype.sort tie ordering; SQL equality for WHERE; and the issue #2491 slice 3 work target for an unindexed ordered window (bounded work with index mode none).`,
-    limits: `One string order term under a counting custom collation, null and undefined ranks, WHERE absent or one or two equality conjuncts, at most 72 synced rows, at most three optimistic changes in one open transaction, limits 1 to 3 plus the zero and unbounded snapshots; no index and no comparison bound for the unbounded snapshot.`,
+    statement: `An unindexed snapshot returns the stable ordered prefix of the visible rows that pass WHERE, a bounded one makes at most m * (1 + 2 * ceil(log2(2k))) order comparisons for m passing rows and limit k, and a limit without an order is refused.`,
+    authority: `Collection.currentStateAsChanges where, orderBy, and limit, and its refusal "limit cannot be used without orderBy"; stable Array.prototype.sort tie ordering; SQL equality for WHERE; and the issue #2491 slice 3 work target for an unindexed ordered window (bounded work with index mode none).`,
+    limits: `One string order term, as a field or as coalesce of that field, under a counting custom collation, null and undefined ranks, WHERE absent or one or two equality conjuncts, at most 72 synced rows, at most three optimistic changes in one open transaction, limits 1 to 3 plus the zero and unbounded snapshots; no index and no comparison bound for the unbounded snapshot.`,
   },
   // What this oracle owns: the snapshot function, and the stored-row scan
   // that its unindexed paths read.
@@ -1380,6 +1408,21 @@ oracleProperty({
         },
       },
       {
+        name: `coalesce orders a row without a rank`,
+        enters: [scanStates.computed],
+        build: (history): ScanCase => ({
+          ...history,
+          computed: true,
+          changes: [],
+          rows: [
+            passingRow(0, 5),
+            passingRow(1, undefined),
+            passingRow(2, 3),
+            passingRow(3, null),
+          ],
+        }),
+      },
+      {
         name: `an optimistic delete removes the synced leader`,
         enters: [scanStates.hiddenLeader],
         build: (history): ScanCase => {
@@ -1400,7 +1443,7 @@ oracleProperty({
   // The scan's shortcuts change no result, so the gap check judges them by
   // work: a mutant that drops the prefilter, the direct synced-row walk, or
   // the retained prefix evaluates more production sites.
-  work: { ratio: 1.1 },
+  work: { ratio: 1 },
   resolve: resolveScan,
   model: (plan) => plan,
   driver: driveScan,
@@ -1439,6 +1482,23 @@ oracleProperty({
                 value: {
                   ...(entry.value as ScanObservation),
                   unbounded: [0, 1],
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `accepts a limit without an order`,
+      law: `limit needs order`,
+      history: { constructed: `a row without the tag would lead` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `snapshots returned`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as ScanObservation),
+                  limitWithoutOrder: [1],
                 },
               }
             : entry,
