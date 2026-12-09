@@ -404,19 +404,22 @@ export class CollectionStateManager<
   }
 
   /**
-   * Visible entries whose stored row passes `prefilter`, enriched with virtual
-   * properties. Rows that fail are never enriched.
+   * Visits the visible entries whose stored row passes `prefilter`, enriched
+   * with virtual properties. Rows that fail are never enriched.
    */
-  public *entriesPassing(
+  public entriesPassing(
     prefilter: (row: object) => boolean,
-  ): IterableIterator<[TKey, WithVirtualProps<TOutput, TKey>]> {
+    visit: (key: TKey, value: WithVirtualProps<TOutput, TKey>) => void,
+  ): void {
     // Without optimistic state, the visible rows are the synced rows in order.
     const rows =
       this.optimisticUpserts.size === 0 && this.optimisticDeletes.size === 0
         ? this.syncedData
-        : this.entries()
-    for (const [key, row] of rows) {
-      if (prefilter(row)) yield [key, this.enrichWithVirtualProps(row, key)]
+        : this
+    for (const key of rows.keys()) {
+      const row = rows.get(key)
+      if (row && prefilter(row))
+        visit(key, this.enrichWithVirtualProps(row, key))
     }
   }
 

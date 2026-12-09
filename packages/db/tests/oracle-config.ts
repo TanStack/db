@@ -870,6 +870,7 @@ const staticOracleProperties = [
   `cursor.exact-local-order`,
   `cursor.partial-width`,
   `cursor.partial-local-order`,
+  `cursor.filtered-bounded-scan`,
   `cursor.repeat-construction`,
   `index-update.reference-model`,
   `index-update.nullish-membership`,

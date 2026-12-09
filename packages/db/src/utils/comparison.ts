@@ -25,6 +25,11 @@ export function isUnorderable(value: any): boolean {
  * Always sorts null/undefined values first
  */
 export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
+  // Two numbers need no other rule. NaN equals itself and follows every other
+  // number, as the general rule below orders it.
+  if (typeof a === `number` && typeof b === `number`)
+    return a < b ? -1 : a > b ? 1 : +(a !== a) - +(b !== b)
+
   const { nulls } = opts
 
   // Handle null/undefined
@@ -129,6 +134,9 @@ export function makeComparator(
 
   const direction = opts.direction === `asc` ? 1 : -1
   return (a, b) => {
+    // Two numbers are already in one domain.
+    if (typeof a === `number` && typeof b === `number`)
+      return compare(a, b, opts)
     // An index needs one stable domain for each native comparison law. In
     // particular, Date order cannot be mixed with reference-object order.
     if (a != null && b != null) {

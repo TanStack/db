@@ -1,9 +1,10 @@
 import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
-import { PropRef, Value } from '../src/query/ir.js'
+import { Func, PropRef, Value } from '../src/query/ir.js'
+import { createTransaction } from '../src/transactions.js'
 import { buildCursor } from '../src/utils/cursor.js'
-import { oracleProperty } from './oracle-config.js'
+import { differs, oracleProperty, pass, violation } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -14,6 +15,12 @@ import { withHistoryCleanup } from './optimistic-history-oracle.js'
 import { orderBy } from './cursor-order-terms.js'
 import { evaluateReferenceExpression } from './reference-expression-oracle.js'
 import type { Term } from './cursor-order-terms.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  ReadonlyHistory,
+  Verdict,
+} from './oracle-config.js'
 
 /**
  * A cursor denotes the strict suffix after one ordered boundary. The
@@ -37,6 +44,10 @@ import type { Term } from './cursor-order-terms.js'
  * Calibrations use named histories and let unrelated driver errors propagate.
  * It does not establish provider ordering, other value types, or a whole
  * paginated query's acquisition and publication behavior.
+ *
+ * The last property, `cursor.filtered-bounded-scan`, extends the public
+ * snapshot law to a WHERE filter, optimistic state, and larger Collections,
+ * and adds the comparison bound of a bounded scan. Its prose is beside it.
  */
 
 const fixedSeed = 20260930
@@ -789,4 +800,654 @@ describe(`buildCursor properties`, () => {
       },
     ],
   })
+})
+
+/**
+ * # Does a filtered, bounded snapshot scan order only the rows it can return?
+ *
+ * ```ts
+ * collection.currentStateAsChanges({ where, orderBy, limit: k })
+ * // → the first k rows that pass `where`, in `orderBy` order
+ * // → rows equal on every order term keep the Collection's iteration order
+ * // → at most m * (1 + 2 * ceil(log2(2k))) order comparisons, for m passing rows
+ * ```
+ *
+ * A Collection without an index on the order field scans its visible rows.
+ * The scan may take three shortcuts, and each one can lose a row:
+ *
+ * - **The stored-row prefilter.** A row that fails one `eq(field, literal)`
+ *   conjunct of `where` is skipped before its public copy exists. A row that
+ *   passes it still owes the whole predicate, and a row whose optimistic
+ *   state differs from its synced row is judged by its visible value.
+ * - **The retained prefix.** A bounded scan keeps only rows that can still be
+ *   in the first `k`. A later row that sorts before the last retained row
+ *   must enter; a later row that only ties it must stay behind it.
+ * - **The comparison bound.** Selecting `k` of `m` rows needs `O(m log k)`
+ *   comparisons, not the `O(m log m)` of a full sort. The #2491 work target
+ *   states it for index mode `none`.
+ *
+ * The model is a filter and a stable sort over plain rows. It builds the
+ * visible rows from the plan: the synced rows, then each optimistic change in
+ * order. It evaluates `where` with `===` on the row's own fields, so a row
+ * without the field fails. It does not know the Collection's iteration order;
+ * the driver observes `collection.keys()`, and the check sorts that sequence
+ * with the model's comparison. The check also requires that sequence to hold
+ * exactly the model's visible keys, so the premise cannot hide a row.
+ *
+ * The order term is a string field under a custom collation that the driver
+ * supplies. The collation counts its calls. Production calls it only for two
+ * non-null strings, so the count is a lower bound of the rows compared and
+ * the law's bound stays an upper bound. The bound admits a heap, a sorted
+ * buffer, or periodic truncation; it rejects a full sort once `m` is large
+ * against `k`. The constructed 64-row history arranges distinct ranks in
+ * bit-reversed order, which has no ordered run longer than two.
+ *
+ * Limits: one order term, string ranks, `null` and `undefined`; `where` is
+ * absent, one equality, or a conjunction of two equalities with non-null
+ * literals; at most 72 synced rows and three optimistic changes in one open
+ * transaction; no index, so indexed traversal and its tie order stay with
+ * the reverse-index and ordered-work owners. The unbounded snapshot has no
+ * comparison bound.
+ */
+type ScanRow = {
+  key: number
+  rank: number | null | undefined
+  tag: `x` | `y` | undefined
+  extra: 0 | 1
+}
+type OptimisticChange =
+  | { kind: `insert`; row: ScanRow }
+  | { kind: `update`; target: number; rank: ScanRow[`rank`] }
+  | { kind: `delete`; target: number }
+type ScanFilter = `none` | `tag` | `tag and extra`
+type ScanCase = {
+  term: Term
+  filter: ScanFilter
+  limit: number
+  rows: Array<ScanRow>
+  changes: Array<OptimisticChange>
+}
+
+// Ranks are integers in the plan and fixed-width text in the Collection, so
+// text order under the driver's collation is integer order.
+const rankText = (rank: ScanRow[`rank`]) =>
+  rank == null ? rank : String(rank).padStart(2, `0`)
+
+/** The visible rows: synced rows, then each optimistic change in order. */
+function visibleRows(history: ReadonlyHistory<ScanCase>): Map<number, ScanRow> {
+  const rows = new Map(history.rows.map((entry) => [entry.key, entry]))
+  for (const change of history.changes) {
+    // `resolve` already limited each target to a key that is visible here.
+    if (change.kind === `insert`) rows.set(change.row.key, change.row)
+    else if (change.kind === `delete`) rows.delete(change.target)
+    else
+      rows.set(change.target, {
+        ...rows.get(change.target)!,
+        rank: change.rank,
+      })
+  }
+  return rows
+}
+
+// SQL equality: only an own, equal, non-null field makes the conjunct true.
+const passesFilter = (entry: ScanRow, filter: ScanFilter) =>
+  filter === `none` ||
+  (entry.tag === `x` && (filter === `tag` || entry.extra === 1))
+
+const compareRank = (left: ScanRow, right: ScanRow, term: Term) =>
+  compareValue(left.rank, right.rank, term)
+
+// One comparison per passing row against the retained prefix, plus ordering
+// 2k candidates for every k rows retained.
+const comparisonBound = (passing: number, limit: number) =>
+  passing * (1 + 2 * Math.ceil(Math.log2(2 * limit)))
+
+const scanStates = {
+  discards: `a bounded scan of 64 distinct ranks keeps one row`,
+  enters: `a later row enters the retained prefix`,
+  inside: `a later row lands inside the retained prefix`,
+  ties: `a later row ties the last retained row`,
+  rejectedLeader: `where rejects the row that would lead`,
+  secondConjunct: `the second conjunct rejects the row that would lead`,
+  optimisticLeader: `an optimistic row leads`,
+  hiddenLeader: `an optimistic delete hides the synced leader`,
+} as const
+
+/**
+ * The model's answer for one iteration order: the passing rows in stable
+ * order, and the states that this history enters. Every state is a predicate
+ * over the plan and the iteration order alone.
+ */
+function expectedScan(
+  history: ReadonlyHistory<ScanCase>,
+  iteration: ReadonlyArray<number>,
+) {
+  const visible = visibleRows(history)
+  const { term, filter, limit } = history
+  const inOrder = iteration.flatMap((key) => visible.get(key) ?? [])
+  const passing = inOrder.filter((entry) => passesFilter(entry, filter))
+  const ordered = passing
+    .slice()
+    .sort((left, right) => compareRank(left, right, term))
+  const prefix = ordered.slice(0, limit)
+  const last = prefix.at(-1)
+  const late = new Set(passing.slice(2 * limit))
+  const leaderOf = (rows: ReadonlyArray<ScanRow>) =>
+    rows.slice().sort((left, right) => compareRank(left, right, term))[0]
+  const before = (entry: ScanRow | undefined) =>
+    entry !== undefined &&
+    (ordered[0] === undefined || compareRank(entry, ordered[0], term) < 0)
+  const optimistic = new Set(
+    history.changes.flatMap((change) =>
+      change.kind === `insert`
+        ? [change.row.key]
+        : change.kind === `update`
+          ? [change.target]
+          : [],
+    ),
+  )
+  const syncedLeader = leaderOf(
+    history.rows.filter((entry) => passesFilter(entry, filter)),
+  )
+  const reached: Array<string> = []
+  if (
+    limit === 1 &&
+    new Set(passing.map(({ rank }) => rank).filter((rank) => rank != null))
+      .size >= 64
+  )
+    reached.push(scanStates.discards)
+  if (prefix.some((entry) => late.has(entry))) reached.push(scanStates.enters)
+  if (prefix.slice(0, -1).some((entry) => late.has(entry)))
+    reached.push(scanStates.inside)
+  if (
+    last &&
+    ordered
+      .slice(limit)
+      .some((entry) => late.has(entry) && compareRank(entry, last, term) === 0)
+  )
+    reached.push(scanStates.ties)
+  if (
+    filter !== `none` &&
+    before(leaderOf(inOrder.filter((entry) => !passesFilter(entry, filter))))
+  )
+    reached.push(scanStates.rejectedLeader)
+  if (
+    filter === `tag and extra` &&
+    before(
+      leaderOf(inOrder.filter((entry) => entry.tag === `x` && !entry.extra)),
+    )
+  )
+    reached.push(scanStates.secondConjunct)
+  if (ordered[0] && optimistic.has(ordered[0].key))
+    reached.push(scanStates.optimisticLeader)
+  if (
+    syncedLeader &&
+    !visible.has(syncedLeader.key) &&
+    history.changes.some(
+      (change) =>
+        change.kind === `delete` && change.target === syncedLeader.key,
+    )
+  )
+    reached.push(scanStates.hiddenLeader)
+  return {
+    visibleKeys: [...visible.keys()].sort((left, right) => left - right),
+    all: ordered.map(({ key }) => key),
+    prefix: prefix.map(({ key }) => key),
+    bound: comparisonBound(passing.length, limit),
+    reached,
+  }
+}
+
+// Construction requirements are test-only provenance, as in the
+// reverse-index oracle: the framework checks only seeded constructions, so
+// each generated construction carries its own entry claim to the check.
+const scanRequirements = new WeakMap<
+  ReadonlyHistory<ScanCase>,
+  ReadonlyArray<string>
+>()
+function requireScanReach(
+  constructions: ReadonlyArray<ConstructedHistory<ScanCase>>,
+): ReadonlyArray<ConstructedHistory<ScanCase>> {
+  return constructions.map((construction) => ({
+    ...construction,
+    build: (history: ScanCase) => {
+      const built = { ...construction.build(history) }
+      scanRequirements.set(built, [...construction.enters])
+      return built
+    },
+  }))
+}
+
+type ScanObservation = {
+  iteration: Array<number>
+  bounded: Array<number>
+  boundedComparisons: number
+  unbounded: Array<number>
+  empty: Array<number>
+}
+
+/**
+ * The production path is the public Collection: a sync transaction supplies
+ * the synced rows, one open optimistic transaction supplies the optimistic
+ * state, and `currentStateAsChanges` reads after preload fulfills. No index
+ * exists. The cut is each snapshot's return; the comparison count covers the
+ * bounded snapshot alone.
+ */
+async function driveScan(
+  history: ReadonlyHistory<ScanCase>,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  type Stored = {
+    key: number
+    rank?: string | null
+    tag?: string
+    extra: number
+  }
+  const stored = ({ key, rank, tag, extra }: ScanRow): Stored => ({
+    key,
+    extra,
+    // An absent tag stays absent, so the stored row has no such own field.
+    ...(tag === undefined ? {} : { tag }),
+    ...(rank === undefined ? {} : { rank: rankText(rank) }),
+  })
+  const collection = createCollection<Stored, number>({
+    getKey: (value) => value.key,
+    autoIndex: `off`,
+    sync: {
+      sync: ({ begin, write, commit, markReady }) => {
+        begin()
+        for (const entry of history.rows)
+          write({ type: `insert`, value: stored(entry) })
+        commit()
+        markReady()
+      },
+    },
+  })
+  // The transaction never commits; rollback in cleanup drops its state.
+  const transaction = createTransaction({
+    autoCommit: false,
+    mutationFn: async () => {},
+  })
+  await withHistoryCleanup(
+    async () => {
+      await collection.preload()
+      transaction.mutate(() => {
+        for (const change of history.changes) {
+          if (change.kind === `insert`) collection.insert(stored(change.row))
+          else if (change.kind === `delete`) collection.delete(change.target)
+          else
+            collection.update(change.target, (draft) => {
+              const rank = rankText(change.rank)
+              if (rank === undefined) delete draft.rank
+              else draft.rank = rank
+            })
+        }
+      })
+      let comparisons = 0
+      const tag = new Func(`eq`, [new PropRef([`tag`]), new Value(`x`)])
+      const where =
+        history.filter === `none`
+          ? undefined
+          : history.filter === `tag`
+            ? tag
+            : new Func(`and`, [
+                tag,
+                new Func(`eq`, [new PropRef([`extra`]), new Value(1)]),
+              ])
+      const snapshot = (limit: number | undefined) =>
+        collection
+          .currentStateAsChanges({
+            where,
+            limit,
+            orderBy: [
+              {
+                expression: new PropRef([`rank`]),
+                compareOptions: {
+                  ...history.term,
+                  stringSort: `custom`,
+                  compare: (left: string, right: string) => {
+                    comparisons++
+                    return left < right ? -1 : left > right ? 1 : 0
+                  },
+                },
+              },
+            ],
+          })!
+          .map(({ key }) => key)
+      const iteration = Array.from(collection.keys())
+      const bounded = snapshot(history.limit)
+      const boundedComparisons = comparisons
+      observe(`snapshots returned`, {
+        iteration,
+        bounded,
+        boundedComparisons,
+        unbounded: snapshot(undefined),
+        empty: snapshot(0),
+      } satisfies ScanObservation)
+      for (const state of expectedScan(history, iteration).reached)
+        observe(`reach`, state)
+    },
+    () => [() => transaction.rollback(), () => collection.cleanup()],
+  )
+}
+
+function checkScan(
+  history: ReadonlyHistory<ScanCase>,
+  trace: ReadonlyArray<Observation>,
+): Verdict {
+  const entry = trace.find(
+    ({ checkpoint }) => checkpoint === `snapshots returned`,
+  )
+  if (!entry)
+    return violation(`snapshots returned`, `no snapshot returned`, `order`)
+  const actual = entry.value as ScanObservation
+  const expected = expectedScan(history, actual.iteration)
+  const result =
+    differs(
+      entry.checkpoint,
+      `order`,
+      actual.iteration.slice().sort((left, right) => left - right),
+      expected.visibleKeys,
+      `the Collection iterates other keys than the visible rows`,
+    ) ??
+    differs(entry.checkpoint, `order`, actual.bounded, expected.prefix) ??
+    differs(entry.checkpoint, `order`, actual.unbounded, expected.all) ??
+    differs(entry.checkpoint, `order`, actual.empty, []) ??
+    differs(
+      entry.checkpoint,
+      `comparison bound`,
+      actual.boundedComparisons <= expected.bound,
+      true,
+      `${actual.boundedComparisons} order comparisons exceed ${expected.bound}`,
+    ) ??
+    pass
+  if (result.kind === `violation`) return result
+  const reached = new Set(
+    trace
+      .filter(({ checkpoint }) => checkpoint === `reach`)
+      .map(({ value }) => value),
+  )
+  const missing = (scanRequirements.get(history) ?? []).filter(
+    (state) => !reached.has(state),
+  )
+  return missing.length === 0
+    ? pass
+    : violation(
+        `constructed states`,
+        `constructed history did not enter ${missing.join(`, `)}`,
+        `constructed reach`,
+      )
+}
+
+const scanRank = fc.oneof(
+  { weight: 6, arbitrary: fc.integer({ min: 0, max: 63 }) },
+  { weight: 1, arbitrary: fc.constant(null) },
+  { weight: 1, arbitrary: fc.constant(undefined) },
+)
+const scanRowFields = {
+  rank: scanRank,
+  tag: fc.constantFrom(`x` as const, `y` as const, undefined),
+  extra: fc.constantFrom(0 as const, 1 as const),
+}
+// Synced keys are 0..79 and optimistic inserts use 100..102, so an insert
+// never collides with a synced row. An update or delete names a position
+// among the rows visible before it; `resolveScan` turns it into a key.
+const scanCase: fc.Arbitrary<ScanCase> = fc.record({
+  term: termArbitrary,
+  filter: fc.constantFrom(
+    `none` as const,
+    `tag` as const,
+    `tag and extra` as const,
+  ),
+  limit: fc.integer({ min: 1, max: 3 }),
+  rows: fc.uniqueArray(
+    fc.record({ key: fc.integer({ min: 0, max: 79 }), ...scanRowFields }),
+    { maxLength: 72, selector: ({ key }) => key },
+  ),
+  changes: fc.uniqueArray(
+    fc.oneof(
+      fc.record({
+        kind: fc.constant(`insert` as const),
+        row: fc.record({
+          key: fc.integer({ min: 100, max: 102 }),
+          ...scanRowFields,
+        }),
+      }),
+      fc.record({
+        kind: fc.constant(`update` as const),
+        target: fc.integer({ min: 0, max: 102 }),
+        rank: scanRank,
+      }),
+      fc.record({
+        kind: fc.constant(`delete` as const),
+        target: fc.integer({ min: 0, max: 102 }),
+      }),
+    ),
+    {
+      maxLength: 3,
+      // One change per key keeps every optimistic row's meaning plain.
+      selector: (change) =>
+        change.kind === `insert` ? change.row.key : change.target,
+    },
+  ),
+})
+
+/** Drop a change whose target is not visible when it would apply. */
+function resolveScan(history: ReadonlyHistory<ScanCase>): ScanCase {
+  const visible = new Set(history.rows.map(({ key }) => key))
+  const changes = history.changes.filter((change) => {
+    if (change.kind === `insert`) return !visible.has(change.row.key)
+    return visible.has(change.target)
+  })
+  const plan = { ...history, rows: [...history.rows], changes }
+  // A constructed history's entry claim follows it into its plan.
+  const required = scanRequirements.get(history)
+  if (required) scanRequirements.set(plan, required)
+  return plan
+}
+
+// Bit-reversed ranks 0..63: no ordered run is longer than two, so a full
+// sort cannot finish in a linear number of comparisons.
+const bitReversed = Array.from({ length: 64 }, (_, index) =>
+  Number.parseInt(
+    index.toString(2).padStart(6, `0`).split(``).reverse().join(``),
+    2,
+  ),
+)
+const passingRow = (key: number, rank: ScanRow[`rank`]): ScanRow => ({
+  key,
+  rank,
+  tag: `x`,
+  extra: 1,
+})
+// The rank that sorts strictly first, or strictly last, under a term.
+const edgeRanks = (term: Term) =>
+  term.direction === `asc` ? { first: 0, last: 63 } : { first: 63, last: 0 }
+
+oracleProperty({
+  id: `cursor.filtered-bounded-scan`,
+  law: {
+    statement: `An unindexed snapshot returns the stable ordered prefix of the visible rows that pass WHERE, and a bounded one makes at most m * (1 + 2 * ceil(log2(2k))) order comparisons for m passing rows and limit k.`,
+    authority: `Collection.currentStateAsChanges where, orderBy, and limit; stable Array.prototype.sort tie ordering; SQL equality for WHERE; and the issue #2491 slice 3 work target for an unindexed ordered window (bounded work with index mode none).`,
+    limits: `One string order term under a counting custom collation, null and undefined ranks, WHERE absent or one or two equality conjuncts, at most 72 synced rows, at most three optimistic changes in one open transaction, limits 1 to 3 plus the zero and unbounded snapshots; no index and no comparison bound for the unbounded snapshot.`,
+  },
+  // What this oracle owns: the snapshot function, and the stored-row scan
+  // that its unindexed paths read.
+  owns: [
+    `src/collection/change-events.ts#currentStateAsChanges`,
+    `src/collection/state.ts#CollectionStateManager.entriesPassing`,
+  ],
+  histories: {
+    arbitrary: scanCase,
+    runs: 100,
+    fixedSeeds: [24910003],
+    states: Object.values(scanStates),
+    constructed: requireScanReach([
+      {
+        name: `64 bit-reversed ranks under limit one`,
+        enters: [scanStates.discards],
+        build: (history): ScanCase => ({
+          ...history,
+          limit: 1,
+          changes: [],
+          rows: bitReversed.map((rank, key) => passingRow(key, rank)),
+        }),
+      },
+      {
+        name: `the last of six rows sorts first under limit two`,
+        enters: [scanStates.enters, scanStates.inside],
+        build: (history): ScanCase => {
+          const { first, last } = edgeRanks(history.term)
+          const middle = first === 0 ? 1 : 62
+          return {
+            ...history,
+            limit: 2,
+            changes: [],
+            // Four retained candidates, then the two rows of the answer in
+            // reverse order: the last one lands before the fifth.
+            rows: [last, last, last, last, middle, first].map((rank, key) =>
+              passingRow(key, rank),
+            ),
+          }
+        },
+      },
+      {
+        name: `a later row repeats the last retained rank`,
+        enters: [scanStates.ties],
+        build: (history): ScanCase => {
+          const { first, last } = edgeRanks(history.term)
+          return {
+            ...history,
+            limit: 1,
+            changes: [],
+            rows: [first, last, first].map((rank, key) =>
+              passingRow(key, rank),
+            ),
+          }
+        },
+      },
+      {
+        name: `a row without the tag would lead`,
+        enters: [scanStates.rejectedLeader],
+        build: (history): ScanCase => {
+          const { first, last } = edgeRanks(history.term)
+          return {
+            ...history,
+            filter: `tag`,
+            changes: [],
+            rows: [
+              { key: 0, rank: first, tag: undefined, extra: 1 },
+              passingRow(1, last),
+              { key: 2, rank: first, tag: `y`, extra: 1 },
+            ],
+          }
+        },
+      },
+      {
+        name: `a tagged row without the extra value would lead`,
+        enters: [scanStates.rejectedLeader, scanStates.secondConjunct],
+        build: (history): ScanCase => {
+          const { first, last } = edgeRanks(history.term)
+          return {
+            ...history,
+            filter: `tag and extra`,
+            changes: [],
+            rows: [{ ...passingRow(0, first), extra: 0 }, passingRow(1, last)],
+          }
+        },
+      },
+      {
+        name: `an optimistic insert and update sort first`,
+        enters: [scanStates.optimisticLeader],
+        build: (history): ScanCase => {
+          const { first, last } = edgeRanks(history.term)
+          return {
+            ...history,
+            changes: [
+              { kind: `insert`, row: passingRow(100, first) },
+              { kind: `update`, target: 1, rank: first },
+            ],
+            rows: [0, 1, 2].map((key) => passingRow(key, last)),
+          }
+        },
+      },
+      {
+        name: `an optimistic delete removes the synced leader`,
+        enters: [scanStates.hiddenLeader],
+        build: (history): ScanCase => {
+          const { first, last } = edgeRanks(history.term)
+          return {
+            ...history,
+            changes: [{ kind: `delete`, target: 1 }],
+            rows: [
+              passingRow(0, last),
+              passingRow(1, first),
+              passingRow(2, last),
+            ],
+          }
+        },
+      },
+    ]),
+  },
+  resolve: resolveScan,
+  model: (plan) => plan,
+  driver: driveScan,
+  check: (plan, trace) => checkScan(plan, trace),
+  calibrations: [
+    {
+      name: `omits a constructed state's observation`,
+      law: `constructed reach`,
+      history: { constructed: `a later row repeats the last retained rank` },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    },
+    {
+      name: `returns the later of two tied rows`,
+      law: `order`,
+      history: { constructed: `a later row repeats the last retained rank` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `snapshots returned`
+            ? {
+                ...entry,
+                value: { ...(entry.value as ScanObservation), bounded: [2] },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `returns a row that WHERE rejects`,
+      law: `order`,
+      history: { constructed: `a row without the tag would lead` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `snapshots returned`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as ScanObservation),
+                  unbounded: [0, 1],
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `makes one comparison more than the bound`,
+      law: `comparison bound`,
+      history: { constructed: `64 bit-reversed ranks under limit one` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `snapshots returned`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as ScanObservation),
+                  boundedComparisons: comparisonBound(64, 1) + 1,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

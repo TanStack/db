@@ -184,9 +184,12 @@ export function createIndexUsageTracker(collection: any): {
   // The unindexed snapshot scan reads stored rows through the state.
   const state = collection._state
   const originalEntriesPassing = state.entriesPassing
-  state.entriesPassing = function* (prefilter: (row: object) => boolean) {
+  state.entriesPassing = function (
+    prefilter: (row: object) => boolean,
+    visit: (key: unknown, value: unknown) => void,
+  ) {
     recordFullScan()
-    yield* originalEntriesPassing.call(this, prefilter)
+    originalEntriesPassing.call(this, prefilter, visit)
   }
 
   const restore = () => {

@@ -27,12 +27,24 @@ import type { BasicExpression, OrderBy } from '../query/ir.js'
 import type { WithVirtualProps } from '../virtual-props.js'
 
 /**
- * Yields visible entries, enriched with virtual properties, whose stored row
+ * Visits visible entries, enriched with virtual properties, whose stored row
  * passes `prefilter`.
  */
 export type StoredRowScan<T extends object, TKey extends string | number> = (
   prefilter: (row: object) => boolean,
-) => Iterable<[TKey, WithVirtualProps<T, TKey>]>
+  visit: RowVisitor<T, TKey>,
+) => void
+
+type RowVisitor<T extends object, TKey extends string | number> = (
+  key: TKey,
+  value: WithVirtualProps<T, TKey>,
+) => void
+
+/** Visits the visible rows that pass `filterFn`, or every row without one. */
+type RowScan<T extends object, TKey extends string | number> = (
+  filterFn: ((value: WithVirtualProps<T, TKey>) => boolean) | undefined,
+  visit: RowVisitor<T, TKey>,
+) => void
 
 /**
  * A test on a stored row that is false only when `expression` must be false
@@ -98,28 +110,29 @@ export function currentStateAsChanges<
   options: CurrentStateAsChangesOptions = {},
   scanStoredRows?: StoredRowScan<T, TKey>,
 ): Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> | void {
-  // Helper function to collect filtered results
-  const collectFilteredResults = (
-    filterFn?: (value: WithVirtualProps<T, TKey>) => boolean,
-  ): Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> => {
-    const result: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
+  const scanRows: RowScan<T, TKey> = (filterFn, visit) => {
+    const accept: RowVisitor<T, TKey> = (key, value) => {
+      // If no filter function is provided, include all items
+      if (filterFn?.(value) ?? true) visit(key, value)
+    }
     // Reject rows by a stored field before enriching them; survivors still
     // pass through the full predicate.
     const prefilter =
       filterFn && scanStoredRows && options.where
         ? compileStoredRowPrefilter(options.where)
         : undefined
-    const rows = prefilter ? scanStoredRows!(prefilter) : collection.entries()
-    for (const [key, value] of rows) {
-      // If no filter function is provided, include all items
-      if (filterFn?.(value) ?? true) {
-        result.push({
-          type: `insert`,
-          key,
-          value,
-        })
-      }
-    }
+    if (prefilter) scanStoredRows!(prefilter, accept)
+    else for (const [key, value] of collection.entries()) accept(key, value)
+  }
+
+  // Helper function to collect filtered results
+  const collectFilteredResults = (
+    filterFn?: (value: WithVirtualProps<T, TKey>) => boolean,
+  ): Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> => {
+    const result: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
+    scanRows(filterFn, (key, value) => {
+      result.push({ type: `insert`, key, value })
+    })
     return result
   }
 
@@ -160,6 +173,7 @@ export function currentStateAsChanges<
       options.limit,
       whereFilter,
       options.optimizedOnly,
+      scanRows,
     )
 
     return orderedKeys && collectByKeys(orderedKeys)
@@ -280,11 +294,12 @@ export function createFilteredCallback<
  * @returns Array of keys in sorted order
  */
 function getOrderedKeys<T extends object, TKey extends string | number>(
-  collection: CollectionLike<T, TKey>,
+  collection: CollectionLike<WithVirtualProps<T, TKey>, TKey>,
   orderBy: OrderBy,
-  limit?: number,
-  whereFilter?: (item: T) => boolean,
-  optimizedOnly?: boolean,
+  limit: number | undefined,
+  whereFilter: ((item: WithVirtualProps<T, TKey>) => boolean) | undefined,
+  optimizedOnly: boolean | undefined,
+  scanRows: RowScan<T, TKey>,
 ): Array<TKey> | undefined {
   // For single-column orderBy on a ref expression, try index optimization
   if (orderBy.length === 1) {
@@ -363,14 +378,21 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
     return 0
   }
 
-  for (const [key, value] of collection.entries()) {
-    if (whereFilter?.(value) === false) continue
-    rows.push({
-      key,
-      value: value as Record<string, unknown>,
-      terms: [],
-    })
-  }
+  // A bounded scan holds at most twice its limit. At that size it keeps only
+  // the ordered prefix, and a later row enters only when it sorts before the
+  // last row of that prefix: a row that ties it stays behind it.
+  const keep = limit! > 0 ? limit! : Infinity
+  let last: (typeof rows)[number] | undefined
+  scanRows(whereFilter, (key, value) => {
+    const row = { key, value: value as Record<string, unknown>, terms: [] }
+    if (last && compare(row, last) >= 0) return
+    rows.push(row)
+    if (rows.length >= 2 * keep) {
+      rows.sort(compare)
+      rows.splice(keep)
+      last = rows[rows.length - 1]
+    }
+  })
 
   rows.sort(compare)
   return rows.slice(0, limit).map(({ key }) => key)
