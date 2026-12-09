@@ -3074,7 +3074,10 @@ describe(`order across kinds`, () => {
  * prefix of that order. Each driver records the row ids that its path
  * returns, or the name of the error it throws, at the checkpoint after the
  * read. A path that holds rows before more rows arrive is read twice: after
- * it is ready, and after the rest arrive in one sync transaction.
+ * it is ready, and after the rest arrive in one sync transaction. One
+ * grammar serves every driver, and each driver reads only the fields of its
+ * path: the index reads the `from` row, a snapshot the route and the limit,
+ * a live query the held count, the route and the limit.
  *
  * Limits: no null values, which their own owners judge; one row of each
  * kind, so the order within a kind belongs to the same-type properties. The

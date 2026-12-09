@@ -2452,23 +2452,42 @@ each Temporal type by name, string, symbol); numbers, bigints, booleans and
 Dates are the numeric class and order by value, a Date as its timestamp, with
 NaN and an invalid Date last; two Temporal types throw.
 `comparison.scope-agreement`: the index scope returns the scan's sign for
-every pair that a scan orders, except a bigint or a boolean beside a numeric
-value of another type.
+every pair that a scan orders, bigint, boolean and number included
+(maintainer decision, 2026-12-09: sorting is consistent, and an index joins
+the numeric class).
 `comparison.where-non-finite` judges `isUnorderable` through the compiled
 `eq`, `gt`, `gte`, `lt` and `lte`, since the comparator no longer calls it.
 `comparison.index-only-order`: where a scan throws or orders by identity an
 index orders by content (Temporal types by class, binary values by bytes,
 `PlainMonthDay` values and calendar Durations by a repeatable order that ties
-on equal fields), and it keeps the type-name order bigint, boolean, number.
+on equal fields).
 Each declared state has a constructed history that five generated bases
-enter in each campaign. Open, for the maintainer: an index orders
-bigint, boolean and number by type name while a scan orders them by value, as
-SQLite and a paging provider do. No query result shows the index order,
-because an index whose values mix these types serves no ordered read, but the
-two scopes disagree on these pairs until the index joins the numeric class.
-The on-demand window history of the mixed-kind public-order owner is the
-receiving witness of the numeric class: it fails when a scan orders a bigint
-before a smaller number. Functions, arrays whose elements mix kinds,
+enter in each campaign. The same maintainer decision requires one driver for
+each sorting path, so five more properties share the mixed-kind law and its
+model over sets of rows of different kinds (one row of each kind, at most
+one Temporal value; tied rows in either order, a bounded read a prefix):
+`comparison.mixed-kind-order.index` (BTreeIndex and BasicIndex
+`takeFromStart`, `take` and `rangeQuery`, natively and through
+`ReverseIndex`), `.snapshot` (`currentStateAsChanges` with `orderBy` and an
+optional limit, on a scan and on an eager index where the planner admits it),
+`.live-query` (a live-query Collection's `orderBy`, with and without limit,
+rows arriving after preload), `.pooled-live-query` (a pooled view's group
+order) and `.limited-snapshot` (one `requestLimitedSnapshot` page from a given
+index). Before the index joined the numeric class, the index, ordered-snapshot
+and scope-agreement drivers failed (an index put `10n`, `true` and `0.5`
+before `2`); the scan, live-query and pooled drivers passed, because those
+paths sort in the values scope. The on-demand window history of the
+mixed-kind public-order owner remains the receiving witness of the numeric
+class for a paging provider. Not judged here, with their reasons: the
+planner's admission (`BaseIndex.supportsOrderOptimization` and
+`canOptimizeRangeFor`) still refuses an ordered read or a range over values
+of more than one type domain, so no query reads a mixed numeric column from
+an index; a later `requestLimitedSnapshot` page loads the rows that tie its
+boundary with `eq`, which misses a row that the comparator ties but `eq`
+does not (`2` beside `2n`), so admitting mixed numeric domains needs that
+load changed first; and the cursor that `buildCursor` sends a provider is a
+predicate that the provider evaluates, owned by the cursor owners. Rows with
+null values belong to the null-placement owners. Functions, arrays whose elements mix kinds,
 cross-realm values and boxed primitives are outside the grammar. The SQLite
 persistence adapter's in-memory fallback (`compareOrderByValues` in
 `db-sqlite-persistence-core`) keeps its own copy of the earlier rule and is
