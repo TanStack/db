@@ -14,26 +14,32 @@ permissions:
 
 jobs:
   e2e-group:
-    name: E2E (${{ matrix.group }}${{ matrix.shard && format(' {0}/4', matrix.shard) || '' }})
+    name: E2E (${{ matrix.group }})
     strategy:
       fail-fast: false
       matrix:
-        group: [browser, desktop, cloud-mobile, supabase]
-        include:
-          - group: adapter-browser
-            shard: 1
-          - group: adapter-browser
-            shard: 2
-          - group: adapter-browser
-            shard: 3
-          - group: adapter-browser
-            shard: 4
+        group:
+          [
+            browser,
+            desktop,
+            cloud-mobile,
+            supabase,
+            adapter-browser-1,
+            adapter-browser-2,
+            adapter-browser-3,
+            adapter-browser-4,
+            adapter-browser-5,
+            adapter-browser-6,
+          ]
     runs-on: ubuntu-latest
     # Browser runs provider, IndexedDB, OPFS and SSR suites sequentially.
     # Allow the full suite to finish on slower runners.
-    # Partition adapter files across fresh runners after repeated runner shutdowns.
-    # Every file keeps its full campaigns, five construction bases and budgets.
-    timeout-minutes: ${{ matrix.group == 'adapter-browser' && 120 || matrix.group == 'browser' && 60 || 35 }}
+    # The adapter-browser jobs each run the receivers that `scripts/ci-tests.mjs`
+    # assigns them, one Chromium at a time, packed to about 27 minutes. Every
+    # receiver keeps its full campaigns, construction bases and budgets.
+    timeout-minutes: ${{ startsWith(matrix.group, 'adapter-browser') && 45 || matrix.group == 'browser' && 60 || 35 }}
+    env:
+      TEST_GROUP: ${{ matrix.group }}
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -179,18 +185,14 @@ jobs:
             packages/db/test-results/oracles/
           retention-days: 7
 
-      - name: Run Browser SQLite OPFS fairness E2E tests
-        if: matrix.group == 'browser'
-        run: |
-          cd packages/browser-db-sqlite-persistence
-          pnpm test:opfs-fairness
+      - name: Install adapter receiver browser
+        if: startsWith(matrix.group, 'adapter-browser')
+        working-directory: packages/browser-db-sqlite-persistence
+        run: pnpm exec playwright install --with-deps chromium
 
       - name: Run adapter oracle browser receivers
-        if: matrix.group == 'adapter-browser'
-        working-directory: packages/browser-db-sqlite-persistence
-        run: |
-          pnpm exec playwright install --with-deps chromium
-          pnpm test:oracles:adapters-browser --shard=${{ matrix.shard }}/4
+        if: startsWith(matrix.group, 'adapter-browser')
+        run: node scripts/ci-tests.mjs test "$TEST_GROUP"
 
       - name: Run Browser SQLite packaged consumer E2E tests
         if: matrix.group == 'browser'
@@ -220,6 +222,16 @@ jobs:
         run: |
           cd examples/react/next-ssr-e2e
           pnpm exec playwright test
+
+      # The OPFS fairness suite serves the package sources through Vite and
+      # needs only Chromium, so it runs beside the short desktop suites rather
+      # than in the browser job, which it kept near 40 minutes.
+      - name: Run Browser SQLite OPFS fairness E2E tests
+        if: matrix.group == 'desktop'
+        working-directory: packages/browser-db-sqlite-persistence
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          pnpm test:opfs-fairness
 
       - name: Run Node SQLite persisted collection E2E tests
         if: matrix.group == 'desktop'
@@ -304,7 +316,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: test-results-${{ matrix.group }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}
+          name: test-results-${{ matrix.group }}
           path: packages/db-collection-e2e/junit/
           retention-days: 7
 
@@ -313,8 +325,20 @@ jobs:
     if: always()
     needs: [e2e-group]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # The duration report reads this run's jobs.
+      actions: read
     steps:
       - name: Require every E2E group to succeed
         env:
           E2E_RESULT: ${{ needs.e2e-group.result }}
         run: test "$E2E_RESULT" = success
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Report job durations against the budget
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/ci-job-durations.mjs --budget-minutes 35
