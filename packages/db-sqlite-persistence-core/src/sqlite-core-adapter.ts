@@ -1396,6 +1396,49 @@ function compileSafeSqlPrefilter(
   return undefined
 }
 
+function compileOrderByClauses(
+  orderBy: IR.OrderBy | undefined,
+): CompiledSqlFragment {
+  if (!orderBy || orderBy.length === 0) {
+    return {
+      supported: true,
+      sql: ``,
+      params: [],
+    }
+  }
+
+  const parts: Array<string> = []
+  const params: Array<SqliteSupportedValue> = []
+
+  for (const clause of orderBy) {
+    const compiledExpression = compileSqlExpression(
+      clause.expression,
+      `index-expression`,
+    )
+    if (!compiledExpression.supported) {
+      return {
+        supported: false,
+        sql: ``,
+        params: [],
+      }
+    }
+
+    params.push(...compiledExpression.params)
+
+    const direction =
+      clause.compareOptions.direction === `desc` ? `DESC` : `ASC`
+    const nulls =
+      clause.compareOptions.nulls === `first` ? `NULLS FIRST` : `NULLS LAST`
+    parts.push(`${compiledExpression.sql} ${direction} ${nulls}`)
+  }
+
+  return {
+    supported: true,
+    sql: parts.join(`, `),
+    params,
+  }
+}
+
 function isExpressionLikeShape(value: unknown): value is IR.BasicExpression {
   if (typeof value !== `object` || value === null) {
     return false
@@ -3539,18 +3582,29 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
         compileSqlExpression(options.where),
       )
 
+    const orderByCompiled = compileOrderByClauses(options.orderBy)
+
+    const queryParams: Array<SqliteSupportedValue> = []
     let sql = `SELECT key, value, metadata, row_version FROM ${collectionTableSql}`
-    let params: Array<SqliteSupportedValue> = []
-    // Past the driver's bind limit the read takes every row; the in-memory
-    // filter still decides the result.
-    if (
-      safePrefilter &&
-      safePrefilter.params.length <= getBindLimit(driver, this.driver)
-    ) {
+
+    if (safePrefilter) {
       sql = `${sql} WHERE ${safePrefilter.sql}`
-      params = safePrefilter.params
+      queryParams.push(...safePrefilter.params)
     }
-    const storedRows = await driver.query<StoredSqliteRow>(sql, params)
+
+    // SQLite orders through the persisted expression indexes; the in-memory
+    // order still decides the result (see applyInMemoryOrderBy).
+    if (options.orderBy && orderByCompiled.supported) {
+      sql = `${sql} ORDER BY ${orderByCompiled.sql}, key ASC`
+      queryParams.push(...orderByCompiled.params)
+    }
+
+    if (queryParams.length > getBindLimit(driver, this.driver)) {
+      sql = `SELECT key, value, metadata, row_version FROM ${collectionTableSql}`
+      queryParams.length = 0
+    }
+
+    const storedRows = await driver.query<StoredSqliteRow>(sql, queryParams)
     const parsedRows = decodeStoredSqliteRows(storedRows)
 
     const filteredRows = this.applyInMemoryWhere(parsedRows, options.where)
