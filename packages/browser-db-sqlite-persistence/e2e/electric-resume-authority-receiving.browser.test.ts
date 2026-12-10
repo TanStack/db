@@ -45,8 +45,7 @@ vi.mock('../../db/tests/oracle-property', async (original) => ({
   },
 }))
 vi.mock('../tests/adapter-chromium-host', async (original) => {
-  const actual =
-    await original<typeof AdapterChromiumHostModule>()
+  const actual = await original<typeof AdapterChromiumHostModule>()
   return {
     ...actual,
     startAdapterChromium: async (
@@ -75,10 +74,7 @@ vi.mock('node:fs/promises', async (original) => {
   }
 })
 vi.mock('../../electric-db-collection/tests/sdk-http', async (original) => {
-  const actual =
-    await original<
-      typeof SdkHttpModule
-    >()
+  const actual = await original<typeof SdkHttpModule>()
   return {
     ...actual,
     controlledHttp: () => {

@@ -2626,9 +2626,7 @@ oracleProperty({
     }
   },
   driver: async ({ history }, observe) => {
-    let source!: Parameters<
-      SyncConfig<ReplayRow>[`sync`]
-    >[0]
+    let source!: Parameters<SyncConfig<ReplayRow>[`sync`]>[0]
     const gate = createDeferred<void>()
     let replaying = false
     let pending = 0

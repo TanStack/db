@@ -21,10 +21,7 @@ import type * as SdkHttpModule from '../../electric-db-collection/tests/sdk-http
 
 const bodyFault = vi.hoisted(() => ({ error: undefined as Error | undefined }))
 vi.mock('../../electric-db-collection/tests/sdk-http', async (original) => {
-  const actual =
-    await original<
-      typeof SdkHttpModule
-    >()
+  const actual = await original<typeof SdkHttpModule>()
   return {
     ...actual,
     controlledHttp: () => {

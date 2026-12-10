@@ -535,11 +535,8 @@ oracleProperty({
     history: {
       constructed: `publish while the candidate's durable receipt and replay are held`,
     },
-    corrupt: (
-      observations: ReadonlyArray<
-        Observation
-      >,
-    ) => observations.filter(({ checkpoint }) => checkpoint !== state),
+    corrupt: (observations: ReadonlyArray<Observation>) =>
+      observations.filter(({ checkpoint }) => checkpoint !== state),
   })),
   reached: (_plan, observations) =>
     observations
