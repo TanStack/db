@@ -1,6 +1,16 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "rootDir": "../.."
+    "rootDir": "../..",
+    // Receiving oracles type-check sibling persistence sources, whose
+    // subpath imports have no built types in the core test job.
+    "paths": {
+      "@tanstack/store": ["../store/src"],
+      "@tanstack/db-ivm": ["../db-ivm/src"],
+      "@tanstack/db": ["./src"],
+      "@tanstack/db-sqlite-persistence-core/*": [
+        "../db-sqlite-persistence-core/src/*"
+      ]
+    }
   }
 }
