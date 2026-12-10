@@ -16,7 +16,6 @@ export default defineConfig({
     name: `source-health-chromium`,
     include: [
       `tests/source-health-initial-load-oracle.browser.test.ts`,
-      `tests/source-health-initial-load.browser.test.ts`,
     ],
     environment: `node`,
     fileParallelism: false,

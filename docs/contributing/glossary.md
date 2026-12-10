@@ -141,6 +141,7 @@ earlier node alone.
 | window lease | One window-controller caller's contribution to the requested window. | Acquisition lease. |
 | observer lease | One Query DB owner's claim that retains a query observer or its rows. | Subscription or acquisition lease. |
 | deferred acquisition | The state of a live-query Collection's subscription to a source Collection before the live-query Collection has a subscriber or a preload in its current sync run. Its demand is active and reads rows the source already holds, but it starts no idle source sync run and no acquisition attempt. | Paused sync, render deferral, or demand retirement. |
+| deferred sync start | A Collection's sync start that a `DbClient` holds back while it binds a query's Collection descriptors, in `DbClient.preloadLiveQuery()` or a framework render, until the reader has started or the render commits. The client's resume, or a direct subscriber or preload of the Collection, starts it. Until then the Collection has no sync run. | Deferred acquisition, which is a started live-query Collection's subscription state, or a paused sync. |
 | demand retirement | Removing one logical owner's claim on demand. | Acquisition release or row deletion. |
 | acquisition release | Fulfilling one acquisition lease by aborting its signal and giving the owning adapter one unload opportunity. | Demand retirement, guaranteed transport cancellation, or row deletion. |
 | adapter unload | The adapter callback invoked during acquisition release. | Demand retirement or proof that transport stopped. |

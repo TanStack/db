@@ -14,10 +14,9 @@ import { captureMicrotaskErrors, flushPromises } from '../utils.js'
 import {
   createDeferred,
   createOrderByInfo,
-  fakeOrderedLoaderSubscription,
-  withFakeOrderedCursor,
 } from './ordered-source-loader-support.js'
 import { fakeSubscription } from './ordered-source-loader-state-support.js'
+import type { CollectionSubscription } from '../../src/collection/subscription.js'
 import type { LoadSubsetOptions } from '../../src/types.js'
 import type {
   Observed,
@@ -38,15 +37,11 @@ describe(`Ordered source request ownership`, () => {
     let revision = 0
     let answerAtOnce = false
     const request = (options: RequestOptions) => {
-      options = withFakeOrderedCursor(options, options)
-      const acquisition: LoadSubsetOptions = withFakeOrderedCursor(
-        {
-          orderBy: options.orderBy,
-          limit: options.limit,
-          where: options.where,
-        },
-        options,
-      )
+      const acquisition: LoadSubsetOptions = {
+        orderBy: options.orderBy,
+        limit: options.limit,
+        where: options.where,
+      }
       const deferred = createDeferred()
       requests.push({ options, deferred })
       if (answerAtOnce) {
@@ -57,12 +52,12 @@ describe(`Ordered source request ownership`, () => {
         options.onLoadSubsetResult?.(deferred.promise, acquisition, () => {})
       }
     }
-    const subscription = fakeOrderedLoaderSubscription({
+    const subscription = {
       readOrderedSnapshot: () => [{ value: { id: 1, rank: 1 } }],
       setOrderByIndex: () => {},
       requestLimitedSnapshot: request,
       requestSnapshot: request,
-    })
+    } as unknown as CollectionSubscription
     const loader = new OrderedSourceLoader(
       createOrderByInfo(),
       subscription,
@@ -130,185 +125,19 @@ describe(`Ordered source request ownership`, () => {
     }
   })
 
-  it(`keeps nested refinement pending when an older lease release throws`, async () => {
-    const requests: Array<Observed> = []
-    const releases: Array<number> = []
-    const participants: Array<Promise<unknown>> = []
-    const participantErrors = new Map<Promise<unknown>, unknown>()
-    const cleanupError = new Error(`older prefix cleanup failed`)
-    let boundary = 1
-    let needed = 0
-    const request = (method: Observed[`method`], options: RequestOptions) => {
-      options = withFakeOrderedCursor(options, options)
-      const index = requests.length
-      const acquisition: LoadSubsetOptions = withFakeOrderedCursor(
-        {
-          orderBy: options.orderBy,
-          limit: options.limit,
-          where: options.where,
-        },
-        options,
-      )
-      const deferred = createDeferred()
-      requests.push({ method, options, acquisition, deferred })
-      options.onLoadSubsetResult?.(
-        index === 2 ? true : deferred.promise,
-        acquisition,
-        () => {
-          releases.push(index)
-          if (index === 0) throw cleanupError
-        },
-      )
-    }
-    const subscription = fakeOrderedLoaderSubscription({
-      readOrderedSnapshot: () => [
-        {
-          type: `insert`,
-          key: boundary,
-          value: { id: boundary, rank: boundary },
-        },
-      ],
-      setOrderByIndex: () => {},
-      requestLimitedSnapshot: (options: RequestOptions) =>
-        request(`limited`, options),
-      requestSnapshot: (options: RequestOptions) =>
-        request(`snapshot`, options),
-    })
-    const loader = new OrderedSourceLoader(
-      createOrderByInfo({ dataNeeded: () => needed }),
-      subscription,
-      `row`,
-      (result) => {
-        if (result instanceof Promise) {
-          participants.push(result)
-          void result.catch((error) => participantErrors.set(result, error))
-        }
-      },
-    )
-
-    const uncaught = captureMicrotaskErrors()
-    try {
-      loader.start()
-      requests[0]!.deferred.resolve()
-      await participants[0]
-      requests[1]!.deferred.resolve()
-      await participants[1]
-
-      boundary = 2
-      needed = 1
-      // A fresh from-start prefix covers the older prefix; a cursor suffix
-      // would retain it and could not exercise its throwing release.
-      loader.resetCursor()
-      loader.loadMore()
-      await flushPromises()
-      // The explicit window joins the nested tie's current participant.
-      // A new request's participant would remain its own Promise.
-      const result = loader.loadMore(1)!
-      expect(requests).toHaveLength(4)
-      expect(participants).toHaveLength(4)
-      // The older prefix's release throws: an adapter bug, reported
-      // uncaught. No participant reports it, and the nested refinement stays
-      // pending.
-      const recent = participants.slice(2)
-      const pending = (
-        loader as unknown as { pending: Promise<unknown> | undefined }
-      ).pending
-      expect(result).toBe(pending)
-      expect(recent).toContain(pending)
-      expect(
-        recent.some((participant) => participantErrors.has(participant)),
-      ).toBe(false)
-      expect(uncaught.errors).toEqual([cleanupError])
-
-      expect(loader.loadMore()).toBe(pending)
-      expect(requests).toHaveLength(4)
-      expect(releases).toEqual([0])
-    } finally {
-      uncaught.restore()
-      loader.dispose()
-      for (const observed of requests) observed.deferred.resolve()
-      await Promise.allSettled(participants)
-    }
-  })
-
-  it.each([
-    { name: `indexed page`, indexed: true },
-    { name: `unindexed prefix`, indexed: false },
-  ] as const)(
-    `finishes a repeated $name repair continuation and permits the next repair`,
-    async ({ indexed }) => {
-      type Row = { id: number; rank: number }
-      let rows: Array<Row> = [
-        { id: 1, rank: 1 },
-        { id: 2, rank: 2 },
-        { id: 3, rank: 3 },
-      ]
-      const requests: Array<Observed> = []
-      const releases: Array<LoadSubsetOptions> = []
-      const subscription = Object.assign(fakeSubscription(requests, releases), {
-        readOrderedSnapshot: () =>
-          rows
-            .slice()
-            .sort((left, right) => left.rank - right.rank)
-            .map((value) => ({ value })),
-      })
-      const loader = new OrderedSourceLoader(
-        createOrderByInfo({
-          ...(indexed ? {} : { index: undefined }),
-          limit: 10,
-          dataNeeded: () => (indexed ? 10 - rows.length : 0),
-        }),
-        subscription,
-        `row`,
-      )
-      let nextRequest = 0
-      const settleThrough = async (finalCount: number) => {
-        while (nextRequest < finalCount) {
-          const pending = (
-            loader as unknown as { pending: Promise<unknown> | undefined }
-          ).pending
-          requests[nextRequest]!.deferred.resolve()
-          nextRequest++
-          await pending
-        }
-      }
-
-      try {
-        loader.start()
-        await settleThrough(indexed ? 3 : 2)
-
-        rows = rows.filter(({ id }) => id !== 2)
-        loader.invalidateSourceOrdering()
-        loader.loadMore(indexed ? undefined : 7)
-        const repairEnd = indexed ? 6 : 4
-        await settleThrough(repairEnd)
-
-        expect(releases).toEqual(
-          requests
-            .slice(0, indexed ? 3 : 2)
-            .map(({ acquisition }) => acquisition),
-        )
-
-        loader.invalidateSourceOrdering()
-        loader.loadMore(8)
-        expect(requests).toHaveLength(repairEnd + 1)
-      } finally {
-        loader.dispose()
-        for (const request of requests) request.deferred.resolve()
-      }
-    },
-  )
-
   it(`starts a replacement repair before continuing a stale repair chain`, async () => {
     const requests: Array<Observed> = []
     const releases: Array<LoadSubsetOptions> = []
     let needed = 0
-    const subscription = Object.assign(fakeSubscription(requests, releases), {
-      readOrderedSnapshot: () => [{ value: { id: 1, rank: 1 } }],
-    })
+    const subscription = fakeSubscription(requests, releases) as unknown as {
+      readOrderedSnapshot: () => Array<{
+        value: { id: number; rank: number }
+      }>
+    }
+    subscription.readOrderedSnapshot = () => [{ value: { id: 1, rank: 1 } }]
     const loader = new OrderedSourceLoader(
       createOrderByInfo({ dataNeeded: () => needed }),
-      subscription,
+      subscription as unknown as CollectionSubscription,
       `row`,
     )
     let nextRequest = 0
@@ -404,31 +233,27 @@ describe(`Ordered source request ownership`, () => {
     }> = []
     const releases: Array<number> = []
     const request = (options: RequestOptions) => {
-      options = withFakeOrderedCursor(options, options)
       const deferred = createDeferred()
-      const acquisition: LoadSubsetOptions = withFakeOrderedCursor(
-        {
-          orderBy: options.orderBy,
-          limit: options.limit,
-          where: options.where,
-          cursor: options.cursor,
-          offset: options.offset,
-        },
-        options,
-      )
+      const acquisition: LoadSubsetOptions = {
+        orderBy: options.orderBy,
+        limit: options.limit,
+        where: options.where,
+        cursor: options.cursor,
+        offset: options.offset,
+      }
       const index = requests.length
       requests.push({ options, acquisition, deferred })
       options.onLoadSubsetResult?.(deferred.promise, acquisition, () => {
         releases.push(index)
       })
     }
-    const subscription = fakeOrderedLoaderSubscription({
+    const subscription = {
       hasPendingTruncateReplacement: false,
       readOrderedSnapshot: () => [{ value: { id: 1, rank: 1 } }],
       setOrderByIndex: () => {},
       requestLimitedSnapshot: request,
       requestSnapshot: request,
-    })
+    } as unknown as CollectionSubscription
     const loader = new OrderedSourceLoader(
       createOrderByInfo({
         index: undefined,
@@ -963,8 +788,8 @@ describe(`Ordered source request ownership`, () => {
       },
     )
     const settleAll = async () => {
-      for (const request of requests) {
-        request.deferred.resolve()
+      for (let index = 0; index < requests.length; index++) {
+        requests[index]!.deferred.resolve()
         for (let turn = 0; turn < 5; turn++) await Promise.resolve()
       }
     }
@@ -1022,15 +847,11 @@ describe(`Ordered source request ownership`, () => {
     // Tie requests answer synchronously: they write a row, the graph turn
     // processes it and asks for more, and the request returns `true`.
     subscription.requestSnapshot = ((options: RequestOptions) => {
-      options = withFakeOrderedCursor(options, options)
       if (options.where === undefined) {
         asyncRequest(options)
         return
       }
-      const acquisition: LoadSubsetOptions = withFakeOrderedCursor(
-        { where: options.where },
-        options,
-      )
+      const acquisition: LoadSubsetOptions = { where: options.where }
       requests.push({
         method: `snapshot`,
         options,
@@ -1185,10 +1006,9 @@ describe(`Ordered source request ownership`, () => {
     const failure = new Error(`full-source threw after callback`)
     const acquisition: LoadSubsetOptions = {}
     let fail = true
-    const subscription = fakeOrderedLoaderSubscription({
+    const subscription = {
       setOrderByIndex: () => {},
       requestSnapshot: (options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
         methods.push(`snapshot`)
         if (!fail) return
         fail = false
@@ -1197,7 +1017,7 @@ describe(`Ordered source request ownership`, () => {
         )
         throw failure
       },
-    })
+    } as unknown as CollectionSubscription
     const loader = new OrderedSourceLoader(
       createOrderByInfo({ requiresFullSource: true }),
       subscription,

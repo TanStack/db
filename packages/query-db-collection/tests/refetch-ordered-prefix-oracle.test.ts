@@ -1175,6 +1175,60 @@ const fixedHistories: Array<FixedHistory> = [
       ],
     },
   },
+
+  // An offset-only provider must fill a joined window at preload: the
+  // offset regression that the loader's prefix count fixed.
+  {
+    name: `an offset-only provider fills a joined window at preload`,
+    testCase: {
+      scenario: {
+        encoding: `offset`,
+        functionKey: false,
+        orderKey: `rank`,
+        pageCap: undefined,
+        terms: 1,
+        limit: 1,
+        offset: 0,
+      },
+      initial: [
+        { id: 0, rank: 0, marked: true },
+        { id: 1, rank: 0, marked: false },
+        { id: 2, rank: 0, marked: false },
+      ],
+      history: [],
+    },
+  },
+
+  // A query function that drains physical provider pages before fulfilling
+  // demand keeps a moved row in the window after a refetch.
+  {
+    name: `draining capped provider pages keeps a moved row in the window after refetch`,
+    testCase: {
+      scenario: {
+        encoding: `cursor`,
+        functionKey: false,
+        orderKey: `rank`,
+        pageCap: 2,
+        terms: 1,
+        limit: 2,
+        offset: 1,
+      },
+      initial: [
+        { id: 0, rank: 1, marked: true },
+        { id: 1, rank: 0, marked: false },
+      ],
+      history: [
+        { type: `flip`, id: 7 },
+        { type: `upsert`, id: 2, rank: 1 },
+        { type: `upsert`, id: 7, rank: 0 },
+        { type: `refetch` },
+        { type: `delete`, id: 3 },
+        { type: `invalidate` },
+        { type: `upsert`, id: 3, rank: 1 },
+        { type: `upsert`, id: 0, rank: 0 },
+      ],
+    },
+  },
 ]
 
 // Each fixed history runs the shared driver and comparison. A premise or

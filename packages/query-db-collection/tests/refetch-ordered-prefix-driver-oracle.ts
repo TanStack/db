@@ -1,8 +1,6 @@
 // The model, production driver and refinement check of the ordered-prefix
 // refetch oracle in refetch-ordered-prefix-oracle.test.ts, which states the
-// contract, and of its known-defect witnesses in
-// refetch-ordered-prefix-known-defects.test.ts. This module registers no
-// tests.
+// contract. This module registers no tests.
 import {
   BTreeIndex,
   createCollection,

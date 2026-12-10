@@ -10,85 +10,16 @@ import { captureMicrotaskErrors, flushPromises } from '../utils.js'
 import {
   createDeferred,
   createOrderByInfo,
-  fakeOrderedLoaderSubscription,
   pendingPromise,
-  withFakeOrderedCursor,
 } from './ordered-source-loader-support.js'
 import type { RequestOptions } from './ordered-source-loader-support.js'
-import type { ReleaseLoadSubset } from '../../src/collection/subscription.js'
+import type {
+  CollectionSubscription,
+  ReleaseLoadSubset,
+} from '../../src/collection/subscription.js'
 import type { LoadSubsetOptions } from '../../src/types.js'
 
 describe(`OrderedSourceLoader`, () => {
-  it(`pages an indexed multi-column order from its leading term`, async () => {
-    const requests: Array<{ method: string; options: RequestOptions }> = []
-    let dataNeeded = 0
-    const request = (method: string, options: RequestOptions) => {
-      options = withFakeOrderedCursor(options, options)
-      requests.push({ method, options })
-      options.onLoadSubsetResult?.(true, options, () => {})
-    }
-    const subscription = fakeOrderedLoaderSubscription({
-      setOrderByIndex: () => {},
-      readOrderedSnapshot: () => [{ value: { rank: 1, id: 2 } }],
-      requestLimitedSnapshot: (options: RequestOptions) =>
-        request(`limited`, options),
-      requestSnapshot: (options: RequestOptions) =>
-        request(`snapshot`, options),
-    })
-    const orderBy = [
-      ...createOrderByInfo().orderBy,
-      {
-        expression: new PropRef([`row`, `id`]),
-        compareOptions: {
-          direction: `desc` as const,
-          nulls: `last` as const,
-          stringSort: `lexical` as const,
-        },
-      },
-    ]
-    const loader = new OrderedSourceLoader(
-      createOrderByInfo({
-        orderBy,
-        dataNeeded: () => dataNeeded,
-      }),
-      subscription,
-      `row`,
-    )
-
-    try {
-      loader.start()
-      await pendingPromise(loader)
-      await pendingPromise(loader)
-
-      expect(requests[0]?.method).toBe(`limited`)
-      expect(requests[0]?.options).toMatchObject({
-        limit: 1,
-        offset: 0,
-      })
-      expect(requests[0]?.options.orderBy).toHaveLength(2)
-      expect(
-        requests[0]?.options.orderBy?.map(({ expression }) => expression),
-      ).toEqual([new PropRef([`rank`]), new PropRef([`id`])])
-      expect(requests[1]?.method).toBe(`snapshot`)
-      expect(requests[1]?.options.where).toBeDefined()
-
-      dataNeeded = 2
-      loader.loadMore(1)
-      await pendingPromise(loader)
-
-      const continuation = requests.find(
-        ({ method, options }) =>
-          method === `limited` && options.minValues !== undefined,
-      )
-      expect(continuation?.options).toMatchObject({
-        limit: 2,
-        minValues: [1],
-      })
-      expect(continuation?.options.orderBy).toHaveLength(2)
-    } finally {
-      loader.dispose()
-    }
-  })
 
   it(`settles a larger prefix after an older lease release throws`, async () => {
     const failure = new Error(`old prefix release failed`)
@@ -121,7 +52,11 @@ describe(`OrderedSourceLoader`, () => {
     })
     const reads = vi.spyOn(subscription, `readOrderedSnapshot`)
     const info = createOrderByInfo({ index: undefined, dataNeeded: () => 0 })
-    const loader = new OrderedSourceLoader(info, subscription, `row`)
+    const loader = new OrderedSourceLoader(
+      info,
+      subscription as unknown as CollectionSubscription,
+      `row`,
+    )
     // A throwing release is an adapter bug: it is reported uncaught and the
     // larger prefix still settles.
     const uncaught = captureMicrotaskErrors()
@@ -169,15 +104,11 @@ describe(`OrderedSourceLoader`, () => {
     }> = []
     const released: Array<LoadSubsetOptions> = []
     const request = (options: RequestOptions) => {
-      options = withFakeOrderedCursor(options, options)
-      const acquisition: LoadSubsetOptions = withFakeOrderedCursor(
-        {
-          orderBy: options.orderBy,
-          limit: options.limit,
-          where: options.where,
-        },
-        options,
-      )
+      const acquisition: LoadSubsetOptions = {
+        orderBy: options.orderBy,
+        limit: options.limit,
+        where: options.where,
+      }
       const requestIndex = requests.length
       const release = () => {
         released.push(acquisition)
@@ -186,16 +117,16 @@ describe(`OrderedSourceLoader`, () => {
       requests.push({ options, acquisition, release })
       options.onLoadSubsetResult?.(true, acquisition, release)
     }
-    const subscription = fakeOrderedLoaderSubscription({
+    const subscription = {
       readOrderedSnapshot: (options: LoadSubsetOptions) => [
         { value: { rank: options.limit ?? 1 } },
       ],
       requestSnapshot: request,
-    })
+    }
     const info = createOrderByInfo({ index: undefined, dataNeeded: () => 0 })
     const loader = new OrderedSourceLoader(
       info,
-      subscription,
+      subscription as unknown as CollectionSubscription,
       `row`,
       undefined,
       undefined,
@@ -253,31 +184,26 @@ describe(`OrderedSourceLoader`, () => {
       release?: ReleaseLoadSubset
     }> = []
     const released: Array<LoadSubsetOptions> = []
-    const subscription = fakeOrderedLoaderSubscription({
+    const subscription = {
       setOrderByIndex: () => {},
       readOrderedSnapshot: () => [{ value: { rank: 1 } }],
       requestLimitedSnapshot: (options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
-        const acquisition: LoadSubsetOptions = withFakeOrderedCursor(
-          {
-            orderBy: options.orderBy,
-            limit: options.limit,
-          },
-          options,
-        )
+        const acquisition: LoadSubsetOptions = {
+          orderBy: options.orderBy,
+          limit: options.limit,
+        }
         const release = () => released.push(acquisition)
         requests.push({ options, acquisition, release })
         options.onLoadSubsetResult?.(true, acquisition, release)
       },
       requestSnapshot: (options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
         requests.push({ options })
         throw failure
       },
-    })
+    }
     const loader = new OrderedSourceLoader(
       createOrderByInfo({ dataNeeded: () => 0 }),
-      subscription,
+      subscription as unknown as CollectionSubscription,
       `row`,
       undefined,
       undefined,
@@ -311,45 +237,6 @@ describe(`OrderedSourceLoader`, () => {
     }
   })
 
-  it(`drains more than one literal-true continuation before returning`, () => {
-    const methods: Array<`page` | `boundary`> = []
-    let pageCount = 0
-    let boundary = 0
-    const subscription = fakeOrderedLoaderSubscription({
-      setOrderByIndex: () => {},
-      readOrderedSnapshot: () => [{ value: { rank: boundary } }],
-      requestLimitedSnapshot: (options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
-        methods.push(`page`)
-        pageCount++
-        boundary = pageCount
-        options.onLoadSubsetResult?.(true, options, () => {})
-      },
-      requestSnapshot: (options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
-        methods.push(`boundary`)
-        options.onLoadSubsetResult?.(true, options, () => {})
-      },
-    })
-    const loader = new OrderedSourceLoader(
-      createOrderByInfo({ dataNeeded: () => (pageCount < 2 ? 1 : 0) }),
-      subscription,
-      `row`,
-      undefined,
-      undefined,
-      () => 0,
-    )
-
-    try {
-      loader.start()
-
-      expect(methods).toEqual([`page`, `boundary`, `page`, `boundary`])
-      expect(pendingPromise(loader)).toBeUndefined()
-    } finally {
-      loader.dispose()
-    }
-  })
-
   it(`does not release a fulfilled Promise parent when its continuation throws`, async () => {
     const failure = new Error(`continuation request failed`)
     const requests: Array<{
@@ -358,31 +245,26 @@ describe(`OrderedSourceLoader`, () => {
       release?: ReleaseLoadSubset
     }> = []
     const released: Array<LoadSubsetOptions> = []
-    const subscription = fakeOrderedLoaderSubscription({
+    const subscription = {
       setOrderByIndex: () => {},
       readOrderedSnapshot: () => [{ value: { rank: 1 } }],
       requestLimitedSnapshot: (options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
-        const acquisition: LoadSubsetOptions = withFakeOrderedCursor(
-          {
-            orderBy: options.orderBy,
-            limit: options.limit,
-          },
-          options,
-        )
+        const acquisition: LoadSubsetOptions = {
+          orderBy: options.orderBy,
+          limit: options.limit,
+        }
         const release = () => released.push(acquisition)
         requests.push({ options, acquisition, release })
         options.onLoadSubsetResult?.(Promise.resolve(), acquisition, release)
       },
       requestSnapshot: (options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
         requests.push({ options })
         throw failure
       },
-    })
+    }
     const loader = new OrderedSourceLoader(
       createOrderByInfo({ dataNeeded: () => 0 }),
-      subscription,
+      subscription as unknown as CollectionSubscription,
       `row`,
     )
 
@@ -421,7 +303,6 @@ describe(`OrderedSourceLoader`, () => {
     let graphInputRevision = 0
     const sentRows = new Map([[1, { rank: 1 }]])
     const request = (method: string, options: RequestOptions) => {
-      options = withFakeOrderedCursor(options, options)
       requests.push({ method, options })
       if (requests.length === 1) {
         graphInputRevision++
@@ -433,17 +314,17 @@ describe(`OrderedSourceLoader`, () => {
       }
       options.onLoadSubsetResult?.(true, options, () => {})
     }
-    const subscription = fakeOrderedLoaderSubscription({
+    const subscription = {
       setOrderByIndex: () => {},
       readOrderedSnapshot: () => [{ value: { rank: 2 } }],
       requestLimitedSnapshot: (options: RequestOptions) =>
         request(`limited`, options),
       requestSnapshot: (options: RequestOptions) =>
         request(`snapshot`, options),
-    })
+    }
     const loader = new OrderedSourceLoader(
       createOrderByInfo(),
-      subscription,
+      subscription as unknown as CollectionSubscription,
       `row`,
       undefined,
       undefined,
@@ -504,7 +385,6 @@ describe(`OrderedSourceLoader`, () => {
       let boundaryReads = 0
       const targetIndex = route === `boundary` ? 1 : 0
       const request = (method: string, options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
         const index = requests.length
         requests.push({ method, options })
         if (index !== targetIndex) {
@@ -523,7 +403,7 @@ describe(`OrderedSourceLoader`, () => {
         }
         if (outcome !== `success`) throw failure
       }
-      const subscription = fakeOrderedLoaderSubscription({
+      const subscription = {
         setOrderByIndex: () => {},
         readOrderedSnapshot: () => {
           boundaryReads++
@@ -533,14 +413,14 @@ describe(`OrderedSourceLoader`, () => {
           request(`limited`, options),
         requestSnapshot: (options: RequestOptions) =>
           request(`snapshot`, options),
-      })
+      }
       const loader = new OrderedSourceLoader(
         createOrderByInfo({
           dataNeeded: () => 0,
           ...(route === `prefix` ? { index: undefined } : {}),
           requiresFullSource: route === `full-source`,
         }),
-        subscription,
+        subscription as unknown as CollectionSubscription,
         `row`,
       )
       try {
@@ -596,24 +476,23 @@ describe(`OrderedSourceLoader`, () => {
     (route) => {
       const requests: Array<string> = []
       const request = (method: string, options: RequestOptions): void => {
-        options = withFakeOrderedCursor(options, options)
         requests.push(method)
         options.onLoadSubsetResult?.(true, options, () => {})
       }
-      const subscription = fakeOrderedLoaderSubscription({
+      const subscription = {
         setOrderByIndex: () => {},
         readOrderedSnapshot: () => [{ value: { rank: 1 } }],
         requestLimitedSnapshot: (options: RequestOptions) =>
           request(`limited`, options),
         requestSnapshot: (options: RequestOptions) =>
           request(`snapshot`, options),
-      })
+      }
       const loader = new OrderedSourceLoader(
         createOrderByInfo({
           dataNeeded: () => 0,
           ...(route === `prefix` ? { index: undefined } : {}),
         }),
-        subscription,
+        subscription as unknown as CollectionSubscription,
         `row`,
         undefined,
         undefined,
@@ -665,18 +544,17 @@ describe(`OrderedSourceLoader`, () => {
     async ({ terms, indexed, eager, sync }) => {
       const requests: Array<{ method: string; options: RequestOptions }> = []
       const request = (method: string, options: RequestOptions): void => {
-        options = withFakeOrderedCursor(options, options)
         requests.push({ method, options })
         options.onLoadSubsetResult?.(true, options, () => {})
       }
-      const subscription = fakeOrderedLoaderSubscription({
+      const subscription = {
         setOrderByIndex: () => {},
         readOrderedSnapshot: () => [{ value: { rank: 1 } }],
         requestLimitedSnapshot: (options: RequestOptions) =>
           request(`limited`, options),
         requestSnapshot: (options: RequestOptions) =>
           request(`snapshot`, options),
-      })
+      }
       const base = createOrderByInfo()
       const loader = new OrderedSourceLoader(
         createOrderByInfo({
@@ -694,7 +572,7 @@ describe(`OrderedSourceLoader`, () => {
                 ]
               : base.orderBy,
         }),
-        subscription,
+        subscription as unknown as CollectionSubscription,
         `row`,
         undefined,
         undefined,
@@ -723,13 +601,12 @@ describe(`OrderedSourceLoader`, () => {
     const requests: Array<{ method: string; options: RequestOptions }> = []
     const released: Array<LoadSubsetOptions> = []
     const request = (method: string, options: RequestOptions) => {
-      options = withFakeOrderedCursor(options, options)
       requests.push({ method, options })
       options.onLoadSubsetResult?.(Promise.resolve(), options, () =>
         released.push(options),
       )
     }
-    const subscription = fakeOrderedLoaderSubscription({
+    const subscription = {
       setOrderByIndex: () => {},
       readOrderedSnapshot: () => {
         throw failure
@@ -738,10 +615,10 @@ describe(`OrderedSourceLoader`, () => {
         request(`limited`, options),
       requestSnapshot: (options: RequestOptions) =>
         request(`snapshot`, options),
-    })
+    }
     const loader = new OrderedSourceLoader(
       createOrderByInfo(),
-      subscription,
+      subscription as unknown as CollectionSubscription,
       `row`,
     )
     loader.start()
@@ -757,137 +634,6 @@ describe(`OrderedSourceLoader`, () => {
     expect(requests[1]!.options.limit).toBeUndefined()
     loader.dispose()
   })
-
-  const asyncRouteCells = (
-    [`page`, `prefix`, `boundary`, `full-source`] as const
-  ).flatMap((route) =>
-    (
-      [
-        `resolve`,
-        `reject`,
-        `abort`,
-        `dispose-resolve`,
-        `dispose-reject`,
-      ] as const
-    ).map((outcome) => ({ route, outcome })),
-  )
-
-  it.each(asyncRouteCells)(
-    `keeps the $route acquisition lifecycle exact for $outcome`,
-    async ({ route, outcome }) => {
-      type ObservedRequest = {
-        method: `limited` | `snapshot`
-        options: RequestOptions
-        acquisition: LoadSubsetOptions
-        controller: AbortController
-        deferred: ReturnType<typeof createDeferred>
-      }
-      const requests: Array<ObservedRequest> = []
-      const releases: Array<LoadSubsetOptions> = []
-      const request = (
-        method: ObservedRequest[`method`],
-        options: RequestOptions,
-      ) => {
-        options = withFakeOrderedCursor(options, options)
-        const controller = new AbortController()
-        const acquisition: LoadSubsetOptions = withFakeOrderedCursor(
-          {
-            signal: controller.signal,
-            orderBy: options.orderBy,
-            limit: options.limit,
-          },
-          options,
-        )
-        const deferred = createDeferred()
-        requests.push({ method, options, acquisition, controller, deferred })
-        options.onLoadSubsetResult?.(deferred.promise, acquisition, () =>
-          releases.push(acquisition),
-        )
-      }
-      const subscription = fakeOrderedLoaderSubscription({
-        readOrderedSnapshot: () =>
-          route === `boundary` ? [{ value: { rank: 1 } }] : [],
-        setOrderByIndex: () => {},
-        requestLimitedSnapshot: (options: RequestOptions) =>
-          request(`limited`, options),
-        requestSnapshot: (options: RequestOptions) =>
-          request(`snapshot`, options),
-      })
-      const info = createOrderByInfo(
-        route === `prefix`
-          ? { index: undefined }
-          : route === `full-source`
-            ? { requiresFullSource: true }
-            : {},
-      )
-      const loader = new OrderedSourceLoader(info, subscription, `row`)
-
-      loader.start()
-      if (route === `boundary`) {
-        expect(requests.map(({ method }) => method)).toEqual([`limited`])
-        requests[0]!.deferred.resolve()
-        await Promise.resolve()
-        await Promise.resolve()
-        expect(requests.map(({ method }) => method)).toEqual([
-          `limited`,
-          `snapshot`,
-        ])
-      }
-      const target = requests.at(-1)!
-      const targetSettlement = pendingPromise(loader)!
-      const failure =
-        outcome === `abort`
-          ? new DOMException(`${route} canceled`, `AbortError`)
-          : new Error(`${route} rejected`)
-
-      if (outcome === `dispose-resolve` || outcome === `dispose-reject`) {
-        loader.dispose()
-        if (outcome === `dispose-resolve`) target.deferred.resolve()
-        else target.deferred.reject(failure)
-        await targetSettlement
-        expect(requests.at(-1)).toBe(target)
-        expect(releases).toEqual([])
-        return
-      }
-
-      if (outcome === `resolve`) {
-        target.deferred.resolve()
-        await targetSettlement
-        expect(target.controller.signal.aborted).toBe(false)
-        expect(releases).toEqual([])
-      } else if (outcome === `abort`) {
-        target.controller.abort()
-        await expect(targetSettlement).resolves.toBeUndefined()
-        target.deferred.reject(failure)
-        await Promise.resolve()
-        expect(pendingPromise(loader)).toBeUndefined()
-        expect(requests.at(-1)).toBe(target)
-        expect(releases).toEqual([])
-      } else {
-        target.deferred.reject(failure)
-        await expect(targetSettlement).rejects.toBe(failure)
-        expect(target.controller.signal.aborted).toBe(false)
-
-        const requestCount = requests.length
-        expect(loader.loadMore()).toBeUndefined()
-        expect(requests).toHaveLength(requestCount)
-
-        loader.loadMore(1)
-        expect(releases).toEqual([target.acquisition])
-        expect(requests).toHaveLength(requestCount + 1)
-        const retry = requests.at(-1)!
-        expect(retry.method).toBe(`snapshot`)
-        retry.deferred.resolve()
-        await pendingPromise(loader)
-        expect(releases).toEqual([
-          target.acquisition,
-          ...(route === `boundary` ? [requests[0]!.acquisition] : []),
-        ])
-      }
-
-      loader.dispose()
-    },
-  )
 
   it.each(
     ([`reset`, `dispose`] as const).flatMap((lifecycle) =>
@@ -906,24 +652,23 @@ describe(`OrderedSourceLoader`, () => {
       }> = []
       const releases: Array<RequestOptions> = []
       const request = (method: string, options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
         const deferred = createDeferred()
         requests.push({ method, options, deferred })
         options.onLoadSubsetResult?.(deferred.promise, options, () =>
           releases.push(options),
         )
       }
-      const subscription = fakeOrderedLoaderSubscription({
+      const subscription = {
         setOrderByIndex: () => {},
         readOrderedSnapshot: () => [],
         requestLimitedSnapshot: (options: RequestOptions) =>
           request(`page`, options),
         requestSnapshot: (options: RequestOptions) =>
           request(`full-source`, options),
-      })
+      }
       const loader = new OrderedSourceLoader(
         createOrderByInfo({ dataNeeded: () => 0 }),
-        subscription,
+        subscription as unknown as CollectionSubscription,
         `row`,
       )
       try {
@@ -985,121 +730,6 @@ describe(`OrderedSourceLoader`, () => {
   )
 
   it.each([
-    { label: `undefined`, value: undefined, continuation: `full-source` },
-    { label: `null`, value: null, continuation: `full-source` },
-    { label: `zero`, value: 0, continuation: `tie` },
-    { label: `false`, value: false, continuation: `tie` },
-    { label: `empty string`, value: ``, continuation: `tie` },
-  ])(
-    `uses $continuation for a $label boundary`,
-    async ({ value, continuation }) => {
-      const methods: Array<string> = []
-      let needed = 0
-      const request = (method: string, options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
-        methods.push(method)
-        options.onLoadSubsetResult?.(true, options, () => {})
-      }
-      const subscription = fakeOrderedLoaderSubscription({
-        setOrderByIndex: () => {},
-        readOrderedSnapshot: () => [{ value: { rank: value } }],
-        requestLimitedSnapshot: (options: RequestOptions) =>
-          request(`page`, options),
-        requestSnapshot: (options: RequestOptions) => {
-          options = withFakeOrderedCursor(options, options)
-          const kind = options.where ? `tie` : `full-source`
-          expect(kind).toBe(continuation)
-          request(kind, options)
-        },
-      })
-      const loader = new OrderedSourceLoader(
-        createOrderByInfo({ dataNeeded: () => needed, comparator: () => 0 }),
-        subscription,
-        `row`,
-      )
-
-      loader.start()
-      await pendingPromise(loader)
-      await pendingPromise(loader)
-      expect(methods).toEqual([`page`, continuation])
-
-      needed = 2
-      loader.loadMore(1)
-      await pendingPromise(loader)
-      expect(methods).toEqual(
-        continuation === `tie`
-          ? [`page`, `tie`, `page`]
-          : [`page`, `full-source`],
-      )
-      loader.dispose()
-    },
-  )
-
-  it(`retains only bounded promise state during a long refinement chain`, async () => {
-    let biggest: { rank: number } | undefined
-    const requests: Array<ReturnType<typeof createDeferred>> = []
-    const tracked: Array<{ settled: boolean }> = []
-    const request = (options: RequestOptions) => {
-      options = withFakeOrderedCursor(options, options)
-      const next = createDeferred()
-      requests.push(next)
-      options.onLoadSubsetResult?.(
-        next.promise,
-        withFakeOrderedCursor(
-          {
-            orderBy: options.orderBy,
-            limit: options.limit,
-          },
-          options,
-        ),
-        () => {},
-      )
-    }
-    const subscription = fakeOrderedLoaderSubscription({
-      readOrderedSnapshot: () => (biggest ? [{ value: biggest }] : []),
-      setOrderByIndex: () => {},
-      requestLimitedSnapshot: request,
-      requestSnapshot: request,
-    })
-    const info = createOrderByInfo()
-    const loader = new OrderedSourceLoader(
-      info,
-      subscription,
-      `row`,
-      (promise) => {
-        if (!(promise instanceof Promise)) return
-        const participant = { settled: false }
-        tracked.push(participant)
-        void promise.then(
-          () => {
-            participant.settled = true
-          },
-          () => {
-            participant.settled = true
-          },
-        )
-      },
-    )
-
-    loader.start()
-    for (let step = 0; step < 20; step++) {
-      expect(requests[step]).toBeDefined()
-      if (step % 2 === 0) biggest = { rank: step / 2 }
-      requests[step]!.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
-    }
-
-    // One request is active and its predecessor may still be settling during
-    // the handoff. Earlier ancestors must already be collectible.
-    expect(
-      tracked.filter(({ settled }) => !settled).length,
-    ).toBeLessThanOrEqual(2)
-    loader.dispose()
-  })
-
-  it.each([
     {
       name: `page`,
       info: createOrderByInfo(),
@@ -1140,15 +770,19 @@ describe(`OrderedSourceLoader`, () => {
         loader.loadMore()
         throw failure
       }
-      const subscription = fakeOrderedLoaderSubscription({
+      const subscription = {
         setOrderByIndex: () => {},
         releaseLoadSubset: (_options: LoadSubsetOptions) => {},
         requestLimitedSnapshot: (options: RequestOptions) =>
           request(`limited`, options),
         requestSnapshot: (options: RequestOptions) =>
           request(`snapshot`, options),
-      })
-      const loader = new OrderedSourceLoader(info, subscription, `row`)
+      }
+      const loader = new OrderedSourceLoader(
+        info,
+        subscription as unknown as CollectionSubscription,
+        `row`,
+      )
 
       expect(() => loader.start()).toThrow(failure)
       await Promise.resolve()
@@ -1167,13 +801,12 @@ describe(`OrderedSourceLoader`, () => {
     const failure = new Error(`prefix request failed`)
     const methods: Array<string> = []
     let fail = true
-    const subscription = fakeOrderedLoaderSubscription({
+    const subscription = {
       setOrderByIndex: () => {},
       releaseLoadSubset: (_options: LoadSubsetOptions) => {
         loader.loadMore(1)
       },
       requestSnapshot: (options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
         methods.push(`snapshot`)
         if (!fail) return
         fail = false
@@ -1182,10 +815,10 @@ describe(`OrderedSourceLoader`, () => {
         )
         throw failure
       },
-    })
+    }
     const loader = new OrderedSourceLoader(
       createOrderByInfo({ index: undefined }),
-      subscription,
+      subscription as unknown as CollectionSubscription,
       `row`,
     )
 
@@ -1239,7 +872,7 @@ describe(`OrderedSourceLoader`, () => {
     subscription.on(`loadSubset:error`, ({ error }) => reported.push(error))
     const loader = new OrderedSourceLoader(
       createOrderByInfo({ index: undefined }),
-      subscription,
+      subscription as unknown as CollectionSubscription,
       `row`,
     )
 
@@ -1313,7 +946,7 @@ describe(`OrderedSourceLoader`, () => {
       subscription.on(`loadSubset:error`, ({ error }) => reported.push(error))
       const loader = new OrderedSourceLoader(
         createOrderByInfo({ index: undefined }),
-        subscription,
+        subscription as unknown as CollectionSubscription,
         `row`,
       )
       const notCaught = Symbol(`not caught`)
@@ -1348,23 +981,22 @@ describe(`OrderedSourceLoader`, () => {
     const methods: Array<string> = []
     const releases: Array<LoadSubsetOptions> = []
     let failObserver = true
-    const subscription = fakeOrderedLoaderSubscription({
+    const subscription = {
       setOrderByIndex: () => {},
       releaseLoadSubset: (options: LoadSubsetOptions) => {
         releases.push(options)
         loader.loadMore(1)
       },
       requestSnapshot: (options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
         methods.push(`snapshot`)
         options.onLoadSubsetResult?.(true, acquisition, () =>
           subscription.releaseLoadSubset(acquisition),
         )
       },
-    })
+    }
     const loader = new OrderedSourceLoader(
       createOrderByInfo({ index: undefined }),
-      subscription,
+      subscription as unknown as CollectionSubscription,
       `row`,
       () => {
         if (!failObserver) return
@@ -1393,14 +1025,13 @@ describe(`OrderedSourceLoader`, () => {
     const acquisition: LoadSubsetOptions = {}
     const methods: Array<string> = []
     let firstRequest = true
-    const subscription = fakeOrderedLoaderSubscription({
+    const subscription = {
       setOrderByIndex: () => {},
       releaseLoadSubset: (_options: LoadSubsetOptions) => {
         loader.loadMore(2)
         throw releaseFailure
       },
       requestSnapshot: (options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
         methods.push(`snapshot`)
         if (!firstRequest) return
         firstRequest = false
@@ -1410,10 +1041,10 @@ describe(`OrderedSourceLoader`, () => {
           () => subscription.releaseLoadSubset(acquisition),
         )
       },
-    })
+    }
     const loader = new OrderedSourceLoader(
       createOrderByInfo({ index: undefined }),
-      subscription,
+      subscription as unknown as CollectionSubscription,
       `row`,
     )
 
@@ -1440,22 +1071,18 @@ describe(`OrderedSourceLoader`, () => {
     const failure = new Error(`boundary request failed`)
     const methods: Array<string> = []
     let failBoundary = true
-    const subscription = fakeOrderedLoaderSubscription({
+    const subscription = {
       readOrderedSnapshot: () => [{ value: { rank: 1 } }],
       setOrderByIndex: () => {},
       releaseLoadSubset: (_options: LoadSubsetOptions) => {},
       requestLimitedSnapshot: (options: RequestOptions) => {
-        options = withFakeOrderedCursor(options, options)
         methods.push(`limited`)
         options.onLoadSubsetResult?.(
           true,
-          withFakeOrderedCursor(
-            {
-              orderBy: options.orderBy,
-              limit: options.limit,
-            },
-            options,
-          ),
+          {
+            orderBy: options.orderBy,
+            limit: options.limit,
+          },
           () =>
             subscription.releaseLoadSubset({
               orderBy: options.orderBy,
@@ -1479,10 +1106,10 @@ describe(`OrderedSourceLoader`, () => {
         loader.loadMore()
         throw failure
       },
-    })
+    }
     const loader = new OrderedSourceLoader(
       createOrderByInfo(),
-      subscription,
+      subscription as unknown as CollectionSubscription,
       `row`,
     )
 

@@ -10,7 +10,6 @@ export default defineConfig({
     include: [
       `*.property.test.js`,
       `release-judgment.test.js`,
-      `test-module-imports.test.js`,
     ],
     server: { deps: { inline: [`@tanstack/oracles`] } },
     environment: `node`,

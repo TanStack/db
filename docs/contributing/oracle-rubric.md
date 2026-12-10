@@ -440,8 +440,9 @@ histories. Each kind of oracle test has its place in the property:
 - A type-level law runs the type checker in the property's driver, over
   generated TypeScript inputs.
 
-Any other test is an ordinary test, even when it asserts a contract, and it
-belongs in an ordinary test file beside the oracle. That includes a test that
+Any other test is an ordinary test, even when it asserts a contract. An
+existing one belongs in an ordinary test file beside the oracle, and a branch
+adds no new one (the unit-test ratchet in AGENTS.md). That includes a test that
 compares production with a hand-written value, and a model-rule expectation
 that steps the model and checks one rule against its authority: it runs no
 production, so it can never kill a production mutant. A finite table of
@@ -479,8 +480,9 @@ CODEOWNERS (maintainer decision, 2026-11-10). The coverage map's oracle owner
 is a different concept: the file that owns a law's judgment.
 
 ORC-016 keeps ordinary unit tests and concrete type assertions out of oracle
-files. Fixed regressions run through the shared law; supplemental examples live
-in ordinary test files.
+files. Fixed regressions run through the shared law; existing supplemental
+examples live in ordinary test files, and the unit-test ratchet adds no new
+ones.
 
 An ordinary example or regression does not need this suffix merely because it
 asserts a contract. The same applies to concrete type assertions, fixtures,

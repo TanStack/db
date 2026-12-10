@@ -1,12 +1,12 @@
 import { isDeepStrictEqual } from 'node:util'
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
 import {
   OrderedLoaderInvariantError,
   OrderedSourceLoader,
 } from '../../src/query/live/ordered-source-loader.js'
 import { PropRef } from '../../src/query/ir.js'
-import { LIVE_QUERY_INTERNAL } from '../../src/query/live/internal.js'
 import { getActivePublicationContext } from '../../src/scheduler.js'
 import {
   captureMicrotaskErrors,
@@ -2397,7 +2397,7 @@ async function checkRetirementReceiver(
           }
           let newerSettlement: Promise<void> | undefined
           let graphCallFailures = 0
-          const builder = live.utils[LIVE_QUERY_INTERNAL].getBuilder()
+          const builder = getBuilderFromConfig(live.config)!
           const originalRunGraph = Reflect.get(
             builder,
             `maybeRunGraphFn`,

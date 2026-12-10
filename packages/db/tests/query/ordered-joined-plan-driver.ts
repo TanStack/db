@@ -2,6 +2,7 @@
  * holds control joined acquisition; observations include every publication and
  * the current public result at each cut. The owner supplies independent truth.
  */
+import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
 import { createCollection } from '../../src/collection/index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import {
@@ -13,7 +14,6 @@ import {
   not,
 } from '../../src/query/index.js'
 import { createEffect } from '../../src/query/effect.js'
-import { LIVE_QUERY_INTERNAL } from '../../src/query/live/internal.js'
 import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
 import { flushPromises, withOracleCleanup } from '../utils.js'
 import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
@@ -261,7 +261,7 @@ export async function receiveOrderedJoinedPlanHistory(
             windowOperation = { outcome: `rejected`, error }
           }
         }
-        const builder = live.utils[LIVE_QUERY_INTERNAL].getBuilder()
+        const builder = getBuilderFromConfig(live.config)!
         const privateFacts = builder as unknown as {
           pendingOrderedLoads: Set<Promise<unknown>>
           activeDemands: Map<
