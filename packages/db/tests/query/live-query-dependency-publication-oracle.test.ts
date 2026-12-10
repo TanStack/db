@@ -95,10 +95,13 @@ client's deferred start: inside the first transaction's `mutate()` callback,
 before its writes, or inside a change publication of another Collection,
 before the transactions. On these paths the client's binding builds the
 reader with `createLiveQueryCollection`. A reader that starts inside the
-first transaction starts over empty sources: an Effect created there over
-existing rows publishes them and the transaction's change as two batches,
-a subscriber gets one batch of the rows after the write, and what such a
-reader owes is an open question (#2547). A write sets or deletes one
+first transaction starts over empty sources. Over existing rows, such a
+reader owes what it owes outside a transaction: the rows when it was
+created, then one batch for the transaction (decision by Kyle Mathews,
+GitHub KyleAMathews, 2026-12-10). An Effect does that. A subscriber shows
+only the rows after the write, a known defect (#2547), and this model counts
+every batch inside the first transaction toward it, so it cannot judge that
+start yet. A write sets or deletes one
 of two keys; the driver turns it into an insert, update, or delete from the
 history alone. One set of constructed histories opens with B's write before
 A's in a chain, once for each path that built `inner`, and once in a

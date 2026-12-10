@@ -108,10 +108,10 @@ function historyRecord(
   })
 }
 // A reader that starts inside the first transaction starts over empty
-// source Collections. What it owes for rows that existed before the
-// transaction is an open question: an Effect created there publishes those
-// rows and the transaction's change as two batches, and a subscriber gets
-// one batch of the rows after the write (#2547).
+// source Collections. Over existing rows it owes the rows when it was
+// created, then one batch for the transaction, as outside a transaction. A
+// subscriber skips the first of those (#2547), and the model counts every
+// batch inside the first transaction toward it.
 export const historyArb: fc.Arbitrary<History> = fc.oneof(
   {
     weight: 5,
