@@ -10,7 +10,6 @@
   "_clone": "j",
   "acquisitionState": "k",
   "_changes": "l",
-  "getSyncRunGeneration": "m",
   "stalePublishedRows": "n",
   "setDeps": "o",
   "collectionSources": "p",
@@ -72,7 +71,6 @@
   "publishedHealth": "aC",
   "reloadSnapshotPending": "aD",
   "rowOptions": "aE",
-  "transactionStack": "aG",
   "visibleStatus": "aH",
   "directIncludes": "aI",
   "_getCurrentAliases": "aJ",
@@ -582,7 +580,6 @@
   "pageShapeChanged": "iX",
   "previousInputKind": "iY",
   "recordRequestFailure": "iZ",
-  "registry": "i_",
   "releaseFailedAcquisitions": "i$",
   "releaseIfUnused": "i0",
   "reportHealth": "i1",
@@ -644,5 +641,6 @@
   "getExactBucket": "c4",
   "captureBaselineRowMetadata": "jL",
   "hasBareHydratedMetadata": "jM",
-  "noteHydratedMetadata": "jN"
+  "noteHydratedMetadata": "jN",
+  "completedFullSnapshot": "m"
 }

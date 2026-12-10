@@ -1,6 +1,7 @@
 /** Actual renderer IPC and main V8 serialization preserve receiving failures. */
 import { afterAll, beforeAll, expect, it } from 'vitest'
 import { checkMetadataRecreation } from '../../db-sqlite-persistence-core/tests/sync-metadata-recreation-campaign-oracle'
+import { recreationPlan } from '../../db-sqlite-persistence-core/tests/sync-metadata-recreation-history-oracle'
 import { createMetadataElectronFixture } from './sync-metadata-electron-fixture'
 import { receiveElectronScenario } from './atomic-subset-reload-electron-driver'
 import type { MetadataRecreationHistory } from '../../db-sqlite-persistence-core/tests/sync-metadata-recreation-history-oracle'
@@ -14,8 +15,12 @@ const history: MetadataRecreationHistory = {
   role: 0,
   key: 1,
   repeats: 1,
-  updates: 0,
+  updates: 1,
 }
+// The wrong peer diverges at the recreation; a later metadata-free update
+// commits at the last step, where the later diagnostic fires.
+const { actions, recreationStep } = recreationPlan(history)
+const laterCommitStep = actions.length - 1
 const peerLaw = `the peer observes committed rows and run-local metadata`
 let fixture:
   Awaited<ReturnType<typeof createMetadataElectronFixture>> | undefined
@@ -52,7 +57,9 @@ it(`retains a clean result and matching actual notices through IPC`, async () =>
   const result = await receive()
   expect(checkMetadataRecreation(history, result).kind).toBe(`pass`)
   expect(result.diagnostics).toEqual([])
-  expect(result.sourceCommits).toHaveLength(2)
+  expect(result.sourceCommits).toHaveLength(
+    actions.filter((action) => action.type === `commit`).length,
+  )
   for (const commit of result.sourceCommits) {
     expect(
       result.receivingProvenance?.receiverNotices.some(
@@ -78,8 +85,11 @@ it.each([
   `keeps the primary mismatch and later diagnostic through IPC: %s`,
   async (fault) => {
     const result = await receive(fault)
-    expect(result.mismatch).toMatchObject({ step: 5, law: peerLaw })
-    const first = result.cuts.find((cut) => cut.step === 5)!
+    expect(result.mismatch).toMatchObject({
+      step: recreationStep,
+      law: peerLaw,
+    })
+    const first = result.cuts.find((cut) => cut.step === recreationStep)!
     expect(result.mismatch?.actual).toEqual(first.peerReplica)
     expect(result.mismatch?.expected).toMatchObject({
       rowMetadata: { 1: first.observation!.rowMetadata[1] },
@@ -99,7 +109,9 @@ it.each([
       ]),
     )
     if (fault === `peer-then-action`)
-      expect(copy.cuts.find((cut) => cut.step === 6)?.failure).toMatchObject({
+      expect(
+        copy.cuts.find((cut) => cut.step === laterCommitStep)?.failure,
+      ).toMatchObject({
         name: `AggregateError`,
         message: `later action failure`,
         cause: { name: `TypeError`, message: `action cause` },

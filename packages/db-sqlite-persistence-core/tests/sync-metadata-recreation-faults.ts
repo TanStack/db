@@ -1,5 +1,4 @@
 /** Deliberate receiving faults; independent of recorder/error transport code. */
-import { absentMarker } from '../../db/tests/sync-metadata-session-oracle'
 import type { SessionDriver } from '../../db/tests/sync-metadata-session-oracle'
 
 export type MetadataRecreationDiagnosticFault =
@@ -41,12 +40,17 @@ export function withMetadataRecreationDiagnosticFault<T extends SessionDriver>(
       fault === `peer-then-settle` ||
       fault === `peer-then-main-cleanup`)
       ? {
+          // A wrong peer revives the metadata write that decision 23 drops
+          // once the row is recreated without metadata.
           peerReplica: () => {
             const actual = driver.peerReplica!()
-            return commits >= recreationCommit - 1
+            return commits >= recreationCommit
               ? {
                   ...actual,
-                  rowMetadata: { ...actual.rowMetadata, [key]: absentMarker },
+                  rowMetadata: {
+                    ...actual.rowMetadata,
+                    [key]: { revived: true },
+                  },
                 }
               : actual
           },
@@ -55,14 +59,16 @@ export function withMetadataRecreationDiagnosticFault<T extends SessionDriver>(
     commit: async () => {
       await driver.commit()
       commits++
-      if (fault === `peer-then-action` && commits === recreationCommit)
+      if (fault === `peer-then-action` && commits === recreationCommit + 1)
         metadataRecreationDiagnosticFailure(`action`)
     },
     flush: async () => {
       await driver.flush()
+      // A peer fault's later diagnostic follows the recreation's commit, so
+      // the peer comparison at the recreation runs first.
       if (
-        (fault === `peer-then-flush` || fault === `flush`) &&
-        commits >= recreationCommit
+        (fault === `peer-then-flush` && commits > recreationCommit) ||
+        (fault === `flush` && commits >= recreationCommit)
       )
         metadataRecreationDiagnosticFailure(`flush`)
     },
