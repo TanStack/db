@@ -830,6 +830,12 @@ describe(`buildCursor properties`, () => {
  * // → rows equal on every order term keep the Collection's iteration order
  * // → without `orderBy` and `limit`: every row that passes `where`
  * // → at most m * (1 + 2 * ceil(log2(2k))) order comparisons, for m passing rows
+ * collection.currentStateAsChanges({ orderBy, limit: 2.5 })
+ * // → the first 3 rows: a count rounds to the nearest integer, halves away from zero
+ * collection.currentStateAsChanges({ orderBy, limit: -0.25 })
+ * // → no row: a negative fraction above -0.5 rounds to zero
+ * collection.currentStateAsChanges({ orderBy, limit: -0.5 }) // or NaN, ±Infinity, 2 ** 63
+ * // → throws RangeError "Invalid window count", before any row is read
  * collection.currentStateAsChanges({ limit: k })
  * // → throws "limit cannot be used without orderBy"
  * ```
@@ -868,13 +874,31 @@ describe(`buildCursor properties`, () => {
  * an order is refused. The driver records what each snapshot throws, so a
  * snapshot that throws where rows are owed fails the order law.
  *
+ * **The window count.** A limit is a count under PostgreSQL's rule, the rule
+ * that `query.limit()` documents: LIMIT takes its argument as a bigint, so a
+ * fraction rounds to the nearest integer with halves away from zero, a count
+ * that rounds below zero is refused, and NaN, the infinities and a count of
+ * 2^63 or more have no bigint and are refused. Why does `limit: -0.5` throw
+ * while `limit: -0.25` returns no row? -0.5 rounds away from zero to -1, and
+ * -0.25 rounds to zero. A refusal is a contract breach, so the snapshot
+ * throws it instead of returning a guess, as the scan once returned every row
+ * but the last for `limit: -1`. The model states the rule on its own terms:
+ * the truncated integer, plus one step away from zero when the exact
+ * fraction that truncation drops is at least one half. Each history also
+ * reads a snapshot at a generated requested limit, drawn from whole counts
+ * from -3 to 6, quarter steps, any double in that range, NaN, the
+ * infinities and doubles from 2^53 up, and the check compares it with the
+ * model's prefix at the rounded count or with the refusal.
+ *
  * Limits: one order term, the rank field or `coalesce` of it, string ranks,
  * `null` and `undefined`; `where` is
  * absent, one equality, or a conjunction of two equalities with non-null
  * literals; at most 72 synced rows and three optimistic changes in one open
  * transaction; no index, so indexed traversal and its tie order stay with
  * the reverse-index and ordered-work owners. The unbounded snapshot has no
- * comparison bound.
+ * comparison bound, and neither has the snapshot at the requested limit. An
+ * invalid limit without an order meets the refusal of a limit without an
+ * order first; `cursor.refused-limit-message` owns that.
  */
 type ScanRow = {
   key: number
@@ -894,6 +918,8 @@ type ScanCase = {
   computed: boolean
   filter: ScanFilter
   limit: number
+  // A raw limit for one more snapshot: any number, valid or not.
+  requestedLimit: number
   rows: Array<ScanRow>
   changes: Array<OptimisticChange>
 }
@@ -931,6 +957,81 @@ const compareRank = (left: ScanRow, right: ScanRow, term: Term) =>
 // 2k candidates for every k rows retained.
 const comparisonBound = (passing: number, limit: number) =>
   passing * (1 + 2 * Math.ceil(Math.log2(2 * limit)))
+
+/**
+ * PostgreSQL's LIMIT count: the bigint that the requested number casts to,
+ * or `undefined` when the cast fails or the count is negative. The integer
+ * part comes from truncation, and the fraction that truncation drops is
+ * exact in floating point, so a fraction of one half or more steps one away
+ * from zero. A bigint is below 2^63, and no double lies between 2^63 - 1
+ * and 2^63.
+ */
+function windowCount(requested: number): number | undefined {
+  if (!Number.isFinite(requested)) return undefined
+  const whole = Math.trunc(requested)
+  const count =
+    Math.abs(requested - whole) >= 0.5 ? whole + Math.sign(requested) : whole
+  return count < 0 || count >= 2 ** 63 ? undefined : count
+}
+const invalidWindowCount = `threw RangeError: Invalid window count`
+
+// The states of the window count, over the requested limit and the number of
+// rows that pass WHERE. A rounding state needs a row beyond the truncated
+// count, so that rounding up and down return different rows.
+const windowStates = {
+  negativeWhole: `a limit of minus one or less is refused`,
+  negativeHalf: `a limit from minus one half to above minus one is refused`,
+  roundsToZero: `a nonzero or negative-zero limit rounds to zero`,
+  halfUp: `a positive half rounds up`,
+  fractionDown: `a fraction below one half above one rounds down`,
+  fractionUp: `a fraction above one half rounds up`,
+  notANumber: `a NaN limit is refused`,
+  positiveInfinity: `an infinite limit is refused`,
+  negativeInfinity: `a negative infinite limit is refused`,
+  overflow: `a limit of 2^63 or more is refused`,
+  largeValid: `a limit from 2^53 to below 2^63 returns every row`,
+} as const
+
+function windowReach(requested: number, passing: number): Array<string> {
+  const whole = Math.trunc(requested)
+  const fraction = Math.abs(requested - whole)
+  const beyond = Number.isFinite(requested) && passing > whole
+  const reached: Array<string> = []
+  if (Number.isNaN(requested)) reached.push(windowStates.notANumber)
+  if (requested === Infinity) reached.push(windowStates.positiveInfinity)
+  if (requested === -Infinity) reached.push(windowStates.negativeInfinity)
+  if (Number.isFinite(requested) && requested <= -1)
+    reached.push(windowStates.negativeWhole)
+  if (requested > -1 && requested <= -0.5)
+    reached.push(windowStates.negativeHalf)
+  if (
+    requested > -0.5 &&
+    requested < 0.5 &&
+    !Object.is(requested, 0) &&
+    passing > 0
+  )
+    reached.push(windowStates.roundsToZero)
+  if (requested > 0 && beyond) {
+    if (fraction === 0.5) reached.push(windowStates.halfUp)
+    if (fraction > 0 && fraction < 0.5 && whole >= 1)
+      reached.push(windowStates.fractionDown)
+    if (fraction > 0.5) reached.push(windowStates.fractionUp)
+  }
+  if (Number.isFinite(requested) && requested >= 2 ** 63)
+    reached.push(windowStates.overflow)
+  if (requested >= 2 ** 53 && requested < 2 ** 63 && passing > 0)
+    reached.push(windowStates.largeValid)
+  return reached
+}
+
+/** The snapshot owed at a requested limit, over the ordered passing keys. */
+function requestedPrefix(
+  requested: number,
+  ordered: ReadonlyArray<number>,
+): Array<number> | string {
+  const count = windowCount(requested)
+  return count === undefined ? invalidWindowCount : ordered.slice(0, count)
+}
 
 const scanStates = {
   discards: `a bounded scan of 64 distinct ranks keeps one row`,
@@ -1022,10 +1123,13 @@ function expectedScan(
     )
   )
     reached.push(scanStates.hiddenLeader)
+  reached.push(...windowReach(history.requestedLimit, passing.length))
+  const all = ordered.map(({ key }) => key)
   return {
     visibleKeys: [...visible.keys()].sort((left, right) => left - right),
-    all: ordered.map(({ key }) => key),
+    all,
     prefix: prefix.map(({ key }) => key),
+    requested: requestedPrefix(history.requestedLimit, all),
     bound: comparisonBound(passing.length, limit),
     reached,
   }
@@ -1095,6 +1199,8 @@ type ScanObservation = {
   // not part of this law.
   unordered: Array<number> | string
   limitWithoutOrder: Array<number> | string
+  // The ordered snapshot at the history's requested limit.
+  requested: Array<number> | string
 }
 
 type StoredScanRow = {
@@ -1243,6 +1349,7 @@ function observeSnapshots(
         ? unordered
         : unordered.sort((left, right) => left - right),
     limitWithoutOrder: snapshot(history.limit, false),
+    requested: snapshot(history.requestedLimit),
   } satisfies ScanObservation)
   for (const state of expectedScan(history, iteration).reached)
     observe(`reach`, state)
@@ -1341,6 +1448,12 @@ function checkScan(
     ) ??
     differs(
       entry.checkpoint,
+      `window count`,
+      actual.requested,
+      expected.requested,
+    ) ??
+    differs(
+      entry.checkpoint,
       `comparison bound`,
       actual.boundedComparisons <= expected.bound,
       true,
@@ -1374,6 +1487,30 @@ const scanCase: fc.Arbitrary<ScanCase> = fc.record({
     `tag and extra` as const,
   ),
   limit: fc.integer({ min: 1, max: 3 }),
+  requestedLimit: fc.oneof(
+    { weight: 3, arbitrary: fc.integer({ min: -3, max: 6 }) },
+    {
+      weight: 3,
+      arbitrary: fc.integer({ min: -12, max: 24 }).map(
+        (quarters) => quarters / 4,
+        (value) => {
+          if (typeof value !== `number` || !Number.isInteger(value * 4))
+            throw new Error(`not a quarter step`)
+          return value * 4
+        },
+      ),
+    },
+    { weight: 2, arbitrary: fc.double({ min: -3, max: 6, noNaN: true }) },
+    { weight: 1, arbitrary: fc.constantFrom(Number.NaN, Infinity, -Infinity) },
+    {
+      weight: 1,
+      arbitrary: fc.double({
+        min: 2 ** 53,
+        max: Number.MAX_VALUE,
+        noNaN: true,
+      }),
+    },
+  ),
   rows: fc.uniqueArray(
     fc.record({ key: fc.integer({ min: 0, max: 79 }), ...scanRowFields }),
     { maxLength: 72, selector: ({ key }) => key },
@@ -1555,12 +1692,75 @@ const scanConstructions: ReadonlyArray<ConstructedHistory<ScanCase>> = [
   },
 ]
 
+/**
+ * Six passing rows at keys 74 to 79 join the generated rows below key 66, so
+ * a rounded count always has a row beyond it; a change to one of those six
+ * rows is dropped, so none hides it. The rest of the history stays generated.
+ */
+function withRequestedLimit<TCase extends ScanCase>(
+  history: TCase,
+  requestedLimit: number,
+): TCase {
+  return {
+    ...history,
+    requestedLimit,
+    rows: [
+      ...history.rows.filter(({ key }) => key < 66),
+      ...[9, 3, 5, 3, 7, 1].map((rank, at) => passingRow(74 + at, rank)),
+    ],
+    changes: history.changes.filter(
+      (change) => change.kind === `insert` || change.target < 74,
+    ),
+  }
+}
+
+// One construction per window-count state. Each derives its requested limit
+// from the generated limit of one to three, where the class allows it.
+const windowConstructions: ReadonlyArray<ConstructedHistory<ScanCase>> = (
+  [
+    [`a whole negative limit`, windowStates.negativeWhole, (k) => -k],
+    [
+      `a negative limit from minus one half`,
+      windowStates.negativeHalf,
+      (k) => -0.5 - (k - 1) / 8,
+    ],
+    [
+      `a limit that rounds to zero`,
+      windowStates.roundsToZero,
+      (k) => (k === 2 ? -0 : (k - 2) * 0.49),
+    ],
+    [`a limit with a half`, windowStates.halfUp, (k) => k + 0.5],
+    [`a limit with a quarter`, windowStates.fractionDown, (k) => k + 0.25],
+    [`a limit with three quarters`, windowStates.fractionUp, (k) => k + 0.75],
+    [`a NaN limit`, windowStates.notANumber, () => Number.NaN],
+    [`an infinite limit`, windowStates.positiveInfinity, () => Infinity],
+    [
+      `a negative infinite limit`,
+      windowStates.negativeInfinity,
+      () => -Infinity,
+    ],
+    [`a limit past bigint`, windowStates.overflow, (k) => 2 ** 63 * k],
+    [
+      `the largest limits below 2^63`,
+      windowStates.largeValid,
+      (k) => 2 ** 63 - 1024 * k,
+    ],
+  ] as const satisfies ReadonlyArray<
+    readonly [string, string, (limit: number) => number]
+  >
+).map(([name, state, requested]) => ({
+  name,
+  enters: [state],
+  build: (history: ScanCase): ScanCase =>
+    withRequestedLimit(history, requested(history.limit)),
+}))
+
 oracleProperty({
   id: `cursor.filtered-bounded-scan`,
   law: {
-    statement: `An unindexed snapshot returns the stable ordered prefix of the visible rows that pass WHERE, a bounded one makes at most m * (1 + 2 * ceil(log2(2k))) order comparisons for m passing rows and limit k, and a limit without an order is refused.`,
-    authority: `Collection.currentStateAsChanges where, orderBy, and limit, and its refusal "limit cannot be used without orderBy"; stable Array.prototype.sort tie ordering; SQL equality for WHERE; and the issue #2491 slice 3 work target for an unindexed ordered window (bounded work with index mode none).`,
-    limits: `One string order term, as a field or as coalesce of that field, under a counting custom collation, null and undefined ranks, WHERE absent or one or two equality conjuncts, at most 72 synced rows, at most three optimistic changes in one open transaction, limits 1 to 3 plus the zero and unbounded snapshots; no index and no comparison bound for the unbounded snapshot.`,
+    statement: `An unindexed snapshot returns the stable ordered prefix of the visible rows that pass WHERE, a bounded one makes at most m * (1 + 2 * ceil(log2(2k))) order comparisons for m passing rows and limit k, a limit is a PostgreSQL window count (rounded to the nearest integer with halves away from zero; a count below zero, NaN, an infinity or 2^63 or more throws RangeError "Invalid window count"), and a limit without an order is refused.`,
+    authority: `Collection.currentStateAsChanges where, orderBy, and limit, and its refusal "limit cannot be used without orderBy"; for the window count, PostgreSQL's LIMIT count as normalizeWindowCount in packages/db-ivm/src/normalize-window-count.ts and the query.limit() JSDoc state it, with AGENTS.md "Code Weight and Fail-Fast Design" (an invalid argument is a contract breach and throws); stable Array.prototype.sort tie ordering; SQL equality for WHERE; and the issue #2491 slice 3 work target for an unindexed ordered window (bounded work with index mode none).`,
+    limits: `One string order term, as a field or as coalesce of that field, under a counting custom collation, null and undefined ranks, WHERE absent or one or two equality conjuncts, at most 72 synced rows, at most three optimistic changes in one open transaction, limits 1 to 3 plus the zero and unbounded snapshots, and a requested limit from whole counts -3 to 6, quarter steps, doubles in that range, NaN, the infinities and doubles from 2^53; no index and no comparison bound for the unbounded snapshot or the requested limit.`,
   },
   // What this oracle owns: the snapshot function, and the stored-row scan
   // that its unindexed paths read.
@@ -1572,8 +1772,8 @@ oracleProperty({
     arbitrary: scanCase,
     runs: 100,
     fixedSeeds: [24910003],
-    states: Object.values(scanStates),
-    constructed: requireReach(scanConstructions),
+    states: [...Object.values(scanStates), ...Object.values(windowStates)],
+    constructed: requireReach([...scanConstructions, ...windowConstructions]),
   },
   resolve: resolveScan,
   model: (plan) => plan,
@@ -1636,6 +1836,39 @@ oracleProperty({
         ),
     },
     {
+      name: `rounds a half toward zero`,
+      law: `window count`,
+      history: { constructed: `a limit with a half` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `snapshots returned`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as ScanObservation),
+                  requested: (
+                    (entry.value as ScanObservation).requested as Array<number>
+                  ).slice(0, -1),
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `returns no row for a NaN limit`,
+      law: `window count`,
+      history: { constructed: `a NaN limit` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `snapshots returned`
+            ? {
+                ...entry,
+                value: { ...(entry.value as ScanObservation), requested: [] },
+              }
+            : entry,
+        ),
+    },
+    {
       name: `makes one comparison more than the bound`,
       law: `comparison bound`,
       history: { constructed: `64 bit-reversed ranks under limit one` },
@@ -1664,6 +1897,7 @@ const hostStates: ReadonlyArray<string> = [
   scanStates.rejectedLeader,
   scanStates.secondConjunct,
   scanStates.computed,
+  ...Object.values(windowStates),
 ]
 function resolveHostScan(history: ReadonlyHistory<ScanCase>): ScanCase {
   return carryRequirements(history, {
@@ -1677,7 +1911,7 @@ function resolveHostScan(history: ReadonlyHistory<ScanCase>): ScanCase {
 oracleProperty({
   id: `cursor.filtered-bounded-scan-host`,
   law: {
-    statement: `Over any Collection-like host, an unindexed snapshot returns the stable ordered prefix of the rows that pass WHERE, a bounded one makes at most m * (1 + 2 * ceil(log2(2k))) order comparisons, and its shortcuts add no work.`,
+    statement: `Over any Collection-like host, an unindexed snapshot returns the stable ordered prefix of the rows that pass WHERE, a bounded one makes at most m * (1 + 2 * ceil(log2(2k))) order comparisons, a limit is a PostgreSQL window count, and its shortcuts add no work.`,
     authority: `The currentStateAsChanges host contract (entries() and a stored-row scan), the laws of cursor.filtered-bounded-scan, and the framework's work bound for a branch that exists only for speed.`,
     limits: `A Map of synced rows as the host, the coalesce order term, no optimistic state, and no index; the grammar and limits of cursor.filtered-bounded-scan otherwise. The public Collection path is that property's.`,
   },
@@ -1691,7 +1925,7 @@ oracleProperty({
     fixedSeeds: [24910003],
     states: hostStates,
     constructed: requireReach(
-      scanConstructions.filter(({ enters }) =>
+      [...scanConstructions, ...windowConstructions].filter(({ enters }) =>
         enters.every((state) => hostStates.includes(state)),
       ),
     ),
@@ -1757,6 +1991,8 @@ oracleProperty({
  * // → undefined when none does
  * collection.currentStateAsChanges({ where, optimizedOnly: true })
  * // → undefined when no index holds a `where` field
+ * collection.currentStateAsChanges({ orderBy: [rank], limit: 1.25 })
+ * // → through the index: the first row, as on the scan; NaN or -1 throws
  * subscription.requestLimitedSnapshot({ orderBy: [rank], limit: k })
  * // → delivers the rows of the indexed snapshot, nullish ranks at the null
  * //   end that the order names
@@ -1812,6 +2048,9 @@ oracleProperty({
  * `cursor.filtered-bounded-scan`. The order of rows that tie under an index
  * is not judged. An order read that throws is not in the grammar. The
  * `optimizedOnly` snapshot without `where` and without an order is not read.
+ * An index takes rows while it holds fewer than the count, so a fractional
+ * count would take one row more than the rounded one: the snapshot at the
+ * requested limit owes the rounded count on this route too.
  * The subscription reads one first page; later pages from a cursor, and the
  * provider request that the page starts, belong to the cursor, paging and
  * mixed-kind owners.
@@ -1834,6 +2073,8 @@ const indexedStates = {
   noWhereIndex: `no index holds a where field`,
   noOrderIndex: `no index answers the order`,
   nullsLastPage: `a first subscription page from an index with nulls last holds nullish and ranked rows`,
+  invalidCount: `the index route refuses an invalid limit`,
+  roundsDown: `the index route rounds a fraction below one half down`,
 } as const
 
 const compareIndexed = (
@@ -1933,6 +2174,14 @@ function expectedIndexedScan(
       passing.some(({ rank }) => rank != null)
     )
       reached.push(indexedStates.nullsLastPage)
+    const requested = history.requestedLimit
+    const whole = Math.trunc(requested)
+    if (windowCount(requested) === undefined)
+      reached.push(indexedStates.invalidCount)
+    // A take of a fractional count would return the row past the truncation.
+    const fraction = requested - whole
+    if (fraction > 0 && fraction < 0.5 && passing.length > whole)
+      reached.push(indexedStates.roundsDown)
   } else {
     reached.push(indexedStates.noOrderIndex)
     if (fieldOrder && unorderedByKey)
@@ -1945,6 +2194,7 @@ function expectedIndexedScan(
     passing: new Map(passing.map((entry) => [entry.key, entry])),
     all: ordered,
     prefix: ordered.slice(0, limit),
+    requestedCount: windowCount(history.requestedLimit),
     reached,
   }
 }
@@ -1961,6 +2211,8 @@ type IndexedObservation = {
   // A subscription's first ordered page; not read without an index on the
   // one order field.
   page: Snapshot | null
+  // The ordered snapshot at the history's requested limit.
+  requested: Snapshot
 }
 
 // One collation for the index and for every read: an index answers an order
@@ -2066,6 +2318,7 @@ async function driveIndexedScan(
         unbounded: snapshot({ orderBy }),
         optimizedWhere: where ? snapshot({ optimizedOnly: true }) : null,
         page: firstPage(collection, history, where, orderBy, rankOptions),
+        requested: snapshot({ orderBy, limit: history.requestedLimit }),
       } satisfies IndexedObservation)
       for (const state of expectedIndexedScan(history, iteration).reached)
         observe(`reach`, state)
@@ -2155,6 +2408,18 @@ function checkIndexedScan(
           actual.page,
           null,
           `no index answers this order, so no subscription page is read`,
+        )) ??
+    (expected.requestedCount === undefined
+      ? differs(
+          entry.checkpoint,
+          `window count`,
+          actual.requested,
+          invalidWindowCount,
+        )
+      : judge(
+          `window count`,
+          actual.requested,
+          expected.all.slice(0, expected.requestedCount),
         )) ??
     pass
   return result.kind === `violation`
@@ -2343,6 +2608,31 @@ const indexedConstructions: ReadonlyArray<ConstructedHistory<IndexedScanCase>> =
       }),
     },
     {
+      // NaN, -1 or Infinity, by the generated limit.
+      name: `an invalid limit over an index`,
+      enters: [indexedStates.invalidCount],
+      build: (history): IndexedScanCase => ({
+        ...withRequestedLimit(
+          history,
+          [Number.NaN, -1, Infinity][history.limit - 1]!,
+        ),
+        index: someIndex(history),
+        then: `none`,
+        computed: false,
+      }),
+    },
+    {
+      // 0.25, 1.25 or 2.25, by the generated limit.
+      name: `a quarter limit over an index`,
+      enters: [indexedStates.roundsDown],
+      build: (history): IndexedScanCase => ({
+        ...withRequestedLimit(history, history.limit - 0.75),
+        index: someIndex(history),
+        then: `none`,
+        computed: false,
+      }),
+    },
+    {
       name: `a computed order over a Collection with an index`,
       enters: [indexedStates.noOrderIndex],
       build: (history): IndexedScanCase => ({
@@ -2373,7 +2663,7 @@ const corruptIndexed =
 oracleProperty({
   id: `cursor.indexed-snapshot`,
   law: {
-    statement: `A snapshot that an index on its one order field answers, read from the Collection or as a subscription's first ordered page, returns distinct visible rows that pass WHERE with the order values of the ordered prefix; any other order returns the scan's stable ordered prefix; and an optimizedOnly snapshot is that same answer when an index answers it and undefined when none does.`,
+    statement: `A snapshot that an index on its one order field answers, read from the Collection or as a subscription's first ordered page, returns distinct visible rows that pass WHERE with the order values of the ordered prefix; any other order returns the scan's stable ordered prefix; an optimizedOnly snapshot is that same answer when an index answers it and undefined when none does; and on either route a limit is a PostgreSQL window count, as cursor.filtered-bounded-scan states it.`,
     authority: `The orderBy and limit contract of docs/guides/live-queries.md, as the mixed index order owner states it (an index is a route and cannot choose another public prefix, with tie order unspecified); the reverse index owner's reader order; CollectionSubscription.requestLimitedSnapshot ("It uses that range index to load the items in the order of the index"; only a cursor page may load more than the limit); the laws of cursor.filtered-bounded-scan for the scan; and for optimizedOnly, CollectionSubscription.requestSnapshot ("It can only fail if there is no index to fulfill the request and the optimizedOnly option is set to true"), its onUnoptimized option, and the WHERE publication owner's optimizedOnly snapshot.`,
     limits: `A BTreeIndex on the rank field, manual and ascending or created by eager indexing, no index on a WHERE field, a second order term on the numeric extra field only, and the grammar of cursor.filtered-bounded-scan otherwise. The order of rows that tie under an index is not judged, an order read that throws is not generated, and the optimizedOnly snapshot without WHERE and order is not read. The subscription reads one first page without a cursor; its later pages and its provider request are not judged.`,
   },
@@ -2451,6 +2741,17 @@ oracleProperty({
       corrupt: corruptIndexed(({ bounded }) => ({ optimizedFirst: bounded })),
     },
     {
+      name: `takes the row past a quarter limit from the index`,
+      law: `window count`,
+      history: { constructed: `a quarter limit over an index` },
+      corrupt: corruptIndexed(({ requested, unbounded }) => ({
+        requested: (unbounded as Array<number>).slice(
+          0,
+          (requested as Array<number>).length + 1,
+        ),
+      })),
+    },
+    {
       name: `scans a WHERE that optimizedOnly forbids`,
       law: `optimized only`,
       history: { constructed: `the index leads with a row without the tag` },
@@ -2470,7 +2771,8 @@ oracleProperty({
  * ```
  *
  * A limit names a prefix, and only an order defines one, so every limit
- * without an order is refused, zero included. The refusal is error site 94.
+ * without an order is refused, zero included, and so is an invalid window
+ * count such as -1 or NaN, or a fraction such as 1.5. The refusal is error site 94.
  * Its development text is frozen in `fixtures/error-site-messages.json`, and
  * its production form is the code line of the error message contract
  * (`production-error-messages-oracle.test.ts`). The switch reads
@@ -2480,7 +2782,7 @@ oracleProperty({
  * the two messages such a runtime shows is not stated, so the model allows
  * both.
  *
- * The histories are every build with limits 0 and 2, with and without
+ * The histories are every build with limits 0, 2, -1, 1.5 and NaN, with and without
  * `where`. The driver sets the build for the one synchronous snapshot call:
  * `NODE_ENV` for the two builds, and an undefined `process` global for the
  * runtime without one. A browser has no such binding at all; either way the
@@ -2553,7 +2855,7 @@ async function driveRefusal(
 const refusalCases: Array<RefusalCase> = (
   [`development`, `production`, `no process`] as const
 ).flatMap((build) =>
-  [0, 2].flatMap((limit) =>
+  [0, 2, -1, 1.5, Number.NaN].flatMap((limit) =>
     [false, true].map((filtered) => ({ build, limit, filtered })),
   ),
 )
@@ -2563,7 +2865,7 @@ oracleProperty({
   law: {
     statement: `A limit without an order is refused with the frozen development text in a development build, with the code line of error 94 in a production build, and with one of those two messages in a runtime without process.`,
     authority: `Collection.currentStateAsChanges and its refusal; the error message contract (maintainer decisions of 2026-10-07, production-error-messages-oracle.test.ts) with site 94 of fixtures/error-site-messages.json and docs/errors.md#error-94; and for a runtime without process, the build probe of src/error-message.ts ("The pure probe supports unbundled browsers") with the unbundled-browser check of collection-config-bundle.test.ts.`,
-    limits: `The refusal's message for limits 0 and 2, with and without WHERE, over one row; process is an undefined global, where a browser has no binding. Bundle erasure of the development text is the error message owner's.`,
+    limits: `The refusal's message for limits 0, 2, -1, 1.5 and NaN, with and without WHERE, over one row; process is an undefined global, where a browser has no binding. Bundle erasure of the development text is the error message owner's.`,
   },
   // What this oracle owns: the refusal at the head of the snapshot function.
   owns: [`src/collection/change-events.ts#currentStateAsChanges`],
