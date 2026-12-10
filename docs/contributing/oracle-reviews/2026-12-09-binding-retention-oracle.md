@@ -1,0 +1,330 @@
+# Binding retention oracle and the first conformance-oracle slice
+
+Branch `test/conformance-lifecycle-oracle` on `origin/main` `37f544e32`.
+Reviewed head: the commit that adds this record.
+
+This record holds the ORC-012 evidence for the new oracle
+[binding-retention-oracle.ts](../../../packages/db/tests/conformance/binding-retention-oracle.ts),
+its registration from each framework's conformance oracle file, and the
+Angular fix it found.
+
+## What changed
+
+- The shared suite's six example lifecycle scenarios became one generated
+  oracle with four laws (retention policy, release, retirement, no
+  publication after unmount). Each framework's
+  `conformance-oracle.*.test.*` file registers it with that framework's driver
+  and a literal `owns` list.
+- `registerResultShapeOracle` and `registerWindowHistoryOracle` take
+  `{ owns }` and forward it to every `oracleProperty`. Their property ids, run
+  budgets, fixed seeds and constructed histories are unchanged; they moved
+  from `runSuite` to the framework oracle files.
+- Each framework's driver moved to `conformance-driver.*`. The ordinary
+  `conformance.*.test.*` file runs the remaining `runSuite` scenarios. Shared
+  source Collections come from `conformance/source-handles.ts`.
+- `LiveQueryDriver.mountControllable` accepts `gcTime`, which each driver
+  passes through the framework's config form.
+- Angular's `injectLiveQuery({ params, query, gcTime })` now honours a
+  caller `gcTime`.
+
+## Laws and authority
+
+Statements, authority and limits are in the oracle's law block and in each
+property's `law`. The adopted law is PR #2172 (decision by Kyle Mathews,
+GitHub KyleAMathews, 2026-10-15). The policy meanings come from
+`CollectionConfig.gcTime` (packages/db/src/types.ts) and the
+`createLiveQueryCollection` `gcTime` option (docs/guides/live-queries.md, 5 s
+default).
+
+Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-09:
+
+1. Angular's reactive `params` form takes a caller `gcTime`, like every other
+   adapter's reactive input.
+2. Retirement order between Collections is not promised. An adapter-owned
+   Collection is judged by the policy it carries when it is released.
+3. A disabling policy is judged at a 300 ms horizon, which the law states.
+
+## Reach
+
+Eighteen declared states. Five constructed histories enter them on every
+production path. Five fixed histories keep the review and campaign
+regressions. Per-framework counts: see "Test runs".
+
+## RED, GREEN and mutants
+
+Production defect (Angular, `packages/angular-db/src/index.ts`):
+
+- RED: on unchanged Angular, the extended oracle failed 10 tests: retention
+  policy at `exposed` ("binding 0 exposes the wrong retention policy") and
+  retirement at `survival` ("a caller-owned Collection retired before its
+  gcTime ended"). The `params` branch called `resolveNext` with the fixed 1 ms
+  default.
+- GREEN: forwarding `opts.gcTime` passes 127 of 127 binding-retention tests.
+  The full Angular suite passes, 321 tests.
+- Mutant: `gcTime || DEFAULT_GC_TIME_MS` instead of `??` fails 7 tests
+  (retention policy at `exposed`, retirement at `retirement`). The original
+  defect is the RED above.
+
+Oracle sensitivity on correct production: Svelte hook mutants, each judged at
+its law and checkpoint against unchanged production that passes:
+
+| Mutant (packages/svelte-db/src/useLiveQuery.svelte.ts) | Result |
+| --- | --- |
+| never dispose the observer on unmount | release, retirement, no publication: 27 failures (first draft) |
+| destroy every released Collection after 3 ms | retirement at `survival` |
+| destroy after 20 ms | retirement at `survival` and `retirement` |
+| destroy a caller-owned Collection at 0.6 of its delay | retirement at `survival` (11) |
+| destroy a disabling-policy Collection after 250 ms | retirement at `retirement` (11) |
+| raise `gcTime` to 1500 just before release | retention policy at `released` and step checkpoints (21) |
+| destroy only a superseded Collection after 3 ms | retirement at `survival` and `retirement` (5) |
+
+Every check branch also has a corrupted-trace calibration: 15 in all, bound
+to named constructed histories.
+
+## Review
+
+Four reviews and a code review were evaluated with
+`oracles-evaluate-review`. Every item has a disposition. The draft oracle's
+gaps that the reviews found, all now closed:
+
+- survival only to half the delay, and a timer armed after settle;
+- a 200 ms horizon stated as "never";
+- an ordering rule with no authority;
+- no caller-owned reconfiguration;
+- positive delays only from 50 ms;
+- inflated reach;
+- no unmount before the first flush;
+- no projection;
+- no update or delete after unmount;
+- one calibration per law.
+
+A 10× random campaign then found a driver race (a 1 ms sample kept for a
+Collection that its step did not release). It is fixed and kept as a fixed
+history.
+
+Open, with owners:
+
+- writes while mounted belong to the query-results family;
+- infinite pages need their own family;
+- a getter-swapped supplied Collection and idempotent unmount are design
+  questions;
+- `oracleProperty` accepts an undefined `owns` (upstream TanStack/oracles).
+
+## Angular input boundary and the gap check
+
+The first gap check to own Angular's `injectLiveQuery` (after-run
+`a29064432a1e`) found gaps that no reviewer had reported. Results:
+
+- Production errors are observations. The binding-retention driver records a
+  production throw as `production error`, and every law rejects it, each
+  with a calibration. Crash mutant `index.ts:M9` (`isCollection(opts)` forced
+  true) was a crash before. It now fails all four laws at `production error`
+  (87 tests).
+- New oracle
+  [inject-input-oracle.test.ts](../../../packages/angular-db/tests/inject-input-oracle.test.ts),
+  decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09. Production
+  passes, 37 tests. Each mutant fails its law at `outcome`:
+  - `index.ts:M1`, `assertInInjectionContext` removed: the injection-context
+    law, 5 tests;
+  - `index.ts:M18`, the config check forced true: the invalid-input law, 7
+    tests;
+  - `index.ts:M21`, the config check's `&&` changed to `||`: the
+    invalid-input law, 7 tests.
+- Framework bug,
+  [TanStack/oracles#430](https://github.com/TanStack/oracles/issues/430):
+  after the first mutant in a reused context, `capture-setup.mjs` deletes
+  the globals that externalized Angular modules installed at load.
+  `vi.resetModules()` does not reload those modules. Reproduction with
+  `--only index.ts:M2,M3,M4,M6`: M2 is killed, and M3, M4 and M6 fail with
+  `ngDevMode is not defined`, with both pools. Three setup-file workarounds
+  failed, and none is kept. 88 of 120 mutants cannot be judged until it is
+  fixed.
+
+Allowance (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-09),
+tracked in [#2553](https://github.com/TanStack/db/issues/2553): this pull
+request ships with the remaining anchored `injectLiveQuery` gaps listed
+in "Gap reports". They are the 88 blocked mutants and five survivors, which
+belong to the status-flag and pooling family conversions:
+
+- `index.ts:M5`: `pool` dropped;
+- `index.ts:M57`: an idle supplied Collection reads as `disabled`;
+- `index.ts:M76`: a data read before the first effect;
+- `index.ts:M109`: a disabled query's `isReady`;
+- `index.ts:M117`: `isCleanedUp`.
+
+## Limits
+
+The oracle's `limits` apply. A disabling policy is observed for 300 ms.
+React and Preact cannot re-render an unmounted hook, so there the
+no-publication result is frozen and the release law carries the subscription
+evidence.
+
+## Test runs
+
+Final tree, Arclet `conf-gaps-2541`, `vitest run --coverage.enabled=false`:
+
+| Package | conformance-oracle | ordinary conformance |
+| --- | ---: | ---: |
+| react-db | 1084 passed | 215 passed |
+| preact-db | 343 passed | 105 passed |
+| solid-db | 261 passed | 76 passed |
+| vue-db | 261 passed | 112 passed |
+| angular-db | 261 passed (full suite: 361 passed, 1 todo) | 67 passed |
+| svelte-db | 399 passed | 109 passed |
+| db (oracle-replay, conformance-registration) | 158 passed | |
+
+Every declared state is required. A campaign fails when a constructed history
+misses a state it names, and all campaigns passed on every production path.
+Sample random-campaign reach for the release law (one run, generated unit
+only). The states are in alphabetical order: callback binding; caller gcTime
+0; caller-owned changed plan release; changed plan release; config with
+undefined gcTime; config without gcTime; disabled input release; enable after
+disabled; negative caller gcTime; non-finite caller gcTime; positive caller
+gcTime; projected rows; several bindings released in one turn; supplied
+disabling; supplied positive; supplied default; unchanged input retained;
+unmount before the first flush.
+
+| Package | Counts |
+| --- | --- |
+| angular-db | 2 1 3 0 2 1 1 1 1 3 1 5 6 0 1 2 1 4 |
+| preact-db | 0 0 0 0 0 0 0 0 1 0 1 5 5 0 0 0 1 9 |
+| react-db | 2 0 1 0 0 1 0 1 0 1 4 3 7 0 1 1 1 5 |
+| solid-db | 1 2 3 0 1 0 1 0 2 3 2 5 8 1 1 0 0 6 |
+| svelte-db | 2 1 0 1 1 2 0 0 1 1 4 5 10 1 2 0 1 5 |
+| vue-db | 0 2 1 0 3 1 1 1 3 2 1 6 8 2 1 0 1 5 |
+
+A 10× retirement campaign on Svelte (`TANSTACK_DB_ORACLE_RUNS_MULTIPLIER=10`)
+passed after the driver-race fix.
+
+## Gap reports
+
+Before: `origin/main` `37f544e32`. After: this branch. Both use seed 2541,
+two contexts, and 300000 ms limits:
+
+```sh
+pnpm gap-report --package packages/<adapter> --source <hook source> --seed 2541 --contexts 2 \
+  --first-limit 300000 --hang-limit 300000 --mutant-limit 300000
+```
+
+Comparisons are by stable mutant key. A conversion must keep every kill the
+before-run had.
+
+| Package | Before run | After run | Before outcomes | After outcomes | Shared keys | Lost kills | Gained kills |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| svelte-db | `b86816cc934c` | `6fb0bc7776f2` | crashed 9, killed 91, survived 49, unreached 12 | crashed 1, killed 105, survived 46, unreached 9 | 161 | 0 | 14 |
+| preact-db | `35002b00858d` (provisional) | `bce59cac32dd` (provisional) | blocked 1, crashed 20, killed 18, survived 13 | blocked 1, killed 41, survived 10 | 52 | 0 | 23 |
+| solid-db | `02ac2a266e26` | `29310619aa3a` | crashed 33, killed 36, survived 76, unreached 49 | crashed 1, killed 98, setup-error 1, survived 77, unreached 17 | 194 | 0 | 62 |
+| vue-db | `7e9abb5c962e` | `c9c7f84f1e65` | crashed 18, killed 14, survived 60, unreached 13 | crashed 2, killed 66, survived 33, unreached 4 | 105 | 0 | 52 |
+| angular-db | refused: no owner on main | `b6ccfd959e26` | none owned | killed 24, setup-error 93, survived 3 | — | 0 | — |
+| react-db | `10b76a60d81d` (provisional) | pending | blocked 32, crashed 6, killed 101, survived 103, timeout 2 | pending | | | |
+
+The provisional runs come from oracle files that already fail on `main`
+under the gap runner. `bound-schema-options-oracle` fails every test with
+"Invalid source for live query … not a Collection" in Preact and React.
+Three React files fail outside their tests with `Digest already called`.
+This branch does not touch them. Solid's one `setup-error` (`M61`, removing
+`releaseLocalWait()`) is a harness cleanup refusal ("Cannot clean up
+collection … while 1 live query … read it"), not a framework bug.
+
+### Angular `src/index.ts` anchored gaps (final run `b6ccfd959e26`, seed 2541)
+
+Allowance: decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09. Survivors are owned by the status-flag family (M57, M109) and by a pre-effect read cut (M76). Every setup-error waits on TanStack/oracles#430. Which mutants are blocked depends on batch order. M5 and M117 survived in the earlier run and are blocked in this one. The hand mutants M1, M18 and M21 (see above) are killed by the input-boundary oracle when run alone, but the batch can still block them.
+
+| Mutant | Function | Outcome | Stable key |
+| --- | --- | --- | --- |
+| M1 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:delete-call:assertInInjectionContext ( injectLiveQuery )` |
+| M2 | resolveNext | setup-error | `src/index.ts#resolveNext:value-undefined:const resolveNext = ( value : unknown , pool ? : PooledLiveQueries , gcTime ? : number , ) => ( previousCollection = resolveLiveQueryValue ( value , { gcTime : gcTime ?? DEFAULT_GC_TIME_MS , pool , previousCollection , windowOwner : resolveNext , onWindowChange : ( move ) => { pendingWindow = move } , } ) )` |
+| M3 | resolveNext | setup-error | `src/index.ts#resolveNext:field-drop:const resolveNext = ( value : unknown , pool ? : PooledLiveQueries , gcTime ? : number , ) => ( previousCollection = resolveLiveQueryValue ( value , { gcTime : gcTime ?? DEFAULT_GC_TIME_MS , pool , previousCollection , windowOwner : resolveNext , onWindowChange : ( move ) => { pendingWindow = move } , } ) )` |
+| M4 | resolveNext | setup-error | `src/index.ts#resolveNext:binary-swap:const resolveNext = ( value : unknown , pool ? : PooledLiveQueries , gcTime ? : number , ) => ( previousCollection = resolveLiveQueryValue ( value , { gcTime : gcTime ?? DEFAULT_GC_TIME_MS , pool , previousCollection , windowOwner : resolveNext , onWindowChange : ( move ) => { pendingWindow = move } , } ) )` |
+| M5 | resolveNext | setup-error | `src/index.ts#resolveNext:field-drop:const resolveNext = ( value : unknown , pool ? : PooledLiveQueries , gcTime ? : number , ) => ( previousCollection = resolveLiveQueryValue ( value , { gcTime : gcTime ?? DEFAULT_GC_TIME_MS , pool , previousCollection , windowOwner : resolveNext , onWindowChange : ( move ) => { pendingWindow = move } , } ) )~2` |
+| M6 | resolveNext | setup-error | `src/index.ts#resolveNext:field-drop:const resolveNext = ( value : unknown , pool ? : PooledLiveQueries , gcTime ? : number , ) => ( previousCollection = resolveLiveQueryValue ( value , { gcTime : gcTime ?? DEFAULT_GC_TIME_MS , pool , previousCollection , windowOwner : resolveNext , onWindowChange : ( move ) => { pendingWindow = move } , } ) )~3` |
+| M7 | resolveNext | setup-error | `src/index.ts#resolveNext:field-drop:const resolveNext = ( value : unknown , pool ? : PooledLiveQueries , gcTime ? : number , ) => ( previousCollection = resolveLiveQueryValue ( value , { gcTime : gcTime ?? DEFAULT_GC_TIME_MS , pool , previousCollection , windowOwner : resolveNext , onWindowChange : ( move ) => { pendingWindow = move } , } ) )~4` |
+| M8 | onWindowChange | setup-error | `src/index.ts#onWindowChange:field-drop:const resolveNext = ( value : unknown , pool ? : PooledLiveQueries , gcTime ? : number , ) => ( previousCollection = resolveLiveQueryValue ( value , { gcTime : gcTime ?? DEFAULT_GC_TIME_MS , pool , previousCollection , windowOwner : resolveNext , onWindowChange : ( move ) => { pendingWindow = move } , } ) )` |
+| M10 | resolveInput | setup-error | `src/index.ts#resolveInput:if-false:if ( isCollection ( opts ) ) { previousCollection = null return opts }` |
+| M11 | resolveInput | setup-error | `src/index.ts#resolveInput:value-undefined:if ( isCollection ( opts ) ) { previousCollection = null return opts }` |
+| M12 | resolveInput | setup-error | `src/index.ts#resolveInput:return-undefined:return opts` |
+| M14 | resolveInput | setup-error | `src/index.ts#resolveInput:if-false:if ( typeof opts === `function` ) { return resolveNext ( opts ) }` |
+| M15 | resolveInput | setup-error | `src/index.ts#resolveInput:binary-swap:if ( typeof opts === `function` ) { return resolveNext ( opts ) }` |
+| M16 | resolveInput | setup-error | `src/index.ts#resolveInput:return-undefined:return resolveNext ( opts )` |
+| M18 | resolveInput | setup-error | `src/index.ts#resolveInput:if-true:if ( opts && typeof opts === `object` && typeof opts . query === `function` ) { if ( typeof opts . params === `function` ) { const pool = configPool ( opts ) return resolveNext ( ( q : InitialQueryBuilder ) => opts . query ( { params : opts . params ( ) , q } ) , pool , opts . gcTime , ) } return resolveNext ( opts ) }` |
+| M19 | resolveInput | setup-error | `src/index.ts#resolveInput:if-false:if ( opts && typeof opts === `object` && typeof opts . query === `function` ) { if ( typeof opts . params === `function` ) { const pool = configPool ( opts ) return resolveNext ( ( q : InitialQueryBuilder ) => opts . query ( { params : opts . params ( ) , q } ) , pool , opts . gcTime , ) } return resolveNext ( opts ) }` |
+| M20 | resolveInput | setup-error | `src/index.ts#resolveInput:binary-swap:if ( opts && typeof opts === `object` && typeof opts . query === `function` ) { if ( typeof opts . params === `function` ) { const pool = configPool ( opts ) return resolveNext ( ( q : InitialQueryBuilder ) => opts . query ( { params : opts . params ( ) , q } ) , pool , opts . gcTime , ) } return resolveNext ( opts ) }` |
+| M21 | resolveInput | setup-error | `src/index.ts#resolveInput:binary-swap:if ( opts && typeof opts === `object` && typeof opts . query === `function` ) { if ( typeof opts . params === `function` ) { const pool = configPool ( opts ) return resolveNext ( ( q : InitialQueryBuilder ) => opts . query ( { params : opts . params ( ) , q } ) , pool , opts . gcTime , ) } return resolveNext ( opts ) }~2` |
+| M22 | resolveInput | setup-error | `src/index.ts#resolveInput:binary-swap:if ( opts && typeof opts === `object` && typeof opts . query === `function` ) { if ( typeof opts . params === `function` ) { const pool = configPool ( opts ) return resolveNext ( ( q : InitialQueryBuilder ) => opts . query ( { params : opts . params ( ) , q } ) , pool , opts . gcTime , ) } return resolveNext ( opts ) }~3` |
+| M23 | resolveInput | setup-error | `src/index.ts#resolveInput:binary-swap:if ( opts && typeof opts === `object` && typeof opts . query === `function` ) { if ( typeof opts . params === `function` ) { const pool = configPool ( opts ) return resolveNext ( ( q : InitialQueryBuilder ) => opts . query ( { params : opts . params ( ) , q } ) , pool , opts . gcTime , ) } return resolveNext ( opts ) }~4` |
+| M24 | resolveInput | setup-error | `src/index.ts#resolveInput:if-true:if ( typeof opts . params === `function` ) { const pool = configPool ( opts ) return resolveNext ( ( q : InitialQueryBuilder ) => opts . query ( { params : opts . params ( ) , q } ) , pool , opts . gcTime , ) }` |
+| M26 | resolveInput | setup-error | `src/index.ts#resolveInput:binary-swap:if ( typeof opts . params === `function` ) { const pool = configPool ( opts ) return resolveNext ( ( q : InitialQueryBuilder ) => opts . query ( { params : opts . params ( ) , q } ) , pool , opts . gcTime , ) }` |
+| M27 | resolveInput | setup-error | `src/index.ts#resolveInput:value-undefined:const pool = configPool ( opts )` |
+| M28 | resolveInput | setup-error | `src/index.ts#resolveInput:return-undefined:return resolveNext ( ( q : InitialQueryBuilder ) => opts . query ( { params : opts . params ( ) , q } ) , pool , opts . gcTime , )` |
+| M30 | resolveInput | setup-error | `src/index.ts#resolveInput:value-undefined:return resolveNext ( ( q : InitialQueryBuilder ) => opts . query ( { params : opts . params ( ) , q } ) , pool , opts . gcTime , )~2` |
+| M31 | resolveInput | setup-error | `src/index.ts#resolveInput:field-drop:return resolveNext ( ( q : InitialQueryBuilder ) => opts . query ( { params : opts . params ( ) , q } ) , pool , opts . gcTime , )` |
+| M32 | resolveInput | setup-error | `src/index.ts#resolveInput:value-undefined:return resolveNext ( ( q : InitialQueryBuilder ) => opts . query ( { params : opts . params ( ) , q } ) , pool , opts . gcTime , )~3` |
+| M34 | resolveInput | setup-error | `src/index.ts#resolveInput:return-undefined:return resolveNext ( opts )~2` |
+| M35 | resolveInput | setup-error | `src/index.ts#resolveInput:value-undefined:return resolveNext ( opts )~2` |
+| M36 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const resolved = computed < { collection : ReturnType < typeof resolveLiveQueryValue > move : ( ( ) => void ) \| undefined } > ( ( ) => { pendingWindow = undefined const collection = resolveInput ( ) return { collection , move : pendingWindow } } )` |
+| M38 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:return-undefined:return { collection , move : pendingWindow }` |
+| M39 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:return { collection , move : pendingWindow }` |
+| M40 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:return { collection , move : pendingWindow }~2` |
+| M42 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:delete-call:effect ( ( ) => { const { move } = resolved ( ) untracked ( ( ) => move ?. ( ) ) } )` |
+| M43 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const { move } = resolved ( )` |
+| M44 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:delete-call:untracked ( ( ) => move ?. ( ) )` |
+| M46 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const snapshot = signal < LiveQuerySnapshot < any , string \| number > \| null > ( null )` |
+| M47 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const state = computed ( ( ) => ( snapshot ( ) ?. state ?? new Map ( ) ) as Map < string \| number , any > , )` |
+| M48 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:binary-swap:const state = computed ( ( ) => ( snapshot ( ) ?. state ?? new Map ( ) ) as Map < string \| number , any > , )` |
+| M50 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const status = computed ( ( ) => { const value = snapshot ( ) ?. status ?? `idle` return value === `idle` && ! collection ( ) ? `disabled` : value } )` |
+| M51 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:binary-swap:const value = snapshot ( ) ?. status ?? `idle`` |
+| M52 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:optional-chain:const value = snapshot ( ) ?. status ?? `idle`` |
+| M54 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:binary-swap:return value === `idle` && ! collection ( ) ? `disabled` : value` |
+| M55 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:binary-swap:return value === `idle` && ! collection ( ) ? `disabled` : value~2` |
+| M56 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:drop-not:return value === `idle` && ! collection ( ) ? `disabled` : value` |
+| M57 | injectLiveQuery | survived | `src/index.ts#injectLiveQuery:value-undefined:return value === `idle` && ! collection ( ) ? `disabled` : value` |
+| M58 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const health = computed ( ( ) => snapshot ( ) ?. health )` |
+| M59 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:optional-chain:const health = computed ( ( ) => snapshot ( ) ?. health )` |
+| M60 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const flags = computed ( ( ) => getLiveQueryStatusFlags ( status ( ) as CollectionStatus , health ( ) ) , )` |
+| M62 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const flags = computed ( ( ) => getLiveQueryStatusFlags ( status ( ) as CollectionStatus , health ( ) ) , )~3` |
+| M63 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const flags = computed ( ( ) => getLiveQueryStatusFlags ( status ( ) as CollectionStatus , health ( ) ) , )~4` |
+| M64 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const data = computed ( ( ) => { const currentCollection = collection ( ) const currentSnapshot = snapshot ( ) if ( currentSnapshot && currentSnapshot . collection === getPublicCollection ( currentCollection ) ) return currentSnapshot . data const rows = Array . from ( currentSnapshot ?. state ?. values ( ) ?? [ ] ) return currentCollection && isSingleResultCollection ( currentCollection ) ? rows [ 0 ] : rows } )` |
+| M66 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const currentSnapshot = snapshot ( )` |
+| M67 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:if-true:if ( currentSnapshot && currentSnapshot . collection === getPublicCollection ( currentCollection ) ) return currentSnapshot . data` |
+| M68 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:if-false:if ( currentSnapshot && currentSnapshot . collection === getPublicCollection ( currentCollection ) ) return currentSnapshot . data` |
+| M70 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:binary-swap:if ( currentSnapshot && currentSnapshot . collection === getPublicCollection ( currentCollection ) ) return currentSnapshot . data~2` |
+| M71 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:if ( currentSnapshot && currentSnapshot . collection === getPublicCollection ( currentCollection ) ) return currentSnapshot . data` |
+| M72 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:return-undefined:return currentSnapshot . data` |
+| M74 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:binary-swap:const rows = Array . from ( currentSnapshot ?. state ?. values ( ) ?? [ ] )` |
+| M75 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const rows = Array . from ( currentSnapshot ?. state ?. values ( ) ?? [ ] )~2` |
+| M76 | injectLiveQuery | survived | `src/index.ts#injectLiveQuery:optional-chain:const rows = Array . from ( currentSnapshot ?. state ?. values ( ) ?? [ ] )` |
+| M78 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:return-undefined:return currentCollection && isSingleResultCollection ( currentCollection ) ? rows [ 0 ] : rows` |
+| M79 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:binary-swap:return currentCollection && isSingleResultCollection ( currentCollection ) ? rows [ 0 ] : rows` |
+| M80 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:return currentCollection && isSingleResultCollection ( currentCollection ) ? rows [ 0 ] : rows` |
+| M82 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const currentCollection = collection ( )~2` |
+| M83 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:if-true:if ( ! currentCollection ) { snapshot . set ( null ) return }` |
+| M84 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:if-false:if ( ! currentCollection ) { snapshot . set ( null ) return }` |
+| M86 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:delete-call:snapshot . set ( null )` |
+| M87 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:const observer = createLiveQueryObserver ( currentCollection , { mode : `wholesale` , } )` |
+| M88 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:const observer = createLiveQueryObserver ( currentCollection , { mode : `wholesale` , } )` |
+| M90 | syncSnapshot | setup-error | `src/index.ts#syncSnapshot:value-undefined:const syncSnapshot = ( ) => snapshot . set ( observer . getSnapshot ( ) )~2` |
+| M91 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:delete-call:observer . subscribe ( syncSnapshot )` |
+| M92 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:delete-call:syncSnapshot ( )` |
+| M94 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:onCleanup ( ( ) => observer . dispose ( ) )` |
+| M95 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:return-undefined:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }` |
+| M96 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }` |
+| M98 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~3` |
+| M99 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }` |
+| M100 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~2` |
+| M102 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~4` |
+| M103 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~5` |
+| M104 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~4` |
+| M106 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~5` |
+| M107 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:binary-swap:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }` |
+| M108 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:binary-swap:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~2` |
+| M109 | injectLiveQuery | survived | `src/index.ts#injectLiveQuery:value-undefined:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~6` |
+| M110 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~7` |
+| M111 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~7` |
+| M112 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~8` |
+| M114 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~9` |
+| M115 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~9` |
+| M116 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~10` |
+| M117 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~10` |
+| M118 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~11` |
+| M119 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:value-undefined:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~11` |
+| M120 | injectLiveQuery | setup-error | `src/index.ts#injectLiveQuery:field-drop:return { state , data , collection : computed ( ( ) => getPublicCollection ( collection ( ) ) , ) as Signal < any > , status , isLoading : computed ( ( ) => flags ( ) . isLoading ) , isReady : computed ( ( ) => flags ( ) . isReady \|\| status ( ) === `disabled` ) , isIdle : computed ( ( ) => flags ( ) . isIdle ) , isLoadingError : computed ( ( ) => flags ( ) . isLoadingError ) , isCrashed : computed ( ( ) => flags ( ) . isCrashed ) , isCleanedUp : computed ( ( ) => flags ( ) . isCleanedUp ) , isSyncError : computed ( ( ) => flags ( ) . isSyncError ) , health , }~12` |

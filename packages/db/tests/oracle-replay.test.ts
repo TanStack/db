@@ -1,5 +1,11 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
@@ -81,7 +87,7 @@ describe(`guarded oracle replay`, () => {
 
   it(`rejects a window replay through a different framework driver`, () => {
     const result = runReplay(
-      [`tests/conformance.test.tsx`],
+      [`tests/conformance-oracle.test.tsx`],
       undefined,
       `framework.solid.window-history`,
       false,
@@ -600,17 +606,17 @@ describe(`named oracle replay manifest`, () => {
   // path, and compare its independently named owner with the manifest.
   it.each(
     [
-      [`react`, `react-db/tests/conformance.test.tsx`],
-      [`react-dependency-list`, `react-db/tests/conformance.test.tsx`],
-      [`react-DbClient`, `react-db/tests/conformance.test.tsx`],
-      [`react-Suspense`, `react-db/tests/conformance.test.tsx`],
-      [`react-Suspense-DbClient`, `react-db/tests/conformance.test.tsx`],
-      [`preact`, `preact-db/tests/conformance.test.ts`],
-      [`vue`, `vue-db/tests/conformance.test.ts`],
-      [`solid`, `solid-db/tests/conformance.test.tsx`],
-      [`angular`, `angular-db/tests/conformance.test.ts`],
-      [`svelte`, `svelte-db/tests/conformance.svelte.test.ts`],
-      [`svelte-DbClient`, `svelte-db/tests/conformance.svelte.test.ts`],
+      [`react`, `react-db/tests/conformance-oracle.test.tsx`],
+      [`react-dependency-list`, `react-db/tests/conformance-oracle.test.tsx`],
+      [`react-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+      [`react-Suspense`, `react-db/tests/conformance-oracle.test.tsx`],
+      [`react-Suspense-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+      [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
+      [`vue`, `vue-db/tests/conformance-oracle.test.ts`],
+      [`solid`, `solid-db/tests/conformance-oracle.test.tsx`],
+      [`angular`, `angular-db/tests/conformance-oracle.test.ts`],
+      [`svelte`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
+      [`svelte-DbClient`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
     ].flatMap(([driver, owner]) =>
       [
         `window-history`,
@@ -637,7 +643,13 @@ describe(`named oracle replay manifest`, () => {
           `angular`,
           `svelte`,
         ].includes(driver!)
-          ? [`result-shape`]
+          ? [
+              `result-shape`,
+              `binding-retention.retention-policy`,
+              `binding-retention.release`,
+              `binding-retention.retirement`,
+              `binding-retention.no-publication-after-unmount`,
+            ]
           : []),
         ...([
           `react`,
@@ -657,7 +669,7 @@ describe(`named oracle replay manifest`, () => {
     expect(entry, property).toMatchObject({
       file: `packages/${owner}`,
       status: `assertion`,
-      source: `packages/db/tests/conformance/${property.endsWith(`.result-shape`) ? `result-shape-oracle` : `window-history-oracle`}.ts`,
+      source: `packages/db/tests/conformance/${property.endsWith(`.result-shape`) ? `result-shape-oracle` : property.includes(`.binding-retention.`) ? `binding-retention-oracle` : `window-history-oracle`}.ts`,
       testNamePattern: expect.any(String),
     })
   })
@@ -724,10 +736,25 @@ describe(`named oracle replay manifest`, () => {
         )
       } else if (entry.property.startsWith(`framework.`)) {
         const [, driver, family] = entry.property.split(`.`)
-        const driverSource = readFileSync(
-          join(repositoryDirectory, entry.file),
-          `utf8`,
+        // An owner file registers the oracles; the driver it names lives in
+        // its sibling conformance driver module.
+        const ownerDirectory = join(repositoryDirectory, dirname(entry.file))
+        const driverModules = readdirSync(ownerDirectory).filter(
+          (name) =>
+            name.startsWith(`conformance-driver.`) && /\.tsx?$/.test(name),
         )
+        if (entry.file.includes(`/conformance-oracle.`))
+          expect(driverModules, entry.file).not.toEqual([])
+        const driverSource = [entry.file, ...driverModules]
+          .map((file, index) =>
+            readFileSync(
+              index === 0
+                ? join(repositoryDirectory, file)
+                : join(ownerDirectory, file),
+              `utf8`,
+            ),
+          )
+          .join(`\n`)
         const driverName =
           driver === `react-dependency-list`
             ? `react (dependency list)`
@@ -756,6 +783,8 @@ describe(`named oracle replay manifest`, () => {
         }
         if (family === `result-shape`)
           expect(source).toContain(`framework.\${id}.result-shape`)
+        else if (family === `binding-retention`)
+          expect(source).toContain(`framework.\${id}.binding-retention.`)
         else
           expect(source).toContain(
             `windowHistoryProperty(driver, \`${family}\`)`,

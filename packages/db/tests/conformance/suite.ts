@@ -17,10 +17,11 @@
  * recomputable, so the adapter gives it a 1 ms retention window. Once unmount,
  * replacement, or disabling removes its last subscriber, that projection must
  * retire. A supplied collection, or a config with an explicit `gcTime`, remains
- * caller-owned and the adapter must preserve its retention policy. The
- * lifecycle scenarios enact those histories and compare the collection's
- * public `config.gcTime`, `subscriberCount`, and `status` at the ownership
- * boundary and after the last subscription is released.
+ * caller-owned and the adapter must preserve its retention policy. That law is
+ * the binding retention oracle (binding-retention-oracle.ts). This suite
+ * registers no oracle: each framework's conformance oracle file registers the
+ * binding retention, result-shape and window-history oracles with its own
+ * driver and `owns`.
  *
  * The scenario set came from the union of the five adapters' existing suites
  * plus framework-neutral gap closers. It covers value, order, cardinality,
@@ -55,8 +56,6 @@
  */
 import { describe, expect, it } from 'vitest'
 import { include, pooledLiveQueries } from '@tanstack/db'
-import { registerWindowHistoryOracle } from './window-history-oracle'
-import { registerResultShapeOracle } from './result-shape-oracle'
 import { ScenarioLifetime } from './scenario-lifetime'
 import { ScenarioSources } from './scenario-sources'
 import { scenarioRegistry } from './registration'
@@ -140,10 +139,6 @@ function expectNoRowsAfterRejection(h: LiveQueryHandle): void {
   }
 }
 
-async function wait(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms))
-}
-
 const SEED: Array<Row> = [
   { id: `1`, name: `John Doe`, age: 30, team: `a` },
   { id: `2`, name: `Jane Doe`, age: 25, team: `b` },
@@ -164,8 +159,6 @@ const ISSUES: Array<Issue> = [
 ]
 
 export function runSuite(rawDriver: LiveQueryDriver) {
-  registerWindowHistoryOracle(rawDriver)
-  registerResultShapeOracle(rawDriver)
   const { ops } = rawDriver
   const registry = scenarioRegistry(rawDriver.limits)
 
@@ -678,157 +671,6 @@ export function runSuite(rawDriver: LiveQueryDriver) {
 
         expectDisabledResult(h.current(), driver.disabledRepresentation)
         h.unmount()
-      },
-    )
-
-    // ---- spine: lifecycle invariant --------------------------------------
-    //
-    // The reference rule has two ownership classes: adapter-created
-    // projections use the short default above; caller-owned collections keep
-    // the caller's policy. These traces distinguish teardown after unmount,
-    // replacement, and disabling from retention explicitly requested by the
-    // caller. Retirement is observed only after subscriberCount reaches zero,
-    // which is the public checkpoint at which the retention law applies.
-
-    scenario(
-      `no-updates-after-unmount`,
-      `no result mutation after unmount`,
-      async () => {
-        const source = driver.makeSource(SEED)
-        const h = driver.mount((q) =>
-          q
-            .from({ items: source.collection })
-            .select(({ items }: any) => ({ id: items.id })),
-        )
-        await h.flush()
-        const before = h.current().data.length
-
-        h.unmount()
-        source.insert({ id: `99`, name: `Zed`, age: 1, team: `b` })
-        await h.flush()
-
-        expect(h.current().data.length).toBe(before)
-      },
-    )
-
-    scenario(
-      `owned-query-retirement`,
-      `adapter-created query and config collections retire after unmount`,
-      async () => {
-        const source = driver.makeSource(SEED)
-        const build = (q: any) => q.from({ items: source.collection })
-
-        for (const h of [driver.mount(build), driver.mountConfig(build)]) {
-          await h.flush()
-          const collection = h.collection()
-          expectAdapterOwnedCollection(collection)
-
-          h.unmount()
-          expect(collection.subscriberCount).toBe(0)
-          await expectRetired(collection)
-        }
-      },
-    )
-
-    scenario(
-      `replaced-query-retirement`,
-      `a superseded adapter-created collection retires`,
-      async () => {
-        const source = driver.makeSource(SEED)
-        const h = driver.mountControllable<number>(
-          (q, minAge) =>
-            q
-              .from({ items: source.collection })
-              .where(({ items }: any) => ops.gt(items.age, minAge)),
-          30,
-        )
-        await h.flush()
-        const replaced = h.collection()
-        expectAdapterOwnedCollection(replaced)
-
-        await h.setParam(20)
-        const replacement = h.collection()
-        expectAdapterOwnedCollection(replacement)
-        expect(replacement).not.toBe(replaced)
-        expect(replaced.subscriberCount).toBe(0)
-        await expectRetired(replaced)
-
-        h.unmount()
-        expect(replacement.subscriberCount).toBe(0)
-        await expectRetired(replacement)
-      },
-    )
-
-    scenario(
-      `caller-owned-query-retention`,
-      `explicit retention and supplied collections remain caller-owned`,
-      async () => {
-        const source = driver.makeSource(SEED)
-        const build = (q: any) => q.from({ items: source.collection })
-        const explicit = driver.mountConfig(build, { gcTime: 0 })
-        await explicit.flush()
-        const configured = explicit.collection()
-        expect(configured).not.toBeNull()
-        expect(configured!.config.gcTime).toBe(0)
-
-        explicit.unmount()
-        await explicit.flush()
-        expect(configured!.subscriberCount).toBe(0)
-        expect(configured!.status).not.toBe(`cleaned-up`)
-
-        const supplied = driver.makePrecreated(build, {
-          startSync: true,
-          gcTime: 0,
-        }).collection
-        const mounted = driver.mountCollection(supplied)
-        await mounted.flush()
-        expect(mounted.collection()).toBe(supplied)
-
-        mounted.unmount()
-        await mounted.flush()
-        expect(supplied.subscriberCount).toBe(0)
-        expect(supplied.status).not.toBe(`cleaned-up`)
-      },
-    )
-
-    scenario(
-      `undefined-retention-is-omitted`,
-      `an explicit undefined retention uses the adapter-owned default`,
-      async () => {
-        const source = driver.makeSource(SEED)
-        const h = driver.mountConfig(
-          (q) => q.from({ items: source.collection }),
-          { gcTime: undefined },
-        )
-        await h.flush()
-        const collection = h.collection()
-        expectAdapterOwnedCollection(collection)
-
-        h.unmount()
-        expect(collection.subscriberCount).toBe(0)
-        await expectRetired(collection)
-      },
-    )
-
-    scenario(
-      `positive-caller-owned-retention`,
-      `a positive caller retention survives before expiry and retires afterward`,
-      async () => {
-        const source = driver.makeSource(SEED)
-        const h = driver.mountConfig(
-          (q) => q.from({ items: source.collection }),
-          { gcTime: 100 },
-        )
-        await h.flush()
-        const collection = h.collection()
-        expect(collection).not.toBeNull()
-        expect(collection!.config.gcTime).toBe(100)
-
-        h.unmount()
-        expect(collection!.subscriberCount).toBe(0)
-        await wait(20)
-        expect(collection!.status).not.toBe(`cleaned-up`)
-        await expectRetired(collection!)
       },
     )
 
@@ -2221,7 +2063,17 @@ export function runSuite(rawDriver: LiveQueryDriver) {
     )
 
     it(`registers every distinct scenario without whole-test waivers`, () => {
-      expect(registry.size).toBe(66)
+      // Scenarios that moved into conformance oracles, by their oracle module.
+      // The suite registered 66 scenarios before the first family moved.
+      const movedToOracles = {
+        'no-updates-after-unmount': `binding-retention-oracle.ts`,
+        'owned-query-retirement': `binding-retention-oracle.ts`,
+        'replaced-query-retirement': `binding-retention-oracle.ts`,
+        'caller-owned-query-retention': `binding-retention-oracle.ts`,
+        'undefined-retention-is-omitted': `binding-retention-oracle.ts`,
+        'positive-caller-owned-retention': `binding-retention-oracle.ts`,
+      }
+      expect(registry.size + Object.keys(movedToOracles).length).toBe(66)
     })
   })
 }
