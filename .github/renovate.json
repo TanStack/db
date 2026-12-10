@@ -63,9 +63,9 @@
       "allowedVersions": "<0.6.0"
     },
     {
-      "description": "@tanstack/eslint-config 0.5.0 applies a different assertion policy to existing code (#2374).",
+      "description": "@tanstack/eslint-config stays on 0.3.4 (#2374). 0.4.0 requires @eslint/js 10, and this repository uses ESLint 9. 0.5.0 applies a different assertion policy to existing code.",
       "matchPackageNames": ["@tanstack/eslint-config"],
-      "allowedVersions": "<0.5.0"
+      "allowedVersions": "<0.4.0"
     },
     {
       "description": "Chokidar 4.0.2 and 4.0.3 fail the pnpm trust policy, so the pnpm-workspace.yaml override stays on 4.0.1 (#1530).",
