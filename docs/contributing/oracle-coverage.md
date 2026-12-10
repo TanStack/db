@@ -8372,8 +8372,8 @@ laws are:
   still live 1 ms before the delay ends and has retired 500 ms after it ends
   (the removed scenario's poll bound); one whose `gcTime` disables collection
   (`CollectionConfig.gcTime`: non-positive or non-finite) or exceeds 300 ms
-  has not retired 300 ms after its release. Each deadline runs from that
-  Collection's own release;
+  has not retired 300 ms after its release. Each deadline is judged from the
+  step that released that Collection;
 - no publication after unmount: inserts, updates and deletes after unmount
   leave the last rows and their values, the keyed state entries, and the
   status unchanged.
@@ -8428,7 +8428,10 @@ law carries the subscription evidence. Before its first flush a binding may or
 may not expose its Collection; both are allowed. Such a binding owes survival
 only for a Collection that had a subscriber before its release, because
 `CollectionConfig.gcTime` counts a Collection whose sync started without one
-from its sync start. A release is known only to
+from its sync start, with a 50 ms minimum; a preload of the ready Collection
+restarts that period, and a pending preload holds it. Such a Collection still
+owes that startup retention, `max(gcTime, 50 ms)`, which the oracle counts
+from the start of the mount, before any sync start. A release is known only to
 within its step: the retirement deadline runs from the step's end and the
 300 ms horizon from its start, so a slow step loosens either check by at most
 that step's duration. React's dependency-list registration keeps its

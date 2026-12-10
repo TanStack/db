@@ -114,8 +114,9 @@ Open, with owners:
 
 Nine findings, all confirmed and fixed in the follow-up commit:
 
-- The retirement deadline now runs from each Collection's own release. The
-  driver brackets each release between the start and end of its step. A
+- Each retirement deadline is now judged from the step that released that
+  Collection, not from the final unmount. The driver brackets each release
+  between the start and end of its step. A
   Collection owed retirement must retire within its delay plus 500 ms of the
   end of its bracket, which is the removed `expectRetired` poll bound. Before
   the fix, a 3 s wait that started after the horizon let a 1,000 ms
@@ -161,8 +162,9 @@ and `b1.0` had retired at its survival sample. The bindings unmount before the
 first flush, so Svelte's binding had not subscribed yet.
 `CollectionConfig.gcTime` (packages/db/src/types.ts) states that a Collection
 whose sync started without a subscriber is collected after the delay, with a
-50 ms startup minimum, counted from its sync start. The delay runs from the
-last subscriber's leaving only after a subscriber attaches. So the model
+50 ms startup minimum, counted from its sync start; a preload of the ready
+Collection restarts that period, and a pending preload holds it. The delay
+runs from the last subscriber's leaving only after a subscriber attaches. So the model
 owed survival that the contract does not promise. Production was correct.
 
 - RED: a 5 ms synchronous wait before the survival timers are armed in
@@ -178,6 +180,34 @@ owed survival that the contract does not promise. Production was correct.
 - GREEN: Svelte's retirement law passes with and without the 5 ms wait.
 - Mutant: a core GC timer that fires at 0.6 of the delay still fails 14 of
   Svelte's retirement tests.
+
+### CodeRabbit reviews of `92c1541e8` and `1ad67d78e`
+
+Four findings, all confirmed:
+
+- The record said the retirement deadline runs from the release. The check
+  runs it from the end of the releasing step, as the limits say. The wording
+  now matches.
+- The pinned framework checks a builder's `enters` only for its seeded
+  construction. Each builder's output, generated or shrunk, now carries its
+  named states in a `WeakMap`, and every law's check requires them from the
+  trace's reach after the law's own verdict. A calibration per law drops the
+  observed releases of the early-unmount history and must fail. Missing-state
+  control: when the trace never credits the multi-binding release state,
+  Svelte's release law fails 17 tests with "constructed history did not enter
+  several bindings released in one turn", from generated runs too.
+- The coverage map now names the preload and pending-preload exceptions to
+  "counted from its sync start".
+- The narrowed survival check had dropped the startup retention that
+  `CollectionConfig.gcTime` still promises a Collection that never had a
+  subscriber: `max(gcTime, 50 ms)` from its sync start. The survival sample now
+  records, for such a Collection, whether it was still live 1 ms before
+  `max(delay, 50 ms)` after the start of the mount. No sync start precedes the
+  mount, so the bound is conservative. A calibration claims a startup
+  retirement. RED: a built-core mutant that collects a Collection 3 ms into
+  its startup grace passes Svelte's retirement law at `1ad67d78e` (35 of 35).
+  GREEN: production passes, and the mutant fails 6 tests with "never had a
+  subscriber and retired before its startup retention ended".
 
 ## ORC requirement disposition
 
@@ -197,7 +227,7 @@ owed survival that the contract does not promise. Production was correct.
 | ORC-012 review evidence | This record, tied to the branch head. |
 | ORC-013 distinguishing witness for a boundary law | Met for the 300 ms horizon and the retirement deadline. The 250 ms and 320 ms mutants are on opposite sides of the horizon, and the 700 ms late mutant breaks the deadline. Caller delays from 1 to 150 ms and the disabling values cover the `gcTime` boundary. |
 | ORC-014 controlled-premise handoff | Not applicable. No controlled provider supplies a premise. The source is a real local Collection, and the claim is limited to it. |
-| ORC-015 declared reach | Met. There are eighteen declared states and five constructed builders, and each builder returns a fresh object. The missing-state control above shows that a construction that omits a named state fails. A trace, not the model, credits the multi-binding release state. |
+| ORC-015 declared reach | Met. There are eighteen declared states and five constructed builders, and each builder returns a fresh object. Each builder's generated outputs are checked against its named states through the trace, and the missing-state controls above show that a construction that omits a named state fails, seeded or generated. A trace, not the model, credits the multi-binding release state. |
 | ORC-016 law-only oracle files | Met. The oracle files register only `oracleProperty`, and the fixed histories carry no expected answers. The `oracle/` lint rules pass. |
 
 ## Angular input boundary and the gap check

@@ -41,7 +41,7 @@
  *   still live 1 ms before the delay ends and has retired 500 ms after it
  *   ends (the removed scenario's poll bound); one whose `gcTime` disables
  *   collection, or exceeds 300 ms, has not retired 300 ms after its release.
- *   Each deadline runs from that Collection's own release.
+ *   Each deadline is judged from the step that released that Collection.
  * - No publication after unmount: source inserts, updates and deletes after
  *   unmount do not change the binding's last rows (their values too), keyed
  *   state entries, or status.
@@ -85,7 +85,10 @@
  * counts toward the multi-binding release state only when the release
  * checkpoint saw two Collections. Such a binding owes survival only for a
  * Collection that had a subscriber before its release: `CollectionConfig.gcTime`
- * counts a Collection whose sync started without one from its sync start. A release time is known only between the
+ * counts a Collection whose sync started without one from its sync start, with a 50 ms minimum; a
+ * preload of the ready Collection restarts that period, and a pending preload
+ * holds it. Such a Collection still owes that startup retention, counted from
+ * the start of the mount, which no sync start precedes. A release time is known only between the
  * start and end of the step that releases it: the retirement deadline runs
  * from the end, the 300 ms horizon from the start, so a slow step can only
  * loosen the check by that step's duration. Query identity, windows,
@@ -469,7 +472,16 @@ type ReleasedSeen = { label: string; gcTime: unknown; subscribers: number }
  * A caller-owned positive delay sampled 1 ms before it ends, and whether the
  * Collection had a subscriber when the sample was armed, before its release.
  */
-type SurvivalSeen = { label: string; retired: boolean; subscribed: boolean }
+type SurvivalSeen = {
+  label: string
+  retired: boolean
+  subscribed: boolean
+  /**
+   * Only without a subscriber: whether it was still live 1 ms before its
+   * startup retention could end, counted from the start of the mount.
+   */
+  startupKept?: boolean
+}
 
 type RetirementSeen =
   | { label: string; retiredInTime: boolean; retiredInHorizon?: never }
@@ -487,6 +499,9 @@ type ResultSeen = {
 const RETIREMENT_BOUND_MS = 3_000
 // The removed scenarios polled a released Collection's status for 500 ms.
 const RETIREMENT_SLACK_MS = 500
+// CollectionConfig.gcTime: sync started without subscribers gets at least
+// 50 ms before collection.
+const STARTUP_GRACE_MS = 50
 const sorted = (values: Iterable<unknown>): Array<string> =>
   [...values].map(String).sort()
 // A row's values in key order. `$collectionId` names a fresh Collection on
@@ -637,6 +652,9 @@ function retentionDriver(driver: LiveQueryDriver) {
         })
 
         const supplied: Array<LiveQueryCollection | undefined> = []
+        // No binding's sync can start before this, so it bounds the startup
+        // retention of a Collection that never had a subscriber.
+        const mountStart = performance.now()
         for (const [binding, input] of history.bindings.entries()) {
           generations[binding] = 0
           let handle: LiveQueryHandle
@@ -788,7 +806,20 @@ function retentionDriver(driver: LiveQueryDriver) {
             await new Promise((resolve) => setTimeout(resolve, 5))
           observe(
             `survival`,
-            [...survival].sort((a, b) => (a.label < b.label ? -1 : 1)),
+            [...survival]
+              .map((entry) => {
+                if (entry.subscribed) return entry
+                const at = retiredAt.get(entry.label)
+                const startupEnd =
+                  mountStart +
+                  Math.max(delayOfLabel(entry.label), STARTUP_GRACE_MS) -
+                  1
+                return {
+                  ...entry,
+                  startupKept: at === undefined || at >= startupEnd,
+                }
+              })
+              .sort((a, b) => (a.label < b.label ? -1 : 1)),
           )
           observe(
             `retirement`,
@@ -1021,6 +1052,12 @@ function checkRelease(
     : pass
 }
 
+type RetentionCheck = (
+  plan: RetentionPlan,
+  trace: ReadonlyArray<Observation>,
+  expected: RetentionExpected,
+) => Verdict
+
 function checkRetirement(
   _plan: RetentionPlan,
   trace: ReadonlyArray<Observation>,
@@ -1058,6 +1095,19 @@ function checkRetirement(
     `a caller-owned Collection retired before its gcTime ended`,
   )
   if (wrongSurvival) return wrongSurvival
+  // A Collection that never had a subscriber is still owed its startup
+  // retention: max(gcTime, 50 ms) from its sync start, which follows the mount.
+  if (!expected.settled)
+    for (const { label } of expected.survive) {
+      const entry = survival.find((candidate) => candidate.label === label)
+      if (seen.has(label) && entry && !entry.subscribed && !entry.startupKept)
+        return violation(
+          `survival`,
+          `Collection ${label} never had a subscriber and retired before its startup retention ended`,
+          law,
+          { actual: entry, expected: { label, startupKept: true } },
+        )
+    }
   const retirement = observed(trace, `retirement`) as
     Array<RetirementSeen> | undefined
   if (!retirement) return missing(`retirement`, law)
@@ -1196,13 +1246,57 @@ const reviewHistories: Array<{ name: string; history: RetentionHistory }> = [
   },
 ]
 
+// The pinned framework checks `enters` only for its seeded constructions. Each
+// builder's output, generated or shrunk too, carries its named states here, so
+// every check can require them from the same driver's observations. Each
+// builder returns a fresh object, so the identities stay distinct.
+const constructionRequirements = new WeakMap<
+  RetentionHistory,
+  ReadonlyArray<RetentionState>
+>()
+function requireConstructionReach<
+  T extends {
+    enters: ReadonlyArray<RetentionState>
+    build: (generated: RetentionHistory) => RetentionHistory
+  },
+>(constructions: ReadonlyArray<T>): Array<T> {
+  return constructions.map((construction) => ({
+    ...construction,
+    build: (generated: RetentionHistory) => {
+      const built = { ...construction.build(generated) }
+      constructionRequirements.set(built, [...construction.enters])
+      return built
+    },
+  }))
+}
+
+// A law's verdict first; then a constructed history must have entered every
+// state its builder names, by the trace's reach.
+const withConstructedReach =
+  (check: RetentionCheck): RetentionCheck =>
+  (plan, trace, expected) => {
+    const verdict = check(plan, trace, expected)
+    if (verdict.kind === `violation`) return verdict
+    const reached = new Set(reachedIn(plan, trace, expected))
+    const absent = (constructionRequirements.get(plan.history) ?? []).filter(
+      (state) => !reached.has(state),
+    )
+    return absent.length === 0
+      ? verdict
+      : violation(
+          `constructed states`,
+          `constructed history did not enter ${absent.join(`, `)}`,
+          plan.law,
+        )
+  }
+
 const retentionHistories = {
   arbitrary: retentionHistory,
   states,
   runs: 10,
   fixedSeeds: [2172],
   fixed: reviewHistories,
-  constructed: [
+  constructed: requireConstructionReach([
     {
       name: `caller policies and every controllable transition`,
       enters: [
@@ -1308,7 +1402,7 @@ const retentionHistories = {
         ],
       }),
     },
-  ],
+  ]),
 }
 
 // Corrupt one observation of a constructed history so each check branch must
@@ -1328,6 +1422,18 @@ const TRANSITIONS = `caller policies and every controllable transition`
 const ADAPTER_FORMS = `adapter-owned forms beside positive and non-finite caller policies`
 const PLAN_CHANGES = `negative and infinite policies beside caller-owned plan changes`
 const EARLY = `an unmount before the first flush over projected rows`
+
+// A generated early-unmount construction whose release checkpoint saw fewer
+// than two Collections has not entered the multi-binding release state its
+// builder names, and every law must say so.
+const missingReachCalibration = (law: RetentionLaw) => ({
+  name: `a constructed history misses a state its builder names`,
+  law,
+  history: at(EARLY),
+  corrupt: corruptAt(`released`, (released: Array<ReleasedSeen | null>) =>
+    released.map(() => null),
+  ),
+})
 
 // A production throw recorded by the driver must fail every law.
 const thrownCalibration = (
@@ -1455,6 +1561,18 @@ const calibrationsFor: Record<
       history: at(PLAN_CHANGES),
       corrupt: corruptAt(`survival`, (seen: Array<SurvivalSeen>) =>
         seen.map((entry) => ({ ...entry, retired: true })),
+      ),
+    },
+    {
+      name: `core collects a Collection that never had a subscriber during its startup retention`,
+      law: `retirement`,
+      history: at(EARLY),
+      corrupt: corruptAt(`survival`, (seen: Array<SurvivalSeen>) =>
+        seen.map((entry) => ({
+          ...entry,
+          subscribed: false,
+          startupKept: false,
+        })),
       ),
     },
     {
@@ -1612,7 +1730,7 @@ const laws: Record<
     check: checkRelease,
   },
   retirement: {
-    statement: `A released live-query Collection whose gcTime is positive and below 300 ms is still live 1 ms before its delay ends (for caller delays of at least 2 ms) and has retired 500 ms after its delay ends; one whose gcTime disables collection (non-positive or non-finite) or exceeds 300 ms has not retired 300 ms after its release. Each deadline runs from that Collection's own release.`,
+    statement: `A released live-query Collection whose gcTime is positive and below 300 ms is still live 1 ms before its delay ends (for caller delays of at least 2 ms) and has retired 500 ms after its delay ends; one whose gcTime disables collection (non-positive or non-finite) or exceeds 300 ms has not retired 300 ms after its release. Each deadline is judged from the step that released that Collection.`,
     authority: `; decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: retirement order between Collections is not promised, and a disabling policy is judged at a 300 ms horizon`,
     check: checkRetirement,
   },
@@ -1642,8 +1760,8 @@ export function registerBindingRetentionOracle(
       model: retentionModel,
       reached: reachedIn,
       driver: retentionDriver(driver),
-      check: laws[law].check,
-      calibrations: calibrationsFor[law],
+      check: withConstructedReach(laws[law].check),
+      calibrations: [...calibrationsFor[law], missingReachCalibration(law)],
       timeout: oracleRuns(60_000),
     })
 }
