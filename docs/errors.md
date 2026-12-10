@@ -1656,16 +1656,6 @@ Development builds show this message, with `${...}` replaced by values:
 Bucket facade row has no public key
 ```
 
-<a id="error-147"></a>
-
-## Error 147: `query/live/collection-config-builder.ts`
-
-Development builds show this message, with `${...}` replaced by values:
-
-```text
-Source recovery failed
-```
-
 <a id="error-148"></a>
 
 ## Error 148: `query/live/collection-config-builder.ts`

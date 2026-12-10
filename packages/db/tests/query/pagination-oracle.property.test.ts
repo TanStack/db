@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import { BTreeIndex, SetWindowReentrancyError } from '../../src/index.js'
@@ -20,6 +21,8 @@ import {
   rejectAt,
 } from './ordered-comparison-oracle.js'
 import { cleanupAll } from './pagination-support.js'
+import { requestFingerprint } from './ordered-work-support.js'
+import { selectReversePrefixAnswer } from './pagination-reverse-prefix-fixtures.js'
 import {
   compareCustomCollationStrings,
   createConformingOrderedSource,
@@ -42,8 +45,28 @@ import {
   visibleRows,
 } from './pagination-model-oracle.js'
 import { registerLimitAdmissionOracle } from './limit-admission-oracle.js'
+import { registerSourcePrefixHistories } from './pagination-source-prefix-oracle.js'
+import { registerReversePrefixHistories } from './pagination-reverse-prefix-oracle.js'
+import { registerSnapshotFailureHistories } from './pagination-snapshot-failure-oracle.js'
+import { registerEagerBoundaryPreservationHistories } from './pagination-eager-boundary-preservation-oracle.js'
+import { registerEagerBoundaryOverlayHistories } from './pagination-eager-boundary-overlay-oracle.js'
+import { registerEagerWindowReturnHistories } from './pagination-eager-window-return-oracle.js'
+import {
+  createImplicitKeyCoreSource,
+  registerImplicitKeyHistories,
+} from './pagination-implicit-key-oracle.js'
+import {
+  createSecondaryMutationCoreSource,
+  registerSecondaryMutationHistories,
+} from './pagination-secondary-mutation-oracle.js'
+import {
+  createMixedLeadingCoreSource,
+  registerMixedLeadingHistories,
+  registerRejectedLeadingTieHistories,
+} from './pagination-mixed-leading-oracle.js'
 import type { PageRow } from './pagination-support.js'
 import type {
+  ConformingOrderedSourceBehavior,
   CustomCollationRow,
   MultiOrderRow,
   PendingCursorLoad,
@@ -57,7 +80,7 @@ import type {
   PendingMutationResult,
   PendingMutationScenario,
 } from './pagination-model-oracle.js'
-import type { Observation } from '../oracle-property.js'
+import type { Observation, Verdict } from '../oracle-property.js'
 import type {
   ChangeMessage,
   LoadSubsetOptions,
@@ -933,6 +956,10 @@ async function runPaginationStateScenario(
 async function runOnDemandPaginationScenario(
   scenario: PaginationScenario,
   assertLoads?: (loads: ReadonlyArray<LoadSubsetOptions>) => void,
+  exhaustedForward?: {
+    indexed: boolean
+    reached: () => void
+  },
 ): Promise<void> {
   const authoritativeRows = scenario.ranks.map((rank, index) => ({
     id: index + 1,
@@ -952,6 +979,14 @@ async function runOnDemandPaginationScenario(
   )
   const deliveredIds = new Set<number>()
   const loads: Array<LoadSubsetOptions> = []
+  const repeatedScope = createDeferred<void>()
+  let repeatedAfterExhaustedForward = false
+  let answeredEmptyForward = false
+  const sameScope = (left: LoadSubsetOptions, right: LoadSubsetOptions) =>
+    isDeepStrictEqual(
+      [left.orderBy, left.where, left.cursor, left.limit, left.offset],
+      [right.orderBy, right.where, right.cursor, right.limit, right.offset],
+    )
   const initialWindow = scenario.windows[0]!
   let begin!: () => void
   let write!: (message: { type: `insert`; value: PageRow }) => void
@@ -962,7 +997,7 @@ async function runOnDemandPaginationScenario(
     getKey: (row) => row.id,
     syncMode: `on-demand`,
     startSync: true,
-    autoIndex: `eager`,
+    autoIndex: exhaustedForward?.indexed === false ? `off` : `eager`,
     defaultIndexType: BTreeIndex,
     sync: {
       sync: (operations) => {
@@ -973,6 +1008,18 @@ async function runOnDemandPaginationScenario(
         markReady()
         return {
           loadSubset: (options: LoadSubsetOptions) => {
+            if (
+              exhaustedForward &&
+              answeredEmptyForward &&
+              loads.some((previous) => sameScope(previous, options))
+            ) {
+              repeatedAfterExhaustedForward = true
+              repeatedScope.resolve()
+              // The wrong request is already observed. Leave it pending
+              // instead of feeding an unbounded loop; cleanup aborts it.
+              // This is not a falsely fulfilled provider response.
+              return new Promise<void>(() => {})
+            }
             loads.push({ ...options })
             const requested = rowsForLoadSubset(orderedRows, options)
             const delivered = scenario.reverseInsertion
@@ -988,6 +1035,20 @@ async function runOnDemandPaginationScenario(
                   write({ type: `insert`, value: { ...row } })
                 }
                 commit()
+                if (
+                  exhaustedForward &&
+                  options.cursor &&
+                  requested.every(
+                    (row) =>
+                      evaluateReferenceExpression(
+                        options.cursor!.whereFrom,
+                        row,
+                      ) !== true,
+                  )
+                ) {
+                  answeredEmptyForward = true
+                  exhaustedForward.reached()
+                }
                 resolve()
               })
             })
@@ -1037,7 +1098,30 @@ async function runOnDemandPaginationScenario(
     compareAt(`pagination-oracle.property.test.ts:1260`, () =>
       expect(Array.from(live.values())).toHaveLength(0),
     )
-    await preload
+    if (exhaustedForward) {
+      // Compare a concrete repeated request before a timeout/iteration guard
+      // can mask the work violation. Ordinary histories keep their old await.
+      await Promise.race([preload, repeatedScope.promise])
+      compareAt(
+        `exhausted forward range: repeated request before fixed point`,
+        () =>
+          expect(
+            repeatedAfterExhaustedForward,
+            `unchanged immutable source repeated an already answered scope after an empty forward result`,
+          ).toBe(false),
+      )
+      if (
+        !exhaustedForward.indexed &&
+        loads.some(
+          (options) =>
+            options.orderBy !== undefined &&
+            options.limit !== undefined &&
+            options.cursor === undefined &&
+            options.offset === undefined,
+        )
+      )
+        exhaustedForward.reached()
+    } else await preload
     compareAt(`pagination-oracle.property.test.ts:1262`, () =>
       expect(live.status).toBe(`ready`),
     )
@@ -1105,7 +1189,10 @@ async function runOnDemandPaginationScenario(
     }
 
     for (const [index, window] of scenario.windows.slice(1).entries()) {
-      const before = Array.from(live.values(), ({ id, rank }) => ({ id, rank }))
+      const before = Array.from(live.values(), ({ id, rank }) => ({
+        id,
+        rank,
+      }))
       const publicationCount = publications.length
       const result = live.utils.setWindow(window)
       if (result instanceof Promise) {
@@ -2683,6 +2770,130 @@ function pendingMutationFaultDriver(
     })
 }
 
+// An immutable one-row source and an oversized window require a short
+// result. Reuse the on-demand pagination driver and its existing independent
+// filter/sort/slice and exact publication comparison. Optional current-tie rows
+// do not count as forward rows. Repeated-scope detection observes request data,
+// not loader flags; a duplicate is compared before the provider stops answering.
+describe(`exhausted forward pagination fixed point`, () => {
+  type ExhaustedHistory = {
+    rank: number
+    direction: `asc` | `desc`
+    offset: 0 | 1
+    limit: 2 | 3
+    indexed: boolean
+  }
+  const arbitrary = fc.record({
+    rank: fc.integer({ min: -5, max: 5 }),
+    direction: fc.constantFrom(`asc` as const, `desc` as const),
+    offset: fc.constantFrom(0 as const, 1 as const),
+    limit: fc.constantFrom(2 as const, 3 as const),
+    indexed: fc.boolean(),
+  })
+  const axes = ([`asc`, `desc`] as const).flatMap((direction) =>
+    ([0, 1] as const).flatMap((offset) =>
+      ([2, 3] as const).flatMap((limit) =>
+        [false, true].map((indexed) => ({ direction, offset, limit, indexed })),
+      ),
+    ),
+  )
+  const stateFor = (history: ExhaustedHistory) =>
+    `${history.direction} ${history.indexed ? `cursor` : `prefix`} offset ${history.offset} width ${history.limit}: exhausted immutable source`
+  const constructed = axes.map((axis) => ({
+    name: stateFor({ ...axis, rank: 1 }),
+    enters: [stateFor({ ...axis, rank: 1 })],
+    build: (drawn: ExhaustedHistory): ExhaustedHistory =>
+      JSON.parse(JSON.stringify({ ...drawn, ...axis })),
+  }))
+  oracleProperty({
+    id: `pagination.exhausted-forward-fixed-point`,
+    law: {
+      statement: `An exhausted forward response over an unchanged finite source reaches a fixed point without restarting already answered scopes, while publishing the independently recomputed short window.`,
+      authority: `ARCHITECTURE.md: exact source-derived continuation, empty ranges, bounded ordered work and Atomic window publication.`,
+      limits: `One immutable numeric row, both directions, indexed and prefix consumers, offsets 0/1 and widths 2/3; a real Collection and truthful applied provider responses. No mutation, replay, joined demand or external provider.`,
+    },
+    owns: [
+      'src/query/live/ordered-source-loader.ts',
+      'src/collection/subscription.ts',
+      'src/query/live-query-collection.ts#createLiveQueryCollection',
+    ],
+    histories: {
+      arbitrary,
+      runs: 24,
+      fixedSeeds: [20261130],
+      states: constructed.flatMap(({ enters }) => enters),
+      constructed,
+      bases: 5,
+      fixed: [
+        {
+          name: `one row before an empty forward response`,
+          history: {
+            rank: 1,
+            direction: `asc`,
+            offset: 0,
+            limit: 2,
+            indexed: true,
+          },
+        },
+        {
+          name: `unindexed exhausted-prefix neighbor`,
+          history: {
+            rank: -1,
+            direction: `desc`,
+            offset: 1,
+            limit: 3,
+            indexed: false,
+          },
+        },
+      ],
+    },
+    model: (history, observations) => recordedComparison(history, observations),
+    driver: async (history, observe) => {
+      const reached = { entered: false }
+      await observeComparison(history, observe, () =>
+        runOnDemandPaginationScenario(
+          {
+            ranks: [history.rank],
+            direction: history.direction,
+            windows: [{ offset: history.offset, limit: history.limit }],
+            explicitPublicKeyOrder: false,
+            includeFilter: false,
+          },
+          undefined,
+          {
+            indexed: history.indexed,
+            reached: () => {
+              reached.entered = true
+            },
+          },
+        ),
+      )
+      if (reached.entered) observe(`reach`, stateFor(history))
+    },
+    check: (history, observations, verdict) =>
+      verdict.kind === `pass` &&
+      !observations.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === stateFor(history),
+      )
+        ? {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: `exhausted forward receiving path`,
+            difference: `The indexed empty-forward or unindexed fixed-point neighbor did not execute.`,
+          }
+        : verdict,
+    calibrations: constructed.map(({ name }) => ({
+      name: `rejects missing exhausted path in ${name}`,
+      history: { constructed: name },
+      law: `constructed reach`,
+      corrupt: (observations) =>
+        observations.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    timeout: 120_000,
+  })
+})
+
 registerLimitAdmissionOracle({
   owns: [
     `src/query/builder/index.ts#BaseQueryBuilder.limit`,
@@ -2704,6 +2915,77 @@ registerLimitAdmissionOracle({
     `src/live-query-window-controller.ts#LiveQueryWindowControllerImpl.deactivateLease`,
     `src/live-query-window-controller.ts#WindowCoordinator.applyDesiredWindow`,
     `src/live-query-window-controller.ts#liveQueryWindowMatches`,
+  ],
+})
+registerSourcePrefixHistories()
+registerReversePrefixHistories()
+registerSnapshotFailureHistories()
+registerEagerWindowReturnHistories({
+  owns: [
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
+  ],
+})
+registerEagerBoundaryPreservationHistories({
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/collection/subscription.ts#CollectionSubscription.readOrderedSnapshot',
+  ],
+})
+registerEagerBoundaryOverlayHistories({
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/collection/subscription.ts#CollectionSubscription.readOrderedSnapshot',
+  ],
+  window: (rows, direction, offset) =>
+    referenceMultiOrder({
+      rows: rows.map(({ id, a: primary, b: secondary }) => ({
+        id,
+        primary,
+        secondary,
+      })),
+      primary: { direction, nulls: `first` },
+      secondary: { direction: `asc`, nulls: `first` },
+      limit: offset + 1,
+    }).slice(offset),
+})
+registerImplicitKeyHistories({
+  id: `pagination.implicit-key-ties`,
+  receiver: `core`,
+  factory: createImplicitKeyCoreSource,
+  owns: [
+    `src/query/live/ordered-source-loader.ts`,
+    `src/query/compiler/order-by.ts`,
+    `src/collection/subscription.ts`,
+    `src/utils/cursor.ts`,
+  ],
+})
+registerSecondaryMutationHistories({
+  id: `pagination.secondary-mutation-publication`,
+  receivers: [`source-core`],
+  factory: createSecondaryMutationCoreSource,
+  owns: [
+    `src/query/live/ordered-source-loader.ts#OrderedSourceLoader.onSourceChanges`,
+    `src/query/compiler/order-by.ts`,
+  ],
+})
+registerMixedLeadingHistories({
+  id: `pagination.mixed-leading`,
+  receiver: `core`,
+  factory: createMixedLeadingCoreSource,
+  owns: [
+    `src/query/live/ordered-source-loader.ts`,
+    `src/utils/cursor.ts`,
+    `src/collection/subscription.ts`,
+  ],
+})
+registerRejectedLeadingTieHistories({
+  id: `pagination.rejected-leading-tie`,
+  receiver: `core`,
+  factory: createMixedLeadingCoreSource,
+  owns: [
+    `src/query/live/ordered-source-loader.ts`,
+    `src/utils/cursor.ts`,
+    `src/collection/subscription.ts`,
   ],
 })
 
@@ -2770,7 +3052,7 @@ describe(`pagination recomputation oracle`, () => {
     // The eager NaN window cells. Their model expectations are checked in
     // pagination-model.test.ts.
     ...eagerNaNWindowCases.map(({ direction, ranks, limit }) => ({
-      name: `orders a ${direction} eager window with a NaN or finite middle rank`,
+      name: `orders a ${direction} eager window with a NaN or finite middle rank: ranks [${ranks.join(`, `)}], width ${limit}`,
       scenario: {
         ranks,
         direction,
@@ -4813,21 +5095,51 @@ describe(`pagination recomputation oracle`, () => {
     ),
   )
 
-  async function runLinearRowVolume({
-    direction,
-    mode,
-    explicitPublicKeyOrder,
-    pageSize,
-  }: (typeof linearRowVolumeCases)[number]): Promise<void> {
+  type LinearRowVolumeHistory = (typeof linearRowVolumeCases)[number]
+  type LinearProviderAnswer = {
+    sequence: number
+    fingerprint: string
+    usedEncoding: `cursor` | `offset`
+    ordered: boolean
+    cursorSupplied: boolean
+    offset: number | undefined
+    limit: number | undefined
+    selectedIds: Array<number>
+    returnedRows: number
+    applied: boolean
+    outcome: `pending` | `fulfilled` | `rejected`
+  }
+  type LinearReceiving = {
+    observe: (checkpoint: string, value: unknown) => void
+    answers: Array<LinearProviderAnswer>
+    behavior: ConformingOrderedSourceBehavior<PageRow>
+  }
+
+  // Both transports keep the existing total-row law. Provider interpretation
+  // changes the receiving path, never this mathematical bound or row truth.
+  const linearRowVolumeLimit = (rowCount: number, pageCount: number) =>
+    rowCount + 2 * pageCount
+
+  async function runLinearRowVolume(
+    {
+      direction,
+      mode,
+      explicitPublicKeyOrder,
+      pageSize,
+    }: LinearRowVolumeHistory,
+    receiving?: LinearReceiving,
+  ): Promise<void> {
     const pageCount = 10
     const rows = Array.from({ length: pageCount * pageSize }, (_, rank) => ({
       id: rank + 1,
       rank,
     }))
     const ordered = direction === `asc` ? rows : [...rows].reverse()
-    const { source, requests } = createConformingOrderedSource(
+    const { source, requests, responseRows } = createConformingOrderedSource(
       `pagination-transfer-${collectionSequence++}`,
       ordered,
+      `eager`,
+      receiving?.behavior,
     )
     const live = createLiveQueryCollection((q) => {
       const orderedQuery = q
@@ -4839,35 +5151,63 @@ describe(`pagination recomputation oracle`, () => {
           : orderedQuery
       ).limit(pageSize)
     })
-    try {
-      await live.preload()
-      for (let page = 0; page < pageCount; page++) {
-        const offset = mode === `pages` ? page * pageSize : 0
-        const limit = mode === `pages` ? pageSize : (page + 1) * pageSize
-        if (page > 0) await live.utils.setWindow({ offset, limit })
-        expect([...live.values()].map(projectPageRow)).toEqual(
-          ordered.slice(offset, offset + limit),
+    await withHistoryCleanup(
+      async () => {
+        await live.preload()
+        for (let page = 0; page < pageCount; page++) {
+          const offset = mode === `pages` ? page * pageSize : 0
+          const limit = mode === `pages` ? pageSize : (page + 1) * pageSize
+          if (page > 0) await live.utils.setWindow({ offset, limit })
+          const actualRows = [...live.values()].map(projectPageRow)
+          const expectedRows = ordered.slice(offset, offset + limit)
+          compareAt(`linear traversal: settled public window ${page}`, () =>
+            expect(actualRows).toEqual(expectedRows),
+          )
+          receiving?.observe(`linear traversal: compared public window`, {
+            page,
+            rows: actualRows,
+          })
+        }
+        // Count every provider-returned row, including duplicates and tie
+        // probes. Request counts alone cannot detect repeated growing prefixes.
+        const returnedRows = responseRows.reduce(
+          (total, count) => total + count,
+          0,
         )
-      }
-      // Count every provider-returned row, including duplicates and tie
-      // probes. Request counts alone cannot detect repeated growing prefixes.
-      const returnedRows = requests.reduce(
-        (total, request) => total + rowsForLoadSubset(ordered, request).length,
-        0,
-      )
-      expect(returnedRows).toBeLessThanOrEqual(rows.length + 2 * pageCount)
-      expect(
-        requests
-          .filter(({ orderBy }) => orderBy !== undefined)
-          .every(({ limit }) => limit !== undefined),
-      ).toBe(true)
-      expect(requests.some((request) => request.cursor !== undefined)).toBe(
-        true,
-      )
-    } finally {
-      await live.cleanup()
-      await source.cleanup()
-    }
+        // Capture the actual selected arrays and receipt/result facts before
+        // the shared comparison can throw. Suppressed writes remain counted.
+        receiving?.observe(
+          `linear traversal: provider answers`,
+          receiving.answers.map((answer) => ({
+            ...answer,
+            selectedIds: [...answer.selectedIds],
+          })),
+        )
+        receiving?.observe(
+          `linear traversal: returned provider rows`,
+          returnedRows,
+        )
+        compareAt(`linear traversal: total provider row volume`, () =>
+          expect(returnedRows).toBeLessThanOrEqual(
+            linearRowVolumeLimit(rows.length, pageCount),
+          ),
+        )
+        if (!receiving) {
+          // Preserve the original cursor route's mechanism checks. The offset
+          // receiver adds no cursor, positive-offset or request-shape promise.
+          expect(
+            requests
+              .filter(({ orderBy }) => orderBy !== undefined)
+              .every(({ limit }) => limit !== undefined),
+          ).toBe(true)
+          expect(requests.some((request) => request.cursor !== undefined)).toBe(
+            true,
+          )
+        }
+        receiving?.observe(`linear traversal: completed`, true)
+      },
+      () => [() => live.cleanup(), () => source.cleanup()],
+    )
   }
 
   oracleProperty({
@@ -4886,6 +5226,276 @@ describe(`pagination recomputation oracle`, () => {
       `fetches linear row volume while traversing settled pages: ${JSON.stringify(row)}`,
     ...orderedComparison(runLinearRowVolume),
     check: (_history, _observations, verdict) => verdict,
+  })
+
+  const offsetLinearStates = [
+    `controlled offset answers applied and fulfilled`,
+    `ten settled public windows compared`,
+  ] as const
+
+  function offsetLinearFacts(observations: ReadonlyArray<Observation>) {
+    const answers = observations.find(
+      ({ checkpoint }) => checkpoint === `linear traversal: provider answers`,
+    )?.value as ReadonlyArray<LinearProviderAnswer> | undefined
+    const windows = observations
+      .filter(
+        ({ checkpoint }) =>
+          checkpoint === `linear traversal: compared public window`,
+      )
+      .map(({ value }) => value as { page: number })
+    return { answers, windows }
+  }
+
+  // Reach concerns the controlled provider and completed public comparisons.
+  // It accepts offset zero and a lawful full-source alternative within N+20.
+  function offsetLinearReach(
+    _history: LinearRowVolumeHistory,
+    observations: ReadonlyArray<Observation>,
+  ): Array<string> {
+    const { answers, windows } = offsetLinearFacts(observations)
+    return [
+      ...(answers?.length &&
+      answers.every(
+        (answer) =>
+          answer.usedEncoding === `offset` &&
+          answer.applied &&
+          answer.outcome === `fulfilled`,
+      )
+        ? [offsetLinearStates[0]]
+        : []),
+      ...(windows.length === 10 &&
+      windows.every(({ page }, index) => page === index)
+        ? [offsetLinearStates[1]]
+        : []),
+    ]
+  }
+
+  function checkOffsetLinearReceiving(
+    history: LinearRowVolumeHistory,
+    observations: ReadonlyArray<Observation>,
+    verdict: Verdict,
+  ): Verdict {
+    // The existing independent row/Work judgment has priority. A real driver
+    // error still decides when no completed comparison envelope exists.
+    if (
+      verdict.kind === `violation` ||
+      !observations.some(
+        ({ checkpoint }) => checkpoint === `linear traversal: completed`,
+      )
+    )
+      return verdict
+    const volume = observations.find(
+      ({ checkpoint }) =>
+        checkpoint === `linear traversal: returned provider rows`,
+    )?.value
+    if (
+      typeof volume === `number` &&
+      volume > linearRowVolumeLimit(10 * history.pageSize, 10)
+    )
+      return {
+        kind: `violation`,
+        law: `fetches linear row volume while traversing settled pages`,
+        checkpoint: `linear traversal: total provider row volume`,
+        difference: `Actual returned provider rows exceed the shared linear traversal bound`,
+      }
+    const reached = offsetLinearReach(history, observations)
+    const missing = offsetLinearStates.filter(
+      (state) => !reached.includes(state),
+    )
+    if (missing.length)
+      return {
+        kind: `violation`,
+        law: `receiving premise`,
+        checkpoint: `linear traversal: receiving facts`,
+        difference: `Missing receiving states: ${missing.join(`; `)}`,
+      }
+    const { answers } = offsetLinearFacts(observations)
+    if (
+      typeof volume !== `number` ||
+      !Number.isInteger(volume) ||
+      !answers ||
+      answers.some(
+        (answer, index) =>
+          answer.sequence !== index ||
+          answer.returnedRows !== answer.selectedIds.length,
+      ) ||
+      answers.reduce((sum, answer) => sum + answer.returnedRows, 0) !== volume
+    )
+      return {
+        kind: `violation`,
+        law: `receiving accounting`,
+        checkpoint: `linear traversal: returned provider rows`,
+        difference: `Returned-row accounting differs from the actual selected arrays`,
+      }
+    return verdict
+  }
+
+  /**
+   * The same ten-window row and N+20 transfer judgment receives the API's
+   * offset interpretation here. Selection uses actual main where/order/offset/
+   * limit against immutable backend rows; the installed set suppresses writes
+   * only after responseRows recorded every returned row. Applied receipts and
+   * the actual returned Promise establish separate receiving facts.
+   *
+   * The original sixteen cursor histories and their determinism sample stay
+   * under their original registration. This additive transport registration
+   * makes no cursor-shape, positive-offset, real-provider or lifecycle claim.
+   */
+  oracleProperty({
+    id: `pagination.linear-row-volume-offset`,
+    law: namedHistoriesLaw(
+      `fetches linear row volume while traversing settled pages`,
+    ),
+    owns: [
+      'src/collection/index.ts#createCollection',
+      'src/indexes/btree-index.ts',
+      'src/query/live-query-collection.ts#createLiveQueryCollection',
+      'src/utils/comparison.ts#makeComparator',
+      'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
+    ],
+    histories: {
+      enumerated: linearRowVolumeCases,
+      states: [...offsetLinearStates],
+    },
+    label: (row) =>
+      `fetches linear row volume with an offset provider: ${JSON.stringify(row)}`,
+    model: (history, observations) => recordedComparison(history, observations),
+    driver: (history, observe) => {
+      const answers: Array<LinearProviderAnswer> = []
+      const encodings = new WeakMap<LoadSubsetOptions, `cursor` | `offset`>()
+      return observeComparison(history, observe, () =>
+        runLinearRowVolume(history, {
+          observe,
+          answers,
+          behavior: {
+            selectRows: (backend, request) => {
+              const selected = selectReversePrefixAnswer(
+                backend,
+                request,
+                `offset`,
+              )
+              encodings.set(request, selected.usedEncoding)
+              return selected.rows
+            },
+            observeResponse: (request, selected, receipt, result) => {
+              const usedEncoding = encodings.get(request)
+              if (usedEncoding === undefined)
+                throw new Error(`Offset response lost its selection fact`)
+              const answer: LinearProviderAnswer = {
+                sequence: answers.length,
+                fingerprint: requestFingerprint(request),
+                usedEncoding,
+                ordered: request.orderBy !== undefined,
+                cursorSupplied: request.cursor !== undefined,
+                offset: request.offset,
+                limit: request.limit,
+                selectedIds: selected.map(({ id }) => id),
+                returnedRows: selected.length,
+                applied: receipt === true,
+                outcome: `pending`,
+              }
+              answers.push(answer)
+              if (receipt !== true)
+                void receipt.then(
+                  () => {
+                    answer.applied = true
+                  },
+                  () => undefined,
+                )
+              void result.then(
+                () => {
+                  answer.outcome = `fulfilled`
+                },
+                () => {
+                  answer.outcome = `rejected`
+                },
+              )
+            },
+          },
+        }),
+      )
+    },
+    reached: offsetLinearReach,
+    check: checkOffsetLinearReceiving,
+    calibrations: [
+      {
+        name: `rejects returned volume above the unchanged bound`,
+        history: { enumerated: 0 },
+        law: `fetches linear row volume while traversing settled pages`,
+        corrupt: (trace, history) =>
+          trace.map((entry) =>
+            entry.checkpoint === `linear traversal: returned provider rows`
+              ? {
+                  ...entry,
+                  value: linearRowVolumeLimit(10 * history.pageSize, 10) + 1,
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a count detached from its selected array`,
+        history: { enumerated: 0 },
+        law: `receiving accounting`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `linear traversal: provider answers`
+              ? {
+                  ...entry,
+                  value: (entry.value as Array<LinearProviderAnswer>).map(
+                    (answer, index) =>
+                      index === 0
+                        ? { ...answer, returnedRows: answer.returnedRows + 1 }
+                        : answer,
+                  ),
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects an absent actual offset interpretation fact`,
+        history: { enumerated: 0 },
+        law: `receiving premise`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `linear traversal: provider answers`
+              ? {
+                  ...entry,
+                  value: (entry.value as Array<LinearProviderAnswer>).map(
+                    (answer) => ({ ...answer, usedEncoding: undefined }),
+                  ),
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects missing applied answer reach`,
+        history: { enumerated: 0 },
+        law: `receiving premise`,
+        corrupt: (trace) =>
+          trace.filter(
+            (entry) =>
+              entry.checkpoint !== `linear traversal: provider answers`,
+          ),
+      },
+      {
+        name: `rejects a missing settled window comparison`,
+        history: { enumerated: 0 },
+        law: `receiving premise`,
+        corrupt: (trace) => {
+          let removed = false
+          return trace.filter((entry) => {
+            if (
+              !removed &&
+              entry.checkpoint === `linear traversal: compared public window`
+            ) {
+              removed = true
+              return false
+            }
+            return true
+          })
+        },
+      },
+    ],
   })
 
   const optimisticPrefixRefillCases = (
@@ -5099,8 +5709,11 @@ describe(`pagination recomputation oracle`, () => {
     )
     try {
       await live.preload()
-      expect([...live.values()].map(({ id }) => id)).toEqual(
-        remote.slice(0, initialLimit).map(({ id }) => id),
+      const initialIds = [...live.values()].map(({ id }) => id)
+      compareAt(`pagination-oracle.property.test.ts:5347`, () =>
+        expect(initialIds).toEqual(
+          remote.slice(0, initialLimit).map(({ id }) => id),
+        ),
       )
 
       const changed = Array.from({ length: count }, (_, index) =>
@@ -5140,19 +5753,21 @@ describe(`pagination recomputation oracle`, () => {
         .filter((id) => !changed.some((row) => row.id === id))
         .at(-1)!
       if (mutation === `insert-before` || count === 1) {
-        expect(
+        const sourceRowCovered =
           delivered.has(lastUnchangedSourceId) ||
-            requests
-              .slice(priorRequestCount)
-              .some((request) =>
-                rowsForLoadSubset(
-                  remote,
-                  transport === `offset`
-                    ? { ...request, cursor: undefined }
-                    : request,
-                ).some(({ id }) => id === lastUnchangedSourceId),
-              ),
-        ).toBe(true)
+          requests
+            .slice(priorRequestCount)
+            .some((request) =>
+              rowsForLoadSubset(
+                remote,
+                transport === `offset`
+                  ? { ...request, cursor: undefined }
+                  : request,
+              ).some(({ id }) => id === lastUnchangedSourceId),
+            )
+        compareAt(`pagination-oracle.property.test.ts:5388`, () =>
+          expect(sourceRowCovered).toBe(true),
+        )
       }
       sourceOps.begin()
       for (const row of changed) {
@@ -5173,7 +5788,10 @@ describe(`pagination recomputation oracle`, () => {
 
       // The public view is checked after source acceptance, so a missing
       // provider row cannot hide behind the local overlay.
-      expect([...live.values()].map(({ id }) => id)).toEqual(expected)
+      const settledIds = [...live.values()].map(({ id }) => id)
+      compareAt(`pagination-oracle.property.test.ts:5421`, () =>
+        expect(settledIds).toEqual(expected),
+      )
     } finally {
       heldMutation.resolve()
       await live.cleanup()

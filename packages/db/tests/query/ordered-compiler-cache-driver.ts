@@ -12,7 +12,10 @@ import { getQueryIR } from '../../src/query/builder/index.js'
 import { QueryRef, UnionAll } from '../../src/query/ir.js'
 import { OrderedSourceLoader } from '../../src/query/live/ordered-source-loader.js'
 import { withOracleCleanup } from '../utils.js'
-import type { CollectionSubscription } from '../../src/collection/subscription.js'
+import {
+  fakeOrderedLoaderSubscription,
+  withFakeOrderedCursor,
+} from './ordered-source-loader-support.js'
 import type { OrderByOptimizationInfo } from '../../src/query/compiler/order-by.js'
 import type {
   QueryCache,
@@ -166,6 +169,7 @@ export async function receiveOrderedCompilerCacheHistory(
     graph.run()
     let revision = 0
     const request = (options: Request, boundary: boolean) => {
+      options = withFakeOrderedCursor(options, options)
       if (!boundary) {
         const page = provider.slice(
           options.offset ?? 0,
@@ -188,24 +192,27 @@ export async function receiveOrderedCompilerCacheHistory(
       }
       options.onLoadSubsetResult?.(true, options, () => {})
     }
-    const subscription = {
-      setOrderByIndex: () => {},
-      readOrderedSnapshot: (options: LoadSubsetOptions) =>
-        source.toArray
-          .sort((a, b) =>
-            history.direction === `asc` ? a.rank - b.rank : b.rank - a.rank,
-          )
-          .slice(0, options.limit ?? source.size)
-          .map((value) => ({ key: value.id, value })),
-      requestLimitedSnapshot: (options: Request) => request(options, false),
-      // All ranks are unique. A tie request adds no row beyond the installed
-      // boundary; it still settles its real loader continuation.
-      requestSnapshot: (options: Request) => request(options, true),
-    }
+    const subscription = fakeOrderedLoaderSubscription(
+      {
+        setOrderByIndex: () => {},
+        readOrderedSnapshot: (options: LoadSubsetOptions) =>
+          source.toArray
+            .sort((a, b) =>
+              history.direction === `asc` ? a.rank - b.rank : b.rank - a.rank,
+            )
+            .slice(0, options.limit ?? source.size)
+            .map((value) => ({ key: value.id, value })),
+        requestLimitedSnapshot: (options: Request) => request(options, false),
+        // All ranks are unique. A tie request adds no row beyond the installed
+        // boundary; it still settles its real loader continuation.
+        requestSnapshot: (options: Request) => request(options, true),
+      },
+      () => source.toArray.map((value) => ({ key: value.id, value })),
+    )
     const info = Object.values(plans)[0]!
     loader = new OrderedSourceLoader(
       info,
-      subscription as unknown as CollectionSubscription,
+      subscription,
       `chosen`,
       () => {},
       () => false,

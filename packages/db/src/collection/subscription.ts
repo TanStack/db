@@ -1584,6 +1584,36 @@ export class CollectionSubscription
     this.options.truncateReplayPublication?.succeed()
   }
 
+  /**
+   * Count source rows within this subscription's predicate, in index order
+   * through a boundary value. The index runtime supplies the read, so an app
+   * without indexes does not ship it. An index without the runtime cannot
+   * continue from a cursor, and the continuation request reports that.
+   */
+  countSourceRows(boundaryValue: unknown, nullsFirst: boolean): number {
+    const index = this.orderByIndex!
+    const keys =
+      getIndexRuntimeFromReader(index)?.readOrderedPrefixKeys(
+        index,
+        boundaryValue,
+        nullsFirst,
+      ) ?? []
+    const matches = this.options.whereExpression
+      ? createFilterFunctionFromExpression(this.options.whereExpression)
+      : undefined
+    let count = 0
+    for (const key of keys) {
+      const value = this.collection.get(key)
+      if (
+        value !== undefined &&
+        (matches?.(value) ?? true) &&
+        !this.collection._hasOptimisticOverlay(key)
+      )
+        count++
+    }
+    return count
+  }
+
   /** Read source-derived ordered rows without starting demand. */
   readOrderedSnapshot(
     options: LoadSubsetOptions,

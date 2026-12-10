@@ -14,6 +14,7 @@ import { codedMessage, codedWarning, devBuild } from '../error-message.js'
 import {
   findIndexForField,
   optimizeExpressionWithIndexes,
+  readOrderedPrefixKeys,
 } from '../utils/index-optimization.js'
 import { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
 import { OrderedSourceLoader } from '../query/live/ordered-source-loader.js'
@@ -22,11 +23,7 @@ import {
   cloneCollectionIndexMetadata,
   createCollectionIndexMetadata,
 } from './index-metadata.js'
-import {
-  INDEX_RUNTIME,
-  builtInIndexResolverNames,
-  readExactBucket,
-} from './index-runtime.js'
+import { INDEX_RUNTIME, builtInIndexResolverNames } from './index-runtime.js'
 import type { IndexRuntime } from './index-runtime.js'
 import type { CompiledSingleRowExpression } from '../query/compiler/evaluators.js'
 import type { RangeQueryOptions } from './btree-index.js'
@@ -62,12 +59,13 @@ export const IndexOperation = comparisonFunctions
 
 export { indexableOperations } from '../query/builder/functions.js'
 
-export { builtInIndexResolverNames, readExactBucket }
+export { builtInIndexResolverNames }
 export { reversedRangeOperation } from './index-runtime.js'
 export type { RangeOperation } from './index-runtime.js'
 
 const baseIndexRuntime: IndexRuntime = {
   findIndexForField,
+  readOrderedPrefixKeys,
   optimizeExpressionWithIndexes,
   ensureIndexForField,
   ensureIndexForExpression,
@@ -102,7 +100,6 @@ export type IndexReader<TKey extends string | number = string | number> = Pick<
   | `supportsRangeOptimization`
   | `supportsOrderOptimization`
   | `canOptimizeRangeFor`
-  | typeof readExactBucket
 >
 
 export interface IndexInterface<
@@ -117,7 +114,6 @@ export interface IndexInterface<
 
   lookup: (operation: IndexOperation, value: any) => Set<TKey>
 
-  [readExactBucket]?: (value: unknown) => KeyBucket<TKey> | undefined
   equalityLookup: (value: any) => Set<TKey>
   inArrayLookup: (values: Array<any>) => Set<TKey>
 

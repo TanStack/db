@@ -248,6 +248,19 @@ import {
 } from './oracle-assertion-adapter.js'
 import { flushPromises } from './utils.js'
 import { createSource } from './source-health-support.js'
+import {
+  checkInitialLoadSnapshot,
+  failCurrentInitialLoad,
+  modelInitialLoad,
+  registerInitialLoadOracle,
+  settleInitialLoadGate,
+} from './source-health-initial-load-oracle.js'
+import {
+  captureInitialLoadSnapshot,
+  receiveInitialLoad,
+  selectInitialLoadProjection,
+  trackInitialPreload,
+} from './source-health-initial-load-driver.js'
 import type { Verdict } from './oracle-property.js'
 import type {
   PooledView,
@@ -2087,7 +2100,7 @@ async function runHistory(
         // the same publication and becomes ready, so the outer query learns
         // of its last input's readiness while that batch still waits in its
         // own graph.
-        const { query } = model
+        const { query: queryModel } = model
         if (
           shape === `nested` &&
           step.kind === `commit` &&
@@ -2097,9 +2110,9 @@ async function runHistory(
           source.open.marksReady &&
           model.sources.B.gate === `ready`
         ) {
-          if (query.gate === `loading`)
+          if (queryModel.gate === `loading`)
             reach.reach(`an inner query's ready batch makes the query ready`)
-          if (query.gate === `error` && query.reloading)
+          if (queryModel.gate === `error` && queryModel.reloading)
             reach.reach(
               `an inner query's ready batch completes the query's own reload`,
             )
@@ -4216,7 +4229,7 @@ function settleDemandLoad(
     // Before initial-query readiness, that failure fails the query's first
     // load.
     if (model.gate === `loading`) {
-      if (held.length > 0) model.gate = `error`
+      model.gate = failCurrentInitialLoad(model.gate, held.length > 0)
       return
     }
     if (load.replay && held.length > 0)
@@ -4473,13 +4486,12 @@ function projectSourceGate(model: OnDemandModel): void {
 // replay settles.
 function deriveDemandGate(model: OnDemandModel): void {
   const { demand } = model
-  if (model.gate !== `loading` || demand.replayActive) return
   const blocking = demand.pending.some(({ serial, keys }) =>
     [...keys].some(
       (key) => demand.held.has(key) && latestLoadFor(demand, key) === serial,
     ),
   )
-  if (!blocking) model.gate = `ready`
+  model.gate = settleInitialLoadGate(model.gate, blocking, demand.replayActive)
 }
 
 // The request error's frame on the query's node, by the serials of the
@@ -4550,12 +4562,12 @@ function expectRequestErrors(
 //   anew (its `shownAt` did not change) has the `at` the node showed for it
 //   before, also when a request or a verdict lists it again.
 //
-// The driver makes `Date.now()` strictly increasing for the history, so a
-// failure described anew always gets a new `at`.
+// A per-history logical clock gives each newly described failure a new `at`.
+// Announcement facts keep those timestamps without embedding wall-clock input.
 function watchRequestErrorAnnouncements(query: Collection<any, any>) {
   const realNow = Date.now
-  let last = 0
-  Date.now = () => (last = Math.max(realNow(), last + 1))
+  let last = 1_700_000_000_000
+  Date.now = () => ++last
   let announced: Array<HealthNode> = []
   const stopListening = query.on(`health:change`, () =>
     announced.push(query.health),
@@ -4958,6 +4970,7 @@ async function runDemandHistory(
   steps: ReadonlyArray<WindowStep>,
   directSubscriber = false,
   reach?: DemandReach,
+  observe?: (checkpoint: string, value: unknown) => void,
 ) {
   const model: WindowModel = {
     ...freshOnDemandModel([windowDemand]),
@@ -4973,6 +4986,7 @@ async function runDemandHistory(
   const loads: Array<{
     serial: number
     deferred: ReturnType<typeof createDeferred<void>>
+    signal: AbortSignal | undefined
   }> = []
   const requests: Array<{
     serial: number
@@ -5009,7 +5023,7 @@ async function runDemandHistory(
             if (boundary.owns(options)) return true
             const serial = ++serials
             const deferred = createDeferred<void>()
-            loads.push({ serial, deferred })
+            loads.push({ serial, deferred, signal: options.signal })
             loadRuns.set(serial, thisRun)
             requests.push({
               serial,
@@ -5081,7 +5095,14 @@ async function runDemandHistory(
   const shownFrame = () =>
     model.selfReload?.shown ?? expectedRequestErrors(model.demand)
   try {
-    void query.preload().catch(() => undefined)
+    // The initial preload is part of the initial gate's public outcome.
+    // Keep its settlement and original cause instead of discarding rejection.
+    const causeSerial = (error: unknown) =>
+      [...causes].find(([, value]) => value === error)?.[0] ?? `unknown`
+    const initialPreload = trackInitialPreload(
+      () => query.preload(),
+      causeSerial,
+    )
     await flushPromises()
     if (directSubscriber) watcher = watchDirectly(source, boundary)
     report(false)
@@ -5103,6 +5124,43 @@ async function runDemandHistory(
         step !== `crash`
       )
         continue
+      // The shared initial projection promises only one current held load.
+      // Measure its applicability before settling, without constraining which
+      // requests the loader may choose. The broad comparisons below still run
+      // for every step, including an inapplicable narrow projection.
+      const initialPremise =
+        index === 0 && (step === `settle-ok` || step === `settle-fail`)
+          ? {
+              query: captureInitialLoadSnapshot(
+                query,
+                source,
+                initialPreload,
+                causeSerial,
+              ),
+              replay:
+                model.demand.replayActive ||
+                model.demand.replayFailed ||
+                model.demand.pending.some((load) => load.replay),
+              pending: loads.map(({ serial, signal }) => ({
+                token: serial,
+                relevant: model.demand.held.has(windowDemand),
+                current:
+                  loadRuns.get(serial) === run &&
+                  model.demand.pending.some((load) => load.serial === serial) &&
+                  latestLoadFor(model.demand, windowDemand) === serial,
+                aborted: signal?.aborted === true || abortedLoads.has(serial),
+              })),
+            }
+          : undefined
+      const initialProjection = initialPremise
+        ? selectInitialLoadProjection(initialPremise)
+        : undefined
+      if (initialPremise)
+        observe?.(`initial root subset load projection applicability`, {
+          step: index,
+          premise: initialPremise,
+          selection: initialProjection,
+        })
       watch.begin()
       const selfReloads = step === `reload-query` && reloadsOnlyQuery(model)
       if (selfReloads) {
@@ -5181,6 +5239,33 @@ async function runDemandHistory(
       oracleAssertion(`runDemandHistory:5003`, () =>
         expect(query.status, `${label}: query status`).toBe(model.gate),
       )
+      // Only the measured bounded prefix uses this additive projection. Its
+      // Error token is the selected actual load's token, not request serial1.
+      // Skipped applicability is diagnostic, not narrow-projection coverage.
+      if (initialProjection?.applicable) {
+        const expected = modelInitialLoad(
+          {
+            outcome: step === `settle-fail` ? `reject` : `fulfill`,
+            width: 2,
+            firstId: 1,
+            extraRows: 0,
+            message: ``,
+            construction: `random`,
+          },
+          initialProjection.token,
+        )
+        const observed = captureInitialLoadSnapshot(
+          query,
+          source,
+          initialPreload,
+          causeSerial,
+        )
+        oracleAssertion(`initial root subset load`, () =>
+          expect(checkInitialLoadSnapshot(observed, expected, label)).toEqual({
+            kind: `pass`,
+          }),
+        )
+      }
       watcher?.check(label)
       const shownError = expectedRequestError(model.demand)
       if (model.gate === `ready`) {
@@ -5232,11 +5317,11 @@ async function runDemandHistory(
         query.health.error !== null,
         label,
       )
-      const sourceNode = query.health.sources[0]!
+      const querySourceNode = query.health.sources[0]!
       if (model.source.gate !== `crashed`) {
         oracleAssertion(`runDemandHistory:5049`, () =>
           expect(
-            sourceNode.failureReason?.message ?? null,
+            querySourceNode.failureReason?.message ?? null,
             `${label}: source failureReason`,
           ).toBe(
             model.source.stopped
@@ -5246,7 +5331,7 @@ async function runDemandHistory(
         )
         oracleAssertion(`runDemandHistory:5057`, () =>
           expect(
-            sourceNode.error?.message ?? null,
+            querySourceNode.error?.message ?? null,
             `${label}: source error`,
           ).toBe(model.source.stopped?.message ?? null),
         )
@@ -5467,7 +5552,7 @@ describe(`on-demand demand grammar`, () => {
         `source-health.on-demand-fixed`,
         history,
         observe,
-        () => runDemandHistory(history.steps),
+        () => runDemandHistory(history.steps, false, undefined, observe),
       ),
     check: forwardAssertionJudgment,
   })
@@ -5604,6 +5689,7 @@ describe(`on-demand demand grammar`, () => {
               steps,
               directSubscriber,
               healthHistoryReach(counts, observe),
+              observe,
             ),
           )
         },
@@ -7443,6 +7529,7 @@ describe(`lazy join demand grammar`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.recordSubsetError`,
     ],
     histories: lazyFixedHistories,
     label: ({ name }) => name,
@@ -7711,6 +7798,7 @@ describe(`lazy join demand grammar`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.recordSubsetError`,
     ],
     histories: {
       arbitrary: lazyArbitrary,
@@ -7835,6 +7923,20 @@ function checkRequestErrorHistory(
     )
   }
 }
+
+// The additive initial-load property stays outside the broad demand suite's
+// reach hooks. Its fixed/random/constructed campaigns use their own declared
+// states without changing the original sixty histories or seven minima.
+registerInitialLoadOracle({
+  id: `source-health.initial-load`,
+  browser: false,
+  owns: [
+    `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.recordSubsetError`,
+    `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToChanges`,
+    `src/collection/sync.ts#CollectionSyncManager.preload`,
+  ],
+  receive: receiveInitialLoad,
+})
 
 describe(`request error bookkeeping`, () => {
   const key = fc.constantFrom(`a`, `b`, `c`)

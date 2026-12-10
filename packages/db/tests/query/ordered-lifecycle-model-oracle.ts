@@ -16,6 +16,7 @@ import type {
   NumericWindowOptions,
   PaginationWindow,
 } from './pagination-model-oracle.js'
+import { rejectAt } from './ordered-comparison-oracle.js'
 import type {
   InitialSettlementObservation,
   InitialSettlementShape,
@@ -37,6 +38,8 @@ export type Scenario = {
   rankStep?: number
   nullable?: { primary: OrderTerm; secondary: OrderTerm }
   repair?: boolean
+  /** Physical permutation only after every actual requested order term ties. */
+  providerTieOrder?: `ascending-key` | `descending-key`
 }
 
 /**
@@ -235,8 +238,12 @@ export function assertInitialSettlementObservation(
   ) {
     return
   }
-  throw new Error(
-    `Expected ${JSON.stringify(expected)}, received ${JSON.stringify(observed)}`,
+  // This is the existing independent mismatch, not a production error catch.
+  rejectAt(
+    `initial ordered settlement: public window at initiating call`,
+    new Error(
+      `Expected ${JSON.stringify(expected)}, received ${JSON.stringify(observed)}`,
+    ),
   )
 }
 

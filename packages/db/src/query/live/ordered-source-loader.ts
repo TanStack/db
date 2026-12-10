@@ -17,6 +17,15 @@ import type {
 } from '../../types.js'
 import type { OrderByOptimizationInfo } from '../compiler/order-by.js'
 
+// Cursor markers compare standard Dates by value while keeping different
+// value kinds distinct: a Date tie uses a range, a numeric tie uses equality.
+function sameBoundaryValue(a: unknown, b: unknown): boolean {
+  return (
+    Object.is(a, b) ||
+    (a instanceof Date && b instanceof Date && a.getTime() === b.getTime())
+  )
+}
+
 type OrderedRequestKind =
   `ordered` | `ordered-repair` | `boundary` | `full-source`
 
@@ -41,10 +50,16 @@ type OrderedContinuation = RequestStamp & {
 // (prefix, tie, refill) fenced by the ordering epoch it started in. A
 // full-source read is held while in flight or awaiting replay, complete once
 // it covers the source, and failed until a retry.
-type AuthoritativeWork =
+type AuthoritativeWork = (
   | { kind: `idle` }
   | { kind: `repair`; epoch: number }
   | { kind: `full-source`; status: `held` | `complete` | `failed` }
+) & {
+  // A current applied prefix belongs to this exact work object. Repair
+  // completion reads it; every work transition discards it. A late current
+  // completion may leave this metadata on idle work, where it is unused.
+  prefix?: { release: ReleaseLoadSubset; count: number }
+}
 
 // The repair the loader owes. An ordering invalidation after settled work
 // owes a bounded repair; partial writes or an unexpressible boundary owe a
@@ -110,7 +125,7 @@ export class OrderedSourceLoader {
   // retires it without an explicit retry.
   private failedAcquisitions = new Map<
     ReleaseLoadSubset,
-    { kind: OrderedRequestKind; superseded: boolean }
+    { kind: OrderedRequestKind; superseded?: boolean }
   >()
   private active = true
   private orderedLoadGeneration = 0
@@ -603,7 +618,7 @@ export class OrderedSourceLoader {
       release: ReleaseLoadSubset
       count: number
     },
-    // Retire everything outside this repair chain, which keeps its own.
+    // Keep this chain's acquisitions unless its applied prefix covers them.
     keptChain?: number,
   ): void {
     if (
@@ -614,13 +629,11 @@ export class OrderedSourceLoader {
     this.releaseOwned(
       this.settledFiniteAcquisitions,
       (release, { count, chain }) =>
-        keptChain !== undefined
-          ? chain !== keptChain
-          : this.coversSource() ||
-            (prefix !== undefined &&
-              release !== prefix.release &&
-              count !== undefined &&
-              count <= prefix.count),
+        (keptChain !== undefined ? chain !== keptChain : this.coversSource()) ||
+        (prefix !== undefined &&
+          release !== prefix.release &&
+          count !== undefined &&
+          count <= prefix.count),
     )
   }
 
@@ -630,7 +643,7 @@ export class OrderedSourceLoader {
     if (this.subscription.hasPendingTruncateReplacement) return
     this.releaseOwned(
       this.failedAcquisitions,
-      (_, { superseded }) => superseded,
+      (_, { superseded }) => superseded === true,
     )
   }
 
@@ -694,10 +707,8 @@ export class OrderedSourceLoader {
     )
   }
 
+  /** Reopen request fixed points while retaining current continuation work. */
   invalidateCursor(): void {
-    if ((this.stagedContinuation?.role ?? `finite`) === `finite`) {
-      this.stagedContinuation = undefined
-    }
     this.lastPage = undefined
     this.lastPrefixCount = undefined
     this.grownPrefixRows = undefined
@@ -742,7 +753,10 @@ export class OrderedSourceLoader {
     if (
       end !== undefined &&
       ((this.ownPrefixCount ?? 0) > this.info.offset + this.info.limit ||
-        Object.is(this.info.valueExtractorForRawRow(end), this.lastBoundary))
+        sameBoundaryValue(
+          this.info.valueExtractorForRawRow(end),
+          this.lastBoundary,
+        ))
     )
       return
     this.invalidateSourceOrdering()
@@ -810,7 +824,7 @@ export class OrderedSourceLoader {
     }
     this.retiringSupersededAcquisitions = true
     try {
-      this.retireSettledFiniteAcquisitions(undefined, epoch)
+      this.retireSettledFiniteAcquisitions(this.work.prefix, epoch)
     } finally {
       this.retiringSupersededAcquisitions = false
       const hasSupersededAcquisition = [
@@ -845,15 +859,12 @@ export class OrderedSourceLoader {
   }
 
   private countAcquiredRows(): number {
-    return this.subscription
-      .readOrderedSnapshot({
-        orderBy: normalizeOrderByPaths(this.info.orderBy, this.alias),
-        limit: this.info.offset + this.info.limit,
-      })
-      .filter(
-        ({ value }) =>
-          this.info.comparator(value, this.settledSourceBoundary) <= 0,
-      ).length
+    // A joined filter can require a source prefix much longer than its window.
+    // Continuation offsets count every source row through the settled boundary.
+    return this.subscription.countSourceRows(
+      this.info.valueExtractorForRawRow(this.settledSourceBoundary!),
+      this.info.orderBy[0]!.compareOptions.nulls === `first`,
+    )
   }
 
   private loadPage(
@@ -861,33 +872,25 @@ export class OrderedSourceLoader {
     windowOperationGeneration?: number,
     continuesOrderedPrefixRepair = false,
   ): void {
-    if (!this.active || this.pending || this.stagedContinuation) return
+    if (this.pending || this.stagedContinuation) return
     // Rows observed before the first provider request do not prove ordered
     // source coverage. In particular, a row inserted while limit is zero must
     // not become the cursor when that window first opens.
     const startsFromSourcePrefix = this.settledSourceBoundary === undefined
+    // A settled page schedules its boundary step, which sends an inexpressible
+    // boundary to the full-source read before any later page can run here.
     const biggest = this.settledSourceBoundary
-    let minValues: Array<unknown> | undefined
-    if (biggest !== undefined) {
-      const value = this.info.valueExtractorForRawRow(biggest)
-      if (!canExpressCursorOrder(this.info.orderBy, [value])) {
-        this.loadPrefix(
-          this.info.offset + this.info.limit,
-          windowOperationGeneration,
-          continuesOrderedPrefixRepair,
-        )
-        return
-      }
-      minValues = [value]
-    }
+    const minValues =
+      biggest === undefined
+        ? undefined
+        : [this.info.valueExtractorForRawRow(biggest)]
     const boundary = minValues?.[0]
     if (
       this.lastPage?.count === count &&
-      Object.is(this.lastPage.boundary, boundary)
+      sameBoundaryValue(this.lastPage.boundary, boundary)
     ) {
-      if (continuesOrderedPrefixRepair) {
-        this.finishOrderedPrefixRepair(windowOperationGeneration)
-      }
+      // A non-repair page runs only with idle work, where finishing is a no-op.
+      this.finishOrderedPrefixRepair(windowOperationGeneration)
       return
     }
     this.lastPage = { count, boundary }
@@ -995,38 +998,35 @@ export class OrderedSourceLoader {
   }
 
   private loadBoundary(
-    windowOperationGeneration?: number,
-    continuesOrderedPrefixRepair = false,
-  ): Promise<void> | undefined {
+    windowOperationGeneration: number | undefined,
+    continuesOrderedPrefixRepair: boolean,
+  ): void {
     const biggest = this.settledSourceBoundary
     if (biggest === undefined) {
-      return continuesOrderedPrefixRepair
-        ? this.loadMore(windowOperationGeneration, true)
-        : undefined
+      if (continuesOrderedPrefixRepair) {
+        this.loadMore(windowOperationGeneration, true)
+      }
+      return
     }
     const value = this.info.valueExtractorForRawRow(biggest)
     const orderBy = normalizeOrderByPaths(this.info.orderBy, this.alias)
     if (!canExpressCursorOrder(orderBy.slice(0, 1), [value])) {
-      if (continuesOrderedPrefixRepair) this.abandonOrderedPrefixRepair()
+      // abandonOrderedPrefixRepair is a no-op outside a repair, and a boundary
+      // continuation reaches here only while work is idle or not a repair.
+      this.abandonOrderedPrefixRepair()
       this.loadFullSource(windowOperationGeneration)
-      return this.pending
+      return
     }
     // Undefined is not an expressible cursor boundary, so it denotes that no
     // tie request has been attempted. Other falsy values remain valid keys.
-    if (Object.is(this.lastBoundary, value)) {
-      return this.loadMore(
-        windowOperationGeneration,
-        continuesOrderedPrefixRepair,
-      )
+    if (sameBoundaryValue(this.lastBoundary, value)) {
+      this.loadMore(windowOperationGeneration, continuesOrderedPrefixRepair)
+      return
     }
-    const where = buildCursorCurrent(orderBy, [value])
-    if (!where) {
-      if (continuesOrderedPrefixRepair) this.abandonOrderedPrefixRepair()
-      this.loadFullSource(windowOperationGeneration)
-      return this.pending
-    }
+    // Every boundary that canExpressCursorOrder admits has an equality range.
+    const where = buildCursorCurrent(orderBy, [value])!
     this.lastBoundary = value
-    return this.requestAndObserve(
+    this.requestAndObserve(
       (tracking) => this.subscription.requestSnapshot({ ...tracking, where }),
       `boundary`,
       windowOperationGeneration,
@@ -1109,13 +1109,13 @@ export class OrderedSourceLoader {
     windowOperationGeneration?: number,
     continuesOrderedPrefixRepair = false,
     requestedCount?: number,
-  ): Promise<void> | undefined {
+  ): void {
     // Valid authored bounds can have an int8-overflowing prefix or grow past
     // it. An omitted count belongs to full-source work and never recurses.
     if (requestedCount !== undefined && requestedCount >= 2 ** 63) {
       this.abandonOrderedPrefixRepair()
       this.loadFullSource(windowOperationGeneration)
-      return this.pending
+      return
     }
     const isFullSource = kind === `full-source`
     const isOrderedRepair = kind === `ordered-repair`
@@ -1222,6 +1222,11 @@ export class OrderedSourceLoader {
           this.pending = undefined
         }
         if (!this.active) return
+        const isOrdered = isOrderedRepair || kind === `ordered`
+        // One request classifier serves both lease retirement and prefix
+        // loading. Cursor suffixes have no from-start prefix count.
+        const prefixCount =
+          options.orderBy && !options.cursor ? options.limit : undefined
         // A callback that fails after a successful acquisition does not undo
         // it. Finish its boundary and continuation, then report the first error.
         runAllCallbacks([
@@ -1230,8 +1235,6 @@ export class OrderedSourceLoader {
               // A replay can replace the acquisition lease while this older
               // transport finishes. Retire its logical owner only outside the
               // replay barrier.
-              const prefixCount =
-                options.orderBy && !options.cursor ? options.limit : undefined
               this.settledFiniteAcquisitions.set(release, {
                 count: prefixCount,
                 chain,
@@ -1240,16 +1243,18 @@ export class OrderedSourceLoader {
               // settles after it.
               this.retireSettledFiniteAcquisitions()
               // A prefix issued before an ordering invalidation proves no
-              // current coverage, so it cannot supersede the repair's prefix.
+              // current coverage. A repair defers pruning to chain completion:
+              // an unload can evict rows and reenter replay or publication.
               if (
-                !continuesOrderedPrefixRepair &&
                 this.standing(stamp) === `current` &&
                 prefixCount !== undefined
               ) {
-                this.retireSettledFiniteAcquisitions({
-                  release: release,
-                  count: prefixCount,
-                })
+                const prefix = { release, count: prefixCount }
+                if (continuesOrderedPrefixRepair) {
+                  this.work.prefix = prefix
+                } else {
+                  this.retireSettledFiniteAcquisitions(prefix)
+                }
               }
               // A request issued before an ordering invalidation that settles
               // after the repair finished is already superseded by that repair.
@@ -1280,32 +1285,39 @@ export class OrderedSourceLoader {
             )
               return
             this.failedRequest = undefined
-            if (kind !== `boundary`) {
-              this.hasSettledSourceRequest = true
-              // Source delivery can invalidate the in-flight prefix marker.
-              if (options.orderBy && !options.cursor) {
-                this.lastPrefixCount = options.limit
-              }
-              if (!isFullSource && options.orderBy) {
-                try {
-                  const prefix = this.subscription.readOrderedSnapshot({
-                    ...options,
-                    // Provider limits include optimistic headroom. Those
-                    // extra local ranks do not prove a source boundary.
-                    limit: requestedCount ?? options.limit,
-                  })
-                  const boundary = prefix.at(-1)?.value
-                  if (boundary) {
-                    this.settledSourceBoundary = boundary
-                    this.settledSourcePrefix = prefix
-                  }
-                } catch (error) {
-                  if (canSettleSynchronously) {
-                    synchronousCompletionFailure = { error }
-                    throw error
-                  }
-                  fail(error)
+            // A boundary follows an already settled ordered read, so this
+            // monotone latch needs no separate request-kind exclusion.
+            this.hasSettledSourceRequest = true
+            if (isOrdered) {
+              // An indexed suffix clears an unused prefix-loading latch.
+              // Boundary completion keeps it: no-index growth still needs it.
+              this.lastPrefixCount = prefixCount
+              try {
+                const prefix = this.subscription.readOrderedSnapshot({
+                  ...options,
+                  // An eager source holds the complete tie locally. Its index
+                  // can establish the leading boundary without sorting the
+                  // source again. On-demand reads retain exact prefix keys
+                  // in the full authored order to judge freshness during
+                  // retirement.
+                  orderBy: this.info.sourceHoldsAllRows
+                    ? options.orderBy!.slice(0, 1)
+                    : options.orderBy,
+                  // Provider limits include optimistic headroom. Those
+                  // extra local ranks do not prove a source boundary.
+                  limit: requestedCount ?? options.limit,
+                })
+                const boundary = prefix.at(-1)?.value
+                if (boundary) {
+                  this.settledSourceBoundary = boundary
+                  this.settledSourcePrefix = prefix
                 }
+              } catch (error) {
+                if (canSettleSynchronously) {
+                  synchronousCompletionFailure = { error }
+                  throw error
+                }
+                fail(error)
               }
             }
             if (
@@ -1319,7 +1331,7 @@ export class OrderedSourceLoader {
               return
             }
             if (isFullSource) this.coverSource([`held`, `complete`])
-            if (isOrderedRepair || kind === `ordered`) {
+            if (isOrdered) {
               continueOrStage(continuation(`boundary`), deferContinuation)
               return
             }
@@ -1397,10 +1409,7 @@ export class OrderedSourceLoader {
           this.moveWork({ kind: `idle` }, [`repair`])
         }
         this.recordRequestFailure(windowOperationGeneration)
-        this.failedAcquisitions.set(release, {
-          kind,
-          superseded: false,
-        })
+        this.failedAcquisitions.set(release, { kind })
         if (retryRepair) this.scheduleRepairRetry()
         throw error
       }
@@ -1428,7 +1437,7 @@ export class OrderedSourceLoader {
           }
           throw new OrderedPostSettlementError(error)
         }
-        return this.pending
+        return
       }
       const transport: Promise<void> = settlesAsync ? result : Promise.resolve()
       const participant = createDeferred<void>()
@@ -1453,7 +1462,7 @@ export class OrderedSourceLoader {
       }
       this.pending = tracked
       if (signal?.aborted) abort()
-      else signal?.addEventListener(`abort`, abort, { once: true })
+      else signal?.addEventListener(`abort`, abort)
       void transport.then(
         () => settle(() => complete(tracked)),
         (error) => settle(() => fail(error, tracked)),
@@ -1468,7 +1477,6 @@ export class OrderedSourceLoader {
         settlesAsync,
         options,
       )
-      return tracked
     } catch (error) {
       if (error instanceof OrderedPostSettlementError) throw error.cause
       if (error instanceof OrderedLoaderInvariantError) throw error

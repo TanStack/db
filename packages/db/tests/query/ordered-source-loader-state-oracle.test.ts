@@ -6,7 +6,13 @@ import {
   OrderedSourceLoader,
 } from '../../src/query/live/ordered-source-loader.js'
 import { PropRef } from '../../src/query/ir.js'
-import { captureMicrotaskErrors, flushPromises } from '../utils.js'
+import { LIVE_QUERY_INTERNAL } from '../../src/query/live/internal.js'
+import { getActivePublicationContext } from '../../src/scheduler.js'
+import {
+  captureMicrotaskErrors,
+  captureUnhandledRejections,
+  flushPromises,
+} from '../utils.js'
 import {
   isGeneratedOracleCampaign,
   oracleProperty,
@@ -17,22 +23,40 @@ import { createLiveQueryCollection } from '../../src/query/index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { createEffect } from '../../src/query/effect.js'
 import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
+import { withHistoryCleanup } from '../optimistic-history-oracle.js'
 import {
   compareAt,
   observeComparison,
   recordedComparison,
   rejectAt,
 } from './ordered-comparison-oracle.js'
-import { checkRetirementProgress } from './ordered-source-loader-state-model-oracle.js'
+import {
+  checkNativeReplayListenerFulfillment,
+  checkRetirementProgress,
+  enteredNativeReadTurnover,
+  enteredNativeReplayListenerState,
+  nativeReplayListenerState,
+  prefixHasLaterAppliedCoverage,
+} from './ordered-source-loader-state-model-oracle.js'
+import { receiveNativeReplayListenerOrder } from './ordered-replay-result-order-driver.js'
+import { receiveNativeReadTurnover } from './ordered-native-read-turnover-driver.js'
 import { receiveFullSourceRetryReplay } from './ordered-full-source-replay-driver.js'
 import {
   createDeferred,
   createOrderByInfo,
+  fakeOrderedLoaderSubscription,
 } from './ordered-source-loader-support.js'
+import type { NativeReadTurnoverOmission } from './ordered-native-read-turnover-driver.js'
+import type {
+  NativeReadTurnoverHistory,
+  NativeReplayListenerHistory,
+  PrefixAcquisitionScope,
+} from './ordered-source-loader-state-model-oracle.js'
+import type { NativeReplayListenerOmission } from './ordered-replay-result-order-driver.js'
 import type { DeltaEvent } from '../../src/query/effect.js'
+import type { Observation, Verdict } from '../oracle-property.js'
 import type { FullSourceRetryReplayHistory } from './ordered-full-source-replay-driver.js'
 import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
-import type { CollectionSubscription } from '../../src/collection/subscription.js'
 import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
 import type {
   Observed,
@@ -65,6 +89,14 @@ function tieValue(options: RequestOptions): unknown {
  *   replay reacquires its demand while it is still in flight. A request
  *   issued before the invalidation proves no current coverage, so it never
  *   retires them.
+ *   Once a growing repair chain succeeds, its settled smaller prefixes must
+ *   retire: its largest prefix covers them. Keeping their acquisition leases
+ *   would make the adapter repeat obsolete first-page work on later refetches.
+ *   Ordinary prefix growth has the same strict smaller/larger obligation.
+ *   The ledger checks it immediately after each prefix applies, before a
+ *   later repair or cleanup can hide a missed release. A later already-applied
+ *   covering prefix can retire an older request at that older request's own
+ *   completion; ties and unfinished acquisitions remain held.
  * - **No leak:** once loading is quiet and no failure blocks it, the loader
  *   holds nothing issued before its last successful authoritative read.
  *   Otherwise every later refetch would read that request again. A
@@ -93,6 +125,36 @@ function tieValue(options: RequestOptions): unknown {
  *   its participant. Neither a release's cleanup error nor a read the loader
  *   starts while handling it can replace that error. A dead request's failure
  *   belongs to its replay, and one a replay reacquired is absorbed.
+ *   A controlled release callback that still throws reports its exact error
+ *   once through the uncaught microtask channel. A successful stale finite
+ *   request stays fulfilled. Native Subscription catches adapter unload errors
+ *   before the loader, so this judges only the controlled callback boundary.
+ *   A synchronous start failure of an authoritative request, after a settled
+ *   source request, reaches its initiating call as that exact error. The
+ *   synchronous-start-failure property judges this identity.
+ * - **Abort and late answer:** a newer truncate aborts the prior in-flight
+ *   acquisitions before its replacement replay (subscription.ts, replay start).
+ *   An aborted participant resolves at its abort. Its late answer decides nothing
+ *   and issues no request (ARCHITECTURE.md, Source cancellation and Replay
+ *   participants and failure). Only the abort properties enable this dimension.
+ * - **Covering transport failure:** a full-source transport that fails after a
+ *   replay reacquired its demand keeps its coverage and its lease, so a later
+ *   window move releases nothing (ARCHITECTURE.md, Ordered requests: a
+ *   full-source transport that fails after a replay reacquired its demand leaves
+ *   the coverage and its lease in place).
+ * - **Participant of loadMore:** a driver's loadMore call that leaves its newest
+ *   request in flight returns that request's participant. The caller tracks the
+ *   returned promise (collection-subscriber.ts), so a window operation waits for
+ *   it (ARCHITECTURE.md, Atomic window publication: a window operation waits for
+ *   every participant of its chain). The law judges only driver calls.
+ * - **Boundary-read failure:** provider fulfillment does not establish usable
+ *   source coverage when the following local boundary read throws. The same
+ *   failed-acquisition law blocks ordinary retry and requires full-source
+ *   recovery on the next explicit operation. A synchronous result is still
+ *   provisional: the initiating call throws its original error and reports
+ *   no success. A Promise result rejects its held acquisition participant
+ *   with that same error. The directed histories observe this component
+ *   boundary; they do not establish a real host's public snapshot outcome.
  * - **Cost:** once loading is quiet and a bounded repair is available, an
  *   invalidation reads no full source, and it issues at most one chain (in
  *   this fake, a prefix, a tie, and a refill) per ordering epoch within
@@ -138,7 +200,14 @@ function tieValue(options: RequestOptions): unknown {
  * - **Progress:** once loading is quiet, an invalidation and an ordinary pass
  *   issue a read, unless a full-source read covers the source. A throwing
  *   release, a staged repair continuation, or a page that invalidated its
- *   own order must not leave a repair that nothing resumes.
+ *   own order must not leave a repair that nothing resumes. Loading is not
+ *   quiet while a truncate replay waits on an acquisition the provider never
+ *   answers: the replay publishes only after that acquisition settles
+ *   (ARCHITECTURE.md, Replay participants), the subscriber skips ordinary
+ *   passes while the replay is pending (collection-subscriber.ts,
+ *   loadMoreIfNeeded), and recovery from a silent provider belongs to the
+ *   adapter or the subscription lifecycle (ARCHITECTURE.md, Ordered requests,
+ *   continuation, and recovery).
  *
  * These laws came from a TLA+ model of the loader's request authority
  * (#2191). This property checks the real loader against them.
@@ -310,6 +379,13 @@ type LedgerRequest = {
   // A successful truncate replay reacquired the request's demand, even while
   // its own transport was still in flight.
   replayed: boolean
+  // The subscription aborted the acquisition's signal and then released it
+  // (subscription.ts, releaseAcquisition). An abort ends the load for core:
+  // its later answer decides nothing (ARCHITECTURE.md, Source cancellation).
+  aborted: boolean
+  // The provider answered an aborted acquisition after the abort.
+  lateAnswered: boolean
+  controller: AbortController
   // The provider never answers the request, like a lost segment.
   hung: boolean
   // The error the request failed with, if it failed.
@@ -348,6 +424,9 @@ type AuthorityCommand =
   | { type: `joinedIdle` }
   | { type: `truncate` }
   | { type: `replaySucceeds` }
+  // Aborts the oldest in-flight acquisition that is not the newest request, while
+  // a newer request is in flight (the subscription's per-acquisition abort).
+  | { type: `abortStale` }
   | { type: `replayFails` }
   | { type: `optimisticDeparture` }
   | { type: `sourceDelete`; react: boolean }
@@ -356,6 +435,8 @@ type AuthorityCommand =
   | { type: `dispose` }
   | { type: `startThrows` }
   | { type: `failOldestThrowingRecovery` }
+  // The provider answers an acquisition that a truncate aborted, after the abort.
+  | { type: `lateAnswer`; ok: boolean }
 
 type AuthorityCase = {
   indexed: boolean
@@ -365,9 +446,23 @@ type AuthorityCase = {
   settledFirst: boolean
   // The first release callback throws, as an adapter's cleanup can.
   releaseFault: boolean
+  // Omission keeps the historical first-release behavior. A targeted fault
+  // waits for the named controlled callback without consuming earlier releases.
+  releaseFaultTarget?: `none` | `first-release` | `stale-finite-self-release`
   // A bounded repair's prefix answers at once, as an eager indexed source
   // does, and its rows change graph input.
   syncRepair: boolean
+  // This directed component history fails one production boundary read after
+  // its provider has answered successfully. Both modes keep the same eager,
+  // indexed source; only the acquisition result's settlement changes.
+  boundaryReadFailure?: `literal-true` | `promise`
+  // The host's report callback throws on the first synchronous success of a
+  // loader request, as a host publication step can. The callback is the
+  // loader's `onResult`, so its exact error must reach the initiating call.
+  hostReportFault?: true
+  // The host attaches no handler to a held participant, so the loader's own
+  // handling is the only guard against an unhandled rejection.
+  unobservedHold?: true
   // The plan reads only the full source.
   requiresFullSource: boolean
   // The order source is filtered by a LEFT-joined source, whose pending
@@ -396,6 +491,16 @@ type AuthorityCase = {
   // That invalidation follows the callback's disposal, reentrant pass and
   // truncate instead of preceding them, as cleanup that resets first does.
   releaseInvalidatesLate?: boolean
+  // A newer truncate aborts every prior acquisition before the replacement
+  // replay (subscription.ts, replay start; ARCHITECTURE.md, Replay participants
+  // and failure). Only the abort properties enable it, so the shared grammar
+  // and its replay calibrations keep their histories.
+  abortsReplacedAcquisitions?: boolean
+  // The subscription's adapter starts a truncate synchronously inside its first
+  // loadSubset call, before that call returns its result. The sweep aborts the
+  // starting demand, so the loader sees a pre-aborted signal (subscription.ts,
+  // the truncate sweep and startSubsetDemand; ARCHITECTURE.md, Source cancellation).
+  truncatesAtStart?: boolean
   history: Array<AuthorityCommand>
 }
 
@@ -535,9 +640,28 @@ const authorityCaseFields = fc.record({
   history: fc.array(authorityCommand, { minLength: 1, maxLength: 16 }),
 })
 const authorityCaseArbitrary: fc.Arbitrary<AuthorityCase> =
-  authorityCaseFields.map(legalReleaseInvalidation)
+  authorityCaseFields.map(legalReleaseInvalidation, (history) => {
+    if (
+      (history as AuthorityCase).syncRepair &&
+      (history as AuthorityCase).releaseInvalidates
+    )
+      throw new Error(`An eager repair has no invalidating adapter unload.`)
+    return {
+      ...(history as AuthorityCase),
+      releaseInvalidates:
+        (history as AuthorityCase).releaseInvalidates ?? false,
+    }
+  })
 
 type AuthorityObservation = {
+  // The boundary-read adjunct receives the native-style logical retirement
+  // callback. Keep every invocation, including calls after owner retirement,
+  // separate from the physical release recorded by the shared ledger.
+  boundaryReadRetirements?: Array<{
+    request: number
+    retired: boolean
+    primaryFailure: boolean
+  }>
   supersededFailures: number
   // Superseded requests that failed after the repair that superseded them
   // succeeded: the premise of the strand law.
@@ -634,6 +758,39 @@ type RetirementReceiverCase = {
   boundaryTie: `none` | `before` | `after`
 }
 
+// These additional histories reuse the receiver's independent full-sort window,
+// exact callback deltas, and chosen-window settlement checks. The observations
+// below certify premises; they compute no expected rows.
+type RepairCompletionProbe = {
+  kind: `applied-prefix-move` | `applied-prefix-delete` | `unseen-boundary-tie`
+  reached: (cut: string) => void
+  diagnostic?: (fact: Record<string, unknown>) => void
+}
+
+// The adjunct grammar holds the first finite tie only after its rows apply.
+// Settling it before repair exercises retirement's ordinary pass; settling it
+// after repair exercises the obsolete request's own release. These are promise
+// settlement cuts, not held row application or an already-published window.
+type FiniteRetirementSettlement = `before-repair` | `after-repair`
+
+// This adjunct starts only after initial-query readiness. Its input chooses
+// external outcomes and schedules, not loader or builder state. P applies its
+// exact ordinary answer but holds its Promise while a source mutation starts R.
+// B retries/supersedes after R answers. The existing full-provider sort predicts
+// each public window; native request facts certify only receiving premises.
+type ReadyOrdinaryRetryCase = {
+  repairOutcome: 'success' | 'failure'
+  ordinarySettlement: 'before-retry' | 'after-retry'
+  ordinaryOutcome: 'success' | 'failure'
+  retryOutcome: 'success' | 'failure'
+  sourceChange: 'move' | 'delete'
+  direction: 'asc' | 'desc'
+  // Only B uses the foreign Collection's actual publication callback. W1
+  // remains standalone, so this axis changes only the retry's receiving cut.
+  invocation?: 'unrelated-publication'
+  reached: () => void
+}
+
 // Both real consumers receive the same legal history and shared judgments.
 // The provider keeps the next row uninstalled, then unload moves the repaired
 // prefix behind it. No later external graph input is supplied. A held answer
@@ -645,6 +802,105 @@ type RetirementReceiverCase = {
 // supersedes a held answer. The next acquisition starts its own prefix
 // before any tie or refill. If the held answer rejects after applying writes,
 // the raw source can advance and the preceding complete window stays public.
+type NativeRestartWindowModel = {
+  rows: ReadonlyArray<{ id: number; rank: number }>
+  window: { offset: number; limit: number }
+}
+type NativeRestartWindowObservation = {
+  outcome: { ok: true } | { ok: false; error: unknown }
+  status: string
+  rows: ReadonlyArray<{ id: number; rank: number }>
+  window: { offset: number; limit: number } | undefined
+  lastCallbackRows: ReadonlyArray<{ id: number; rank: number }> | undefined
+}
+
+// The receiver supplies its independent provider-truth full sort, not rows
+// inferred from an acquisition or production cursor. This one public judgment
+// is used by normal execution and by corrupted-observation calibration.
+function judgeNativeRestartWindow(
+  actual: NativeRestartWindowObservation,
+  model: NativeRestartWindowModel,
+): Verdict {
+  const expected: NativeRestartWindowObservation = {
+    outcome: { ok: true },
+    status: `ready`,
+    rows: model.rows,
+    window: model.window,
+    lastCallbackRows: model.rows,
+  }
+  return isDeepStrictEqual(actual, expected)
+    ? { kind: `pass` }
+    : {
+        kind: `violation`,
+        law: `restart complete-window publication`,
+        checkpoint: `fresh sync run after cleanup`,
+        difference: `The restarted live-query Collection did not publish its own complete initial window.`,
+        values: { actual, expected },
+      }
+}
+
+// The added receiver histories retain source observations separately from the
+// existing full-sort judgment. This input controls external answer timing and
+// numeric data only; it reads no loader or builder state.
+type SuccessorCoverageHistory = {
+  mode: `page-tie` | `covered-prefix` | `full-source`
+  direction: `asc` | `desc`
+  offset: 0 | 1
+  limit: 1 | 2
+  translation: number
+  step: number
+  multiplicity: 2 | 3
+  keyPosition: `before` | `after`
+  answerOrder: `before-B` | `after-B`
+}
+type SuccessorRequestObservation = {
+  index: number
+  finished: boolean
+  outcome: `pending` | `fulfilled` | `rejected`
+  applied: boolean
+  role: `ordinary` | `held-finite` | `source-gated`
+  resultKind: string
+  done: Promise<void>
+  options: {
+    refetch: boolean
+    ordered: boolean
+    filtered: boolean
+    cursor: boolean
+    limit: number | undefined
+    offset: number | undefined
+  }
+}
+type SuccessorCoverageInput = {
+  history: SuccessorCoverageHistory
+  observe: (checkpoint: string, value: unknown) => void
+  reached: (
+    cut:
+      | `finite applied with result held`
+      | `repair applied before A`
+      | `A source gate held`
+      | `old finite fulfilled before B`
+      | `later page end omits a tie peer`
+      | `public windows compared at source fixed point`,
+  ) => void
+  requests: Array<SuccessorRequestObservation>
+}
+
+// This is the receiver's existing independent finite full-sort rule, factored
+// for the target history and already-covered/full-source neighbors. Its input
+// is provider truth, never production's boundary or installed rows.
+function successorReferenceWindow(
+  rows: Iterable<{ id: number; rank: number }>,
+  direction: `asc` | `desc`,
+  offset: number,
+  limit: number,
+) {
+  const sign = direction === `asc` ? 1 : -1
+  return [...rows]
+    .sort((a, b) => sign * (a.rank - b.rank) || a.id - b.id)
+    .slice(offset, offset + limit)
+    .map(({ id, rank }) => ({ id, rank }))
+}
+
 async function checkRetirementReceiver(
   scenario: RetirementReceiverCase,
   reached: (
@@ -662,15 +918,111 @@ async function checkRetirementReceiver(
       | `evict-tie-release`
       | `held-replay`,
   ) => void,
+  finiteRetirement?: {
+    settlement: FiniteRetirementSettlement
+    reached: () => void
+    olderPublicationHoldReached?: () => void
+    failedSupersession?: {
+      kind:
+        | `provider-throw`
+        | `provider-reject`
+        | `graph-call-throw`
+        | `graph-native-throw`
+      reached: (cut: `older held` | `newer failed` | `older settled`) => void
+      hostRejections?: (reasons: ReadonlyArray<unknown>) => void
+      // This additive receiving path cleans up inside the native projection.
+      // It judges the next run, without choosing error precedence for the old.
+      restartAfterCleanup?: {
+        reached: (
+          cut: `cleanup before throw` | `cleaned-up` | `restarted`,
+        ) => void
+        observe: (
+          actual: NativeRestartWindowObservation,
+          model: NativeRestartWindowModel,
+        ) => void
+      }
+    }
+    // A later ordinary cursor page stays pending after the repair finished.
+    // The old finite answer then settles before a second larger window starts.
+    ordinarySuccessor?: {
+      direction: `asc` | `desc`
+      // The default still supplies both bounds on every move. The separate
+      // partial-window history omits only its second ordinary move's offset.
+      partialSecond?: boolean
+      coverage?: SuccessorCoverageInput
+      reached: () => void
+    }
+    retryPublication?: ReadyOrdinaryRetryCase
+    diagnostic?: (event: Record<string, unknown>) => void
+  },
+  repairCompletion?: RepairCompletionProbe,
 ): Promise<void> {
+  const successorCoverage = finiteRetirement?.ordinarySuccessor?.coverage
+  const finiteSettlement = finiteRetirement?.settlement
+  const ordinarySuccessor = finiteRetirement?.ordinarySuccessor
+  const retryPublication = finiteRetirement?.retryPublication
+  let cleanupRetryInvocation: (() => Promise<void>) | undefined
+  // flushPromises schedules one setTimeout(0) host turn. Only this adjunct
+  // freezes host timers to hold the 250/500 ms repair backoff. Schedule the
+  // same zero turn, then advance by exactly zero; native Promise, receipt,
+  // and event continuations still run. No result depends on elapsed latency.
+  const flushReceiverPromises = retryPublication
+    ? async () => {
+        const nextTurn = flushPromises()
+        await vi.advanceTimersByTimeAsync(0)
+        await nextTurn
+      }
+    : flushPromises
+  const failedSupersession = finiteRetirement?.failedSupersession
+  const supersessionFailure = new Error(`superseding window failed`)
+  let supersessionHostErrors:
+    ReturnType<typeof captureUnhandledRejections> | undefined
+  let failNextSupersedingAcquisition = false
+  let supersedingAcquisitionFailures = 0
+  let supersedingProjectionTarget: number | undefined
+  let supersedingProjectionArmed = false
+  let supersedingProjectionFailures = 0
+  let insideSupersedingWindowCall = false
+  let projectionThrewInsideWindowCall = false
+  let nativeSupersedingDeliveries = 0
+  let nativeSupersedingReceiptWasLiteral = false
+  let cleanupDuringSupersession: Promise<void> | undefined
+  let cleanupFromNativeProjection: (() => void) | undefined
+  const direction =
+    ordinarySuccessor?.direction ?? retryPublication?.direction ?? `asc`
+  const directionFactor = direction === `asc` ? 1 : -1
+  let requestedLimit: number = scenario.limit
   type Row = { id: number; rank: number }
+  const coverageHistory = successorCoverage?.history
+  const rankValue = (value: number) =>
+    coverageHistory
+      ? coverageHistory.translation + coverageHistory.step * value
+      : value
   const windowOffset =
     scenario.kind === `collection-window`
       ? 1 - scenario.offset
       : scenario.offset
   const truth = new Map<number, Row>(
-    [1, 2, 3, 4, 5, 6, 7].map((id) => [id, { id, rank: id }]),
+    // The applied-prefix overlap needs a later unknown replacement even at
+    // offset 1 / width 2; the old seven-row domain remains unchanged by default.
+    Array.from(
+      { length: repairCompletion || retryPublication ? 16 : 7 },
+      (_, i) => i + 1,
+    ).map((id) => [id, { id, rank: rankValue(id) }]),
   )
+  if (coverageHistory) {
+    const p = scenario.offset + scenario.limit
+    const firstLaterRank = direction === `asc` ? p + 2 : 6 - p
+    for (let index = 0; index < coverageHistory.multiplicity - 1; index++) {
+      const id = coverageHistory.keyPosition === `before` ? -index : 100 + index
+      truth.set(id, { id, rank: rankValue(firstLaterRank) })
+    }
+  }
+  if (successorCoverage)
+    successorCoverage.observe(
+      `provider truth geometry before acquisition`,
+      [...truth.values()].map((row) => ({ ...row })),
+    )
   // The repair reads the current window's prefix. After row 1 moves, rows 2
   // onward fill it, so its last row ranks prefixSize + 1, or prefixSize when
   // row 0 joins it before that boundary row.
@@ -682,14 +1034,66 @@ async function checkRetirementReceiver(
     truth.set(0, { id: 0, rank: prefixSize })
   }
   const byOrder = (left: Row, right: Row) =>
-    left.rank - right.rank || left.id - right.id
+    directionFactor * (left.rank - right.rank) || left.id - right.id
   const installed = new Map<number, Row>()
   const starts: Array<number> = []
   const publications: Array<{ at: number; rows: Array<Row> }> = []
+  const collectionCallbacks: Array<{
+    at: number
+    armed: boolean
+    status: string
+    stateRevision: number
+    layoutRevision: number
+    keys: Array<string | number>
+    rows: Array<Row>
+    expectedRows: Array<Row>
+    changes: Array<{
+      type: string
+      key: string | number
+      value: Row
+      previousValue: Row | undefined
+    }>
+  }> = []
   const effectRows = new Map<number, Row>()
   const effectEvents: Array<DeltaEvent<Row, number>> = []
   const replacement = createDeferred()
   const successor = createDeferred()
+  const finiteAnswer = createDeferred()
+  const ordinaryAnswer = createDeferred()
+  const retryRepairAnswer = createDeferred()
+  const ordinaryFailure = new Error('older ordinary acquisition failed')
+  const retryRepairFailure = new Error('newer authoritative repair failed')
+  const retryFailure = new Error('explicit replacement acquisition failed')
+  const ordinaryAppliedRows: Array<Row> = []
+  let retryRepairArmed = false
+  let retryRepairOptions: LoadSubsetOptions | undefined
+  let retryRepairApplied = false
+  let retryRepairSettled = false
+  let retryCallStarted = false
+  let retryFailureApplied = false
+  let retryMutationInProgress = false
+  const retryMutationKeys = new Set<number>()
+  const retrySentMutationKeys = new Set<number>()
+  let holdOrdinary = false
+  const ordinaryRequests: Array<{
+    options: LoadSubsetOptions
+    settled: boolean
+    applied?: boolean
+  }> = []
+  // Without a tie, the first prefix's last key is offset + limit. Its tie
+  // acquisition has already contributed that row before we hold settlement.
+  const movedId = finiteSettlement
+    ? [...truth.values()].sort(byOrder)[scenario.offset + scenario.limit - 1]!
+        .id
+    : 1
+  let heldFiniteOptions: LoadSubsetOptions | undefined
+  let heldFiniteApplied = false
+  let finiteAnswerResolved = false
+  let fulfilledRepairLoads = 0
+  let pendingRepairLoads = 0
+  let fullSourceLoads = 0
+  let targetedUnloadInProgress = false
+  let targetedSentDelete = false
   const replacementError = new Error(`replacement acquisition failed`)
   const effectErrors: Array<Error> = []
   let heldAnswers = 0
@@ -700,6 +1104,47 @@ async function checkRetirementReceiver(
   let supersedingInvalidation: number | undefined
   let firstSuccessorStartsRepair: boolean | undefined
   let armed = false
+  let diagnosticSequence = 0
+  // These optional facts diagnose the new receiving schedule. They supply no
+  // expected answer, change no semantic clock, and are absent in old histories.
+  const diagnose = (
+    kind: string,
+    details: Record<string, unknown> = {},
+  ): void => {
+    if (!finiteRetirement?.diagnostic) return
+    finiteRetirement.diagnostic({
+      sequence: ++diagnosticSequence,
+      at: clock,
+      kind,
+      receiver: scenario.kind,
+      settlement: finiteSettlement,
+      armed,
+      heldFiniteApplied,
+      finiteAnswerResolved,
+      fulfilledRepairLoads,
+      pendingRepairLoads,
+      starts: [...starts],
+      unloaded,
+      ...details,
+    })
+  }
+  const copyRow = ({ id, rank }: Row): Row => ({ id, rank })
+  const appliedPrefixOverlap =
+    repairCompletion !== undefined &&
+    repairCompletion.kind !== `unseen-boundary-tie`
+  const unseenBoundaryTie = repairCompletion?.kind === `unseen-boundary-tie`
+  let heldAppliedRows: Array<Row> = []
+  let heldAppliedOptions: LoadSubsetOptions | undefined
+  const receivedInvalidatedKeys = new Set<number>()
+  // Callback writes remain observations across Promise settlement cuts.
+  const repairObservation = {
+    heldAppliedReceipt: false,
+    heldAppliedResultSettled: false,
+    applyingPrefixInvalidation: false,
+    appliedResultReleased: false,
+    acquisitionBeforeAppliedResultRelease: false,
+    boundaryPeerApplied: false,
+  }
   let sync!: Parameters<SyncConfig<Row, number>[`sync`]>[0]
   const source = createCollection<Row, number>({
     getKey: (row) => row.id,
@@ -712,77 +1157,381 @@ async function checkRetirementReceiver(
         operations.markReady()
         return {
           loadSubset: (options) => {
-            const at = ++clock
-            // A repair reissues the window's whole prefix. A larger refetch
-            // prefix is a step of a running chain, such as unindexed growth,
-            // so it cannot start the replacement.
-            const startsRepair =
-              options.refetch === true &&
-              options.where === undefined &&
-              options.cursor === undefined &&
-              (options.limit === scenario.offset + scenario.limit ||
-                options.limit === windowOffset + scenario.limit)
-            if (startsRepair) starts.push(at)
-            if (supersedingInvalidation !== undefined) {
-              firstSuccessorStartsRepair ??= startsRepair
-            }
-            const deliver = () => {
-              if (options.signal?.aborted) return true
-              const matching = [...truth.values()]
-                .filter(
-                  (row) =>
-                    (!options.where ||
-                      evaluateReferenceExpression(options.where, row) ===
-                        true) &&
-                    (!options.cursor ||
-                      evaluateReferenceExpression(
-                        options.cursor.whereFrom,
-                        row,
-                      ) === true),
-                )
-                .sort(byOrder)
-              const offset = options.cursor ? 0 : (options.offset ?? 0)
-              const rows = matching.slice(
-                offset,
-                options.limit === undefined
-                  ? undefined
-                  : offset + options.limit,
-              )
-              operations.begin()
-              for (const value of rows) {
-                if (installed.get(value.id) === value) continue
-                operations.write({
-                  type: installed.has(value.id) ? `update` : `insert`,
-                  value: { ...value },
-                })
-                installed.set(value.id, value)
+            const requestObservation: SuccessorRequestObservation | undefined =
+              successorCoverage
+                ? {
+                    index: successorCoverage.requests.length,
+                    finished: false,
+                    outcome: `pending`,
+                    applied: false,
+                    role: `ordinary`,
+                    resultKind: `starting`,
+                    done: Promise.resolve(),
+                    options: {
+                      refetch: options.refetch === true,
+                      ordered: options.orderBy !== undefined,
+                      filtered: options.where !== undefined,
+                      cursor: options.cursor !== undefined,
+                      limit: options.limit,
+                      offset: options.offset,
+                    },
+                  }
+                : undefined
+            if (requestObservation)
+              successorCoverage!.requests.push(requestObservation)
+            const result = (() => {
+              const at = ++clock
+              if (failNextSupersedingAcquisition && failedSupersession) {
+                failNextSupersedingAcquisition = false
+                supersedingAcquisitionFailures++
+                if (failedSupersession.kind === `provider-throw`)
+                  throw supersessionFailure
+                return Promise.reject(supersessionFailure)
               }
-              return operations.commit()
-            }
-            if (
-              (invalidation !== undefined || replay.started) &&
-              scenario.holdReplacement
-            ) {
-              heldAnswers++
-              const gate =
-                supersedingInvalidation === undefined ? replacement : successor
-              return gate.promise.then(async () => {
-                // An adapter may apply rows before a failed acquisition. That
-                // advances the raw source but does not establish coverage.
-                await deliver()
-                if (scenario.replacementOutcome === `failure`)
-                  throw replacementError
+              if (
+                finiteSettlement &&
+                options.orderBy === undefined &&
+                options.where === undefined
+              )
+                fullSourceLoads++
+              // A repair reissues the window's whole prefix. A larger refetch
+              // prefix is a step of a running chain, such as unindexed growth,
+              // so it cannot start the replacement.
+              const startsRepair =
+                options.refetch === true &&
+                options.where === undefined &&
+                options.cursor === undefined &&
+                (options.limit === scenario.offset + scenario.limit ||
+                  options.limit === windowOffset + scenario.limit)
+              if (startsRepair) starts.push(at)
+              diagnose(`adapter-load-start`, {
+                requestAt: at,
+                startsRepair,
+                refetch: options.refetch === true,
+                ordered: options.orderBy !== undefined,
+                filtered: options.where !== undefined,
+                cursor: options.cursor !== undefined,
+                limit: options.limit,
+                offset: options.offset,
               })
-            }
-            return scenario.synchronous
-              ? deliver()
-              : Promise.resolve().then(async () => {
-                  await deliver()
+              if (supersedingInvalidation !== undefined) {
+                firstSuccessorStartsRepair ??= startsRepair
+                if (
+                  appliedPrefixOverlap &&
+                  !repairObservation.appliedResultReleased
+                )
+                  repairObservation.acquisitionBeforeAppliedResultRelease = true
+              }
+              // Equal leading values have no provider key-order promise. The
+              // graph's public stable key order still comes from byOrder above.
+              const providerOrder = unseenBoundaryTie
+                ? (left: Row, right: Row) => {
+                    for (const term of options.orderBy ?? []) {
+                      const a = evaluateReferenceExpression(
+                        term.expression,
+                        left,
+                      )
+                      const b = evaluateReferenceExpression(
+                        term.expression,
+                        right,
+                      )
+                      if (typeof a !== `number` || typeof b !== `number`)
+                        throw new Error(`numeric repair-completion source only`)
+                      const compared =
+                        (a - b) *
+                        (term.compareOptions.direction === `desc` ? -1 : 1)
+                      if (compared) return compared
+                    }
+                    return right.id - left.id
+                  }
+                : byOrder
+              const select = () => {
+                const matching = [...truth.values()]
+                  .filter(
+                    (row) =>
+                      (!options.where ||
+                        evaluateReferenceExpression(options.where, row) ===
+                          true) &&
+                      (!options.cursor ||
+                        evaluateReferenceExpression(
+                          options.cursor.whereFrom,
+                          row,
+                        ) === true),
+                  )
+                  .sort(providerOrder)
+                const offset = options.cursor ? 0 : (options.offset ?? 0)
+                return matching.slice(
+                  offset,
+                  options.limit === undefined
+                    ? undefined
+                    : offset + options.limit,
+                )
+              }
+              // Apply A's answer while its options are current. Holding only its
+              // returned Promise later permits a source mutation without any
+              // stale answer overwriting the new source fact.
+              const selectedAtRequest = appliedPrefixOverlap
+                ? select().map(copyRow)
+                : undefined
+              const deliver = () => {
+                if (options.signal?.aborted) return true
+                const rows = selectedAtRequest ?? select()
+                if (
+                  successorCoverage &&
+                  requestObservation?.role === `source-gated`
+                ) {
+                  const end = rows.at(-1)
+                  const omittedPeer =
+                    end &&
+                    [...truth.values()].some(
+                      (row) =>
+                        row.rank === end.rank &&
+                        !rows.some((supplied) => supplied.id === row.id) &&
+                        !installed.has(row.id),
+                    )
+                  successorCoverage.observe(
+                    `successor later-page incidence`,
+                    structuredClone({
+                      rows: rows.map(copyRow),
+                      omittedPeer: !!omittedPeer,
+                      truth: [...truth.values()].map(copyRow),
+                    }),
+                  )
+                  if (omittedPeer)
+                    successorCoverage.reached(`later page end omits a tie peer`)
+                }
+                if (
+                  unseenBoundaryTie &&
+                  options.where !== undefined &&
+                  options.orderBy === undefined &&
+                  rows.some((row) => row.id === 0)
+                )
+                  repairObservation.boundaryPeerApplied = true
+                operations.begin()
+                for (const value of rows) {
+                  if (installed.get(value.id) === value) continue
+                  operations.write({
+                    type: installed.has(value.id) ? `update` : `insert`,
+                    value: { ...value },
+                  })
+                  installed.set(value.id, value)
+                }
+                diagnose(`adapter-rows-before-commit`, {
+                  requestAt: at,
+                  rows: rows.map(copyRow),
                 })
+                const nativeSupersedingDelivery =
+                  failedSupersession?.kind === `graph-native-throw` &&
+                  supersedingProjectionArmed &&
+                  insideSupersedingWindowCall &&
+                  rows.some(({ id }) => id === supersedingProjectionTarget)
+                if (nativeSupersedingDelivery) nativeSupersedingDeliveries++
+                const receipt = operations.commit()
+                if (requestObservation) {
+                  if (receipt === true) requestObservation.applied = true
+                  else
+                    void receipt.then(
+                      () => {
+                        requestObservation.applied = true
+                      },
+                      () => undefined,
+                    )
+                }
+                if (nativeSupersedingDelivery) {
+                  nativeSupersedingReceiptWasLiteral = receipt === true
+                  diagnose(`native-superseding-provider-return`, {
+                    requestAt: at,
+                    target: supersedingProjectionTarget,
+                    receiptWasLiteral: receipt === true,
+                  })
+                }
+                return receipt
+              }
+              if (
+                finiteSettlement &&
+                heldFiniteOptions === undefined &&
+                options.refetch !== true &&
+                options.orderBy === undefined &&
+                options.where !== undefined
+              ) {
+                heldFiniteOptions = options
+                if (requestObservation) requestObservation.role = `held-finite`
+                const applied = scenario.synchronous
+                  ? deliver()
+                  : Promise.resolve().then(async () => {
+                      await deliver()
+                    })
+                const answer = Promise.resolve(applied).then(() => {
+                  heldFiniteApplied = true
+                  diagnose(`initial-finite-rows-applied`, {
+                    requestAt: at,
+                    installedRows: [...installed.values()].map(copyRow),
+                  })
+                  return finiteAnswer.promise
+                })
+                if (finiteRetirement.diagnostic)
+                  void answer.then(
+                    () => diagnose(`old-finite-returned-promise-fulfilled`),
+                    (error: unknown) =>
+                      diagnose(`old-finite-returned-promise-rejected`, {
+                        error:
+                          error instanceof Error
+                            ? { name: error.name, message: error.message }
+                            : String(error),
+                      }),
+                  )
+                return answer
+              }
+              if (
+                retryPublication &&
+                retryRepairArmed &&
+                options.refetch === true &&
+                options.orderBy !== undefined &&
+                options.where === undefined &&
+                options.cursor === undefined
+              ) {
+                retryRepairArmed = false
+                retryRepairOptions = options
+                return Promise.resolve(deliver())
+                  .then(() => {
+                    retryRepairApplied = true
+                    return retryRepairAnswer.promise
+                  })
+                  .then(() => {
+                    retryRepairSettled = true
+                    if (retryPublication.repairOutcome === 'failure')
+                      throw retryRepairFailure
+                  })
+              }
+              if (
+                retryPublication &&
+                retryCallStarted &&
+                retryPublication.retryOutcome === 'failure' &&
+                !retryFailureApplied
+              ) {
+                retryFailureApplied = true
+                return Promise.resolve(deliver()).then(() => {
+                  throw retryFailure
+                })
+              }
+              if (
+                (ordinarySuccessor || retryPublication) &&
+                holdOrdinary &&
+                (successorCoverage !== undefined ||
+                  (options.refetch !== true &&
+                    options.orderBy !== undefined &&
+                    (retryPublication || options.cursor !== undefined)))
+              ) {
+                const request: (typeof ordinaryRequests)[number] = {
+                  options,
+                  settled: false,
+                }
+                ordinaryRequests.push(request)
+                if (requestObservation && successorCoverage)
+                  requestObservation.role = `source-gated`
+                if (retryPublication) {
+                  // Capture only P. A later B acquisition must answer normally.
+                  holdOrdinary = false
+                  ordinaryAppliedRows.push(...select().map(copyRow))
+                  return Promise.resolve(deliver())
+                    .then(() => {
+                      request.applied = true
+                      return ordinaryAnswer.promise
+                    })
+                    .then(
+                      () => {
+                        request.settled = true
+                      },
+                      (error: unknown) => {
+                        request.settled = true
+                        throw error
+                      },
+                    )
+                }
+                // Do not apply the newer page before the two window calls.
+                // Every answer still fulfills its real request and applied receipt.
+                return ordinaryAnswer.promise.then(async () => {
+                  await deliver()
+                  request.settled = true
+                })
+              }
+              if (
+                (invalidation !== undefined || replay.started) &&
+                scenario.holdReplacement
+              ) {
+                heldAnswers++
+                const gate =
+                  supersedingInvalidation === undefined
+                    ? replacement
+                    : successor
+                if (appliedPrefixOverlap && gate === replacement) {
+                  heldAppliedOptions = options
+                  heldAppliedRows = selectedAtRequest!.map(copyRow)
+                  return Promise.resolve(deliver()).then(() => {
+                    repairObservation.heldAppliedReceipt = true
+                    repairCompletion.reached(
+                      `A rows applied with result pending`,
+                    )
+                    repairCompletion.diagnostic?.({
+                      cut: `A applied`,
+                      at,
+                      rows: heldAppliedRows.map(copyRow),
+                      source: [...installed.values()].map(copyRow),
+                    })
+                    return replacement.promise.then(() => {
+                      repairObservation.heldAppliedResultSettled = true
+                    })
+                  })
+                }
+                return gate.promise.then(async () => {
+                  // An adapter may apply rows before a failed acquisition. That
+                  // advances the raw source but does not establish coverage.
+                  await deliver()
+                  if (scenario.replacementOutcome === `failure`)
+                    throw replacementError
+                })
+              }
+              const deliveredResult = scenario.synchronous
+                ? deliver()
+                : Promise.resolve().then(async () => {
+                    await deliver()
+                  })
+              if (finiteSettlement && options.refetch === true) {
+                pendingRepairLoads++
+                const completed = () => {
+                  pendingRepairLoads--
+                  fulfilledRepairLoads++
+                  diagnose(`newer-repair-answer-fulfilled`, { requestAt: at })
+                }
+                if (deliveredResult instanceof Promise)
+                  return deliveredResult.then(completed)
+                completed()
+              }
+              return deliveredResult
+            })()
+            if (requestObservation) {
+              requestObservation.resultKind =
+                result instanceof Promise ? `Promise` : `literal-true`
+              requestObservation.done = Promise.resolve(result).then(
+                () => {
+                  requestObservation.finished = true
+                  requestObservation.outcome = `fulfilled`
+                },
+                () => {
+                  requestObservation.finished = true
+                  requestObservation.outcome = `rejected`
+                },
+              )
+            }
+            return result
           },
-          unloadSubset: () => {
+          unloadSubset: (options) => {
+            // Earlier settled acquisitions also retire. Only the exact held
+            // finite acquisition may perform this adjunct's eviction.
+            if (finiteSettlement && options !== heldFiniteOptions) return
             if (!armed || unloaded !== undefined) return
             unloaded = ++clock
+            diagnose(`target-unload-enter`, { movedId })
             reached(`release`)
             if (scenario.unloadChange === `truncate`) {
               // The source discards its installed baseline while the loader
@@ -831,7 +1580,7 @@ async function checkRetirementReceiver(
               // boundary row; the provider keeps both.
               const evicted =
                 scenario.unloadChange === `evict`
-                  ? truth.get(1)!
+                  ? truth.get(movedId)!
                   : ties.find((row) => !prefix.includes(row))
               if (evicted && installed.delete(evicted.id)) {
                 if (scenario.unloadChange === `evict-tie`) {
@@ -839,7 +1588,19 @@ async function checkRetirementReceiver(
                 }
                 operations.write({ type: `delete`, value: { ...evicted } })
               }
-              operations.commit()
+              targetedUnloadInProgress = finiteSettlement !== undefined
+              try {
+                operations.commit()
+              } finally {
+                targetedUnloadInProgress = false
+              }
+              diagnose(`target-unload-commit-return`, {
+                movedId,
+                targetedSentDelete,
+                installedRows: [...installed.values()].map(copyRow),
+              })
+              if (finiteSettlement && targetedSentDelete)
+                finiteRetirement.reached()
               return
             }
             invalidation = unloaded
@@ -869,17 +1630,135 @@ async function checkRetirementReceiver(
       },
     },
   })
-  const query = (q: InitialQueryBuilder) =>
-    q
+  // This recorder supplies reach only. It delegates the real receiving
+  // callback unchanged; neither the full-sort model nor the work comparison
+  // reads it. Installed source rows alone would not establish that D2 had
+  // received the evicted key. The actual sentRows argument supplies that fact.
+  const onSourceChanges = OrderedSourceLoader.prototype.onSourceChanges
+  const sourceChangesSpy =
+    finiteSettlement || appliedPrefixOverlap
+      ? vi
+          .spyOn(OrderedSourceLoader.prototype, `onSourceChanges`)
+          .mockImplementation(function (
+            this: OrderedSourceLoader,
+            changes,
+            sentRows,
+            hasOptimisticOverlay,
+          ) {
+            if (retryMutationInProgress) {
+              for (const change of changes) {
+                if (
+                  retryMutationKeys.has(Number(change.key)) &&
+                  sentRows?.has(change.key)
+                )
+                  retrySentMutationKeys.add(Number(change.key))
+              }
+            }
+            if (repairObservation.applyingPrefixInvalidation) {
+              for (const change of changes) {
+                const applied = heldAppliedRows.find(
+                  (row) => row.id === change.key,
+                )
+                const sent = sentRows?.get(change.key)
+                if (
+                  applied &&
+                  sent &&
+                  sent.rank === applied.rank &&
+                  (change.type === `delete` || change.value.rank !== sent.rank)
+                )
+                  receivedInvalidatedKeys.add(applied.id)
+              }
+            }
+            if (
+              targetedUnloadInProgress &&
+              changes.some(
+                (change) => change.type === `delete` && change.key === movedId,
+              )
+            ) {
+              const previous = sentRows?.get(movedId)
+              const boundary = [...truth.values()]
+                .sort(byOrder)
+                .slice(0, prefixSize)
+                .at(-1)
+              if (
+                heldFiniteApplied &&
+                previous !== undefined &&
+                typeof previous.rank === `number` &&
+                boundary !== undefined &&
+                directionFactor * (previous.rank - boundary.rank) > 0
+              )
+                targetedSentDelete = true
+              diagnose(`target-source-delete-received`, {
+                previous: previous && { id: previous.id, rank: previous.rank },
+                boundary: boundary && copyRow(boundary),
+                changes: changes.map(({ type, key, value }) => ({
+                  type,
+                  key,
+                  value: { id: value.id, rank: value.rank },
+                })),
+                targetedSentDelete,
+              })
+            }
+            return onSourceChanges.call(
+              this,
+              changes,
+              sentRows,
+              hasOptimisticOverlay,
+            )
+          })
+      : undefined
+  const query = (q: InitialQueryBuilder) => {
+    const ordered = q
       .from({ row: source })
-      .orderBy(({ row }) => row.rank)
+      .orderBy(({ row }) => row.rank, direction)
       .offset(scenario.offset)
       .limit(scenario.limit)
-      .select(({ row }) => ({ id: row.id, rank: row.rank }))
+    if (failedSupersession?.kind === `graph-native-throw`) {
+      // Runtime fn.select is a public user callback in the actual D2 graph.
+      // The target is absent before B starts, so no earlier row or projection
+      // can consume this fault. No graph method or Subscription is replaced.
+      return ordered.fn.select(({ row }) => {
+        if (
+          supersedingProjectionArmed &&
+          row.id === supersedingProjectionTarget
+        ) {
+          supersedingProjectionArmed = false
+          supersedingProjectionFailures++
+          projectionThrewInsideWindowCall = insideSupersedingWindowCall
+          diagnose(`native-superseding-projection-throw`, {
+            row: copyRow(row),
+            insideSupersedingWindowCall,
+            nativeSupersedingDeliveries,
+            nativeSupersedingReceiptWasLiteral,
+          })
+          cleanupFromNativeProjection?.()
+          throw supersessionFailure
+        }
+        return { id: row.id, rank: row.rank }
+      })
+    }
+    return ordered.select(({ row }) => ({ id: row.id, rank: row.rank }))
+  }
   const live =
     scenario.kind === `effect`
       ? undefined
       : createLiveQueryCollection({ query })
+  if (failedSupersession?.restartAfterCleanup && live) {
+    cleanupFromNativeProjection = () => {
+      // cleanup() is public and this receiver has only a direct subscriber.
+      // No restart occurs inside this callback or an active cleanup callback.
+      cleanupDuringSupersession = live.cleanup()
+      void cleanupDuringSupersession.catch(() => undefined)
+      compareAt(
+        `native cleanup: discarded run before projection throws`,
+        () => {
+          expect(insideSupersedingWindowCall).toBe(true)
+          expect(heldFiniteOptions?.signal?.aborted).toBe(true)
+        },
+      )
+      failedSupersession.restartAfterCleanup!.reached(`cleanup before throw`)
+    }
+  }
   let move:
     | {
         at: number
@@ -897,18 +1776,83 @@ async function checkRetirementReceiver(
   }
   const rawRows = () =>
     source.toArray.map(({ id, rank }) => ({ id, rank })).sort(byOrder)
+  const expected = (offset = windowOffset) =>
+    successorReferenceWindow(truth.values(), direction, offset, requestedLimit)
+  const stopLiveStatusDiagnostic = finiteRetirement?.diagnostic
+    ? live?.on(`status:change`, ({ previousStatus, status }) => {
+        diagnose(`live-status-change`, {
+          previousStatus,
+          status,
+          rows: visible(),
+        })
+      })
+    : undefined
   const recordPublication = () => {
     if (armed) publications.push({ at: ++clock, rows: visible() })
+    if (finiteRetirement?.diagnostic)
+      diagnose(`receiver-callback-snapshot`, {
+        recorded: armed,
+        rows: visible(),
+        collectionStatus: live?.status,
+        publicationCount: publications.length,
+      })
   }
-  const listener = live?.subscribeChanges(recordPublication, {
-    includeInitialState: false,
-  })
+  const listener = live?.subscribeChanges(
+    (changes) => {
+      const callback =
+        finiteSettlement === `after-repair` || retryPublication
+          ? {
+              armed,
+              status: live.status,
+              stateRevision: live._stateRevision,
+              layoutRevision: live._layoutRevision,
+              keys: [...live.keys()],
+              rows: visible(),
+              expectedRows: expected(armed ? windowOffset : scenario.offset),
+              changes: changes.map(({ type, key, value, previousValue }) => ({
+                type,
+                key,
+                value: copyRow(value),
+                previousValue: previousValue && copyRow(previousValue),
+              })),
+            }
+          : undefined
+      if (finiteRetirement?.diagnostic)
+        diagnose(`collection-subscription-delivery`, {
+          changes: changes.map(({ type, key, value, previousValue }) => ({
+            type,
+            key,
+            value: copyRow(value),
+            previousValue: previousValue && copyRow(previousValue),
+          })),
+          rows: visible(),
+          collectionStatus: live.status,
+          stateRevision: live._stateRevision,
+          layoutRevision: live._layoutRevision,
+          keys: [...live.keys()],
+        })
+      recordPublication()
+      if (callback) collectionCallbacks.push({ at: clock, ...callback })
+    },
+    { includeInitialState: false },
+  )
   const effect =
     scenario.kind === `effect`
       ? createEffect<Row, number>({
           query,
           onSourceError: (error) => effectErrors.push(error),
           onBatch: (events) => {
+            if (finiteRetirement?.diagnostic)
+              diagnose(`effect-batch-delivery`, {
+                events: events.map((event) => ({
+                  type: event.type,
+                  key: event.key,
+                  value: copyRow(event.value),
+                  ...(event.type === `update`
+                    ? { previousValue: copyRow(event.previousValue) }
+                    : {}),
+                })),
+              })
             if (armed) effectEvents.push(...events)
             for (const event of events) {
               if (event.type === `exit`) effectRows.delete(event.key)
@@ -918,241 +1862,1572 @@ async function checkRetirementReceiver(
           },
         })
       : undefined
-  const expected = (offset = windowOffset) =>
-    [...truth.values()]
-      .sort(byOrder)
-      .slice(offset, offset + scenario.limit)
-      .map((row) => ({ ...row }))
   const settleMove = () => {
     move = { at: ++clock, rows: visible(), window: live?.utils.getWindow() }
   }
-  try {
-    if (live) await live.preload()
-    await flushPromises()
-    compareAt(`ordered-source-loader-state-oracle.test.ts:822`, () =>
-      expect(visible(), `initial complete window`).toEqual(
-        expected(scenario.offset),
-      ),
-    )
-    const prior = visible()
-    const priorWindow = live?.utils.getWindow()
-    armed = true
-    const moved = { id: 1, rank: 10 }
-    truth.set(1, moved)
-    installed.set(1, moved)
-    sync.begin()
-    sync.write({ type: `update`, value: moved })
-    const committed = sync.commit()
-    if (live && scenario.kind === `collection-window`) {
-      const settled = live.utils.setWindow({
-        offset: windowOffset,
-        limit: scenario.limit,
-      })
-      if (settled === true) settleMove()
-      else {
-        move = `pending`
-        void settled.then(settleMove, (error: unknown) => {
-          move = { error }
-        })
+  await withHistoryCleanup(
+    async () => {
+      const preload = live?.preload()
+      // Observe a setup rejection even while the controlled finite answer keeps
+      // initial-query readiness pending. The substantive await remains below.
+      void preload?.catch(() => undefined)
+      if (!finiteSettlement && preload) await preload
+      await flushReceiverPromises()
+      if (finiteSettlement) {
+        compareAt(
+          `retirement receiver: finite rows applied before settlement`,
+          () => {
+            expect(heldFiniteOptions).toBeDefined()
+            expect(heldFiniteApplied).toBe(true)
+            expect(finiteAnswerResolved).toBe(false)
+            expect(heldFiniteOptions?.signal?.aborted ?? false).toBe(false)
+          },
+        )
+        if (
+          successorCoverage &&
+          successorCoverage.requests.some(
+            (request) =>
+              request.role === `held-finite` &&
+              request.applied &&
+              !request.finished,
+          )
+        )
+          successorCoverage.reached(`finite applied with result held`)
+        if (finiteSettlement === `before-repair`) {
+          diagnose(`old-finite-promise-resolve`, { position: `before-repair` })
+          finiteAnswerResolved = true
+          finiteAnswer.resolve()
+          if (preload) await preload
+          await flushReceiverPromises()
+        }
       }
-    }
-    await committed
-    await flushPromises()
-    compareAt(`ordered-source-loader-state-oracle.test.ts:848`, () =>
-      expect(
-        unloaded,
-        `real subscription retirement was reached`,
-      ).toBeDefined(),
-    )
-    const beforeAnswer = rawRows()
-    if (
-      scenario.holdReplacement &&
-      (invalidation !== undefined || replay.started)
-    ) {
-      compareAt(`ordered-source-loader-state-oracle.test.ts:850`, () =>
-        expect(
-          heldAnswers,
-          `replacement starts without later external graph input`,
-        ).toBeGreaterThan(0),
-      )
-      compareAt(`ordered-source-loader-state-oracle.test.ts:854`, () =>
-        expect(
-          visible(),
-          `held replacement keeps the complete public window`,
-        ).toEqual(prior),
-      )
-      compareAt(`ordered-source-loader-state-oracle.test.ts:858`, () =>
-        expect(
-          publications,
-          `held replacement publishes no partial window`,
-        ).toEqual([]),
-      )
-      if (move !== undefined) {
-        compareAt(`ordered-source-loader-state-oracle.test.ts:863`, () =>
-          expect(move, `held replacement keeps the window move pending`).toBe(
-            `pending`,
+      // A held initial tie can keep the whole initial window unpublished.
+      // Preserve that cut separately from the ordinary settled-window setup.
+      if (finiteSettlement !== `after-repair`) {
+        compareAt(`ordered-source-loader-state-oracle.test.ts:822`, () =>
+          expect(visible(), `initial complete window`).toEqual(
+            expected(scenario.offset),
           ),
         )
-        compareAt(`retirement receiver: window during held replacement`, () =>
-          expect(live?.utils.getWindow()).toEqual(priorWindow),
+      }
+      const prior = visible()
+      const priorWindow = live?.utils.getWindow()
+      if (finiteRetirement?.diagnostic)
+        diagnose(`prior-window`, {
+          prior: prior.map(copyRow),
+          expectedBeforeWrite: expected(scenario.offset),
+          rawRows: rawRows(),
+          priorWindow,
+        })
+      if (unseenBoundaryTie) {
+        // This row lies after the original prefix and outside its leading tie.
+        // It changes none of those active demands. Once row 1 moves, it ties
+        // at the repair boundary, where a finite answer alone cannot choose keys.
+        const peer = { id: 0, rank: prefixSize + 1 }
+        truth.set(peer.id, peer)
+        if (
+          !installed.has(peer.id) &&
+          peer.rank > scenario.offset + scenario.limit
         )
+          repairCompletion.reached(`peer absent beyond original prefix`)
       }
-      reached(`held-answer`)
-      if (replay.started) {
-        compareAt(`retirement receiver: raw truncate applied`, () =>
-          expect(rawRows()).toEqual([]),
-        )
-        reached(`held-replay`)
+      armed = true
+      const moved = { id: movedId, rank: rankValue(directionFactor * 10) }
+      truth.set(movedId, moved)
+      installed.set(movedId, moved)
+      sync.begin()
+      sync.write({ type: `update`, value: moved })
+      diagnose(`source-order-write-before-commit`, { value: copyRow(moved) })
+      const committed = sync.commit()
+      diagnose(`source-order-write-commit-return`)
+      if (live && scenario.kind === `collection-window`) {
+        const settled = live.utils.setWindow({
+          offset: windowOffset,
+          limit: scenario.limit,
+        })
+        if (settled === true) settleMove()
+        else {
+          move = `pending`
+          void settled.then(settleMove, (error: unknown) => {
+            move = { error }
+          })
+        }
       }
-      // Every delete unload owes the replacement this held answer delays.
-      if (scenario.unloadChange.startsWith(`delete`)) {
-        reached(`delete-held-answer`)
-      }
-      if (scenario.replacementOutcome === `superseded`) {
-        // Row 1 is still sent after a moving or deleting unload. Move it to
-        // the head while the successor's prefix answer is held. Its read
-        // started before this write and cannot pay the new invalidation.
-        const updated = { id: 1, rank: 0 }
-        truth.set(1, updated)
-        installed.set(1, updated)
-        supersedingInvalidation = ++clock
-        sync.begin()
-        sync.write({ type: `update`, value: updated })
-        await sync.commit()
-      }
-      replacement.resolve()
-      await flushPromises()
-      if (supersedingInvalidation !== undefined) {
+      await committed
+      if (finiteRetirement?.diagnostic)
+        diagnose(`source-order-write-applied`, { rawRows: rawRows() })
+      await flushReceiverPromises()
+      if (retryPublication && live) {
+        // Both priming orders finish here. The original tie must stop holding
+        // initial-query readiness before the new ordinary request can fail.
+        finiteAnswerResolved = true
+        finiteAnswer.resolve()
+        if (preload) await preload
+        await flushReceiverPromises()
+        compareAt('ready ordinary retry: initial window is published', () => {
+          expect(live.status).toBe('ready')
+          expect(visible()).toEqual(expected(scenario.offset))
+          expect(unloaded).toBeDefined()
+          expect(targetedSentDelete).toBe(true)
+          expect(pendingRepairLoads).toBe(0)
+        })
+        const initialPublic = visible()
+        const initialPublicWindow = live.utils.getWindow()
+        const installedBeforeP = new Set(installed.keys())
+        const callbackStart = collectionCallbacks.length
+        type RetryOutcome =
+          | { state: 'pending' }
+          | {
+              state: 'fulfilled'
+              rows: Array<Row>
+              window: ReturnType<typeof live.utils.getWindow>
+            }
+          | { state: 'rejected'; error: unknown }
+        const older: { value: RetryOutcome } = { value: { state: 'pending' } }
+        const newer: { value: RetryOutcome } = { value: { state: 'pending' } }
+        const requestWindow = (
+          limit: number,
+          outcome: { value: RetryOutcome },
+        ) => {
+          requestedLimit = limit
+          const answer = live.utils.setWindow({ offset: windowOffset, limit })
+          const fulfilled = () => {
+            outcome.value = {
+              state: 'fulfilled',
+              rows: visible(),
+              window: live.utils.getWindow(),
+            }
+          }
+          if (answer === true) fulfilled()
+          else
+            void answer.then(fulfilled, (error: unknown) => {
+              outcome.value = { state: 'rejected', error }
+            })
+        }
+        const ordinaryLimit = scenario.limit + 2
+        holdOrdinary = true
+        requestWindow(ordinaryLimit, older)
+        await flushReceiverPromises()
         compareAt(
-          `retirement receiver: first acquisition after supersession`,
-          () =>
-            expect(
-              firstSuccessorStartsRepair,
-              `the first acquisition after supersession starts the replacement prefix`,
-            ).toBe(true),
+          'ready ordinary retry: explicit P applied with Promise held',
+          () => {
+            expect(ordinaryRequests).toHaveLength(1)
+            expect(ordinaryRequests[0]!.applied).toBe(true)
+            expect(ordinaryRequests[0]!.settled).toBe(false)
+            expect(ordinaryRequests[0]!.options.signal?.aborted ?? false).toBe(
+              false,
+            )
+            expect(ordinaryRequests[0]!.options.refetch).not.toBe(true)
+            expect(older.value.state).toBe('pending')
+            expect(visible()).toEqual(initialPublic)
+            expect(live.utils.getWindow()).toEqual(initialPublicWindow)
+          },
         )
-        checkRetirementProgress(
-          supersedingInvalidation,
-          starts,
-          publications[0]?.at,
+        const newOrdinaryRows = ordinaryAppliedRows.filter(
+          ({ id }) => !installedBeforeP.has(id),
         )
-        compareAt(`retirement receiver: held successor publication`, () => {
-          expect(visible()).toEqual(prior)
-          expect(publications).toEqual([])
-          if (scenario.kind === `collection-window`) {
-            expect(move).toBe(`pending`)
-            expect(live?.utils.getWindow()).toEqual(priorWindow)
+        compareAt('ready ordinary retry: P supplies a new source range', () => {
+          expect(newOrdinaryRows.length).toBeGreaterThan(0)
+        })
+        // Delete/move only P's newly applied range. Its rows were past the
+        // preceding settled prefix. Deleting the whole range also makes P's
+        // later local boundary read unable to rediscover its old answer.
+        retryRepairArmed = true
+        sync.begin()
+        for (const row of newOrdinaryRows) {
+          retryMutationKeys.add(row.id)
+          if (retryPublication.sourceChange === 'delete') {
+            truth.delete(row.id)
+            installed.delete(row.id)
+            sync.write({ type: 'delete', value: copyRow(row) })
+          } else {
+            const changed = {
+              id: row.id,
+              rank: directionFactor * (40 + row.id),
+            }
+            truth.set(row.id, changed)
+            installed.set(row.id, changed)
+            sync.write({ type: 'update', value: copyRow(changed) })
+          }
+        }
+        // This provider fact is captured before the mutation can start R.
+        const neededHiddenRows = expected().filter(
+          ({ id }) => !installed.has(id),
+        )
+        retryMutationInProgress = true
+        try {
+          await sync.commit()
+        } finally {
+          retryMutationInProgress = false
+        }
+        await flushReceiverPromises()
+        // A suppression mutant may prevent R. Continue through B and P rather
+        // than turn a missing route into a semantic kill before public comparison.
+        retryRepairAnswer.resolve()
+        await flushReceiverPromises()
+        const ordinaryBeforeRetry =
+          retryPublication.ordinarySettlement === 'before-retry'
+        const settleOrdinary = () => {
+          holdOrdinary = false
+          if (retryPublication.ordinaryOutcome === 'failure')
+            ordinaryAnswer.reject(ordinaryFailure)
+          else ordinaryAnswer.resolve()
+        }
+        if (ordinaryBeforeRetry) {
+          settleOrdinary()
+          await flushReceiverPromises()
+          // Absence of R supplies no failed request. Compare W1 before B can
+          // mask an omitted repair with a wider request. Only an actual failed
+          // external R answer permits retaining the previous public snapshot.
+          compareAt('ready ordinary retry: W1 public verdict before B', () => {
+            if (
+              retryRepairOptions !== undefined &&
+              retryPublication.repairOutcome === 'failure'
+            ) {
+              expect(older.value.state).toBe('rejected')
+              expect(
+                older.value.state === 'rejected'
+                  ? older.value.error
+                  : older.value,
+              ).toBe(retryRepairFailure)
+              expect(visible()).toEqual(initialPublic)
+              expect(live.utils.getWindow()).toEqual(initialPublicWindow)
+            } else {
+              expect(older.value.state).toBe('fulfilled')
+              if (older.value.state === 'fulfilled') {
+                expect(older.value.rows).toEqual(expected())
+                expect(older.value.window).toEqual({
+                  offset: windowOffset,
+                  limit: ordinaryLimit,
+                })
+              }
+              expect(visible()).toEqual(expected())
+            }
+          })
+        }
+        const beforeB = visible()
+        const beforeBWindow = live.utils.getWindow()
+        const pHeldAtB =
+          !ordinaryRequests[0]!.settled &&
+          !(ordinaryRequests[0]!.options.signal?.aborted ?? false)
+        // If a mutant suppressed R, B's own request is not retroactively R.
+        // Its real outcome follows B's configured response, not R's response.
+        retryRepairArmed = false
+        retryCallStarted = true
+        const foreignInvocation = {
+          callbackCalls: 0,
+          bCalls: 0,
+          callbackInsideCommit: false,
+          activePublicationContext: false,
+          commitEntered: false,
+          commitReturned: false,
+          receiptWasLiteral: false,
+          receiptSettled: false,
+        }
+        if (retryPublication.invocation === 'unrelated-publication') {
+          // This eager Collection is unrelated to the query. Its real commit
+          // owns the outer publication context; its native listener invokes B.
+          // No scheduler, graph, Subscription, or provider method is replaced.
+          type ForeignRow = { id: number }
+          let foreignOperations!: Parameters<
+            SyncConfig<ForeignRow, number>['sync']
+          >[0]
+          let foreignArmed = false
+          let insideForeignCommit = false
+          const foreignListenerOwner: { stop?: () => void } = {}
+          const foreign = createCollection<ForeignRow, number>({
+            getKey: (row) => row.id,
+            syncMode: 'eager',
+            startSync: true,
+            sync: {
+              sync: (operations) => {
+                foreignOperations = operations
+                operations.markReady()
+              },
+            },
+          })
+          cleanupRetryInvocation = async () => {
+            foreignArmed = false
+            foreignListenerOwner.stop?.()
+            await foreign.cleanup()
+          }
+          const foreignListener = foreign.subscribeChanges(
+            (changes) => {
+              if (!foreignArmed || !changes.some(({ value }) => value.id === 1))
+                return
+              foreignInvocation.callbackCalls++
+              foreignInvocation.callbackInsideCommit = insideForeignCommit
+              foreignInvocation.activePublicationContext =
+                getActivePublicationContext() !== undefined
+              foreignInvocation.bCalls++
+              requestWindow(ordinaryLimit + 2, newer)
+            },
+            { includeInitialState: false },
+          )
+          foreignListenerOwner.stop = () => foreignListener.unsubscribe()
+          foreignArmed = true
+          foreignOperations.begin()
+          foreignOperations.write({ type: 'insert', value: { id: 1 } })
+          insideForeignCommit = true
+          foreignInvocation.commitEntered = true
+          let receipt: ReturnType<typeof foreignOperations.commit>
+          try {
+            receipt = foreignOperations.commit()
+            foreignInvocation.commitReturned = true
+          } finally {
+            insideForeignCommit = false
+          }
+          foreignInvocation.receiptWasLiteral = receipt === true
+          await receipt
+          foreignInvocation.receiptSettled = true
+          diagnose('ready retry unrelated publication entry', {
+            ...foreignInvocation,
+          })
+        } else requestWindow(ordinaryLimit + 2, newer)
+        await flushReceiverPromises()
+        const bBeforeP = newer.value
+        if (!ordinaryBeforeRetry) {
+          settleOrdinary()
+          await flushReceiverPromises()
+        }
+        await flushReceiverPromises()
+        const chosenRows = expected()
+        const chosenWindow = { offset: windowOffset, limit: requestedLimit }
+        diagnose('ready-ordinary-retry-result', {
+          initialPublic,
+          initialPublicWindow,
+          ordinaryRequests: ordinaryRequests.map(
+            ({ options, settled, applied }) => ({
+              settled,
+              applied,
+              aborted: options.signal?.aborted ?? false,
+              cursor: options.cursor !== undefined,
+              limit: options.limit,
+            }),
+          ),
+          mutationKeys: [...retryMutationKeys],
+          sentMutationKeys: [...retrySentMutationKeys],
+          neededHiddenRows,
+          repairStarted: retryRepairOptions !== undefined,
+          repairApplied: retryRepairApplied,
+          repairSettled: retryRepairSettled,
+          repairLimit: retryRepairOptions?.limit,
+          repairOffset: retryRepairOptions?.offset,
+          pHeldAtB,
+          bBeforeP,
+          newer: newer.value,
+          chosenRows,
+          chosenWindow,
+          visible: visible(),
+        })
+        const nativePremisesReached = (): boolean =>
+          neededHiddenRows.length > 0 &&
+          retrySentMutationKeys.size === retryMutationKeys.size &&
+          retryRepairOptions?.refetch === true &&
+          retryRepairOptions.limit === windowOffset + ordinaryLimit &&
+          retryRepairOptions.offset === undefined &&
+          retryRepairApplied &&
+          retryRepairSettled &&
+          pHeldAtB === !ordinaryBeforeRetry &&
+          ordinaryRequests[0]!.settled &&
+          (retryPublication.retryOutcome !== 'failure' ||
+            retryFailureApplied) &&
+          (retryPublication.invocation !== 'unrelated-publication' ||
+            (foreignInvocation.callbackCalls === 1 &&
+              foreignInvocation.bCalls === 1 &&
+              foreignInvocation.callbackInsideCommit &&
+              foreignInvocation.activePublicationContext &&
+              foreignInvocation.commitEntered &&
+              foreignInvocation.commitReturned &&
+              foreignInvocation.receiptWasLiteral &&
+              foreignInvocation.receiptSettled))
+        // Recording a reached state cannot reject a mutant. The public check
+        // below runs before any mandatory receiving/reach assertion.
+        if (nativePremisesReached()) retryPublication.reached()
+        compareAt(
+          'ready ordinary retry: B public verdict after controlled work settles',
+          () => {
+            const expectedError =
+              retryPublication.retryOutcome === 'failure'
+                ? retryFailure
+                : retryPublication.ordinaryOutcome === 'failure' &&
+                    !ordinaryBeforeRetry
+                  ? ordinaryFailure
+                  : undefined
+            if (expectedError !== undefined) {
+              expect(newer.value.state).toBe('rejected')
+              expect(
+                newer.value.state === 'rejected'
+                  ? newer.value.error
+                  : newer.value,
+              ).toBe(expectedError)
+              expect(visible()).toEqual(beforeB)
+              expect(live.utils.getWindow()).toEqual(beforeBWindow)
+            } else {
+              expect(newer.value.state).toBe('fulfilled')
+              if (newer.value.state === 'fulfilled') {
+                expect(newer.value.rows).toEqual(chosenRows)
+                expect(newer.value.window).toEqual(chosenWindow)
+              }
+              expect(visible()).toEqual(chosenRows)
+              expect(live.utils.getWindow()).toEqual(chosenWindow)
+            }
+            // Every real callback remains an observable result, even if B later
+            // converges. Its expected rows came from the same full-provider sort
+            // at that callback, before later truth or requested-width changes.
+            for (const callback of collectionCallbacks.slice(callbackStart))
+              expect(callback.rows).toEqual(callback.expectedRows)
+            if (bBeforeP.state === 'fulfilled') {
+              expect(bBeforeP.rows).toEqual(chosenRows)
+              expect(bBeforeP.window).toEqual(chosenWindow)
+            }
+          },
+        )
+        // A failure below is a receiving/reach gap, never a public-law kill.
+        compareAt('ready ordinary retry: native receiving premises', () => {
+          expect(neededHiddenRows.length).toBeGreaterThan(0)
+          expect(retrySentMutationKeys.size).toBe(retryMutationKeys.size)
+          expect(retryRepairOptions).toBeDefined()
+          expect(retryRepairOptions?.refetch).toBe(true)
+          expect(retryRepairOptions?.limit).toBe(windowOffset + ordinaryLimit)
+          expect(retryRepairOptions?.offset).toBeUndefined()
+          expect(retryRepairApplied).toBe(true)
+          expect(retryRepairSettled).toBe(true)
+          expect(pHeldAtB).toBe(!ordinaryBeforeRetry)
+          expect(ordinaryRequests[0]!.settled).toBe(true)
+          if (retryPublication.retryOutcome === 'failure')
+            expect(retryFailureApplied).toBe(true)
+          if (retryPublication.invocation === 'unrelated-publication') {
+            expect(foreignInvocation).toEqual({
+              callbackCalls: 1,
+              bCalls: 1,
+              callbackInsideCommit: true,
+              activePublicationContext: true,
+              commitEntered: true,
+              commitReturned: true,
+              receiptWasLiteral: true,
+              receiptSettled: true,
+            })
           }
         })
-        reached(`superseded-answer`)
-        successor.resolve()
-        await flushPromises()
+        return
       }
-    }
-    checkRetirementProgress(invalidation, starts, publications[0]?.at)
-    if (scenario.replacementOutcome === `failure`) {
-      compareAt(`retirement receiver: failed replacement publication`, () => {
-        expect(visible()).toEqual(prior)
-        expect(publications).toEqual([])
-      })
-      compareAt(`retirement receiver: failed replacement outcome`, () => {
-        if (effect) {
-          expect(effectErrors).toHaveLength(1)
-          expect(effectErrors[0]).toBe(replacementError)
-          expect(effect.disposed).toBe(true)
-        } else {
-          expect(live?.utils.lastSubsetError).toBe(replacementError)
-          expect(live?.utils.getWindow()).toEqual(priorWindow)
-        }
-        if (scenario.kind === `collection-window`) {
-          expect(
-            move && move !== `pending` && `error` in move && move.error,
-          ).toBe(replacementError)
-        }
-      })
-      if (!isDeepStrictEqual(rawRows(), beforeAnswer)) {
-        reached(`failed-after-writes`)
-      }
-      return
-    }
-    if (invalidation === undefined && !replay.started) {
-      compareAt(`ordered-source-loader-state-oracle.test.ts:877`, () =>
-        expect(
-          starts.filter((at) => at > unloaded!),
-          `an eviction during retirement keeps the repair's boundary`,
-        ).toEqual([]),
-      )
-    }
-    compareAt(`ordered-source-loader-state-oracle.test.ts:882`, () =>
-      expect(
-        visible(),
-        `settled public window after retirement invalidation`,
-      ).toEqual(expected()),
-    )
-    // A change subscription publishes only changed rows: an eviction can leave
-    // the moved window's rows equal to the prior window's.
-    const changed = JSON.stringify(expected()) !== JSON.stringify(prior)
-    compareAt(`ordered-source-loader-state-oracle.test.ts:889`, () =>
-      expect(
-        publications.map(({ rows }) => rows),
-        `one complete replacement publication`,
-      ).toEqual(changed ? [expected()] : []),
-    )
-    if (effect) {
-      // Derive net callback events from the two complete windows. Key order
-      // within the batch is free, but classification and previous values
-      // are observable even when applying the events produces the right rows.
-      const before = new Map(prior.map((row) => [row.id, row]))
-      const after = new Map(expected().map((row) => [row.id, row]))
-      const changes: Array<DeltaEvent<Row, number>> = []
-      for (const [key, value] of before) {
-        const next = after.get(key)
-        if (!next) changes.push({ type: `exit`, key, value })
-        else if (next.rank !== value.rank)
-          changes.push({
-            type: `update`,
-            key,
-            value: next,
-            previousValue: value,
+      if (finiteSettlement === `after-repair`) {
+        compareAt(
+          `retirement receiver: repair answers settle before old finite answer`,
+          () => {
+            expect(heldFiniteApplied).toBe(true)
+            expect(finiteAnswerResolved).toBe(false)
+            expect(heldFiniteOptions?.signal?.aborted ?? false).toBe(false)
+            expect(unloaded).toBeUndefined()
+            expect(fulfilledRepairLoads).toBeGreaterThan(0)
+            expect(pendingRepairLoads).toBe(0)
+            expect(fullSourceLoads).toBe(0)
+          },
+        )
+        if (finiteRetirement?.diagnostic)
+          diagnose(`newer-repair-answers-settled-cut`, {
+            rows: visible(),
+            expected: expected(),
+            rawRows: rawRows(),
+            publications: publications.map(({ at, rows }) => ({
+              at,
+              rows: rows.map(copyRow),
+            })),
           })
+        if (live && scenario.kind === `collection-window`) {
+          // The adapter answers of the newer repair have settled while this
+          // earlier finite answer is still held. Atomic window publication
+          // permits a pending move, or a fulfilled move whose complete chosen
+          // window is already public. Later convergence cannot repair an early
+          // fulfillment. Keep the existing fulfillment snapshot judgment below.
+          finiteRetirement?.olderPublicationHoldReached?.()
+          compareAt(
+            `retirement receiver: window verdict while older finite is held`,
+            () => {
+              if (move !== `pending`) {
+                expect(move && `rows` in move ? move.rows : move).toEqual(
+                  expected(),
+                )
+                expect(visible()).toEqual(expected())
+                expect(live.utils.getWindow()).toEqual({
+                  offset: windowOffset,
+                  limit: scenario.limit,
+                })
+              }
+            },
+          )
+        }
+        if (failedSupersession && live) {
+          // A and preload already have handlers. B below is caught synchronously
+          // or observed through both Promise outcomes. Any host event in this
+          // bounded history therefore comes from additional unowned rejection.
+          // Installation is inside this receiver's existing cleanup boundary.
+          supersessionHostErrors = captureUnhandledRejections()
+          // A's own acquisition succeeds. B is a valid larger request whose
+          // only failure is this input error. Existing newest-move/error laws
+          // permit A to reject that genuine error, or to fulfill only when A's
+          // chosen complete window is public and settled. Some other coherent
+          // prior window does not satisfy A. Keep B's exact failure separately.
+          compareAt(
+            `failed supersession: older window waits on applied finite`,
+            () => {
+              expect(move).toBe(`pending`)
+              expect(finiteAnswerResolved).toBe(false)
+              expect(pendingRepairLoads).toBe(0)
+              expect(visible()).toEqual(prior)
+              expect(live.utils.getWindow()).toEqual(priorWindow)
+            },
+          )
+          failedSupersession.reached(`older held`)
+          type NewerOutcome =
+            | `pending`
+            | {
+                rows: Array<Row>
+                window: { offset: number; limit: number } | undefined
+              }
+            | {
+                error: unknown
+                rows: Array<Row>
+                window: { offset: number; limit: number } | undefined
+              }
+          const newer: { outcome: NewerOutcome; returnedPromise: boolean } = {
+            outcome: `pending`,
+            returnedPromise: false,
+          }
+          let newerSettlement: Promise<void> | undefined
+          let graphCallFailures = 0
+          const builder = live.utils[LIVE_QUERY_INTERNAL].getBuilder()
+          const originalRunGraph = Reflect.get(
+            builder,
+            `maybeRunGraphFn`,
+          ) as () => void
+          if (failedSupersession.kind === `graph-call-throw`) {
+            // This is the controlled synchronous graph-call fault used by the
+            // existing window-controller graph-throw retention test. It is not
+            // claimed to be an adapter throw or a native provider witness.
+            Reflect.set(builder, `maybeRunGraphFn`, () => {
+              graphCallFailures++
+              throw supersessionFailure
+            })
+          } else if (failedSupersession.kind === `graph-native-throw`) {
+            // Grow B into a row its adapter has never installed. Its literal
+            // applied answer returns before the enclosing publication context
+            // drains the graph and invokes the functional projection.
+            supersedingProjectionTarget = [...truth.values()]
+              .sort(byOrder)
+              .find(({ id }) => !installed.has(id))?.id
+            compareAt(`native graph supersession: fresh B row exists`, () => {
+              expect(supersedingProjectionTarget).toBeDefined()
+              expect(installed.has(supersedingProjectionTarget!)).toBe(false)
+            })
+            supersedingProjectionArmed = true
+          } else failNextSupersedingAcquisition = true
+          insideSupersedingWindowCall = true
+          try {
+            const answer = live.utils.setWindow({
+              offset: windowOffset,
+              limit: scenario.limit + 2,
+            })
+            const fulfilled = () => {
+              newer.outcome = {
+                rows: visible(),
+                window: live.utils.getWindow(),
+              }
+            }
+            if (answer === true) fulfilled()
+            else {
+              newer.returnedPromise = true
+              newerSettlement = answer.then(fulfilled, (error: unknown) => {
+                newer.outcome = {
+                  error,
+                  rows: visible(),
+                  window: live.utils.getWindow(),
+                }
+              })
+            }
+          } catch (error) {
+            newer.outcome = {
+              error,
+              rows: visible(),
+              window: live.utils.getWindow(),
+            }
+          } finally {
+            insideSupersedingWindowCall = false
+            supersedingProjectionArmed = false
+            if (failedSupersession.kind === `graph-call-throw`)
+              Reflect.set(builder, `maybeRunGraphFn`, originalRunGraph)
+          }
+          if (failedSupersession.restartAfterCleanup) {
+            // Cleanup and the callback's throw race only within the discarded
+            // run. This comparison chooses no precedence between their errors.
+            // It requires the callback path and that B did not report success.
+            compareAt(
+              `native cleanup: window call returned after discard`,
+              () => {
+                expect(supersedingProjectionFailures).toBe(1)
+                expect(projectionThrewInsideWindowCall).toBe(true)
+                expect(nativeSupersedingDeliveries).toBeGreaterThan(0)
+                expect(nativeSupersedingReceiptWasLiteral).toBe(true)
+                expect(newer.returnedPromise).toBe(false)
+                expect(
+                  newer.outcome !== `pending` && `error` in newer.outcome,
+                ).toBe(true)
+                expect(cleanupDuringSupersession).toBeDefined()
+              },
+            )
+            await cleanupDuringSupersession
+            // The old finite provider transport may finish after abort, but it
+            // has no further writes. Handle its completion before restarting.
+            finiteAnswerResolved = true
+            finiteAnswer.resolve()
+            if (newerSettlement) await newerSettlement
+            await flushReceiverPromises()
+            compareAt(`native cleanup: clean state before restart`, () => {
+              expect(live.status).toBe(`cleaned-up`)
+              expect(visible()).toEqual([])
+              expect(heldFiniteOptions?.signal?.aborted).toBe(true)
+            })
+            failedSupersession.restartAfterCleanup.reached(`cleaned-up`)
+            armed = false
+            const beforeRestart = clock
+            const callbacksBeforeRestart = collectionCallbacks.length
+            const restarted = live.preload()
+            // Keep both outcomes owned from the public call onward.
+            const restartedOutcome = restarted.then(
+              () => ({ ok: true as const }),
+              (error: unknown) => ({ ok: false as const, error }),
+            )
+            const outcome = await restartedOutcome
+            await flushReceiverPromises()
+            // Same provider truth, full-sort window and public comparison used
+            // by the other receiver paths. Cleanup discarded the requested move,
+            // so the fresh compiled graph uses the authored initial window.
+            compareAt(`native cleanup: restart requested source data`, () => {
+              expect(clock).toBeGreaterThan(beforeRestart)
+            })
+            const actual: NativeRestartWindowObservation = {
+              outcome,
+              status: live.status,
+              rows: visible(),
+              window: live.utils.getWindow(),
+              lastCallbackRows: collectionCallbacks
+                .slice(callbacksBeforeRestart)
+                .at(-1)?.rows,
+            }
+            const model: NativeRestartWindowModel = {
+              rows: expected(scenario.offset),
+              window: { offset: scenario.offset, limit: scenario.limit },
+            }
+            failedSupersession.restartAfterCleanup.observe(actual, model)
+            const verdict = judgeNativeRestartWindow(actual, model)
+            if (verdict.kind === `violation`)
+              rejectAt(
+                verdict.checkpoint,
+                new Error(verdict.difference),
+                verdict.law,
+              )
+            failedSupersession.restartAfterCleanup.reached(`restarted`)
+            failedSupersession.hostRejections?.(
+              supersessionHostErrors.events.map(({ reason }) => reason),
+            )
+            return
+          }
+          await flushReceiverPromises()
+          failedSupersession.hostRejections?.(
+            supersessionHostErrors.events.map(({ reason }) => reason),
+          )
+          compareAt(
+            `failed supersession: real fault boundary before old finite finishes`,
+            () => {
+              expect(finiteAnswerResolved).toBe(false)
+              // A genuine failure need not wait for an unrelated held acquisition.
+              // Hidden fulfillment and synthetic chaining-cycle errors still fail.
+              if (move !== `pending`)
+                expect(move && `error` in move ? move.error : move).toBe(
+                  supersessionFailure,
+                )
+              expect(visible()).toEqual(prior)
+              expect(live.utils.getWindow()).toEqual(priorWindow)
+              if (failedSupersession.kind === `graph-call-throw`) {
+                expect(graphCallFailures).toBe(1)
+                expect(newer.returnedPromise).toBe(false)
+                expect(
+                  newer.outcome !== `pending` && `error` in newer.outcome
+                    ? newer.outcome.error
+                    : newer.outcome,
+                ).toBe(supersessionFailure)
+              } else if (failedSupersession.kind === `graph-native-throw`) {
+                // These are receiving-premise checks, not expected model rows.
+                // A failure here cannot establish a chaining-cycle defect.
+                expect(supersedingProjectionFailures).toBe(1)
+                expect(projectionThrewInsideWindowCall).toBe(true)
+                expect(nativeSupersedingDeliveries).toBeGreaterThan(0)
+                expect(nativeSupersedingReceiptWasLiteral).toBe(true)
+                expect(supersedingAcquisitionFailures).toBe(0)
+                expect(graphCallFailures).toBe(0)
+                expect(newer.returnedPromise).toBe(false)
+                expect(live.status).toBe(`crashed`)
+                expect(
+                  newer.outcome !== `pending` && `error` in newer.outcome
+                    ? newer.outcome.error
+                    : newer.outcome,
+                ).toBe(supersessionFailure)
+              } else {
+                // CollectionSyncManager normalizes an adapter throw to a rejected
+                // Promise. The raw U03 provider-throw premise must not silently
+                // become a synchronous throw in this receiving witness.
+                expect(supersedingAcquisitionFailures).toBe(1)
+                expect(newer.returnedPromise).toBe(true)
+              }
+            },
+          )
+          diagnose(`failed-supersession-before-old-finite`, {
+            failureKind: failedSupersession.kind,
+            newerReturnedPromise: newer.returnedPromise,
+            graphCallFailures,
+            supersedingAcquisitionFailures,
+            supersedingProjectionTarget,
+            supersedingProjectionFailures,
+            projectionThrewInsideWindowCall,
+            nativeSupersedingDeliveries,
+            nativeSupersedingReceiptWasLiteral,
+            rows: visible(),
+            window: live.utils.getWindow(),
+          })
+          finiteAnswerResolved = true
+          finiteAnswer.resolve()
+          if (newerSettlement) await newerSettlement
+          await flushReceiverPromises()
+          compareAt(
+            `failed supersession: newer window keeps its original error`,
+            () => {
+              expect(
+                newer.outcome !== `pending` && `error` in newer.outcome
+                  ? newer.outcome.error
+                  : newer.outcome,
+              ).toBe(supersessionFailure)
+            },
+          )
+          failedSupersession.reached(`newer failed`)
+          diagnose(`failed-supersession-after-old-finite`, {
+            failureKind: failedSupersession.kind,
+            olderOutcome:
+              move === `pending`
+                ? `pending`
+                : move && `error` in move
+                  ? {
+                      error:
+                        move.error instanceof Error
+                          ? {
+                              name: move.error.name,
+                              message: move.error.message,
+                            }
+                          : String(move.error),
+                    }
+                  : move,
+            rows: visible(),
+            window: live.utils.getWindow(),
+            prior,
+            chosenOlderWindow: { offset: windowOffset, limit: scenario.limit },
+            expectedOlderRows: expected(),
+          })
+          compareAt(
+            `failed supersession: older window has a genuine outcome`,
+            () => {
+              expect(move).not.toBe(`pending`)
+              if (move && move !== `pending` && `error` in move) {
+                expect(move.error).toBe(supersessionFailure)
+                expect(visible()).toEqual(prior)
+                expect(live.utils.getWindow()).toEqual(priorWindow)
+              } else {
+                expect(
+                  move && move !== `pending` && `rows` in move
+                    ? move.rows
+                    : move,
+                ).toEqual(expected())
+                expect(
+                  move && move !== `pending` && `window` in move
+                    ? move.window
+                    : move,
+                ).toEqual({ offset: windowOffset, limit: scenario.limit })
+                expect(visible()).toEqual(expected())
+                expect(live.utils.getWindow()).toEqual({
+                  offset: windowOffset,
+                  limit: scenario.limit,
+                })
+              }
+            },
+          )
+          failedSupersession.hostRejections?.(
+            supersessionHostErrors.events.map(({ reason }) => reason),
+          )
+          failedSupersession.reached(`older settled`)
+          return
+        }
+        if (ordinarySuccessor && live) {
+          // Reuse this receiver's full-sort window and callback judgment. Only
+          // the legal successor schedule changes: repair is complete, then a
+          // new ordinary page stays held while the older finite answer finishes.
+          type Outcome =
+            | `pending`
+            | {
+                rows: Array<Row>
+                window: { offset: number; limit: number } | undefined
+              }
+            | { error: unknown }
+          const outcomes: Array<Outcome> = []
+          const settlements: Array<Promise<void>> = []
+          const windowBefore: Array<{
+            rows: Array<Row>
+            window: { offset: number; limit: number } | undefined
+          }> = []
+          const windowFulfillments: Array<{
+            slot: number
+            actual: unknown
+            expected: unknown
+          }> = []
+          const checkSuccessorPublications = (cut: string) => {
+            if (!successorCoverage) return
+            successorCoverage.observe(
+              `successor actual public cut`,
+              structuredClone({
+                cut,
+                outcomes,
+                actual: {
+                  rows: visible(),
+                  window: live.utils.getWindow(),
+                  status: live.status,
+                },
+                requests: successorCoverage.requests.map(
+                  ({
+                    index,
+                    finished,
+                    outcome,
+                    applied,
+                    resultKind,
+                    options,
+                  }) => ({
+                    index,
+                    finished,
+                    outcome,
+                    applied,
+                    resultKind,
+                    options,
+                  }),
+                ),
+                before: windowBefore,
+                fulfilled: windowFulfillments,
+                finiteAnswerResolved,
+              }),
+            )
+            for (const entry of windowFulfillments) {
+              if (!isDeepStrictEqual(entry.actual, entry.expected))
+                rejectAt(
+                  cut,
+                  new Error(
+                    `public successor fulfillment did not expose its complete chosen window`,
+                  ),
+                  `complete successor-window publication`,
+                )
+            }
+            const latest = outcomes.length - 1
+            if (latest >= 0 && outcomes[latest] === `pending`)
+              compareAt(cut, () => {
+                expect(visible()).toEqual(windowBefore[latest]!.rows)
+                expect(live.utils.getWindow()).toEqual(
+                  windowBefore[latest]!.window,
+                )
+              })
+          }
+          const windowRequests: Array<{
+            options: { offset?: number; limit: number }
+            settledBefore: { offset: number; limit: number } | undefined
+          }> = []
+          const completedRepairLoads = fulfilledRepairLoads
+          const completedRepairStarts = starts.length
+          if (
+            successorCoverage &&
+            fulfilledRepairLoads > 0 &&
+            pendingRepairLoads === 0 &&
+            !finiteAnswerResolved
+          )
+            successorCoverage.reached(`repair applied before A`)
+          // Moving offset 1 to 0 can absorb one extra row without new work.
+          // The partial history grows by two so its first wider page must pass
+          // every acquired old prefix; the explicit history keeps its old widths.
+          const firstOrdinaryLimit =
+            scenario.limit + (ordinarySuccessor.partialSecond ? 2 : 1)
+          const secondOrdinaryLimit = firstOrdinaryLimit + 1
+          const moveTo = (limit: number) => {
+            requestedLimit = limit
+            const slot = outcomes.push(`pending`) - 1
+            const options =
+              ordinarySuccessor.partialSecond && slot === 1
+                ? { limit }
+                : { offset: windowOffset, limit }
+            const request = {
+              options: { ...options },
+              settledBefore: live.utils.getWindow(),
+            }
+            windowRequests.push(request)
+            if (successorCoverage)
+              windowBefore.push(
+                structuredClone({
+                  rows: visible().map(copyRow),
+                  window: live.utils.getWindow(),
+                }),
+              )
+            // Record the actual caller input, including an absent offset,
+            // beside public settled bounds. No private builder state is read.
+            diagnose(`ordinary-successor-window-request`, {
+              ordinal: slot + 1,
+              ...request,
+            })
+            const answer = live.utils.setWindow(options)
+            const fulfilled = () => {
+              outcomes[slot] = {
+                rows: visible(),
+                window: live.utils.getWindow(),
+              }
+              if (successorCoverage) {
+                const publication = structuredClone({
+                  slot,
+                  actual: {
+                    rows: visible().map(copyRow),
+                    window: live.utils.getWindow(),
+                    status: live.status,
+                  },
+                  expected: {
+                    rows: expected().map(copyRow),
+                    window: { offset: windowOffset, limit: requestedLimit },
+                    status: `ready`,
+                  },
+                })
+                windowFulfillments.push(publication)
+                successorCoverage.observe(
+                  `successor public fulfillment`,
+                  publication,
+                )
+              }
+            }
+            if (answer === true) fulfilled()
+            else
+              settlements.push(
+                answer.then(fulfilled, (error: unknown) => {
+                  outcomes[slot] = { error }
+                }),
+              )
+          }
+          holdOrdinary = true
+          moveTo(firstOrdinaryLimit)
+          await flushReceiverPromises()
+          if (successorCoverage) {
+            checkSuccessorPublications(
+              `successor A public cut before route premises`,
+            )
+            if (
+              !finiteAnswerResolved &&
+              successorCoverage.requests.some(
+                (request) =>
+                  request.role === `source-gated` && !request.finished,
+              )
+            )
+              successorCoverage.reached(`A source gate held`)
+          } else
+            compareAt(
+              `ordinary successor: newer ordinary cursor is held`,
+              () => {
+                expect(ordinaryRequests).toHaveLength(1)
+                expect(ordinaryRequests[0]!.settled).toBe(false)
+                expect(ordinaryRequests[0]!.options.refetch).not.toBe(true)
+                expect(ordinaryRequests[0]!.options.cursor).toBeDefined()
+                expect(finiteAnswerResolved).toBe(false)
+                expect(outcomes[0]).toBe(`pending`)
+              },
+            )
+          diagnose(`old-finite-promise-resolve`, {
+            position: `ordinary-successor`,
+          })
+          finiteAnswerResolved = true
+          finiteAnswer.resolve()
+          await flushReceiverPromises()
+          if (successorCoverage)
+            checkSuccessorPublications(
+              `ordinary successor: stale finite finished before second window: public result before route premise`,
+            )
+          else
+            compareAt(
+              `ordinary successor: stale finite finished before second window`,
+              () => {
+                expect(unloaded).toBeDefined()
+                expect(targetedSentDelete).toBe(true)
+                expect(ordinaryRequests).toHaveLength(1)
+                expect(ordinaryRequests[0]!.settled).toBe(false)
+                expect(outcomes[0]).toBe(`pending`)
+              },
+            )
+          if (ordinarySuccessor.partialSecond) {
+            compareAt(
+              `partial ordinary successor: active requested offset differs from settled`,
+              () => {
+                expect(scenario.kind).toBe(`collection-window`)
+                expect(windowRequests[0]!.options).toEqual({
+                  offset: windowOffset,
+                  limit: firstOrdinaryLimit,
+                })
+                expect(priorWindow).toEqual({
+                  offset: scenario.offset,
+                  limit: scenario.limit,
+                })
+                expect(live.utils.getWindow()).toEqual(priorWindow)
+                expect(windowOffset).not.toBe(priorWindow?.offset)
+                expect(ordinaryRequests[0]!.settled).toBe(false)
+                expect(outcomes[0]).toBe(`pending`)
+              },
+            )
+          }
+          if (successorCoverage) {
+            if (
+              successorCoverage.requests.some(
+                (request) =>
+                  request.role === `held-finite` &&
+                  request.outcome === `fulfilled`,
+              )
+            )
+              successorCoverage.reached(`old finite fulfilled before B`)
+            if (successorCoverage.history.answerOrder === `before-B`) {
+              holdOrdinary = false
+              ordinaryAnswer.resolve()
+              await flushReceiverPromises()
+              checkSuccessorPublications(`successor A answer before B`)
+            }
+          }
+          moveTo(secondOrdinaryLimit)
+          await flushReceiverPromises()
+          if (ordinarySuccessor.partialSecond) {
+            compareAt(
+              `partial ordinary successor: actual second move omits offset while first waits`,
+              () => {
+                expect(windowRequests[1]!.options).toEqual({
+                  limit: secondOrdinaryLimit,
+                })
+                expect(
+                  Object.hasOwn(windowRequests[1]!.options, `offset`),
+                ).toBe(false)
+                expect(windowRequests[1]!.settledBefore).toEqual(priorWindow)
+                expect(ordinaryRequests[0]!.settled).toBe(false)
+                expect(outcomes[0]).toBe(`pending`)
+              },
+            )
+          }
+          ordinarySuccessor.reached()
+          // The existing authority law permits another in-flight request only
+          // after an authoritative start. These are ordinary suffixes in one
+          // unchanged ordering epoch, so the second move must wait for the first.
+          if (successorCoverage)
+            checkSuccessorPublications(
+              `ordinary successor: one ordinary request at a time: public result before route premise`,
+            )
+          else
+            compareAt(
+              `ordinary successor: one ordinary request at a time`,
+              () => {
+                expect(ordinaryRequests).toHaveLength(1)
+                expect(ordinaryRequests[0]!.settled).toBe(false)
+                expect(outcomes).toEqual([`pending`, `pending`])
+                expect(fulfilledRepairLoads).toBe(completedRepairLoads)
+                expect(pendingRepairLoads).toBe(0)
+                expect(starts).toHaveLength(completedRepairStarts)
+                expect(fullSourceLoads).toBe(0)
+              },
+            )
+          holdOrdinary = false
+          ordinaryAnswer.resolve()
+          if (successorCoverage) {
+            const settleActualSource = async () => {
+              for (let round = 0; ; round++) {
+                if (round === 32)
+                  throw new Error(
+                    `successor source observation exceeded its diagnostic bound`,
+                  )
+                const batch = [...successorCoverage.requests]
+                await Promise.all(batch.map((request) => request.done))
+                await flushReceiverPromises()
+                if (
+                  batch.length === successorCoverage.requests.length &&
+                  batch.every((request) => request.finished)
+                )
+                  break
+              }
+            }
+            await settleActualSource()
+            checkSuccessorPublications(
+              `successor public result at actual source-work fixed point`,
+            )
+            compareAt(`successor settled after actual source work`, () => {
+              expect(
+                outcomes.every(
+                  (outcome) => outcome !== `pending` && `rows` in outcome,
+                ),
+              ).toBe(true)
+              expect(visible()).toEqual(expected())
+              expect(live.utils.getWindow()).toEqual({
+                offset: windowOffset,
+                limit: requestedLimit,
+              })
+              expect(live.status).toBe(`ready`)
+            })
+            await Promise.all(settlements)
+            if (successorCoverage.history.multiplicity === 3) {
+              moveTo(secondOrdinaryLimit + 1)
+              await settleActualSource()
+              await Promise.all(settlements)
+              await flushReceiverPromises()
+              checkSuccessorPublications(
+                `successor third tie member after widening`,
+              )
+            }
+            successorCoverage.reached(
+              `public windows compared at source fixed point`,
+            )
+            return
+          }
+          await Promise.all(settlements)
+          await flushReceiverPromises()
+          compareAt(
+            `ordinary successor: window fulfillment agrees with publication`,
+            () => {
+              for (const outcome of outcomes) {
+                expect(outcome !== `pending` && `rows` in outcome).toBe(true)
+                if (outcome !== `pending` && `rows` in outcome) {
+                  expect(outcome.rows).toEqual(expected())
+                  expect(outcome.window).toEqual({
+                    offset: windowOffset,
+                    limit: requestedLimit,
+                  })
+                }
+              }
+              expect(visible()).toEqual(expected())
+            },
+          )
+        } else {
+          diagnose(`old-finite-promise-resolve`, { position: `after-repair` })
+          finiteAnswerResolved = true
+          finiteAnswer.resolve()
+          await flushReceiverPromises()
+        }
       }
-      for (const [key, value] of after) {
-        if (!before.has(key)) changes.push({ type: `enter`, key, value })
+      if (finiteSettlement) {
+        if (preload) await preload
+        await flushReceiverPromises()
       }
-      const byKey = (a: DeltaEvent<Row, number>, b: DeltaEvent<Row, number>) =>
-        a.key - b.key
-      compareAt(`retirement receiver: Effect callback deltas`, () =>
-        expect(effectEvents.sort(byKey)).toEqual(changes.sort(byKey)),
-      )
-    }
-    if (move !== undefined) {
-      compareAt(`ordered-source-loader-state-oracle.test.ts:894`, () =>
+      if (finiteRetirement?.diagnostic)
+        diagnose(`settled-receiver-cut`, {
+          prior: prior.map(copyRow),
+          expected: expected(),
+          rows: visible(),
+          rawRows: rawRows(),
+          publications: publications.map(({ at, rows }) => ({
+            at,
+            rows: rows.map(copyRow),
+          })),
+        })
+      compareAt(`ordered-source-loader-state-oracle.test.ts:848`, () =>
         expect(
-          move,
-          `the window move settles with its chosen window visible`,
-        ).toEqual({
-          at: expect.any(Number),
-          rows: expected(),
-          window: { offset: windowOffset, limit: scenario.limit },
-        }),
+          unloaded,
+          `real subscription retirement was reached`,
+        ).toBeDefined(),
       )
-    }
-    compareAt(`ordered-source-loader-state-oracle.test.ts:899`, () =>
-      expect(effect?.disposed ?? false, `Effect remains active`).toBe(false),
-    )
+      const beforeAnswer = rawRows()
+      if (
+        scenario.holdReplacement &&
+        (invalidation !== undefined || replay.started)
+      ) {
+        compareAt(`ordered-source-loader-state-oracle.test.ts:850`, () =>
+          expect(
+            heldAnswers,
+            `replacement starts without later external graph input`,
+          ).toBeGreaterThan(0),
+        )
+        compareAt(`ordered-source-loader-state-oracle.test.ts:854`, () =>
+          expect(
+            visible(),
+            `held replacement keeps the complete public window`,
+          ).toEqual(prior),
+        )
+        compareAt(`ordered-source-loader-state-oracle.test.ts:858`, () =>
+          expect(
+            publications,
+            `held replacement publishes no partial window`,
+          ).toEqual([]),
+        )
+        if (move !== undefined) {
+          compareAt(`ordered-source-loader-state-oracle.test.ts:863`, () =>
+            expect(move, `held replacement keeps the window move pending`).toBe(
+              `pending`,
+            ),
+          )
+          compareAt(`retirement receiver: window during held replacement`, () =>
+            expect(live?.utils.getWindow()).toEqual(priorWindow),
+          )
+        }
+        reached(`held-answer`)
+        if (replay.started) {
+          compareAt(`retirement receiver: raw truncate applied`, () =>
+            expect(rawRows()).toEqual([]),
+          )
+          reached(`held-replay`)
+        }
+        // Every delete unload owes the replacement this held answer delays.
+        if (scenario.unloadChange.startsWith(`delete`)) {
+          reached(`delete-held-answer`)
+        }
+        if (scenario.replacementOutcome === `superseded`) {
+          // Row 1 is still sent after a moving or deleting unload. Move it to
+          // the head while the successor's prefix answer is held. Its read
+          // started before this write and cannot pay the new invalidation.
+          if (appliedPrefixOverlap) {
+            compareAt(`repair completion: A applied before its result`, () => {
+              expect(repairObservation.heldAppliedReceipt).toBe(true)
+              expect(heldAppliedRows).toHaveLength(prefixSize)
+              expect(repairObservation.heldAppliedResultSettled).toBe(false)
+              expect(heldAppliedOptions?.signal?.aborted ?? false).toBe(false)
+            })
+            supersedingInvalidation = ++clock
+            sync.begin()
+            for (const row of heldAppliedRows) {
+              if (repairCompletion.kind === `applied-prefix-delete`) {
+                truth.delete(row.id)
+                installed.delete(row.id)
+                sync.write({ type: `delete`, value: copyRow(row) })
+              } else {
+                const movedAfterA = { id: row.id, rank: 40 + row.id }
+                truth.set(row.id, movedAfterA)
+                installed.set(row.id, movedAfterA)
+                sync.write({ type: `update`, value: movedAfterA })
+              }
+            }
+            repairObservation.applyingPrefixInvalidation = true
+            try {
+              await sync.commit()
+            } finally {
+              repairObservation.applyingPrefixInvalidation = false
+            }
+            await flushReceiverPromises()
+            const missing = expected().filter((row) => !installed.has(row.id))
+            repairCompletion.diagnostic?.({
+              cut: `after A-prefix invalidation`,
+              A: heldAppliedRows.map(copyRow),
+              receivedKnownKeys: [...receivedInvalidatedKeys],
+              missing,
+              expected: expected(),
+              source: rawRows(),
+              AResultSettled: repairObservation.heldAppliedResultSettled,
+              acquisitionBeforeAppliedResultRelease:
+                repairObservation.acquisitionBeforeAppliedResultRelease,
+            })
+            if (
+              repairObservation.heldAppliedReceipt &&
+              !repairObservation.heldAppliedResultSettled &&
+              receivedInvalidatedKeys.size === heldAppliedRows.length &&
+              missing.length > 0 &&
+              !repairObservation.acquisitionBeforeAppliedResultRelease
+            )
+              repairCompletion.reached(
+                `known prefix invalidated with required row absent while A pending`,
+              )
+          } else {
+            const updated = { id: 1, rank: 0 }
+            truth.set(1, updated)
+            installed.set(1, updated)
+            supersedingInvalidation = ++clock
+            sync.begin()
+            sync.write({ type: `update`, value: updated })
+            await sync.commit()
+          }
+        }
+        repairObservation.appliedResultReleased = true
+        replacement.resolve()
+        await flushReceiverPromises()
+        if (supersedingInvalidation !== undefined) {
+          if (appliedPrefixOverlap) {
+            // Check observable coherence before any path/reach assertion. A
+            // missing replacement can publish a short/wrong window or strand the
+            // old window; neither is counted as a physical-request kill.
+            compareAt(`repair completion: public cut with B held`, () => {
+              expect(visible()).toEqual(prior)
+              expect(publications).toEqual([])
+              if (scenario.kind === `collection-window`) {
+                expect(move).toBe(`pending`)
+                expect(live?.utils.getWindow()).toEqual(priorWindow)
+              }
+            })
+            successor.resolve()
+            await flushReceiverPromises()
+            compareAt(
+              `repair completion: completed answers install the chosen window`,
+              () => {
+                expect(visible()).toEqual(expected())
+                if (scenario.kind === `collection-window`) {
+                  expect(
+                    move && move !== `pending` && `rows` in move && move.rows,
+                  ).toEqual(expected())
+                  expect(live?.utils.getWindow()).toEqual({
+                    offset: windowOffset,
+                    limit: scenario.limit,
+                  })
+                }
+              },
+            )
+            if (
+              firstSuccessorStartsRepair === true &&
+              repairObservation.heldAppliedResultSettled
+            )
+              repairCompletion.reached(
+                `B covers the newer prefix after A result`,
+              )
+          }
+          compareAt(
+            `retirement receiver: first acquisition after supersession`,
+            () =>
+              expect(
+                firstSuccessorStartsRepair,
+                `the first acquisition after supersession starts the replacement prefix`,
+              ).toBe(true),
+          )
+          checkRetirementProgress(
+            supersedingInvalidation,
+            starts,
+            publications[0]?.at,
+          )
+          if (!appliedPrefixOverlap) {
+            compareAt(`retirement receiver: held successor publication`, () => {
+              expect(visible()).toEqual(prior)
+              expect(publications).toEqual([])
+              if (scenario.kind === `collection-window`) {
+                expect(move).toBe(`pending`)
+                expect(live?.utils.getWindow()).toEqual(priorWindow)
+              }
+            })
+            successor.resolve()
+            await flushReceiverPromises()
+          }
+          reached(`superseded-answer`)
+        }
+      }
+      checkRetirementProgress(invalidation, starts, publications[0]?.at)
+      if (scenario.replacementOutcome === `failure`) {
+        compareAt(`retirement receiver: failed replacement publication`, () => {
+          expect(visible()).toEqual(prior)
+          expect(publications).toEqual([])
+        })
+        compareAt(`retirement receiver: failed replacement outcome`, () => {
+          if (effect) {
+            expect(effectErrors).toHaveLength(1)
+            expect(effectErrors[0]).toBe(replacementError)
+            expect(effect.disposed).toBe(true)
+          } else {
+            expect(live?.utils.lastSubsetError).toBe(replacementError)
+            expect(live?.utils.getWindow()).toEqual(priorWindow)
+          }
+          if (scenario.kind === `collection-window`) {
+            expect(
+              move && move !== `pending` && `error` in move && move.error,
+            ).toBe(replacementError)
+          }
+        })
+        if (!isDeepStrictEqual(rawRows(), beforeAnswer)) {
+          reached(`failed-after-writes`)
+        }
+        return
+      }
+      if (invalidation === undefined && !replay.started) {
+        compareAt(`ordered-source-loader-state-oracle.test.ts:877`, () =>
+          expect(
+            starts.filter((at) => at > unloaded!),
+            `an eviction during retirement keeps the repair's boundary`,
+          ).toEqual([]),
+        )
+      }
+      if (unseenBoundaryTie && repairObservation.boundaryPeerApplied)
+        repairCompletion.reached(
+          `previously absent boundary peer applied by tie`,
+        )
+      compareAt(`ordered-source-loader-state-oracle.test.ts:882`, () =>
+        expect(
+          visible(),
+          `settled public window after retirement invalidation`,
+        ).toEqual(expected()),
+      )
+      // A change subscription publishes only changed rows: an eviction can leave
+      // the moved window's rows equal to the prior window's.
+      const changed = JSON.stringify(expected()) !== JSON.stringify(prior)
+      if (finiteSettlement === `after-repair` && live) {
+        // This overlap can finish first-query readiness after the repaired rows
+        // publish. applyReadyTransition then delivers an empty ready batch;
+        // emitEmptyReadyEvent advances neither visible-state nor layout revision.
+        // Treat those revisions as recorder facts, as the live-query observer
+        // does. Expected rows still come only from the provider's full sort.
+        // Keep every callback and check its whole window. Only an actual empty,
+        // ready delivery with unchanged revisions and ordered keys is separate
+        // from a changed-row/layout publication. A layout advance still counts.
+        // This mapping is confined to the new initial-acquisition overlap;
+        // settled-window histories and Effect delta judgments remain unchanged.
+        compareAt(
+          `retirement receiver: all initial-overlap callback windows`,
+          () => {
+            for (const callback of collectionCallbacks)
+              expect(
+                callback.rows,
+                `complete window at callback ${callback.at}`,
+              ).toEqual(callback.expectedRows)
+          },
+        )
+        const changedPublications = collectionCallbacks.filter(
+          (callback, index) => {
+            const previous = collectionCallbacks[index - 1]
+            const emptyReadyDelivery =
+              callback.changes.length === 0 &&
+              callback.status === `ready` &&
+              previous !== undefined &&
+              callback.stateRevision === previous.stateRevision &&
+              callback.layoutRevision === previous.layoutRevision &&
+              isDeepStrictEqual(callback.keys, previous.keys)
+            return callback.armed && !emptyReadyDelivery
+          },
+        )
+        diagnose(`initial-overlap-callback-projection`, {
+          callbacks: collectionCallbacks,
+          changedPublications,
+        })
+        compareAt(`ordered-source-loader-state-oracle.test.ts:889`, () =>
+          expect(
+            changedPublications.map(({ rows }) => rows),
+            `one complete replacement publication`,
+          ).toEqual(changed ? [expected()] : []),
+        )
+      } else {
+        compareAt(`ordered-source-loader-state-oracle.test.ts:889`, () =>
+          expect(
+            publications.map(({ rows }) => rows),
+            `one complete replacement publication`,
+          ).toEqual(changed ? [expected()] : []),
+        )
+      }
+      if (effect) {
+        // Derive net callback events from the two complete windows. Key order
+        // within the batch is free, but classification and previous values
+        // are observable even when applying the events produces the right rows.
+        const before = new Map(prior.map((row) => [row.id, row]))
+        const after = new Map(expected().map((row) => [row.id, row]))
+        const changes: Array<DeltaEvent<Row, number>> = []
+        for (const [key, value] of before) {
+          const next = after.get(key)
+          if (!next) changes.push({ type: `exit`, key, value })
+          else if (next.rank !== value.rank)
+            changes.push({
+              type: `update`,
+              key,
+              value: next,
+              previousValue: value,
+            })
+        }
+        for (const [key, value] of after) {
+          if (!before.has(key)) changes.push({ type: `enter`, key, value })
+        }
+        const byKey = (
+          a: DeltaEvent<Row, number>,
+          b: DeltaEvent<Row, number>,
+        ) => a.key - b.key
+        compareAt(`retirement receiver: Effect callback deltas`, () =>
+          expect(effectEvents.sort(byKey)).toEqual(changes.sort(byKey)),
+        )
+      }
+      if (move !== undefined) {
+        compareAt(`ordered-source-loader-state-oracle.test.ts:894`, () =>
+          expect(
+            move,
+            `the window move settles with its chosen window visible`,
+          ).toEqual({
+            at: expect.any(Number),
+            rows: expected(),
+            window: { offset: windowOffset, limit: requestedLimit },
+          }),
+        )
+      }
+      compareAt(`ordered-source-loader-state-oracle.test.ts:899`, () =>
+        expect(effect?.disposed ?? false, `Effect remains active`).toBe(false),
+      )
+    },
+    () => [
+      () => {
+        armed = false
+      },
+      () => replacement.resolve(),
+      () => successor.resolve(),
+      () => finiteAnswer.resolve(),
+      () => ordinaryAnswer.resolve(),
+      () => retryRepairAnswer.resolve(),
+      () => listener?.unsubscribe(),
+      () => effect?.dispose(),
+      () => live?.cleanup(),
+      () => source.cleanup(),
+      () => cleanupRetryInvocation?.(),
+      // Drain after receiver-owned cleanup and before restoring host capture.
+      // The callback and each restoration still run if another finalizer fails.
+      async () => {
+        if (supersessionHostErrors) await flushReceiverPromises()
+      },
+      () => {
+        if (supersessionHostErrors)
+          failedSupersession?.hostRejections?.(
+            supersessionHostErrors.events.map(({ reason }) => reason),
+          )
+      },
+      () => supersessionHostErrors?.restore(),
+      () => sourceChangesSpy?.mockRestore(),
+      () => stopLiveStatusDiagnostic?.(),
+    ],
+  )
+}
+
+// One projection of the existing ordinary-prefix scope comparison. The
+// component and real subscription receiver share its independent relation.
+type ComponentCoverageFact = {
+  cut: `ordinary prefix scope`
+  candidates: Array<PrefixAcquisitionScope>
+  held: Array<{
+    member: PrefixAcquisitionScope
+    eligible: boolean
+    released: boolean
+  }>
+}
+
+// Existing generated authority histories keep their original 1/3-row domain.
+// Only the added directed coverage inputs use five installed rows; this
+// fixture-extent extension runs through the same ledger, driver and judgments.
+type AuthorityCoverageCase = Omit<AuthorityCase, `snapshotRows`> & {
+  snapshotRows: AuthorityCase[`snapshotRows`] | 5
+}
+
+// The unhandled-rejection capture of the current check. The wrapper below
+// restores it on every exit, including a judgment that throws early.
+let unhandledCapture: ReturnType<typeof captureUnhandledRejections> | undefined
+
+async function checkAuthorityCase(
+  ...args: Parameters<typeof checkAuthorityCaseBody>
+): Promise<AuthorityObservation> {
+  try {
+    return await checkAuthorityCaseBody(...args)
   } finally {
-    armed = false
-    replacement.resolve()
-    successor.resolve()
-    listener?.unsubscribe()
-    await effect?.dispose()
-    await live?.cleanup()
-    await source.cleanup()
+    unhandledCapture?.restore()
+    unhandledCapture = undefined
   }
 }
 
-async function checkAuthorityCase(
-  testCase: AuthorityCase,
+async function checkAuthorityCaseBody(
+  testCase: AuthorityCoverageCase,
   reached?: (
     state:
       | `release-invalidation`
@@ -1168,12 +3443,41 @@ async function checkAuthorityCase(
       | `failed-finite-held-during-replay`
       | `finite-retired-after-replay`
       | `resumed repair with newer failure`
-      | `resumed repair with older-generation failure`,
+      | `resumed repair with older-generation failure`
+      | `settled-prefix-dominance`
+      | `ordinary-prefix-dominance`
+      | `ordinary-prefix-scope-compared`
+      | `report-admitted`
+      | `quiet-current-end-report`
+      | `quiet-moved-end-report`
+      | `quiet-broader-prefix-report`
+      | `quiet-full-source-report`
+      | `stale-finite-self-release-fault`
+      | `literal-true boundary read failure`
+      | `promise boundary read failure`
+      | `literal-true boundary read full-source recovery`
+      | `promise boundary read full-source recovery`
+      | `synchronous authoritative start failure`
+      | `host report failure during synchronous success`
+      | `synchronous authoritative start failure after current authoritative settlement`
+      | `synchronous authoritative start failure with no enclosing request`
+      | `aborted in-flight acquisition`
+      | `truncate during start`
+      | `dispose during explicit retry`
+      | `stale abort while newer request pending`
+      | `late answer after abort`
+      | `full-source failure after replay coverage`
+      | `repair-flagged boundary step after invalidation`
+      | `repeated boundary during repair`,
   ) => void,
   observeRejection?: (reason: unknown) => unknown,
   observeRelease: (released: boolean, request: LedgerRequest) => boolean = (
     released,
   ) => released,
+  observeCoverage?: (fact: ComponentCoverageFact) => void,
+  // The repair-completion law: checked at quiescence once the history reached
+  // an ordered repair (checkRepairCompletion).
+  probeRepairCompletion = false,
 ): Promise<AuthorityObservation> {
   const ledger: Array<LedgerRequest> = []
   const participants: Array<Promise<unknown>> = []
@@ -1189,7 +3493,9 @@ async function checkAuthorityCase(
     limit: testCase.limit,
     ...(testCase.indexed ? {} : { index: undefined }),
     // A synchronous repair answer reads installed rows: an eager source.
-    ...(testCase.syncRepair ? { sourceHoldsAllRows: true } : {}),
+    ...(testCase.syncRepair || testCase.boundaryReadFailure !== undefined
+      ? { sourceHoldsAllRows: true }
+      : {}),
     requiresFullSource: testCase.requiresFullSource,
     ...(testCase.joined ? { joinedFilterSourceIds: [`markers`] } : {}),
     // A window that needs more always needs one row, as behind a joined
@@ -1227,7 +3533,63 @@ async function checkAuthorityCase(
   const answering: Array<LedgerRequest> = []
   const participantOf = new Map<LedgerRequest, Promise<unknown>>()
   const rejections = new Map<LedgerRequest, unknown>()
+  const fulfillments = new Set<LedgerRequest>()
+  const staleSelfReleaseFaults = new Map<LedgerRequest, Error>()
+  // Provider completion does not establish a usable boundary when the local
+  // read fails. Keep those two facts separate: the provider fulfills, while
+  // the acquisition's ledger outcome becomes failed at the injected read.
+  // The error comes from this controlled read boundary, not a comparator.
+  const boundaryReadFailure:
+    | {
+        mode: `literal-true` | `promise`
+        error: Error
+        request?: LedgerRequest
+        providerOutcome: `inflight` | `ok`
+        armed: boolean
+        threw: boolean
+        inCall: boolean
+        readInCall: boolean
+        checked: boolean
+        recovered: boolean
+        activeDemands: Set<LedgerRequest>
+        retirements: NonNullable<
+          AuthorityObservation[`boundaryReadRetirements`]
+        >
+        throws: Array<unknown>
+        reports: Array<{
+          request: LedgerRequest | undefined
+          result: true | Promise<void>
+          holdPublication: boolean
+        }>
+      }
+    | undefined =
+    testCase.boundaryReadFailure === undefined
+      ? undefined
+      : {
+          mode: testCase.boundaryReadFailure,
+          error: new Error(`controlled ordered boundary read failed`),
+          providerOutcome: `inflight`,
+          armed: false,
+          threw: false,
+          inCall: false,
+          readInCall: false,
+          checked: false,
+          recovered: false,
+          activeDemands: new Set(),
+          retirements: [],
+          throws: [],
+          reports: [],
+        }
   let throwNextStart = false
+  // Driver-visible loader calls that run while a request is being issued.
+  let recordDepth = 0
+  // The driver's own loadMore calls run inside run(); the loader's internal
+  // loadMore calls, made from its continuations, do not (their results are
+  // discarded by the loader).
+  let driverRunDepth = 0
+  let loadMoreDepth = 0
+  let lateAnswerViolation: string | undefined
+  let loadMoreParticipantViolation: string | undefined
   let startThrewDuringRetry = false
   let settlingFailure = false
   // A successful repair-chain answer is settling: retirement of the
@@ -1241,6 +3603,47 @@ async function checkAuthorityCase(
   // The start-throw branch sets the flag, so read it through a call.
   const retryStartThrew = () => startThrewDuringRetry
   let startThrows = 0
+  // Every report the loader makes to its host, in order. A literal `true`
+  // reports one synchronous success; a Promise reports a held participant.
+  type LoaderReport = {
+    result: unknown
+    holdPublication: boolean
+    settlesAsync: boolean
+    // The reason a held participant rejected with, once it has.
+    rejection?: unknown
+  }
+  const loaderReports: Array<LoaderReport> = []
+  // The reports of the start that is unwinding its throw, while the driver
+  // has not issued another request or run another step. A failed start's
+  // own frame reports during that unwinding; a report made earlier, by an
+  // outer frame, or later, by another request, belongs to some other frame.
+  let unwindingReports: Array<LoaderReport> | undefined
+  // Unhandled rejections while the loader runs: the loader must handle its own.
+  if (testCase.unobservedHold) unhandledCapture = captureUnhandledRejections()
+  // A synchronous start failure after a settled source request, with the
+  // exact error the start raised.
+  const syncStartFailures: Array<{
+    error: unknown
+    settledBefore: boolean
+    unwindingReports: Array<LoaderReport>
+  }> = []
+  let hostReportError: Error | undefined
+  // The settled source request that production latches as
+  // hasSettledSourceRequest: an authoritative success that is still current.
+  // Production latches only current settlements, and a request issued before a
+  // cursor reset is dead (ARCHITECTURE.md, Ordered requests, continuation, and
+  // recovery: "A request is dead after a cursor reset."). A finite success can
+  // be blocked by failed or in-flight repair work, so it is not counted here.
+  const narrowedSettledBefore = (request: LedgerRequest): boolean =>
+    request.authoritative &&
+    ledger.some(
+      (earlier) =>
+        earlier.index < request.index &&
+        earlier.authoritative &&
+        earlier.outcome === `ok` &&
+        !earlier.superseded &&
+        earlier.issuedTruncates === request.issuedTruncates,
+    )
   let identityViolation: string | undefined
   let requestErrorChecks = 0
   let coveringReadHandoffs = 0
@@ -1311,6 +3714,7 @@ async function checkAuthorityCase(
       ],
     )
   let invalidateNextPage = false
+  let truncatedAtStart = false
   let releaseFaults = 0
   let releaseInvalidations = 0
   let retirementInvalidation: { at: number; truncates: number } | undefined
@@ -1321,6 +3725,8 @@ async function checkAuthorityCase(
   // acquisition's rows applies the cursor as the subscription does.
   const cursorStarts = new WeakMap<object, unknown>()
   const record = (method: Observed[`method`], options: RequestOptions) => {
+    // A request issued now is not part of an earlier start's unwinding.
+    unwindingReports = undefined
     // Like the real subscription, a continuation's acquisition carries a
     // cursor, so the loader does not take it for a prefix read.
     const cursor =
@@ -1331,11 +3737,15 @@ async function checkAuthorityCase(
             whereCurrent: new PropRef([`row`, `rank`]),
           } as unknown as NonNullable<LoadSubsetOptions[`cursor`]>)
     if (cursor) cursorStarts.set(cursor, options.minValues![0])
+    // The subscription gives each physical acquisition its own signal, which
+    // an abort (or a pre-aborted start) sets before the loader sees it.
+    const controller = new AbortController()
     const acquisition: LoadSubsetOptions = {
       orderBy: options.orderBy,
       limit: options.limit,
       where: options.where,
       ...(cursor ? { cursor } : {}),
+      signal: controller.signal,
     }
     const fullSource =
       method === `snapshot` &&
@@ -1365,6 +3775,9 @@ async function checkAuthorityCase(
       outcome: `inflight`,
       released: false,
       replayed: false,
+      aborted: false,
+      lateAnswered: false,
+      controller,
       hung: false,
       error: undefined,
       issuedTruncates: truncates,
@@ -1387,6 +3800,10 @@ async function checkAuthorityCase(
         epochMoves !== epochMovesAtLastStart,
     }
     ledger.push(request)
+    // The fake's own answer promise may reject after an abort, when the loader
+    // no longer observes it; that rejection is the fake's, not the loader's.
+    void request.deferred.promise.catch(() => {})
+    boundaryReadFailure?.activeDemands.add(request)
     // No cursor expresses a NaN or infinite rank, so the loader reads the
     // full source or repairs instead of reading that value's tie
     // (ARCHITECTURE.md; `canExpressCursorOrder`).
@@ -1555,6 +3972,8 @@ async function checkAuthorityCase(
         (other) =>
           other !== request &&
           other.outcome === `inflight` &&
+          // An abort clears the loader's pending gate for that request only.
+          !other.aborted &&
           other.index >= replayOwnedBefore &&
           ledger.every(
             (start) =>
@@ -1575,14 +3994,67 @@ async function checkAuthorityCase(
       if (explicitRetrying) startThrewDuringRetry = true
       // A recovery read that throws while the loader handles another failure.
       if (settlingFailure) startThrowsDuringFailure++
+      // Vocabulary mapping (ORC-009): production's `hasSettledSourceRequest`
+      // latches when a current request settles successfully (loader complete()).
+      // The driver approximates "a current success" as an earlier ledger request
+      // that settled ok and was not superseded: a superseded request settles
+      // stale, so it never latched the flag. The initiating-call identity check
+      // judges the start that this reach state marks.
+      if (
+        request.authoritative &&
+        ledger.some(
+          (earlier) =>
+            earlier.index < request.index &&
+            earlier.outcome === `ok` &&
+            !earlier.superseded,
+        )
+      )
+        reached?.(`synchronous authoritative start failure`)
+      if (narrowedSettledBefore(request))
+        reached?.(
+          `synchronous authoritative start failure after current authoritative settlement`,
+        )
+      // A start the driver issues from its own step has no loader frame that
+      // could report the error: run catches it and hands it to the initiating call.
+      if (narrowedSettledBefore(request) && driverRunDepth > 0)
+        reached?.(
+          `synchronous authoritative start failure with no enclosing request`,
+        )
       request.outcome = `failed`
       request.released = true
       request.error = new Error(`request ${request.index} failed to start`)
       request.failedTruncates = truncates
       request.failedAt = ++clock
+      unwindingReports = []
+      syncStartFailures.push({
+        unwindingReports,
+        error: request.error,
+        // The settled source request that production latches as
+        // hasSettledSourceRequest: an authoritative success that is still
+        // current. Production latches only current settlements, and a request
+        // issued before a cursor reset is dead (ARCHITECTURE.md, Ordered
+        // requests, continuation, and recovery: "A request is dead after a
+        // cursor reset."). A finite success can be blocked by failed or
+        // in-flight repair work, so it is not counted here.
+        settledBefore: narrowedSettledBefore(request),
+      })
       throw request.error
     }
-    const release = () => {
+    const release = (primaryFailure?: { error: unknown }) => {
+      if (boundaryReadFailure) {
+        // ReleaseLoadSubset retires a logical demand. The native Subscription
+        // gives its adapter one unload opportunity only while that owner is
+        // active; another invocation after retirement releases no acquisition.
+        // This adjunct uses that boundary mapping. Other controlled histories
+        // keep their existing strict release callback and at-most-once check.
+        const retired = boundaryReadFailure.activeDemands.delete(request)
+        boundaryReadFailure.retirements.push({
+          request: request.index,
+          retired,
+          primaryFailure: primaryFailure !== undefined,
+        })
+        if (!retired) return
+      }
       if (disposed) {
         disposeViolation ??= `request ${request.index} was released after dispose`
       }
@@ -1663,6 +4135,9 @@ async function checkAuthorityCase(
       if (testCase.releaseDisposes && !disposed) {
         disposed = true
         disposals++
+        // An explicit retry releases its failed lease, which disposes here. A
+        // loader disposed by that release issues and releases nothing more.
+        if (explicitRetrying) reached?.(`dispose during explicit retry`)
         loader.dispose()
         invalidate()
         return
@@ -1711,15 +4186,37 @@ async function checkAuthorityCase(
         truncate()
       }
       invalidate()
-      if (testCase.releaseFault && releaseFaults === 0) {
+      const target =
+        testCase.releaseFaultTarget ??
+        (testCase.releaseFault ? `first-release` : `none`)
+      if (
+        releaseFaults === 0 &&
+        (target === `first-release` ||
+          (target === `stale-finite-self-release` && selfRelease))
+      ) {
         releaseFaults++
         const failure = new Error(`release ${request.index} failed`)
         thrownReleases.push(failure)
+        if (selfRelease) {
+          staleSelfReleaseFaults.set(request, failure)
+          reached?.(`stale-finite-self-release-fault`)
+        }
         throw failure
       }
     }
+    const faultThisRead =
+      boundaryReadFailure !== undefined &&
+      boundaryReadFailure.request === undefined &&
+      method === `snapshot` &&
+      options.refetch === true &&
+      options.orderBy !== undefined &&
+      options.where === undefined
+    if (faultThisRead) {
+      boundaryReadFailure.request = request
+    }
     if (
-      testCase.syncRepair &&
+      (testCase.syncRepair ||
+        (faultThisRead && boundaryReadFailure.mode === `literal-true`)) &&
       method === `snapshot` &&
       options.refetch === true &&
       options.orderBy !== undefined &&
@@ -1727,13 +4224,22 @@ async function checkAuthorityCase(
     ) {
       syncRepairs++
       request.outcome = `ok`
+      if (faultThisRead) {
+        boundaryReadFailure.providerOutcome = `ok`
+        boundaryReadFailure.armed = true
+      }
       revision++
       const before = ledger.length
       const settling = settlingChainMember
       settlingChainMember = true
       try {
         answering.push(request)
-        options.onLoadSubsetResult?.(true, acquisition, release)
+        recordDepth++
+        try {
+          options.onLoadSubsetResult?.(true, acquisition, release)
+        } finally {
+          recordDepth--
+        }
       } finally {
         settlingChainMember = settling
       }
@@ -1748,8 +4254,24 @@ async function checkAuthorityCase(
       repairOwed = true
       loader.invalidateSourceOrdering()
     }
+    if (testCase.truncatesAtStart && !truncatedAtStart) {
+      // One-shot: the adapter truncates during this call, so the request is
+      // already aborted when the loader receives its result.
+      truncatedAtStart = true
+      reached?.(`truncate during start`)
+      truncate()
+    }
     answering.push(request)
-    options.onLoadSubsetResult?.(request.deferred.promise, acquisition, release)
+    recordDepth++
+    try {
+      options.onLoadSubsetResult?.(
+        request.deferred.promise,
+        acquisition,
+        release,
+      )
+    } finally {
+      recordDepth--
+    }
   }
   // Installed rows in ascending rank. An unexpressible boundary makes the
   // last one NaN, which no cursor can express. A read applies a tie's
@@ -1779,34 +4301,95 @@ async function checkAuthorityCase(
       )
       .slice(0, options?.limit)
   }
-  const subscription = {
-    readOrderedSnapshot: snapshot,
-    setOrderByIndex: () => {},
-    hasHeldSyncTransaction: false,
-    get hasPendingTruncateReplacement() {
-      return truncatePending
+  const subscription = fakeOrderedLoaderSubscription(
+    {
+      // Fail only the production read after the selected result. The independent
+      // snapshot used by dataNeeded and the ledger remains an ordinary read.
+      readOrderedSnapshot: (options: LoadSubsetOptions) => {
+        if (
+          boundaryReadFailure?.armed &&
+          options.orderBy !== undefined &&
+          options.where === undefined &&
+          options.cursor === undefined
+        ) {
+          const request = boundaryReadFailure.request!
+          boundaryReadFailure.armed = false
+          boundaryReadFailure.threw = true
+          boundaryReadFailure.readInCall = boundaryReadFailure.inCall
+          request.outcome = `failed`
+          request.error = boundaryReadFailure.error
+          request.failedTruncates = truncates
+          request.failedAt = ++clock
+          reached?.(`${boundaryReadFailure.mode} boundary read failure`)
+          throw boundaryReadFailure.error
+        }
+        return snapshot(options)
+      },
+      setOrderByIndex: () => {},
+      hasHeldSyncTransaction: false,
+      get hasPendingTruncateReplacement() {
+        return truncatePending
+      },
+      requestLimitedSnapshot: (options: RequestOptions) =>
+        record(`limited`, options),
+      requestSnapshot: (options: RequestOptions) => record(`snapshot`, options),
     },
-    requestLimitedSnapshot: (options: RequestOptions) =>
-      record(`limited`, options),
-    requestSnapshot: (options: RequestOptions) => record(`snapshot`, options),
-  } as unknown as CollectionSubscription
+    () => snapshot(),
+  )
+  const publicationHolds: Array<{ settled: boolean }> = []
   const loader: OrderedSourceLoader = new OrderedSourceLoader(
     info,
     subscription,
     `row`,
-    (result) => {
+    (result, holdPublication, settlesAsync) => {
       // The loader reports a request's participant once the request returns;
       // nested requests issued meanwhile report first.
       const request = answering.pop()
+      boundaryReadFailure?.reports.push({ request, result, holdPublication })
+      const report: LoaderReport = { result, holdPublication, settlesAsync }
+      loaderReports.push(report)
+      unwindingReports?.push(report)
+      // The host's publication step throws on the first synchronous success.
+      // Its error must reach the initiating call exactly, not wrapped.
+      if (
+        result === true &&
+        testCase.hostReportFault &&
+        hostReportError === undefined
+      ) {
+        hostReportError = new Error(`controlled host report failed`)
+        reached?.(`host report failure during synchronous success`)
+        throw hostReportError
+      }
       if (!(result instanceof Promise)) return
+      // This host attaches no handler to a held participant, so the loader's
+      // own handling is the only one that can prevent an unhandled rejection.
+      if (testCase.unobservedHold) return
+      if (holdPublication) {
+        void result.then(undefined, (reason: unknown) => {
+          report.rejection = reason
+        })
+      }
       participants.push(result.catch(observe))
+      // The publication barrier is held while a reported participant that
+      // holds publication is unsettled (ARCHITECTURE.md, Atomic window
+      // publication).
+      if (probeRepairCompletion && holdPublication) {
+        const hold = { settled: false }
+        publicationHolds.push(hold)
+        void result.then(
+          () => (hold.settled = true),
+          () => (hold.settled = true),
+        )
+      }
       if (request) {
         participantOf.set(request, result)
-        result.catch((reason: unknown) =>
-          rejections.set(
-            request,
-            observeRejection ? observeRejection(reason) : reason,
-          ),
+        result.then(
+          () => fulfillments.add(request),
+          (reason: unknown) =>
+            rejections.set(
+              request,
+              observeRejection ? observeRejection(reason) : reason,
+            ),
         )
       }
     },
@@ -1825,9 +4408,40 @@ async function checkAuthorityCase(
     const previous = explicitRetrying
     explicitRetrying ||=
       windowOperationGeneration !== undefined && !continuesOrderedPrefixRepair
+    const outermost = loadMoreDepth === 0
+    loadMoreDepth++
     try {
-      return loadMore(windowOperationGeneration, continuesOrderedPrefixRepair)
+      const result = loadMore(
+        windowOperationGeneration,
+        continuesOrderedPrefixRepair,
+      )
+      // The loader's pending participant is the newest request while it is in
+      // flight. A driver's loadMore call with no participant leaves its caller
+      // untracked: collection-subscriber.ts passes the result to
+      // trackSubsetLoadOperationPromise (ARCHITECTURE.md, Atomic window
+      // publication: a window operation waits for every participant it owns).
+      // The loader's own nested loadMore calls discard their results.
+      const newest = ledger.at(-1)
+      if (
+        outermost &&
+        driverRunDepth > 0 &&
+        recordDepth === 0 &&
+        !isDisposed() &&
+        newest !== undefined &&
+        newest.issuedTruncates === truncates &&
+        !newest.aborted
+      ) {
+        if (newest.outcome === `inflight`) {
+          const tracked = participantOf.get(newest)
+          if (!(result instanceof Promise))
+            loadMoreParticipantViolation ??= `loadMore returned no participant while its newest request ${newest.index} is in flight`
+          else if (tracked !== undefined && result !== tracked)
+            loadMoreParticipantViolation ??= `loadMore returned a participant other than its newest request ${newest.index}'s`
+        }
+      }
+      return result
     } finally {
+      loadMoreDepth--
       explicitRetrying = previous
     }
   }
@@ -1958,13 +4572,31 @@ async function checkAuthorityCase(
   let timerRetries = 0
   let shrinkingMoves = 0
   const run = (work: () => unknown, consumesContinuation = true) => {
+    unwindingReports = undefined
     const before = ledger.length
+    const wasInCall = boundaryReadFailure?.inCall ?? false
+    if (boundaryReadFailure) boundaryReadFailure.inCall = true
+    driverRunDepth++
     try {
       const result = work()
       if (result instanceof Promise) participants.push(result.catch(observe))
     } catch (error) {
+      if (boundaryReadFailure?.threw && !boundaryReadFailure.checked)
+        boundaryReadFailure.throws.push(error)
+      // A synchronous throw reaches its initiating call as the exact error of
+      // the controlled fault that raised it: a request that failed to start,
+      // or the boundary read. No loader step may replace that error.
+      if (
+        !ledger.some((request) => request.error === error) &&
+        boundaryReadFailure?.error !== error &&
+        hostReportError !== error
+      )
+        identityViolation ??= `the initiating call received ${String(error)}, which no controlled fault raised`
       // A rejected request surfaces through its participant.
       observe(error)
+    } finally {
+      driverRunDepth--
+      if (boundaryReadFailure) boundaryReadFailure.inCall = wasInCall
     }
     // A pass that issues nothing consumed or finished an owed continuation,
     // unless joined work deferred it or a release pass blocked it.
@@ -1972,13 +4604,31 @@ async function checkAuthorityCase(
       continuationOwed = false
     }
   }
+  // An aborted acquisition decides nothing and is no longer in flight for
+  // core, so a driver step does not answer it (its late answer is separate).
   const inflight = () =>
-    ledger.filter(({ outcome, hung }) => outcome === `inflight` && !hung)
+    ledger.filter(
+      ({ outcome, hung, aborted }) =>
+        outcome === `inflight` && !hung && !aborted,
+    )
   // A truncate resets the cursor; the subscription replays its loaded
   // subsets and holds ordinary loading until the replay settles.
   // A release callback can start a truncate, so read the flag through a call.
   const replayPending = () => truncatePending
   function truncate() {
+    // A newer replay replaces every prior acquisition: the subscription aborts
+    // the old work before the replacement replay (subscription.ts, the replay
+    // start). An abort ends the load for core, so its late answer decides
+    // nothing.
+    if (testCase.abortsReplacedAcquisitions) {
+      for (const request of ledger) {
+        if (request.outcome === `inflight` && !request.aborted) {
+          request.aborted = true
+          reached?.(`aborted in-flight acquisition`)
+          request.controller.abort()
+        }
+      }
+    }
     truncates++
     currentChain = undefined
     deferredByReleasePass = undefined
@@ -2003,8 +4653,147 @@ async function checkAuthorityCase(
     if (!truncatePending) run(() => loader.loadMore())
   }
   const sentRows = new Map([[1, { id: 1, rank: 1 }]])
+  // Scope containment is a ledger relation, not a scan for the historically
+  // largest limit. Only a later-issued, applied prefix in this source-order
+  // epoch and truncate generation can cover an earlier prefix. Equal widths
+  // may permit release; the mandatory retirement law is strictly larger.
+  const checkOrdinaryPrefix = (
+    applied: LedgerRequest,
+    heldBefore: Array<{
+      request: LedgerRequest
+      outcome: LedgerRequest[`outcome`]
+    }>,
+  ) => {
+    const isPrefix = (request: LedgerRequest) =>
+      request.options.orderBy !== undefined &&
+      request.options.limit !== undefined &&
+      request.options.where === undefined &&
+      request.acquisition.cursor === undefined
+    if (
+      applied.authoritative ||
+      applied.outcome !== `ok` ||
+      !isPrefix(applied) ||
+      applied.issuedEpochMoves !== epochMoves ||
+      applied.issuedTruncates !== truncates ||
+      isDisposed() ||
+      replayPending() ||
+      ledger.some((later) => later.index > applied.index && later.authoritative)
+    )
+      return
+    const prefixes = ledger.filter(
+      (request) =>
+        request.outcome === `ok` &&
+        request.issuedEpochMoves === epochMoves &&
+        request.issuedTruncates === truncates &&
+        isPrefix(request),
+    )
+    const covers = (covering: LedgerRequest, member: LedgerRequest) =>
+      covering.index > member.index &&
+      covering.options.limit! >= member.options.limit!
+    const dominated = prefixes.filter((member) =>
+      prefixes.some(
+        (covering) =>
+          covers(covering, member) &&
+          member.options.limit! < covering.options.limit!,
+      ),
+    )
+    if (dominated.length > 0) reached?.(`ordinary-prefix-dominance`)
+    for (const member of dominated) {
+      if (!observeRelease(member.released, member))
+        rejectAt(
+          `after ordinary prefix applies`,
+          new Error(
+            `settled smaller prefix ${member.index} remains held after a later larger prefix applied`,
+          ),
+          `settled smaller prefix retirement`,
+        )
+    }
+    const scopeOf = (request: LedgerRequest): PrefixAcquisitionScope => ({
+      index: request.index,
+      prefixLimit: isPrefix(request) ? request.options.limit : undefined,
+      fullSource: false,
+      applied: request.outcome === `ok`,
+      fulfilled: request.outcome === `ok`,
+    })
+    const candidates = prefixes.map(scopeOf)
+    observeCoverage?.({
+      cut: `ordinary prefix scope`,
+      candidates,
+      held: heldBefore
+        .filter(
+          ({ request }) =>
+            request.issuedEpochMoves === epochMoves &&
+            request.issuedTruncates === truncates,
+        )
+        .map(({ request, outcome }) => ({
+          member: scopeOf(request),
+          eligible: outcome === `ok` || request === applied,
+          released: request.released,
+        })),
+    })
+    if (applied.index === 0) reached?.(`ordinary-prefix-scope-compared`)
+    for (const before of heldBefore) {
+      const member = before.request
+      if (
+        member.issuedEpochMoves !== epochMoves ||
+        member.issuedTruncates !== truncates
+      )
+        continue
+      // The just-settled request can itself already be covered by a later
+      // successful prefix. It has no unconditional retention privilege.
+      const mayRetire =
+        (before.outcome === `ok` || member === applied) &&
+        prefixHasLaterAppliedCoverage(scopeOf(member), candidates)
+      if (!mayRetire && observeRelease(member.released, member))
+        rejectAt(
+          `after ordinary prefix applies`,
+          new Error(
+            `ordinary prefix replacement released uncovered acquisition ${member.index}`,
+          ),
+          `ordinary prefix replacement scope`,
+        )
+    }
+  }
   const settle = async (request: LedgerRequest, ok: boolean) => {
+    // Reach: a refill of an ordered repair leaves the boundary at the value of
+    // the chain's last tie. An empty page keeps the settled boundary the tie
+    // read, so the continuation reads that boundary again (loadBoundary's
+    // repeated-boundary branch). The page comes from the fake rows that the
+    // loader's own read sees, before this settlement changes them.
+    if (
+      probeRepairCompletion &&
+      ok &&
+      request.chain !== undefined &&
+      !request.fullSource &&
+      tieValue(request.options) === undefined
+    ) {
+      const tie = ledger
+        .filter(
+          (member) =>
+            member.chain === request.chain &&
+            member.outcome === `ok` &&
+            tieValue(member.options) !== undefined,
+        )
+        .at(-1)
+      const page = snapshot(request.acquisition)
+      if (
+        tie &&
+        (page.length === 0 || page.at(-1)!.value.rank === tieValue(tie.options))
+      )
+        reached?.(`repeated boundary during repair`)
+    }
+    const heldBeforeSettlement = ledger
+      .filter((member) => !member.released)
+      .map((member) => ({ request: member, outcome: member.outcome }))
     request.outcome = ok ? `ok` : `failed`
+    if (
+      boundaryReadFailure?.request === request &&
+      !boundaryReadFailure.threw &&
+      ok
+    ) {
+      boundaryReadFailure.providerOutcome = `ok`
+      boundaryReadFailure.armed = true
+    }
     if (!ok) {
       request.failedTruncates = truncates
       request.failedAt = ++clock
@@ -2034,6 +4823,8 @@ async function checkAuthorityCase(
       )
     settlingChainMember = chainMember
     settlingRequest = request
+    if (!ok && request.fullSource && request.replayed)
+      reached?.(`full-source failure after replay coverage`)
     if (ok) request.deferred.resolve()
     else {
       request.error = new Error(`request ${request.index} failed`)
@@ -2071,7 +4862,7 @@ async function checkAuthorityCase(
     }
     // A failed request's participant reports that request's own error; a
     // read the loader starts while handling it cannot replace it.
-    if (!ok && participantOf.has(request)) {
+    if (!ok && !request.aborted && participantOf.has(request)) {
       const reason = rejections.get(request)
       if (rejections.has(request)) {
         if (
@@ -2107,6 +4898,21 @@ async function checkAuthorityCase(
     ) {
       continuationOwed = true
     }
+    checkOrdinaryPrefix(request, heldBeforeSettlement)
+    // A callback error belongs to uncaught reporting, never to this successful
+    // acquisition's participant. The normal ledger checks still judge all work
+    // and ownership after the same settlement.
+    if (
+      staleSelfReleaseFaults.has(request) &&
+      (!ok || !fulfillments.has(request) || rejections.has(request))
+    )
+      rejectAt(
+        `after stale finite self-release`,
+        new Error(
+          `throwing release changed successful request ${request.index}'s settlement`,
+        ),
+        `successful stale finite settlement`,
+      )
   }
   // An authoritative read starts at a full-source read or a repair prefix;
   // the repair's tie and refill continue the same chain.
@@ -2185,6 +4991,22 @@ async function checkAuthorityCase(
       rejectAt(
         `ordered-source-loader-state-oracle.test.ts:restart`,
         new Error(`one start per epoch ${checkpoint}: ${restartViolation}`),
+      )
+    }
+    if (lateAnswerViolation) {
+      rejectAt(
+        `ordered-source-loader-state-oracle.test.ts:late-answer`,
+        new Error(
+          `late answer after abort ${checkpoint}: ${lateAnswerViolation}`,
+        ),
+      )
+    }
+    if (loadMoreParticipantViolation) {
+      rejectAt(
+        `ordered-source-loader-state-oracle.test.ts:load-more-participant`,
+        new Error(
+          `loadMore participant ${checkpoint}: ${loadMoreParticipantViolation}`,
+        ),
       )
     }
     if (concurrencyViolation) {
@@ -2347,6 +5169,75 @@ async function checkAuthorityCase(
       new Error(`the loader did not reach a fixed point`),
     )
   }
+  // Repair completion (ARCHITECTURE.md, Ordered requests, continuation, and
+  // recovery): "If another qualifying mutation arrives before it finishes, core
+  // starts a replacement repair before releasing the publication barrier and
+  // before the obsolete chain can issue another tie or refill", and "a repeated
+  // prefix or page fixed point ends the repair when no more data is needed; it
+  // cannot leave a held repair without pending work." The driver judges this at
+  // quiescence, after the drain. A quiescent history owes no further step, so
+  // the completion obligation is probed directly: a source-order invalidation
+  // must start a replacement authoritative request, and the publication holds
+  // it reports must settle once that replacement drains.
+  // A replacement is owed only when nothing blocks it: a disposed loader, a
+  // replay, a covering full-source read (ARCHITECTURE.md: full coverage absorbs
+  // invalidation), a hung authoritative request, or an unexplained own failure.
+  const checkRepairCompletion = async () => {
+    // Reach is read before any exclusion, so a history that entered a state
+    // counts even when the probe below is skipped. The first state: a
+    // repair-flagged step was issued in an earlier ordering epoch than the
+    // latest invalidation, so the invalidation reached a chain still in
+    // flight or held. The step's outcome does not matter here.
+    if (
+      ledger.some(
+        (request) =>
+          request.chain !== undefined && request.issuedEpochMoves < epochMoves,
+      )
+    )
+      reached?.(`repair-flagged boundary step after invalidation`)
+    const lastRead = lastAuthoritativeRead()
+    // The loader's own failure blocks ordinary passes until an explicit retry.
+    // The drain retries it with the same rule (ownFailureSince), so a failure
+    // from before a truncate still blocks here, and this check says nothing.
+    const lastFull = ledger.reduce(
+      (last, request) =>
+        request.fullSource && request.outcome === `ok` ? request.index : last,
+      -1,
+    )
+    if (
+      ledger.every((request) => request.chain === undefined) ||
+      isDisposed() ||
+      truncatePending ||
+      replayCoverage.size > 0 ||
+      (lastRead >= 0 && ledger[lastRead]!.fullSource) ||
+      ownFailureSince(lastFull) ||
+      ledger.some((request) => request.hung && request.authoritative)
+    )
+      return
+    const before = ledger.length
+    loader.invalidateSourceOrdering()
+    run(() => loader.loadMore())
+    await flush()
+    await drain()
+    if (!ledger.slice(before).some((request) => startsAuthority(request))) {
+      rejectAt(
+        `repair completion`,
+        new Error(
+          `repair completion: an invalidation at quiescence issued no replacement repair request, so the held repair kept no pending work`,
+        ),
+        `repair completion`,
+      )
+    }
+    if (publicationHolds.some(({ settled }) => !settled)) {
+      rejectAt(
+        `repair completion`,
+        new Error(
+          `repair completion: a publication hold stayed unsettled after the replacement drained`,
+        ),
+        `repair completion`,
+      )
+    }
+  }
   const ownFailureSince = (index: number) =>
     ledger.some(
       (request) =>
@@ -2363,6 +5254,89 @@ async function checkAuthorityCase(
   // reported once, and no other error escapes that way.
   const thrownReleases: Array<Error> = []
   const uncaught = captureMicrotaskErrors()
+  // ARCHITECTURE.md gives boundary-read failures the failed-acquisition law,
+  // and makes a synchronous result provisional until its local work returns.
+  // Neither provider fulfillment nor installed rows can therefore authorize
+  // success after this read throws. The existing ledger judges later work;
+  // these comparisons add the exact failure and held recovery cuts it needs.
+  const checkBoundaryReadFailure = (
+    command: AuthorityCommand,
+    beforeStep: number,
+  ) => {
+    const failure = boundaryReadFailure
+    if (!failure?.threw || !failure.request) return
+    const request = failure.request
+    const require = (condition: boolean, difference: string) => {
+      if (!condition)
+        rejectAt(
+          `after boundary read failure`,
+          new Error(difference),
+          `boundary read failure`,
+        )
+    }
+    if (!failure.checked) {
+      require(failure.providerOutcome ===
+        `ok`, `the controlled provider did not complete before the failed boundary read`)
+      const reports = failure.reports.filter(
+        (report) => report.request === request,
+      )
+      require(reports.every(
+        (report) => report.result !== true,
+      ), `a failed boundary read reported provisional acquisition success`)
+      if (failure.mode === `literal-true`) {
+        // A literal answer alone is insufficient: an eager, indexed, single
+        // order term, a graph revision callback and an implicit repair make
+        // this read run before its initiating call returns.
+        require(info.sourceHoldsAllRows &&
+          info.index !== undefined &&
+          info.orderBy.length === 1 &&
+          failure.readInCall, `the literal answer did not reach synchronous bounded repair completion`)
+        require(failure.throws.length === 1 &&
+          failure.throws[0] ===
+            failure.error, `synchronous boundary failure did not throw its original error`)
+        require(!participantOf.has(request) &&
+          request.released, `the failed provisional acquisition was retained or reported as an asynchronous participant`)
+      } else {
+        require(!failure.readInCall &&
+          failure.throws.length ===
+            0, `the Promise boundary failure escaped through a synchronous call`)
+        require(reports.some(
+          (report) =>
+            report.result instanceof Promise && report.holdPublication,
+        ) &&
+          participantOf.has(request) &&
+          rejections.get(request) === failure.error &&
+          !fulfillments.has(
+            request,
+          ), `the failed boundary read did not reject its held participant with the original error`)
+      }
+      failure.checked = true
+    }
+    if (command.type === `pass` && !failure.recovered)
+      require(ledger.length ===
+        beforeStep, `an ordinary pass retried a failed boundary read`)
+    if (command.type === `move` && !failure.recovered) {
+      const [recovery, ...other] = ledger.slice(beforeStep)
+      require(recovery !== undefined &&
+        other.length === 0 &&
+        recovery.fullSource &&
+        recovery.outcome === `inflight` &&
+        request.released, `an explicit retry did not release the failed acquisition and start one full-source recovery`)
+      require(recovery !== undefined &&
+        failure.reports.some(
+          (report) =>
+            report.request === recovery &&
+            report.result instanceof Promise &&
+            report.holdPublication,
+        ) &&
+        !fulfillments.has(recovery) &&
+        !rejections.has(
+          recovery,
+        ), `the full-source recovery did not remain a held participant before its answer`)
+      failure.recovered = true
+      reached?.(`${failure.mode} boundary read full-source recovery`)
+    }
+  }
   if (testCase.retryTimer) {
     vi.useFakeTimers({ toFake: [`setTimeout`, `clearTimeout`] })
   }
@@ -2371,6 +5345,7 @@ async function checkAuthorityCase(
     await flush()
     if (testCase.settledFirst && ledger[0]) await settle(ledger[0], true)
     for (const [step, command] of testCase.history.entries()) {
+      const beforeStep = ledger.length
       // An event outside the quiet set, such as a truncate, a failure, a
       // move, or a disposal, can change or end what a deferred report owes.
       if (owedProof && !quietCommand(command)) owedProof = undefined
@@ -2430,6 +5405,7 @@ async function checkAuthorityCase(
           await flush()
           break
         case `report`: {
+          reached?.(`report-admitted`)
           // The premises come from the case and the ledger alone.
           const quiet =
             !testCase.releaseFault &&
@@ -2519,6 +5495,21 @@ async function checkAuthorityCase(
             )
           ) {
             reportsDuringWork++
+          }
+          if (quiet && !beforeSettle) {
+            if (coversSource) reached?.(`quiet-full-source-report`)
+            else if (ownFirstPage && insideFirstPage) {
+              reached?.(
+                (first.options.limit ?? 0) > windowSize
+                  ? `quiet-broader-prefix-report`
+                  : `quiet-current-end-report`,
+              )
+            } else if (
+              ownFirstPage &&
+              later.some(({ options }) => tieValue(options) !== undefined)
+            ) {
+              reached?.(`quiet-moved-end-report`)
+            }
           }
           const before = ledger.length
           loader.revalidateLoadedCoverage()
@@ -2630,6 +5621,38 @@ async function checkAuthorityCase(
           explicitRetrying = true
           run(() => loader.loadMore(++windowOperation))
           explicitRetrying = false
+          // Law (ARCHITECTURE.md, Source cancellation and Replay participants):
+          // after a truncate-started acquisition aborts and its replay settles,
+          // the aborted slot is no longer owed. A window move that needs rows
+          // must therefore issue its own request; a stale slot would block it.
+          // A full-source read that succeeded in this replay generation already
+          // covers the source. Otherwise the replacement for the aborted start
+          // is a live request of this generation, which the move waits behind.
+          const covered = ledger.some(
+            (request) =>
+              request.fullSource &&
+              request.outcome === `ok` &&
+              request.issuedTruncates === truncates,
+          )
+          const replacement = ledger.some(
+            (request) =>
+              !request.aborted &&
+              !request.fullSource &&
+              request.issuedTruncates === truncates,
+          )
+          if (
+            testCase.truncatesAtStart &&
+            !replayPending() &&
+            !covered &&
+            !replacement
+          )
+            rejectAt(
+              `ordered-source-loader-state-oracle.test.ts:truncate-start-move`,
+              new Error(
+                `after the replay no replacement request of this generation was issued; the aborted start's pending slot blocks it`,
+              ),
+              `no strand after an aborted start`,
+            )
           await flush()
           break
         }
@@ -2732,6 +5755,41 @@ async function checkAuthorityCase(
           throwNextStart = false
           break
         }
+        // The transport answers an aborted acquisition after its abort. The
+        // loader must treat that answer as nothing: no request is issued, and
+        // the ledger keeps the acquisition out of every outcome.
+        case `abortStale`: {
+          const newest = ledger.at(-1)
+          const stale = ledger.find(
+            (other) =>
+              other !== newest &&
+              other.outcome === `inflight` &&
+              !other.aborted,
+          )
+          if (!stale || newest?.outcome !== `inflight`) break
+          reached?.(`stale abort while newer request pending`)
+          stale.aborted = true
+          stale.controller.abort()
+          break
+        }
+        case `lateAnswer`: {
+          const request = ledger.find(
+            (other) => other.aborted && !other.lateAnswered,
+          )
+          if (!request) break
+          reached?.(`late answer after abort`)
+          request.lateAnswered = true
+          const issuedBefore = ledger.length
+          if (command.ok) request.deferred.resolve()
+          else
+            request.deferred.reject(
+              new Error(`request ${request.index} failed after its abort`),
+            )
+          await flush()
+          if (ledger.length !== issuedBefore)
+            lateAnswerViolation ??= `the late answer to aborted request ${request.index} issued ${ledger.length - issuedBefore} request(s)`
+          break
+        }
         case `dispose`:
           if (!disposed) {
             disposed = true
@@ -2758,10 +5816,30 @@ async function checkAuthorityCase(
           break
         }
       }
+      checkBoundaryReadFailure(command, beforeStep)
       checkHeld(`after step ${step}`)
     }
     await drain()
     checkHeld(`after the drain`)
+    if (probeRepairCompletion) await checkRepairCompletion()
+    // An aborted acquisition's participant resolves at its abort, whatever the
+    // transport does later (ARCHITECTURE.md, Source cancellation). Judged after
+    // the drain, once the participant handlers have run.
+    await flush()
+    const abandoned = ledger.find(
+      (request) =>
+        request.aborted &&
+        participantOf.has(request) &&
+        !fulfillments.has(request) &&
+        !rejections.has(request),
+    )
+    if (abandoned)
+      rejectAt(
+        `ordered-source-loader-state-oracle.test.ts:aborted-participant`,
+        new Error(
+          `aborted participant after the drain: request ${abandoned.index} was aborted, but its participant did not settle`,
+        ),
+      )
     // A disposed loader owes nothing more; the drain above settled what it
     // had issued, and the dispose law has judged those settlements.
     if (!disposed) {
@@ -2885,6 +5963,51 @@ async function checkAuthorityCase(
           ),
         )
       }
+      // Prefix containment is independent of the loader's acquisition maps.
+      // In one successful chain and ordering epoch, [0, larger limit) covers
+      // an earlier [0, smaller limit), and an equal limit covers it too:
+      // ARCHITECTURE.md, Ordered requests, continuation, and recovery, retires
+      // "those with a smaller or equal limit" (maintainer decision, Kyle
+      // Mathews, GitHub KyleAMathews, 2026-12-09). Ties and cursor suffixes are different
+      // scopes. An unfinished or failed chain has not paid its replacement
+      // obligation, and active replay still owns its retirement boundary.
+      if (!isDisposed() && !replayPending() && !unfinishedChain) {
+        const prefixes = ledger.filter(
+          (request) =>
+            request.chain !== undefined &&
+            request.issuedTruncates === truncates &&
+            request.outcome === `ok` &&
+            request.options.orderBy !== undefined &&
+            request.options.limit !== undefined &&
+            request.options.where === undefined &&
+            request.acquisition.cursor === undefined &&
+            ledger.every(
+              (member) =>
+                member.chain !== request.chain || member.outcome === `ok`,
+            ),
+        )
+        const dominated = prefixes.filter((request) =>
+          prefixes.some(
+            (covering) =>
+              covering.index > request.index &&
+              covering.chain === request.chain &&
+              covering.issuedEpochMoves === request.issuedEpochMoves &&
+              covering.options.limit! >= request.options.limit!,
+          ),
+        )
+        if (dominated.length > 0) reached?.(`settled-prefix-dominance`)
+        const retained = dominated.filter(
+          (request) => !observeRelease(request.released, request),
+        )
+        if (retained.length > 0)
+          rejectAt(
+            `after growing repair settles`,
+            new Error(
+              `settled smaller prefixes ${JSON.stringify(retained.map(({ index, options }) => ({ index, limit: options.limit })))} remain held after a larger prefix applied in their successful repair chain`,
+            ),
+            `settled smaller prefix retirement`,
+          )
+      }
       // Progress: once loading is quiet, an invalidation and an ordinary pass
       // issue a read, unless a full-source read covers the source.
       const lastRead = lastAuthoritativeRead()
@@ -2892,10 +6015,20 @@ async function checkAuthorityCase(
         replayCoverage.size > 0 ||
         (lastRead >= 0 && ledger[lastRead]!.fullSource)
       // The loader has no request timeout, so a hung authoritative request may
-      // hold its work slot. A hung finite request must not block the repair.
+      // hold its work slot. A hung finite request does not hold the loader's
+      // own slot, but one started inside a replay holds that replay until the
+      // provider answers, and the repair retires only after the replay.
       const hungAuthority = ledger.some(
         (request) => request.hung && request.authoritative,
       )
+      const hungReplay =
+        replayPending() &&
+        ledger.some(
+          (request) =>
+            request.hung &&
+            request.outcome === `inflight` &&
+            request.index >= replayOwnedBefore,
+        )
       // Reset/replay, full-source coverage, an unanswered authoritative read,
       // and disposal have their own obligations above. Only a live finite
       // repair still owing the callback's epoch requires a newer start here.
@@ -2905,6 +6038,7 @@ async function checkAuthorityCase(
         retirementInvalidation.truncates === truncates &&
         !coveredByFullSource &&
         !hungAuthority &&
+        !hungReplay &&
         !isDisposed()
       ) {
         checkRetirementProgress(
@@ -2912,7 +6046,12 @@ async function checkAuthorityCase(
           ledger.filter(startsAuthority).map(({ issuedAt }) => issuedAt),
         )
       }
-      if (!coveredByFullSource && !hungAuthority && !isDisposed()) {
+      if (
+        !coveredByFullSource &&
+        !hungAuthority &&
+        !hungReplay &&
+        !isDisposed()
+      ) {
         const before = ledger.length
         loader.invalidateSourceOrdering()
         run(() => loader.loadMore())
@@ -3013,16 +6152,115 @@ async function checkAuthorityCase(
         new Error(
           `uncaught release reports: expected each throwing release once, got ${uncaught.errors.map(String).join(`, `)}`,
         ),
+        `release callback reporting`,
       )
     }
   } finally {
     loader.dispose()
     for (const request of ledger) request.deferred.resolve()
-    await Promise.allSettled(participants)
+    // A participant still unsettled after the microtask queue drains is a
+    // stranded load. Its wait is judged here, not left to hang the campaign.
+    // Settlement chains run as microtasks, so the nextTick side loses to them.
+    // Authority: ARCHITECTURE.md's no-strand rule (Replay participants and
+    // failure), and the 2026-12-09 maintainer decision that driver-controlled
+    // operations settle before the next event-loop turn.
+    const stranded = await Promise.race([
+      Promise.allSettled(participants).then(() => false),
+      new Promise<boolean>((resolve) => process.nextTick(() => resolve(true))),
+    ])
     if (testCase.retryTimer) vi.useRealTimers()
     uncaught.restore()
+    if (stranded)
+      rejectAt(
+        `ordered-source-loader-state-oracle.test.ts:participant-settlement`,
+        new Error(
+          `a participant of the ordered loader never settled after the controlled work finished`,
+        ),
+        `aborted participant resolution`,
+      )
+  }
+  // Synchronous report law. ARCHITECTURE.md, "Atomic window publication": a
+  // bounded prefix repair that settles synchronously finishes inside the graph
+  // run that publishes its window, so the host gets a literal success with no
+  // publication hold and no asynchronous settlement. A literal success is
+  // therefore one report that holds nothing.
+  for (const report of loaderReports) {
+    if (
+      report.result === true &&
+      (report.holdPublication || report.settlesAsync)
+    )
+      rejectAt(
+        `synchronous report`,
+        new Error(
+          `synchronous report: a literal success reported holdPublication=${String(report.holdPublication)} and settlesAsync=${String(report.settlesAsync)}; a synchronous completion holds nothing and settles at once`,
+        ),
+        `synchronous report`,
+      )
+  }
+  // The host host-report fault seam: each synchronous success is reported
+  // once, so a host that throws on the first one leaves its later reports
+  // intact. ARCHITECTURE.md, "Ordered requests": a synchronous result is
+  // provisional until its snapshot request returns, so the count of literal
+  // successes equals the synchronous repair answers the fake gave.
+  if (
+    testCase.hostReportFault &&
+    loaderReports.filter(({ result }) => result === true).length !== syncRepairs
+  )
+    rejectAt(
+      `synchronous report`,
+      new Error(
+        `synchronous report: the host received ${loaderReports.filter(({ result }) => result === true).length} literal successes for ${syncRepairs} synchronous repair answers`,
+      ),
+      `synchronous report`,
+    )
+  // Synchronous start failure law. ARCHITECTURE.md, "Atomic window
+  // publication": queued ordered-repair startup joins the publication barrier
+  // before the adapter is invoked, so a synchronous throw holds the barrier
+  // until its rejection closes it. The held participant rejects with the exact
+  // error the start raised; no step replaces that error.
+  // A host that attaches no handler cannot observe the hold's rejection, so
+  // that variant judges the unhandled-rejection law below instead.
+  // The law binds to the failed start's own frame: the reports made while its
+  // throw unwinds. An outer frame's hold, which rejects with the same error,
+  // does not discharge it.
+  for (const {
+    error,
+    settledBefore,
+    unwindingReports: ownFrameReports,
+  } of syncStartFailures) {
+    const ownHold = ownFrameReports.some(
+      ({ result, holdPublication, rejection }) =>
+        holdPublication && result instanceof Promise && rejection === error,
+    )
+    if (settledBefore && !testCase.unobservedHold && !ownHold)
+      rejectAt(
+        `synchronous start failure hold`,
+        new Error(
+          `synchronous start failure hold: the failed start after a settled request reported no publication hold of its own that rejected with its exact error`,
+        ),
+        `synchronous start failure hold`,
+      )
+  }
+  if (unhandledCapture) {
+    // The loader handles every rejection it creates. A rejection with no
+    // handler surfaces as an unhandled rejection, which judges the loader.
+    // Node reports them after the microtask queue drains, so wait several
+    // macrotask turns before reading the capture.
+    for (let turn = 0; turn < 20; turn++)
+      await new Promise((resolve) => setImmediate(resolve))
+    if (unhandledCapture.events.length > 0)
+      rejectAt(
+        `unhandled rejection`,
+        new Error(
+          `unhandled rejection: the loader left ${unhandledCapture.events.length} rejection(s) unhandled: ${unhandledCapture.events.map(({ reason }) => String(reason)).join(`, `)}`,
+        ),
+        `loader never produces an unhandled rejection`,
+      )
   }
   return {
+    ...(boundaryReadFailure
+      ? { boundaryReadRetirements: boundaryReadFailure.retirements }
+      : {}),
     supersededFailures: ledger.filter(
       (request) => request.superseded && request.outcome === `failed`,
     ).length,
@@ -3100,7 +6338,1051 @@ type AuthorityRegression = { label: string; testCase: AuthorityCase }
 // the request ledger. The grammar is authorityCaseArbitrary, which the campaigns
 // and the calibration witnesses below read for coverage.
 
+// These adjunct campaigns use the same request ledger, production driver and
+// comparison as request-authority. Their own grammars keep that property's
+// 10000-run arbitrary, builders, seeds and replay streams unchanged. Every
+// generated value is canonical, so fresh objects and JSON round trips retain
+// the same required state without an identity tag.
+function registerAuthorityStateProperty({
+  id,
+  state,
+  arbitrary,
+  construct,
+  statement,
+  limits,
+  probe = false,
+}: {
+  id: string
+  state: string
+  arbitrary: fc.Arbitrary<AuthorityCase>
+  construct: (history: AuthorityCase) => AuthorityCase
+  statement: string
+  limits: string
+  // Judge the repair-completion law at quiescence (checkRepairCompletion).
+  probe?: boolean
+}): void {
+  // A JSON round trip copies each command, and the repair-completion grammar
+  // shares its command constants by reference, so it takes only fresh builds.
+  const constructed = Array.from({ length: 5 }, (_, index) => [
+    {
+      name: `${state}: fresh ${index + 1}`,
+      enters: [state],
+      build: (history: AuthorityCase) => construct(history),
+    },
+    ...(probe
+      ? []
+      : [
+          {
+            name: `${state}: round trip ${index + 1}`,
+            enters: [state],
+            build: (history: AuthorityCase): AuthorityCase =>
+              JSON.parse(JSON.stringify(construct(history))),
+          },
+        ]),
+  ]).flat()
+  oracleProperty({
+    id,
+    law: {
+      statement,
+      authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery.`,
+      limits,
+    },
+    owns: ['src/query/live/ordered-source-loader.ts'],
+    histories: {
+      arbitrary,
+      runs: 32,
+      fixedSeeds: [20261130],
+      states: [state],
+      constructed,
+    },
+    model: (history, observations) => recordedComparison(history, observations),
+    driver: (history, observe) =>
+      observeComparison(history, observe, () =>
+        checkAuthorityCase(
+          history,
+          (entered) => {
+            if (entered === state) observe(`reach`, state)
+          },
+          undefined,
+          undefined,
+          undefined,
+          probe,
+        ),
+      ),
+    // The same semantic obligation applies to generated constructions, which
+    // the pinned runner does not associate with a builder's object identity.
+    check: (_history, observations, verdict) =>
+      verdict.kind === `pass` &&
+      !observations.some(
+        ({ checkpoint, value }) => checkpoint === `reach` && value === state,
+      )
+        ? {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: state,
+            difference: `The generated history did not enter ${state}.`,
+          }
+        : verdict,
+    calibrations: constructed.map(({ name }) => ({
+      name: `rejects missing state in ${name}`,
+      history: { constructed: name },
+      law: `constructed reach`,
+      corrupt: (observations) =>
+        observations.filter(
+          ({ checkpoint, value }) => checkpoint !== `reach` || value !== state,
+        ),
+    })),
+  })
+}
+
 describe(`Ordered source request authority`, () => {
+  // The source's installed extent can be shorter than the requested window.
+  // A successful ordinary prefix still replaces an earlier smaller scope.
+  // Apply the larger prefix while its new tie is pending, before final drain,
+  // invalidation, replay or cleanup can hide a missed acquisition release.
+  const ordinaryPrefixFrom = (axes: {
+    limit: 1 | 2
+    offset: 0 | 1
+    snapshotRows: 1 | 3
+  }): AuthorityCase => ({
+    ...ordinaryScenario,
+    ...axes,
+    indexed: false,
+    settledFirst: true,
+    releaseFault: false,
+    syncRepair: false,
+    needsMore: false,
+    history: [
+      { type: `settle`, pick: 0, ok: true },
+      { type: `move`, delta: 1 },
+      { type: `settleNewest` },
+    ],
+  })
+  const ordinaryPrefixCase: fc.Arbitrary<AuthorityCase> = fc
+    .record({
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      snapshotRows: fc.constantFrom(1 as const, 3 as const),
+    })
+    .map(ordinaryPrefixFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes = {
+        limit: history.limit,
+        offset: history.offset,
+        snapshotRows: history.snapshotRows,
+      }
+      if (!isDeepStrictEqual(history, ordinaryPrefixFrom(axes)))
+        throw new Error(`Not an ordinary prefix growth history.`)
+      return axes
+    })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.ordinary-prefix-retirement`,
+    state: `ordinary-prefix-dominance`,
+    arbitrary: ordinaryPrefixCase,
+    construct: ordinaryPrefixFrom,
+    statement: `An applied larger ordinary prefix retires settled smaller prefix acquisitions while preserving the covering acquisition, ties and unfinished work.`,
+    limits: `One controlled unindexed loader, width 1/2, offset 0/1, installed extent 1/3 and a widening window. Request-ledger observations occur at each applied prefix, before its tie settles. The existing replay and authority checks retain their own scopes; adapter row eviction and peer subscriptions require their receiving witnesses.`,
+  })
+
+  // Law: a synchronous authoritative start failure reaches its initiating
+  // call as the exact error that the start raised. The loader's catch
+  // rethrows that error; no step may replace it with a different error.
+  // Authority: the boundary-read law in this file's
+  // header already requires that the initiating call throws its original
+  // error, and the glossary defines a synchronous throw as a rejection of the
+  // acquisition attempt. Each constructed history settles the first page, so
+  // the next authoritative start is a repair or full-source read after a
+  // settled request, and the subscription throws while it starts.
+  const syncStartFailureFrom = (axes: {
+    indexed: boolean
+    limit: 1 | 2
+    offset: 0 | 1
+    needsMore: boolean
+    retryTimer: boolean
+    releaseFault: boolean
+  }): AuthorityCase => ({
+    ...ordinaryScenario,
+    ...axes,
+    // A full-source plan covers the source after its first read, so an
+    // invalidation owes no start; the bounded repair is the start under test.
+    requiresFullSource: false,
+    settledFirst: true,
+    syncRepair: false,
+    releaseInvalidates: false,
+    history: [
+      { type: `startThrows` },
+      { type: `invalidate`, react: true },
+      { type: `pass` },
+    ],
+  })
+  const syncStartFailureCase: fc.Arbitrary<AuthorityCase> = fc
+    .record({
+      indexed: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      needsMore: fc.boolean(),
+      retryTimer: fc.boolean(),
+      releaseFault: fc.boolean(),
+    })
+    .map(syncStartFailureFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes = {
+        indexed: history.indexed,
+        limit: history.limit,
+        offset: history.offset,
+        needsMore: history.needsMore,
+        retryTimer: history.retryTimer,
+        releaseFault: history.releaseFault,
+      }
+      if (!isDeepStrictEqual(history, syncStartFailureFrom(axes)))
+        throw new Error(`Not a synchronous start failure history.`)
+      return axes
+    })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.synchronous-start-failure`,
+    state: `synchronous authoritative start failure`,
+    arbitrary: syncStartFailureCase,
+    construct: syncStartFailureFrom,
+    statement: `A synchronous start failure of an authoritative request after a settled source request reaches its initiating call as that exact error, and no other error replaces it.`,
+    limits: `Controlled component fake: the subscription throws while the authoritative start runs. The publication hold that the loader reports for such a start is judged by the synchronous start failure hold law in every campaign; the host-level publication is owned by the receiving witnesses.`,
+  })
+  // The hold laws need a settled source request in production's sense: an
+  // authoritative success that is still current. This history first runs a
+  // bounded repair to success, so the next repair start that throws follows a
+  // current authoritative settlement (narrowedSettledBefore).
+  const syncHoldFrom = (axes: {
+    indexed: boolean
+    limit: 1 | 2
+    offset: 0 | 1
+  }): AuthorityCase => ({
+    ...ordinaryScenario,
+    ...axes,
+    settledFirst: true,
+    releaseFault: false,
+    syncRepair: false,
+    needsMore: false,
+    requiresFullSource: false,
+    history: [
+      { type: `invalidate`, react: true },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `startThrows` },
+      { type: `invalidate`, react: true },
+      { type: `pass` },
+    ],
+  })
+  const syncHoldCase: fc.Arbitrary<AuthorityCase> = fc
+    .record({
+      indexed: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+    })
+    .map(syncHoldFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes = {
+        indexed: history.indexed,
+        limit: history.limit,
+        offset: history.offset,
+      }
+      if (!isDeepStrictEqual(history, syncHoldFrom(axes)))
+        throw new Error(`Not a synchronous hold history.`)
+      return axes
+    })
+  // The same start failure with quiescence checks: the probe judges the
+  // publication holds once the replacement drains (checkRepairCompletion).
+  registerAuthorityStateProperty({
+    id: `ordered-loader.synchronous-start-failure-publication`,
+    state: `synchronous authoritative start failure after current authoritative settlement`,
+    probe: true,
+    arbitrary: syncHoldCase,
+    construct: syncHoldFrom,
+    statement: `A synchronous start failure of an authoritative repair closes its publication hold with the exact start error, so no publication hold is still unsettled at quiescence.`,
+    limits: `Controlled component fake with the same grammar as synchronous-start-failure. The hold is judged through the host's callback record and the rejection reason it received. The unhandled-rejection law is not judged here: the driver's host callback attaches its own handler to every held participant, so only a host that attaches none would expose an unhandled loader rejection.`,
+  })
+
+  // The same start failure with no enclosing request: the chain settles
+  // first, so the failing start is issued from a driver step (run), where no
+  // loader frame is left that could report the error. Its own hold is the only
+  // one that can close publication.
+  const unframedSyncHoldFrom = (axes: {
+    indexed: boolean
+    limit: 1 | 2
+    offset: 0 | 1
+  }): AuthorityCase => ({
+    ...ordinaryScenario,
+    ...axes,
+    settledFirst: true,
+    releaseFault: false,
+    syncRepair: false,
+    needsMore: false,
+    requiresFullSource: false,
+    history: [
+      { type: `invalidate`, react: true },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `pass` },
+      { type: `startThrows` },
+      { type: `invalidate`, react: true },
+      { type: `pass` },
+    ],
+  })
+  const unframedSyncHoldCase: fc.Arbitrary<AuthorityCase> = fc
+    .record({
+      indexed: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+    })
+    .map(unframedSyncHoldFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes = {
+        indexed: history.indexed,
+        limit: history.limit,
+        offset: history.offset,
+      }
+      if (!isDeepStrictEqual(history, unframedSyncHoldFrom(axes)))
+        throw new Error(`Not an unframed synchronous hold history.`)
+      return axes
+    })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.synchronous-start-failure-no-request`,
+    state: `synchronous authoritative start failure with no enclosing request`,
+    probe: true,
+    arbitrary: unframedSyncHoldCase,
+    construct: unframedSyncHoldFrom,
+    statement: `A synchronous start failure of an authoritative repair that the driver issues with no enclosing request closes its own publication hold with the exact start error.`,
+    limits: `Controlled component fake: the subscription throws while the authoritative start runs, issued from a driver step after every earlier source request settled. The hold is judged through the host's callback record, the same way as synchronous-start-failure-publication. The unhandled-rejection law is not judged here.`,
+  })
+
+  // A synchronous start failure whose publication hold the host does not
+  // observe: this host attaches no handler to the held rejection. The loader's
+  // own handler is the only one, so any unhandled rejection is the loader's.
+  // ARCHITECTURE.md, "Atomic window publication": queued ordered-repair startup
+  // joins the barrier before the adapter is invoked, and the failure closes it.
+  const unobservedHoldFrom = (history: AuthorityCase): AuthorityCase => ({
+    ...syncHoldFrom(history),
+    unobservedHold: true,
+  })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.synchronous-start-failure-unhandled`,
+    state: `synchronous authoritative start failure after current authoritative settlement`,
+    arbitrary: syncHoldCase.map(
+      (history): AuthorityCase => ({ ...history, unobservedHold: true }),
+      (value) => {
+        const history: AuthorityCase = { ...(value as AuthorityCase) }
+        delete history.unobservedHold
+        return history
+      },
+    ),
+    construct: unobservedHoldFrom,
+    statement: `A synchronous start failure of an authoritative repair leaves no rejection unhandled: the loader's own handler takes the rejection of its publication hold.`,
+    limits: `Controlled component fake with the synchronous-start-failure grammar, and a host that attaches no handler to held participants. The law is judged only by unhandled rejections captured while the history runs; the rejection reason is not compared, because this host records none. Host publication is owned by the receiving witnesses.`,
+  })
+
+  // The host publication step throws on the first synchronous success. The
+  // initiating call must surface that exact error, the loader's later
+  // synchronous successes report once each, and none holds publication.
+  // ARCHITECTURE.md, "Atomic window publication": a bounded prefix repair that
+  // settles synchronously publishes its window in the graph run that drives it.
+  const syncReportFrom = (axes: {
+    limit: 1 | 2
+    offset: 0 | 1
+    snapshotRows: 1 | 3
+  }): AuthorityCase => ({
+    ...ordinaryScenario,
+    ...axes,
+    indexed: true,
+    settledFirst: true,
+    releaseFault: false,
+    syncRepair: true,
+    needsMore: false,
+    requiresFullSource: false,
+    hostReportFault: true,
+    history: [{ type: `invalidate`, react: true }, { type: `pass` }],
+  })
+  const syncReportCase: fc.Arbitrary<AuthorityCase> = fc
+    .record({
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      snapshotRows: fc.constantFrom(1 as const, 3 as const),
+    })
+    .map(syncReportFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes = {
+        limit: history.limit,
+        offset: history.offset,
+        snapshotRows: history.snapshotRows,
+      }
+      if (!isDeepStrictEqual(history, syncReportFrom(axes)))
+        throw new Error(`Not a synchronous report history.`)
+      return axes
+    })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.synchronous-report-host-fault`,
+    state: `host report failure during synchronous success`,
+    arbitrary: syncReportCase,
+    construct: syncReportFrom,
+    statement: `A host report that throws on a synchronous success reaches the initiating call as that exact error, and every later synchronous success is reported once, holding no publication.`,
+    limits: `Controlled eager indexed loader with one order term, width 1/2 and offset 0/1, installed extent 1/3, and a literal-true repair prefix. The host callback throws once, on the first literal success. The law covers the loader's callback boundary only; a real host's publication outcome is owned by its receiving witness.`,
+  })
+
+  // Law: a full-source transport that fails after a successful replay has
+  // reacquired its demand leaves that coverage and its lease in place: the
+  // failure owes no debt and no release (ARCHITECTURE.md, Ordered requests:
+  // "a full-source transport that fails after a replay reacquired its demand
+  // leaves the coverage and its lease in place"). The move after the failure is
+  // the explicit window operation that would release a wrongly failed lease.
+  const coveringFailureFrom = (axes: {
+    indexed: boolean
+    limit: 1 | 2
+    offset: 0 | 1
+    needsMore: boolean
+  }): AuthorityCase => ({
+    ...ordinaryScenario,
+    ...axes,
+    releaseFault: false,
+    settledFirst: false,
+    syncRepair: false,
+    releaseInvalidates: false,
+    history: [
+      { type: `invalidate`, react: true },
+      { type: `truncate` },
+      { type: `replaySucceeds` },
+      { type: `settle`, pick: 1, ok: false },
+      { type: `move`, delta: 0 },
+    ],
+  })
+  const coveringFailureCase: fc.Arbitrary<AuthorityCase> = fc
+    .record({
+      indexed: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      needsMore: fc.boolean(),
+    })
+    .map(coveringFailureFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes = {
+        indexed: history.indexed,
+        limit: history.limit,
+        offset: history.offset,
+        needsMore: history.needsMore,
+      }
+      if (!isDeepStrictEqual(history, coveringFailureFrom(axes)))
+        throw new Error(`Not a covering replay failure history.`)
+      return axes
+    })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.covering-replay-transport-failure`,
+    state: `full-source failure after replay coverage`,
+    arbitrary: coveringFailureCase,
+    construct: coveringFailureFrom,
+    statement: `A full-source transport that fails after a replay reacquired its demand keeps its coverage and lease: no own failure, no debt, and no release.`,
+    limits: `Controlled component fake: the late failure is delivered by the fake after the replay settles, with no adapter unload. The release it would wrongly cause is the explicit window move's release in this history.`,
+  })
+
+  // Law: a newer truncate aborts the prior acquisitions before its replacement
+  // replay (subscription.ts, replay start), and an abort ends the load: its
+  // participant resolves at the abort, and its later answer decides nothing
+  // (ARCHITECTURE.md, Source cancellation and Replay participants and failure).
+  // Authority for each judgment: the abort, participant and late-answer
+  // sentences in those sections. The first page is in flight when the truncate
+  // starts, so the replay's abort is the acquisition under test.
+  const abortReplayFrom = (axes: {
+    indexed: boolean
+    limit: 1 | 2
+    offset: 0 | 1
+    needsMore: boolean
+    retryTimer: boolean
+    ok: boolean
+  }): AuthorityCase => ({
+    ...ordinaryScenario,
+    indexed: axes.indexed,
+    limit: axes.limit,
+    offset: axes.offset,
+    needsMore: axes.needsMore,
+    retryTimer: axes.retryTimer,
+    releaseFault: false,
+    settledFirst: false,
+    syncRepair: false,
+    releaseInvalidates: false,
+    abortsReplacedAcquisitions: true,
+    history: axes.ok
+      ? [
+          { type: `truncate` },
+          { type: `lateAnswer`, ok: true },
+          { type: `replaySucceeds` },
+        ]
+      : [
+          { type: `truncate` },
+          { type: `lateAnswer`, ok: false },
+          { type: `replaySucceeds` },
+        ],
+  })
+  // Law (ARCHITECTURE.md, Source cancellation; Replay participants and failure):
+  // a truncate that aborts a starting acquisition makes its participant resolve
+  // at the abort, clears only that request's pending slot, and lets the
+  // replacement proceed. Nothing strands behind the aborted request.
+  const truncateAtStartFrom = (axes: {
+    indexed: boolean
+    limit: 1 | 2
+    offset: 0 | 1
+    retryTimer: boolean
+    ok: boolean
+  }): AuthorityCase => ({
+    ...ordinaryScenario,
+    indexed: axes.indexed,
+    limit: axes.limit,
+    offset: axes.offset,
+    // The window still needs rows, so its move must read the source.
+    needsMore: true,
+    retryTimer: axes.retryTimer,
+    releaseFault: false,
+    settledFirst: false,
+    syncRepair: false,
+    releaseInvalidates: false,
+    abortsReplacedAcquisitions: true,
+    truncatesAtStart: true,
+    history: [
+      { type: `lateAnswer`, ok: axes.ok },
+      { type: `replaySucceeds` },
+      // A window move after the replay must issue its own request: a pending
+      // slot left by the aborted start would block it.
+      { type: `move`, delta: 1 },
+      { type: `settleNewest` },
+    ],
+  })
+  const truncateAtStartCase: fc.Arbitrary<AuthorityCase> = fc
+    .record({
+      indexed: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      retryTimer: fc.boolean(),
+      ok: fc.boolean(),
+    })
+    .map(truncateAtStartFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes = {
+        indexed: history.indexed,
+        limit: history.limit,
+        offset: history.offset,
+        retryTimer: history.retryTimer,
+        ok: history.history[0]?.type === `lateAnswer` && history.history[0].ok,
+      }
+      if (!isDeepStrictEqual(history, truncateAtStartFrom(axes)))
+        throw new Error(`Not a truncate-at-start history.`)
+      return axes
+    })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.truncate-during-start`,
+    state: `truncate during start`,
+    arbitrary: truncateAtStartCase,
+    construct: (history) =>
+      truncateAtStartFrom({
+        indexed: history.indexed,
+        limit: history.limit,
+        offset: history.offset,
+        retryTimer: history.retryTimer,
+        ok: history.history[0]?.type === `lateAnswer` && history.history[0].ok,
+      }),
+    statement: `A truncate that its adapter starts synchronously inside loadSubset aborts the starting acquisition before the loader receives its result; the participant resolves at the abort, only that request's pending slot clears, and the replacement replay settles.`,
+    limits: `Controlled component fake: one synchronous truncate in the first start, one late answer of the aborted transport, then the replay. The real subscription's start path is exercised only by the lifecycle owners.`,
+  })
+  // Law (ARCHITECTURE.md, Ordered requests; subscription disposal): a disposed
+  // loader issues and releases nothing more. A release callback that disposes
+  // the loader during an explicit retry leaves the retry's page with no request.
+  const disposeInRetryFrom = (axes: {
+    indexed: boolean
+    limit: 1 | 2
+    offset: 0 | 1
+  }): AuthorityCase => ({
+    ...ordinaryScenario,
+    indexed: axes.indexed,
+    limit: axes.limit,
+    offset: axes.offset,
+    needsMore: true,
+    retryTimer: false,
+    releaseFault: false,
+    releaseDisposes: true,
+    settledFirst: false,
+    syncRepair: false,
+    releaseInvalidates: false,
+    history: [
+      { type: `settle`, pick: 0, ok: false },
+      { type: `move`, delta: 0 },
+      { type: `settleNewest` },
+    ],
+  })
+  const disposeInRetryCase: fc.Arbitrary<AuthorityCase> = fc
+    .record({
+      indexed: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+    })
+    .map(disposeInRetryFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes = {
+        indexed: history.indexed,
+        limit: history.limit,
+        offset: history.offset,
+      }
+      if (!isDeepStrictEqual(history, disposeInRetryFrom(axes)))
+        throw new Error(`Not a dispose-in-retry history.`)
+      return axes
+    })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.dispose-in-retry`,
+    state: `dispose during explicit retry`,
+    arbitrary: disposeInRetryCase,
+    construct: (history) =>
+      disposeInRetryFrom({
+        indexed: history.indexed,
+        limit: history.limit,
+        offset: history.offset,
+      }),
+    statement: `A release callback that disposes the loader during an explicit retry leaves the loader issuing and releasing nothing more.`,
+    limits: `Controlled component fake: one failed first page, one explicit window move, and a release callback that disposes once. Only a disposed loader's later page is judged; subscription-level disposal is owned by the lifecycle owners.`,
+  })
+  // Law (ARCHITECTURE.md, Source cancellation; Replay participants): an abort of
+  // an older acquisition clears only its own pending slot. The newer request
+  // stays in flight, so the loader must not issue another while it waits.
+  const staleAbortFrom = (axes: {
+    indexed: boolean
+    limit: 1 | 2
+    offset: 0 | 1
+  }): AuthorityCase => ({
+    ...ordinaryScenario,
+    indexed: axes.indexed,
+    limit: axes.limit,
+    offset: axes.offset,
+    needsMore: true,
+    retryTimer: false,
+    releaseFault: false,
+    settledFirst: false,
+    syncRepair: false,
+    releaseInvalidates: false,
+    history: [
+      { type: `truncate` },
+      { type: `replaySucceeds` },
+      { type: `pass` },
+      { type: `abortStale` },
+      { type: `move`, delta: 1 },
+      { type: `settleNewest` },
+    ],
+  })
+  const staleAbortCase: fc.Arbitrary<AuthorityCase> = fc
+    .record({
+      indexed: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+    })
+    .map(staleAbortFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes = {
+        indexed: history.indexed,
+        limit: history.limit,
+        offset: history.offset,
+      }
+      if (!isDeepStrictEqual(history, staleAbortFrom(axes)))
+        throw new Error(`Not a stale abort history.`)
+      return axes
+    })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.stale-abort-keeps-pending`,
+    state: `stale abort while newer request pending`,
+    arbitrary: staleAbortCase,
+    construct: (history) =>
+      staleAbortFrom({
+        indexed: history.indexed,
+        limit: history.limit,
+        offset: history.offset,
+      }),
+    statement: `An abort of an older acquisition clears only its own pending slot: the newer request stays in flight and the loader issues no second request while it waits.`,
+    limits: `Controlled component fake: one truncate that leaves the first acquisition unaborted, its replacement, one stale abort, and a window move. The subscription's abort-on-release path is judged by the lifecycle owners.`,
+  })
+  const abortReplayAxesOf = (history: AuthorityCase) => ({
+    indexed: history.indexed,
+    limit: history.limit,
+    offset: history.offset,
+    needsMore: history.needsMore,
+    retryTimer: history.retryTimer,
+    ok: history.history[1]?.type === `lateAnswer` && history.history[1].ok,
+  })
+  const abortReplayConstruct = (history: AuthorityCase): AuthorityCase =>
+    abortReplayFrom(abortReplayAxesOf(history))
+  const abortReplayCase: fc.Arbitrary<AuthorityCase> = fc
+    .record({
+      indexed: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      needsMore: fc.boolean(),
+      retryTimer: fc.boolean(),
+      ok: fc.boolean(),
+    })
+    .map(abortReplayFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes = abortReplayAxesOf(history)
+      if (!isDeepStrictEqual(history, abortReplayFrom(axes)))
+        throw new Error(`Not a truncate abort history.`)
+      return axes
+    })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.replay-abort`,
+    state: `aborted in-flight acquisition`,
+    arbitrary: abortReplayCase,
+    construct: abortReplayConstruct,
+    statement: `A newer truncate aborts a prior in-flight acquisition, and its participant resolves at the abort.`,
+    limits: `Controlled component fake: the abort is the subscription's replay-start abort, without the subscription's sequential unload. Only the late-answer property answers the aborted transport. Adapter unload during replay is judged by its own replay properties.`,
+  })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.late-answer-after-abort`,
+    state: `late answer after abort`,
+    arbitrary: abortReplayCase,
+    construct: abortReplayConstruct,
+    statement: `A transport answer that arrives after its acquisition's abort decides nothing: it issues no request and changes no later authority.`,
+    limits: `Controlled component fake: one answer, ok or failed, delivered after the replay-start abort. The loader's publication participant is not a receiving publication; host-level publication is owned by the receiving witnesses.`,
+  })
+
+  // Repair completion (ARCHITECTURE.md, Ordered requests, continuation, and
+  // recovery; Atomic window publication). A history starts with a fixed prefix
+  // that enters its state, so every generated suffix keeps the reach. The
+  // generated part varies the window axes and a short suffix of ordinary
+  // commands. The inverse recovers those values from the spliced history.
+  type RepairCompletionAxes = {
+    indexed: boolean
+    limit: 1 | 2
+    offset: 0 | 1
+    snapshotRows: 1 | 3
+    retryTimer: boolean
+    releaseFault: boolean
+    releaseReenters: boolean
+    suffix: Array<AuthorityCommand>
+  }
+  type RepairCompletionShape = {
+    prefix: ReadonlyArray<AuthorityCommand>
+    // An eager source answers each repair start at once, so its boundary
+    // continuation is staged until the next pass (the synchronous answer path).
+    syncRepair: boolean
+    indexed: fc.Arbitrary<boolean>
+    snapshotRows: fc.Arbitrary<1 | 3>
+  }
+  const repairCompletionFrom =
+    (shape: RepairCompletionShape) =>
+    (axes: RepairCompletionAxes): AuthorityCase => ({
+      ...ordinaryScenario,
+      indexed: axes.indexed,
+      limit: axes.limit,
+      offset: axes.offset,
+      snapshotRows: axes.snapshotRows,
+      retryTimer: axes.retryTimer,
+      releaseFault: axes.releaseFault,
+      releaseReenters: axes.releaseReenters,
+      needsMore: true,
+      settledFirst: true,
+      syncRepair: shape.syncRepair,
+      releaseInvalidates: false,
+      requiresFullSource: false,
+      joined: false,
+      history: [...shape.prefix, ...axes.suffix],
+    })
+  const repairCompletionAxes =
+    (shape: RepairCompletionShape) =>
+    (history: AuthorityCase): RepairCompletionAxes => {
+      const axes: RepairCompletionAxes = {
+        indexed: history.indexed,
+        limit: history.limit,
+        offset: history.offset,
+        snapshotRows: history.snapshotRows,
+        retryTimer: history.retryTimer,
+        releaseFault: history.releaseFault,
+        releaseReenters: history.releaseReenters,
+        suffix: history.history.slice(shape.prefix.length),
+      }
+      if (!isDeepStrictEqual(history, repairCompletionFrom(shape)(axes)))
+        throw new Error(`Not a repair completion history.`)
+      return axes
+    }
+  const repairCompletionArbitrary = (
+    shape: RepairCompletionShape,
+  ): fc.Arbitrary<AuthorityCase> =>
+    fc
+      .record({
+        indexed: shape.indexed,
+        limit: fc.constantFrom(1 as const, 2 as const),
+        offset: fc.constantFrom(0 as const, 1 as const),
+        snapshotRows: shape.snapshotRows,
+        retryTimer: fc.boolean(),
+        releaseFault: fc.boolean(),
+        releaseReenters: fc.boolean(),
+        suffix: fc.array(authorityCommand, { minLength: 0, maxLength: 8 }),
+      })
+      .map(repairCompletionFrom(shape), (value) =>
+        repairCompletionAxes(shape)(value as AuthorityCase),
+      )
+
+  // Invalidate, pass, invalidate, pass. The first pass starts a repair chain
+  // whose start answers at once, so its boundary continuation is staged. The
+  // second invalidation clears the settled boundary and moves the epoch while
+  // that continuation is still staged. The second pass resumes the continuation
+  // and reads a boundary that was cleared, the step the chain must replace.
+  const staleStagedStepShape: RepairCompletionShape = {
+    prefix: [
+      { type: `invalidate`, react: false },
+      { type: `pass` },
+      { type: `invalidate`, react: false },
+      { type: `pass` },
+    ],
+    syncRepair: true,
+    indexed: fc.constant(true),
+    snapshotRows: fc.constantFrom(1 as const, 3 as const),
+  }
+  // One reacting invalidation, then four settlements, oldest first: the settled
+  // first page's tie, which is still in flight, then the chain's start, its
+  // tie at the boundary, and a refill whose page ends at that boundary again.
+  // The indexed loader has the tie and refill continuations.
+  const repeatedBoundaryShape: RepairCompletionShape = {
+    prefix: [
+      { type: `invalidate`, react: true },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `settle`, pick: 0, ok: true },
+    ],
+    syncRepair: false,
+    indexed: fc.constant(true),
+    snapshotRows: fc.constant(1 as const),
+  }
+  registerAuthorityStateProperty({
+    id: `ordered-loader.repair-completion-after-invalidation`,
+    state: `repair-flagged boundary step after invalidation`,
+    probe: true,
+    arbitrary: repairCompletionArbitrary(staleStagedStepShape),
+    construct: (history) =>
+      repairCompletionFrom(staleStagedStepShape)(
+        repairCompletionAxes(staleStagedStepShape)(history),
+      ),
+    statement: `An ordering invalidation that arrives while an ordered repair chain is held is answered, by quiescence, with a replacement repair request, and the publication holds that the replacement reports settle once it drains.`,
+    limits: `Controlled component fake with one indexed ordered loader over a fake subscription; the probe's invalidation is the driver's own, so the law says what the loader owes after quiescence and not how the window publishes. Exclusions: a disposed loader, a replay, a covering full-source read, a hung authoritative request, and an own failure leave the replacement unowed. Host publication and adapter unload are owned by the receiving witnesses.`,
+  })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.repair-completion-repeated-boundary`,
+    state: `repeated boundary during repair`,
+    probe: true,
+    arbitrary: repairCompletionArbitrary(repeatedBoundaryShape),
+    construct: (history) =>
+      repairCompletionFrom(repeatedBoundaryShape)(
+        repairCompletionAxes(repeatedBoundaryShape)(history),
+      ),
+    statement: `A repeated boundary during an ordered repair ends the repair only when no more data is needed; a repair that leaves a held state without pending work is not complete, so a later source-order invalidation starts a replacement repair by quiescence.`,
+    limits: `Controlled component fake: the repeated boundary is the tie's value, read again by a refill of the same chain, on an indexed loader with one installed row. The law is checked through the probe's invalidation after quiescence, so it does not observe the loader's internal work slot. Exclusions match the replacement law. Host publication is owned by the receiving witnesses.`,
+  })
+
+  // Keep the first ordinary tie pending, apply a newer bounded repair and
+  // its tie, then answer the obsolete tie. That late finite completion releases
+  // itself. Its controlled callback throws only there, after earlier retirement
+  // has had a chance to release the old settled prefix without consuming it.
+  // Native Subscription unload catches adapter errors before this boundary:
+  // this campaign claims only the loader's controlled release-callback law.
+  const staleReleaseFrom = (axes: {
+    indexed: boolean
+    limit: 1 | 2
+    offset: 0 | 1
+  }): AuthorityCase => ({
+    ...ordinaryScenario,
+    ...axes,
+    snapshotRows: 3,
+    settledFirst: true,
+    releaseFault: true,
+    releaseFaultTarget: `stale-finite-self-release`,
+    syncRepair: false,
+    needsMore: false,
+    history: [
+      { type: `invalidate`, react: true },
+      { type: `settleNewest` },
+      { type: `settleNewest` },
+      { type: `settle`, pick: 0, ok: true },
+    ],
+  })
+  const staleReleaseCase: fc.Arbitrary<AuthorityCase> = fc
+    .record({
+      indexed: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+    })
+    .map(staleReleaseFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes = {
+        indexed: history.indexed,
+        limit: history.limit,
+        offset: history.offset,
+      }
+      if (!isDeepStrictEqual(history, staleReleaseFrom(axes)))
+        throw new Error(`Not a stale finite self-release history.`)
+      return axes
+    })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.stale-finite-release-error`,
+    state: `stale-finite-self-release-fault`,
+    arbitrary: staleReleaseCase,
+    construct: staleReleaseFrom,
+    statement: `A throwing controlled release callback reports its exact error once through the uncaught microtask channel and leaves the successful stale finite request fulfilled.`,
+    limits: `One controlled loader, indexed or unindexed, width 1/2 and offset 0/1. A bounded repair completes around the pending original tie, whose later successful answer releases itself. This is the loader callback boundary; it makes no claim that a native Subscription forwards a throwing unload callback. Existing request-ledger laws judge continued work and acquisition ownership.`,
+  })
+
+  // A completed provider result cannot establish a boundary whose local read
+  // failed. ARCHITECTURE.md, "Ordered requests, continuation, and recovery",
+  // requires failed-acquisition recovery and invalidates provisional synchronous
+  // success after a later local-read throw. These histories add that event to
+  // the existing ledger; they do not specify a custom comparator error policy.
+  // The eager indexed source and graph-revision callback are the same in both
+  // modes. The first page/tie establish coverage before the failing repair.
+  const boundaryReadFrom = (axes: {
+    limit: 1 | 2
+    offset: 0 | 1
+    boundaryReadFailure: `literal-true` | `promise`
+    releaseFault: boolean
+  }): AuthorityCase => ({
+    ...ordinaryScenario,
+    limit: axes.limit,
+    offset: axes.offset,
+    boundaryReadFailure: axes.boundaryReadFailure,
+    indexed: true,
+    snapshotRows: 3,
+    settledFirst: true,
+    // The failed read's completion releases the acquisition, which may throw.
+    releaseFault: axes.releaseFault,
+    syncRepair: false,
+    needsMore: false,
+    history: [
+      { type: `settle`, pick: 0, ok: true },
+      { type: `invalidate`, react: true },
+      ...(axes.boundaryReadFailure === `promise`
+        ? [{ type: `settleNewest` as const }]
+        : []),
+      { type: `pass` },
+      { type: `move`, delta: 0 },
+      { type: `settleNewest` },
+    ],
+  })
+  const boundaryReadCase: fc.Arbitrary<AuthorityCase> = fc
+    .record({
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      boundaryReadFailure: fc.constantFrom(
+        `literal-true` as const,
+        `promise` as const,
+      ),
+      releaseFault: fc.boolean(),
+    })
+    .map(boundaryReadFrom, (value) => {
+      const history = value as AuthorityCase
+      if (history.boundaryReadFailure === undefined)
+        throw new Error(`A boundary-read history needs its result mode.`)
+      const axes = {
+        limit: history.limit,
+        offset: history.offset,
+        boundaryReadFailure: history.boundaryReadFailure,
+        releaseFault: history.releaseFault,
+      }
+      if (!isDeepStrictEqual(history, boundaryReadFrom(axes)))
+        throw new Error(`Not a boundary-read failure history.`)
+      return axes
+    })
+  const boundaryReadModes = [`literal-true`, `promise`] as const
+  const boundaryReadStates = boundaryReadModes.flatMap((mode) => [
+    `${mode} boundary read failure`,
+    `${mode} boundary read full-source recovery`,
+  ])
+  const boundaryReadConstructions = boundaryReadModes.flatMap((mode) =>
+    Array.from({ length: 5 }, (_, index) =>
+      [false, true].flatMap((releaseFault) =>
+        [false, true].map((roundTrip) => ({
+          name: `${mode} boundary read ${releaseFault ? `release fault ` : ``}${roundTrip ? `round trip` : `fresh`} ${index + 1}`,
+          enters: [
+            `${mode} boundary read failure`,
+            `${mode} boundary read full-source recovery`,
+          ],
+          build: (history: AuthorityCase): AuthorityCase => {
+            const constructed = boundaryReadFrom({
+              limit: history.limit,
+              offset: history.offset,
+              boundaryReadFailure: mode,
+              releaseFault,
+            })
+            return roundTrip
+              ? JSON.parse(JSON.stringify(constructed))
+              : constructed
+          },
+        })),
+      ),
+    ).flat(),
+  )
+  oracleProperty({
+    id: `ordered-loader.boundary-read-failure`,
+    law: {
+      statement: `A successful provider answer whose boundary read fails reports the original error, establishes no successful acquisition, blocks ordinary retry and recovers through a held full-source explicit retry.`,
+      authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; provisional synchronous results and boundary-read failure recovery.`,
+      limits: `One controlled eager indexed loader, one order term, width 1/2 and offset 0/1, with literal-true or Promise repair results. The component observes its synchronous exit, result callbacks, participants, acquisition releases and recovery request. It makes no public-window claim: the real-host boundary-read-failure premise still needs a receiving witness through the lifecycle or retirement publication judgment.`,
+    },
+    owns: ['src/query/live/ordered-source-loader.ts'],
+    histories: {
+      arbitrary: boundaryReadCase,
+      runs: 32,
+      fixedSeeds: [20261130],
+      states: boundaryReadStates,
+      constructed: boundaryReadConstructions,
+    },
+    model: (history, observations) => recordedComparison(history, observations),
+    driver: (history, observe) =>
+      observeComparison(history, observe, () =>
+        checkAuthorityCase(history, (state) => {
+          if (boundaryReadStates.includes(state)) observe(`reach`, state)
+        }).then((observation) => {
+          observe(
+            `boundary read demand retirement callbacks`,
+            observation.boundaryReadRetirements,
+          )
+        }),
+      ),
+    // Canonical grammar membership carries both obligations through fresh
+    // construction and JSON reconstruction, including generated constructions.
+    check: (history, observations, verdict) => {
+      if (verdict.kind !== `pass`) return verdict
+      for (const suffix of [
+        `boundary read failure`,
+        `boundary read full-source recovery`,
+      ]) {
+        const state = `${history.boundaryReadFailure} ${suffix}`
+        if (
+          !observations.some(
+            ({ checkpoint, value }) =>
+              checkpoint === `reach` && value === state,
+          )
+        )
+          return {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: state,
+            difference: `The generated boundary-read history did not enter ${state}.`,
+          }
+      }
+      return verdict
+    },
+    calibrations: boundaryReadConstructions.flatMap(({ name, enters }) =>
+      enters.map((state) => ({
+        name: `rejects missing ${state} in ${name}`,
+        history: { constructed: name },
+        law: `constructed reach`,
+        corrupt: (observations) =>
+          observations.filter(
+            ({ checkpoint, value }) =>
+              checkpoint !== `reach` || value !== state,
+          ),
+      })),
+    ),
+  })
+
   // Checker calibration changes only the recorded participant reason. Every
   // case first executes the same legal current-failure history unmodified.
   // Neither cleanup timing nor error text grants another value authority to
@@ -4873,6 +9155,1433 @@ describe(`Ordered source request authority`, () => {
     })
   })
 
+  // The two adjacencies separate stale-epoch replacement from current-epoch
+  // tie completion. Both call the existing real receiver and full-sort checker.
+  // Old seven-row histories, provider order, budgets and replay streams keep
+  // their original defaults. No scheduler, loader field or expected-row model
+  // is substituted by this adjunct.
+  describe(`finishes repair against applied source facts`, () => {
+    const kinds = [`collection`, `collection-window`, `effect`] as const
+    const probes = [
+      `applied-prefix-move`,
+      `applied-prefix-delete`,
+      `unseen-boundary-tie`,
+    ] as const
+    type History = Pick<
+      RetirementReceiverCase,
+      `indexed` | `limit` | `synchronous` | `kind` | `offset`
+    > & {
+      probe: RepairCompletionProbe[`kind`]
+    }
+    const common = {
+      indexed: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      synchronous: fc.boolean(),
+    }
+    // The unseen peer must start strictly beyond every acquired old prefix
+    // and its tie. With one departing head, peer.rank = newPrefix + 1. A
+    // shrinking offset1 -> offset0 window has oldPrefix = newPrefix + 1,
+    // so that peer would change an already-acquired old tie. It is not this
+    // witness. Generate this window route as offset0 -> offset1 instead.
+    // Applied-prefix move/delete histories still cover both window directions;
+    // Collection and Effect tie histories still cover both static offsets.
+    const arbitrary: fc.Arbitrary<History> = fc.oneof(
+      fc.record(
+        {
+          ...common,
+          kind: fc.constantFrom(...kinds),
+          offset: fc.constantFrom(0 as const, 1 as const),
+          probe: fc.constantFrom(
+            `applied-prefix-move` as const,
+            `applied-prefix-delete` as const,
+          ),
+        },
+        { noNullPrototype: true },
+      ),
+      fc.record(
+        {
+          ...common,
+          kind: fc.constantFrom(`collection` as const, `effect` as const),
+          offset: fc.constantFrom(0 as const, 1 as const),
+          probe: fc.constant(`unseen-boundary-tie` as const),
+        },
+        { noNullPrototype: true },
+      ),
+      fc.record(
+        {
+          ...common,
+          kind: fc.constant(`collection-window` as const),
+          offset: fc.constant(0 as const),
+          probe: fc.constant(`unseen-boundary-tie` as const),
+        },
+        { noNullPrototype: true },
+      ),
+    )
+    const requiredCuts = (probe: History[`probe`]) =>
+      probe === `unseen-boundary-tie`
+        ? [
+            `peer absent beyond original prefix`,
+            `previously absent boundary peer applied by tie`,
+          ]
+        : [
+            `A rows applied with result pending`,
+            `known prefix invalidated with required row absent while A pending`,
+            `B covers the newer prefix after A result`,
+          ]
+    const stateFor = (history: Pick<History, `kind` | `probe`>, cut: string) =>
+      `${history.kind}: ${history.probe}: ${cut}`
+    const routes = kinds.flatMap((kind) =>
+      probes.map((probe) => ({ kind, probe })),
+    )
+    // Four fresh constructed histories per route establish a minimum of four
+    // real executions of each required cut in each fixed/random campaign.
+    const constructions = routes.flatMap((route) =>
+      Array.from({ length: 4 }, (_, base) => ({
+        name: `${route.kind}, ${route.probe}, base ${base}`,
+        enters: requiredCuts(route.probe).map((cut) => stateFor(route, cut)),
+        build: (drawn: History): History => ({
+          ...drawn,
+          ...route,
+          ...(route.kind === `collection-window` &&
+          route.probe === `unseen-boundary-tie`
+            ? { offset: 0 as const }
+            : {}),
+        }),
+      })),
+    )
+    const states = [...new Set(constructions.flatMap(({ enters }) => enters))]
+    oracleProperty({
+      id: `ordered-loader.repair-completion-source-facts`,
+      law: {
+        statement: `A repair completes its current leading tie and replaces an applied prefix invalidated before its result settles, keeping the previous complete public window until the chosen replacement is complete.`,
+        authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication.`,
+        limits: `One homogeneous ascending numeric source with 16 backend rows, widths 1 or 2, offsets 0 or 1, actual Collection/Effect consumers, controlled truthful adapter application and settlement. The one-departure unseen-peer window witness grows offset0 to offset1; applied-prefix probes cover both window directions. No joins, external provider, replay, errors or overlapping sync runs.`,
+      },
+      owns: [
+        'src/collection/index.ts#createCollection',
+        'src/indexes/btree-index.ts',
+        'src/query/effect.ts#createEffect',
+        'src/query/live-query-collection.ts#createLiveQueryCollection',
+        'src/query/live/ordered-source-loader.ts',
+      ],
+      histories: {
+        arbitrary,
+        runs: 24,
+        fixedSeeds: [20261130],
+        states,
+        constructed: constructions,
+      },
+      model: (history, observations) =>
+        recordedComparison(history, observations),
+      driver: async (history, observe) => {
+        // Capture each actual generated/shrunk input. A test-unit trace can
+        // contain several histories and successful shrink candidates.
+        observe(`repair completion history`, { ...history })
+        const applied = history.probe !== `unseen-boundary-tie`
+        const scenario: RetirementReceiverCase = {
+          indexed: history.indexed,
+          limit: history.limit,
+          synchronous: history.synchronous,
+          kind: history.kind,
+          offset: history.offset,
+          holdReplacement: applied,
+          replacementOutcome: applied ? `superseded` : `success`,
+          unloadChange: applied ? `move` : `evict`,
+          boundaryTie: `none`,
+        }
+        await observeComparison(history, observe, () =>
+          checkRetirementReceiver(scenario, () => {}, undefined, {
+            kind: history.probe,
+            reached: (cut) => observe(`reach`, stateFor(history, cut)),
+            diagnostic: (fact) =>
+              observe(`repair completion source facts`, fact),
+          }),
+        )
+      },
+      check: (history, observations, verdict) => {
+        if (verdict.kind === `violation`) return verdict
+        const missing = requiredCuts(history.probe)
+          .map((cut) => stateFor(history, cut))
+          .filter(
+            (state) =>
+              !observations.some(
+                ({ checkpoint, value }) =>
+                  checkpoint === `reach` && value === state,
+              ),
+          )
+        return missing.length
+          ? {
+              kind: `violation`,
+              law: `constructed reach`,
+              checkpoint: `repair completion premises`,
+              difference: `Missing generated construction states: ${missing.join(`, `)}`,
+            }
+          : verdict
+      },
+      calibrations: constructions.flatMap(({ name, enters }) =>
+        enters.map((state) => ({
+          name: `rejects missing ${state} in ${name}`,
+          history: { constructed: name },
+          law: `constructed reach`,
+          corrupt: (observations: ReadonlyArray<Observation>) =>
+            observations.filter(
+              ({ checkpoint, value }) =>
+                checkpoint !== `reach` || value !== state,
+            ),
+        })),
+      ),
+      timeout: 120_000,
+    })
+  })
+
+  // This additive adjunct preserves the existing receiving grammar's random
+  // replay stream and 1200-history budget. It shares that receiver's full-sort
+  // result, complete-publication, and pure-eviction work comparisons. The only
+  // new distinction is whether a truthful finite acquisition settles before
+  // or after a newer repair; no truncate aborts the obsolete request.
+  type LateFiniteRetirementCase = RetirementReceiverCase & {
+    finiteSettlement: FiniteRetirementSettlement
+  }
+  // Every field belongs to the primitive record, so constructed histories
+  // round-trip structurally. The constants reject other retirement histories.
+  const lateFiniteRetirementCase = fc.record<LateFiniteRetirementCase>(
+    {
+      indexed: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      synchronous: fc.boolean(),
+      kind: fc.constantFrom(
+        `collection` as const,
+        `collection-window` as const,
+        `effect` as const,
+      ),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      finiteSettlement: fc.constantFrom(
+        `before-repair` as const,
+        `after-repair` as const,
+      ),
+      holdReplacement: fc.constant(false),
+      replacementOutcome: fc.constant(`success`),
+      unloadChange: fc.constant(`evict`),
+      boundaryTie: fc.constant(`none`),
+    },
+    { noNullPrototype: true },
+  )
+  describe(`retires an obsolete finite answer through a real subscription`, () => {
+    const kinds = [`collection`, `collection-window`, `effect`] as const
+    const settlements = [`before-repair`, `after-repair`] as const
+    const stateFor = (
+      history: Pick<LateFiniteRetirementCase, `kind` | `finiteSettlement`>,
+    ) =>
+      `${history.kind}-${history.finiteSettlement}-finite-targeted-eviction` as const
+    const olderPublicationHoldState = `collection-window older finite remains unsettled after newer repair answers`
+    const olderPublicationHoldConstruction = `window move joins an older finite publication hold`
+    const constructions = [
+      ...kinds.flatMap((kind) =>
+        settlements.map((finiteSettlement) => ({
+          name: `${kind} finite answer settles ${finiteSettlement}`,
+          enters: [stateFor({ kind, finiteSettlement })],
+          build: (
+            drawn: LateFiniteRetirementCase,
+          ): LateFiniteRetirementCase => ({
+            ...drawn,
+            kind,
+            finiteSettlement,
+          }),
+        })),
+      ),
+      {
+        name: olderPublicationHoldConstruction,
+        enters: [olderPublicationHoldState],
+        build: (drawn: LateFiniteRetirementCase): LateFiniteRetirementCase => ({
+          ...drawn,
+          kind: `collection-window`,
+          finiteSettlement: `after-repair`,
+        }),
+      },
+    ]
+    const states = constructions.flatMap(({ enters }) => enters)
+    const property = `ordered-loader.late-finite-retirement-receiver`
+    const counts = new Map(states.map((state) => [state, 0]))
+    let executed = 0
+    beforeEach(() => {
+      for (const state of states) counts.set(state, 0)
+      executed = 0
+    })
+    afterEach(({ task }) => {
+      if (
+        !isGeneratedOracleCampaign(task.name) ||
+        task.result?.state === `fail`
+      )
+        return
+      process.stderr.write(
+        `${property} ${task.name} ${JSON.stringify({ histories: executed, ...Object.fromEntries(counts) })}\n`,
+      )
+      if (oracleReplayRequested()) return
+      for (const state of states)
+        expect(
+          counts.get(state),
+          `${state} history minimum`,
+        ).toBeGreaterThanOrEqual(5)
+    })
+    oracleProperty({
+      id: property,
+      law: {
+        statement: `obsolete finite retirement preserves the repaired source prefix and public window`,
+        authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication.`,
+        limits: `One ascending numeric source, one real Collection, Collection window move, or Effect, one finite tie with applied rows and controlled successful settlement, one newer bounded repair, and a synchronous adapter eviction. No provider network, joined demand, truncate, or release fault.`,
+      },
+      owns: [
+        'src/collection/index.ts#createCollection',
+        'src/indexes/btree-index.ts',
+        'src/query/effect.ts#createEffect',
+        'src/query/live-query-collection.ts#createLiveQueryCollection',
+        'src/query/live/ordered-source-loader.ts',
+      ],
+      histories: {
+        arbitrary: lateFiniteRetirementCase,
+        runs: 120,
+        fixedSeeds: [20261130],
+        states,
+        constructed: constructions,
+        bases: 5,
+      },
+      model: (history, observations) =>
+        recordedComparison(history, observations),
+      driver: async (history, observe) => {
+        const eviction = { reached: false }
+        await observeComparison(history, observe, async () => {
+          executed++
+          await checkRetirementReceiver(history, () => {}, {
+            settlement: history.finiteSettlement,
+            reached: () => {
+              eviction.reached = true
+            },
+            olderPublicationHoldReached: () => {
+              counts.set(
+                olderPublicationHoldState,
+                counts.get(olderPublicationHoldState)! + 1,
+              )
+              observe(`reach`, olderPublicationHoldState)
+            },
+            diagnostic: (event) =>
+              observe(`finite retirement diagnostic`, event),
+          })
+        })
+        if (eviction.reached) {
+          const state = stateFor(history)
+          counts.set(state, counts.get(state)! + 1)
+          observe(`reach`, state)
+        }
+      },
+      check: (history, observations, verdict) => {
+        if (
+          verdict.kind === `pass` &&
+          !observations.some(
+            ({ checkpoint, value }) =>
+              checkpoint === `reach` && value === stateFor(history),
+          )
+        )
+          return {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: `targeted finite acquisition unload`,
+            difference: `The exact finite acquisition did not evict a previously contributed row past the independently repaired prefix.`,
+          }
+        if (
+          verdict.kind === `pass` &&
+          history.kind === `collection-window` &&
+          history.finiteSettlement === `after-repair` &&
+          !observations.some(
+            ({ checkpoint, value }) =>
+              checkpoint === `reach` && value === olderPublicationHoldState,
+          )
+        )
+          return {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: `older finite held after newer repair answers`,
+            difference: `The window move did not reach its pre-existing finite publication hold.`,
+          }
+        return verdict
+      },
+      calibrations: [
+        ...constructions.map(({ name }) => ({
+          name: `rejects missing targeted finite-eviction reach in ${name}`,
+          history: { constructed: name },
+          law: `constructed reach`,
+          corrupt: (observations: ReadonlyArray<Observation>) =>
+            observations.filter(({ checkpoint }) => checkpoint !== `reach`),
+        })),
+        {
+          name: `rejects missing older publication-hold reach`,
+          history: { constructed: olderPublicationHoldConstruction },
+          law: `constructed reach`,
+          corrupt: (observations) =>
+            observations.filter(
+              ({ checkpoint, value }) =>
+                checkpoint !== `reach` || value !== olderPublicationHoldState,
+            ),
+        },
+      ],
+      timeout: 120_000,
+    })
+  })
+
+  // A handled public window failure belongs to its operation. Reporting the
+  // same or another failure through an additional unhandled Promise is a host
+  // observation, independently wrong even when A and B keep their right values.
+  // Preserve the existing comparison first; a later observer cannot replace an
+  // earlier public-window violation with a different failure.
+  const checkWindowHostRejections = (
+    observations: ReadonlyArray<Observation>,
+    verdict: Verdict,
+  ): Verdict => {
+    if (verdict.kind === `violation`) return verdict
+    const reports = observations.filter(
+      ({ checkpoint }) => checkpoint === `failed window host rejections`,
+    )
+    if (reports.length === 0)
+      return {
+        kind: `violation`,
+        law: `host observation reach`,
+        checkpoint: `failed window host rejections`,
+        difference: `The receiver did not record its host rejection checkpoint.`,
+      }
+    const leaked = reports.find(
+      ({ value }) => Array.isArray(value) && value.length > 0,
+    )
+    return leaked
+      ? {
+          kind: `violation`,
+          law: `handled window failure`,
+          checkpoint: `failed window host rejections`,
+          difference: `A window failure whose public outcomes were handled emitted an additional unhandled Promise rejection.`,
+          values: { actual: leaked.value, expected: [] },
+        }
+      : verdict
+  }
+  const windowHostErrorCalibration = (constructed: string) => ({
+    name: `rejects an additional host rejection after handled window failure`,
+    history: { constructed },
+    law: `handled window failure`,
+    // Corrupt the recorded host event only. No real unhandled Promise escapes
+    // the calibration, and the same receiver/model/check judge the wrong trace.
+    corrupt: (observations: ReadonlyArray<Observation>) =>
+      observations.map((entry) =>
+        entry.checkpoint === `failed window host rejections`
+          ? { ...entry, value: [new Error(`wrong extra host rejection`)] }
+          : entry,
+      ),
+  })
+
+  // U03 challenges the successor outcome fence on the same native receiver.
+  // Native adapter throw/rejection controls and the explicitly controlled
+  // synchronous graph-call fault are separate inputs, not claimed equivalent
+  // entry points. Existing successful histories and random streams are intact.
+  describe(`a failed superseding window behind an older finite answer`, () => {
+    const kinds = [
+      `provider-throw`,
+      `provider-reject`,
+      `graph-call-throw`,
+    ] as const
+    type History = {
+      indexed: boolean
+      offset: 0 | 1
+      limit: 1 | 2
+      failure: (typeof kinds)[number]
+    }
+    const arbitrary = fc.record<History>(
+      {
+        indexed: fc.boolean(),
+        offset: fc.constantFrom(0 as const, 1 as const),
+        limit: fc.constantFrom(1 as const, 2 as const),
+        failure: fc.constantFrom(...kinds),
+      },
+      { noNullPrototype: true },
+    )
+    const cuts = [`older held`, `newer failed`, `older settled`] as const
+    const stateFor = (
+      failure: History[`failure`],
+      cut: (typeof cuts)[number],
+    ) => `${failure}: ${cut}`
+    const constructions = kinds.map((failure) => ({
+      name: `${failure} while an older window waits`,
+      enters: cuts.map((cut) => stateFor(failure, cut)),
+      build: (drawn: History): History => ({ ...drawn, failure }),
+    }))
+    const states = constructions.flatMap(({ enters }) => enters)
+    oracleProperty({
+      id: `ordered-loader.late-finite-failed-supersession`,
+      law: {
+        statement: `A failed superseding window reports its original failure, and an older successful participant cannot invent a chaining-cycle error or fulfill with a hidden chosen window. Handled public failures emit no additional unhandled internal rejection.`,
+        authority: `ARCHITECTURE.md: Atomic window publication and request error identity; replay.ordered-window-regressions newest-move/error law; existing window-controller graph-throw retention witness.`,
+        limits: `One numeric ordered source and one real live-query Collection, a held applied initial tie, a completed newer repair, one superseding move with a native provider throw/rejection or controlled graph-call throw. No new framework/provider-server claim, abort/cleanup product, joined source, or replay.`,
+      },
+      owns: [
+        'src/query/live/collection-config-builder.ts',
+        'src/query/live/collection-subscriber.ts',
+        'src/query/live/ordered-source-loader.ts',
+        'src/collection/subscription.ts',
+        'src/collection/sync.ts',
+      ],
+      histories: {
+        arbitrary,
+        runs: 24,
+        fixedSeeds: [20261130],
+        states,
+        constructed: constructions,
+        bases: 5,
+      },
+      model: (history, observations) =>
+        recordedComparison(history, observations),
+      driver: async (history, observe) =>
+        observeComparison(history, observe, () =>
+          checkRetirementReceiver(
+            {
+              indexed: history.indexed,
+              offset: history.offset,
+              limit: history.limit,
+              synchronous: true,
+              kind: `collection-window`,
+              holdReplacement: false,
+              replacementOutcome: `success`,
+              unloadChange: `evict`,
+              boundaryTie: `none`,
+            },
+            () => {},
+            {
+              settlement: `after-repair`,
+              reached: () => {},
+              failedSupersession: {
+                kind: history.failure,
+                hostRejections: (reasons) =>
+                  observe(`failed window host rejections`, [...reasons]),
+                reached: (cut) =>
+                  observe(`reach`, stateFor(history.failure, cut)),
+              },
+              diagnostic: (event) =>
+                observe(`finite retirement diagnostic`, event),
+            },
+          ),
+        ),
+      check: (history, observations, verdict) => {
+        const hostVerdict = checkWindowHostRejections(observations, verdict)
+        if (hostVerdict.kind === `violation`) return hostVerdict
+        const missing = cuts.find(
+          (cut) =>
+            !observations.some(
+              ({ checkpoint, value }) =>
+                checkpoint === `reach` &&
+                value === stateFor(history.failure, cut),
+            ),
+        )
+        return missing
+          ? {
+              kind: `violation`,
+              law: `constructed reach`,
+              checkpoint: `failed superseding window`,
+              difference: `Missing ${stateFor(history.failure, missing)}`,
+            }
+          : verdict
+      },
+      calibrations: [
+        ...constructions.flatMap(({ name }, index) =>
+          cuts.map((cut) => ({
+            name: `rejects missing ${cut} in ${name}`,
+            history: { constructed: name },
+            law: `constructed reach`,
+            corrupt: (observations: ReadonlyArray<Observation>) =>
+              observations.filter(
+                ({ checkpoint, value }) =>
+                  checkpoint !== `reach` ||
+                  value !== stateFor(kinds[index]!, cut),
+              ),
+          })),
+        ),
+        windowHostErrorCalibration(
+          `graph-call-throw while an older window waits`,
+        ),
+      ],
+      timeout: 120_000,
+    })
+  })
+
+  // A further receiving path for U03 executes an authored runtime projection
+  // in the real graph. It uses the same failure law, provider truth and move
+  // outcome check as the controlled graph-call property. Existing U03 random
+  // coordinates retain their three-kind arbitrary unchanged.
+  describe(`a native projection failure behind an older finite answer`, () => {
+    type History = { indexed: boolean; offset: 0 | 1; limit: 1 | 2 }
+    const arbitrary = fc.record<History>(
+      {
+        indexed: fc.boolean(),
+        offset: fc.constantFrom(0 as const, 1 as const),
+        limit: fc.constantFrom(1 as const, 2 as const),
+      },
+      { noNullPrototype: true },
+    )
+    const cuts = [`older held`, `newer failed`, `older settled`] as const
+    const stateFor = (history: History, cut: (typeof cuts)[number]) =>
+      `${history.indexed ? `indexed` : `unindexed`} native graph: ${cut}`
+    const constructions = [false, true].map((indexed) => ({
+      name: `${indexed ? `indexed` : `unindexed`} runtime projection fails while A waits`,
+      enters: cuts.map((cut) =>
+        stateFor({ indexed, offset: 0, limit: 1 }, cut),
+      ),
+      build: (drawn: History): History => ({ ...drawn, indexed }),
+    }))
+    const states = constructions.flatMap(({ enters }) => enters)
+    oracleProperty({
+      id: `ordered-loader.late-finite-native-graph-supersession`,
+      law: {
+        statement: `A real functional projection failure in B retains its original error; A cannot invent a chaining-cycle error or fulfill with its chosen complete window hidden. Handled public failures emit no additional unhandled internal rejection.`,
+        authority: `ARCHITECTURE.md: Atomic window publication, runtime callback failures and request error identity; the existing newest-move/error law.`,
+        limits: `One real on-demand CollectionSubscription and live-query Collection, an older applied finite Promise, a completed successor repair, one larger B whose literal applied provider answer installs a fresh row, and a public fn.select callback that throws for that row. Indexed/unindexed, widths1/2, offsets0/1, ascending finite numeric ranks. No replaced graph/Subscription method, provider server, framework host, replay, abort or cleanup product.`,
+      },
+      owns: [
+        'src/query/live/collection-config-builder.ts',
+        'src/query/live/collection-subscriber.ts',
+        'src/query/live/ordered-source-loader.ts',
+        'src/query/compiler/index.ts',
+        'src/collection/subscription.ts',
+        'src/collection/sync.ts',
+      ],
+      histories: {
+        arbitrary,
+        runs: 12,
+        fixedSeeds: [20261130],
+        states,
+        constructed: constructions,
+        bases: 5,
+      },
+      model: (history, observations) =>
+        recordedComparison(history, observations),
+      driver: async (history, observe) =>
+        observeComparison(history, observe, () =>
+          checkRetirementReceiver(
+            {
+              indexed: history.indexed,
+              offset: history.offset,
+              limit: history.limit,
+              synchronous: true,
+              kind: `collection-window`,
+              holdReplacement: false,
+              replacementOutcome: `success`,
+              unloadChange: `evict`,
+              boundaryTie: `none`,
+            },
+            () => {},
+            {
+              settlement: `after-repair`,
+              reached: () => {},
+              failedSupersession: {
+                kind: `graph-native-throw`,
+                hostRejections: (reasons) =>
+                  observe(`failed window host rejections`, [...reasons]),
+                reached: (cut) => observe(`reach`, stateFor(history, cut)),
+              },
+              diagnostic: (event) =>
+                observe(`finite retirement diagnostic`, event),
+            },
+          ),
+        ),
+      check: (history, observations, verdict) => {
+        const hostVerdict = checkWindowHostRejections(observations, verdict)
+        if (hostVerdict.kind === `violation`) return hostVerdict
+        const missing = cuts.find(
+          (cut) =>
+            !observations.some(
+              ({ checkpoint, value }) =>
+                checkpoint === `reach` && value === stateFor(history, cut),
+            ),
+        )
+        return missing
+          ? {
+              kind: `violation`,
+              law: `constructed reach`,
+              checkpoint: `native projection supersession`,
+              difference: `Missing ${stateFor(history, missing)}`,
+            }
+          : verdict
+      },
+      calibrations: [
+        ...constructions.flatMap(({ name }, index) =>
+          cuts.map((cut) => ({
+            name: `rejects missing ${cut} in ${name}`,
+            history: { constructed: name },
+            law: `constructed reach`,
+            corrupt: (observations: ReadonlyArray<Observation>) =>
+              observations.filter(
+                ({ checkpoint, value }) =>
+                  checkpoint !== `reach` ||
+                  value !==
+                    stateFor(
+                      { indexed: index === 1, offset: 0, limit: 1 },
+                      cut,
+                    ),
+              ),
+          })),
+        ),
+        windowHostErrorCalibration(
+          `unindexed runtime projection fails while A waits`,
+        ),
+      ],
+      timeout: 120_000,
+    })
+  })
+
+  // A cleanup started by a public runtime projection invalidates the old
+  // window operation before its synchronous throw unwinds. The next run must
+  // publish its own complete initial window. This additive property reuses the
+  // native U03 driver and full-sort/public judgment; old failure precedence is
+  // deliberately not predicted by this restart-publication law.
+  describe(`a native projection cleans up before throwing`, () => {
+    type History = { indexed: boolean; offset: 0 | 1; limit: 1 | 2 }
+    const arbitrary = fc.record<History>(
+      {
+        indexed: fc.boolean(),
+        offset: fc.constantFrom(0 as const, 1 as const),
+        limit: fc.constantFrom(1 as const, 2 as const),
+      },
+      { noNullPrototype: true },
+    )
+    const cuts = [
+      `older held`,
+      `cleanup before throw`,
+      `cleaned-up`,
+      `restarted`,
+    ] as const
+    const stateFor = (history: History, cut: (typeof cuts)[number]) =>
+      `${history.indexed ? `indexed` : `unindexed`} native cleanup: ${cut}`
+    const constructions = [false, true].map((indexed) => ({
+      name: `${indexed ? `indexed` : `unindexed`} cleanup before native projection throw`,
+      enters: cuts.map((cut) =>
+        stateFor({ indexed, offset: 0, limit: 1 }, cut),
+      ),
+      build: (drawn: History): History => ({ ...drawn, indexed }),
+    }))
+    oracleProperty({
+      id: `ordered-loader.native-window-cleanup-restart`,
+      law: {
+        statement: `A window failure from a discarded sync run cannot hide the complete initial window published by a fresh run after cleanup.`,
+        authority: `ARCHITECTURE.md: Cleanup, restart, and detached waiters; Atomic window publication (monotonic window-operation generations across cleanup and restart); normative laws9 and14.`,
+        limits: `One native on-demand CollectionSubscription, one live-query Collection with only a direct subscriber, ascending finite numeric ranks, widths1/2, offsets0/1, indexed/unindexed, and public fn.select cleanup immediately before a synchronous throw. The next preload starts only after cleanup settles. This judges restart publication and chooses no cleanup-versus-callback error precedence for the discarded operation. No framework, provider server, joined source, or restart during active cleanup.`,
+      },
+      owns: [
+        'src/query/live/collection-config-builder.ts',
+        'src/query/live/collection-subscriber.ts',
+        'src/query/live/ordered-source-loader.ts',
+        'src/query/compiler/index.ts',
+        'src/collection/subscription.ts',
+        'src/collection/sync.ts',
+      ],
+      histories: {
+        arbitrary,
+        runs: 12,
+        fixedSeeds: [20261130],
+        states: constructions.flatMap(({ enters }) => enters),
+        constructed: constructions,
+        bases: 5,
+      },
+      model: (history, observations) =>
+        recordedComparison(history, observations),
+      driver: async (history, observe) =>
+        observeComparison(history, observe, () =>
+          checkRetirementReceiver(
+            {
+              indexed: history.indexed,
+              offset: history.offset,
+              limit: history.limit,
+              synchronous: true,
+              kind: `collection-window`,
+              holdReplacement: false,
+              replacementOutcome: `success`,
+              unloadChange: `evict`,
+              boundaryTie: `none`,
+            },
+            () => {},
+            {
+              settlement: `after-repair`,
+              reached: () => {},
+              failedSupersession: {
+                kind: `graph-native-throw`,
+                reached: (cut) => {
+                  if (cut === `older held`)
+                    observe(`reach`, stateFor(history, cut))
+                },
+                restartAfterCleanup: {
+                  reached: (cut) => observe(`reach`, stateFor(history, cut)),
+                  observe: (actual, model) => {
+                    observe(`native cleanup restart model`, model)
+                    observe(`native cleanup restart public`, actual)
+                  },
+                },
+                hostRejections: (reasons) =>
+                  observe(`failed window host rejections`, [...reasons]),
+              },
+              diagnostic: (event) =>
+                observe(`finite retirement diagnostic`, event),
+            },
+          ),
+        ),
+      check: (history, observations, verdict) => {
+        const hostVerdict = checkWindowHostRejections(observations, verdict)
+        if (hostVerdict.kind === `violation`) return hostVerdict
+        const actual = observations.find(
+          ({ checkpoint }) => checkpoint === `native cleanup restart public`,
+        )?.value as NativeRestartWindowObservation | undefined
+        const model = observations.find(
+          ({ checkpoint }) => checkpoint === `native cleanup restart model`,
+        )?.value as NativeRestartWindowModel | undefined
+        if (!actual || !model)
+          return {
+            kind: `violation`,
+            law: `restart observation reach`,
+            checkpoint: `fresh sync run after cleanup`,
+            difference: `The receiver omitted its restart model or public snapshot.`,
+          }
+        const restartVerdict = judgeNativeRestartWindow(actual, model)
+        if (restartVerdict.kind === `violation`) return restartVerdict
+        const missing = cuts.find(
+          (cut) =>
+            !observations.some(
+              ({ checkpoint, value }) =>
+                checkpoint === `reach` && value === stateFor(history, cut),
+            ),
+        )
+        return missing
+          ? {
+              kind: `violation`,
+              law: `constructed reach`,
+              checkpoint: `native cleanup restart`,
+              difference: `Missing ${stateFor(history, missing)}`,
+            }
+          : verdict
+      },
+      calibrations: [
+        ...constructions.flatMap(({ name }, index) =>
+          cuts.map((cut) => ({
+            name: `rejects missing ${cut} in ${name}`,
+            history: { constructed: name },
+            law: `constructed reach`,
+            corrupt: (observations: ReadonlyArray<Observation>) =>
+              observations.filter(
+                ({ checkpoint, value }) =>
+                  checkpoint !== `reach` ||
+                  value !==
+                    stateFor(
+                      { indexed: index === 1, offset: 0, limit: 1 },
+                      cut,
+                    ),
+              ),
+          })),
+        ),
+        {
+          name: `rejects empty rows after successful restart`,
+          history: { constructed: constructions[0]!.name },
+          law: `restart complete-window publication`,
+          corrupt: (observations: ReadonlyArray<Observation>) =>
+            observations.map((entry) =>
+              entry.checkpoint === `native cleanup restart public`
+                ? {
+                    ...entry,
+                    value: {
+                      ...(entry.value as NativeRestartWindowObservation),
+                      rows: [],
+                    },
+                  }
+                : entry,
+            ),
+        },
+      ],
+      timeout: 120_000,
+    })
+  })
+
+  // This separate property preserves the old 10,000 request-authority
+  // stream and every older retirement receiver construction. It reuses the
+  // same real receiver, full-sort model, callback projection and comparison.
+  // Indexed suffixes are the premise; unindexed growth retains its own owner.
+  describe(`ordinary work after a late finite answer`, () => {
+    type OrdinarySuccessorHistory = {
+      direction: `asc` | `desc`
+      offset: 0 | 1
+      limit: 1 | 2
+      synchronous: boolean
+    }
+    const arbitrary = fc.record({
+      direction: fc.constantFrom(`asc` as const, `desc` as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      synchronous: fc.boolean(),
+    })
+    const axes = ([`asc`, `desc`] as const).flatMap((direction) =>
+      ([0, 1] as const).flatMap((offset) =>
+        ([1, 2] as const).map((limit) => ({ direction, offset, limit })),
+      ),
+    )
+    const stateFor = (history: OrdinarySuccessorHistory) =>
+      `${history.direction} offset ${history.offset} width ${history.limit}: old finite between two ordinary windows`
+    const constructed = axes.map((axis) => ({
+      name: stateFor({ ...axis, synchronous: false }),
+      enters: [stateFor({ ...axis, synchronous: false })],
+      build: (drawn: OrdinarySuccessorHistory): OrdinarySuccessorHistory =>
+        JSON.parse(JSON.stringify({ ...drawn, ...axis })),
+    }))
+    const states = constructed.flatMap(({ enters }) => enters)
+    // The framework runs each construction over five bases and requires
+    // its declared state in every history. Generated draws are a separate
+    // stream: the 24 draws need not hit every one of these eight states.
+    oracleProperty({
+      id: `ordered-loader.pending-ordinary-successor`,
+      law: {
+        statement: `A stale finite completion cannot start overlapping ordinary work or fulfill a newer window before its complete public result.`,
+        authority: `ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication. Existing request-authority one-request-at-a-time law.`,
+        limits: `One indexed numeric source, one real Collection, a finished bounded repair, one older applied finite tie and two later wider windows; widths 1/2, offsets 0/1, both directions and literal/Promise earlier adapter answers. The newer ordinary page is held by a Promise. No joined source, replay, provider server or framework host.`,
+      },
+      owns: [
+        'src/query/live/ordered-source-loader.ts',
+        'src/query/live/collection-config-builder.ts',
+        'src/query/live/collection-subscriber.ts',
+        'src/collection/subscription.ts',
+      ],
+      histories: {
+        arbitrary,
+        runs: 24,
+        fixedSeeds: [20261130],
+        states,
+        constructed,
+        bases: 5,
+        fixed: [
+          {
+            name: `ascending old finite between two wider windows`,
+            history: {
+              direction: `asc`,
+              offset: 0,
+              limit: 1,
+              synchronous: false,
+            },
+          },
+          {
+            name: `descending old finite between two wider windows`,
+            history: {
+              direction: `desc`,
+              offset: 0,
+              limit: 1,
+              synchronous: true,
+            },
+          },
+        ],
+      },
+      model: (history, observations) =>
+        recordedComparison(history, observations),
+      driver: async (history, observe) => {
+        const reached = { entered: false }
+        await observeComparison(history, observe, () =>
+          checkRetirementReceiver(
+            {
+              indexed: true,
+              limit: history.limit,
+              offset: history.offset,
+              synchronous: history.synchronous,
+              kind: `collection`,
+              holdReplacement: false,
+              replacementOutcome: `success`,
+              unloadChange: `evict`,
+              boundaryTie: `none`,
+            },
+            () => {},
+            {
+              settlement: `after-repair`,
+              reached: () => {},
+              ordinarySuccessor: {
+                direction: history.direction,
+                reached: () => {
+                  reached.entered = true
+                },
+              },
+            },
+          ),
+        )
+        if (reached.entered) observe(`reach`, stateFor(history))
+      },
+      check: (history, observations, verdict) =>
+        verdict.kind === `pass` &&
+        !observations.some(
+          ({ checkpoint, value }) =>
+            checkpoint === `reach` && value === stateFor(history),
+        )
+          ? {
+              kind: `violation`,
+              law: `constructed reach`,
+              checkpoint: `ordinary successor schedule`,
+              difference: `The old finite answer did not finish between a held ordinary page and the second wider window.`,
+            }
+          : verdict,
+      calibrations: constructed.map(({ name }) => ({
+        name: `rejects missing ordinary successor in ${name}`,
+        history: { constructed: name },
+        law: `constructed reach`,
+        corrupt: (observations) =>
+          observations.filter(({ checkpoint }) => checkpoint !== `reach`),
+      })),
+      timeout: 120_000,
+    })
+  })
+
+  // Partial moves inherit omitted bounds from the active requested window
+  // (ARCHITECTURE.md: Atomic window publication). The authored initial offset
+  // and the still-pending explicit move's offset differ in every history.
+  // A later limit-only move therefore distinguishes active from settled bounds.
+  // Its first wider width grows by two: an offset shrink cannot absorb that
+  // growth within the acquired old prefix. The next width grows by one again.
+  // The existing native receiver and full-sort/publication judgment remain the
+  // model; this adjunct changes only the legal caller input and its timing.
+  describe(`a partial move behind a held ordinary successor`, () => {
+    type History = {
+      direction: `asc` | `desc`
+      offset: 0 | 1
+      limit: 1 | 2
+      synchronous: boolean
+    }
+    const arbitrary = fc.record<History>(
+      {
+        direction: fc.constantFrom(`asc` as const, `desc` as const),
+        offset: fc.constantFrom(0 as const, 1 as const),
+        limit: fc.constantFrom(1 as const, 2 as const),
+        synchronous: fc.boolean(),
+      },
+      { noNullPrototype: true },
+    )
+    const axes = ([`asc`, `desc`] as const).flatMap((direction) =>
+      ([0, 1] as const).flatMap((offset) =>
+        ([1, 2] as const).map((limit) => ({ direction, offset, limit })),
+      ),
+    )
+    const stateFor = (history: History) =>
+      `${history.direction} initial offset ${history.offset} width ${history.limit}: limit-only move inherits a distinct active offset while the ordinary page waits`
+    const constructions = axes.map((axis) => ({
+      name: stateFor({ ...axis, synchronous: false }),
+      enters: [stateFor({ ...axis, synchronous: false })],
+      build: (drawn: History): History => ({ ...drawn, ...axis }),
+    }))
+    const states = constructions.flatMap(({ enters }) => enters)
+    oracleProperty({
+      id: `ordered-loader.pending-partial-window-successor`,
+      law: {
+        statement: `A limit-only move while an ordinary page is held inherits the active requested offset and fulfills only with its chosen complete public window.`,
+        authority: `ARCHITECTURE.md: Atomic window publication; partial window options inherit omitted fields from the active requested window.`,
+        limits: `One real indexed on-demand source and live-query Collection, ascending/descending finite numeric ranks, initial offsets 0/1 and widths 1/2, an older applied finite tie, completed bounded repair, a held ordinary page at initial width + 2, and one limit-only successor at initial width + 3. No joined source, replay, failure, cleanup, external provider or framework host.`,
+      },
+      owns: [
+        'src/query/live/collection-config-builder.ts',
+        'src/query/live/ordered-source-loader.ts',
+        'src/query/live/collection-subscriber.ts',
+        'src/collection/subscription.ts',
+      ],
+      histories: {
+        arbitrary,
+        runs: 24,
+        fixedSeeds: [20261130],
+        states,
+        constructed: constructions,
+        bases: 5,
+      },
+      model: (history, observations) =>
+        recordedComparison(history, observations),
+      driver: async (history, observe) => {
+        const reached = { entered: false }
+        await observeComparison(history, observe, () =>
+          checkRetirementReceiver(
+            {
+              indexed: true,
+              limit: history.limit,
+              offset: history.offset,
+              synchronous: history.synchronous,
+              kind: `collection-window`,
+              holdReplacement: false,
+              replacementOutcome: `success`,
+              unloadChange: `evict`,
+              boundaryTie: `none`,
+            },
+            () => {},
+            {
+              settlement: `after-repair`,
+              reached: () => {},
+              ordinarySuccessor: {
+                direction: history.direction,
+                partialSecond: true,
+                reached: () => {
+                  reached.entered = true
+                },
+              },
+              diagnostic: (event) =>
+                observe(`partial ordinary successor diagnostic`, event),
+            },
+          ),
+        )
+        if (reached.entered) observe(`reach`, stateFor(history))
+      },
+      check: (history, observations, verdict) =>
+        verdict.kind === `pass` &&
+        !observations.some(
+          ({ checkpoint, value }) =>
+            checkpoint === `reach` && value === stateFor(history),
+        )
+          ? {
+              kind: `violation`,
+              law: `constructed reach`,
+              checkpoint: `partial ordinary successor schedule`,
+              difference: `The actual limit-only move did not follow a distinct active offset while its wider ordinary page remained held.`,
+            }
+          : verdict,
+      calibrations: constructions.map(({ name }) => ({
+        name: `rejects missing partial ordinary successor in ${name}`,
+        history: { constructed: name },
+        law: `constructed reach`,
+        corrupt: (observations) =>
+          observations.filter(({ checkpoint }) => checkpoint !== `reach`),
+      })),
+      timeout: 120_000,
+    })
+  })
+
+  describe('explicit retry after a failed repair overlaps an applied ordinary page', () => {
+    const schedules = [
+      'failed-repair-retry-first',
+      'failed-repair-ordinary-first',
+      'successful-repair-retry-first',
+      'successful-repair-ordinary-first',
+      'late-ordinary-rejection',
+      'retry-rejection',
+    ] as const
+    type History = {
+      indexed: boolean
+      direction: 'asc' | 'desc'
+      offset: 0 | 1
+      limit: 1 | 2
+      synchronous: boolean
+      prime: FiniteRetirementSettlement
+      sourceChange: 'move' | 'delete'
+      schedule: (typeof schedules)[number]
+    }
+    const arbitrary = fc.record<History>(
+      {
+        indexed: fc.boolean(),
+        direction: fc.constantFrom('asc', 'desc'),
+        offset: fc.constantFrom(0 as const, 1 as const),
+        limit: fc.constantFrom(1 as const, 2 as const),
+        synchronous: fc.boolean(),
+        prime: fc.constantFrom('before-repair', 'after-repair'),
+        sourceChange: fc.constantFrom('move', 'delete'),
+        schedule: fc.constantFrom(...schedules),
+      },
+      { noNullPrototype: true },
+    )
+    const stateFor = (
+      history: Pick<History, 'indexed' | 'prime' | 'sourceChange' | 'schedule'>,
+    ) =>
+      [
+        history.indexed ? 'indexed' : 'unindexed',
+        history.prime,
+        history.sourceChange,
+        history.schedule,
+      ].join(': ')
+    const axes = [false, true].flatMap((indexed) =>
+      (['before-repair', 'after-repair'] as const).flatMap((prime) =>
+        (['move', 'delete'] as const).flatMap((sourceChange) =>
+          schedules.map((schedule) => ({
+            indexed,
+            prime,
+            sourceChange,
+            schedule,
+          })),
+        ),
+      ),
+    )
+    const constructed = axes.map((axis) => ({
+      name: stateFor(axis),
+      enters: [stateFor(axis)],
+      build: (drawn: History): History => ({ ...drawn, ...axis }),
+    }))
+    oracleProperty({
+      id: 'ordered-loader.ready-ordinary-repair-retry',
+      law: {
+        statement:
+          'A retry after initial-query readiness fulfills only with its own complete chosen window visible, including when an older applied ordinary acquisition settles after a failed authoritative repair.',
+        authority:
+          'ARCHITECTURE.md: Atomic window publication; Ordered requests, continuation, and recovery.',
+        limits:
+          'One real Node live-query Collection over a controlled on-demand source; indexed/unindexed numeric ascending/descending ranks; offsets 0/1 and initial widths 1/2; one original finite retirement, one applied ordinary page/prefix, one later sent-row move/deletion, and one retry. No joined source, truncate, cleanup overlap, framework host, Query DB or provider network claim.',
+      },
+      owns: [
+        'src/query/live/collection-config-builder.ts',
+        'src/query/live/ordered-source-loader.ts',
+        'src/query/live/collection-subscriber.ts',
+        'src/collection/subscription.ts',
+      ],
+      histories: {
+        arbitrary,
+        runs: 40,
+        fixedSeeds: [20261130],
+        states: constructed.flatMap(({ enters }) => enters),
+        constructed,
+        bases: 5,
+      },
+      model: (history, observations) =>
+        recordedComparison(history, observations),
+      driver: async (history, observe) => {
+        // This history selects the explicit retry before the permitted backoff.
+        // Fake only its two host timers, retaining native Promise settlement.
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        try {
+          await observeComparison(history, observe, () =>
+            checkRetirementReceiver(
+              {
+                indexed: history.indexed,
+                limit: history.limit,
+                offset: history.offset,
+                synchronous: history.synchronous,
+                kind: 'collection',
+                holdReplacement: false,
+                replacementOutcome: 'success',
+                unloadChange: 'evict',
+                boundaryTie: 'none',
+              },
+              () => {},
+              {
+                settlement: history.prime,
+                reached: () => {},
+                retryPublication: {
+                  direction: history.direction,
+                  sourceChange: history.sourceChange,
+                  repairOutcome: history.schedule.startsWith(
+                    'successful-repair',
+                  )
+                    ? 'success'
+                    : 'failure',
+                  ordinarySettlement: history.schedule.endsWith(
+                    'ordinary-first',
+                  )
+                    ? 'before-retry'
+                    : 'after-retry',
+                  ordinaryOutcome:
+                    history.schedule === 'late-ordinary-rejection'
+                      ? 'failure'
+                      : 'success',
+                  retryOutcome:
+                    history.schedule === 'retry-rejection'
+                      ? 'failure'
+                      : 'success',
+                  reached: () => {
+                    observe('reach', stateFor(history))
+                  },
+                },
+                diagnostic: (event) =>
+                  observe('ready ordinary retry diagnostic', event),
+              },
+            ),
+          )
+        } finally {
+          vi.useRealTimers()
+        }
+      },
+      check: (history, observations, verdict) =>
+        verdict.kind === 'pass' &&
+        !observations.some(
+          ({ checkpoint, value }) =>
+            checkpoint === 'reach' && value === stateFor(history),
+        )
+          ? {
+              kind: 'violation',
+              law: 'constructed reach',
+              checkpoint: 'ready ordinary retry receiving premises',
+              difference:
+                'The generated native schedule did not establish ready → applied/held ordinary acquisition → sent-row mutation → authoritative answer → explicit retry.',
+            }
+          : verdict,
+      calibrations: constructed.map(({ name }) => ({
+        name: 'rejects missing ready ordinary retry reach in ' + name,
+        history: { constructed: name },
+        law: 'constructed reach',
+        corrupt: (observations) =>
+          observations.filter(({ checkpoint }) => checkpoint !== 'reach'),
+      })),
+      timeout: 120_000,
+    })
+  })
+
+  // This additive receiving variant reuses the same Ready history and
+  // construction template, production driver, independent full-provider sort,
+  // callback/window/error judgments, seed and run budget. The original Ready
+  // registration above remains byte-identical. Only B's invocation boundary
+  // changes: its work starts inside a real unrelated Collection publication.
+  describe('an explicit retry from an unrelated Collection publication', () => {
+    const schedules = [
+      'failed-repair-retry-first',
+      'failed-repair-ordinary-first',
+      'successful-repair-retry-first',
+      'successful-repair-ordinary-first',
+      'late-ordinary-rejection',
+      'retry-rejection',
+    ] as const
+    type History = {
+      indexed: boolean
+      direction: 'asc' | 'desc'
+      offset: 0 | 1
+      limit: 1 | 2
+      synchronous: boolean
+      prime: FiniteRetirementSettlement
+      sourceChange: 'move' | 'delete'
+      schedule: (typeof schedules)[number]
+    }
+    const arbitrary = fc.record<History>(
+      {
+        indexed: fc.boolean(),
+        direction: fc.constantFrom('asc', 'desc'),
+        offset: fc.constantFrom(0 as const, 1 as const),
+        limit: fc.constantFrom(1 as const, 2 as const),
+        synchronous: fc.boolean(),
+        prime: fc.constantFrom('before-repair', 'after-repair'),
+        sourceChange: fc.constantFrom('move', 'delete'),
+        schedule: fc.constantFrom(...schedules),
+      },
+      { noNullPrototype: true },
+    )
+    const stateFor = (
+      history: Pick<History, 'indexed' | 'prime' | 'sourceChange' | 'schedule'>,
+    ) =>
+      [
+        history.indexed ? 'indexed' : 'unindexed',
+        history.prime,
+        history.sourceChange,
+        history.schedule,
+      ].join(': ')
+    const axes = [false, true].flatMap((indexed) =>
+      (['before-repair', 'after-repair'] as const).flatMap((prime) =>
+        (['move', 'delete'] as const).flatMap((sourceChange) =>
+          schedules.map((schedule) => ({
+            indexed,
+            prime,
+            sourceChange,
+            schedule,
+          })),
+        ),
+      ),
+    )
+    const constructed = axes.map((axis) => ({
+      name: stateFor(axis),
+      enters: [stateFor(axis)],
+      build: (drawn: History): History => ({ ...drawn, ...axis }),
+    }))
+    oracleProperty({
+      id: 'ordered-loader.ready-ordinary-repair-retry-publication',
+      law: {
+        statement:
+          'A retry after initial-query readiness fulfills only with its own complete chosen window visible, including when an older applied ordinary acquisition settles after a failed authoritative repair.',
+        authority:
+          'ARCHITECTURE.md: Atomic window publication; Ordered requests, continuation, and recovery.',
+        limits:
+          'One real Node live-query Collection over a controlled on-demand source; indexed/unindexed numeric ascending/descending ranks; offsets 0/1 and initial widths 1/2; one original finite retirement, one applied ordinary page/prefix, one later sent-row move/deletion, and B invoked by an unrelated eager Collection native change callback inside its actual sync commit. No joined source, truncate, cleanup overlap, framework host, Query DB or provider network claim.',
+      },
+      owns: [
+        'src/query/live/collection-config-builder.ts',
+        'src/query/live/ordered-source-loader.ts',
+        'src/query/live/collection-subscriber.ts',
+        'src/collection/subscription.ts',
+      ],
+      histories: {
+        arbitrary,
+        runs: 40,
+        fixedSeeds: [20261130],
+        states: constructed.flatMap(({ enters }) => enters),
+        constructed,
+        bases: 5,
+      },
+      model: (history, observations) =>
+        recordedComparison(history, observations),
+      driver: async (history, observe) => {
+        // This history selects the explicit retry before the permitted backoff.
+        // Fake only its two host timers, retaining native Promise settlement.
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        try {
+          await observeComparison(history, observe, () =>
+            checkRetirementReceiver(
+              {
+                indexed: history.indexed,
+                limit: history.limit,
+                offset: history.offset,
+                synchronous: history.synchronous,
+                kind: 'collection',
+                holdReplacement: false,
+                replacementOutcome: 'success',
+                unloadChange: 'evict',
+                boundaryTie: 'none',
+              },
+              () => {},
+              {
+                settlement: history.prime,
+                reached: () => {},
+                retryPublication: {
+                  invocation: 'unrelated-publication',
+                  direction: history.direction,
+                  sourceChange: history.sourceChange,
+                  repairOutcome: history.schedule.startsWith(
+                    'successful-repair',
+                  )
+                    ? 'success'
+                    : 'failure',
+                  ordinarySettlement: history.schedule.endsWith(
+                    'ordinary-first',
+                  )
+                    ? 'before-retry'
+                    : 'after-retry',
+                  ordinaryOutcome:
+                    history.schedule === 'late-ordinary-rejection'
+                      ? 'failure'
+                      : 'success',
+                  retryOutcome:
+                    history.schedule === 'retry-rejection'
+                      ? 'failure'
+                      : 'success',
+                  reached: () => {
+                    observe('reach', stateFor(history))
+                  },
+                },
+                diagnostic: (event) =>
+                  observe('ready ordinary retry diagnostic', event),
+              },
+            ),
+          )
+        } finally {
+          vi.useRealTimers()
+        }
+      },
+      check: (history, observations, verdict) =>
+        verdict.kind === 'pass' &&
+        !observations.some(
+          ({ checkpoint, value }) =>
+            checkpoint === 'reach' && value === stateFor(history),
+        )
+          ? {
+              kind: 'violation',
+              law: 'constructed reach',
+              checkpoint: 'ready ordinary retry receiving premises',
+              difference:
+                'The generated native schedule did not establish ready → applied/held ordinary acquisition → sent-row mutation → authoritative answer → explicit retry.',
+            }
+          : verdict,
+      calibrations: constructed.map(({ name }) => ({
+        name: 'rejects missing ready ordinary retry reach in ' + name,
+        history: { constructed: name },
+        law: 'constructed reach',
+        corrupt: (observations) =>
+          observations.filter(({ checkpoint }) => checkpoint !== 'reach'),
+      })),
+      timeout: 120_000,
+    })
+  })
+
   // Fixed histories force a held answer in each real consumer. They use the
   // same model and comparison as the generated receiving campaign, and keep
   // mutant failure independent for the two publication paths.
@@ -5062,6 +10771,9 @@ describe(`Ordered source request authority`, () => {
     calibrations: [
       {
         name: `rejects retained successful acquisition observations after a covering repair`,
+        history: {
+          enumerated: `rejects retained successful acquisition observations after a covering repair`,
+        },
         law: `retained successful acquisition`,
         driver: (plan: { regression: AuthorityRegression }, observe) =>
           observeComparison(plan, observe, async () => {
@@ -5125,7 +10837,10 @@ describe(`Ordered source request authority`, () => {
     await observeComparison(history, observe, () =>
       checkAuthorityCase(history, (state) => reached.add(state)),
     )
-    for (const state of reached) observe(`reach`, state)
+    // The shared authority driver also reports states that other properties
+    // declare; this property's reach is only its two resumed-repair states.
+    for (const state of reached)
+      if (state.startsWith(`resumed repair with `)) observe(`reach`, state)
   }
   oracleProperty({
     id: `ordered-loader.resumed-repair-failure`,
@@ -5303,6 +11018,57 @@ describe(`Ordered source request authority`, () => {
   })
 
   describe(`holds, retires, and recovers requests under generated settlement orders`, () => {
+    const prefixRetirementState = `successful unindexed repair grew covering prefixes`
+    // This predicate comes from the construction's semantic inputs, so a
+    // reconstructed or cloned generated history keeps its reach obligation.
+    const requiresPrefixRetirement = (history: AuthorityCase) =>
+      !history.indexed &&
+      history.settledFirst &&
+      !history.releaseFault &&
+      !history.syncRepair &&
+      !history.requiresFullSource &&
+      history.joined &&
+      history.needsMore &&
+      !history.retryTimer &&
+      !history.releaseTruncates &&
+      !history.releaseReenters &&
+      !history.releaseDisposes &&
+      !history.releaseInvalidates &&
+      !history.releaseInvalidatesLate &&
+      history.history.length === 1 &&
+      history.history[0]?.type === `invalidate` &&
+      history.history[0].react
+    const constructPrefixRetirement = (
+      history: AuthorityCase,
+    ): AuthorityCase => ({
+      ...history,
+      indexed: false,
+      settledFirst: true,
+      releaseFault: false,
+      syncRepair: false,
+      requiresFullSource: false,
+      joined: true,
+      needsMore: true,
+      retryTimer: false,
+      releaseTruncates: false,
+      releaseReenters: false,
+      releaseDisposes: false,
+      releaseInvalidates: false,
+      history: [{ type: `invalidate`, react: true }],
+    })
+    const prefixRetirementConstructions = [
+      {
+        name: prefixRetirementState,
+        enters: [prefixRetirementState],
+        build: constructPrefixRetirement,
+      },
+      {
+        name: `reconstructed ${prefixRetirementState}`,
+        enters: [prefixRetirementState],
+        build: (history: AuthorityCase): AuthorityCase =>
+          JSON.parse(JSON.stringify(constructPrefixRetirement(history))),
+      },
+    ]
     // Campaign-local counters preserve the legacy history minima; fixed examples
     // and the framework's determinism check do not contribute to them.
     const states = [
@@ -5449,8 +11215,16 @@ describe(`Ordered source request authority`, () => {
       histories: {
         arbitrary: authorityCaseArbitrary,
         runs: 10000,
-        fixedSeeds: [20261016],
+        states: [prefixRetirementState],
+        // Vary installed extent, offset and width. Unmet joined demand makes
+        // the unindexed loader grow until the provider adds no new row.
+        constructed: prefixRetirementConstructions,
         measured: [`superseded failure followed by repair settlement`],
+        // Seed -698622707 reaches a truncate replay that a hung finite
+        // acquisition holds open after a repair chain succeeds (ARCHITECTURE.md,
+        // Replay participants). Its progress law owes nothing while that replay
+        // is held, and the same seed must pass.
+        fixedSeeds: [20261016, -698622707],
       },
       model: (history, observations) =>
         recordedComparison(history, observations),
@@ -5469,7 +11243,10 @@ describe(`Ordered source request authority`, () => {
           }
           const testCase = history
 
-          const observation = await checkAuthorityCase(testCase)
+          const observation = await checkAuthorityCase(testCase, (state) => {
+            if (state === `settled-prefix-dominance`)
+              observe(`reach`, prefixRetirementState)
+          })
           if (observation.releaseInvalidations > 0) {
             enter(`retirement-invalidation`)
             if (observation.releaseFaults > 0)
@@ -5510,7 +11287,33 @@ describe(`Ordered source request authority`, () => {
         })
         if (entered.has(coveringReadState)) observe(`reach`, coveringReadState)
       },
-      check: (_history, _observations, verdict) => verdict,
+      check: (history, observations, verdict) => {
+        if (
+          verdict.kind === `pass` &&
+          requiresPrefixRetirement(history) &&
+          !observations.some(
+            ({ checkpoint, value }) =>
+              checkpoint === `reach` && value === prefixRetirementState,
+          )
+        )
+          return {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: `after growing repair settles`,
+            difference: `The generated unindexed repair did not settle covering prefixes.`,
+          }
+        return verdict
+      },
+      calibrations: prefixRetirementConstructions.map(({ name }) => ({
+        name: `rejects missing covering-prefix reach in ${name}`,
+        history: { constructed: name },
+        law: `constructed reach`,
+        corrupt: (observations) =>
+          observations.filter(
+            ({ checkpoint, value }) =>
+              checkpoint !== `reach` || value !== prefixRetirementState,
+          ),
+      })),
       timeout: 120_000,
     })
   })
@@ -5619,24 +11422,46 @@ describe(`Ordered source request authority`, () => {
     },
     { history: [{ type: `report`, react: true }], fullSource: true },
   ]
+  const unprovenReportFrom = ([testCase, prefix, rest]: [
+    AuthorityCase,
+    (typeof reportPrefixes)[number],
+    Array<AuthorityCommand>,
+  ]): AuthorityCase => ({
+    ...testCase,
+    settledFirst: true,
+    requiresFullSource: prefix.fullSource === true,
+    ...(prefix.wide ? { limit: 2 as const, offset: 0 as const } : {}),
+    ...(prefix.narrow ? { limit: 1 as const, offset: 0 as const } : {}),
+    snapshotRows: 3,
+    needsMore: false,
+    releaseTruncates: false,
+    releaseDisposes: false,
+    history: [...prefix.history, ...rest],
+  })
   const unprovenReportCase: fc.Arbitrary<AuthorityCase> = fc
     .tuple(
       authorityCaseArbitrary,
       fc.constantFrom(...reportPrefixes),
       fc.array(authorityCommand, { maxLength: 8 }),
     )
-    .map(([testCase, prefix, rest]) => ({
-      ...testCase,
-      settledFirst: true,
-      requiresFullSource: prefix.fullSource === true,
-      ...(prefix.wide ? { limit: 2 as const, offset: 0 as const } : {}),
-      ...(prefix.narrow ? { limit: 1 as const, offset: 0 as const } : {}),
-      snapshotRows: 3,
-      needsMore: false,
-      releaseTruncates: false,
-      releaseDisposes: false,
-      history: [...prefix.history, ...rest],
-    }))
+    .map(unprovenReportFrom, (value) => {
+      const candidate = value as AuthorityCase | undefined
+      if (candidate && Array.isArray(candidate.history)) {
+        for (const prefix of reportPrefixes) {
+          const rest = candidate.history.slice(prefix.history.length)
+          if (rest.length > 8) continue
+          const base = { ...candidate, history: [prefix.history[0]!] }
+          const axes: Parameters<typeof unprovenReportFrom>[0] = [
+            base,
+            prefix,
+            rest,
+          ]
+          if (isDeepStrictEqual(unprovenReportFrom(axes), candidate))
+            return axes
+        }
+      }
+      throw new Error(`Not a loaded-subset report history.`)
+    })
 
   describe(`answers each loaded-subset report as its coverage requires`, () => {
     // Campaign-local counters preserve the legacy history minima; fixed examples
@@ -5695,6 +11520,28 @@ describe(`Ordered source request authority`, () => {
         arbitrary: unprovenReportCase,
         runs: 1000,
         fixedSeeds: [20261023],
+        fixed: [
+          {
+            name: `revalidates an inexpressible moved end after a loaded-subset report`,
+            history: {
+              ...ordinaryScenario,
+              indexed: false,
+              limit: 1,
+              settledFirst: true,
+              releaseFault: false,
+              syncRepair: false,
+              snapshotRows: 3,
+              needsMore: false,
+              releaseInvalidates: false,
+              history: [
+                { type: `settle`, pick: 0, ok: true },
+                { type: `settle`, pick: 0, ok: true },
+                { type: `headInsert`, unexpressible: true },
+                { type: `report`, react: true },
+              ],
+            },
+          },
+        ],
       },
       model: (history, observations) =>
         recordedComparison(history, observations),
@@ -5721,4 +11568,1155 @@ describe(`Ordered source request authority`, () => {
       timeout: 120_000,
     })
   })
+})
+
+/**
+ * A later page can end inside a leading tie even after bounded repair read its
+ * own boundary tie. Atomic window publication owes every required peer before
+ * either successor window fulfills. These histories keep the existing finite
+ * truth/full-sort model and native receiver. They vary the data and external
+ * answer schedule, not the loader's flags or chosen request shape.
+ *
+ * The target route holds an earlier finite result after its rows apply, lets a
+ * newer repair apply, then calls two wider public windows. The first actual
+ * acquisition after A is held regardless of refetch/cursor metadata. A tie at
+ * that later page's end has an unsent peer. A third widening exercises the
+ * third peer in three-row ties. Covered-prefix/full-source neighbors use the
+ * same public judgment and need no continuation at all.
+ *
+ * Scope is one indexed numeric source and Collection, two successor calls and
+ * one optional later call. No joined source, provider network, framework host,
+ * failure, replay or cleanup overlap is claimed. Fixed/random campaigns share
+ * the grammar and check. Every constructed base must enter its actual cuts.
+ */
+type SuccessorPublication = {
+  actual: {
+    rows: Array<{ id: number; rank: number }>
+    window: { offset: number; limit: number } | undefined
+    status: string
+  }
+  expected: {
+    rows: Array<{ id: number; rank: number }>
+    window: { offset: number; limit: number }
+    status: string
+  }
+}
+
+const successorPageTieArbitrary = fc.record({
+  mode: fc.constant(`page-tie` as const),
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+  offset: fc.constantFrom(0 as const, 1 as const),
+  limit: fc.constantFrom(1 as const, 2 as const),
+  translation: fc.integer({ min: -1000, max: 1000 }),
+  step: fc.integer({ min: 1, max: 10 }),
+  multiplicity: fc.constantFrom(2 as const, 3 as const),
+  keyPosition: fc.constantFrom(`before` as const, `after` as const),
+  answerOrder: fc.constantFrom(`before-B` as const, `after-B` as const),
+})
+const successorCoverageArbitrary: fc.Arbitrary<SuccessorCoverageHistory> =
+  fc.oneof(
+    successorPageTieArbitrary,
+    ...([`covered-prefix`, `full-source`] as const).map((mode) =>
+      fc.record({
+        mode: fc.constant(mode),
+        direction: fc.constant(`asc` as const),
+        offset: fc.constant(0 as const),
+        limit: fc.constant(1 as const),
+        translation: fc.integer({ min: -1000, max: 1000 }),
+        step: fc.integer({ min: 1, max: 10 }),
+        multiplicity: fc.constant(2 as const),
+        keyPosition: fc.constant(`before` as const),
+        answerOrder: fc.constant(`after-B` as const),
+      }),
+    ),
+  )
+const successorCoverageCuts = [
+  `finite applied with result held`,
+  `repair applied before A`,
+  `A source gate held`,
+  `old finite fulfilled before B`,
+  `later page end omits a tie peer`,
+  `public windows compared at source fixed point`,
+] as const
+const successorCoverageRoute = (history: SuccessorCoverageHistory) =>
+  `${history.mode} ${history.direction} offset${history.offset} width${history.limit} tie${history.multiplicity} key-${history.keyPosition} ${history.answerOrder}`
+const successorCoverageState = (
+  history: SuccessorCoverageHistory,
+  cut: string,
+) => `${successorCoverageRoute(history)}: ${cut}`
+
+// Only receiving mechanics differ for the controls. The reference computation
+// and public observation are the same finite sort/window and fulfillment law.
+async function receiveCoveredSuccessor(
+  history: SuccessorCoverageHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+  entered: (cut: string) => void,
+) {
+  type Row = { id: number; rank: number }
+  const truth: Array<Row> = Array.from({ length: 12 }, (_, index) => ({
+    id: index + 1,
+    rank: history.translation + history.step * (index + 1),
+  }))
+  const installed = new Set<number>()
+  const starts: Array<{
+    ordered: boolean
+    cursor: boolean
+    limit: number | undefined
+  }> = []
+  const source = createCollection<Row, number>({
+    getKey: (row) => row.id,
+    syncMode: `on-demand`,
+    autoIndex: `eager`,
+    defaultIndexType: BTreeIndex,
+    sync: {
+      sync: (operations) => {
+        operations.markReady()
+        return {
+          loadSubset: (options) => {
+            starts.push({
+              ordered: options.orderBy !== undefined,
+              cursor: options.cursor !== undefined,
+              limit: options.limit,
+            })
+            let rows = truth.filter(
+              (row) =>
+                (!options.where ||
+                  evaluateReferenceExpression(options.where, row) === true) &&
+                (!options.cursor ||
+                  evaluateReferenceExpression(options.cursor.whereFrom, row) ===
+                    true),
+            )
+            if (options.orderBy)
+              rows.sort(
+                (a, b) =>
+                  (history.direction === `asc` ? 1 : -1) * (a.rank - b.rank) ||
+                  a.id - b.id,
+              )
+            const offset = options.cursor ? 0 : (options.offset ?? 0)
+            if (options.orderBy)
+              rows = rows.slice(
+                offset,
+                options.limit === undefined
+                  ? undefined
+                  : offset + options.limit,
+              )
+            operations.begin()
+            for (const row of rows)
+              if (!installed.has(row.id)) {
+                installed.add(row.id)
+                operations.write({ type: `insert`, value: { ...row } })
+              }
+            return operations.commit()
+          },
+        }
+      },
+    },
+  })
+  const live = createLiveQueryCollection((q) => {
+    const from = q.from({ row: source })
+    const filtered =
+      history.mode === `full-source` ? from.fn.where(() => true) : from
+    return filtered
+      .orderBy(({ row }) => row.rank, history.direction)
+      .offset(history.offset)
+      .limit(history.limit + 3)
+      .select(({ row }) => ({ id: row.id, rank: row.rank }))
+  })
+  await withHistoryCleanup(
+    async () => {
+      await live.preload()
+      const before = starts.length
+      const covers =
+        history.mode === `full-source`
+          ? starts.some((start) => !start.ordered && start.limit === undefined)
+          : starts.some(
+              (start) =>
+                start.ordered &&
+                !start.cursor &&
+                (start.limit ?? 0) >= history.offset + history.limit + 3,
+            )
+      if (covers) entered(`covering source result applied`)
+      for (const limit of [
+        history.limit,
+        history.limit + 1,
+        history.limit + 2,
+      ]) {
+        const result = live.utils.setWindow({ offset: history.offset, limit })
+        if (result !== true) await result
+        const publication: SuccessorPublication = structuredClone({
+          actual: {
+            rows: live.toArray.map(({ id, rank }) => ({ id, rank })),
+            window: live.utils.getWindow(),
+            status: live.status,
+          },
+          expected: {
+            rows: successorReferenceWindow(
+              truth,
+              history.direction,
+              history.offset,
+              limit,
+            ),
+            window: { offset: history.offset, limit },
+            status: `ready`,
+          },
+        })
+        observe(`successor public fulfillment`, publication)
+        if (!isDeepStrictEqual(publication.actual, publication.expected))
+          rejectAt(
+            `covered successor fulfillment`,
+            new Error(`covered successor exposed a different public window`),
+            `complete successor-window publication`,
+          )
+      }
+      // This is a receiving premise for an already-covered control, not a law
+      // requiring a particular continuation strategy in the target histories.
+      if (starts.length === before)
+        entered(`covered successor calls compared without new acquisition`)
+      observe(
+        `successor covering receiver facts`,
+        structuredClone({ before, starts, installed: [...installed] }),
+      )
+    },
+    () => [() => live.cleanup(), () => source.cleanup()],
+  )
+}
+
+const successorCoverageAxes = ([`asc`, `desc`] as const).flatMap((direction) =>
+  ([0, 1] as const).flatMap((offset) =>
+    ([1, 2] as const).flatMap((limit) =>
+      ([2, 3] as const).flatMap((multiplicity) =>
+        ([`before`, `after`] as const).flatMap((keyPosition) =>
+          ([`before-B`, `after-B`] as const).map((answerOrder) => ({
+            direction,
+            offset,
+            limit,
+            multiplicity,
+            keyPosition,
+            answerOrder,
+          })),
+        ),
+      ),
+    ),
+  ),
+)
+const successorCoverageConstructions = [
+  ...successorCoverageAxes.map((axis) => {
+    const route: SuccessorCoverageHistory = {
+      ...axis,
+      mode: `page-tie`,
+      translation: 0,
+      step: 1,
+    }
+    return {
+      name: successorCoverageRoute(route),
+      enters: successorCoverageCuts.map((cut) =>
+        successorCoverageState(route, cut),
+      ),
+      build: (base: SuccessorCoverageHistory): SuccessorCoverageHistory => ({
+        ...base,
+        ...axis,
+        mode: `page-tie`,
+      }),
+    }
+  }),
+  ...([`covered-prefix`, `full-source`] as const).map((mode) => {
+    const route: SuccessorCoverageHistory = {
+      mode,
+      direction: `asc`,
+      offset: 0,
+      limit: 1,
+      multiplicity: 2,
+      keyPosition: `before`,
+      answerOrder: `after-B`,
+      translation: 0,
+      step: 1,
+    }
+    return {
+      name: successorCoverageRoute(route),
+      enters: [
+        `covering source result applied`,
+        `covered successor calls compared without new acquisition`,
+      ].map((cut) => successorCoverageState(route, cut)),
+      build: (base: SuccessorCoverageHistory): SuccessorCoverageHistory => ({
+        ...base,
+        ...route,
+        translation: base.translation,
+        step: base.step,
+      }),
+    }
+  }),
+]
+
+oracleProperty({
+  id: `ordered-loader.successor-page-ties`,
+  law: {
+    statement: `Successor windows fulfill only with their complete independently ordered provider-truth window, including a later page's leading tie.`,
+    authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication.`,
+    limits: `One indexed finite numeric source, a real Collection, one older applied finite result, a completed repair and two or three wider public calls. Widths1/2, offsets0/1, both directions, translated/scaled ranks, tie sizes2/3 and both key positions. No joined source, remote provider or framework. Correct covering-prefix and full-source controls use the same judgment.`,
+  },
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/query/live/collection-config-builder.ts',
+    'src/query/live/collection-subscriber.ts',
+    'src/collection/subscription.ts',
+  ],
+  histories: {
+    arbitrary: successorCoverageArbitrary,
+    runs: 24,
+    fixedSeeds: [20261203],
+    bases: 5,
+    states: successorCoverageConstructions.flatMap(
+      (construction) => construction.enters,
+    ),
+    constructed: successorCoverageConstructions,
+    fixed: [
+      {
+        name: `a later page ends inside its unseen tie while successor B waits`,
+        history: {
+          mode: `page-tie`,
+          direction: `asc`,
+          offset: 0,
+          limit: 1,
+          translation: 0,
+          step: 1,
+          multiplicity: 2,
+          keyPosition: `before`,
+          answerOrder: `after-B`,
+        },
+      },
+    ],
+  },
+  model: (history, observations) => recordedComparison(history, observations),
+  driver: async (history, observe) => {
+    const cuts = new Set<string>()
+    const snapshot = (checkpoint: string, value: unknown) =>
+      observe(checkpoint, structuredClone(value))
+    await observeComparison(history, observe, async () => {
+      if (history.mode !== `page-tie`) {
+        await receiveCoveredSuccessor(history, snapshot, (cut) => cuts.add(cut))
+        return
+      }
+      await checkRetirementReceiver(
+        {
+          indexed: true,
+          offset: history.offset,
+          limit: history.limit,
+          synchronous: false,
+          kind: `collection`,
+          holdReplacement: false,
+          replacementOutcome: `success`,
+          unloadChange: `evict`,
+          boundaryTie: `none`,
+        },
+        () => {},
+        {
+          settlement: `after-repair`,
+          reached: () => {},
+          ordinarySuccessor: {
+            direction: history.direction,
+            reached: () => {},
+            coverage: {
+              history,
+              observe: snapshot,
+              requests: [],
+              reached: (cut) => cuts.add(cut),
+            },
+          },
+        },
+      )
+    })
+    for (const cut of cuts)
+      observe(`reach`, successorCoverageState(history, cut))
+  },
+  check: (history, observations, verdict) => {
+    if (verdict.kind === `violation`) return verdict
+    const publications = observations.filter(
+      (entry) => entry.checkpoint === `successor public fulfillment`,
+    )
+    for (const entry of publications) {
+      const publication = entry.value as SuccessorPublication
+      if (!isDeepStrictEqual(publication.actual, publication.expected))
+        return {
+          kind: `violation`,
+          law: `complete successor-window publication`,
+          checkpoint: `successor public fulfillment`,
+          difference: `The fulfilled window differs from the independent provider-truth window.`,
+        }
+    }
+    const required =
+      history.mode === `page-tie`
+        ? successorCoverageCuts
+        : [
+            `covering source result applied`,
+            `covered successor calls compared without new acquisition`,
+          ]
+    const missing = required.find(
+      (cut) =>
+        !observations.some(
+          (entry) =>
+            entry.checkpoint === `reach` &&
+            entry.value === successorCoverageState(history, cut),
+        ),
+    )
+    return missing
+      ? {
+          kind: `violation`,
+          law: `constructed reach`,
+          checkpoint: `actual successor receiving cuts`,
+          difference: `Missing ${successorCoverageState(history, missing)}`,
+        }
+      : verdict
+  },
+  calibrations: [
+    ...successorCoverageConstructions.flatMap(({ name, enters }) =>
+      enters.map((state) => ({
+        name: `rejects missing ${state}`,
+        history: { constructed: name },
+        law: `constructed reach`,
+        corrupt: (observations: ReadonlyArray<Observation>) =>
+          observations.filter(
+            (entry) => entry.checkpoint !== `reach` || entry.value !== state,
+          ),
+      })),
+    ),
+    {
+      name: `rejects a fulfilled window missing a provider-truth row`,
+      history: { constructed: successorCoverageConstructions[0]!.name },
+      law: `complete successor-window publication`,
+      corrupt: (observations: ReadonlyArray<Observation>) =>
+        observations.map((entry) =>
+          entry.checkpoint === `successor public fulfillment`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as SuccessorPublication),
+                  actual: {
+                    ...(entry.value as SuccessorPublication).actual,
+                    rows: [],
+                  },
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+  timeout: 120_000,
+})
+
+// The next two grammars add constructed reach to the existing component
+// judgments. They preserve the broad request-authority and report campaigns.
+// Their histories are input parameters, not closures or stored answers.
+type PrefixScopeHistory = {
+  indexed: boolean
+  offset: 0 | 1
+  limit: 1 | 2
+  neighbor: `none` | `larger-prefix` | `equal-prefix`
+  suffix: Array<AuthorityCommand>
+}
+// An equal-limit pair takes no suffix: a random suffix can dispose or fail the
+// chain before the dominance law judges it, so its reach would not be quiet.
+// It is unindexed only: the refill that makes the pair is the unindexed
+// growth step, and no indexed history in this grammar reaches it.
+const prefixScopeArbitrary = fc.oneof(
+  fc.record<PrefixScopeHistory>(
+    {
+      indexed: fc.boolean(),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      neighbor: fc.constantFrom(`none` as const, `larger-prefix` as const),
+      suffix: fc.array(authorityCommand, { maxLength: 8 }),
+    },
+    { noNullPrototype: true },
+  ),
+  fc.record<PrefixScopeHistory>(
+    {
+      indexed: fc.constant(false),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      neighbor: fc.constant(`equal-prefix` as const),
+      suffix: fc.array(authorityCommand, { maxLength: 0 }),
+    },
+    { noNullPrototype: true },
+  ),
+)
+const componentScopeAxes = [false, true].flatMap((indexed) =>
+  ([0, 1] as const).flatMap((offset) =>
+    ([1, 2] as const).map((limit) => ({ indexed, offset, limit })),
+  ),
+)
+const prefixScopeState = (
+  h: Pick<PrefixScopeHistory, `indexed` | `offset` | `limit`>,
+) =>
+  `${h.indexed ? `indexed` : `unindexed`} offset${h.offset} width${h.limit}: first ordinary prefix scope compared before covering work`
+const prefixScopeConstructions = componentScopeAxes.map((axis) => ({
+  name: prefixScopeState(axis),
+  enters: [prefixScopeState(axis)],
+  build: (drawn: PrefixScopeHistory): PrefixScopeHistory => ({
+    ...drawn,
+    ...axis,
+    neighbor: `none`,
+  }),
+}))
+// A second settled prefix of the same limit in the chain that the first one
+// started. ARCHITECTURE.md retires "those with a smaller or equal limit" after
+// the replacement applies, so the dominance law judges this pair.
+const equalLimitPrefixState = (
+  h: Pick<PrefixScopeHistory, `indexed` | `offset` | `limit`>,
+) =>
+  `${h.indexed ? `indexed` : `unindexed`} offset${h.offset} width${h.limit}: two settled prefixes of equal limit in one chain`
+const equalLimitPrefixConstructions = componentScopeAxes
+  .filter(({ indexed }) => !indexed)
+  .map((axis) => ({
+    name: equalLimitPrefixState(axis),
+    enters: [equalLimitPrefixState(axis)],
+    build: (drawn: PrefixScopeHistory): PrefixScopeHistory => ({
+      ...drawn,
+      ...axis,
+      neighbor: `equal-prefix`,
+      suffix: [],
+    }),
+  }))
+
+// These request records enact the already accepted coverage relation. They
+// retain issue order and applied/fulfilled facts, not a production classifier.
+function componentPrefixScopeVerdict(
+  observations: ReadonlyArray<Observation>,
+): Verdict {
+  for (const observation of observations) {
+    if (observation.checkpoint !== `component prefix scope`) continue
+    const fact = observation.value as ComponentCoverageFact
+    for (const { member, eligible, released } of fact.held) {
+      if (
+        released &&
+        !(eligible && prefixHasLaterAppliedCoverage(member, fact.candidates))
+      ) {
+        return {
+          kind: `violation`,
+          law: `ordinary prefix replacement scope`,
+          checkpoint: `after ordinary prefix applies`,
+          difference: `ordinary prefix replacement released uncovered acquisition ${member.index}`,
+        }
+      }
+    }
+  }
+  return { kind: `pass` }
+}
+
+async function drivePrefixScope(
+  h: PrefixScopeHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  await observeComparison(h, observe, async () => {
+    const history: AuthorityCoverageCase = {
+      ...ordinaryScenario,
+      indexed: h.indexed,
+      offset: h.offset,
+      limit: h.limit,
+      settledFirst: true,
+      snapshotRows: 5,
+      needsMore: false,
+      joined: false,
+      requiresFullSource: false,
+      releaseFault: false,
+      releaseFaultTarget: `none`,
+      releaseTruncates: false,
+      releaseDisposes: false,
+      releaseReenters: false,
+      syncRepair: false,
+      history: [
+        { type: `settleNewest` },
+        ...(h.neighbor === `larger-prefix`
+          ? [
+              { type: `move` as const, delta: 1 as const },
+              { type: `settleNewest` as const },
+              { type: `settleNewest` as const },
+            ]
+          : h.neighbor === `equal-prefix`
+            ? [
+                { type: `invalidate` as const, react: true },
+                { type: `settle` as const, pick: 0, ok: true },
+                { type: `optimisticDeparture` as const },
+              ]
+            : []),
+        ...h.suffix,
+      ],
+    }
+    await checkAuthorityCase(
+      history,
+      (cut) => {
+        if (cut === `ordinary-prefix-scope-compared`)
+          observe(`reach`, prefixScopeState(h))
+        if (cut === `settled-prefix-dominance` && h.neighbor === `equal-prefix`)
+          observe(`reach`, equalLimitPrefixState(h))
+      },
+      undefined,
+      undefined,
+      (fact) => observe(`component prefix scope`, structuredClone(fact)),
+    )
+  })
+}
+
+oracleProperty({
+  id: `ordered-loader.prefix-release-scope`,
+  law: {
+    statement: `An ordinary prefix cannot release itself or another uncovered acquisition when it applies.`,
+    authority: `ARCHITECTURE.md: Ordered requests, continuation, and recovery; existing ordinary prefix replacement scope judgment.`,
+    limits: `One controlled subscription, quiet first applied prefix, indexed/unindexed, offsets0/1 and widths1/2, then generated legal authority suffixes. Source rows are the existing ascending component abstraction. Native release handoff has its own receiving property. Retirement of an equal-limit prefix is not judged here: this property's verdict only forbids releasing an uncovered acquisition, and the dominance law (ordered-loader.request-authority-fixed and ordered-loader.unproven-report) requires equal-limit retirement (ARCHITECTURE.md, maintainer decision 2026-12-09). The equal-limit pair is built only for unindexed windows with no suffix: no indexed history in this grammar reaches a same-epoch refill step (open: an indexed equal-limit witness is not yet found).`,
+  },
+  owns: ['src/query/live/ordered-source-loader.ts'],
+  histories: {
+    arbitrary: prefixScopeArbitrary,
+    runs: 24,
+    fixedSeeds: [20261203],
+    states: [
+      ...prefixScopeConstructions,
+      ...equalLimitPrefixConstructions,
+    ].flatMap(({ enters }) => enters),
+    constructed: [
+      ...prefixScopeConstructions,
+      ...equalLimitPrefixConstructions,
+    ],
+    bases: 5,
+    fixed: [
+      {
+        name: `first prefix cannot cover itself`,
+        history: {
+          indexed: false,
+          offset: 0,
+          limit: 1,
+          neighbor: `none`,
+          suffix: [],
+        },
+      },
+      {
+        name: `later larger ordinary prefix remains a legal replacement`,
+        history: {
+          indexed: false,
+          offset: 0,
+          limit: 1,
+          neighbor: `larger-prefix`,
+          suffix: [],
+        },
+      },
+    ],
+  },
+  model: (history, observations) => recordedComparison(history, observations),
+  driver: drivePrefixScope,
+  check: (history, observations, verdict) => {
+    if (verdict.kind === `violation`) return verdict
+    const scope = componentPrefixScopeVerdict(observations)
+    if (scope.kind === `violation`) return scope
+    const required = [
+      prefixScopeState(history),
+      ...(history.neighbor === `equal-prefix`
+        ? [equalLimitPrefixState(history)]
+        : []),
+    ]
+    const missing = required.find(
+      (state) =>
+        !observations.some(
+          ({ checkpoint, value }) => checkpoint === `reach` && value === state,
+        ),
+    )
+    return missing === undefined
+      ? verdict
+      : {
+          kind: `violation`,
+          law: `constructed reach`,
+          checkpoint: `first ordinary prefix scope`,
+          difference: `Missing actual first ordinary prefix scope comparison for ${missing}`,
+        }
+  },
+  calibrations: [
+    ...[...prefixScopeConstructions, ...equalLimitPrefixConstructions].map(
+      ({ name }) => ({
+        name: `rejects missing actual prefix scope in ${name}`,
+        history: { constructed: name },
+        law: `constructed reach`,
+        corrupt: (observations: ReadonlyArray<Observation>) =>
+          observations.filter(({ checkpoint }) => checkpoint !== `reach`),
+      }),
+    ),
+    ...([`self`, `pending`, `cursor-only`] as const).map((kind) => ({
+      name: `rejects ${kind} alleged prefix coverage`,
+      history: { constructed: prefixScopeConstructions[0]!.name },
+      law: `ordinary prefix replacement scope`,
+      corrupt: (observations: ReadonlyArray<Observation>) =>
+        observations.map((entry) => {
+          if (entry.checkpoint !== `component prefix scope`) return entry
+          const fact = structuredClone(entry.value as ComponentCoverageFact)
+          const first = fact.held[0]
+          if (!first) return entry
+          first.released = true
+          const cover = {
+            ...first.member,
+            index:
+              kind === `self` ? first.member.index : first.member.index + 1,
+            applied: true,
+            fulfilled: kind !== `pending`,
+            prefixLimit:
+              kind === `cursor-only` ? undefined : first.member.prefixLimit,
+          }
+          fact.candidates = [cover]
+          return { ...entry, value: fact }
+        }),
+    })),
+  ],
+  timeout: 120_000,
+})
+
+// A report's proof is decided at that report, before the driver's later direct
+// invalidation can repair an omitted reaction. Five source rows supply a real
+// next row for every offset/width here; no three-row proof label is inherited.
+type CurrentEndReportHistory = {
+  indexed: boolean
+  offset: 0 | 1
+  limit: 1 | 2
+  mode: `current` | `moved` | `broader-prefix` | `full-source`
+  suffix: Array<AuthorityCommand>
+}
+const currentEndReportArbitrary = fc.record<CurrentEndReportHistory>(
+  {
+    indexed: fc.boolean(),
+    offset: fc.constantFrom(0 as const, 1 as const),
+    limit: fc.constantFrom(1 as const, 2 as const),
+    mode: fc.constantFrom(
+      `current` as const,
+      `moved` as const,
+      `broader-prefix` as const,
+      `full-source` as const,
+    ),
+    suffix: fc.array(authorityCommand, { maxLength: 8 }),
+  },
+  { noNullPrototype: true },
+)
+const currentEndReportState = (h: CurrentEndReportHistory) =>
+  h.mode === `broader-prefix` || h.mode === `full-source`
+    ? `actual ${h.mode} report proof compared`
+    : `${h.indexed ? `indexed` : `unindexed`} offset${h.offset} width${h.limit}: actual ${h.mode} first-page end at report`
+const currentEndReportConstructions = componentScopeAxes.flatMap((axis) =>
+  ([`current`, `moved`] as const).map((mode) => {
+    const name = currentEndReportState({ ...axis, mode, suffix: [] })
+    return {
+      name,
+      enters: [name],
+      build: (drawn: CurrentEndReportHistory): CurrentEndReportHistory => ({
+        ...drawn,
+        ...axis,
+        mode,
+      }),
+    }
+  }),
+)
+const currentEndReportNeighbors = (
+  [`broader-prefix`, `full-source`] as const
+).map((mode) => {
+  const name = currentEndReportState({
+    indexed: true,
+    offset: 0,
+    limit: 2,
+    mode,
+    suffix: [],
+  })
+  return {
+    name,
+    enters: [name],
+    build: (drawn: CurrentEndReportHistory): CurrentEndReportHistory => ({
+      ...drawn,
+      indexed: true,
+      offset: 0,
+      limit: 2,
+      mode,
+    }),
+  }
+})
+const expectedComponentReportCut = (mode: CurrentEndReportHistory[`mode`]) =>
+  mode === `current`
+    ? `quiet-current-end-report`
+    : mode === `moved`
+      ? `quiet-moved-end-report`
+      : mode === `broader-prefix`
+        ? `quiet-broader-prefix-report`
+        : `quiet-full-source-report`
+
+async function driveCurrentEndReport(
+  h: CurrentEndReportHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  await observeComparison(h, observe, async () => {
+    const prefix: Array<AuthorityCommand> = [
+      { type: `settleNewest` },
+      ...(h.mode === `moved` ? [{ type: `headInsert` as const }] : []),
+      ...(h.mode === `broader-prefix`
+        ? [{ type: `move` as const, delta: -1 as const }]
+        : []),
+      { type: `report`, react: true },
+    ]
+    let admittedReports = 0
+    const target: AuthorityCoverageCase = {
+      ...ordinaryScenario,
+      indexed: h.indexed,
+      offset: h.mode === `broader-prefix` ? 0 : h.offset,
+      limit: h.mode === `broader-prefix` ? 2 : h.limit,
+      settledFirst: true,
+      snapshotRows: 5,
+      needsMore: false,
+      joined: false,
+      requiresFullSource: h.mode === `full-source`,
+      releaseFault: false,
+      releaseFaultTarget: `none`,
+      releaseTruncates: false,
+      releaseDisposes: false,
+      releaseReenters: false,
+      syncRepair: false,
+      history: [...prefix, ...h.suffix],
+    }
+    await checkAuthorityCase(target, (cut) => {
+      if (cut === `report-admitted`) admittedReports++
+      if (admittedReports !== 1) return
+      if (
+        cut === `quiet-current-end-report` ||
+        cut === `quiet-moved-end-report` ||
+        cut === `quiet-broader-prefix-report` ||
+        cut === `quiet-full-source-report`
+      ) {
+        observe(`component current-end report cut`, {
+          actual: cut,
+          expected: expectedComponentReportCut(h.mode),
+        })
+        if (cut === expectedComponentReportCut(h.mode))
+          observe(`reach`, currentEndReportState(h))
+      }
+    })
+  })
+}
+
+oracleProperty({
+  id: `ordered-loader.report-current-end`,
+  law: {
+    statement: `A quiet loaded-subsets report uses only proof from the current first-page end and preserves complete-source or broader-prefix coverage.`,
+    authority: `ARCHITECTURE.md: Ordered requests, continuation, and recovery; existing quiet-report expectProofRequest and ignored-report judgments.`,
+    limits: `One controlled ascending numeric source, indexed/unindexed, offsets0/1, widths1/2, five installed source rows, first-page/current-tie versus moved-end reports and generated later authority suffixes. No native event-shape or provider conformance claim; the work receiving property supplies that boundary.`,
+  },
+  owns: ['src/query/live/ordered-source-loader.ts'],
+  histories: {
+    arbitrary: currentEndReportArbitrary,
+    runs: 24,
+    fixedSeeds: [20261203],
+    states: [
+      ...currentEndReportConstructions,
+      ...currentEndReportNeighbors,
+    ].flatMap(({ enters }) => enters),
+    constructed: [
+      ...currentEndReportConstructions,
+      ...currentEndReportNeighbors,
+    ],
+    bases: 5,
+    fixed: [
+      {
+        name: `a moved first-page end owes proof before another invalidation`,
+        history: {
+          indexed: false,
+          offset: 0,
+          limit: 1,
+          mode: `moved`,
+          suffix: [],
+        },
+      },
+      {
+        name: `the current first-page tie still proves the window`,
+        history: {
+          indexed: true,
+          offset: 1,
+          limit: 2,
+          mode: `current`,
+          suffix: [],
+        },
+      },
+    ],
+  },
+  model: (history, observations) => recordedComparison(history, observations),
+  driver: driveCurrentEndReport,
+  check: (history, observations, verdict) =>
+    verdict.kind === `violation`
+      ? verdict
+      : observations.some(
+            ({ checkpoint, value }) =>
+              checkpoint === `reach` &&
+              value === currentEndReportState(history),
+          )
+        ? verdict
+        : {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: `quiet report current-end premise`,
+            difference: `The first report did not enter ${currentEndReportState(history)}`,
+          },
+  calibrations: [
+    ...currentEndReportConstructions,
+    ...currentEndReportNeighbors,
+  ].map(({ name }) => ({
+    name: `rejects missing actual report premise in ${name}`,
+    history: { constructed: name },
+    law: `constructed reach`,
+    corrupt: (observations: ReadonlyArray<Observation>) =>
+      observations.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+  timeout: 120_000,
+})
+
+/**
+ * The primary request-authority grammar previously completed each loader
+ * callback before its controlled replay succeeded. These receiving histories
+ * keep that schedule and add the opposite native order on the same original
+ * Promise. A real Subscription decides when replay succeeds; two independent
+ * fulfilled provider results decide which participant remains pending.
+ *
+ * The existing success/invariant judgment is unchanged. Listener order and
+ * Promise identity certify the receiving state only. They prescribe no new
+ * product scheduler, and this component retry during replay establishes no
+ * public setWindow admission or M479 guard closure.
+ */
+const nativeReplayListenerHistories: Array<NativeReplayListenerHistory> = (
+  [`replay gate`, `current request`] as const
+).flatMap((first) => ([1, 2] as const).map((width) => ({ first, width })))
+const nativeReplayListenerLabel = (history: NativeReplayListenerHistory) =>
+  `${history.first} first, width ${history.width}`
+
+async function driveNativeReplayListenerOrder(
+  history: NativeReplayListenerHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+  omission?: NativeReplayListenerOmission,
+  omitFulfillment = false,
+): Promise<void> {
+  await observeComparison(history, observe, async () => {
+    const received = await receiveNativeReplayListenerOrder(history, omission)
+    // Calibration can remove a successful participant from the observation;
+    // it cannot change the native requests, callback order or returned errors.
+    const observation = omitFulfillment
+      ? { ...received, fulfilledParticipants: 0 }
+      : received
+    observe(`native replay listener callbacks`, {
+      events: observation.events,
+      providerReturnedOriginalPromise:
+        observation.providerReturnedOriginalPromise,
+      receivedOriginalPromise: observation.receivedOriginalPromise,
+      requestStartedDuringReplay: observation.requestStartedDuringReplay,
+      replayPendingAfterFirstSettlement:
+        observation.replayPendingAfterFirstSettlement,
+      replaySuccesses: observation.replaySuccesses,
+      targetParticipants: observation.targetParticipants,
+      fulfilledParticipants: observation.fulfilledParticipants,
+    })
+    const state = nativeReplayListenerState(history)
+    if (!enteredNativeReplayListenerState(history, observation)) {
+      // Receiving admission precedes product inference. Keep every actual
+      // error as the reach failure's cause/members instead of relabeling a
+      // missing native premise as a product-law rejection.
+      const errors = [
+        ...observation.participantErrors,
+        ...observation.uncaughtErrors,
+      ]
+      const cause =
+        errors.length > 1
+          ? new AggregateError(errors, `Native receiving diagnostics`, {
+              cause: errors[0],
+            })
+          : errors[0]
+      rejectAt(
+        `after native replay and current request settle`,
+        new Error(`The receiving callbacks did not establish ${state}.`, {
+          cause,
+        }),
+        `constructed reach`,
+      )
+    }
+    checkNativeReplayListenerFulfillment(observation)
+    observe(`reach`, state)
+  })
+}
+
+oracleProperty({
+  id: `ordered-loader.native-replay-result-order`,
+  law: {
+    statement: `A fulfilled current request keeps its successful participant outcome when its native Subscription replay and loader completion run in either observed listener order. The loader transition table rejects no legal move.`,
+    authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; the existing request-authority success and invariant laws.`,
+    limits: `A real on-demand CollectionSubscription and the real loader at the primary component boundary. An exhausted empty numeric source, widths1/2, one retained replay result and one post-reset repair result, both fulfilled. Passive native method observers preserve arguments, results and Promise identity. The explicit component retry during replay does not establish public setWindow admission, provider rows, nonempty windows, framework timing or M479 closure.`,
+  },
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/collection/subscription.ts',
+    'src/collection/sync.ts',
+  ],
+  histories: {
+    enumerated: nativeReplayListenerHistories,
+    states: ([`replay gate`, `current request`] as const).map((first) =>
+      nativeReplayListenerState({ first, width: 1 }),
+    ),
+  },
+  label: nativeReplayListenerLabel,
+  model: (history, observations) => recordedComparison(history, observations),
+  driver: (history, observe) =>
+    driveNativeReplayListenerOrder(history, observe),
+  check: (history, observations, verdict) => {
+    if (verdict.kind === `violation`) return verdict
+    const state = nativeReplayListenerState(history)
+    return observations.some(
+      ({ checkpoint, value }) => checkpoint === `reach` && value === state,
+    )
+      ? verdict
+      : {
+          kind: `violation`,
+          law: `constructed reach`,
+          checkpoint: `after native replay and current request settle`,
+          difference: `The receiving callbacks did not establish ${state}.`,
+        }
+  },
+  calibrations: [
+    ...nativeReplayListenerHistories.flatMap((history) =>
+      ([`truncate`, `original promise`, `settlement order`] as const).map(
+        (omission) => ({
+          name: `rejects missing ${omission} in ${nativeReplayListenerLabel(history)}`,
+          history: { enumerated: nativeReplayListenerLabel(history) },
+          law: `constructed reach at after native replay and current request settle`,
+          driver: (
+            replayHistory: NativeReplayListenerHistory,
+            observe: (checkpoint: string, value: unknown) => void,
+          ) => driveNativeReplayListenerOrder(replayHistory, observe, omission),
+        }),
+      ),
+    ),
+    {
+      // A real rejected adapter result removes native replay-success/read
+      // admission and carries an actual participant error. The old product-
+      // first check reported the wrong law for this missing receiving state.
+      name: `keeps a rejected native result under missing receiving admission`,
+      history: {
+        enumerated: nativeReplayListenerLabel({
+          first: `replay gate`,
+          width: 1,
+        }),
+      },
+      law: `constructed reach at after native replay and current request settle`,
+      driver: (
+        history: NativeReplayListenerHistory,
+        observe: (checkpoint: string, value: unknown) => void,
+      ) =>
+        driveNativeReplayListenerOrder(
+          history,
+          observe,
+          `current request fulfillment`,
+        ),
+    },
+    {
+      name: `rejects a dropped successful current participant`,
+      history: {
+        enumerated: nativeReplayListenerLabel({
+          first: `replay gate`,
+          width: 1,
+        }),
+      },
+      law: `request authority fulfillment and invariant at after native replay and current request settle`,
+      driver: (
+        history: NativeReplayListenerHistory,
+        observe: (checkpoint: string, value: unknown) => void,
+      ) => driveNativeReplayListenerOrder(history, observe, undefined, true),
+    },
+  ],
+})
+
+// Read turnover is a test-only history label combining G's logical-demand
+// retirement, native replay completion and an ordinary covering prefix during
+// R's real boundary read. It names no additional production state or law.
+const nativeReadTurnoverHistories: Array<NativeReadTurnoverHistory> = [
+  { width: 1 },
+  { width: 2 },
+]
+const nativeReadTurnoverState = (history: NativeReadTurnoverHistory) =>
+  'native read turnover, width ' + history.width
+async function driveNativeReadTurnover(
+  history: NativeReadTurnoverHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+  omission?: NativeReadTurnoverOmission,
+  omitFulfillment = false,
+): Promise<void> {
+  await observeComparison(history, observe, async () => {
+    const actual = await receiveNativeReadTurnover(history, omission)
+    const received = omitFulfillment
+      ? { ...actual, fulfilledParticipants: 0 }
+      : actual
+    observe('native read turnover', received)
+    if (!enteredNativeReadTurnover(history, received)) {
+      const errors = [...received.participantErrors, ...received.uncaughtErrors]
+      const cause =
+        errors.length > 1
+          ? new AggregateError(errors, 'Native receiving diagnostics', {
+              cause: errors[0],
+            })
+          : errors[0]
+      rejectAt(
+        'after native read turnover',
+        new Error('The native read-reentry premises were not established', {
+          cause,
+        }),
+        'constructed reach',
+      )
+    }
+    // Admission does not require a successful loader participant. A late
+    // invariant rejection must reach this existing product comparison.
+    checkNativeReplayListenerFulfillment(received)
+    observe('reach', nativeReadTurnoverState(history))
+  })
+}
+oracleProperty({
+  id: 'ordered-loader.native-read-turnover',
+  law: {
+    statement:
+      'A fulfilled current request keeps its successful participant outcome when an independently owned demand retires during its native boundary read, replay succeeds, and an ordinary covering prefix applies. The loader transition table rejects no legal move.',
+    authority:
+      'ARCHITECTURE.md: Ordered requests, continuation, and recovery; demand ownership, replay participants and applied settlement; existing request-authority success and invariant laws.',
+    limits:
+      "A real empty on-demand Subscription and real component loader, widths1/2. A one-shot conforming native boundary-read wrapper invokes G's demand retirement through its retained release callback, then ordinary loadMore with no flags. This does not establish public setWindow, a real provider/index getter causing that reentry, nonempty windows, framework schedules or all-caller equivalence.",
+  },
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/collection/subscription.ts',
+    'src/collection/sync.ts',
+  ],
+  histories: {
+    enumerated: nativeReadTurnoverHistories,
+    states: nativeReadTurnoverHistories.map(nativeReadTurnoverState),
+  },
+  label: (history: NativeReadTurnoverHistory) =>
+    nativeReadTurnoverState(history),
+  model: (history, observations) => recordedComparison(history, observations),
+  driver: (history, observe) => driveNativeReadTurnover(history, observe),
+  check: (_history, _observations, verdict) => verdict,
+  calibrations: [
+    ...(
+      [
+        'gate hold',
+        'gate release',
+        'ordinary retry',
+        'original promise',
+      ] as const
+    ).map((omission) => ({
+      name: 'rejects missing ' + omission + ' at native read turnover',
+      history: { enumerated: nativeReadTurnoverState({ width: 1 }) },
+      law: 'constructed reach at after native read turnover',
+      driver: (
+        history: NativeReadTurnoverHistory,
+        observe: (checkpoint: string, value: unknown) => void,
+      ) => driveNativeReadTurnover(history, observe, omission),
+    })),
+    {
+      name: 'rejects a dropped successful read-turnover participant',
+      history: { enumerated: nativeReadTurnoverState({ width: 1 }) },
+      law: 'request authority fulfillment and invariant at after native replay and current request settle',
+      driver: (
+        history: NativeReadTurnoverHistory,
+        observe: (checkpoint: string, value: unknown) => void,
+      ) => driveNativeReadTurnover(history, observe, undefined, true),
+    },
+  ],
 })

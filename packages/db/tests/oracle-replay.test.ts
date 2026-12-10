@@ -1,13 +1,26 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
+import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { oracleReplayManifest } from './oracle-replay-manifest.js'
 import { oracleReplayReporter } from './oracle-replay-witness.js'
+import {
+  convertedEnumeratedProperties,
+  convertedGeneratedProperties,
+  convertedProperties,
+} from './property-registry/index.js'
 import {
   oracleRandomParameters,
   registeredOracleProperties,
@@ -33,6 +46,85 @@ import {
 const packageDirectory = resolve(dirname(fileURLToPath(import.meta.url)), `..`)
 const repositoryDirectory = resolve(packageDirectory, `../..`)
 const fixture = `tests/replay-guard-calibration.fixture.test.ts`
+
+const localImportCache = new Map<string, ReadonlyArray<string>>()
+
+function localModuleSpecifiers(file: string): ReadonlyArray<string> {
+  const source = ts.createSourceFile(
+    file,
+    readFileSync(file, `utf8`),
+    ts.ScriptTarget.Latest,
+    true,
+    file.endsWith(`x`) ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+  )
+  const specifiers: Array<string> = []
+  const visit = (node: ts.Node): void => {
+    const moduleSpecifier =
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier !== undefined &&
+      ts.isStringLiteralLike(node.moduleSpecifier)
+        ? node.moduleSpecifier.text
+        : ts.isCallExpression(node) &&
+            node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+            node.arguments.length === 1 &&
+            ts.isStringLiteralLike(node.arguments[0]!)
+          ? node.arguments[0].text
+          : undefined
+    if (moduleSpecifier !== undefined) specifiers.push(moduleSpecifier)
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  return specifiers
+}
+
+function localImports(file: string): ReadonlyArray<string> {
+  const cached = localImportCache.get(file)
+  if (cached !== undefined) return cached
+  const targets = new Set<string>()
+  for (const specifier of localModuleSpecifiers(file)) {
+    if (!specifier.startsWith(`.`)) continue
+    const target = resolve(dirname(file), specifier)
+    const candidates = [
+      target,
+      ...(target.endsWith(`.js`)
+        ? [`${target.slice(0, -3)}.ts`, `${target.slice(0, -3)}.tsx`]
+        : []),
+      ...(target.endsWith(`.mjs`) ? [`${target.slice(0, -4)}.mts`] : []),
+      ...(target.endsWith(`.cjs`) ? [`${target.slice(0, -4)}.cts`] : []),
+      ...(target.endsWith(`.jsx`) ? [`${target.slice(0, -4)}.tsx`] : []),
+      ...(!/\.[cm]?[jt]sx?$/u.test(target)
+        ? [
+            `${target}.ts`,
+            `${target}.tsx`,
+            `${target}.mts`,
+            `${target}.cts`,
+            join(target, `index.ts`),
+            join(target, `index.tsx`),
+            join(target, `index.mts`),
+            join(target, `index.cts`),
+          ]
+        : []),
+    ]
+    for (const candidate of candidates)
+      if (existsSync(candidate) && statSync(candidate).isFile())
+        targets.add(candidate)
+  }
+  const result = [...targets]
+  localImportCache.set(file, result)
+  return result
+}
+
+function localImportGraphReaches(owner: string, source: string): boolean {
+  const pending = [owner]
+  const visited = new Set<string>()
+  for (let file = pending.pop(); file; file = pending.pop()) {
+    if (file === source) return true
+    if (visited.has(file)) continue
+    visited.add(file)
+    pending.push(...localImports(file))
+  }
+  return false
+}
 
 function runReplay(
   args: Array<string> = [fixture],
@@ -666,6 +758,88 @@ describe(`named oracle replay manifest`, () => {
     expect(
       new Set(oracleReplayManifest.map(({ property }) => property)),
     ).toEqual(registeredOracleProperties)
+  })
+
+  it.each([
+    `pagination.eager-window-direct-return`,
+    `pagination.eager-window-settlement`,
+  ])(`keeps generated converted property %s replayable by coordinates`, (property) => {
+    expect(
+      oracleReplayManifest.find((entry) => entry.property === property),
+    ).toMatchObject({
+      status: `assertion`,
+      testNamePattern: `${property.replaceAll(`.`, `\\.`)} > random seed`,
+      environment: [
+        `TANSTACK_DB_ORACLE_SEED`,
+        `TANSTACK_DB_ORACLE_PATH`,
+        `TANSTACK_DB_ORACLE_PROPERTY`,
+        `TANSTACK_DB_ORACLE_UNIT`,
+      ],
+    })
+  })
+
+  it(`partitions every converted property by explicit campaign kind`, () => {
+    expect(
+      [...convertedGeneratedProperties].filter((property) =>
+        convertedEnumeratedProperties.has(property),
+      ),
+    ).toEqual([])
+    expect(
+      new Set([
+        ...convertedEnumeratedProperties,
+        ...convertedGeneratedProperties,
+      ]),
+    ).toEqual(new Set(convertedProperties))
+    for (const property of convertedEnumeratedProperties)
+      expect(
+        oracleReplayManifest.find((entry) => entry.property === property),
+        property,
+      ).toMatchObject({ status: `enumerated-campaign` })
+    for (const property of convertedGeneratedProperties)
+      expect(
+        oracleReplayManifest.find((entry) => entry.property === property),
+        property,
+      ).toMatchObject({ status: `assertion` })
+  })
+
+  it(`uses TypeScript syntax and emitted module spellings for source routes`, () => {
+    const directory = mkdtempSync(join(tmpdir(), `oracle-import-graph-`))
+    const owner = join(directory, `owner.ts`)
+    const live = join(directory, `live.tsx`)
+    const typed = join(directory, `typed.cts`)
+    const retired = join(directory, `retired.ts`)
+    try {
+      writeFileSync(
+        owner,
+        [
+          `// import './retired.js'`,
+          `const note = "copied from './retired.js'"`,
+          `import './live.js'`,
+          `export { typed } from './typed.cjs'`,
+        ].join(`\n`),
+      )
+      writeFileSync(live, `export const live = true`)
+      writeFileSync(typed, `export const typed = true`)
+      writeFileSync(retired, `export const retired = true`)
+      expect(localModuleSpecifiers(owner)).toEqual([`./live.js`, `./typed.cjs`])
+      expect(localImportGraphReaches(owner, live)).toBe(true)
+      expect(localImportGraphReaches(owner, typed)).toBe(true)
+      expect(localImportGraphReaches(owner, retired)).toBe(false)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it(`binds every named source to the owner's local import graph`, () => {
+    const missing: Array<string> = []
+    for (const entry of oracleReplayManifest) {
+      if (entry.file === undefined || entry.source === undefined) continue
+      const owner = join(repositoryDirectory, entry.file)
+      const source = resolve(repositoryDirectory, entry.source)
+      if (!localImportGraphReaches(owner, source))
+        missing.push(`${entry.file} -> ${entry.source}`)
+    }
+    expect(missing).toEqual([])
   })
 
   it(`maps literal owners and all computed publication cells to source files`, () => {

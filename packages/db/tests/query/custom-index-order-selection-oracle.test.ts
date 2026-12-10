@@ -49,6 +49,10 @@ import {
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
 import {
+  createInitialLoadObservation,
+  snapshotInitialRequests,
+} from './initial-load-observation.js'
+import {
   configurations,
   expectMaterializedIndexes,
   expectMaterializedWindow,
@@ -87,6 +91,7 @@ function makeSource(
   mode: `eager` | `on-demand`,
   path: `scan` | `reverse manual index`,
   onLoadSubset?: (options: LoadSubsetOptions) => void,
+  resultObservation?: ReturnType<typeof createInitialLoadObservation>,
 ) {
   const id = `custom-index-order-selection-${mode}-${path}`
   if (mode === `eager`) {
@@ -109,11 +114,13 @@ function makeSource(
       sync: ({ begin, write, commit, markReady }) => {
         begin()
         for (const row of rows) write({ type: `insert`, value: row })
-        commit()
+        const receipt = commit()
+        resultObservation?.result(`receipt`, receipt)
         markReady()
         return {
           loadSubset: (options) => {
             onLoadSubset?.(options)
+            resultObservation?.result(`adapter`, true)
             return true
           },
           unloadSubset: () => {},
@@ -168,15 +175,23 @@ async function runRankWindowCell({
 }
 
 // A named history: an unusable matching index registered before a usable one.
-async function runLaterEligibleIndexHistory(): Promise<void> {
+async function runLaterEligibleIndexHistory(
+  record?: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
   const requests: Array<LoadSubsetOptions> = []
-  const source = makeSource(`on-demand`, `scan`, (request) =>
-    requests.push(request),
+  const resultObservation = createInitialLoadObservation()
+  const source = makeSource(
+    `on-demand`,
+    `scan`,
+    (request) => requests.push(request),
+    resultObservation,
   )
   let live: ReturnType<typeof createLiveQueryCollection> | undefined
   let unusableRead: { mockRestore: () => void } | undefined
   let usableRead: { mockRestore: () => void } | undefined
   await withOracleCleanup(async () => {
+    // The source handle has returned; startup observer faults now get cleanup.
+    resultObservation.rethrowFailure()
     const unusable = source.createIndex((row) => row.rank, {
       indexType: BTreeIndex,
       options: { compareFn: (a: number, b: number) => b - a },
@@ -211,20 +226,52 @@ async function runLaterEligibleIndexHistory(): Promise<void> {
         .orderBy(({ row }) => row.rank)
         .limit(2),
     )
-    await live.preload()
-
-    expectRankWindow([...live.values()].map((row) => row.id))
+    resultObservation.rethrowFailure()
+    const preload = live.preload()
+    resultObservation.rethrowFailure()
+    const immediate = {
+      rows: [...live.values()].map((row) => row.id),
+      status: live.status,
+    }
+    resultObservation.result(`preload`, preload)
+    resultObservation.rethrowFailure()
+    // This sync run may already have started before preload. Record its call
+    // cut without introducing a new synchronous-readiness requirement.
+    record?.(`later eligible index: at preload call`, {
+      immediate,
+      requests: snapshotInitialRequests(requests),
+      results: resultObservation.snapshot(),
+    })
+    await preload
+    resultObservation.rethrowFailure()
+    const settled = {
+      rows: [...live.values()].map((row) => row.id),
+      status: live.status,
+    }
+    record?.(`later eligible index: preload fulfilled`, {
+      settled,
+      requests: snapshotInitialRequests(requests),
+      results: resultObservation.snapshot(),
+    })
+    expectRankWindow(settled.rows)
+    // This healthy, expressible numeric root window has bounded acquisition
+    // (ARCHITECTURE.md, Ordered requests: provider transfer stays bounded by
+    // orderBy and limit). This Work check is separate from public rows above.
+    oracleAssertion(
+      `later eligible index: no unnecessary full-source acquisition`,
+      () =>
+        expect(
+          requests.some(
+            (request) =>
+              request.where === undefined &&
+              request.orderBy === undefined &&
+              request.limit === undefined,
+          ),
+        ).toBe(false),
+    )
     expect(
       requests.some((request) => request.orderBy && request.limit === 2),
     ).toBe(true)
-    expect(
-      requests.some(
-        (request) =>
-          request.where === undefined &&
-          request.orderBy === undefined &&
-          request.limit === undefined,
-      ),
-    ).toBe(false)
     expect(usableRead).toHaveBeenCalled()
     expect(unusableRead).not.toHaveBeenCalled()
   }, [
@@ -330,7 +377,7 @@ oracleProperty({
   model: recordedAssertionJudgment,
   driver: (plan, observe) =>
     recordAssertionJudgment(`custom index order selection`, plan, observe, () =>
-      runLaterEligibleIndexHistory(),
+      runLaterEligibleIndexHistory(observe),
     ),
   check: forwardAssertionJudgment,
 })

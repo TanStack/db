@@ -8,6 +8,8 @@ import type { LoadSubsetOptions } from '../../src/types.js'
 export type Row = {
   id: number
   rank: number
+  // Test-only receiving representation; the independent row model keeps rank.
+  dateOrder?: { readonly rank: Date | null | undefined }
   eligible: boolean
   label: string
   // The marker key a joined plan matches; the row's id unless eligibility is

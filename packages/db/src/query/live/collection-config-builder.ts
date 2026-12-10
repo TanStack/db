@@ -7,7 +7,11 @@ import {
   SetWindowReentrancyError,
   SetWindowRequiresOrderByError,
 } from '../../errors.js'
-import { withPublicationContext } from '../../scheduler.js'
+import {
+  getActivePublicationContext,
+  withPublicationContext,
+} from '../../scheduler.js'
+import { getActiveTransaction } from '../../transactions.js'
 import { createDeferred } from '../../deferred.js'
 import { deepEquals } from '../../utils.js'
 import { runAllCallbacks } from '../../utils/callbacks.js'
@@ -244,7 +248,7 @@ export class CollectionConfigBuilder<
   private currentWindow: { offset: number; limit: number | null } | undefined
   private settledWindow: { offset: number; limit: number | null } | undefined
   private activeWindowOperation:
-    { generation: number; failed: boolean; error?: unknown } | undefined
+    { generation: number; error?: Error } | undefined
 
   private maybeRunGraphFn: (() => void) | undefined
   private loadMoreFn: (() => void) | undefined
@@ -450,67 +454,76 @@ export class CollectionConfigBuilder<
       offset: normalizeWindowCount(offset) ?? 0,
       limit: normalizeWindowCount(limit) ?? null,
     }
-    const sourceRecovery = this.pendingSourceRecovery()
-    // Refusal cannot supersede a deferred request that still owns clearing
-    // its abandoned requested bounds.
-    if (!sourceRecovery && this.hasFailedSourceRecovery()) {
-      return (this.latestWindowRequest = Promise.reject(
-        this.lastSubsetError ??
-          new Error(
-            devBuild() && process.env.NODE_ENV !== `production`
-              ? `Source recovery failed`
-              : codedMessage(147),
-          ),
-      ))
-    }
     const request = ++this.windowRequestGeneration
-    if (sourceRecovery) {
-      // Deferred moves still become the newest requested window. Later partial
-      // moves inherit it while publication remains on the settled window.
-      this.currentWindow = requestedWindow
+    const sourceRecovery = this.pendingSourceRecovery()
+    if (
+      sourceRecovery ||
+      (this.currentSyncState &&
+        (getActivePublicationContext() !== undefined ||
+          getActiveTransaction() !== undefined))
+    ) {
+      const syncRunGeneration = this.syncRunGeneration
       const syncRuns = this.syncRuns()
+      // Retain accepted bounds so another partial call inherits this request.
+      // getWindow still reports the last settled window.
+      this.currentWindow = requestedWindow
       const resume = async (): Promise<void> => {
-        // Wait for every replay that holds publication, including one a
-        // newer truncate starts meanwhile. A replay that a newer truncate or
-        // a retired demand discards rejects its completion with an
-        // AbortError, but it did not fail. Cleanup and a reload end the sync
-        // run the move waits in, and the move rejects with that error.
-        for (
-          let recovery: Promise<void> | undefined = sourceRecovery;
-          recovery;
-          recovery = this.pendingSourceRecovery()
-        ) {
-          try {
-            await recovery
-          } catch (error) {
-            if (
-              !(error instanceof LoadSubsetOperationAbortedError) ||
-              syncRuns !== this.syncRuns()
-            )
-              throw error
+        try {
+          // Awaiting an absent replay lets the enclosing synchronous publication
+          // or transaction drain before the operation tracks its graph work.
+          let recovery = sourceRecovery
+          do {
+            try {
+              await recovery
+            } catch (error) {
+              // A discarded replay did not fail. Keep the original source-run
+              // identity across replacement replays when judging its AbortError.
+              if (
+                !(error instanceof LoadSubsetOperationAbortedError) ||
+                syncRuns !== this.syncRuns()
+              )
+                throw error
+            }
+            if (syncRunGeneration !== this.syncRunGeneration)
+              throw new LoadSubsetOperationAbortedError()
+            recovery = this.pendingSourceRecovery()
+          } while (recovery)
+          // A newer call wins, even if this deferred one resumes after it.
+          if (request !== this.windowRequestGeneration) {
+            await this.latestWindowRequest
+            return
           }
+          const settlement = this.setWindow(requestedWindow)
+          // Older operations follow this entire deferred request, including
+          // the ordinary operation that now applies it.
+          this.latestWindowRequest = deferred
+          await settlement
+        } catch (error) {
+          if (
+            syncRunGeneration === this.syncRunGeneration &&
+            request === this.windowRequestGeneration
+          )
+            this.currentWindow = this.settledWindow
+          throw error
         }
-        // A newer call wins, even if this deferred one resumes after it.
-        if (request !== this.windowRequestGeneration) {
-          await this.latestWindowRequest
-          return
-        }
-        // A failed replay rejects the call. Otherwise it applies the window.
-        const settlement = this.setWindow(requestedWindow)
-        // The resumed call settles on behalf of this one.
-        this.latestWindowRequest = deferred
-        if (settlement !== true) await settlement
       }
-      const deferred = resume().catch((error) => {
-        if (request === this.windowRequestGeneration)
-          this.currentWindow = this.settledWindow
-        throw error
-      })
+      const deferred = resume()
       return (this.latestWindowRequest = deferred)
+    }
+    if (this.hasFailedSourceRecovery()) {
+      this.currentWindow = this.settledWindow
+      // A failed replacement reaches the builder only through
+      // recordSubsetError, which lastSubsetError keeps for this sync run. A
+      // sync restart discards its subscriptions and clears that error.
+      return (this.latestWindowRequest = Promise.reject(this.lastSubsetError!))
     }
     const windowOperationGeneration = ++this.windowOperationGeneration
     const loadOperation =
       this.liveQueryCollection?._sync.beginLoadSubsetOperation()
+    // Earlier ordered work can still withhold this window's publication.
+    for (const pending of this.pendingOrderedLoads) {
+      this.trackSubsetLoadOperationPromise(pending)
+    }
     for (const info of Object.values(this.optimizableOrderByCollections)) {
       for (const sourceId of info.joinedFilterSourceIds ?? []) {
         for (const plan of this.lazySourcesCallbacks[sourceId]?.plans ?? []) {
@@ -523,12 +536,11 @@ export class CollectionConfigBuilder<
     }
     const operation: {
       generation: number
-      failed: boolean
-      error?: unknown
-    } = { generation: windowOperationGeneration, failed: false }
+      error?: Error
+    } = { generation: windowOperationGeneration }
     this.activeWindowOperation = operation
     this.windowFailed = false
-    if (this.pendingOrderedLoads.size === 0) this.orderedLoadFailed = false
+    this.orderedLoadFailed = false
     try {
       // The window and all source work it causes form one synchronous
       // publication. This makes operation tracking see requests scheduled by
@@ -538,13 +550,16 @@ export class CollectionConfigBuilder<
         windowFn(requestedWindow)
         this.maybeRunGraphFn?.()
       })
-      if (operation.failed) throw operation.error
+      if (operation.error) throw operation.error
     } catch (error) {
       if (windowOperationGeneration === this.windowOperationGeneration) {
         this.windowFailed = true
         this.currentWindow = this.settledWindow
+        // Older windows follow this verdict even though this call throws.
+        this.latestWindowRequest = Promise.reject(error)
+        void this.latestWindowRequest.catch(() => undefined)
       }
-      loadOperation?.cancel()
+      loadOperation!.cancel()
       throw error
     } finally {
       this.activeWindowOperation = undefined
@@ -568,7 +583,8 @@ export class CollectionConfigBuilder<
       (error) => {
         if (windowOperationGeneration === this.windowOperationGeneration) {
           this.windowFailed = true
-          this.currentWindow = this.settledWindow
+          if (request === this.windowRequestGeneration)
+            this.currentWindow = this.settledWindow
         }
         throw error
       },
@@ -578,7 +594,9 @@ export class CollectionConfigBuilder<
   getWindow(): { offset: number; limit: number } | undefined {
     // A windowed query or an ordered findOne returns its window. An unordered
     // findOne returns its fixed result: offset 0 and its compiled limit.
-    const window = this.settledWindow ?? this.initialWindow
+    // The compiler registers a top-K window exactly when the query has a
+    // settled window: an order or a findOne. An unbounded limit is Infinity.
+    const window = this.settledWindow
     return window && { ...window, limit: window.limit ?? Infinity }
   }
 
@@ -679,7 +697,6 @@ export class CollectionConfigBuilder<
     const normalized = normalizeError(error)
     this.lastSubsetError = normalized
     if (this.activeWindowOperation) {
-      this.activeWindowOperation.failed = true
       this.activeWindowOperation.error = normalized
       // A synchronous adapter failure can arrive before it returns a promise
       // for the ordered-load tracker. Keep any private graph changes hidden.

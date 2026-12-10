@@ -10,7 +10,7 @@ import { createCollection } from '../../src/collection/index.js'
 import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
 import type { createDeferred } from '../../src/deferred.js'
 import type { PageRow } from './pagination-support.js'
-import type { LoadSubsetOptions } from '../../src/types.js'
+import type { LoadSubsetOptions, SyncAppliedReceipt } from '../../src/types.js'
 
 export type PublicPageRow = Pick<PageRow, `id` | `rank`>
 
@@ -66,12 +66,28 @@ export function rowsForLoadSubset<TRow extends { id: number }>(
   return [...requested.values()]
 }
 
+/** Optional receiving instrumentation; existing providers keep their selection. */
+export type ConformingOrderedSourceBehavior<TRow extends { id: number }> = {
+  selectRows?: (
+    rows: ReadonlyArray<TRow>,
+    request: LoadSubsetOptions,
+  ) => Array<TRow>
+  observeResponse?: (
+    request: LoadSubsetOptions,
+    selected: ReadonlyArray<TRow>,
+    receipt: SyncAppliedReceipt,
+    result: Promise<void>,
+  ) => void
+}
+
 export function createConformingOrderedSource<TRow extends { id: number }>(
   id: string,
   rows: ReadonlyArray<TRow>,
   autoIndex: `eager` | `off` = `eager`,
+  behavior?: ConformingOrderedSourceBehavior<TRow>,
 ) {
   const requests: Array<LoadSubsetOptions> = []
+  const responseRows: Array<number> = []
   const delivered = new Set<number>()
   const source = createCollection<TRow>({
     id,
@@ -86,7 +102,10 @@ export function createConformingOrderedSource<TRow extends { id: number }>(
         return {
           loadSubset: (options: LoadSubsetOptions) => {
             requests.push(options)
-            const requested = rowsForLoadSubset(rows, options)
+            const requested = behavior?.selectRows
+              ? behavior.selectRows(rows, options)
+              : rowsForLoadSubset(rows, options)
+            responseRows.push(requested.length)
             begin()
             for (const row of requested) {
               if (delivered.has(row.id)) continue
@@ -94,14 +113,16 @@ export function createConformingOrderedSource<TRow extends { id: number }>(
               write({ type: `insert`, value: row })
             }
             const receipt = commit(options.signal)
-            return receipt === true ? Promise.resolve() : receipt
+            const result = receipt === true ? Promise.resolve() : receipt
+            behavior?.observeResponse?.(options, requested, receipt, result)
+            return result
           },
         }
       },
     },
   })
 
-  return { requests, source }
+  return { requests, source, responseRows }
 }
 
 export type CustomCollationRow = {

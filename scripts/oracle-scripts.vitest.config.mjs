@@ -7,7 +7,11 @@ import { defineConfig } from 'vitest/config'
 export default defineConfig({
   test: {
     root: dirname(fileURLToPath(import.meta.url)),
-    include: [`*.property.test.js`, `release-judgment.test.js`],
+    include: [
+      `*.property.test.js`,
+      `release-judgment.test.js`,
+      `test-module-imports.test.js`,
+    ],
     server: { deps: { inline: [`@tanstack/oracles`] } },
     environment: `node`,
     coverage: { enabled: false },

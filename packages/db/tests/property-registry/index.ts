@@ -1,7 +1,7 @@
 // The property ids and replay owners of the oracles that moved every test
 // registration into oracleProperty (the declareOracle removal, 2026-11-11),
 // by area. oracle-config.ts registers the ids; oracle-replay-manifest.ts maps
-// each to its replay owner. Each is an enumerated source.
+// each to its replay owner. Each source declares its campaign kind explicitly.
 import * as adapters from './adapters.js'
 import * as dbCollection from './db-collection.js'
 import * as dbCollectionE2e from './db-collection-e2e.js'
@@ -26,8 +26,16 @@ const groups = [
   sqlite,
 ]
 
-export const convertedProperties: ReadonlyArray<string> = groups.flatMap(
-  (group) => group.properties,
+export const convertedEnumeratedProperties: ReadonlySet<string> = new Set(
+  groups.flatMap((group) => group.enumeratedProperties),
 )
+// Only the ordered query area registers generated campaigns.
+export const convertedGeneratedProperties: ReadonlySet<string> = new Set(
+  dbQueryOrdered.generatedProperties,
+)
+export const convertedProperties: ReadonlyArray<string> = [
+  ...convertedEnumeratedProperties,
+  ...convertedGeneratedProperties,
+]
 export const convertedOwners: ReadonlyArray<ConvertedOwnerGroup> =
   groups.flatMap((group) => group.owners)

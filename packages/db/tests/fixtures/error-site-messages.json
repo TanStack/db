@@ -388,11 +388,6 @@
     "template": "Bucket facade row has no public key",
     "literals": ["Bucket facade row has no public key"]
   },
-  "147": {
-    "file": "query/live/collection-config-builder.ts",
-    "template": "Source recovery failed",
-    "literals": ["Source recovery failed"]
-  },
   "148": {
     "file": "query/live/collection-config-builder.ts",
     "template": "maybeRunGraph called without active sync run. This should not happen.",

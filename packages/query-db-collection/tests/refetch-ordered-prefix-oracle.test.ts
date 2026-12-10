@@ -9,13 +9,56 @@ import {
   observeComparison,
   recordedComparison,
 } from '../../db/tests/query/ordered-comparison-oracle.js'
+import {
+  registerMixedLeadingHistories,
+  registerRejectedLeadingTieHistories,
+} from '../../db/tests/query/pagination-mixed-leading-oracle.js'
+import { registerImplicitKeyHistories } from '../../db/tests/query/pagination-implicit-key-oracle.js'
+import { registerSecondaryMutationHistories } from '../../db/tests/query/pagination-secondary-mutation-oracle.js'
+import { registerNullishStartupHistories } from '../../db/tests/query/ordered-nullish-startup-oracle.js'
+import {
+  registerFullSourceServingBaselines,
+  registerHeldFullBindingBaselines,
+  registerRetainedCacheBaselines,
+} from './refetch-cache-baseline-histories-oracle'
+import { createImplicitKeyQuerySource } from './pagination-implicit-key-receiving'
+import { createMixedLeadingQuerySource } from './pagination-mixed-leading-receiving'
+import { createSecondaryMutationNativeSource } from './pagination-secondary-mutation-receiving'
 import { settle } from './refetch-ordered-prefix-support'
 import {
+  createPrefixCompletion,
+  recordPrefixFacts,
+} from './refetch-prefix-completion'
+import { registerRefetchSelectPermutationOracle } from './refetch-select-permutation-oracle'
+import { registerRetainedPrefixHistories } from './refetch-retained-prefix-oracle'
+import { registerRefetchReadScopeOracle } from './refetch-read-scope-oracle'
+import { registerRetiredSyncHistories } from './refetch-retired-sync-oracle'
+import { registerRefetchEndpointDomainOracle } from './refetch-endpoint-domain-oracle'
+import { registerRefetchImplicitEndpointOracle } from './refetch-implicit-endpoint-oracle'
+import { registerReportBoundaryHistories } from './refetch-report-boundaries-oracle'
+import { registerPrefixRetirementHistories } from './refetch-prefix-retirement-oracle'
+import { registerSharedEagerProjectionHistories } from './refetch-shared-eager-projection-oracle'
+import { registerNativeDateAccessorHistories } from './ordered-date-accessor-receiving-oracle.js'
+import { registerNativeDateReportHistories } from './ordered-date-report-receiving-oracle.js'
+import { registerNativeDateMoveHistories } from './ordered-date-move-receiving-oracle.js'
+import { receiveNativeNullishStartup } from './nullish-startup-query-receiving'
+import {
+  boundaryHistory,
+  boundaryHistoryFor,
+  emptyPageReceivingRoutes,
+  emptyPageRouteState,
+  markerRouteState,
   pageEndStructuralHistories,
   pageEndStructuralStates,
+  refetchPremiseHistory,
+  resolveBoundaryHistory,
+  resolveRefetchPremise,
+  resolveSharedQueryHistory,
+  sharedQueryHistory,
 } from './refetch-ordered-prefix-grammar-oracle'
 import {
   checkCase,
+  checkWindow,
   expectedWindow,
   startRun,
   withDeadline,
@@ -24,8 +67,18 @@ import type {
   Case,
   Command,
   Observation,
+  Run,
   Scenario,
 } from './refetch-ordered-prefix-driver-oracle'
+import type {
+  BoundaryHistory,
+  RefetchPremiseHistory,
+  SharedQueryHistory,
+} from './refetch-ordered-prefix-grammar-oracle'
+import type {
+  Observation as OracleObservation,
+  Verdict,
+} from '../../db/tests/oracle-config.js'
 
 /**
  * # Does an on-demand refetch leave a gap between served ordered pages?
@@ -35,26 +88,45 @@ import type {
  * The ordered loader pages a window through `loadSubset`: a first page
  * (`orderBy`, `limit`), tie requests (`where` equal to a boundary value), and
  * continuation pages that carry both a `cursor` and an `offset`. A provider may
- * honor either encoding (`LoadSubsetOptions`). After a page's request settles,
- * the loader's boundary is the leading order value of the page's last row
+ * honor either encoding (`LoadSubsetOptions`). A finite page fulfills its
+ * exact requested order and limit; it does not alone certify the graph's
+ * stable-key prefix inside a leading tie. The loader acquires the complete
+ * supported leading-value tie before strict continuation. The graph applies
+ * later order terms and stable key ordering to those acquired rows
  * (ARCHITECTURE.md, "Ordered requests, continuation, and recovery"). The
- * loader then treats every row through that boundary as loaded.
+ * continuation offset counts every source row through that settled leading
+ * boundary, including ties beyond the visible window width.
  *
  * If a sync adapter refetches each page alone, a row that now sorts between
  * two served pages is in neither result, and the loader sees no change that
  * would start another load (issue #2136). The LoadSubset contract therefore
  * requires a sync adapter that refetches loaded subsets on its own either to
- * keep each served prefix whole, or to call `invalidateLoadedSubsets()` once
- * the refetched rows apply. Query DB does the second; each ordered loader
+ * keep each served prefix whole, or to call `invalidateLoadedSubsets()` after
+ * the refetched writes are accepted. Application may remain held by an
+ * optimistic transaction. The report supplies no visible rows and settles no
+ * subset load. Query DB reports; each ordered loader
  * then re-establishes its window with a bounded repair from the start.
  *
  * Law: after preload, and after a refetch settles and the loader reaches its
  * fixed point, the public window equals the window over the current backend
  * rows. A refetch is either `utils.refetch()` or a Query refetch of the
  * collection's pages, such as `invalidateQueries`. Between those checkpoints
- * the provider may lag the backend, so no window is owed. While an
+ * the provider may lag the backend, so no backend-current window is owed. While an
  * optimistic transaction persists, core holds accepted sync rows back, so
  * the checkpoint for a refetch during it moves to the transaction's release.
+ *
+ * Ordinary marker changes may reacquire a fully released exact Query from
+ * its retained Infinity cache (Query Collection guide1219–1224). The baseline
+ * companion independently interprets authored backend snapshots for those exact
+ * demands, checks every owed source value and excludes unowned source rows.
+ * It retains full-backend window/prefix checks at every settled refresh cut;
+ * individually current pages cannot waive a fresh inter-page gap. Its cached
+ * extent argument is bounded to this fixture's complete cursor+offset key
+ * identity, including offset transport. Valid custom keys that omit unused
+ * cursor hints remain outside that argument and retain their documented cache
+ * behavior. Static applied full Queries may serve narrower demand; existing
+ * pins survive later held revalidation, while new demand may use its own exact
+ * baseline or wait for full application. Refetch:true remains exact.
  *
  * Coverage law, at the same checkpoints: every backend row from the start of
  * the order through the window's last row is in the source Collection with
@@ -90,9 +162,10 @@ import type {
  *   Query an invalidation marked stale; the call settles on the cached rows,
  *   and Query then refetches the page on its own, which is a refetch the
  *   loader must hear about.
- * - A step reports at most once, including any report its repair could
- *   cause. A report says only that pages may have shifted, so a second one
- *   in the same step would repeat the repair for nothing.
+ * - Qualifying replies received while one notification is queued coalesce
+ *   into one report. A later reply after delivery may report again in the
+ *   same public action. A report without a new qualifying reply repeats work
+ *   and violates this cap. See ordered-pagination-contract-2026-11-30.
  * - A refetch or invalidation of an unchanged backend never reports.
  * - A page whose key membership and leading-order end stay unchanged never
  *   reports for unrelated payload edits. A full page that only loses rows
@@ -110,22 +183,16 @@ import type {
  *   optimistic transaction holds the refetched rows back, it repairs.
  * Each request also carries a Query key that matches its own request data,
  * so a `queryFn` may read either one.
+ * A successful external `fetchQuery` of that same document may omit adapter
+ * metadata. It still applies its complete exact-demand result without
+ * introducing a source or window health problem (Query Collection guide,
+ * shared Query documents and Using Query Key Builders; ARCHITECTURE law 16).
  *
  * Limits:
- * - The generated campaigns use a provider that honors `cursor`. A provider
- *   that honors only `offset` already gets a wrong window at preload under a
- *   joined filter: the loader repeats a continuation offset capped at the
- *   window size. That loader defect is separate from #2136 and is recorded as
- *   open in the coverage map. The named fixed histories still run both encodings.
- * - It does not check the window after a marker flip, even when the provider
- *   is current. The loader used to stop refilling after a joined-side
- *   removal; a named fixed history now checks that trace, but the campaigns do not
- *   check after flips.
- * - The generated campaigns use an uncapped provider. With a provider that
- *   caps pages, a row whose order changes can drop out of the window after a
- *   refetch even on main, through the loader's own repair. That defect is
- *   separate from #2136 and has an `it.fails` witness. The named fixed histories run
- *   the issue trace with a page cap.
+ * - Generated histories include offset-only transport and physical provider
+ *   page caps, and compare current-provider windows after marker flips. The
+ *   controlled query function drains physical pages before fulfilling demand;
+ *   incomplete logical answers are outside the supported adapter contract.
  * - The report laws bound when Query DB reports, not exactly when it must.
  *   Whether a missing report leaves a gap is judged through the window law.
  *   A page whose end moves earlier reports even when every window is inside
@@ -152,10 +219,103 @@ import type {
  * - It checks refetch cost only as relations between reads of the same state.
  *   The cursor-pagination integration oracle owns the zero-call law for a
  *   fresh `createCursorPager` cache.
- * - The provider is controlled: it evaluates each request exactly. It may
- *   return fewer rows than a request's `limit`, as page-capped APIs do; a short
- *   reply does not prove source exhaustion (glossary).
+ * - The provider is controlled: it evaluates each request exactly. Per
+ *   docs/collections/query-collection.md, "Server pagination with live queries,"
+ *   and the maintainer decision of 2026-11-24, the query function drains capped
+ *   endpoint pages until it fulfills the requested limit or source exhaustion.
+ *   An unlimited request drains to exhaustion. Physical page boundaries never
+ *   settle a still-incomplete logical subset load.
  */
+
+registerRetainedCacheBaselines()
+registerFullSourceServingBaselines()
+registerHeldFullBindingBaselines()
+registerRefetchSelectPermutationOracle()
+registerRetainedPrefixHistories()
+registerRefetchReadScopeOracle()
+registerRetiredSyncHistories()
+registerRefetchEndpointDomainOracle()
+registerRefetchImplicitEndpointOracle()
+registerReportBoundaryHistories()
+registerPrefixRetirementHistories()
+registerSharedEagerProjectionHistories()
+registerNativeDateAccessorHistories({
+  owns: ['src/query.ts', 'src/query-extensions.ts'],
+})
+registerNativeDateReportHistories({
+  owns: ['src/query.ts', 'src/query-extensions.ts'],
+})
+registerNativeDateMoveHistories({
+  owns: ['src/query.ts', 'src/query-extensions.ts'],
+})
+registerNullishStartupHistories({
+  id: `query-db.nullish-startup-window.static`,
+  replyForms: [`literal`],
+  receivingLimits: `Real native QueryClient and static Query keys, an exact genuinely fetched/applied limited warm demand retained by a direct subscription, actual literal main acquisition, synchronous eager-sibling public writeInsert, numeric/nullish source, both authored sort-term forms and one completed widening move. No injected cache truth, full-source warm owner, cold Promise receiving, count/Work quota, Date, framework or remote-network claim.`,
+  owns: [
+    `src/query.ts`,
+    `src/query-sync.ts`,
+    `src/query-extensions.ts`,
+    `src/manual-sync.ts`,
+  ],
+  run: (plan, observe, judge) =>
+    receiveNativeNullishStartup(`static`, plan, observe, judge),
+})
+
+registerNullishStartupHistories({
+  id: `query-db.nullish-startup-window.function`,
+  replyForms: [`literal`],
+  receivingLimits: `Real native QueryClient and function Query keys, an exact genuinely fetched/applied limited warm demand retained by a direct subscription, actual literal main acquisition, synchronous eager-sibling public writeInsert, numeric/nullish source, both authored sort-term forms and one completed widening move. No injected cache truth, full-source warm owner, cold Promise receiving, count/Work quota, Date, framework or remote-network claim.`,
+  owns: [
+    `src/query.ts`,
+    `src/query-sync.ts`,
+    `src/query-extensions.ts`,
+    `src/manual-sync.ts`,
+  ],
+  run: (plan, observe, judge) =>
+    receiveNativeNullishStartup(`function`, plan, observe, judge),
+})
+
+registerImplicitKeyHistories({
+  id: `query-db.pagination-implicit-key-ties`,
+  receiver: `query`,
+  factory: createImplicitKeyQuerySource,
+  owns: [
+    `src/query.ts#queryCollectionOptions`,
+    `src/query-sync.ts`,
+    `src/query-extensions.ts`,
+  ],
+})
+registerSecondaryMutationHistories({
+  id: `query-db.pagination-secondary-mutation-publication`,
+  receivers: [`native-core`, `native-query-static`, `native-query-function`],
+  factory: createSecondaryMutationNativeSource,
+  owns: [
+    `src/query.ts#queryCollectionOptions`,
+    `src/query-sync.ts`,
+    `src/query-extensions.ts`,
+  ],
+})
+registerMixedLeadingHistories({
+  id: `query-db.pagination-mixed-leading`,
+  receiver: `query`,
+  factory: createMixedLeadingQuerySource,
+  owns: [
+    `src/query.ts#queryCollectionOptions`,
+    `src/query-sync.ts`,
+    `src/query-extensions.ts`,
+  ],
+})
+registerRejectedLeadingTieHistories({
+  id: `query-db.pagination-rejected-leading-tie`,
+  receiver: `query`,
+  factory: createMixedLeadingQuerySource,
+  owns: [
+    `src/query.ts#queryCollectionOptions`,
+    `src/query-sync.ts`,
+    `src/query-extensions.ts`,
+  ],
+})
 
 // ## History grammar
 //
@@ -199,6 +359,7 @@ const flip: fc.Arbitrary<Command> = fc.record({
   type: fc.constant(`flip` as const),
   id: ids,
 })
+
 const flipOrObserve: fc.Arbitrary<Command> = fc.oneof(
   { weight: 3, arbitrary: flip },
   {
@@ -223,12 +384,11 @@ const backendChange: fc.Arbitrary<Command> = fc.oneof(
 
 const caseArbitrary: fc.Arbitrary<Case> = fc.record({
   scenario: fc.record({
-    encoding: fc.constant(`cursor` as const),
+    encoding: fc.constantFrom(`cursor` as const, `offset` as const),
     functionKey: fc.boolean(),
     terms: fc.constantFrom(1 as const, 2 as const),
     orderKey: fc.constantFrom(`rank` as const, `label` as const),
-    // Page caps run in named fixed histories only; see the limits above.
-    pageCap: fc.constant(undefined),
+    pageCap: fc.option(fc.integer({ min: 1, max: 3 }), { nil: undefined }),
     limit: fc.integer({ min: 1, max: 3 }),
     offset: fc.integer({ min: 0, max: 1 }),
   }),
@@ -274,6 +434,41 @@ const caseArbitrary: fc.Arbitrary<Case> = fc.record({
       ]),
     ),
 })
+
+// Retain the complete command grammar and add a primitive recipe branch for
+// the three original reach premises. Three fresh constructions enforce the
+// original minimum of three histories for every premise, even if widening
+// the provider dimensions makes incidental random reach less frequent.
+const generalStates = [
+  `reachedLaggingRefetchAfterContinuation`,
+  `reachedLaggingRefetchDuringHold`,
+  `reachedReportOverFullWindow`,
+] as const
+const generalRequirements = new WeakMap<Case, ReadonlyArray<string>>()
+const generalHistory = fc.oneof(
+  { withCrossShrink: false },
+  { weight: 9, arbitrary: caseArbitrary },
+  { weight: 1, arbitrary: refetchPremiseHistory },
+)
+type GeneralHistory = Case | RefetchPremiseHistory
+function resolveGeneralHistory(history: GeneralHistory): Case {
+  if (!(`kind` in history)) return history
+  const plan = resolveRefetchPremise(history)
+  generalRequirements.set(plan, generalStates)
+  return plan
+}
+const generalConstructions = Array.from({ length: 3 }, (_, index) => ({
+  name: `lagging continuation and held full-window report ${index + 1}`,
+  enters: generalStates,
+  build: (history: GeneralHistory): RefetchPremiseHistory => ({
+    kind: `refetch-premise`,
+    firstId: (`kind` in history ? history.firstId : history.initial[0]!.id) % 6,
+    firstRank:
+      (`kind` in history ? history.firstRank : history.initial[0]!.rank) % 2,
+    functionKey:
+      `kind` in history ? history.functionKey : history.scenario.functionKey,
+  }),
+}))
 
 // A premise-directed grammar for the first-page skip under a hold. The skip
 // reads the local rows past the window's first page, and only another live
@@ -442,10 +637,10 @@ const sameKeyEndCaseArbitrary = sameKeyEndInputArbitrary.map((input) =>
 //
 // Each history below is a regression or a contract example. It runs through
 // the generated campaigns' driver and comparison (`checkCase`), and the model
-// computes every expected window and source prefix. The generated grammar
-// cannot produce these histories: its ids stay below 8, it caps no pages,
-// it uses only the cursor encoding, and it composes rounds through a map that
-// fast-check cannot invert. A history may also name a premise that it must
+// computes every expected window and source prefix. The round grammar does
+// not produce every history here: its ids stay below 8, it fixes action order
+// within each round, and its flattened map has no inverse. A history may also
+// name a premise that it must
 // reach (`laggingRefetchAfterContinuation`), or the report count that its
 // contract comment fixes (`reports`).
 type FixedHistory = {
@@ -514,10 +709,10 @@ const fixedHistories: Array<FixedHistory> = [
     laggingRefetchAfterContinuation: true,
   })),
 
-  // The issue's trace with a provider that returns one row per request. A
-  // short reply does not end the order, so the repair must keep reading.
+  // The issue's action trace over a one-row physical endpoint page. The query
+  // function drains enough endpoint pages before each logical reply settles.
   ...encodings.map((encoding): FixedHistory => ({
-    name: `shows a moved row after a refetch when the provider caps pages (${encoding} encoding)`,
+    name: `shows a moved row after refetch drains capped provider pages (${encoding} encoding)`,
     testCase: {
       scenario: {
         encoding,
@@ -984,8 +1179,43 @@ const fixedHistories: Array<FixedHistory> = [
 
 // Each fixed history runs the shared driver and comparison. A premise or
 // report count that the history names is checked after the comparison.
-async function runFixedHistory(history: FixedHistory): Promise<void> {
-  const observation = await checkCase(history.testCase)
+async function runFixedHistory(
+  history: FixedHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  let observation: Observation
+  // Only these two existing no-hold cursor histories use factual completion.
+  // W3 additionally observes the actual adapter-held roster; neither history's
+  // input, model or original comparison changes. Held histories keep their path.
+  const w3Roster =
+    history.name ===
+    `shows a row that ties at a page's new, earlier end (cursor encoding)`
+  if (
+    history.name ===
+      `loads a row that moved between two served pages before it joins the window (cursor encoding)` ||
+    w3Roster
+  ) {
+    const completion = createPrefixCompletion(observe)
+    try {
+      observation = await checkCase(
+        history.testCase,
+        (run, checkpoint, command) => {
+          recordPrefixFacts(run, checkpoint, command, completion, observe)
+          if (w3Roster) {
+            run.recordOrderedRoster(checkpoint)
+            observe(`diagnostic ordered health ${checkpoint}`, run.health())
+          }
+        },
+        undefined,
+        completion,
+        w3Roster ? observe : undefined,
+      )
+    } finally {
+      completion.restoreClock()
+    }
+  } else {
+    observation = await checkCase(history.testCase)
+  }
   if (history.laggingRefetchAfterContinuation)
     expect(observation.reachedLaggingRefetchAfterContinuation).toBe(true)
   if (history.reports !== undefined)
@@ -1202,7 +1432,15 @@ async function runProviderIgnoringBothEncodings(): Promise<void> {
     history: [],
   })
   try {
-    expect(run.requests.some((options) => options.cursor)).toBe(true)
+    // Both encodings continue a finite ordered request. The driver records the
+    // actual provider encoding and retains the raw cursor independently.
+    expect(
+      run.providerAnswers.some(
+        ({ options, actualEncoding }) =>
+          (actualEncoding === `cursor` && options.cursor !== undefined) ||
+          (actualEncoding === `offset` && (options.offset ?? 0) > 0),
+      ),
+    ).toBe(true)
     run.setEncoding(`ignore`)
     await run.apply({ type: `upsert`, id: 4, rank: 0 })
     await withDeadline(run.apply({ type: `refetch` }))
@@ -1356,12 +1594,18 @@ describe(`query-db on-demand refetch keeps served ordered prefixes whole`, () =>
       authority: `LoadSubset contract and query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery.`,
       limits: `Named regressions that the generated command grammar cannot produce; each is replayed through the same driver and comparison.`,
     },
-    owns: [`src/query.ts#queryCollectionOptions`],
+    owns: [
+      `src/query.ts#queryCollectionOptions`,
+      `src/query-sync.ts`,
+      `src/query-extensions.ts`,
+    ],
     histories: fixedHistories,
     label: ({ name }) => name,
     model: (history, observations) => recordedComparison(history, observations),
     driver: async (history, observe) =>
-      observeComparison(history, observe, () => runFixedHistory(history)),
+      observeComparison(history, observe, () =>
+        runFixedHistory(history, observe),
+      ),
     check: (_history, _observations, verdict) => verdict,
   })
 
@@ -1372,7 +1616,11 @@ describe(`query-db on-demand refetch keeps served ordered prefixes whole`, () =>
       authority: `LoadSubset contract and query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery.`,
       limits: `Named procedures with a held update, request counts, a failed change application, a contract-breaking provider, or provider failures, which the command grammar cannot express; each runs the same production driver and model.`,
     },
-    owns: [`src/query.ts#queryCollectionOptions`],
+    owns: [
+      `src/query.ts#queryCollectionOptions`,
+      `src/query-sync.ts`,
+      `src/query-extensions.ts`,
+    ],
     histories: fixedProcedures,
     label: ({ name }) => name,
     model: (history, observations) => recordedComparison(history, observations),
@@ -1414,7 +1662,11 @@ describe(`query-db on-demand refetch keeps served ordered prefixes whole`, () =>
       },
       // What this oracle owns: the on-demand Query collection's refetch and the ordered
       // prefix it serves (queryCollectionOptions and the loader it builds).
-      owns: [`src/query.ts#queryCollectionOptions`],
+      owns: [
+        `src/query.ts#queryCollectionOptions`,
+        `src/query-sync.ts`,
+        `src/query-extensions.ts`,
+      ],
       histories: {
         arbitrary: sameKeyEndCaseArbitrary,
         runs: 24,
@@ -1452,7 +1704,11 @@ describe(`query-db on-demand refetch keeps served ordered prefixes whole`, () =>
       authority: `LoadSubset contract and query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery.`,
       limits: `The 48 structural page-end histories: widths 1 to 3, offsets 0 and 1, a delete, update, other-row delete or no hold, and an earlier or later boundary, with two order terms, a function Query key and explicit refetches.`,
     },
-    owns: [`src/query.ts#queryCollectionOptions`],
+    owns: [
+      `src/query.ts#queryCollectionOptions`,
+      `src/query-sync.ts`,
+      `src/query-extensions.ts`,
+    ],
     histories: {
       enumerated: pageEndStructuralHistories,
       states: pageEndStructuralStates,
@@ -1519,7 +1775,11 @@ describe(`query-db on-demand refetch keeps served ordered prefixes whole`, () =>
         authority: `LoadSubset contract and query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery.`,
         limits: `The existing controlled Query provider, bounded histories, and public window/source-prefix checkpoints; no new generator dimensions.`,
       },
-      owns: [`src/query.ts#queryCollectionOptions`],
+      owns: [
+        `src/query.ts#queryCollectionOptions`,
+        `src/query-sync.ts`,
+        `src/query-extensions.ts`,
+      ],
       histories: {
         arbitrary: heldCaseArbitrary,
         runs: 40,
@@ -1538,49 +1798,573 @@ describe(`query-db on-demand refetch keeps served ordered prefixes whole`, () =>
   })
 
   describe(`generated refetch histories`, () => {
-    // These are the unchanged premises of the gap and the loader's report skip.
-    const states = [
-      `reachedLaggingRefetchAfterContinuation`,
-      `reachedLaggingRefetchDuringHold`,
-      `reachedReportOverFullWindow`,
-    ] as const
-    let counts = new Map<(typeof states)[number], number>()
-    beforeEach(() => {
-      counts = new Map(states.map((state) => [state, 0]))
-    })
-    afterEach(({ task }) => {
-      if (
-        !isGeneratedOracleCampaign(task.name) ||
-        task.result?.state === `fail` ||
-        oracleReplayRequested()
-      )
-        return
-      for (const state of states)
-        expect(
-          counts.get(state),
-          `${state} history minimum`,
-        ).toBeGreaterThanOrEqual(3)
-      console.info(property, task.name, Object.fromEntries(counts))
-    })
     oracleProperty({
       id: property,
       law: {
         statement: `After refetch and Query invalidation settle, the public window and source prefix match the current backend rows.`,
         authority: `LoadSubset contract and query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery.`,
-        limits: `The existing controlled Query provider, bounded histories, and public window/source-prefix checkpoints; no new generator dimensions.`,
+        limits: `Controlled Query provider; cursor/offset encodings, absent/positive physical page caps drained before fulfillment, bounded command histories and primitive reach recipes; current-provider window/source-prefix cuts, not real-server conformance.`,
       },
-      owns: [`src/query.ts#queryCollectionOptions`],
-      histories: { arbitrary: caseArbitrary, runs: 80, fixedSeeds: [20261013] },
+      owns: [
+        `src/query.ts#queryCollectionOptions`,
+        `src/query-sync.ts`,
+        `src/query-extensions.ts`,
+      ],
+      histories: {
+        arbitrary: generalHistory,
+        runs: 80,
+        fixedSeeds: [20261013],
+        states: generalStates,
+        constructed: generalConstructions,
+      },
+      resolve: resolveGeneralHistory,
       model: (history, observations) =>
-        recordedComparison(history, observations),
+        recordedComparison(
+          history,
+          observations.filter((o) => o.checkpoint !== `reach`),
+        ),
       driver: async (history, observe) =>
         observeComparison(history, observe, async () => {
-          const observation = await withDeadline(checkCase(history))
-          for (const state of states)
-            if (observation[state]) counts.set(state, counts.get(state)! + 1)
+          await withDeadline(
+            checkCase(history, (_run, _checkpoint, _command, reached) => {
+              for (const state of generalStates)
+                if (reached[state]) observe(`reach`, state)
+            }),
+          )
         }),
-      check: (_history, _observations, verdict) => verdict,
+      check: (history, observations, verdict) =>
+        checkRequiredReach(
+          generalRequirements.get(history) ?? [],
+          observations,
+          verdict,
+        ),
       timeout: 120_000,
     })
   })
+})
+
+// ## Acquisition-boundary histories
+//
+// Keep the pure window and coverage model. These constructed histories reach
+// offset continuation, drained capped endpoint pages, an empty cursor page that
+// becomes nonempty on refetch, and a real optimistic hold across that refetch.
+// Reach comes from actual provider answers and public operation state before
+// the same comparison rejects a defect; a case's family name earns no reach.
+const boundaryRequirements = new WeakMap<object, ReadonlyArray<string>>()
+function requireBoundaryState(
+  history: BoundaryHistory,
+  state: string,
+): BoundaryHistory {
+  boundaryRequirements.set(history, [state])
+  return history
+}
+function resolveRequiredBoundary(history: BoundaryHistory): Case {
+  const plan = resolveBoundaryHistory(history)
+  boundaryRequirements.set(plan, boundaryRequirements.get(history) ?? [])
+  return plan
+}
+// Check every generated construction against actual observations, including
+// outputs that the framework does not associate with a named construction unit.
+function checkRequiredReach(
+  required: ReadonlyArray<string>,
+  observations: ReadonlyArray<OracleObservation>,
+  verdict: Verdict,
+): Verdict {
+  // A failed public operation owes no later construction state. Preserve its
+  // semantic judgment before checking reach on histories that otherwise pass.
+  if (verdict.kind === `violation`) return verdict
+  // Leave setup/runtime failures with no semantic judgment to the driver.
+  const judgment = observations.find((o) => o.checkpoint !== `reach`)
+  if (judgment === undefined) return verdict
+  const reached = new Set(
+    observations.filter((o) => o.checkpoint === `reach`).map((o) => o.value),
+  )
+  const missing = required.filter((state) => !reached.has(state))
+  return missing.length
+    ? {
+        kind: `violation`,
+        law: `constructed reach`,
+        checkpoint: judgment.checkpoint,
+        difference: `Missing generated construction states: ${missing.join(`, `)}`,
+      }
+    : verdict
+}
+function checkBoundaryReach(
+  history: Case,
+  observations: ReadonlyArray<OracleObservation>,
+  verdict: Verdict,
+): Verdict {
+  return checkRequiredReach(
+    boundaryRequirements.get(history) ?? [],
+    observations,
+    verdict,
+  )
+}
+const boundaryStates = [
+  `offset continuation answered`,
+  `provider cap drained before fulfillment`,
+  `empty continuation reanswered`,
+  `refresh during optimistic hold`,
+  ...emptyPageReceivingRoutes.map(emptyPageRouteState),
+] as const
+
+function observeBoundaryState(
+  run: Run,
+  command: Command | undefined,
+  observe: (checkpoint: string, value: unknown) => void,
+): void {
+  if (
+    run.providerAnswers.some(
+      ({ options, actualEncoding }) =>
+        actualEncoding === `offset` && (options.offset ?? 0) > 0,
+    )
+  ) {
+    observe(`reach`, `offset continuation answered`)
+  }
+  observe(
+    `continuation encodings`,
+    run.providerAnswers
+      .filter(
+        ({ options }) =>
+          options.cursor !== undefined || (options.offset ?? 0) > 0,
+      )
+      .map(({ options, encoding, actualEncoding }) => ({
+        configured: encoding,
+        actual: actualEncoding,
+        offset: options.offset ?? 0,
+      })),
+  )
+  if (
+    run.providerAnswers.some(
+      ({ options, rows, physicalPages, exhausted }) =>
+        options.orderBy !== undefined &&
+        options.limit !== undefined &&
+        physicalPages > 1 &&
+        (rows.length >= options.limit || exhausted),
+    )
+  ) {
+    observe(`reach`, `provider cap drained before fulfillment`)
+  }
+  if (run.emptyContinuationReanswers() > 0) {
+    observe(`reach`, `empty continuation reanswered`)
+    for (const route of run.emptyContinuationRoutes())
+      observe(`reach`, emptyPageRouteState(route))
+  }
+  if (
+    (command?.type === `refetch` || command?.type === `invalidate`) &&
+    run.holding()
+  ) {
+    observe(`reach`, `refresh during optimistic hold`)
+  }
+}
+
+oracleProperty({
+  id: `query-db.refetch-boundary-histories`,
+  law: {
+    statement: `For every settled current ordered refetch, the public window and its source prefix equal the current backend result, including offset-only transport and capped provider pages drained before demand fulfillment.`,
+    authority: `LoadSubset contract and query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication. Query Collection guide: Server pagination with live queries; maintainer decision, 2026-11-24: finite ordered requests fulfill their limit or exhaust the source.`,
+    limits: `Controlled real QueryClient/Query Collection receiving path, numeric ranks, one joined marker per row and four bounded acquisition histories; no native multi-tab or real-server claim.`,
+  },
+  owns: [
+    `src/query.ts#queryCollectionOptions`,
+    `src/query-sync.ts`,
+    `src/query-extensions.ts`,
+  ],
+  histories: {
+    arbitrary: boundaryHistory,
+    runs: 40,
+    fixedSeeds: [20261123],
+    states: boundaryStates,
+    constructed: [
+      {
+        name: `offset-only joined continuation`,
+        enters: [`offset continuation answered`],
+        build: (h: BoundaryHistory) =>
+          requireBoundaryState(
+            { ...h, family: `offset` },
+            `offset continuation answered`,
+          ),
+      },
+      {
+        name: `drains capped provider pages for joined repair`,
+        enters: [`provider cap drained before fulfillment`],
+        build: (h: BoundaryHistory) =>
+          requireBoundaryState(
+            {
+              ...h,
+              family: `cap`,
+              refresh: `refetch`,
+            },
+            `provider cap drained before fulfillment`,
+          ),
+      },
+      {
+        name: `empty cursor page gains a leading tie`,
+        enters: [`empty continuation reanswered`],
+        build: (h: BoundaryHistory) =>
+          requireBoundaryState(
+            {
+              ...h,
+              family: `empty-page`,
+              refresh: `refetch`,
+            },
+            `empty continuation reanswered`,
+          ),
+      },
+      {
+        name: `delete hold across refetch`,
+        enters: [`refresh during optimistic hold`],
+        build: (h: BoundaryHistory) =>
+          requireBoundaryState(
+            { ...h, family: `held` },
+            `refresh during optimistic hold`,
+          ),
+      },
+      ...emptyPageReceivingRoutes.map((route) => ({
+        name: emptyPageRouteState(route),
+        enters: [`empty continuation reanswered`, emptyPageRouteState(route)],
+        build: (h: BoundaryHistory) => {
+          const built: BoundaryHistory = {
+            ...h,
+            family: `empty-page`,
+            ...route,
+          }
+          boundaryRequirements.set(built, [
+            `empty continuation reanswered`,
+            emptyPageRouteState(route),
+          ])
+          return built
+        },
+      })),
+    ],
+    fixed: ([`offset`, `cap`, `empty-page`, `held`] as const).map((family) => ({
+      name: `${family} boundary regression`,
+      history: {
+        family,
+        firstId: 0,
+        firstRank: 0,
+        functionKey: false,
+        refresh: `refetch` as const,
+        skipped: 2,
+      },
+    })),
+  },
+  resolve: resolveRequiredBoundary,
+  // Reach metadata is separate from the recorded semantic judgment. The
+  // existing adapter selects the latter by its explicit observation tag.
+  model: (history, observations) =>
+    recordedComparison(
+      history,
+      observations.filter(({ checkpoint }) => checkpoint !== `reach`),
+    ),
+  driver: (history, observe) =>
+    observeComparison(history, observe, () =>
+      checkCase(history, (run, _checkpoint, command) =>
+        observeBoundaryState(run, command, observe),
+      ),
+    ),
+  check: checkBoundaryReach,
+})
+
+// The prefix comparison can fail before a following marker change. This
+// property preserves the same window judgment at that later public cut,
+// rather than swallowing a prefix failure to reach it. The full-prefix
+// property above remains independent and still rejects the earlier omission.
+oracleProperty({
+  id: `query-db.refetch-marker-window`,
+  law: {
+    statement: `For every current-provider marker change after refetch, the public ordered window equals backend rows selected by the current markers.`,
+    authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; joined-side changes recheck ordered demand.`,
+    limits: `The two-term empty-page refetch history and a subsequent marker insertion through a controlled Query provider; the paired boundary property separately checks latent source coverage.`,
+  },
+  owns: [
+    `src/query.ts#queryCollectionOptions`,
+    `src/query-sync.ts`,
+    `src/query-extensions.ts`,
+  ],
+  histories: {
+    arbitrary: boundaryHistoryFor(`empty-page`),
+    runs: 40,
+    fixedSeeds: [20261123],
+    states: [
+      `marker change after empty-page refetch`,
+      ...emptyPageReceivingRoutes.map(markerRouteState),
+    ],
+    constructed: [
+      {
+        name: `mark the tied row after its cursor page refetches`,
+        enters: [`marker change after empty-page refetch`],
+        build: (h: BoundaryHistory) =>
+          requireBoundaryState(
+            {
+              ...h,
+              family: `empty-page`,
+              refresh: `refetch`,
+            },
+            `marker change after empty-page refetch`,
+          ),
+      },
+      ...emptyPageReceivingRoutes.map((route) => ({
+        name: markerRouteState(route),
+        enters: [
+          `marker change after empty-page refetch`,
+          markerRouteState(route),
+        ],
+        build: (h: BoundaryHistory) => {
+          const built: BoundaryHistory = {
+            ...h,
+            family: `empty-page`,
+            ...route,
+          }
+          boundaryRequirements.set(built, [
+            `marker change after empty-page refetch`,
+            markerRouteState(route),
+          ])
+          return built
+        },
+      })),
+    ],
+    fixed: [
+      {
+        name: `empty-page refetch followed by marker insertion`,
+        history: {
+          family: `empty-page`,
+          firstId: 0,
+          firstRank: 0,
+          functionKey: false,
+          refresh: `refetch`,
+          skipped: 2,
+        },
+      },
+    ],
+  },
+  resolve: resolveRequiredBoundary,
+  model: (history, observations) =>
+    recordedComparison(
+      history,
+      observations.filter(({ checkpoint }) => checkpoint !== `reach`),
+    ),
+  driver: (history, observe) =>
+    observeComparison(history, observe, async () => {
+      const run = await startRun(history)
+      let primary: unknown
+      try {
+        checkWindow(run, history.scenario, `after preload`)
+        let current = true
+        for (const [step, command] of history.history.entries()) {
+          await run.apply(command)
+          if (
+            command.type === `upsert` ||
+            command.type === `delete` ||
+            command.type === `label`
+          )
+            current = false
+          if (command.type === `refetch` || command.type === `invalidate`)
+            current = true
+          if (
+            current &&
+            command.type === `flip` &&
+            run.emptyContinuationReanswers() > 0
+          ) {
+            observe(`reach`, `marker change after empty-page refetch`)
+            for (const route of run.emptyContinuationRoutes())
+              observe(`reach`, markerRouteState(route))
+          }
+          if (current && !run.holding())
+            checkWindow(
+              run,
+              history.scenario,
+              `after ${command.type} at step ${step}`,
+            )
+        }
+      } catch (error) {
+        primary = error
+      }
+      const failures = await run.cleanup()
+      if (primary !== undefined) {
+        if (failures.length)
+          throw new AggregateError(
+            [primary, ...failures],
+            `window history and cleanup failed`,
+            { cause: primary },
+          )
+        throw primary
+      }
+      if (failures.length)
+        throw new AggregateError(failures, `window history cleanup failed`)
+    }),
+  check: checkBoundaryReach,
+})
+
+// ## Successful shared Query health
+//
+// Rows and fetch fulfillment alone cannot reveal an application failure that
+// happens after those rows commit. For these entirely successful histories,
+// ARCHITECTURE law 16 predicts no failureReason or error. Record public health
+// after every action, so a later adapter refetch cannot erase an earlier
+// spurious problem. The existing window and source-prefix judgment is reused.
+const sharedQueryRequirements = new WeakMap<object, ReadonlyArray<string>>()
+const sharedQueryState = (functionKey: boolean) =>
+  `metadata-free shared ordered Query with ${functionKey ? `function` : `static`} key`
+const sharedQueryStates = [false, true].map(sharedQueryState)
+const healthCheckpoint = (checkpoint: string) =>
+  checkpoint.startsWith(`shared Query health `)
+
+oracleProperty({
+  id: `query-db.refetch-shared-query-health`,
+  law: {
+    statement: `For every successful exact-demand fetch shared with an ordered Query Collection, the public window and source prefix stay current and no health problem is introduced.`,
+    authority: `Query Collection guide: shared Query documents, Extending Meta and Using Query Key Builders; query/live/ARCHITECTURE.md normative law 16, Status and the health tree.`,
+    limits: `On-demand ordered Query Collections, cursor/offset encodings, static/function keys, one or two order terms, widths 1 to 3 and repeated payload-only edits. Each external fetch supplies the complete captured exact demand, with omitted or preserved metadata. No provider failure, optimistic hold or autonomous page-order change is modeled here.`,
+  },
+  owns: [
+    `src/query.ts#queryCollectionOptions`,
+    `src/query-sync.ts`,
+    `src/query-extensions.ts`,
+  ],
+  histories: {
+    arbitrary: sharedQueryHistory,
+    runs: 40,
+    fixedSeeds: [20261124],
+    states: sharedQueryStates,
+    constructed: [false, true].map((functionKey) => ({
+      name: sharedQueryState(functionKey),
+      enters: [sharedQueryState(functionKey)],
+      build: (history: SharedQueryHistory): SharedQueryHistory => {
+        const built: SharedQueryHistory = {
+          ...history,
+          functionKey,
+          metadata: `omitted`,
+        }
+        sharedQueryRequirements.set(built, [sharedQueryState(functionKey)])
+        return built
+      },
+    })),
+    fixed: [
+      {
+        name: `a successful shared fetch without adapter metadata`,
+        history: {
+          firstId: 0,
+          firstRank: 0,
+          functionKey: false,
+          encoding: `cursor` as const,
+          terms: 1 as const,
+          width: 2,
+          metadata: `omitted` as const,
+          labels: [`updated`],
+        },
+      },
+      {
+        name: `a successful shared fetch preserves adapter metadata`,
+        history: {
+          firstId: 3,
+          firstRank: 1,
+          functionKey: true,
+          encoding: `offset` as const,
+          terms: 2 as const,
+          width: 1,
+          metadata: `preserved` as const,
+          labels: [`updated`, `again`],
+        },
+      },
+    ],
+  },
+  resolve: (history) => {
+    const plan = resolveSharedQueryHistory(history)
+    sharedQueryRequirements.set(
+      plan,
+      sharedQueryRequirements.get(history) ?? [],
+    )
+    return plan
+  },
+  model: (history, observations) =>
+    recordedComparison(
+      history,
+      observations.filter(
+        ({ checkpoint }) =>
+          checkpoint !== `reach` && !healthCheckpoint(checkpoint),
+      ),
+    ),
+  driver: (history, observe) =>
+    observeComparison(history, observe, () =>
+      checkCase(history, (run, checkpoint) => {
+        observe(`shared Query health ${checkpoint}`, run.health())
+        for (const fetched of run.sharedQueryFetches) {
+          if (fetched.metadata === `omitted`)
+            observe(`reach`, sharedQueryState(fetched.functionKey))
+        }
+      }),
+    ),
+  check: (history, observations, verdict) => {
+    const reached = checkRequiredReach(
+      sharedQueryRequirements.get(history) ?? [],
+      observations.filter(({ checkpoint }) => !healthCheckpoint(checkpoint)),
+      verdict,
+    )
+    if (reached.kind === `violation`) return reached
+    // Without the shared judgment, preserve a setup/runtime failure rather
+    // than relabeling it as a missing health observation.
+    if (
+      !observations.some(
+        ({ checkpoint }) =>
+          checkpoint !== `reach` && !healthCheckpoint(checkpoint),
+      )
+    )
+      return verdict
+    const healthObservations = observations.filter(({ checkpoint }) =>
+      healthCheckpoint(checkpoint),
+    )
+    if (healthObservations.length !== history.history.length + 2) {
+      return {
+        kind: `violation`,
+        law: `successful shared Query health`,
+        checkpoint: `shared Query health checkpoints`,
+        difference: `Expected health after preload and every action, including the final refetch; recorded ${healthObservations.length} observations for ${history.history.length} actions.`,
+      }
+    }
+    for (const observation of healthObservations) {
+      const health = observation.value as ReturnType<Run[`health`]>
+      if (
+        health.source.failureReason !== null ||
+        health.source.error !== null ||
+        health.window.failureReason !== null ||
+        health.window.error !== null
+      ) {
+        return {
+          kind: `violation`,
+          law: `successful shared Query health`,
+          checkpoint: observation.checkpoint,
+          difference: `A successful shared Query fetch introduced a health problem: ${JSON.stringify(health)}`,
+        }
+      }
+    }
+    return verdict
+  },
+  calibrations: [
+    {
+      name: `rejects a spurious problem despite correct rows`,
+      history: { constructed: sharedQueryState(false) },
+      law: `successful shared Query health`,
+      corrupt: (observations) =>
+        observations.map((observation) =>
+          healthCheckpoint(observation.checkpoint)
+            ? {
+                ...observation,
+                value: {
+                  source: { failureReason: `unexpected failure`, error: null },
+                  window: { failureReason: null, error: null },
+                },
+              }
+            : observation,
+        ),
+    },
+    {
+      name: `rejects a generated construction missing its shared fetch`,
+      history: { constructed: sharedQueryState(false) },
+      law: `constructed reach`,
+      corrupt: (observations) =>
+        observations.filter(({ checkpoint }) => checkpoint !== `reach`),
+    },
+  ],
+  timeout: 120_000,
 })

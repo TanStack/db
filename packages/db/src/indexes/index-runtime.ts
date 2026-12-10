@@ -20,6 +20,7 @@ import type {
   OptimizationResult,
   findIndexForField,
   optimizeExpressionWithIndexes,
+  readOrderedPrefixKeys,
 } from '../utils/index-optimization.js'
 import type {
   ensureIndexForExpression,
@@ -29,9 +30,6 @@ import type { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
 import type { OrderedSourceLoader } from '../query/live/ordered-source-loader.js'
 
 export const INDEX_RUNTIME = Symbol(`tanstack_db_index_runtime`)
-
-/** Internal access to an exact bucket for synchronous index intersections. */
-export const readExactBucket = Symbol()
 
 export const reversedRangeOperation = {
   gt: `lt`,
@@ -45,6 +43,7 @@ export const builtInIndexResolverNames = new WeakMap<object, string>()
 
 export interface IndexRuntime {
   findIndexForField: typeof findIndexForField
+  readOrderedPrefixKeys: typeof readOrderedPrefixKeys
   optimizeExpressionWithIndexes: typeof optimizeExpressionWithIndexes
   ensureIndexForField: typeof ensureIndexForField
   ensureIndexForExpression: typeof ensureIndexForExpression

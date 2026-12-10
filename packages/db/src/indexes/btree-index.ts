@@ -6,14 +6,9 @@ import { codedMessage, devBuild } from '../error-message.js'
 import {
   BaseIndex,
   builtInIndexResolverNames,
-  readExactBucket,
   warnRemovalFailure,
 } from './base-index.js'
-import type {
-  IndexComparisonOptions,
-  IndexOperation,
-  KeyBucket,
-} from './base-index.js'
+import type { IndexComparisonOptions, IndexOperation } from './base-index.js'
 
 export type BTreeIndexOptions = IndexComparisonOptions
 export interface RangeQueryOptions {
@@ -176,17 +171,6 @@ export class BTreeIndex<
     return this.getExactBucket(value)?.keys()
   }
 
-  [readExactBucket](value: unknown): KeyBucket<TKey> | undefined {
-    if (
-      this.constructor === BTreeIndex &&
-      this.lookup === builtInLookup &&
-      this.equalityLookup === builtInEqualityLookup
-    ) {
-      return this.getExactBucket(value)
-    }
-    return undefined
-  }
-
   private getExactBucket(value: unknown) {
     const exact = normalizeValue(value)
     const group = this.valueMap.get(exact)
@@ -267,6 +251,3 @@ export class BTreeIndex<
 }
 
 builtInIndexResolverNames.set(BTreeIndex, 'BTreeIndex')
-
-const builtInLookup = BTreeIndex.prototype.lookup
-const builtInEqualityLookup = BTreeIndex.prototype.equalityLookup

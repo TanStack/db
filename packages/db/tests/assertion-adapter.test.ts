@@ -116,6 +116,34 @@ describe(`existing assertion judgment transport`, () => {
     ).rejects.toBe(mixed)
   })
 
+  it(`preserves a mixed aggregate when matcher and cleanup errors have the same name`, async () => {
+    const { plan, trace, observe } = recording()
+    const primary = assertion()
+    const cleanup = assertion()
+    try {
+      oracleAssertion(`comparison`, () => {
+        throw primary
+      })
+    } catch {}
+    const mixed = new AggregateError([primary, cleanup], `both`, {
+      cause: primary,
+    })
+
+    await expect(
+      recordAssertionJudgment(`law`, plan, observe, () => {
+        throw mixed
+      }),
+    ).rejects.toBe(mixed)
+    expect(primary.name).toBe(`AssertionError`)
+    expect(cleanup.name).toBe(primary.name)
+    expect(primary).not.toBe(cleanup)
+    expect(mixed.cause).toBe(primary)
+    expect(mixed.errors).toHaveLength(2)
+    expect(mixed.errors[0]).toBe(primary)
+    expect(mixed.errors[1]).toBe(cleanup)
+    expect(trace).toEqual([])
+  })
+
   it(`recognizes an authored checkpoint wrapper without replacing it`, async () => {
     const { plan, trace, observe } = recording()
     const original = assertion()

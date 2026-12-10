@@ -56,6 +56,25 @@ export default [
       'import/no-cycle': `error`,
     },
   },
+  // Test modules register their suites at import time. Shared drivers, models,
+  // histories and types live in side-effect-free support modules instead.
+  {
+    name: `db/test-module-imports`,
+    files: [`packages/db/tests/**/*.{ts,tsx,js,jsx}`],
+    rules: {
+      'no-restricted-imports': [
+        `error`,
+        {
+          patterns: [
+            {
+              regex: String.raw`(?:^|/)[^/]+\.test\.(?:js|jsx|ts|tsx)$`,
+              message: `Test modules register suites when imported. Move shared code to a side-effect-free support module.`,
+            },
+          ],
+        },
+      ],
+    },
+  },
   // The oracle rules come from @tanstack/eslint-plugin-oracles; the settings
   // give it TanStack DB's environment prefix and framework modules.
   { settings: oracleLintSettings },

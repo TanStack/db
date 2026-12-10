@@ -28,6 +28,7 @@
     "bench:nested-includes": "vitest bench tests/query/includes-performance.bench.ts --run --coverage.enabled=false --reporter=verbose",
     "test:indexed-db:package": "pnpm --filter @tanstack/db... build && vitest run --config vitest.indexed-db.package.config.ts",
     "test:local-stores:browser": "vitest run --config vitest.local-stores.config.ts --maxWorkers=1",
+    "test:source-health:browser": "vitest run --config vitest.source-health-browser.config.ts --maxWorkers=1",
     "test:collection-gc:browser": "playwright test --config playwright.collection-gc.config.ts",
     "test:indexed-db:browser": "playwright test --config playwright.indexed-db.config.ts",
     "test:indexed-db:oracles": "vitest --run --coverage.enabled=false tests/indexed-db/*oracle*.test.ts"
