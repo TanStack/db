@@ -77,9 +77,9 @@ export type OrderByClause = {
 
 export type OrderByDirection = `asc` | `desc`
 
-export type Limit = number
+export type Limit = number | null
 
-export type Offset = number
+export type Offset = number | null
 
 let nextCollectionSourceId = 0
 let nextLexicalBindingId = 0

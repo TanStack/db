@@ -4,11 +4,11 @@ import {
   AggregateFunctionNotInSelectError,
   NonAggregateExpressionNotInGroupByError,
 } from '../../../src/errors.js'
-import { coalesce, gt } from '../../../src/query/builder/functions.js'
+import { add, coalesce, gt } from '../../../src/query/builder/functions.js'
 import { processGroupBy } from '../../../src/query/compiler/group-by.js'
 import { grouping } from '../../../src/query/compiler/grouping.js'
 import { createValueIdentity } from '../../../src/query/equality-value-identity.js'
-import { Aggregate, Func, PropRef, Value } from '../../../src/query/ir.js'
+import { Aggregate, PropRef, Value } from '../../../src/query/ir.js'
 import { oracleProperty, pass, violation } from '../../oracle-config.js'
 import {
   asProductionError,
@@ -186,16 +186,13 @@ function driveGroupHistory(
           [totalAlias]:
             selection === `plain`
               ? total
-              : new Func(`add`, [
-                  coalesce(total, 0),
-                  grouped ? groupRef : new Value(0),
-                ]),
+              : add(coalesce(total, 0), grouped ? groupRef : new Value(0)),
           ...(selection === `wrapped pair`
             ? {
-                [countAlias]: new Func(`add`, [
+                [countAlias]: add(
                   coalesce(new Aggregate(`count`, [amountRef], grouping), 0),
                   new Value(10),
-                ]),
+                ),
               }
             : {}),
         }
@@ -204,14 +201,11 @@ function driveGroupHistory(
     expression:
       selection === `none`
         ? new Value(true)
-        : new Func<boolean>(`gt`, [
-            new PropRef([`$selected`, totalAlias]),
-            new Value(5),
-          ]),
+        : gt(new PropRef([`$selected`, totalAlias]), new Value(5)),
     false: new Value(false),
-    null: new Func<boolean>(`gt`, [new Value(null), new Value(5)]),
-    'group field': new Func<boolean>(`gt`, [groupRef, new Value(1)]),
-    'source field': new Func<boolean>(`gt`, [amountRef, new Value(5)]),
+    null: gt(new Value(null), new Value(5)),
+    'group field': gt(groupRef, new Value(1)),
+    'source field': gt(amountRef, new Value(5)),
     'direct aggregate': gt(total, 5),
     none: undefined,
     function: undefined,

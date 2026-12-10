@@ -17,18 +17,26 @@ export function opaqueParentRouteInput(
   identity: ValueIdentity,
   parentContexts = false,
 ): KeyedStream {
-  return input.pipe(map(([key, value, metadata]: [unknown, unknown, unknown?]) => [
-    identity.exact(key),
-    opaqueCompilerValue([key, value, metadata], identity, [
+  return input.pipe(
+    map(([key, value, metadata]: [unknown, unknown, unknown?]) => [
       identity.exact(key),
-      parentContexts ? getParentContextIdentity(value) : compilerIdentity(value, identity),
-      sourceMetadataIdentity(metadata as RowMetadata | undefined, identity),
+      opaqueCompilerValue([key, value, metadata], identity, [
+        identity.exact(key),
+        parentContexts
+          ? getParentContextIdentity(value)
+          : compilerIdentity(value, identity),
+        sourceMetadataIdentity(metadata as RowMetadata | undefined, identity),
+      ]),
     ]),
-  ])) as KeyedStream
+  ) as KeyedStream
 }
 
-export function readParentRouteInput(value: unknown): [unknown, unknown, unknown?] {
-  return readCompilerValue(value as OpaqueCompilerValue<[unknown, unknown, unknown?]>)
+export function readParentRouteInput(
+  value: unknown,
+): [unknown, unknown, unknown?] {
+  return readCompilerValue(
+    value as OpaqueCompilerValue<[unknown, unknown, unknown?]>,
+  )
 }
 
 const PARENT_ROUTE_CROSS_KEY = `__tanstack_parent_route_cross__`

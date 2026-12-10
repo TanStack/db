@@ -3,9 +3,16 @@ import {
   completedSeedReinsertReloadRegime,
   keptMetadataDurabilityBatch,
   keptMetadataDurabilityInputArbitrary,
+  peerMetadataObservationBatch,
+  peerMetadataObservationInputArbitrary,
+  peerMetadataObservationReached,
+  peerMetadataObservationStates,
   persistedPeerFullGrammar,
   persistedPeerGrammar,
   persistedPeerOnDemandGrammar,
+  readHoldDurabilityBatch,
+  readHoldDurabilityCaseNames,
+  readHoldDurabilityInputArbitrary,
   seedReinsertReloadHistory,
   seedReinsertReloadInputArbitrary,
 } from '../../db/tests/sync-metadata-session-oracle'
@@ -23,7 +30,7 @@ import type {
   SessionGrammar,
   runSessionHistory,
 } from '../../db/tests/sync-metadata-session-oracle'
-import type { OwedSessionRun } from './sync-metadata-session-runs'
+import type { OwedSessionRun, SessionRun } from './sync-metadata-session-runs'
 
 /**
  * Both receiving drivers run the same generated properties. The shared
@@ -398,5 +405,399 @@ export function registerKeptMetadataDurabilityProperty({
       ]),
     calibrations: sessionRunCalibrations(),
     timeout,
+  })
+}
+
+type ReadHoldBatch = ReturnType<typeof readHoldDurabilityBatch>
+type ReadHoldCase = ReadHoldBatch[number]
+
+function unhydratedPartialUpdatesState(history: ReadonlyArray<SessionAction>) {
+  const seedIndex = history.findIndex((action) => action.type === `seed`)
+  const writes = history.filter((action) => action.type !== `seed`)
+  const first = writes[1]
+  const remainder = writes.slice(4, -1)
+  if (
+    writes[0]?.type !== `begin` ||
+    first?.type !== `upsert` ||
+    first.key !== 1 ||
+    first.metadata ||
+    !first.forceUpdate ||
+    writes[2]?.type !== `commit` ||
+    writes[3]?.type !== `begin` ||
+    writes.at(-1)?.type !== `commit` ||
+    remainder.length === 0 ||
+    !remainder.every(
+      (action) =>
+        action.type === `upsert` && action.key === 1 && !action.metadata,
+    )
+  )
+    return undefined
+  if (seedIndex < 0) return `unhydrated partial updates: no seed`
+  const seed = history[seedIndex]
+  if (
+    writes.length !== history.length - 1 ||
+    seed?.type !== `seed` ||
+    seed.key !== 1 ||
+    !seed.bare
+  )
+    return undefined
+  if (seedIndex === 0) return `unhydrated partial updates: early seed`
+  if (seedIndex === 3) return `unhydrated partial updates: late seed`
+  return undefined
+}
+
+/**
+ * Identify the premise from the actions that a completed run executed. The
+ * authored case name is only the obligation. A failed read needs an actual
+ * read hold, a commit inside the hold and a later release. Distinguish
+ * abandonment, seed order and metadata authority by their own actions.
+ */
+function readHoldState({ grammar, history, preloadDemand }: ReadHoldCase) {
+  const holdIndex = history.findIndex((action) => action.type === `hold`)
+  if (holdIndex < 0 && grammar.unhydratedCached && !preloadDemand)
+    return unhydratedPartialUpdatesState(history)
+  const hold = history[holdIndex]
+  if (hold?.type !== `hold` || !hold.read || hold.store) return undefined
+  const releaseIndex = history.findIndex(
+    (action, index) => index > holdIndex && action.type === `release`,
+  )
+  if (releaseIndex < 0) return undefined
+  const before = history.slice(0, holdIndex)
+  const during = history.slice(holdIndex + 1, releaseIndex)
+  const after = history.slice(releaseIndex + 1)
+  const commit = during.findIndex((action) => action.type === `commit`)
+  if (commit < 0) return undefined
+
+  const seedBefore = before.find((action) => action.type === `seed`)
+  const seedAfter = after.find((action) => action.type === `seed`)
+  const seedForm = seedBefore?.bare ? `bare` : `metadata`
+  const writesBeforeHold = before.findIndex(
+    (action) => action.type === `upsert` && !action.metadata,
+  )
+  const committedBeforeHold = before.findIndex(
+    (action, index) => index > writesBeforeHold && action.type === `commit`,
+  )
+
+  if (!hold.readFails) {
+    if (!preloadDemand || !grammar.cached || !seedBefore) return undefined
+    const beforeCommit = during.slice(0, commit)
+    const afterCommit = during.slice(commit + 1)
+    if (
+      beforeCommit.some(
+        (action) => action.type === `upsert` && action.metadata,
+      ) &&
+      afterCommit.some(
+        (action) => action.type === `seed` && action.bare !== seedBefore.bare,
+      ) &&
+      afterCommit.at(-1)?.type === `abandon`
+    )
+      return `abandoned explicit write: ${seedForm} seed`
+    if (
+      beforeCommit.some(
+        (action) => action.type === `insertOverSeed` && !action.metadata,
+      ) &&
+      beforeCommit.some(
+        (action) => action.type === `reinsert` && !action.metadata,
+      ) &&
+      afterCommit[0]?.type === `cancel` &&
+      afterCommit.some((action) => action.type === `rowSet`) &&
+      afterCommit.at(-1)?.type === `commit`
+    )
+      return `applied keep then explicit repair: ${seedForm} seed`
+    return undefined
+  }
+
+  const update = during
+    .slice(0, commit)
+    .find((action) => action.type === `upsert`)
+  if (!update) return undefined
+  if (preloadDemand && grammar.cached) {
+    if (
+      !update.metadata &&
+      seedBefore &&
+      before.indexOf(seedBefore) < writesBeforeHold &&
+      committedBeforeHold >= 0 &&
+      seedAfter !== undefined &&
+      seedAfter.bare !== seedBefore.bare
+    )
+      return `failed read over seeded row: implicit keep (${seedForm} seed)`
+    return undefined
+  }
+
+  if (!grammar.unhydratedCached || preloadDemand) return undefined
+  if (
+    hold.optimistic &&
+    before.length === 0 &&
+    update.forceUpdate &&
+    !update.metadata &&
+    during.at(-1)?.type === `abandon`
+  )
+    return `abandoned partial update after a failed read with a pending optimistic insert`
+  if (before.length === 0 && update.forceUpdate && seedAfter) {
+    if (update.metadata)
+      return `failed read unhydrated baseline recovery: explicit metadata`
+    if (after.some((action) => action.type === `seed` && action.bare))
+      return `failed read unhydrated baseline recovery: implicit keep`
+  }
+  if (update.metadata || writesBeforeHold < 0 || committedBeforeHold < 0)
+    return undefined
+  if (!seedBefore)
+    return `failed read after partial source update without a seed: implicit keep`
+  const seedIndex = before.indexOf(seedBefore)
+  if (seedIndex > committedBeforeHold)
+    return `failed read after late ${seedForm} seed on unhydrated row: implicit keep`
+  if (seedBefore.bare && seedIndex < writesBeforeHold)
+    return `failed read over unhydrated bare seed: implicit keep`
+  return undefined
+}
+
+const readHoldReachLaw = `every declared read-hold state is reached`
+
+/**
+ * Every generated batch owes every declared premise on this receiver.
+ * Check the facts for each batch as well as reporting them to the framework,
+ * which separately enforces the constructed history's reach.
+ */
+export function registerReadHoldDurabilityProperty({
+  property,
+  runHistory,
+  owns,
+  limits,
+  timeout,
+  bases,
+  constructionName = `read-hold application, abandonment, and failed-load baseline recovery`,
+}: {
+  property: string
+  runHistory: (
+    history: ReadonlyArray<SessionAction>,
+    grammar: SessionGrammar,
+    preloadDemand: boolean,
+  ) => ReturnType<typeof runSessionHistory>
+  owns: ReadonlyArray<string>
+  limits: string
+  timeout: number
+  bases?: number
+  constructionName?: string
+}): void {
+  const states = [...readHoldDurabilityCaseNames]
+  const owedRun = ({
+    name,
+    grammar,
+    history,
+  }: ReadHoldCase): OwedSessionRun => ({
+    path: grammar.name,
+    name,
+    actions: history.length,
+  })
+  const reached = (trace: Parameters<typeof completedSessionRuns>[0]) =>
+    completedSessionRuns(trace).flatMap((run) =>
+      run.facts?.includes(run.name) ? [run.name] : [],
+    )
+
+  oracleProperty<
+    { narrow: boolean; repeats: number },
+    Array<OwedSessionRun>,
+    ReadHoldBatch
+  >({
+    id: property,
+    law: {
+      statement: `Buffered commits during a storage read hold preserve metadata through application, abandonment, and failed-load recovery. A late seed that supplies no row leaves the durable merge base of a partial update intact. Source reads and durable metadata traces agree with the model at each unheld cut. Durable rows agree at settlement.`,
+      authority: `Sync metadata session decisions D4, D5, D9, D12, D18, D21 and D22 (packages/db/tests/sync-metadata-session-oracle.ts) and issue #2341.`,
+      limits,
+    },
+    owns: [...owns],
+    histories: {
+      arbitrary: readHoldDurabilityInputArbitrary,
+      runs: 8,
+      fixedSeeds: [2220039],
+      states,
+      constructed: [
+        { name: constructionName, enters: states, build: (input) => input },
+      ],
+      bases,
+    },
+    resolve: readHoldDurabilityBatch,
+    model: (batch) => batch.map(owedRun),
+    driver: async (batch, observe) => {
+      for (const entry of batch) {
+        const { history, grammar, preloadDemand } = entry
+        await observeSessionRun(
+          observe,
+          owedRun(entry),
+          history,
+          () => runHistory(history, grammar, preloadDemand),
+          () => {
+            const state = readHoldState(entry)
+            return state === undefined ? [] : [state]
+          },
+        )
+      }
+    },
+    check: (_batch, trace, owed) => {
+      const refinement = checkSessionRuns(trace, owed)
+      if (refinement.kind !== `pass`) return refinement
+      const entered = new Set(reached(trace))
+      const missing = states.filter((state) => !entered.has(state))
+      return missing.length === 0
+        ? refinement
+        : violation(`reach`, `missing ${missing.join(`, `)}`, readHoldReachLaw)
+    },
+    reached: (_batch, trace) => reached(trace),
+    calibrations: [
+      ...sessionRunCalibrations<
+        { narrow: boolean; repeats: number },
+        ReadHoldBatch
+      >(),
+      {
+        name: `a constructed run omits a required failed-read premise`,
+        law: readHoldReachLaw,
+        difference: `failed read after late metadata seed on unhydrated row: implicit keep`,
+        history: { constructed: constructionName },
+        corrupt: (trace) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `run`) return entry
+            const run = entry.value as SessionRun
+            if (
+              run.name !==
+              `failed read after late metadata seed on unhydrated row: implicit keep`
+            )
+              return entry
+            return { ...entry, value: { ...run, facts: [] } }
+          }),
+      },
+    ],
+    timeout,
+  })
+}
+
+type PeerMetadataBatch = ReturnType<typeof peerMetadataObservationBatch>
+const peerMetadataConstruction = `named and unknown observations over both seed forms`
+const peerMetadataReachLaw = `every declared peer metadata observation is reached`
+
+/**
+ * Each generated batch varies the seed shape and its predecessor while
+ * exercising both metadata forms on all three receiving paths. Each completed
+ * run records the premise from its legal executed actions, so a label alone
+ * cannot claim coverage. The native host supplies actual coordinator notices.
+ */
+export function registerPeerMetadataObservationProperty({
+  property,
+  runHistory,
+  owns,
+}: {
+  property: string
+  runHistory: RunHistory
+  owns: ReadonlyArray<string>
+}): void {
+  const state = (path: string, name: string) => `${path}: ${name}`
+  const states = productionPaths.flatMap(({ name: path }) =>
+    peerMetadataObservationStates.map((name) => state(path, name)),
+  )
+  const owedRun = (
+    path: string,
+    entry: PeerMetadataBatch[number],
+  ): OwedSessionRun => ({
+    path,
+    name: entry.name,
+    actions: entry.history.length,
+  })
+  const reached = (trace: Parameters<typeof completedSessionRuns>[0]) =>
+    completedSessionRuns(trace).flatMap((run) =>
+      run.facts?.includes(run.name) ? [state(run.path, run.name)] : [],
+    )
+  oracleProperty<
+    { narrow: boolean; earlierSeed: boolean },
+    Array<OwedSessionRun>,
+    PeerMetadataBatch
+  >({
+    id: property,
+    law: {
+      statement: `After an unknown notice, a completed storage observation resolves the keys it compared. Named notices preserve newer seed metadata for those keys. A new unknown notice, or a named update that ends a held seed's row authority, can still establish differing durable metadata.`,
+      authority: `Sync metadata session decisions D5, D13, D15 and D18 (docs/contributing/oracle-reviews/2026-10-22-sync-metadata-session.md).`,
+      limits: `Two rows in one sync run with eager partial, eager full, or on-demand sync. The named updates reach storage through normal coordinator behavior.`,
+    },
+    owns: [...owns],
+    histories: {
+      arbitrary: peerMetadataObservationInputArbitrary,
+      runs: 8,
+      fixedSeeds: [2220047],
+      states,
+      constructed: [
+        {
+          name: peerMetadataConstruction,
+          enters: states,
+          build: (input) => input,
+        },
+      ],
+      bases: 1,
+      fixed: [
+        {
+          // This history failed in CI on https://github.com/TanStack/db/pull/2493.
+          name: `an unrelated named notice preserves a bare seed after an observed reload`,
+          history: { narrow: false, earlierSeed: false },
+        },
+      ],
+    },
+    resolve: peerMetadataObservationBatch,
+    model: (batch) =>
+      productionPaths.flatMap(({ name }) =>
+        batch.map((entry) => owedRun(name, entry)),
+      ),
+    driver: async (batch, observe) => {
+      for (const productionPath of productionPaths)
+        for (const entry of batch)
+          await observeSessionRun(
+            observe,
+            owedRun(productionPath.name, entry),
+            entry.history,
+            () => runHistory(entry.history, productionPath),
+            () => {
+              const premise = peerMetadataObservationReached(entry.history)
+              return premise === undefined ? [] : [premise]
+            },
+          )
+    },
+    check: (_batch, trace, owed) => {
+      const refinement = checkSessionRuns(trace, owed)
+      if (refinement.kind !== `pass`) return refinement
+      const entered = new Set(reached(trace))
+      const missing = states.filter((name) => !entered.has(name))
+      return missing.length === 0
+        ? refinement
+        : violation(
+            `reach`,
+            `missing ${missing.join(`, `)}`,
+            peerMetadataReachLaw,
+          )
+    },
+    reached: (_batch, trace) => reached(trace),
+    calibrations: [
+      ...sessionRunCalibrations<
+        { narrow: boolean; earlierSeed: boolean },
+        PeerMetadataBatch
+      >().map((calibration) => ({
+        ...calibration,
+        history: { constructed: peerMetadataConstruction },
+      })),
+      {
+        name: `a construction omits one peer metadata observation`,
+        law: peerMetadataReachLaw,
+        history: { constructed: peerMetadataConstruction },
+        corrupt: (trace) => {
+          const firstRun = trace.findIndex(
+            (entry) => entry.checkpoint === `run`,
+          )
+          return trace.map((entry, index) =>
+            index === firstRun
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as SessionRun), facts: [] },
+                }
+              : entry,
+          )
+        },
+      },
+    ],
+    timeout: 120_000,
   })
 }

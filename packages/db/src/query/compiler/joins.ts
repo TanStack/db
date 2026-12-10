@@ -16,7 +16,7 @@ import {
   UnsupportedJoinTypeError,
 } from '../../errors.js'
 import { getParentContextIdentity } from '../equality-value-identity.js'
-import { ensureIndexForField } from '../../indexes/auto-index.js'
+import { ensureCollectionIndexForField } from '../../indexes/index-runtime.js'
 import { validateJoinConditions } from '../join-conditions.js'
 import {
   collectPropRefs,
@@ -24,18 +24,13 @@ import {
   getPropRefSourceAlias,
   requireCollectionSource,
 } from '../ir.js'
+import { SubsetDemandController } from '../live/subset-demand-controller.js'
 import { compileExpression } from './evaluators.js'
 import { getLazyLoadTargets } from './lazy-targets.js'
-import {
-  crossJoinParentRoutes,
-  opaqueParentRouteInput,
-  readParentRouteInput,
-} from './parent-routes.js'
 import { queriesMatchForCaching } from './query-equivalence.js'
 import {
   INCLUDES_PUBLIC_KEY,
   INCLUDES_ROUTING,
-  attachRouteMetadata,
   attachRouteMetadataToResult,
   getNamespacedRouteMetadata,
   mergeSourceContext,
@@ -48,6 +43,7 @@ import {
   opaqueCompilerValue,
   readCompilerValue,
 } from './compiler-provenance.js'
+import type { IncludesRuntime } from '../live/includes-runtime.js'
 import type { RowMetadata } from './route-metadata.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
 import type {
@@ -87,6 +83,7 @@ export type LazyDemandPlan = {
   initialKeys: Set<unknown>
   /** Include placement relative to the movable window. Joins use their own load rules. */
   followsWindow?: boolean
+  SubsetDemandController: typeof SubsetDemandController
 }
 
 /** Callbacks for managing lazy-loaded collections in optimized joins */
@@ -101,32 +98,6 @@ type JoinInputValue = [
 ]
 
 let nextLazyDemandPlanId = 0
-
-function parameterizeJoinInputByParentRoutes(
-  input: KeyedStream,
-  parentKeyStream: KeyedStream,
-  valueIdentity: ValueIdentity,
-): KeyedStream {
-  return crossJoinParentRoutes(
-    opaqueParentRouteInput(input, valueIdentity),
-    opaqueParentRouteInput(parentKeyStream, valueIdentity, true),
-    (_rowKey, rowValue, _correlationKey, parentValue) => {
-      const [rowKey, row, metadata] = readParentRouteInput(rowValue)
-      const [correlationKey, parentContext] = readParentRouteInput(parentValue)
-      return [
-        serializeValue([
-          valueIdentity.equality(rowKey),
-          valueIdentity.equality(correlationKey),
-          getParentContextIdentity(parentContext),
-        ]),
-        deriveCompilerValue(attachRouteMetadata(
-          { ...(row as Record<string, unknown>) }, correlationKey, parentContext,
-        ), [compilerIdentity(row, valueIdentity), valueIdentity.exact(correlationKey), getParentContextIdentity(parentContext)], valueIdentity, row),
-        metadata,
-      ] as unknown as [unknown, unknown]
-    },
-  )
-}
 
 function getRouteJoinKey(
   row: NamespacedRow,
@@ -153,8 +124,13 @@ function keyJoinInput(
 ): [string, JoinInputValue] {
   const value = expressions[0]!(row)
   const payload = { row, joinValue: undefined as unknown }
-  const input: JoinInputValue = [originalKey, opaqueCompilerValue(payload, valueIdentity,
-    [valueIdentity.exact(originalKey), compilerIdentity(row, valueIdentity)])]
+  const input: JoinInputValue = [
+    originalKey,
+    opaqueCompilerValue(payload, valueIdentity, [
+      valueIdentity.exact(originalKey),
+      compilerIdentity(row, valueIdentity),
+    ]),
+  ]
   // NUL-prefixed side-local keys cannot collide with serializeValue output.
   // Unsatisfiable tuples retain their row but contribute no lazy demand.
   const unmatchedKey = side === `main` ? `\0m` : `\0j`
@@ -192,6 +168,7 @@ export function registerLazyDemandPlan(
     collectionId: target.collection.id,
     initialKeys: new Set(initialKeys),
     followsWindow,
+    SubsetDemandController,
   }
   const state = (callbacks[target.sourceId] ??= {})
   ;(state.plans ??= []).push(plan)
@@ -222,6 +199,7 @@ export function processJoins(
   valueIdentity: ValueIdentity,
   sourceIncludes: Array<SourceInclude>,
   parentKeyStream?: KeyedStream,
+  parentRuntime?: IncludesRuntime,
 ): NamespacedAndKeyedStream {
   const localSources = new Map(
     getFromSources(localFrom).map(({ bindingId, alias }) => [bindingId, alias]),
@@ -237,16 +215,19 @@ export function processJoins(
     const role = (ref: PropRef): JoinRefRole => {
       const alias = getJoinRefAlias(ref)
       if (ref.bindingId !== undefined) {
-        if (ref.bindingId === joinClause.from.bindingId) return `joined`
-        return localSources.has(ref.bindingId) ? `main` : `ancestor`
+        if (ref.bindingId === joinClause.from.bindingId)
+          return JoinRefRole.Joined
+        return localSources.has(ref.bindingId)
+          ? JoinRefRole.Main
+          : JoinRefRole.Ancestor
       }
-      if (alias === joinedSource) return `joined`
+      if (alias === joinedSource) return JoinRefRole.Joined
       if (
         alias !== undefined &&
         (mainAliases.includes(alias) || rawQuery.from.type === `unionAll`)
       )
-        return `main`
-      return `unknown`
+        return JoinRefRole.Main
+      return JoinRefRole.Unknown
     }
     const conditions = validateJoinConditions(joinClause.on).map(
       ([left, right]) =>
@@ -258,7 +239,7 @@ export function processJoins(
       ({ joinedExpr: expression }) =>
         collectPropRefs(expression).some((ref) => {
           const sourceRole = role(ref)
-          return sourceRole === `ancestor`
+          return (sourceRole & JoinRefRole.Ancestor) !== 0
         }),
     )
     const routeJoinedSource =
@@ -284,6 +265,7 @@ export function processJoins(
       valueIdentity,
       `join`,
       routeJoinedSource ? parentKeyStream : undefined,
+      routeJoinedSource ? parentRuntime : undefined,
     )
 
     if (includes)
@@ -380,7 +362,9 @@ export function processJoins(
         // to know which source aliases should load data lazily (not initially)
         for (const target of lazyTargets) {
           lazySources.add(target.sourceId)
-          ensureIndexForField(target.path, target.collection)
+          // The whole-row path is never indexed; an empty field name is still a path.
+          if (target.path.length > 0)
+            ensureCollectionIndexForField(target.path, target.collection)
         }
 
         const demandPlans = lazyTargets.map((target) =>
@@ -452,7 +436,13 @@ export function processJoins(
   return pipeline
 }
 
-type JoinRefRole = `joined` | `main` | `ancestor` | `unknown`
+// A union of reference roles needs membership only, never ordering or counts.
+enum JoinRefRole {
+  Joined = 1,
+  Main = 2,
+  Ancestor = 4,
+  Unknown = 8,
+}
 
 function getJoinRefAlias(ref: PropRef): string | undefined {
   return getPropRefSourceAlias(ref) ?? ref.path[0]
@@ -470,30 +460,40 @@ function analyzeJoinExpressions(
 ): { mainExpr: BasicExpression; joinedExpr: BasicExpression } {
   const leftRefs = collectPropRefs(left)
   const rightRefs = collectPropRefs(right)
-  const leftRoles = new Set(leftRefs.map(role))
-  const rightRoles = new Set(rightRefs.map(role))
+  const leftRoles = leftRefs.reduce((roles, ref) => roles | role(ref), 0)
+  const rightRoles = rightRefs.reduce((roles, ref) => roles | role(ref), 0)
   // Every operand must name a source, and every named source must be in scope.
   // A declared ref beside an undeclared ref cannot admit the whole expression.
   if (
     leftRefs.length === 0 ||
     rightRefs.length === 0 ||
-    leftRoles.has(`unknown`) ||
-    rightRoles.has(`unknown`)
+    leftRoles & JoinRefRole.Unknown ||
+    rightRoles & JoinRefRole.Unknown
   ) {
     throw new InvalidJoinConditionSourceMismatchError()
   }
-  const leftMain = leftRoles.has(`main`) || leftRoles.has(`ancestor`)
-  const rightMain = rightRoles.has(`main`) || rightRoles.has(`ancestor`)
-  const leftJoined = leftRoles.has(`joined`)
-  const rightJoined = rightRoles.has(`joined`)
+  const leftMain = leftRoles & (JoinRefRole.Main | JoinRefRole.Ancestor)
+  const rightMain = rightRoles & (JoinRefRole.Main | JoinRefRole.Ancestor)
+  const leftJoined = leftRoles & JoinRefRole.Joined
+  const rightJoined = rightRoles & JoinRefRole.Joined
 
   // If left expression refers to an available source and right refers to joined source, keep as is
-  if (leftMain && !leftJoined && rightJoined && !rightRoles.has(`main`)) {
+  if (
+    leftMain &&
+    !leftJoined &&
+    rightJoined &&
+    !(rightRoles & JoinRefRole.Main)
+  ) {
     return { mainExpr: left, joinedExpr: right }
   }
 
   // If left expression refers to joined source and right refers to an available source, swap them
-  if (leftJoined && !leftRoles.has(`main`) && rightMain && !rightJoined) {
+  if (
+    leftJoined &&
+    !(leftRoles & JoinRefRole.Main) &&
+    rightMain &&
+    !rightJoined
+  ) {
     return { mainExpr: right, joinedExpr: left }
   }
 
@@ -535,6 +535,7 @@ export function processSource(
   valueIdentity: ValueIdentity,
   sourceKind: `from` | `join`,
   parentKeyStream?: KeyedStream,
+  parentRuntime?: IncludesRuntime,
 ): {
   alias: string
   input: KeyedStream
@@ -557,8 +558,8 @@ export function processSource(
       return {
         alias: from.alias,
         input:
-          sourceKind === `join` && parentKeyStream
-            ? parameterizeJoinInputByParentRoutes(
+          sourceKind === `join` && parentKeyStream && parentRuntime
+            ? parentRuntime.compiler.parameterizeJoinInputByParentRoutes(
                 input,
                 parentKeyStream,
                 valueIdentity,
@@ -615,10 +616,18 @@ export function processSource(
           ] = payload
           const clean = compilerPublicValue(payload, valueIdentity)
           const envelope = attachRouteMetadataToResult(
-            clean ? clean.value : value, correlationKey, parentContext, publicKey,
-            valueIdentity, valueIdentity.exact(payload),
+            clean ? clean.value : value,
+            correlationKey,
+            parentContext,
+            publicKey,
+            valueIdentity,
+            valueIdentity.exact(payload),
           ) as Record<PropertyKey, unknown>
-          if (value !== null && typeof value === `object` && INCLUDES_ROUTING in value)
+          if (
+            value !== null &&
+            typeof value === `object` &&
+            INCLUDES_ROUTING in value
+          )
             envelope[INCLUDES_ROUTING] = value[INCLUDES_ROUTING]
           return [key, envelope, metadata] as unknown as InputRow
         }),
@@ -661,9 +670,13 @@ function processJoinResults(
       map((result) => {
         const [_key, [main, joined]] = result
         const mainKey = main?.[0]
-        const mainNamespacedRow = main ? readCompilerValue(main[1]).row : undefined
+        const mainNamespacedRow = main
+          ? readCompilerValue(main[1]).row
+          : undefined
         const joinedKey = joined?.[0]
-        const joinedNamespacedRow = joined ? readCompilerValue(joined[1]).row : undefined
+        const joinedNamespacedRow = joined
+          ? readCompilerValue(joined[1]).row
+          : undefined
 
         // The main side owns inherited parent aliases. Missing local sides
         // must not expose an ancestor with the same alias.
@@ -707,15 +720,27 @@ function processJoinResults(
             ],
             encodeNonFiniteKey,
           )
-        deriveCompilerValue(mergedNamespacedRow,
-          [main?.[0], main ? compilerIdentity(mainNamespacedRow, valueIdentity) : null,
-            joined?.[0], joined ? compilerIdentity(joinedNamespacedRow, valueIdentity) : null], valueIdentity)
+        deriveCompilerValue(
+          mergedNamespacedRow,
+          [
+            main?.[0],
+            main ? compilerIdentity(mainNamespacedRow, valueIdentity) : null,
+            joined?.[0],
+            joined
+              ? compilerIdentity(joinedNamespacedRow, valueIdentity)
+              : null,
+          ],
+          valueIdentity,
+        )
         return [resultKey, mergedNamespacedRow] as [string, NamespacedRow]
       }),
     )
 }
 
-/** Choose the side whose rows supply lazy demand for the opposite side. */
+/**
+ * Choose the fully iterated side. The opposite side receives lazy demand;
+ * undefined keeps both sides active. Self-joins use per-alias subscriptions.
+ */
 function getActiveSource(
   joinType: JoinClause[`type`],
   leftCollection: Collection,
@@ -732,15 +757,12 @@ function getActiveSource(
       // parent routes. Keep that relation active and load the joined side from
       // its keys; reversing the join would create an independent demand plan
       // that widens the correlated source back to a union of constraints.
-      if (mainSourceIsParentFiltered) {
-        return `main`
-      }
       // Rank candidates by installed size. Either minimum is valid on a tie;
       // candidate order is an implementation choice, not a transfer promise.
-      return [
-        { source: `joined` as const, size: rightCollection.size },
-        { source: `main` as const, size: leftCollection.size },
-      ].sort((left, right) => left.size - right.size)[0]!.source
+      return mainSourceIsParentFiltered ||
+        leftCollection.size < rightCollection.size
+        ? `main`
+        : `joined`
     default:
       return undefined
   }

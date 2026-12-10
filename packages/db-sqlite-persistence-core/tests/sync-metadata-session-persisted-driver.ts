@@ -76,7 +76,11 @@ type SyncActions = Parameters<SyncConfig<Row, number>[`sync`]>[0]
  * every durable row and returns them to reads, so a storage read during the
  * run hands this tab's own rows back to the wrapper.
  */
-function createHoldingAdapter(cached = false, stores = false) {
+function createHoldingAdapter(
+  cached = false,
+  stores = false,
+  fullRows = false,
+) {
   let holdNext = false
   let releaseStore: (() => void) | undefined
   let latest = { term: 0, seq: 0, rowVersion: 0 }
@@ -168,6 +172,7 @@ function createHoldingAdapter(cached = false, stores = false) {
       row: Row,
       metadata: unknown,
       rewrites = false,
+      deletes = false,
     ): typeof latest => {
       if (notice === `reset`) {
         // A resetting tab that writes its rows back leaves storage as it was.
@@ -180,9 +185,16 @@ function createHoldingAdapter(cached = false, stores = false) {
         recordMetadata()
         return latest
       }
-      if (notice === `delete`) stored.delete(key)
+      if (notice === `delete` || (notice === `reload` && deletes))
+        stored.delete(key)
       else if (notice === `metadata`) stored.get(key)!.metadata = metadata
-      else stored.set(key, { value: row, metadata })
+      else if (notice === `rowUpdate`) {
+        const previous = stored.get(key)
+        stored.set(key, {
+          value: fullRows ? row : { ...previous?.value, ...row },
+          metadata: previous?.metadata,
+        })
+      } else stored.set(key, { value: row, metadata })
       latest = {
         term: Math.max(latest.term, 1),
         seq: latest.seq + 1,
@@ -226,8 +238,9 @@ export async function createPersistedDriver(
   peers = false,
   fullRows = false,
   onDemand = false,
-): Promise<SessionDriver> {
-  const store = createHoldingAdapter(cached, reads || peers)
+  preloadDemand = true,
+): Promise<SessionDriver & { restart: () => Promise<void> }> {
+  const store = createHoldingAdapter(cached, reads || peers, fullRows)
   // The local coordinator persists this tab's commits through the adapter;
   // `deliver` hands it a peer's notice.
   let deliver: ((message: ProtocolEnvelope<unknown>) => void) | undefined
@@ -246,6 +259,7 @@ export async function createPersistedDriver(
     : undefined
   const id = `sync-metadata-session-persisted-${run++}`
   let sync!: SyncActions
+  let restartReady: (() => void) | undefined
   let resolveMutation: (() => void) | undefined
   const client = withClient ? new DbClient() : undefined
   const options = persistedCollectionOptions<Row, number>({
@@ -260,6 +274,8 @@ export async function createPersistedDriver(
         actions.begin()
         actions.commit()
         actions.markReady()
+        restartReady?.()
+        restartReady = undefined
         return reads || onDemand ? { loadSubset: () => true } : undefined
       },
     },
@@ -278,14 +294,16 @@ export async function createPersistedDriver(
     : createCollection(options)
   await collection.preload()
   // Every row is demanded, so a reload or reset reads them all.
-  if (onDemand) await collection._sync.loadSubset({})
+  const activeDemand: Record<string, never> | undefined =
+    onDemand && preloadDemand ? {} : undefined
+  if (activeDemand) await collection._sync.loadSubset(activeDemand)
   await drainTurns()
 
   let depth = 0
   let holdCount = 0
   // Signals of the outermost transactions committed during a read hold.
   let readCommits: Array<AbortController> = []
-  let blocker: { when: (state: 'settled') => Promise<unknown> } | undefined
+  let blocker: ReturnType<typeof collection.insert> | undefined
   const receipts: Array<Promise<void>> = []
   const rejections: Array<string> = []
   const receiptStates: Array<ReceiptState> = []
@@ -320,12 +338,14 @@ export async function createPersistedDriver(
   const metadata = () => sync.metadata!
   const read = (value: unknown) => (value === undefined ? absentMarker : value)
   let readGate: { resolve: () => void } | undefined
+  let readEntered: Promise<void> | undefined
   let reading: Promise<unknown> | undefined
   let storageHeld = false
   const accepted: Array<Promise<unknown>> = []
   const release = async () => {
     readGate?.resolve()
     readGate = undefined
+    readEntered = undefined
     readCommits = []
     await reading
     reading = undefined
@@ -341,13 +361,22 @@ export async function createPersistedDriver(
     value === undefined ? {} : { metadata: value as Record<string, unknown> }
 
   return {
+    // The prior session ran cleanup. Keep the Collection and durable adapter,
+    // and wait for the replacement sync function to receive its callbacks.
+    restart: async () => {
+      const started = new Promise<void>((resolve) => {
+        restartReady = resolve
+      })
+      collection.startSyncImmediate()
+      await started
+    },
     consumerCheckpoint: `final`,
     onTruncate: (callback) => collection.on(`truncate`, callback),
     onChange: (callback) => {
       const subscription = collection.subscribeChanges(callback)
       return () => subscription.unsubscribe()
     },
-    storedMetadataTrace: peers ? store.storedMetadataTrace : undefined,
+    storedMetadataTrace: reads || peers ? store.storedMetadataTrace : undefined,
     begin: () => {
       sync.begin()
       depth++
@@ -397,27 +426,46 @@ export async function createPersistedDriver(
     truncate: () => sync.truncate(),
     collectionSet: (key, value) => metadata().collection.set(key, value),
     collectionDelete: (key) => metadata().collection.delete(key),
-    hold: (holdStore, holdRead) => {
+    hold: (holdStore, holdRead, readFails, optimistic) => {
       storageHeld = holdStore || holdRead === true
+      if (optimistic || !storageHeld) {
+        blocker = collection.insert({ id: 1000 + holdCount++, v: 0 })
+        if (optimistic && blocker.state !== `persisting`)
+          throw new Error(`the optimistic insert did not enter persistence`)
+      }
       if (holdRead) {
         let open!: () => void
         const gate = new Promise<void>((resolve) => {
           open = resolve
         })
-        readGate = { resolve: open }
         const loadSubset = store.adapter.loadSubset
+        readGate = {
+          resolve: () => {
+            store.adapter.loadSubset = loadSubset
+            open()
+          },
+        }
+        let enter: (() => void) | undefined
+        if (optimistic)
+          readEntered = new Promise<void>((resolve) => {
+            enter = resolve
+          })
         store.adapter.loadSubset = async (...args) => {
+          enter?.()
           await gate
-          store.adapter.loadSubset = loadSubset
+          if (readFails === true)
+            throw new Error(`simulated local loadSubset failure`)
           return loadSubset(...args)
         }
         reading = Promise.resolve(
           collection._sync.loadSubset({ limit: 100 + holdCount++ }),
         ).catch(() => undefined)
       } else if (holdStore) store.holdNextStore()
-      else blocker = collection.insert({ id: 1000 + holdCount++, v: 0 })
     },
     release,
+    retireDemand: () => {
+      if (activeDemand) collection._sync.unloadSubset(activeDemand)
+    },
     seed: (key, row, rowMetadata) =>
       client!.hydrate({
         collections: [
@@ -433,13 +481,14 @@ export async function createPersistedDriver(
           },
         ],
       }),
-    peer: async (key, notice, row, rowMetadataValue, rewrites) => {
+    peer: async (key, notice, row, peerMetadata, rewrites, deletes) => {
       const position = store.peerWrite(
         key,
         notice,
         row as Row,
-        rowMetadataValue,
+        peerMetadata,
         rewrites,
+        deletes,
       )
       const named =
         notice === `row`
@@ -447,18 +496,24 @@ export async function createPersistedDriver(
               changedRows: [{ key, value: row as Record<string, unknown> }],
               deletedKeys: [],
               rowMetadataMutations: [
-                { type: `set` as const, key, value: rowMetadataValue },
+                { type: `set` as const, key, value: peerMetadata },
               ],
             }
-          : notice === `metadata`
+          : notice === `rowUpdate`
             ? {
-                changedRows: [],
+                changedRows: [{ key, value: row as Record<string, unknown> }],
                 deletedKeys: [],
-                rowMetadataMutations: [
-                  { type: `set` as const, key, value: rowMetadataValue },
-                ],
+                rowMetadataMutations: [],
               }
-            : { changedRows: [], deletedKeys: [key] }
+            : notice === `metadata`
+              ? {
+                  changedRows: [],
+                  deletedKeys: [],
+                  rowMetadataMutations: [
+                    { type: `set` as const, key, value: peerMetadata },
+                  ],
+                }
+              : { changedRows: [], deletedKeys: [key] }
       deliver?.({
         v: 1,
         dbName: `sync-metadata-session`,
@@ -520,6 +575,17 @@ export async function createPersistedDriver(
       receipts: [...receiptStates],
     }),
     flush: async () => {
+      if (readEntered) {
+        await Promise.race([
+          readEntered,
+          reading?.then(() => {
+            throw new Error(
+              `held subset request settled before reaching storage`,
+            )
+          }),
+        ])
+        readEntered = undefined
+      }
       // Acceptance follows durability even when a core hold delays visibility.
       // A deliberately held store/read has no completed durable cut yet.
       if (!storageHeld) await Promise.all(accepted)
@@ -533,7 +599,16 @@ export async function createPersistedDriver(
       await drainTurns()
       return rejections
     },
-    cleanup: () => collection.cleanup(),
+    cleanup: () => {
+      // A comparison can stop during a hold. Open fixture gates without
+      // waiting for successful settlement of the transaction under test.
+      readGate?.resolve()
+      readGate = undefined
+      store.releaseStore()
+      resolveMutation?.()
+      resolveMutation = undefined
+      return collection.cleanup()
+    },
   }
 }
 

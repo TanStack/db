@@ -1,7 +1,9 @@
-import { ensureIndexForExpression } from '../indexes/auto-index.js'
+import {
+  ensureCollectionIndexForExpression,
+  getIndexRuntimeFromReader,
+} from '../indexes/index-runtime.js'
 import { and } from '../query/builder/functions.js'
 import { EventEmitter } from '../event-emitter.js'
-import { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
 import { sameRowValue } from '../utils.js'
 import { normalizeError } from '../utils/error.js'
 import { reportUncaught, runAllCallbacks } from '../utils/callbacks.js'
@@ -245,7 +247,10 @@ export class CollectionSubscription
 
     // Auto-index for where expressions if enabled
     if (options.whereExpression) {
-      ensureIndexForExpression(options.whereExpression, this.collection)
+      ensureCollectionIndexForExpression(
+        options.whereExpression,
+        this.collection,
+      )
     }
 
     this.callback = (changes) => {
@@ -1618,11 +1623,18 @@ export class CollectionSubscription
     }
 
     // Validate cursor input before local delivery changes sent keys or calls user code.
+    const indexRuntime = getIndexRuntimeFromReader(this.orderByIndex)
+    if (minValues?.length && !indexRuntime)
+      throw new Error(
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Missing cursor runtime`
+          : codedMessage(264),
+      )
     const whereFromCursor = minValues
-      ? buildCursor(orderBy, minValues)
+      ? indexRuntime?.buildCursor(orderBy, minValues)
       : undefined
     const whereCurrentCursor = whereFromCursor
-      ? buildCursorCurrent(orderBy, minValues!)
+      ? indexRuntime?.buildCursorCurrent(orderBy, minValues!)
       : undefined
 
     // An empty cursor starts at the index's beginning; an explicit undefined

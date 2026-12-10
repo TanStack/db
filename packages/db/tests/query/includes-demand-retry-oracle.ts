@@ -197,6 +197,7 @@ export function registerCompletedDemandRetry({
         path: ['parentId'],
         collectionId: source.collection.id,
         initialKeys: new Set(),
+        SubsetDemandController,
       }
       const request = (keys: Array<number>) => {
         // This is the controller's ready promise, not a sync commit receipt.
@@ -205,7 +206,8 @@ export function registerCompletedDemandRetry({
         const settled = Promise.resolve(result.ready).then(
           () => (readyState.outcome = 'fulfilled'),
           (error: unknown) =>
-            (readyState.outcome = error === fault ? 'own-error' : 'other-error'),
+            (readyState.outcome =
+              error === fault ? 'own-error' : 'other-error'),
         )
         return { readyState, settled }
       }
@@ -273,7 +275,9 @@ export function registerCompletedDemandRetry({
           },
         )
       for (const checkpoint of ['held', 'settled'] as const) {
-        const actual = trace.find((entry) => entry.checkpoint === checkpoint)?.value
+        const actual = trace.find(
+          (entry) => entry.checkpoint === checkpoint,
+        )?.value
         if (JSON.stringify(actual) !== JSON.stringify(expected[checkpoint]))
           return violation(
             checkpoint,

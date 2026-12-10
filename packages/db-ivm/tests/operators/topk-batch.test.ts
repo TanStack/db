@@ -7,7 +7,12 @@ import { MultiSet } from '../../src/multiset.js'
 import * as hashing from '../../src/hashing/index.js'
 import { topKBatch } from '../../src/operators/topKState.js'
 import { D2 } from '../../src/d2.js'
-import { topKWithFractionalIndex } from '../../src/operators/topKWithFractionalIndex.js'
+import {
+  GroupedTopKWithFractionalIndexOperator,
+  TopKWithFractionalIndexOperator,
+  topKWithFractionalIndex,
+} from '../../src/operators/topKWithFractionalIndex.js'
+import { DifferenceStreamWriter } from '../../src/graph.js'
 import { output } from '../../src/operators/index.js'
 
 afterEach(() => vi.restoreAllMocks())
@@ -146,4 +151,52 @@ it(`consolidates structurally equal fresh transient values before replacements`,
     [[1, { value: `old` }], -1],
     [[1, { value: `new` }], 1],
   ])
+})
+
+// Compile-time regression for the internal cache option. Ordinary row
+// comparators still use T; an extractor must agree with the comparator input.
+it(`rejects a row comparator paired with numeric sort keys`, () => {
+  type Row = { score: number }
+  const valueExtractor = (row: Row) => row.score
+  topKWithFractionalIndex<number, Row>((a, b) => a.score - b.score)
+  topKWithFractionalIndex<number, Row, number>((a, b) => a - b, {
+    valueExtractor,
+  })
+  topKWithFractionalIndex<number, Row>((a, b) => a.score - b.score, {
+    // @ts-expect-error the comparator expects rows, but the extractor returns numbers
+    valueExtractor,
+  })
+})
+
+it(`requires compatible constructor sort keys and grouped options`, () => {
+  type Row = { score: number }
+  const graph = new D2()
+  const input = graph.newInput<[number, Row]>()
+  const writer = new DifferenceStreamWriter<[number, [Row, string]]>()
+  new TopKWithFractionalIndexOperator<number, Row>(
+    input.connectReader(),
+    writer,
+    (a, b) => a.score - b.score,
+    // @ts-expect-error extracted numbers do not match a row comparator
+    { valueExtractor: (row) => row.score },
+  )
+  new GroupedTopKWithFractionalIndexOperator<number, Row>(
+    input.connectReader(),
+    writer,
+    (a, b) => a.score - b.score,
+    // @ts-expect-error grouped operators require a grouping function
+    {},
+  )
+  new TopKWithFractionalIndexOperator<number, Row, number>(
+    input.connectReader(),
+    writer,
+    (a, b) => a - b,
+    { valueExtractor: (row) => row.score },
+  )
+  new GroupedTopKWithFractionalIndexOperator<number, Row, number>(
+    input.connectReader(),
+    writer,
+    (a, b) => a - b,
+    { valueExtractor: (row) => row.score, groupKeyFn: () => 0 },
+  )
 })

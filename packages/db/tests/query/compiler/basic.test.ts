@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { compileQuery } from '../../../src/query/compiler/index.js'
+import { gt } from '../../../src/query/builder/functions.js'
 import { materializeCompilation } from '../../../src/query/live/materialized-pipeline.js'
 import { CollectionRef, Func, PropRef, Value } from '../../../src/query/ir.js'
 import type { QueryIR } from '../../../src/query/ir.js'
@@ -272,7 +273,7 @@ describe(`Query2 Compiler`, () => {
           name: new PropRef([`users`, `name`]),
           age: new PropRef([`users`, `age`]),
         },
-        where: [new Func(`gt`, [new PropRef([`users`, `age`]), new Value(20)])],
+        where: [gt(new PropRef([`users`, `age`]), new Value(20))],
       }
 
       const graph = new D2()
@@ -335,7 +336,7 @@ describe(`Query2 Compiler`, () => {
         },
         where: [
           new Func(`and`, [
-            new Func(`gt`, [new PropRef([`users`, `age`]), new Value(20)]),
+            gt(new PropRef([`users`, `age`]), new Value(20)),
             new Func(`eq`, [new PropRef([`users`, `active`]), new Value(true)]),
           ]),
         ],

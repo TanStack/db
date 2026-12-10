@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/db-ivm",
-  "version": "1.0.0-rc.1.4",
+  "version": "1.0.0-rc.1.6",
   "description": "Incremental View Maintenance for TanStack DB based on Differential Dataflow",
   "author": "Sam Willis",
   "license": "MIT",
@@ -50,9 +50,6 @@
     "dist",
     "src"
   ],
-  "dependencies": {
-    "fractional-indexing": "^3.4.0"
-  },
   "peerDependencies": {
     "typescript": ">=4.7"
   },
@@ -63,6 +60,7 @@
   },
   "devDependencies": {
     "@vitest/coverage-istanbul": "^5.1.0",
+    "fractional-indexing": "^3.4.0",
     "temporal-polyfill": "^0.3.2"
   }
 }

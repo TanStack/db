@@ -1,15 +1,21 @@
 /**
  * The finite grammars, the nullable-order model and its palette, and the
  * initial-settlement model and check of
- * `ordered-lifecycle-oracle.property.test.ts`, moved unchanged so that the
+ * `ordered-lifecycle-oracle.property.test.ts` were moved unchanged so that the
  * grammar and model checks in `ordered-lifecycle-model.test.ts` can read
  * them. That oracle file states the law and its authority. This module
- * registers no tests.
+ * registers no tests. Its cleanup/restart plan and independent window
+ * expectation additionally serve that existing generated lifecycle campaign.
  */
 import { isDeepStrictEqual } from 'node:util'
 import { expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { fullSourceFeatures } from './ordered-lifecycle-support.js'
+import { numericWindowExpectation } from './pagination-model-oracle.js'
+import type {
+  NumericWindowOptions,
+  PaginationWindow,
+} from './pagination-model-oracle.js'
 import type {
   InitialSettlementObservation,
   InitialSettlementShape,
@@ -32,6 +38,105 @@ export type Scenario = {
   nullable?: { primary: OrderTerm; secondary: OrderTerm }
   repair?: boolean
 }
+
+/**
+ * A second receiving history accompanies every original lifecycle history.
+ * Its numeric coordinates project the same generated offset and step into
+ * finite source rows and small authored windows; no extra random draw replaces
+ * an old history. Both partial-field orientations run on fresh collections.
+ */
+export type DeferredWindowRestartPlan = {
+  omitted: `offset` | `limit`
+  rows: Array<{ id: number; rank: number }>
+  initial: PaginationWindow
+  oldDeferred: NumericWindowOptions
+  replacement: PaginationWindow
+  partial: NumericWindowOptions
+}
+
+export function deferredWindowRestartPlan(
+  scenario: Scenario,
+  omitted: DeferredWindowRestartPlan[`omitted`],
+): DeferredWindowRestartPlan {
+  const offset = scenario.rankOffset ?? 0
+  const magnitude = Math.abs(offset)
+  const step = scenario.rankStep ?? 1
+  return {
+    omitted,
+    rows: Array.from({ length: 12 + (magnitude % 13) }, (_, index) => ({
+      id: index + 1,
+      rank: offset + step * (index + 1),
+    })),
+    initial: { offset: magnitude % 2, limit: 1 + (step % 3) },
+    oldDeferred:
+      omitted === `limit`
+        ? { limit: 1 + ((step + 2) % 6) }
+        : { offset: (magnitude + 1) % 4 },
+    replacement: { offset: magnitude % 4, limit: 1 + (step % 6) },
+    partial:
+      omitted === `limit`
+        ? { offset: Math.floor(magnitude / 4) % 6 }
+        : { limit: 1 + (Math.floor(magnitude / 4) % 6) },
+  }
+}
+
+/**
+ * Atomic publication gives each admitted partial call the newest requested
+ * bounds. Cleanup retires the old call; its later rejection cannot change the
+ * replacement call's inherited field. The numeric model independently admits
+ * each authored window; sort/slice judges the final public rows.
+ */
+export function deferredWindowRestartExpectation(
+  plan: DeferredWindowRestartPlan,
+): {
+  initialRows: Array<{ id: number; rank: number }>
+  window: PaginationWindow
+  rows: Array<{ id: number; rank: number }>
+} {
+  const apply = (initial: PaginationWindow, bounds: NumericWindowOptions) =>
+    numericWindowExpectation({
+      ranks: plan.rows.map(({ rank }) => rank),
+      initialOffset: initial.offset,
+      initialLimit: initial.limit,
+      bounds,
+    }).window
+  const replacement = apply(plan.initial, plan.replacement)
+  const window = apply(replacement, plan.partial)
+  const ordered = [...plan.rows].sort((left, right) => left.rank - right.rank)
+  return {
+    initialRows: ordered.slice(
+      plan.initial.offset,
+      plan.initial.offset + plan.initial.limit,
+    ),
+    window,
+    rows: ordered.slice(window.offset, window.offset + window.limit),
+  }
+}
+
+export const deferredWindowRestartStates = [
+  `old replay rejection preserves requested limit`,
+  `old replay rejection preserves requested offset`,
+] as const
+
+// Both wider replacement bounds and a different replacement offset survive
+// shrinking; every other original lifecycle coordinate stays in the product.
+export const deferredWindowRestartConstructions =
+  deferredWindowRestartStates.map((state, index) => ({
+    name: state,
+    enters: [state],
+    build: (base: Scenario): Scenario => {
+      const magnitude = Math.abs(base.rankOffset ?? 0)
+      const bucket = Math.min(249, Math.floor(magnitude / 4))
+      return {
+        ...base,
+        window: index === 0 ? `keep` : `widen`,
+        rankOffset:
+          ((base.rankOffset ?? 0) < 0 ? -1 : 1) *
+          (bucket * 4 + 2 + (magnitude % 2)),
+        rankStep: 3 + ((base.rankStep ?? 1) % 3),
+      }
+    },
+  }))
 
 export function compareNullable(
   left: unknown,
@@ -119,13 +224,20 @@ export function expectedInitialSettlementObservation(
 export function assertInitialSettlementObservation(
   observed: InitialSettlementObservation,
   settlement: InitialSettlementShape,
+  options?: { allowColdLoaderAsync?: boolean },
 ): void {
   const expected = expectedInitialSettlementObservation(settlement)
-  if (!isDeepStrictEqual(observed, expected)) {
-    throw new Error(
-      `Expected ${JSON.stringify(expected)}, received ${JSON.stringify(observed)}`,
-    )
+  if (isDeepStrictEqual(observed, expected)) return
+  if (
+    options?.allowColdLoaderAsync &&
+    settlement === `synchronous` &&
+    isDeepStrictEqual(observed, expectedInitialSettlementObservation(`promise`))
+  ) {
+    return
   }
+  throw new Error(
+    `Expected ${JSON.stringify(expected)}, received ${JSON.stringify(observed)}`,
+  )
 }
 
 export const initialSettlementCells = ([`eager`, `off`] as const).flatMap(

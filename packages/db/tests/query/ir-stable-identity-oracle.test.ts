@@ -6,13 +6,16 @@
 // projected identities with that same denotation.
 // The generated properties check canonical boolean forms, IN candidates as a
 // set, alias renaming, and reference-valued captures against inputs they read.
-// Fixed scenarios and literal identities live in ir-stable-identity.test.ts.
+// The production driver compiles through the public entry point, including
+// cold IR that no builder registered. Fixed scenarios and literal identities
+// live in ir-stable-identity.test.ts.
 import { describe, expect } from 'vitest'
 import fc from 'fast-check'
 import { createCollection } from '../../src/collection/index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import {
   BaseQueryBuilder,
+  compileExpression,
   createLiveQueryCollection,
   groupKeys,
   include,
@@ -34,7 +37,6 @@ import {
   gt,
   sum,
 } from '../../src/query/builder/functions.js'
-import { compileExpression } from '../../src/query/compiler/evaluators.js'
 import {
   getLoadSubsetDemandKey,
   getQueryIdentity,

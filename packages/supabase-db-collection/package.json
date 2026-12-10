@@ -1,0 +1,70 @@
+{
+  "name": "@tanstack/supabase-db-collection",
+  "version": "1.0.0-rc.1.1",
+  "description": "Supabase collection for TanStack DB",
+  "author": "Supabase <support@supabase.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TanStack/db.git",
+    "directory": "packages/supabase-db-collection"
+  },
+  "homepage": "https://tanstack.com/db",
+  "keywords": [
+    "supabase",
+    "postgrest",
+    "realtime",
+    "optimistic",
+    "typescript"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite build --watch",
+    "lint": "eslint . --fix",
+    "test": "vitest run",
+    "test:build": "node ../../scripts/check-built-package.mjs",
+    "test:oracles:browser": "vitest run --config vitest.browser-oracles.config.ts",
+    "test:oracles": "vitest run --coverage.enabled=false tests/eager-live-source-oracle.property.test.ts tests/eager-reload-oracle.property.test.ts tests/persisted-startup-oracle.property.test.ts tests/patch-concurrency-oracle.property.test.ts tests/mutation-confirmation-oracle.property.test.ts tests/query-client-ownership-oracle.property.test.ts tests/db-client-routing-oracle.property.test.ts tests/realtime-receipt-oracle.property.test.ts tests/query-once-aggregate-oracle.property.test.ts",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts"
+  },
+  "type": "module",
+  "main": "dist/cjs/index.cjs",
+  "module": "dist/esm/index.js",
+  "types": "dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.cts",
+        "default": "./dist/cjs/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "src"
+  ],
+  "dependencies": {
+    "@standard-schema/spec": "^1.1.0",
+    "@supabase/postgrest-js": "^2.107.0",
+    "@tanstack/db": "workspace:*",
+    "@tanstack/query-db-collection": "workspace:*"
+  },
+  "peerDependencies": {
+    "@supabase/supabase-js": "^2.74.0",
+    "@tanstack/query-core": "^5.90.15",
+    "typescript": ">=4.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.0",
+    "@supabase/supabase-js": "^2.107.0",
+    "@tanstack/query-core": "^5.107.1",
+    "@vitest/coverage-istanbul": "^5.1.0",
+    "zod": "^4.6.7"
+  }
+}

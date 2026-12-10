@@ -746,6 +746,7 @@ oracleProperty({
       path: ['postId'],
       collectionId: comments.id,
       initialKeys: new Set(),
+      SubsetDemandController,
     }
     const outcomes: Array<string> = []
     let delivering = false
@@ -825,7 +826,6 @@ oracleProperty({
           { actual, expected },
         )
   },
-
 })
 
 // A provider may reenter demand admission before returning from loadSubset.
@@ -980,6 +980,7 @@ oracleProperty({
       path: ['postId'],
       collectionId: comments.id,
       initialKeys: new Set(),
+      SubsetDemandController,
     }
     const applied = () => [...comments.base.keys()].sort((a, b) => a - b)
     try {
@@ -1229,6 +1230,7 @@ oracleProperty({
       path: ['postId'],
       collectionId: 'snapshot-admission',
       initialKeys: new Set(),
+      SubsetDemandController,
     }
     try {
       let initialFailure: { name: string; message: string } | null = null
@@ -1333,7 +1335,7 @@ oracleProperty({
         name: `${snapshotAdmissionEnvironmentState(cell)}: rejects missing environment reach`,
         law: snapshotAdmissionLaw,
         history: { constructed: snapshotAdmissionEnvironmentState(cell) },
-      corrupt: (trace: ReadonlyArray<Observation>) =>
+        corrupt: (trace: ReadonlyArray<Observation>) =>
           trace.filter(
             ({ checkpoint, value }) =>
               checkpoint !== 'reach' ||
@@ -1493,6 +1495,7 @@ oracleProperty({
       path: ['postId'],
       collectionId: comments.id,
       initialKeys: new Set(),
+      SubsetDemandController,
     }
     const setDemand = (keys: Array<number>) => {
       const receipt = { outcome: 'pending' }
@@ -1684,6 +1687,7 @@ oracleProperty({
       path: ['parentId'],
       collectionId: source.collection.id,
       initialKeys: new Set(),
+      SubsetDemandController,
     }
     const receipt = { outcome: 'absent' }
     const callback = { enabled: false, entered: false, reported: false }
@@ -1965,6 +1969,7 @@ oracleProperty({
       path: ['postId'],
       collectionId: comments.id,
       initialKeys: new Set(),
+      SubsetDemandController,
     }
     function admitCurrent() {
       if (!retiring || reentry.entered) return
@@ -2193,6 +2198,7 @@ oracleProperty({
       path: ['postId'],
       collectionId: comments.id,
       initialKeys: new Set(),
+      SubsetDemandController,
     }
     let outcome = 'pending'
     let replay = 'pending'
@@ -2389,6 +2395,7 @@ oracleProperty({
       path: ['parentId'],
       collectionId: provider.collection.id,
       initialKeys: new Set(),
+      SubsetDemandController,
     }
     const laterPlan = { ...plan, id: 'after-replay-coverage' }
     const laterKey = keys.at(-1)! + 1
@@ -2813,6 +2820,7 @@ async function expectDemandReactivationRetriesAfterReleaseFailure(
   })
   const controller = new SubsetDemandController()
   const plan: LazyDemandPlan = {
+    SubsetDemandController,
     id: `release-failure-retry`,
     path: [`postId`],
     collectionId: comments.id,

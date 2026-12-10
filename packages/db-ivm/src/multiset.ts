@@ -1,5 +1,5 @@
 import { chunkedArrayPush } from './utils.js'
-import { hash } from './hashing/index.js'
+import { equalHashValues, hash } from './hashing/hash.js'
 
 export type MultiSetArray<T> = Array<[T, number]>
 export type KeyedData<T> = [key: string, value: T]
@@ -126,7 +126,7 @@ export class MultiSet<T> {
           __oracleProbe?: (name: string, condition: unknown) => void
         }
       ).__oracleProbe?.(`db-ivm#primitive-identity`, !requireHash)
-    if (!requireHash) return consolidateBy(inner, (data) => data, true)
+    if (!requireHash) return consolidateBy(inner, (data) => data)
     probing &&
       (
         globalThis as {
@@ -149,7 +149,7 @@ export class MultiSet<T> {
             !(typeof data[0] === `string` || typeof data[0] === `number`),
         ),
       )
-    return consolidateBy(inner, hash)
+    return consolidateBy(inner, hash, equalHashValues)
   }
 
   extend(other: MultiSet<T> | MultiSetArray<T>): void {
@@ -233,24 +233,29 @@ function consolidateKeyed<T>(inner: MultiSetArray<T>): MultiSet<T> {
 }
 
 /**
- * Sums multiplicities of records with the same identity, keeping the first
- * record seen for each identity (or its Map key, which writes -0 as 0, when
- * `keepIdentity` is set) and dropping records whose sum is zero.
+ * Sums multiplicities of records with the same identity and drops records
+ * whose sum is zero. Without `same`, the identity is the record itself, kept as
+ * a Map key would be (-0 as 0). With `same`, the identity is
+ * a digest that only finds candidates: two records of different structure can
+ * share one, so a hit is confirmed by `same` and the first record seen is kept.
  */
 function consolidateBy<T>(
   inner: MultiSetArray<T>,
   identityOf: (data: T) => unknown,
-  keepIdentity = false,
+  same?: (left: T, right: T) => boolean,
 ): MultiSet<T> {
   // Read by this function's development-only oracle probes, as above.
   const probing =
     typeof process === `undefined`
       ? false
       : process.env.NODE_ENV !== `production`
-  const consolidated = new Map<unknown, [T, number]>()
+  const consolidated = new Map<unknown, Array<[T, number]>>()
+  const result: MultiSetArray<T> = []
   for (const [data, multiplicity] of inner) {
     const identity = identityOf(data)
-    const entry = consolidated.get(identity)
+    let bucket = consolidated.get(identity)
+    if (!bucket) consolidated.set(identity, (bucket = []))
+    const entry = same ? bucket.find(([held]) => same(held, data)) : bucket[0]
     // Development-only oracle probe; a production build removes it.
     probing &&
       (
@@ -259,12 +264,15 @@ function consolidateBy<T>(
         }
       ).__oracleProbe?.(`db-ivm#records-merged`, entry !== undefined)
     if (entry) entry[1] += multiplicity
-    else consolidated.set(identity, [data, multiplicity])
+    else {
+      // A Map key writes -0 as 0; the retained primitive does the same.
+      const fresh: [T, number] = [
+        same ? data : identity === 0 ? (0 as T) : (identity as T),
+        multiplicity,
+      ]
+      bucket.push(fresh)
+      result.push(fresh)
+    }
   }
-  const result: MultiSetArray<T> = []
-  for (const [identity, [data, multiplicity]] of consolidated) {
-    if (multiplicity !== 0)
-      result.push([keepIdentity ? (identity as T) : data, multiplicity])
-  }
-  return new MultiSet(result)
+  return new MultiSet(result.filter(([, multiplicity]) => multiplicity !== 0))
 }

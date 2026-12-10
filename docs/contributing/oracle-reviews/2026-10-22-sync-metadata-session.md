@@ -1097,6 +1097,14 @@ Evidence:
   now registers with a literal `owns` list and an inline check; its 20 units
   pass unchanged.
 
+Merge with `main` (December 10). Main's #2493 already makes each row that a
+storage read applies known (`applyStoredRow` records the key while unknown
+writes hold). With `noteKeysRead` disabled on the merged tree, the persisted
+session oracle, the missing-row oracle and the fixed witnesses pass 439 of
+439, the fixed replay of this history included. `noteKeysRead` was
+therefore removed. The reach and the fixed replay stay: they failed on
+`d3aec600e` and now guard main's mechanism.
+
 ## Open
 
 - **Held-cleanup retention witnesses race on CI.** `does not publish a

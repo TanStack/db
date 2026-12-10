@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { compileSingleRowExpression } from '../../../src/query/compiler/evaluators.js'
-import { Func, PropRef, Value } from '../../../src/query/ir.js'
+import { eq, inArray } from '../../../src/query/builder/functions.js'
+import { PropRef, Value } from '../../../src/query/ir.js'
+
+const makeOp = (op: string, left: PropRef, right: Value) =>
+  op === `in` ? inArray(left, right) : eq(left, right)
 
 const cases = [0, 129, 65536].flatMap((size) =>
   [`eq`, `in`].flatMap((operator) =>
@@ -54,10 +58,11 @@ describe(`binary equality work`, () => {
         right = Buffer.from(right.buffer, right.byteOffset, right.byteLength)
       const expected = shape === `equal` || shape === `offset`
       const evaluate = compileSingleRowExpression(
-        new Func(operator, [
+        makeOp(
+          operator,
           new PropRef([`blob`]),
           new Value(operator === `in` ? [null, right] : right),
-        ]),
+        ),
       )
       const observed = measureEncoding(() => evaluate({ blob: left }))
       expect(observed.result).toBe(expected)
@@ -71,10 +76,11 @@ describe(`binary equality work`, () => {
       const left = new Uint8Array(1024 * 1024).fill(65)
       const right = left.slice()
       const evaluate = compileSingleRowExpression(
-        new Func(operator, [
+        makeOp(
+          operator,
           new PropRef([`blob`]),
           new Value(operator === `in` ? [right] : right),
-        ]),
+        ),
       )
       const equal = measureEncoding(() => evaluate({ blob: left }))
       expect(equal).toEqual({ result: true, bytes: 0 })
@@ -95,10 +101,11 @@ describe(`binary equality work`, () => {
         [text, bytes],
       ]) {
         const evaluate = compileSingleRowExpression(
-          new Func(operator, [
+          makeOp(
+            operator,
             new PropRef([`value`]),
             new Value(operator === `in` ? [right] : right),
-          ]),
+          ),
         )
         expect(evaluate({ value: left })).toBe(false)
       }

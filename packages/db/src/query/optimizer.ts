@@ -123,6 +123,7 @@
 import { deepEquals } from '../utils.js'
 import { CannotCombineEmptyExpressionListError } from '../errors.js'
 import { findAggregate } from './compiler/find-aggregate.js'
+
 import {
   Func,
   PropRef,
@@ -370,25 +371,26 @@ function getNullableJoinSources(query: QueryIR): Set<string> {
  * @returns A new QueryIR with optimizations applied
  */
 function applyRecursiveOptimization(query: QueryIR): QueryIR {
-  // First, recursively optimize any existing subqueries
-  const subqueriesOptimized = {
+  return applySingleLevelOptimization(
+    mapQuerySources(query, applyRecursiveOptimization),
+  )
+}
+
+/** Rewrite FROM and JOIN placements in source order without changing clauses. */
+function mapQuerySources(
+  query: QueryIR,
+  transform: (query: QueryIR) => QueryIR,
+  collapse = false,
+): QueryIR {
+  return {
     ...query,
-    from: optimizeNestedFrom(query.from),
-    join: query.join?.map((joinClause) => ({
-      ...joinClause,
-      from:
-        joinClause.from.type === `queryRef`
-          ? new QueryRefClass(
-              applyRecursiveOptimization(joinClause.from.query),
-              joinClause.from.alias,
-              joinClause.from.bindingId,
-            )
-          : joinClause.from,
+    from: mapFromQueries(query.from, transform, collapse),
+    join: query.join?.map((join) => ({
+      ...join,
+      from: mapFromQueries(join.from, transform, collapse) as
+        CollectionSourceRef | QueryRefClass,
     })),
   }
-
-  // Then apply single-level optimization to this query
-  return applySingleLevelOptimization(subqueriesOptimized)
 }
 
 /**
@@ -456,69 +458,7 @@ function applySingleLevelOptimization(query: QueryIR): QueryIR {
  * @returns A new QueryIR with redundant subqueries removed
  */
 function removeRedundantSubqueries(query: QueryIR): QueryIR {
-  return {
-    ...query,
-    from: removeRedundantFromClause(query.from),
-    join: query.join?.map((joinClause) => ({
-      ...joinClause,
-      from: removeRedundantJoinFromClause(joinClause.from),
-    })),
-  }
-}
-
-/**
- * Removes redundant subqueries from a FROM clause.
- *
- * @param from - The FROM clause to process
- * @returns A FROM clause with redundant subqueries removed
- */
-function removeRedundantFromClause(from: From): From {
-  if (from.type === `unionFrom`) {
-    return new UnionFromClass(
-      from.sources.map((source) => removeRedundantFromClause(source) as any),
-    )
-  }
-
-  if (from.type === `unionAll`) {
-    return new UnionAllClass(
-      from.queries.map((branch) => removeRedundantSubqueries(branch)),
-    )
-  }
-
-  if (from.type === `collectionRef` || from.type === `descriptorRef`) {
-    return from
-  }
-
-  const processedQuery = removeRedundantSubqueries(from.query)
-
-  // Check if this subquery is redundant
-  if (
-    isRedundantSubquery(processedQuery) &&
-    from.alias === getFirstFromAlias(processedQuery)
-  ) {
-    // Return the inner query's FROM clause with this alias
-    const innerFrom = removeRedundantFromClause(processedQuery.from)
-    if (
-      innerFrom.type === `collectionRef` ||
-      innerFrom.type === `descriptorRef`
-    ) {
-      // A user-declared wrapper has its own lexical binding. Collapsing it
-      // would leave outer references pointing at a binding no longer present.
-      return innerFrom.bindingId === from.bindingId
-        ? innerFrom
-        : new QueryRefClass(processedQuery, from.alias, from.bindingId)
-    } else if (innerFrom.type === `queryRef`) {
-      return new QueryRefClass(innerFrom.query, from.alias, from.bindingId)
-    }
-  }
-
-  return new QueryRefClass(processedQuery, from.alias, from.bindingId)
-}
-
-function removeRedundantJoinFromClause(
-  from: CollectionSourceRef | QueryRefClass,
-): CollectionSourceRef | QueryRefClass {
-  return removeRedundantFromClause(from) as CollectionSourceRef | QueryRefClass
+  return mapQuerySources(query, removeRedundantSubqueries, true)
 }
 
 /**
@@ -841,31 +781,6 @@ function applyOptimizations(
   return optimizedQuery
 }
 
-/**
- * Helper function to create a deep copy of a QueryIR object for immutability.
- *
- * This ensures that all optimizations create new objects rather than modifying
- * existing ones, preventing infinite recursion and shared reference issues.
- *
- * @param query - QueryIR to deep copy
- * @returns New QueryIR object with all nested objects copied
- */
-function deepCopyQuery(query: QueryIR): QueryIR {
-  return {
-    ...copyClauseArrays(query),
-    from: deepCopyFrom(query.from),
-    join: query.join
-      ? query.join.map((joinClause) => ({
-          type: joinClause.type,
-          on: joinClause.on,
-          from: deepCopyFrom(joinClause.from) as
-            CollectionSourceRef | QueryRefClass,
-        }))
-      : undefined,
-    where: query.where ? [...query.where] : undefined,
-  }
-}
-
 /** A copy of the query whose clause arrays are new arrays. */
 function copyClauseArrays(query: QueryIR): QueryIR {
   return {
@@ -878,56 +793,62 @@ function copyClauseArrays(query: QueryIR): QueryIR {
   }
 }
 
-function deepCopyFrom(from: From): From {
-  // Share source refs: their SourceId is the compiled input identity.
-  if (from.type === `collectionRef` || from.type === `descriptorRef`) {
-    return from
-  }
-
-  if (from.type === `queryRef`) {
-    return new QueryRefClass(
-      deepCopyQuery(from.query),
-      from.alias,
-      from.bindingId,
-    )
-  }
-
-  if (from.type === `unionAll`) {
-    return new UnionAllClass(
-      from.queries.map((branch) => deepCopyQuery(branch)),
-    )
-  }
-
-  return new UnionFromClass(
-    from.sources.map(
-      (source: CollectionSourceRef | QueryRefClass) =>
-        deepCopyFrom(source) as any,
-    ),
-  )
-}
-
-function optimizeNestedFrom(from: From): From {
-  if (from.type === `queryRef`) {
-    return new QueryRefClass(
-      applyRecursiveOptimization(from.query),
-      from.alias,
-      from.bindingId,
-    )
+/** Rewrite nested queries while retaining concrete Collection source identities. */
+function mapFromQueries(
+  from: From,
+  transform: (query: QueryIR) => QueryIR,
+  collapse = false,
+): From {
+  // Each pass keeps its former classification order: rewriting recognizes
+  // QueryRef first, while collapsing checks union containers before leaves.
+  if (!collapse && from.type === `queryRef`) {
+    return new QueryRefClass(transform(from.query), from.alias, from.bindingId)
   }
 
   if (from.type === `unionFrom`) {
     return new UnionFromClass(
-      from.sources.map((source) => optimizeNestedFrom(source) as any),
+      from.sources.map(
+        (source) =>
+          mapFromQueries(source, transform, collapse) as
+            CollectionSourceRef | QueryRefClass,
+      ),
     )
   }
 
   if (from.type === `unionAll`) {
-    return new UnionAllClass(
-      from.queries.map((branch) => applyRecursiveOptimization(branch)),
-    )
+    return new UnionAllClass(from.queries.map((branch) => transform(branch)))
   }
 
-  return from
+  if (
+    !collapse ||
+    from.type === `collectionRef` ||
+    from.type === `descriptorRef`
+  ) {
+    return from
+  }
+
+  const processedQuery = transform(from.query)
+
+  if (
+    isRedundantSubquery(processedQuery) &&
+    from.alias === getFirstFromAlias(processedQuery)
+  ) {
+    const innerFrom = mapFromQueries(processedQuery.from, transform, true)
+    if (
+      innerFrom.type === `collectionRef` ||
+      innerFrom.type === `descriptorRef`
+    ) {
+      // A user-declared wrapper has its own lexical binding. Collapsing it
+      // would leave outer references pointing at a binding no longer present.
+      return innerFrom.bindingId === from.bindingId
+        ? innerFrom
+        : new QueryRefClass(processedQuery, from.alias, from.bindingId)
+    } else if (innerFrom.type === `queryRef`) {
+      return new QueryRefClass(innerFrom.query, from.alias, from.bindingId)
+    }
+  }
+
+  return new QueryRefClass(processedQuery, from.alias, from.bindingId)
 }
 
 function getFirstFromAlias(query: QueryIR): string | undefined {
@@ -961,25 +882,14 @@ function optimizeFromWithTracking(
   }
 
   if (from.type === `unionAll`) {
-    return new UnionAllClass(
-      from.queries.map((branch) => deepCopyQuery(branch)),
-    )
+    return from
   }
 
   const whereClause = singleSourceClauses.get(from.alias)
 
   if (!whereClause) {
-    // No optimization needed. Keep the source ref itself: its sourceId is
-    // the compiled input identity, and a copy would lose it.
-    if (from.type === `collectionRef` || from.type === `descriptorRef`) {
-      return from
-    }
-    // Must be queryRef due to type system
-    return new QueryRefClass(
-      deepCopyQuery(from.query),
-      from.alias,
-      from.bindingId,
-    )
+    // Unchanged source trees are immutable inputs to later rewriting passes.
+    return from
   }
 
   if (from.type === `collectionRef` || from.type === `descriptorRef`) {
@@ -997,27 +907,20 @@ function optimizeFromWithTracking(
   // We need to be careful about pushing WHERE clauses into subqueries that already have
   // aggregates, HAVING, or ORDER BY + LIMIT since that could change their semantics
   if (!isSafeToPushIntoExistingSubquery(from.query, whereClause, from.alias)) {
-    // Return a copy without optimization to maintain immutability
+    // Keep the unchanged source; later rewrites copy before replacing clauses
     // Do NOT mark as optimized since we didn't actually optimize it
-    return new QueryRefClass(
-      deepCopyQuery(from.query),
-      from.alias,
-      from.bindingId,
-    )
+    return from
   }
 
   // Skip pushdown when a clause references a field that only exists via a renamed
   // projection inside the subquery; leaving it outside preserves the alias mapping.
   if (referencesAliasWithRemappedSelect(from.query, whereClause, from.alias)) {
-    return new QueryRefClass(
-      deepCopyQuery(from.query),
-      from.alias,
-      from.bindingId,
-    )
+    return from
   }
 
   // Add the WHERE clause to the existing subquery
-  // Create a deep copy to ensure immutability
+  // The optimizer never mutates a retained input. Copy the changed query and
+  // replace its WHERE array; unchanged nested plans can remain shared.
   const existingWhere = from.query.where || []
   const remappedWhere = remapWhereForSubquery(
     from.query,
@@ -1025,14 +928,10 @@ function optimizeFromWithTracking(
     from.alias,
   )
   if (remappedWhere === undefined) {
-    return new QueryRefClass(
-      deepCopyQuery(from.query),
-      from.alias,
-      from.bindingId,
-    )
+    return from
   }
   const optimizedSubQuery: QueryIR = {
-    ...deepCopyQuery(from.query),
+    ...from.query,
     where: [...existingWhere, remappedWhere],
   }
   actuallyOptimized.add(from.alias) // Mark as successfully optimized

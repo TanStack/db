@@ -37,6 +37,41 @@ oracle guide below and a small [instrument library](docs/contributing/instrument
 that is also available for other design work. Select instruments as needed;
 routine work does not require a full instrument sequence.
 
+<!-- BEGIN @tanstack/oracles (template 4) -->
+
+### Installed oracle skills and gap checks
+
+The root workspace pins `@tanstack/oracles` and its ESLint plugin to the
+same commit. Use the skills shipped with that pin:
+
+- Before exploring an oracle or proposing laws, read
+  `node_modules/@tanstack/oracles/skills/oracles-explore/SKILL.md`.
+- Before changing an oracle or production code it owns, read
+  `node_modules/@tanstack/oracles/skills/oracles-design/SKILL.md`.
+- Before reviewing oracle work, read
+  `node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md`.
+- Before acting on review findings, read
+  `node_modules/@tanstack/oracles/skills/oracles-evaluate-review/SKILL.md`.
+- When setting up or upgrading the tools, read
+  `node_modules/@tanstack/oracles/skills/oracles-setup/SKILL.md`.
+
+Read each applicable skill in full. The checked-in pointers under
+`.agents/skills/` and `.claude/skills/` resolve to the installed version.
+The package Vitest configs discover oracle tests in
+`packages/*/tests/**/*oracle*.test.ts`. Some owners share models and drivers
+in other `*oracle*` modules.
+
+Run `pnpm gap-report --package <package-dir> --source <package-relative-source-list> --seed <seed>`
+on the owned production files. Rebuild any changed workspace dependencies
+before the SQLite gap check, for example `pnpm --filter @tanstack/db build`
+after a core edit. The gap runner bundles the dependency's built export.
+Keep the seed fixed when comparing reports and retain the final report link
+or run identifier in the evidence. A passing Vitest run supplies RED/GREEN
+evidence. Run the gap check as well before claiming mutation coverage.
+Run `pnpm lint:changed` and typecheck the affected packages.
+
+<!-- END @tanstack/oracles -->
+
 ## How oracle work is scored
 
 Every behavior change in an area that an oracle owns has two possible paths.
@@ -44,6 +79,17 @@ The maintainer runs hostile auditors on every pull request. The auditors look
 for the shortcuts listed below and report each one. Pick the path with this in
 mind: a shortcut does not finish the task sooner. It moves the work into
 review, where it costs more.
+
+### Installed oracle skills
+
+For work with `@tanstack/oracles`, read the installed skill that matches the
+task. The repository-specific oracle guidance above also applies.
+
+- Explore an area and propose laws using [`oracles-explore`](node_modules/@tanstack/oracles/skills/oracles-explore/SKILL.md).
+- Design or change an oracle or its owned code using [`oracles-design`](node_modules/@tanstack/oracles/skills/oracles-design/SKILL.md).
+- Review oracle work using [`oracles-review`](node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md).
+- Evaluate review findings using [`oracles-evaluate-review`](node_modules/@tanstack/oracles/skills/oracles-evaluate-review/SKILL.md).
+- Set up or refresh the oracle tools using [`oracles-setup`](node_modules/@tanstack/oracles/skills/oracles-setup/SKILL.md).
 
 ### The oracle migration and gap ratchet
 

@@ -1,14 +1,12 @@
+import { compileSingleRowExpression } from '../query/compiler/public-evaluators.js'
+import { toBooleanPredicate } from '../query/compiler/evaluators.js'
 import {
-  compileSingleRowExpression,
-  toBooleanPredicate,
-} from '../query/compiler/evaluators.js'
-import {
-  findIndexForField,
-  optimizeExpressionWithIndexes,
+  ensureCollectionIndexForField,
+  findCollectionIndex,
+  optimizeCollectionExpression,
   supportsOrderedIndexStructure,
   supportsOrderedRange,
-} from '../utils/index-optimization.js'
-import { ensureIndexForField } from '../indexes/auto-index.js'
+} from '../indexes/index-runtime.js'
 import { getPropRefPropertyPath } from '../query/ir.js'
 import {
   equalityConjunct,
@@ -125,6 +123,20 @@ export function currentStateAsChanges<
     return result
   }
 
+  const collectByKeys = (
+    keys: Iterable<TKey>,
+    filter?: (value: WithVirtualProps<T, TKey>) => boolean,
+  ) => {
+    const changes: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
+    for (const key of keys) {
+      const value = collection.get(key)
+      if (value !== undefined && (filter?.(value) ?? true)) {
+        changes.push({ type: `insert`, key, value })
+      }
+    }
+    return changes
+  }
+
   // Validate that limit without orderBy doesn't happen
   if (options.limit !== undefined && !options.orderBy) {
     throw new Error(
@@ -150,24 +162,7 @@ export function currentStateAsChanges<
       options.optimizedOnly,
     )
 
-    if (orderedKeys === undefined) {
-      // `getOrderedKeys` returned undefined because we asked for `optimizedOnly` and there was no index to use
-      return
-    }
-
-    // Convert keys to change messages
-    const result: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
-    for (const key of orderedKeys) {
-      const value = collection.get(key)
-      if (value !== undefined) {
-        result.push({
-          type: `insert`,
-          key,
-          value,
-        })
-      }
-    }
-    return result
+    return orderedKeys && collectByKeys(orderedKeys)
   }
 
   // If no orderBy OR orderBy optimization failed, use where clause optimization
@@ -176,12 +171,12 @@ export function currentStateAsChanges<
     return collectFilteredResults()
   }
 
-  // There's a where clause, let's see if we can use an index
+  const expression = options.where
+  const scan = () =>
+    collectFilteredResults(createFilterFunctionFromExpression(expression))
   try {
-    const expression: BasicExpression<boolean> = options.where
-
     // Try to optimize the query using indexes
-    const optimizationResult = optimizeExpressionWithIndexes(
+    const optimizationResult = optimizeCollectionExpression(
       expression,
       collection,
     )
@@ -193,26 +188,9 @@ export function currentStateAsChanges<
       const filterFn = optimizationResult.isExact
         ? undefined
         : createFilterFunctionFromExpression(expression)
-      const result: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
-      for (const key of optimizationResult.matchingKeys) {
-        const value = collection.get(key)
-        if (value !== undefined && (filterFn?.(value) ?? true)) {
-          result.push({
-            type: `insert`,
-            key,
-            value,
-          })
-        }
-      }
-      return result
-    } else {
-      if (options.optimizedOnly) {
-        return
-      }
-
-      const filterFn = createFilterFunctionFromExpression(expression)
-      return collectFilteredResults(filterFn)
+      return collectByKeys(optimizationResult.matchingKeys, filterFn)
     }
+    if (!options.optimizedOnly) return scan()
   } catch (error) {
     // If anything goes wrong with the where clause, fall back to full scan
     console.warn(
@@ -221,14 +199,8 @@ export function currentStateAsChanges<
         : codedWarning(213, { id: collection.id }),
       error,
     )
-
-    const filterFn = createFilterFunctionFromExpression(options.where)
-
-    if (options.optimizedOnly) {
-      return
-    }
-
-    return collectFilteredResults(filterFn)
+    const filter = createFilterFunctionFromExpression(expression)
+    if (!options.optimizedOnly) return collectFilteredResults(filter)
   }
 }
 
@@ -271,36 +243,21 @@ export function createChangeFilter<
     const filteredChanges: Array<ChangeMessage<T>> = []
 
     for (const change of changes) {
-      if (change.type === `update`) {
-        // For updates, we need to check both old and new values
-        const newValueMatches = filterFn(change.value)
-        const oldValueMatches = change.previousValue
-          ? filterFn(change.previousValue)
-          : false
-
-        if (newValueMatches && oldValueMatches) {
-          // Both old and new match: emit update
-          filteredChanges.push(change)
-        } else if (newValueMatches && !oldValueMatches) {
-          // New matches but old didn't: emit insert
-          filteredChanges.push({
-            ...change,
-            type: `insert`,
-          })
-        } else if (!newValueMatches && oldValueMatches) {
-          // Old matched but new doesn't: emit delete
-          filteredChanges.push({
-            ...change,
-            type: `delete`,
-            value: change.previousValue!, // Use the previous value for the delete
-          })
-        }
-        // If neither matches, don't emit anything
-      } else {
+      const matches = filterFn(change.value)
+      if (change.type !== `update`) {
         // Inserts carry the new row; deletes carry the removed row.
         // Both pass exactly when that row matches the predicate.
-        if (filterFn(change.value)) {
-          filteredChanges.push(change)
+        if (matches) filteredChanges.push(change)
+      } else {
+        // An update emits an insert or delete when it crosses the predicate.
+        const previous = change.previousValue
+        const matchedBefore = previous && filterFn(previous)
+        if (matches) {
+          filteredChanges.push(
+            matchedBefore ? change : { ...change, type: `insert` },
+          )
+        } else if (matchedBefore) {
+          filteredChanges.push({ ...change, type: `delete`, value: previous })
         }
       }
     }
@@ -335,7 +292,7 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
       const compareOpts = buildCompareOptions(clause, collection)
 
       // Ensure index exists for this field
-      ensureIndexForField(
+      ensureCollectionIndexForField(
         fieldPath,
         collection as CollectionImpl<T, TKey>,
         compareOpts,
@@ -343,7 +300,7 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
       )
 
       // Find the index
-      const index = findIndexForField(
+      const index = findCollectionIndex(
         collection,
         fieldPath,
         compareOpts,
@@ -369,51 +326,45 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
     return
   }
 
-  // Fallback: collect all items and sort in memory
-  const allItems: Array<{ key: TKey; value: T }> = []
+  // Evaluate each ordering term only when a comparison needs it.
+  const clauses = orderBy.map((clause) => {
+    const { expression } = clause
+    return {
+      extract:
+        expression.type === `ref`
+          ? (row: Record<string, unknown>) =>
+              readPath(row, expression.path, true)
+          : compileSingleRowExpression(expression),
+      compare: makeComparator(buildCompareOptions(clause, collection)),
+    }
+  })
+  const rows: Array<{
+    key: TKey
+    value: Record<string, unknown>
+    terms: Array<unknown>
+  }> = []
+  const compare = (a: (typeof rows)[number], b: (typeof rows)[number]) => {
+    // Only the first differing order term decides the pair.
+    for (let index = 0; index < clauses.length; index++) {
+      const { extract, compare: compareValues } = clauses[index]!
+      if (index === a.terms.length) a.terms.push(extract(a.value))
+      if (index === b.terms.length) b.terms.push(extract(b.value))
+      const order = compareValues(a.terms[index], b.terms[index])
+      if (order !== 0) return order
+    }
+    return 0
+  }
+
   for (const [key, value] of collection.entries()) {
-    if (whereFilter?.(value) ?? true) {
-      allItems.push({ key, value })
-    }
+    if (whereFilter?.(value) === false) continue
+    rows.push({
+      key,
+      value: value as Record<string, unknown>,
+      terms: [],
+    })
   }
 
-  const clauses = orderBy.map((clause) => ({
-    expression: clause.expression,
-    compare: makeComparator(buildCompareOptions(clause, collection)),
-  }))
-  allItems.sort((a, b) =>
-    clauses.reduce(
-      // Only the first differing order term decides the pair.
-      (result, clause) =>
-        result !== 0
-          ? result
-          : clause.compare(
-              extractValueFromItem(a.value, clause.expression),
-              extractValueFromItem(b.value, clause.expression),
-            ),
-      0,
-    ),
-  )
+  rows.sort(compare)
   // An absent slice end retains every row; map only the selected prefix.
-  return allItems.slice(0, limit).map((item) => item.key)
-}
-
-/**
- * Helper function to extract a value from an item based on an expression
- */
-function extractValueFromItem(item: any, expression: BasicExpression): any {
-  if (expression.type === `ref`) {
-    const propRef = expression
-    let value = item
-    for (const pathPart of propRef.path) {
-      value = value?.[pathPart]
-    }
-    return value
-  } else if (expression.type === `val`) {
-    return expression.value
-  } else {
-    // It must be a function
-    const evaluator = compileSingleRowExpression(expression)
-    return evaluator(item as Record<string, unknown>)
-  }
+  return rows.slice(0, limit).map(({ key }) => key)
 }

@@ -1,10 +1,11 @@
-/** Native SQLite receives the independently specified per-page decode law. */
+/**
+ * Native SQLite receives the independently specified per-page decode law. The
+ * mutation-refusal property of the same suite registers in
+ * `batch-decode-mutation-refusal-oracle.property.test.ts`, so that CI can run
+ * the two properties' parts as separate processes.
+ */
 import { observeNativeBatchDecode } from './batch-decode-driver'
-import {
-  registerNativeBatchDecode,
-  registerNativeMutationRefusal,
-} from './batch-decode-oracle-suite'
-import { observeNativeMutationRefusal } from './batch-decode-mutation-driver'
+import { registerNativeBatchDecode } from './batch-decode-oracle-suite'
 import { openNativeReceivingDatabase } from './native-receiving-host'
 
 registerNativeBatchDecode(
@@ -12,18 +13,5 @@ registerNativeBatchDecode(
   (h, id) => observeNativeBatchDecode(openNativeReceivingDatabase, h, id),
   {
     owns: [`src/powersync.ts#powerSyncCollectionOptions`],
-  },
-)
-
-registerNativeMutationRefusal(
-  `adapter.powersync.batch-decode.mutations`,
-  (history, id) =>
-    observeNativeMutationRefusal(openNativeReceivingDatabase, history, id),
-  {
-    owns: [
-      `src/powersync.ts#powerSyncCollectionOptions`,
-      `src/PowerSyncTransactor.ts#PowerSyncTransactor.applyTransaction`,
-      `src/PendingOperationStore.ts`,
-    ],
   },
 )

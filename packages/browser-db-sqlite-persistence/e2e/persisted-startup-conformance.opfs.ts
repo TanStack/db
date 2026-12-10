@@ -14,6 +14,7 @@ import {
   isStartupRowRead,
   observePersistedStartup,
 } from '../../db-adapter-conformance/tests/persisted-startup-driver'
+import { supabaseStartupAdapter } from '../../supabase-db-collection/tests/persisted-startup-receiving-driver'
 import {
   queryStartupAdapter,
   queryStartupHistories,
@@ -132,6 +133,16 @@ async function run() {
     console.info(`${name}.opfs ${JSON.stringify(reach)}`)
   }
   try {
+    if (new URLSearchParams(location.search).get(`adapter`) === `supabase`) {
+      await receive(`supabase`, supabaseStartupAdapter, queryStartupHistories)
+      artifacts = await startupOPFSArtifacts()
+      window.__persistedStartupConformance = {
+        results,
+        capabilities,
+        artifacts,
+      }
+      return
+    }
     await receive(`query`, queryStartupAdapter, queryStartupHistories)
     await receive(`convex`, convexStartupAdapter, persistedStartupHistories)
     await receive(`electric`, electricStartupAdapter, persistedStartupHistories)

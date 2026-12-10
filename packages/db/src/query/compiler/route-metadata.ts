@@ -11,6 +11,7 @@ import {
 } from './compiler-provenance.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
 import type { NamespacedRow } from '../../types.js'
+import type { IncludeRouting } from './includes-compiler.js'
 
 export function sourceMetadataIdentity(
   metadata: RowMetadata | null | undefined,
@@ -21,7 +22,10 @@ export function sourceMetadataIdentity(
     : VIRTUAL_PROP_NAMES.map((name) => identity.exact(metadata[name]))
 }
 
-export function namespaceIdentity(row: unknown, identity: ValueIdentity): unknown {
+export function namespaceIdentity(
+  row: unknown,
+  identity: ValueIdentity,
+): unknown {
   const route = getRouteMetadata(row)
   return [
     compilerIdentity(row, identity),
@@ -104,6 +108,16 @@ export function getRouteMetadata(value: unknown): RouteMetadata | undefined {
   return (value as { [ROUTE_METADATA]: RouteMetadata })[ROUTE_METADATA]
 }
 
+export function readRouteTag(
+  value: unknown,
+  fieldName: string,
+): IncludeRouting | undefined {
+  const tag = (
+    value as { [INCLUDES_ROUTING]?: Record<string, IncludeRouting> } | undefined
+  )?.[INCLUDES_ROUTING]
+  return tag?.[fieldName]
+}
+
 export function getNamespacedRouteMetadata(
   row: unknown,
   source: string,
@@ -125,11 +139,17 @@ export function attachRouteMetadataToResult(
   producerIdentity?: unknown,
 ): unknown {
   if (identity) {
-    const envelope = Object.defineProperties({}, {
-      [ROUTED_SCALAR_VALUE]: { value },
-      [ROUTE_METADATA]: { value: { correlationKey, parentContext }, enumerable: true },
-      [INCLUDES_PUBLIC_KEY]: { value: publicKey, enumerable: true },
-    })
+    const envelope = Object.defineProperties(
+      {},
+      {
+        [ROUTED_SCALAR_VALUE]: { value },
+        [ROUTE_METADATA]: {
+          value: { correlationKey, parentContext },
+          enumerable: true,
+        },
+        [INCLUDES_PUBLIC_KEY]: { value: publicKey, enumerable: true },
+      },
+    )
     return deriveCompilerValue(envelope, producerIdentity, identity, value)
   }
   if (
@@ -185,13 +205,19 @@ export function wrapInputRow(
 ): NamespacedRow {
   if (!hasInternalState) {
     const result = { [alias]: row } as NamespacedRow
-    return deriveCompilerValue(result, [alias, compilerIdentity(row, identity)], identity)
+    return deriveCompilerValue(
+      result,
+      [alias, compilerIdentity(row, identity)],
+      identity,
+    )
   }
   const scalar = getRoutedScalarMetadata(row)
   const route = scalar ?? getRouteMetadata(row)
   const namespaced = {
     ...getParentContextValue(route?.parentContext),
-    [alias]: scalar ? scalar.value : stripInternalCallbackMetadata(row, identity),
+    [alias]: scalar
+      ? scalar.value
+      : stripInternalCallbackMetadata(row, identity),
   } as NamespacedRow
   if (route)
     attachRouteMetadata(namespaced, route.correlationKey, route.parentContext)
@@ -209,9 +235,17 @@ export function wrapInputRow(
         [alias]: (row as Record<PropertyKey, unknown>)[INCLUDES_ROUTING],
       },
     })
-  return deriveCompilerValue(namespaced,
-    [alias, compilerIdentity(row, identity), sourceMetadataIdentity(metadata, identity),
-      identity.exact(route?.correlationKey), getParentContextIdentity(route?.parentContext)], identity)
+  return deriveCompilerValue(
+    namespaced,
+    [
+      alias,
+      compilerIdentity(row, identity),
+      sourceMetadataIdentity(metadata, identity),
+      identity.exact(route?.correlationKey),
+      getParentContextIdentity(route?.parentContext),
+    ],
+    identity,
+  )
 }
 
 /** Attribution and include routing belong to the namespace, never source data. */
@@ -271,7 +305,9 @@ export function stripInternalCallbackMetadata(
   identity?: ValueIdentity,
 ): unknown {
   const publicValue = compilerPublicValue(value, identity)
-  return publicValue ? publicValue.value : stripInternalMetadata(value, INTERNAL_CALLBACK_KEYS)
+  return publicValue
+    ? publicValue.value
+    : stripInternalMetadata(value, INTERNAL_CALLBACK_KEYS)
 }
 
 function stripInternalMetadata(

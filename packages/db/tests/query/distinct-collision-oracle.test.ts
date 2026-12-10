@@ -24,7 +24,7 @@ import { createCollection } from '../../src/collection/index.js'
 import { collectionOptions } from '../../src/client.js'
 import { processSource } from '../../src/query/compiler/joins.js'
 import { createValueIdentity } from '../../src/query/equality-value-identity.js'
-import { collectExternalRefsFromQuery } from '../../src/query/builder/index.js'
+import { collectExternalRefsFromQuery } from '../../src/query/builder/includes-builder.js'
 import {
   Query,
   add,
@@ -131,7 +131,7 @@ oracleProperty({
     authority: `Live-query ARCHITECTURE.md, Identity and Route-context transport; docs/guides/live-queries.md, Ordering by SELECT Fields.`,
     limits: `Direct collectExternalRefsFromQuery receiver over authored IR declarations. Bound fields, unbound namespaced fields and bound whole sources; twelve expression/source boundaries. This observes the dependency list, not query execution, scope admission or provider behavior.`,
   },
-  owns: [`src/query/builder/index.ts#collectExternalRefsFromQuery`],
+  owns: [`src/query/builder/includes-builder.ts#collectExternalRefsFromQuery`],
   histories: {
     arbitrary: fc.record({
       place: fc.constantFrom(...externalReferencePlaces),
@@ -2699,7 +2699,9 @@ oracleProperty({
                   number,
                 ] => {
                   const value =
-                    weight < 0 ? receiver.sent.get(key)! : receiver.sourceRow(row)
+                    weight < 0
+                      ? receiver.sent.get(key)!
+                      : receiver.sourceRow(row)
                   if (weight < 0) receiver.sent.delete(key)
                   else receiver.sent.set(key, value)
                   return [[key, value], weight]

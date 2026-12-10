@@ -4,6 +4,7 @@ import { createCollection } from '../src/collection/index.js'
 import { createDeferred } from '../src/deferred.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
 import { Func, PropRef, Value } from '../src/query/ir.js'
+import { eq, not } from '../src/query/builder/functions.js'
 import { valueOrderBy } from './collection-subscription-ordered-fixture.js'
 import {
   createLifecycleModel,
@@ -870,9 +871,7 @@ async function runRestartReceiver(
       includeInitialState: false,
       ...(path === `filtered`
         ? {
-            whereExpression: new Func(`not`, [
-              new Func(`eq`, [new PropRef([`id`]), new Value(`b`)]),
-            ]),
+            whereExpression: not(eq(new PropRef([`id`]), new Value(`b`))),
           }
         : {}),
     },

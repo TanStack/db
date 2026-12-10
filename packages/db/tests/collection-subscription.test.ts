@@ -4,12 +4,71 @@ import { createCollection } from '../src/collection/index.js'
 import { CollectionSubscription } from '../src/collection/subscription.js'
 import { createDeferred } from '../src/deferred.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
+import { gt, or } from '../src/query/builder/functions.js'
 import { Func, PropRef, Value } from '../src/query/ir.js'
 import { DeduplicatedLoadSubset } from '../src/query/subset-dedupe.js'
 import { captureMicrotaskErrors, flushPromises } from './utils'
 import type { LoadSubsetOptions } from '../src/types.js'
 
 describe(`CollectionSubscription status tracking`, () => {
+  it.each(
+    [false, true].flatMap((boundedPrefix) =>
+      [false, true].map((trackLoadSubsetPromise) => ({
+        boundedPrefix,
+        trackLoadSubsetPromise,
+      })),
+    ),
+  )(
+    `honors public snapshot options at the call boundary: %j`,
+    async ({ boundedPrefix, trackLoadSubsetPromise }) => {
+      const pending = createDeferred<void>()
+      const collection = createCollection<{ id: number; rank: number }, number>(
+        {
+          getKey: (row) => row.id,
+          syncMode: `on-demand`,
+          sync: {
+            sync: ({ begin, write, commit, markReady }) => {
+              begin()
+              write({ type: `insert`, value: { id: 1, rank: 2 } })
+              write({ type: `insert`, value: { id: 2, rank: 1 } })
+              commit()
+              markReady()
+              return { loadSubset: () => pending.promise }
+            },
+          },
+        },
+      )
+      collection.createIndex((row) => row.rank, { indexType: BTreeIndex })
+      const keys: Array<number> = []
+      const subscription = collection.subscribeChanges((changes) => {
+        keys.push(...changes.map(({ key }) => key))
+      })
+      try {
+        expect(
+          subscription.requestSnapshot({
+            boundedPrefix,
+            trackLoadSubsetPromise,
+            limit: 1,
+            orderBy: [
+              {
+                expression: new PropRef([`rank`]),
+                compareOptions: { direction: `asc`, nulls: `first` },
+              },
+            ],
+          }),
+        ).toBe(true)
+        expect(keys.sort()).toEqual(boundedPrefix ? [2] : [1, 2])
+        expect(subscription.status).toBe(
+          trackLoadSubsetPromise ? `loadingSubset` : `ready`,
+        )
+      } finally {
+        pending.resolve()
+        subscription.unsubscribe()
+        await collection.cleanup()
+      }
+    },
+  )
+
   it.each(
     ([`release`, `restart`] as const).flatMap((boundary) =>
       [false, true].flatMap((rejectOld) =>
@@ -1769,10 +1828,10 @@ describe(`CollectionSubscription status tracking`, () => {
       {
         grouping,
         predicate: `unrouted or`,
-        where: new Func(`or`, [
+        where: or(
           statusA,
           new Func(`eq`, [new PropRef([`status`]), new Value(`z`)]),
-        ]),
+        ),
       },
     ]),
   )(
@@ -1786,7 +1845,7 @@ describe(`CollectionSubscription status tracking`, () => {
         commit: () => void
       }
       const collection = createCollection<Row>({
-        id: `limited-offset-dropped-change-${grouping}-${String(where.name)}`,
+        id: `limited-offset-dropped-change-${grouping}-${where.type === `func` ? where.name : where.type}`,
         getKey: ({ id }) => id,
         syncMode: `on-demand`,
         sync: {
@@ -2838,7 +2897,7 @@ describe(`CollectionSubscription status tracking`, () => {
       const subscription = collection.subscribeChanges(() => {}, {
         includeInitialState: false,
       })
-      const where = new Func(`gt`, [new PropRef([`value`]), new Value(operand)])
+      const where = gt(new PropRef([`value`]), new Value(operand))
 
       expect(() =>
         subscription.requestSnapshot({ where, optimizedOnly: false }),

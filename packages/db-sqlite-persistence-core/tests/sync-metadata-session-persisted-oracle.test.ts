@@ -1,3 +1,6 @@
+import { fc } from '@fast-check/vitest'
+import { createCollection } from '@tanstack/db'
+import { persistedCollectionOptions } from '../src'
 import {
   constructRegime,
   historyRegimes,
@@ -11,17 +14,29 @@ import {
   persistedPeerOnDemandGrammar,
   persistedReadGrammar,
   persistedReadSeedGrammar,
+  persistedReadUnhydratedGrammar,
   persistedSeedGrammar,
   queuedMetadataRepairBatch,
   queuedMetadataRepairInputArbitrary,
+  retiredDemandHeldRowBatch,
+  retiredDemandHeldRowInputArbitrary,
+  retiredDemandReached,
+  retiredDemandStates,
   runSessionHistory,
   seedReinsertReloadReplay,
   sessionHistoryArbitrary,
 } from '../../db/tests/sync-metadata-session-oracle'
-import { oracleProperty } from '../../db/tests/oracle-property'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-property'
 import { createPersistedDriver } from './sync-metadata-session-persisted-driver'
 import {
   registerKeptMetadataDurabilityProperty,
+  registerPeerMetadataObservationProperty,
+  registerReadHoldDurabilityProperty,
   registerSeedReinsertReloadProperty,
 } from './sync-metadata-session-campaign-oracle'
 import {
@@ -30,12 +45,18 @@ import {
   observeSessionRun,
   sessionRunCalibrations,
 } from './sync-metadata-session-runs'
+import {
+  atPersistedOracleCheckpoint,
+  createEventGate,
+  createRecordingAdapter,
+} from './persisted-support'
 import type {
   ConstructedRegime,
   SessionAction,
   SessionGrammar,
 } from '../../db/tests/sync-metadata-session-oracle'
-import type { OwedSessionRun } from './sync-metadata-session-runs'
+import type { Todo, TodoSyncParams } from './persisted-support'
+import type { OwedSessionRun, SessionRun } from './sync-metadata-session-runs'
 
 /**
  * The persisted wrapper is a second production path for the sync metadata
@@ -69,8 +90,8 @@ import type { OwedSessionRun } from './sync-metadata-session-runs'
  * `persisted-peers-full` under full row updates and
  * `persisted-peers-on-demand`, which loads on demand with a demand for every
  * row active from the start. Seeds
- * use a `DbClient` that owns the persisted Collection. Restart and resume
- * reads are outside these production paths.
+ * use a `DbClient` that owns the persisted Collection. The restart campaign
+ * follows two runs of the same Collection. Resume reads stay outside its scope.
  *
  * A peer is a second writer the driver plays. It writes the stored row and
  * metadata directly, takes the next stream position after this tab's
@@ -188,6 +209,7 @@ const sessionProductionPaths: Array<{
       `peer delete notice`,
       `peer reload notice`,
       `named peer write over a held seed`,
+      `peer row update over a held seed`,
       `full reload over a held seed`,
       `peer write during an open insert`,
       `peer write during a hold`,
@@ -201,6 +223,23 @@ const sessionProductionPaths: Array<{
     // `<absent>` where the model owes `{"s":3}`); with it, it passes. It now
     // guards that repair.
     fixed: [
+      {
+        name: `a named peer write of an unchanged row supersedes a held seed`,
+        history: [
+          { type: `seed`, key: 2, narrow: true, bare: true },
+          { type: `rowSet`, key: 1 },
+          { type: `begin` },
+          { type: `peer`, key: 1, notice: `row`, keepsValue: true },
+          { type: `begin` },
+          { type: `collectionSet`, key: `cursor` },
+          { type: `upsert`, key: 1, metadata: false },
+          { type: `peer`, key: 1, notice: `row`, keepsValue: true },
+          { type: `commit` },
+          { type: `begin` },
+          { type: `peer`, key: 2, notice: `row`, keepsValue: true },
+          { type: `seed`, key: 2, narrow: false, bare: true },
+        ],
+      },
       {
         name: `#2317 P8 source-facing metadata witness`,
         history: [
@@ -238,6 +277,7 @@ const sessionProductionPaths: Array<{
       `peer delete notice`,
       `peer reload notice`,
       `named peer write over a held seed`,
+      `peer row update over a held seed`,
       `full reload over a held seed`,
       `peer write during an open insert`,
       `peer write during a hold`,
@@ -258,6 +298,7 @@ const sessionProductionPaths: Array<{
       `peer reload notice`,
       `peer reset notice`,
       `named peer write over a held seed`,
+      `peer row update over a held seed`,
       `full reload over a held seed`,
       `reset over a held seed`,
       `reset that rewrites its rows`,
@@ -752,6 +793,316 @@ oracleProperty<
   timeout: 120_000,
 })
 
+registerPeerMetadataObservationProperty({
+  property: `sync-metadata-session.persisted-observed-peer-metadata`,
+  owns: [`src/persisted.ts`],
+  runHistory: (history, grammar) =>
+    runSessionHistory(grammar, history, () =>
+      createPersistedDriver(
+        true,
+        true,
+        false,
+        true,
+        grammar.fullRows,
+        grammar.onDemand,
+      ),
+    ),
+})
+
+/**
+ * Read-hold durability, abandonment, and failed-load baseline recovery (#2341,
+ * D4/D9/D18/D21/D22). Each batch runs through the controlled persisted driver
+ * with durable metadata traces enabled on every unheld cut and at settlement.
+ */
+registerReadHoldDurabilityProperty({
+  property: `sync-metadata-session.persisted-read-hold-durability`,
+  owns: [`src/persisted.ts`],
+  limits: `Controlled persisted receiver with two rows and one sync run.`,
+  runHistory: (history, grammar, preloadDemand) =>
+    runSessionHistory(grammar, history, () =>
+      createPersistedDriver(
+        true,
+        true,
+        true,
+        false,
+        false,
+        true,
+        preloadDemand,
+      ),
+    ),
+  timeout: 120_000,
+})
+
+// Cleanup ends the first sync run, including its metadata seed authority.
+// The next failed local read recovers metadata from the same durable row
+// beneath the second run's buffered partial update (D4, D9, and D18).
+const restartSeedStates = [`bare seed`, `metadata seed`, `no seed`] as const
+type RestartSeedInput = {
+  seed: (typeof restartSeedStates)[number]
+  narrow: boolean
+  repeats: number
+}
+type RestartSeedRun = {
+  owed: OwedSessionRun
+  history: Array<SessionAction>
+}
+const restartSeedHistory = fc.record({
+  seed: fc.constantFrom(...restartSeedStates),
+  narrow: fc.boolean(),
+  repeats: fc.integer({ min: 1, max: 3 }),
+})
+const restartReachLaw = `the selected seed and failed-read restart ran`
+const reachedRestartSeeds = (
+  trace: Parameters<typeof completedSessionRuns>[0],
+) =>
+  completedSessionRuns(trace)
+    .slice(1)
+    .flatMap((run) => run.facts ?? [])
+
+function restartFacts(
+  first: ReadonlyArray<SessionAction>,
+  second: ReadonlyArray<SessionAction>,
+): ReadonlyArray<string> {
+  const hold = second[0]
+  if (
+    second.length < 5 ||
+    hold?.type !== `hold` ||
+    !hold.read ||
+    !hold.readFails ||
+    second[1]?.type !== `begin` ||
+    second.at(-2)?.type !== `commit` ||
+    second.at(-1)?.type !== `release` ||
+    !second
+      .slice(2, -2)
+      .every(
+        (action) =>
+          action.type === `upsert` &&
+          action.key === 1 &&
+          action.forceUpdate === true &&
+          !action.metadata,
+      )
+  )
+    return []
+  if (first.length === 0) return [`no seed`]
+  const seed = first[0]
+  return first.length === 1 && seed?.type === `seed` && seed.key === 1
+    ? [seed.bare ? `bare seed` : `metadata seed`]
+    : []
+}
+
+oracleProperty<RestartSeedInput, Array<OwedSessionRun>, Array<RestartSeedRun>>({
+  id: `sync-metadata-session.persisted-restart-seed-metadata`,
+  law: {
+    statement: `A sync run's seed cannot prevent a later run of the same Collection from recovering durable row metadata after cleanup.`,
+    authority: `Glossary cleanup and restart, and sync metadata session decisions D4, D9, and D18.`,
+    limits: `Two sync runs of one on-demand Collection using a controlled persisted receiver. Run one supplies only a hydration seed. Native host restart and resume are outside this property.`,
+  },
+  owns: [`src/persisted.ts`],
+  histories: {
+    arbitrary: restartSeedHistory,
+    runs: 12,
+    fixedSeeds: [2_220_044],
+    states: restartSeedStates,
+    constructed: restartSeedStates.map((seed) => ({
+      name: seed,
+      enters: [seed],
+      build: (history) => ({ ...history, seed }),
+    })),
+  },
+  resolve: ({ seed, narrow, repeats }) => {
+    const first: Array<SessionAction> =
+      seed === `no seed`
+        ? []
+        : [{ type: `seed`, key: 1, bare: seed === `bare seed`, narrow }]
+    const second: Array<SessionAction> = [
+      { type: `hold`, read: true, readFails: true },
+      { type: `begin` },
+      ...Array.from({ length: repeats }, (): SessionAction => ({
+        type: `upsert`,
+        key: 1,
+        metadata: false,
+        forceUpdate: true,
+      })),
+      { type: `commit` },
+      { type: `release` },
+    ]
+    return [
+      { name: `before cleanup`, history: first },
+      { name: seed, history: second },
+    ].map(({ name, history }) => ({
+      owed: {
+        path: persistedReadUnhydratedGrammar.name,
+        name,
+        actions: history.length,
+      },
+      history,
+    }))
+  },
+  model: (runs) => runs.map(({ owed }) => owed),
+  driver: async (runs, observe) => {
+    const driver = await createPersistedDriver(
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+    )
+    for (const [index, { owed, history }] of runs.entries()) {
+      // runSessionHistory ends the prior run via public Collection.cleanup().
+      // The fresh model sees the same durable baseline in each run because
+      // the first run writes only a hydration seed, which never reaches disk.
+      await observeSessionRun(
+        observe,
+        owed,
+        history,
+        () =>
+          runSessionHistory(
+            persistedReadUnhydratedGrammar,
+            history,
+            async () => {
+              if (index > 0) await driver.restart()
+              return driver
+            },
+          ),
+        () => (index > 0 ? restartFacts(runs[0]!.history, history) : []),
+      )
+    }
+  },
+  check: (_plan, trace, owed) => {
+    const checked = checkSessionRuns(trace, owed)
+    const state = owed[1]!.name
+    return checked.kind !== `pass` || reachedRestartSeeds(trace).includes(state)
+      ? checked
+      : violation(`reach`, `missing ${state} at restart`, restartReachLaw)
+  },
+  reached: (_plan, trace) => reachedRestartSeeds(trace),
+  calibrations: [
+    ...sessionRunCalibrations(),
+    {
+      name: `rejects a bare seed label without a matching history`,
+      law: restartReachLaw,
+      difference: `missing bare seed at restart`,
+      history: { constructed: `bare seed` },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `run`) return entry
+          const run = entry.value as SessionRun
+          return run.name === `bare seed`
+            ? { ...entry, value: { ...run, facts: [`no seed`] } }
+            : entry
+        }),
+    },
+  ],
+  timeout: 120_000,
+})
+
+/**
+ * Retired on-demand subsets validate already-accepted rows against storage
+ * (`validationRows`), including rows kept out of `collection.base` by a core
+ * hold. Peer deletes, updates, and metadata changes converge after release,
+ * while metadata-free peer updates keep local metadata (D5/D9/D11/D15/D18).
+ * A changed cached row becomes a source row under D15, while an unchanged
+ * row stays a seed. A source insert of the same row tests D9 on both sides.
+ */
+type RetiredDemandBatch = ReturnType<typeof retiredDemandHeldRowBatch>
+const retiredDemandConstruction = `every retired-demand core-held peer validation case`
+const retiredDemandReachLaw = `every declared retired-demand state is reached`
+const reachedRetiredDemandStates = (
+  trace: Parameters<typeof completedSessionRuns>[0],
+) =>
+  completedSessionRuns(trace).flatMap((run) =>
+    run.facts?.includes(run.name) ? [run.name] : [],
+  )
+const retiredDemandRuns = (batch: RetiredDemandBatch): Array<OwedSessionRun> =>
+  batch.map(({ name, history }) => ({
+    path: persistedPeerOnDemandGrammar.name,
+    name,
+    actions: history.length,
+  }))
+oracleProperty<number, Array<OwedSessionRun>, RetiredDemandBatch>({
+  id: `sync-metadata-session.persisted-retired-demand-held-rows`,
+  law: {
+    statement: `Retired on-demand validation checks accepted rows against durable storage, including core-held rows. Observed changes apply after a hold releases. An equal source reinsert after validation keeps metadata only if the row belongs to the source, including when an unknown observation found it had changed.`,
+    authority: `Sync metadata session oracle decisions D5, D9, D11, D15 and D18 (packages/db/tests/sync-metadata-session-oracle.ts).`,
+    limits: `The controlled on-demand peer receiver with retired subset demand, with and without a core hold; one sync run.`,
+  },
+  owns: [`src/persisted.ts`],
+  histories: {
+    arbitrary: retiredDemandHeldRowInputArbitrary,
+    runs: 8,
+    fixedSeeds: [2220041],
+    states: retiredDemandStates,
+    constructed: [
+      {
+        name: retiredDemandConstruction,
+        enters: retiredDemandStates,
+        build: (repeats) => repeats,
+      },
+    ],
+  },
+  resolve: retiredDemandHeldRowBatch,
+  model: retiredDemandRuns,
+  driver: async (batch, observe) => {
+    for (const { name, history } of batch)
+      await observeSessionRun(
+        observe,
+        {
+          path: persistedPeerOnDemandGrammar.name,
+          name,
+          actions: history.length,
+        },
+        history,
+        () =>
+          runSessionHistory(persistedPeerOnDemandGrammar, history, () =>
+            createPersistedDriver(true, true, false, true, false, true, true),
+          ),
+        () => {
+          const state = retiredDemandReached(history)
+          return state === undefined ? [] : [state]
+        },
+      )
+  },
+  check: (_batch, trace, owed) => {
+    const refinement = checkSessionRuns(trace, owed)
+    if (refinement.kind !== `pass`) return refinement
+    const entered = new Set(reachedRetiredDemandStates(trace))
+    const missing = retiredDemandStates.filter((state) => !entered.has(state))
+    return missing.length === 0
+      ? refinement
+      : violation(
+          `reach`,
+          `missing ${missing.join(`, `)}`,
+          retiredDemandReachLaw,
+        )
+  },
+  reached: (_batch, trace) => reachedRetiredDemandStates(trace),
+  calibrations: [
+    ...sessionRunCalibrations<number, RetiredDemandBatch>().map(
+      (calibration) => ({
+        ...calibration,
+        history: { constructed: retiredDemandConstruction },
+      }),
+    ),
+    {
+      name: `a construction omits its changed-row reinsert premise`,
+      law: retiredDemandReachLaw,
+      difference: `observed changed row keeps metadata on equal source reinsert`,
+      history: { constructed: retiredDemandConstruction },
+      corrupt: (trace) => {
+        const firstRun = trace.findIndex((entry) => entry.checkpoint === `run`)
+        return trace.map((entry, index) =>
+          index === firstRun
+            ? { ...entry, value: { ...(entry.value as SessionRun), facts: [] } }
+            : entry,
+        )
+      },
+    },
+  ],
+  timeout: 120_000,
+})
+
 // Fixed regressions and peer replays, each replayed through the same
 // production path, model, driver, and comparison as its generated campaign.
 const fixedSessionHistories: Array<{
@@ -1062,4 +1413,219 @@ oracleProperty({
   check: (_plan, observations, owed) =>
     checkSessionRuns(observations, owed, { constructive: false }),
   timeout: 240_000,
+})
+
+// The source can read queued metadata with or without an open transaction.
+// An open write also takes precedence over a queued write of the same key.
+const dependencyCuts = [
+  `passive read before abort`,
+  `read inside successor`,
+  `read queued set from list`,
+  `read queued delete from list`,
+  `list excludes queued key`,
+  `set before get`,
+  `set before list`,
+  `delete before list`,
+] as const
+type MetadataDependency = { cut: (typeof dependencyCuts)[number]; rank: number }
+const dependencyLaw = `a transaction depends only on staged metadata it reads`
+
+oracleProperty<MetadataDependency, unknown>({
+  id: `sync-metadata-session.persisted-staged-dependency`,
+  law: {
+    statement: `A successor that uses a queued metadata value rejects when that writer aborts before acceptance. A passive read or an open write that replaces the queued value leaves the successor independent. Collection metadata get and list see the same replacement. List includes settled entries and returns no entries after the source retires.`,
+    authority: `Sync metadata session decisions on the source's staged view and the abandonment of a write used by a later transaction.`,
+    limits: `One controlled receiver, one held durable write, and one queued collection metadata write followed by a successor.`,
+  },
+  owns: [
+    `src/persisted.ts#markPendingMetadataDependency`,
+    `src/persisted.ts#readStagedMetadata`,
+    `src/persisted.ts#list`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      cut: fc.constantFrom(...dependencyCuts),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_092],
+    runs: 8,
+    states: dependencyCuts,
+    constructed: dependencyCuts.map((cut) => ({
+      name: cut,
+      enters: [cut],
+      build: (history) => ({ ...history, cut }),
+    })),
+  },
+  model: ({ cut, rank }) => {
+    const dependent =
+      cut === `read inside successor` || cut.startsWith(`read queued`)
+    const ownSet = cut === `set before get` || cut === `set before list`
+    const queuedDelete = cut === `read queued delete from list`
+    const stored = ownSet
+      ? `Replacement ${rank}`
+      : queuedDelete
+        ? `Stored`
+        : undefined
+    const readsQueuedSet =
+      cut === `passive read before abort` || (dependent && !queuedDelete)
+    const read = readsQueuedSet ? `Queued ${rank}` : ownSet ? stored : undefined
+    const row = dependent
+      ? undefined
+      : {
+          id: `next`,
+          title:
+            cut === `passive read before abort`
+              ? `Independent`
+              : (read ?? `Absent`),
+        }
+    return {
+      read,
+      baseList: [
+        { key: `base`, value: `Stable` },
+        ...(queuedDelete ? [{ key: `shared`, value: `Stored` }] : []),
+      ],
+      retiredList: [],
+      predecessor: `AbortError`,
+      successor: dependent ? `same rejection` : `fulfilled`,
+      visible: row,
+      durable: row,
+      stored,
+      status: dependent ? `crashed` : `ready`,
+    }
+  },
+  driver: async ({ cut, rank }, observe) => {
+    const adapter = createRecordingAdapter()
+    adapter.collectionMetadata.set(`base`, `Stable`)
+    const queuedDelete = cut === `read queued delete from list`
+    if (queuedDelete) adapter.collectionMetadata.set(`shared`, `Stored`)
+    const apply = adapter.applyCommittedTx.bind(adapter)
+    const firstWrite = createEventGate()
+    const release = createEventGate()
+    let first = true
+    adapter.applyCommittedTx = async (...args) => {
+      if (first) {
+        first = false
+        firstWrite.resolve()
+        await release.promise
+      }
+      await apply(...args)
+    }
+    let source!: TodoSyncParams
+    const collection = createCollection(
+      persistedCollectionOptions<Todo, string>({
+        id: `staged-dependency-${rank}`,
+        getKey: (row) => row.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            controls.markReady()
+          },
+        },
+        persistence: { adapter },
+      }),
+    )
+    const abort = new AbortController()
+    const receipts: Array<Promise<void>> = []
+    const receive = (signal?: AbortSignal) => {
+      const receipt = Promise.resolve(source.commit(signal)).then(
+        () => undefined,
+      )
+      void receipt.catch(() => undefined)
+      receipts.push(receipt)
+      return receipt
+    }
+    try {
+      await collection.preload()
+      source.begin()
+      source.write({
+        type: `insert`,
+        value: { id: `gate`, title: `Durability gate` },
+      })
+      const gate = receive()
+      await atPersistedOracleCheckpoint(
+        firstWrite.promise,
+        `first write reached storage`,
+      )
+
+      const metadata = source.metadata!.collection
+      const baseList = metadata.list()
+      source.begin()
+      if (queuedDelete) metadata.delete(`shared`)
+      else metadata.set(`shared`, `Queued ${rank}`)
+      const predecessor = receive(abort.signal)
+
+      const passive = cut === `passive read before abort`
+      if (!passive) source.begin()
+      if (cut === `set before get` || cut === `set before list`)
+        metadata.set(`shared`, `Replacement ${rank}`)
+      if (cut === `delete before list`) metadata.delete(`shared`)
+      const read =
+        cut === `list excludes queued key`
+          ? metadata.list(`other`).at(0)?.value
+          : cut.endsWith(`list`)
+            ? metadata.list(`shared`).at(0)?.value
+            : metadata.get(`shared`)
+      if (passive) source.begin()
+      source.write({
+        type: `insert`,
+        value: {
+          id: `next`,
+          title: passive ? `Independent` : String(read ?? `Absent`),
+        },
+      })
+      const successor = receive()
+      abort.abort()
+      release.resolve()
+      await gate
+      const [before, after] = await Promise.allSettled([predecessor, successor])
+      observe(`staged metadata dependency reached`, cut)
+      const outcome = {
+        read,
+        baseList,
+        predecessor:
+          before.status === `rejected` && before.reason instanceof Error
+            ? before.reason.name
+            : before.status,
+        successor:
+          after.status === `rejected` &&
+          before.status === `rejected` &&
+          after.reason === before.reason
+            ? `same rejection`
+            : after.status,
+        visible: collection.base.get(`next`),
+        durable: adapter.rows.get(`next`),
+        stored: adapter.collectionMetadata.get(`shared`),
+        status: collection.status,
+      }
+      await collection.cleanup()
+      observe(`staged metadata dependency settlement`, {
+        ...outcome,
+        retiredList: metadata.list(),
+      })
+    } catch (error) {
+      observe(`staged metadata dependency settlement`, {
+        readFailure: error instanceof Error ? error.name : String(error),
+      })
+    } finally {
+      release.resolve()
+      await Promise.allSettled(receipts)
+      await collection.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `staged metadata dependency reached`
+        ? [value as string]
+        : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `staged metadata dependency settlement`,
+      dependencyLaw,
+      trace.find(
+        ({ checkpoint }) =>
+          checkpoint === `staged metadata dependency settlement`,
+      )?.value,
+      expected,
+    ) ?? pass,
 })

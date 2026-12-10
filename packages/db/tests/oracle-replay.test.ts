@@ -910,21 +910,40 @@ describe(`named oracle replay manifest`, () => {
         expect(source).toContain(`react.ssr-effects-\${runtime.name}-\${path}`)
         expect(source).toContain(`\`${runtime}\``)
         expect(source).toContain(`\`${parts.join(`-`)}\``)
+      } else if (entry.property.startsWith(`svelte.result-consumer-history.`)) {
+        const [, , mode, input] = entry.property.split(`.`)
+        expect([`list`, `single`]).toContain(mode)
+        expect([
+          `callback`,
+          `getter`,
+          `config`,
+          `collection`,
+          `client`,
+        ]).toContain(input)
+        expect(source).toContain(
+          'id: `svelte.result-consumer-history.${mode}.${input}`',
+        )
+        expect(source).toContain(
+          'for (const mode of [`list`, `single`] as const)',
+        )
+        expect(source).toContain(`\`${input}\``)
       } else if (/^(utils|comparison)\.\d+$/.test(entry.property)) {
         // These oracles number their properties in file order.
         const [family] = entry.property.split(`.`)
         expect(source).toContain(`\`${family}.\${id}\``)
       } else if (
-        entry.property.startsWith(`pagination.limit-admission-`) &&
+        /^pagination\.(limit|offset)-admission-/.test(entry.property) &&
         // The fixed admission histories name their property literally.
         entry.property !== `pagination.limit-admission-fixed`
       ) {
+        const field = entry.property.split(`.`)[1]!.split(`-`)[0]!
         const suffix = entry.property.slice(
-          `pagination.limit-admission-`.length,
+          `pagination.${field}-admission-`.length,
         )
         const separator = suffix.lastIndexOf(`-`)
         const path = suffix.slice(0, separator)
         const admission = suffix.slice(separator + 1)
+        expect([`limit`, `offset`]).toContain(field)
         expect([
           `builder`,
           `unstarted`,
@@ -935,9 +954,20 @@ describe(`named oracle replay manifest`, () => {
         ]).toContain(path)
         expect([`negative`, `valid`]).toContain(admission)
         expect(source).toContain(`\`${path}\``)
+        expect(source).toContain(
+          'for (const field of [`limit`, `offset`] as const)',
+        )
         expect(source).toContain(`for (const negative of [false, true])`)
         expect(source).toContain(
-          'pagination.limit-admission-${path}-${negative ? `negative` : `valid`}',
+          'pagination.${field}-admission-${path}-${negative ? `negative` : `valid`}',
+        )
+      } else if (entry.property.startsWith(`pagination.numeric-`)) {
+        const receiver = entry.property
+          .slice(`pagination.numeric-`.length)
+          .replace(`-`, ` `)
+        expect(source).toContain(`\`${receiver}\``)
+        expect(source).toContain(
+          'pagination.numeric-${registeredReceiver.replace(` `, `-`)}',
         )
       } else if (entry.property.startsWith(`pagination.matrix.`)) {
         const [, , familyCell] = entry.property.split(`.`)
@@ -1114,6 +1144,18 @@ describe(`named oracle replay manifest`, () => {
         `TANSTACK_DB_ORACLE_PROPERTY`,
         `TANSTACK_DB_ORACLE_UNIT`,
       ],
+    })
+  })
+
+  it(`selects the finite received SQLite predicate histories directly`, () => {
+    expect(
+      oracleReplayManifest.find(
+        ({ property }) =>
+          property === `sqlite-persistence.cold-received-predicate`,
+      ),
+    ).toMatchObject({
+      status: `enumerated-campaign`,
+      testNamePattern: `sqlite-persistence\\.cold-received-predicate > `,
     })
   })
 

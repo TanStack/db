@@ -1,6 +1,15 @@
-import { describe, expect } from 'vitest'
-import { DbClient, collectionOptions } from '../src'
-import { oracleProperty } from './oracle-config'
+import { isDeepStrictEqual } from 'node:util'
+import { fc } from '@fast-check/vitest'
+import { describe, expect, vi } from 'vitest'
+import {
+  DbClient,
+  DuplicateKeySyncError,
+  InvalidKeyError,
+  SyncRowReusedWithoutPreviousValueError,
+  collectionOptions,
+  syncWriteNamesWholeRow,
+} from '../src'
+import { differs, oracleProperty, pass, violation } from './oracle-property'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -502,4 +511,702 @@ describe(`DbClient hydration interleaving oracle`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+/**
+ * A held sync transaction still counts as accepted work (glossary). D5 lets
+ * the next seed replace earlier seed metadata while keeping a source's
+ * accepted metadata. The source getter sees the accepted write before
+ * `dehydrate()` sees the settled publication.
+ */
+type HeldMetadataHistory = {
+  first: `seed` | `source`
+  latest: `with metadata` | `bare`
+  value: number
+}
+const heldMetadataState = ({
+  first,
+  latest,
+}: Omit<HeldMetadataHistory, `value`>) =>
+  `held ${first} before ${latest === `bare` ? `a bare seed` : `a seed with metadata`}`
+const heldMetadataCases = ([`seed`, `source`] as const).flatMap((first) =>
+  ([`with metadata`, `bare`] as const).map((latest) => ({ first, latest })),
+)
+const heldMetadataLaw = `held source and seed metadata keep their separate authority`
+
+function expectedTarget(history: ReadonlyArray<HistoryAction>) {
+  const expected = referenceRows(initialRows, history, `partial`).find(
+    (row) => row.id === target,
+  )
+  return expected && { ...expected, row: rowData(expected.row) }
+}
+
+oracleProperty<
+  HeldMetadataHistory,
+  ReadonlyArray<unknown>,
+  {
+    history: HeldMetadataHistory
+    actions: readonly [
+      HistoryAction,
+      Extract<HistoryAction, { kind: `hydrate` }>,
+    ]
+  }
+>({
+  id: `db-client-hydration.held-metadata-authority`,
+  law: {
+    statement: `A hydration chunk respects a source metadata write accepted behind a hold. Earlier seed metadata remains replaceable, including by a bare seed.`,
+    authority: `Decision D5 in the sync metadata session record and the glossary's accepted sync transaction contract.`,
+    limits: `One observed preloaded row, one optimistic insert on another key, a held source metadata write or hydration seed, and a later hydration seed.`,
+  },
+  owns: [`src/client.ts#createAdapterAuthorityLookups`],
+  histories: {
+    arbitrary: fc.record({
+      first: fc.constantFrom(`seed` as const, `source` as const),
+      latest: fc.constantFrom(`with metadata` as const, `bare` as const),
+      value: fc.integer({ min: -20, max: 20 }),
+    }),
+    fixedSeeds: [2_220_051],
+    runs: 8,
+    states: heldMetadataCases.map(heldMetadataState),
+    constructed: heldMetadataCases.map((entry) => ({
+      name: heldMetadataState(entry),
+      enters: [heldMetadataState(entry)],
+      build: ({ value }) => ({ ...entry, value }),
+    })),
+  },
+  resolve: (history) => {
+    const metadata = { source: `first-${history.value}` }
+    return {
+      history,
+      actions: [
+        history.first === `source`
+          ? { kind: `adapter`, op: `metadata`, metadata }
+          : {
+              kind: `hydrate`,
+              rows: [{ value: { id: target, name: `first` }, metadata }],
+            },
+        {
+          kind: `hydrate`,
+          rows: [
+            {
+              value: { id: target, name: `latest` },
+              ...(history.latest === `with metadata`
+                ? { metadata: { source: `latest-${history.value}` } }
+                : {}),
+            },
+          ],
+        },
+      ],
+    }
+  },
+  model: ({ actions }) => [
+    {
+      applied: expectedTarget([]),
+      acceptedMetadata: expectedTarget([actions[0]])?.metadata,
+    },
+    undefined,
+    expectedTarget(actions),
+  ],
+  driver: async ({ history, actions: [first, latest] }, observe) => {
+    let sync!: SyncActions
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const client = new DbClient()
+    const descriptor = collectionOptions<Row, string>({
+      id: `held-metadata-authority`,
+      getKey: (row) => row.id,
+      sync: {
+        sync: (actions) => {
+          sync = actions
+          actions.markReady()
+        },
+      },
+      onInsert: () => held,
+    })
+    const collection = client.collection(descriptor, {
+      initialData: initialRows.map(({ value }) => value),
+    })
+    const hydrate = (chunk: Extract<HistoryAction, { kind: `hydrate` }>) =>
+      client.applyCollectionChunk({
+        collectionId: descriptor.id,
+        rows: chunk.rows.map(({ value, metadata }) => ({
+          key: value.id,
+          value,
+          metadata,
+        })),
+      })
+    const appliedTarget = () =>
+      dehydratedRows(client, descriptor.id).find((row) => row.id === target)
+
+    try {
+      await collection.preload()
+      const mutation = collection.insert({
+        id: `local`,
+        name: `hold publication`,
+      })
+      const receipt =
+        first.kind === `adapter`
+          ? applyAdapterAction(sync, first)
+          : hydrate(first)
+      observe(`while the first write is held`, {
+        applied: appliedTarget(),
+        acceptedMetadata: sync.metadata?.row.get(target),
+      })
+      let hydrationError: string | undefined
+      try {
+        hydrate(latest)
+      } catch (error) {
+        hydrationError = error instanceof Error ? error.name : String(error)
+      }
+      observe(`latest seed result`, hydrationError)
+      release()
+      await mutation.when(`settled`)
+      await receipt
+      observe(`settled target`, appliedTarget())
+      observe(`reached history`, heldMetadataState(history))
+    } finally {
+      release()
+      await client.cleanup()
+    }
+  },
+  check: (_plan, trace, expected) => {
+    const actual = trace
+      .filter(({ checkpoint }) => checkpoint !== `reached history`)
+      .map(({ value }) => value)
+    return isDeepStrictEqual(actual, expected)
+      ? pass
+      : violation(
+          `held and settled metadata`,
+          `hydration changed accepted metadata authority`,
+          heldMetadataLaw,
+          { actual, expected },
+        )
+  },
+  reached: (_plan, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `reached history` ? [value as string] : [],
+    ),
+  calibrations: [
+    {
+      name: `rejects a seed overriding held source metadata`,
+      law: heldMetadataLaw,
+      history: { constructed: `held source before a seed with metadata` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `settled target`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as ObservedRow),
+                  metadata: { source: `unexpected seed` },
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+/**
+ * A subscriber can accept a source truncate and then hydrate before the
+ * publication callback returns. Under D5 the truncate already fixes the
+ * existing and unseen rows as absent. Later seeds cannot restore either.
+ */
+const queuedTruncateStates = [`existing key`, `unseen key`] as const
+type QueuedTruncate = {
+  key: (typeof queuedTruncateStates)[number]
+  value: number
+}
+const queuedTruncateLaw = `a source truncate closes keys to later seeds`
+
+oracleProperty<
+  QueuedTruncate,
+  ReadonlyArray<ObservedRow>,
+  { key: QueuedTruncate[`key`]; seed: SeedRow }
+>({
+  id: `db-client-hydration.queued-truncate-authority`,
+  law: {
+    statement: `A source truncate accepted during publication prevents a later hydration seed from restoring a key.`,
+    authority: `Sync metadata session decision D5 and the glossary's accepted sync transaction contract.`,
+    limits: `One source truncate and seed from a Collection change callback. The seed names one existing or one unseen key.`,
+  },
+  owns: [`src/client.ts#createAdapterAuthorityLookups`],
+  histories: {
+    arbitrary: fc.record({
+      key: fc.constantFrom(...queuedTruncateStates),
+      value: fc.integer({ min: -20, max: 20 }),
+    }),
+    fixedSeeds: [2_220_052],
+    runs: 8,
+    states: queuedTruncateStates,
+    constructed: queuedTruncateStates.map((key) => ({
+      name: key,
+      enters: [key],
+      build: ({ value }) => ({ value, key }),
+    })),
+  },
+  resolve: ({ key, value }) => ({
+    key,
+    seed: {
+      value: {
+        id: key === `existing key` ? target : `unseen`,
+        name: `seed-${value}`,
+      },
+      metadata: { source: `seed-${value}` },
+    },
+  }),
+  model: ({ seed }) =>
+    referenceRows(
+      initialRows,
+      [
+        { kind: `adapter`, op: `truncate` },
+        { kind: `hydrate`, rows: [seed] },
+      ],
+      `partial`,
+    ),
+  driver: async ({ key, seed }, observe) => {
+    let sync!: SyncActions
+    const client = new DbClient()
+    const descriptor = collectionOptions<Row, string>({
+      id: `queued-truncate-authority`,
+      getKey: (row) => row.id,
+      sync: {
+        sync: (actions) => {
+          sync = actions
+          actions.markReady()
+        },
+      },
+    })
+    const collection = client.collection(descriptor, {
+      initialData: initialRows.map((row) => row.value),
+    })
+    let truncate: ReturnType<SyncActions[`commit`]> | undefined
+    try {
+      await collection.preload()
+      const subscription = collection.subscribeChanges(
+        (changes) => {
+          if (
+            !changes.some(
+              (change) => change.key === `trigger` && change.type === `insert`,
+            )
+          )
+            return
+          truncate = applyAdapterAction(sync, {
+            kind: `adapter`,
+            op: `truncate`,
+          })
+          client.applyCollectionChunk({
+            collectionId: descriptor.id,
+            rows: [{ key: seed.value.id, ...seed }],
+          })
+          observe(`seed after truncate acceptance`, key)
+        },
+        { includeInitialState: false },
+      )
+      try {
+        await applyAdapterAction(sync, {
+          kind: `adapter`,
+          op: `insert`,
+          row: { id: `trigger`, name: `begin publication` },
+        })
+        await truncate
+        observe(`settled rows`, dehydratedRows(client, descriptor.id))
+      } finally {
+        subscription.unsubscribe()
+      }
+    } finally {
+      await client.cleanup()
+    }
+  },
+  check: ({ key }, trace, expected) => {
+    if (
+      !trace.some(
+        (entry) =>
+          entry.checkpoint === `seed after truncate acceptance` &&
+          entry.value === key,
+      )
+    )
+      return violation(
+        `seed after truncate acceptance`,
+        `the callback did not submit a seed`,
+        queuedTruncateLaw,
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `settled rows`,
+    )?.value
+    return isDeepStrictEqual(actual, expected)
+      ? pass
+      : violation(
+          `settled rows`,
+          `a seed survived the accepted truncate`,
+          queuedTruncateLaw,
+          { actual, expected },
+        )
+  },
+  reached: (_plan, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `seed after truncate acceptance` ? [value as string] : [],
+    ),
+})
+
+// Replaying an open transaction must preserve an already judged whole-row
+// update. A partial update instead merges. A real open insert still checks
+// for a duplicate when a nested source transaction supplies its key.
+const openWriteIntents = [
+  `whole-row update`,
+  `partial update`,
+  `source insert`,
+] as const
+type OpenWriteIntent = {
+  intent: (typeof openWriteIntents)[number]
+  rank: number
+}
+type IntentRow = { id: string; rank: number; detail?: string }
+const intentRebaseLaw = `projection rebase preserves each pending write's intent`
+
+oracleProperty<OpenWriteIntent, unknown>({
+  id: `db-client-hydration.open-write-intent`,
+  law: {
+    statement: `A queued rebase preserves whole-row and partial updates. A real source insert still rejects if an accepted nested transaction has written a different value for its key.`,
+    authority: `Sync metadata D5 and D18, and the Collection contract on duplicate source inserts and accepted sync transactions.`,
+    limits: `One Collection, one open transaction, and one unrelated DbClient seed or nested source update.`,
+  },
+  owns: [
+    `src/collection/state.ts#CollectionStateManager.mergesOverRow`,
+    `src/collection/sync.ts#write`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      intent: fc.constantFrom(...openWriteIntents),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_086],
+    runs: 8,
+    states: openWriteIntents,
+    constructed: openWriteIntents.map((intent) => ({
+      name: intent,
+      enters: [intent],
+      build: (history) => ({ ...history, intent }),
+    })),
+  },
+  model: ({ intent, rank }) => ({
+    receipt: intent === `source insert` ? `duplicate key` : `applied`,
+    row:
+      intent === `source insert`
+        ? { id: `inserted`, rank: rank + 1 }
+        : {
+            id: `target`,
+            rank,
+            ...(intent === `partial update` ? { detail: `before` } : {}),
+          },
+    seed: intent === `source insert` ? undefined : { id: `seed`, rank },
+  }),
+  driver: async ({ intent, rank }, observe) => {
+    const client = new DbClient()
+    const id = `open-write-intent-${rank}`
+    let source!: Parameters<SyncConfig<IntentRow, string>[`sync`]>[0]
+    const collection = client.collection(
+      collectionOptions({
+        id,
+        getKey: (row: IntentRow) => row.id,
+        sync: {
+          sync: (controls) => {
+            source = controls
+            source.markReady()
+          },
+        },
+      }),
+    )
+    try {
+      await collection.preload()
+      source.begin()
+      source.write({
+        type: `insert`,
+        value: { id: `target`, rank: 0, detail: `before` },
+      })
+      await source.commit()
+
+      source.begin()
+      if (intent === `source insert`) {
+        source.write({ type: `insert`, value: { id: `inserted`, rank } })
+        source.begin()
+        source.write({
+          type: `update`,
+          value: { id: `inserted`, rank: rank + 1 },
+        })
+        await source.commit()
+      } else {
+        const write: ChangeMessage<IntentRow, string> & {
+          [syncWriteNamesWholeRow]?: true
+        } = {
+          type: `update`,
+          key: `target`,
+          value: { id: `target`, rank },
+          ...(intent === `whole-row update`
+            ? { [syncWriteNamesWholeRow]: true }
+            : {}),
+        }
+        source.write(write)
+        client.hydrate({
+          collections: [
+            {
+              collectionId: id,
+              rows: [{ key: `seed`, value: { id: `seed`, rank } }],
+            },
+          ],
+        })
+      }
+      let receipt = `applied`
+      try {
+        await source.commit()
+      } catch (error) {
+        receipt =
+          error instanceof DuplicateKeySyncError
+            ? `duplicate key`
+            : error instanceof Error
+              ? error.name
+              : String(error)
+      }
+      observe(`write intent reached`, intent)
+      observe(`rebased write`, {
+        receipt,
+        row: collection.base.get(
+          intent === `source insert` ? `inserted` : `target`,
+        ),
+        seed: collection.base.get(`seed`),
+      })
+    } finally {
+      await client.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `write intent reached` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `rebased write`,
+      intentRebaseLaw,
+      trace.find(({ checkpoint }) => checkpoint === `rebased write`)?.value,
+      expected,
+    ) ?? pass,
+})
+
+// Sync controls reject an invalid write before they stage it. A retired
+// control or an invalidated transaction cannot read the row's key or capture
+// a write for the active transaction.
+const writeAdmissionCuts = [
+  `duplicate source key`,
+  `invalid key from the source`,
+  `write after source retirement`,
+  `write after transaction invalidation`,
+  `equal source re-insert`,
+  `update after explicit metadata`,
+  `reuse a changed row in development`,
+  `reuse a changed row in production`,
+] as const
+type WriteAdmission = {
+  cut: (typeof writeAdmissionCuts)[number]
+  rank: number
+}
+
+const syncWriteAdmissionLaw = `only the active valid sync transaction admits the row`
+
+oracleProperty<WriteAdmission, unknown>({
+  id: `db-client-hydration.sync-write-admission`,
+  law: {
+    statement: `Retired controls and invalidated transactions ignore writes. An active source rejects an invalid key or a conflicting insert, but an equal re-insert retains the row metadata. A metadata-free update preserves an explicit set in the same transaction. Only development diagnoses a changed row object reused without a previous value. The next valid source write can still commit.`,
+    authority: `The Collection sync API, the documented string or number key type, and sync metadata decisions D5 and D18.`,
+    limits: `One eager Collection, one attempted source write, and a valid sibling write. The retired case starts a new source and the invalidated case uses one nested source update.`,
+  },
+  owns: [`src/collection/sync.ts#write`],
+  histories: {
+    arbitrary: fc.record({
+      cut: fc.constantFrom(...writeAdmissionCuts),
+      rank: fc.integer({ min: 1, max: 100 }),
+    }),
+    fixedSeeds: [2_220_087],
+    runs: 8,
+    states: writeAdmissionCuts,
+    constructed: writeAdmissionCuts.map((cut) => ({
+      name: cut,
+      enters: [cut],
+      build: (history) => ({ ...history, cut }),
+    })),
+  },
+  model: ({ cut, rank }) => {
+    const invalidated = cut === `write after transaction invalidation`
+    const retired = cut === `write after source retirement`
+    const writesMetadata = cut === `update after explicit metadata`
+    const metadata = writesMetadata ? `pending` : { source: `first open` }
+    return {
+      attemptedKeyReads: invalidated || retired ? 0 : 1,
+      attemptedWrite:
+        cut === `duplicate source key`
+          ? `duplicate key`
+          : cut === `invalid key from the source`
+            ? `invalid key`
+            : cut === `reuse a changed row in development`
+              ? `undeclared reuse`
+              : `returned`,
+      openReceipt: invalidated ? `duplicate key` : `applied`,
+      rows: [
+        { id: `sibling`, rank },
+        ...(invalidated ? [{ id: `taken`, rank: rank + 1 }] : []),
+        {
+          id: `target`,
+          rank:
+            writesMetadata || cut === `reuse a changed row in production`
+              ? rank
+              : 0,
+        },
+      ],
+      openMetadata: metadata,
+      metadata,
+    }
+  },
+  driver: async ({ cut, rank }, observe) => {
+    const usesSameRow =
+      cut === `reuse a changed row in development` ||
+      cut === `reuse a changed row in production`
+    const writesMetadata = cut === `update after explicit metadata`
+    const client = new DbClient()
+    const baseline: IntentRow = { id: `target`, rank: 0 }
+    let source!: Parameters<SyncConfig<IntentRow, string>[`sync`]>[0]
+    let attemptedKeyReads = 0
+    let attemptedRow: IntentRow | undefined
+    const collection = client.collection(
+      collectionOptions({
+        id: `sync-write-admission-${rank}`,
+        getKey: (row: IntentRow) => {
+          if (row === attemptedRow) attemptedKeyReads++
+          return row.id
+        },
+        sync: {
+          rowUpdateMode: `full`,
+          sync: (controls) => {
+            source = controls
+            controls.markReady()
+          },
+        },
+      }),
+    )
+    const outcome = (error: unknown) =>
+      error instanceof DuplicateKeySyncError
+        ? `duplicate key`
+        : error instanceof InvalidKeyError
+          ? `invalid key`
+          : error instanceof SyncRowReusedWithoutPreviousValueError
+            ? `undeclared reuse`
+            : String(error)
+    try {
+      if (usesSameRow) {
+        vi.stubEnv(
+          `NODE_ENV`,
+          cut === `reuse a changed row in development`
+            ? `development`
+            : `production`,
+        )
+      }
+      await collection.preload()
+      const retired = source
+      if (cut === `write after source retirement`) {
+        await collection.cleanup()
+        await collection.preload()
+      }
+      source.begin()
+      source.write({
+        type: `insert`,
+        value: baseline,
+        metadata: { source: `first open` },
+      })
+      await source.commit()
+
+      source.begin()
+      if (cut === `write after transaction invalidation`) {
+        source.write({
+          type: `insert`,
+          value: { id: `taken`, rank },
+        })
+        source.begin()
+        source.write({
+          type: `update`,
+          value: { id: `taken`, rank: rank + 1 },
+        })
+        await source.commit()
+      }
+      attemptedRow = {
+        id:
+          cut === `duplicate source key` ||
+          cut === `equal source re-insert` ||
+          writesMetadata
+            ? `target`
+            : cut === `invalid key from the source`
+              ? (null as unknown as string)
+              : `discarded`,
+        rank: cut === `equal source re-insert` ? 0 : rank,
+      }
+      if (usesSameRow) {
+        baseline.rank = rank
+        attemptedRow = baseline
+      }
+      if (writesMetadata) source.metadata?.row.set(`target`, `pending`)
+      const controls =
+        cut === `write after source retirement` ? retired : source
+      let attemptedWrite = `returned`
+      try {
+        controls.write({
+          type: usesSameRow || writesMetadata ? `update` : `insert`,
+          value: attemptedRow,
+        })
+      } catch (error) {
+        attemptedWrite = outcome(error)
+        if (usesSameRow) baseline.rank = 0
+      }
+      const openMetadata = source.metadata?.row.get(`target`)
+      let openReceipt = `applied`
+      try {
+        await source.commit()
+      } catch (error) {
+        openReceipt = outcome(error)
+      }
+      source.begin()
+      source.write({
+        type: `insert`,
+        value: { id: `sibling`, rank },
+      })
+      await source.commit()
+      observe(`sync write attempt reached`, cut)
+      observe(`settled sync write attempt`, {
+        attemptedKeyReads,
+        attemptedWrite,
+        openReceipt,
+        openMetadata,
+        rows: [...collection.base.values()].sort((a, b) =>
+          String(a.id).localeCompare(String(b.id)),
+        ),
+        metadata: source.metadata?.row.get(`target`),
+      })
+    } catch (error) {
+      observe(`settled sync write attempt`, { failure: outcome(error) })
+    } finally {
+      if (usesSameRow) vi.unstubAllEnvs()
+      await client.cleanup()
+    }
+  },
+  reached: (_, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `sync write attempt reached` ? [value as string] : [],
+    ),
+  check: (_, trace, expected) =>
+    differs(
+      `settled sync write attempt`,
+      syncWriteAdmissionLaw,
+      trace.find(
+        ({ checkpoint }) => checkpoint === `settled sync write attempt`,
+      )?.value,
+      expected,
+    ) ?? pass,
 })
