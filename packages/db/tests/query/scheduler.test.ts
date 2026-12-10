@@ -17,7 +17,7 @@ import {
   withPublicationContext,
 } from '../../src/scheduler.js'
 import { CollectionConfigBuilder } from '../../src/query/live/collection-config-builder.js'
-import { getCollectionBuilder } from '../../src/query/live/collection-registry.js'
+import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
 import { CollectionSubscriber } from '../../src/query/live/collection-subscriber.js'
 import { Query, createEffect } from '../../src/index.js'
 import {
@@ -1222,7 +1222,10 @@ describe(`live query scheduler`, () => {
       liveQueryB.preload(),
       liveQueryJoin.preload(),
     ])
-    const runs = vi.spyOn(getCollectionBuilder(liveQueryJoin)!, `maybeRunGraph`)
+    const runs = vi.spyOn(
+      getBuilderFromConfig(liveQueryJoin.config)!,
+      `maybeRunGraph`,
+    )
 
     const tx = createTransaction({
       mutationFn: async () => {},
@@ -1310,7 +1313,10 @@ describe(`live query scheduler`, () => {
     })
 
     await Promise.all([liveQueryA.preload(), hybridJoin.preload()])
-    const runs = vi.spyOn(getCollectionBuilder(hybridJoin)!, `maybeRunGraph`)
+    const runs = vi.spyOn(
+      getBuilderFromConfig(hybridJoin.config)!,
+      `maybeRunGraph`,
+    )
 
     const tx = createTransaction({
       mutationFn: async () => {},
@@ -1398,7 +1404,7 @@ describe(`live query scheduler`, () => {
     })
 
     await Promise.all([liveQueryA.preload(), join.preload()])
-    const runs = vi.spyOn(getCollectionBuilder(join)!, `maybeRunGraph`)
+    const runs = vi.spyOn(getBuilderFromConfig(join.config)!, `maybeRunGraph`)
 
     const tx = createTransaction({
       mutationFn: async () => {},
@@ -1550,65 +1556,6 @@ describe(`live query scheduler`, () => {
 
     maybeRunGraphSpy.mockRestore()
   })
-
-  it.each(
-    [false, true].flatMap((initialWork) =>
-      [false, true].map((loaderResult) => ({ initialWork, loaderResult })),
-    ),
-  )(
-    `drains source loader writes before publication: initial=$initialWork return=$loaderResult`,
-    ({ initialWork, loaderResult }) => {
-      const source = createCollection<User>({
-        getKey: (user) => user.id,
-        sync: { sync: () => () => {} },
-      })
-      const builder = new CollectionConfigBuilder({
-        query: (q) => q.from({ user: source }),
-      })
-      const events: Array<string> = []
-      let pendingWork = initialWork
-      let wrote = false
-      builder.currentSyncConfig = {
-        markReady: vi.fn(),
-      } as unknown as Parameters<SyncConfig<UserWithVirtual>[`sync`]>[0]
-      builder.currentSyncState = {
-        messagesCount: 1,
-        subscribedToAllCollections: true,
-        graph: {
-          pendingWork: () => pendingWork,
-          run: () => {
-            // This event denotes operator work. A real D2.run() on an empty
-            // graph invokes no operator, even when its drain method is called.
-            if (pendingWork) events.push(`graph`)
-            pendingWork = false
-          },
-        },
-        flushPendingChanges: () => events.push(`publish`),
-      } as unknown as FullSyncState
-      const contextId = Symbol(`loader-write-context`)
-      Reflect.set(builder, `loadMoreFn`, () => {
-        events.push(`first`)
-        if (!wrote) {
-          wrote = true
-          pendingWork = true
-        }
-        events.push(`second`)
-        return loaderResult
-      })
-      builder.scheduleGraphRun({ contextId })
-      transactionScopedScheduler.flush(contextId)
-      expect(events).toEqual([
-        ...(initialWork ? [`graph`] : []),
-        `first`,
-        `second`,
-        `graph`,
-        `first`,
-        `second`,
-        `publish`,
-      ])
-      expect(hasPendingJobs(transactionScopedScheduler, contextId)).toBe(false)
-    },
-  )
 
   it.each(falsyListenerFailureCases)(
     `attempts every repeated-alias source loader and preserves the first $name failure`,

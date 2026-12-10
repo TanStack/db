@@ -244,8 +244,9 @@ export type LiveQueryRowOptions = readonly [getKey: unknown, schema: unknown]
 export function getLiveQueryRowOptions(value: unknown): LiveQueryRowOptions {
   if (isCollection(value)) {
     const { config } = value
-    const internal = config.utils?.[LIVE_QUERY_INTERNAL] as
-      { hasCustomGetKey?: boolean } | undefined
+    const internal = (
+      config.sync as { [LIVE_QUERY_INTERNAL]?: { hasCustomGetKey?: boolean } }
+    )[LIVE_QUERY_INTERNAL]
     return [
       internal?.hasCustomGetKey ? config.getKey : undefined,
       config.schema,

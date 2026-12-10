@@ -1071,6 +1071,11 @@ const ownerGroups: ReadonlyArray<
   ],
   [`../scripts/lint-scope-oracle.property.test.js`, `scripts`, `lint-scope`],
   [
+    `../scripts/unit-test-ratchet-oracle.property.test.js`,
+    `scripts`,
+    `unit-test-ratchet`,
+  ],
+  [
     `../scripts/package-names-oracle.property.test.js`,
     `scripts`,
     `package-names`,
@@ -1398,6 +1403,11 @@ const ownerGroups: ReadonlyArray<
     `db/tests/source-health-oracle.test.ts`,
     `source-health`,
     `history required-history on-demand lazy-demand request-errors`,
+  ],
+  [
+    `db/tests/query/live-query-dependency-publication-oracle.test.ts`,
+    `live-query-dependency`,
+    `atomic-publication`,
   ],
   [
     `db/tests/collection-subscription-lifecycle-oracle.test.ts`,

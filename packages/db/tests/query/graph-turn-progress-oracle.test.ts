@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import fc from 'fast-check'
 import { vi } from 'vitest'
 import * as db from '../../src/index.js'
-import { getCollectionBuilder } from '../../src/query/live/collection-registry.js'
+import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
 import { oracleProperty, pass, violation } from '../oracle-config.js'
 import errorCatalog from '../fixtures/error-site-messages.json'
 import { withHistoryCleanup } from '../optimistic-history-oracle.js'
@@ -283,7 +283,7 @@ oracleProperty({
           label: row.label,
         })),
     )
-    const builder = getCollectionBuilder(live)!
+    const builder = getBuilderFromConfig(live.config)!
     const runTurn = builder.maybeRunGraph.bind(builder)
     const instrumentedGraphs = new WeakSet<object>()
     let turn = 0
@@ -723,7 +723,7 @@ oracleProperty({
     )
     const cleanupQuery = () => live.cleanup()
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const builder = getCollectionBuilder(live)!
+    const builder = getBuilderFromConfig(live.config)!
     let reached = false
     const read = () =>
       live.toArray.map((row) => ({ id: row.id, label: row.label }))
@@ -994,7 +994,7 @@ oracleProperty({
     const stopStatus = live.on('status:change', ({ status }) => {
       if (restart && status === 'cleaned-up') live.startSyncImmediate()
     })
-    const builder = getCollectionBuilder(live)!
+    const builder = getBuilderFromConfig(live.config)!
     const retire = () => {
       armed = false
       retirements++

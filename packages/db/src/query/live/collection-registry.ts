@@ -1,48 +1,24 @@
 import { LIVE_QUERY_INTERNAL } from './internal.js'
-import type { Collection } from '../../collection/index.js'
 import type { CollectionConfigBuilder } from './collection-config-builder.js'
 
-const collectionBuilderRegistry = new WeakMap<
-  Collection<any, any, any>,
-  CollectionConfigBuilder<any, any>
->()
-
 /**
- * Retrieves the builder attached to a config object via its internal utils.
+ * Retrieves the builder attached to a config object via its sync config.
+ * A live-query Collection keeps its config, so `collection.config` finds the
+ * builder however the Collection was built: `createLiveQueryCollection`,
+ * `createCollection(liveQueryCollectionOptions(...))`, the same options
+ * spread with other utils, or `DbClient.collection()`. A wrapper that builds
+ * a new `sync` object without the options' symbol keys, such as
+ * `{ sync: options.sync.sync }`, drops the builder, and the Collection reads
+ * as one that is not a live-query Collection; `{ ...options.sync }` keeps it.
+ * Used to discover a live query's sources and when a live query depends on
+ * another live query.
  *
  * @param config - The collection config object
- * @returns The attached builder, or `undefined` if none exists
+ * @returns The attached builder, or `undefined` for a Collection that is not
+ * a live-query Collection
  */
 export function getBuilderFromConfig(
   config: object,
 ): CollectionConfigBuilder<any, any> | undefined {
-  return (config as any).utils?.[LIVE_QUERY_INTERNAL]?.getBuilder?.()
-}
-
-/**
- * Registers a builder for a collection in the global registry.
- * Used to detect when a live query depends on another live query,
- * enabling the scheduler to ensure parent queries run first.
- *
- * @param collection - The collection to register the builder for
- * @param builder - The builder that produces this collection
- */
-export function registerCollectionBuilder(
-  collection: Collection<any, any, any>,
-  builder: CollectionConfigBuilder<any, any>,
-): void {
-  collectionBuilderRegistry.set(collection, builder)
-}
-
-/**
- * Retrieves the builder registered for a collection.
- * Used to discover dependencies when a live query subscribes to another live query.
- *
- * @param collection - The collection to look up
- * @returns The registered builder, or `undefined` if none exists
- */
-export function getCollectionBuilder(
-  collection: Collection<any, any, any>,
-): CollectionConfigBuilder<any, any> | undefined {
-  return collectionBuilderRegistry.get(collection)
+  return (config as any).sync?.[LIVE_QUERY_INTERNAL]?.getBuilder?.()
 }

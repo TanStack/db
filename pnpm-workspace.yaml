@@ -6,6 +6,10 @@ trustPolicy: 'no-downgrade'
 trustPolicyExclude:
   # Babel, ESLint React, and Istanbul still require semver 6, whose last release lacks provenance.
   - 'semver@6.3.1'
+  # Solid 1.x releases are published by hand without provenance. Solid 2.x uses
+  # trusted publishing and was released earlier, so pnpm reads 1.9.20 as a
+  # downgrade. Earlier 1.9.x releases have the same publisher and no provenance.
+  - 'solid-js@1.9.20'
 
 packages:
   - packages/**

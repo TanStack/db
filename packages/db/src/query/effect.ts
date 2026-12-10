@@ -10,7 +10,7 @@ import { isFailedStatus } from '../live-query-primitives.js'
 import { getIndexRuntimeFromReader } from '../indexes/index-runtime.js'
 import { compileQuery } from './compiler/index.js'
 import { normalizeExpressionPaths } from './compiler/expressions.js'
-import { getCollectionBuilder } from './live/collection-registry.js'
+import { getBuilderFromConfig } from './live/collection-registry.js'
 import { scheduleQueryGraphRun } from './live/graph-scheduler.js'
 import {
   getLoadedOnDemandRuntime,
@@ -631,7 +631,7 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
 
       // Discover dependencies: if source collection is itself a live query
       // collection, its builder must run first during transaction flushes.
-      const dependencyBuilder = getCollectionBuilder(collection)
+      const dependencyBuilder = getBuilderFromConfig(collection.config)
       if (dependencyBuilder) {
         this.builderDependencies.add(dependencyBuilder)
       }
