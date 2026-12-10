@@ -10,7 +10,10 @@ const message =
   `Move shared code to a side-effect-free support module.`
 
 async function lint(code, filePath) {
-  const [{ messages }] = await eslint.lintText(code, { filePath })
+  // Vitest may run from the scripts workspace; resolve against the repo root.
+  const [{ messages }] = await eslint.lintText(code, {
+    filePath: resolve(root, filePath),
+  })
   return messages.map(({ ruleId, message: text }) => ({
     ruleId,
     message: text,
