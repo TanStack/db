@@ -56,7 +56,7 @@
   "dependencies": {
     "@standard-schema/spec": "^1.1.0",
     "@tanstack/db": "workspace:*",
-    "@tanstack/store": "^0.11.2",
+    "@tanstack/store": "^0.11.3",
     "debug": "^4.4.3",
     "p-defer": "^4.0.1"
   },
@@ -64,11 +64,11 @@
     "@powersync/common": "^2.0.0"
   },
   "devDependencies": {
-    "@powersync/common": "2.5.0",
+    "@powersync/common": "2.5.1",
     "@powersync/node": "0.21.0",
-    "@powersync/web": "2.6.0",
+    "@powersync/web": "2.7.2",
     "@types/debug": "^4.1.13",
-    "@vitest/coverage-istanbul": "^5.1.0",
+    "@vitest/coverage-istanbul": "^5.1.2",
     "better-sqlite3": "^12.11.1"
   }
 }

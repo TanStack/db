@@ -69,14 +69,14 @@
     }
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.0",
+    "@playwright/test": "^1.65.2",
     "@tanstack/config": "^0.22.2",
     "@tanstack/oracles": "0.0.6",
-    "@vitest/coverage-istanbul": "^5.1.0",
-    "arktype": "^2.2.9",
-    "fake-indexeddb": "^6.2.8",
+    "@vitest/coverage-istanbul": "^5.1.2",
+    "arktype": "^2.2.10",
+    "fake-indexeddb": "^6.2.9",
     "mitt": "^3.0.1",
-    "superjson": "^2.2.6",
+    "superjson": "^2.2.7",
     "temporal-polyfill": "^0.3.2"
   }
 }

@@ -63,8 +63,8 @@
   "devDependencies": {
     "@tanstack/node-db-sqlite-persistence": "workspace:*",
     "@tanstack/offline-transactions": "workspace:*",
-    "@tanstack/query-core": "^5.107.1",
-    "@vitest/coverage-istanbul": "^5.1.0",
-    "seroval": "1.6.11"
+    "@tanstack/query-core": "^5.108.7",
+    "@vitest/coverage-istanbul": "^5.1.2",
+    "seroval": "1.9.1"
   }
 }
