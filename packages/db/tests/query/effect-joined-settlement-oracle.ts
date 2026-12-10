@@ -225,9 +225,7 @@ function compare(
     const observation = trace.find(
       (entry) => entry.checkpoint === checkpoint,
     )?.value
-    const actual = Array.isArray(observation)
-      ? (observation as Cut)
-      : undefined
+    const actual = Array.isArray(observation) ? (observation as Cut) : undefined
     const normalized = actual?.map((receiver) => ({
       profile: receiver.profile,
       events: orderedEvents(receiver.events),

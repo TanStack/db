@@ -380,8 +380,10 @@ export function processGroupBy(
   }
 
   const aggregateIdentityFields = Object.keys(aggregates).filter(
-    (name) => name !== fields.route &&
-      name !== fields.exactInputs && !fields.groupValues.includes(name),
+    (name) =>
+      name !== fields.route &&
+      name !== fields.exactInputs &&
+      !fields.groupValues.includes(name),
   )
   // Apply the groupBy operator
   pipeline = pipeline.pipe(groupBy(keyExtractor, aggregates))
@@ -438,15 +440,22 @@ export function processGroupBy(
         )
       }
       const aggregateValues = aggregateIdentityFields.map((name) => [
-        name, valueIdentity.exact(aggregatedRow[name]),
+        name,
+        valueIdentity.exact(aggregatedRow[name]),
       ])
-      deriveCompilerValue(resultRow, [
-        streamKey,
-        fields.groupValues.map((name) => valueIdentity.exact(aggregatedRow[name])),
-        aggregateValues,
-        valueIdentity.exact(route?.correlationKey),
-        getParentContextIdentity(route?.parentContext),
-      ], valueIdentity)
+      deriveCompilerValue(
+        resultRow,
+        [
+          streamKey,
+          fields.groupValues.map((name) =>
+            valueIdentity.exact(aggregatedRow[name]),
+          ),
+          aggregateValues,
+          valueIdentity.exact(route?.correlationKey),
+          getParentContextIdentity(route?.parentContext),
+        ],
+        valueIdentity,
+      )
       return [streamKey, resultRow] as [unknown, Record<string, any>]
     }),
   )
@@ -483,11 +492,15 @@ export function processGroupBy(
   // Apply functional HAVING clauses if present
   if (fnHavingClauses) {
     for (const fnHaving of fnHavingClauses) {
-      pipeline = retainFunctionalOutput(pipeline, (row) => {
-        // Preserve the grouped callback's own scope and coercion.
-        const namespacedRow = getGroupEvaluationRow(row, fields)
-        return toBooleanPredicate(fnHaving(namespacedRow)) ? [row] : []
-      }, valueIdentity)
+      pipeline = retainFunctionalOutput(
+        pipeline,
+        (row) => {
+          // Preserve the grouped callback's own scope and coercion.
+          const namespacedRow = getGroupEvaluationRow(row, fields)
+          return toBooleanPredicate(fnHaving(namespacedRow)) ? [row] : []
+        },
+        valueIdentity,
+      )
     }
   }
 

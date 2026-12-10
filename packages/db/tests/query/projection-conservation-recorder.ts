@@ -17,23 +17,38 @@ export function createConservationRecorder(field: `group` | `count`) {
           names.set(reference, name)
           functions.set(name, reference)
         }
-        received.push({ value: { reference: name, [field]: reference() }, weight })
+        received.push({
+          value: { reference: name, [field]: reference() },
+          weight,
+        })
       } else {
         // The bounded record projection contains numeric data properties. Copy
         // descriptors at receipt so later production mutation cannot rewrite an
         // earlier observation. Do not invoke arbitrary accessors while copying.
-        const snapshot = value !== null && typeof value === `object`
-          ? Object.create(Object.getPrototypeOf(value), Object.getOwnPropertyDescriptors(value)) as object
-          : value
+        const snapshot =
+          value !== null && typeof value === `object`
+            ? (Object.create(
+                Object.getPrototypeOf(value),
+                Object.getOwnPropertyDescriptors(value),
+              ) as object)
+            : value
         received.push({ value: snapshot, weight })
       }
       return received[received.length - 1]!.value
     },
-    drain() { return received.splice(0) },
+    drain() {
+      return received.splice(0)
+    },
     functions() {
       return [...functions].map(([reference, read]) => {
-        try { return { reference, value: read() } }
-        catch (error) { return { reference, error: error instanceof Error ? error.message : String(error) } }
+        try {
+          return { reference, value: read() }
+        } catch (error) {
+          return {
+            reference,
+            error: error instanceof Error ? error.message : String(error),
+          }
+        }
       })
     },
   }

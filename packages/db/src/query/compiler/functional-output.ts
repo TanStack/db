@@ -1,4 +1,7 @@
-import { compilerIdentity, reduceCompilerOutput } from './compiler-provenance.js'
+import {
+  compilerIdentity,
+  reduceCompilerOutput,
+} from './compiler-provenance.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
 import type { NamespacedAndKeyedStream, NamespacedRow } from '../../types.js'
 

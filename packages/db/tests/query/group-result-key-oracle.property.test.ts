@@ -1258,8 +1258,7 @@ const representativeHistoryCuts = (replacement?: RepresentativeReplacement) =>
     : [...representativeCuts, ...representativeReplacementCuts]
 const representativeApplicationCut = `equal-time replacement source application`
 const representativeDeliveryCut = `equal-time replacement source delivery`
-const representativeSourceDifference =
-  `The exact equal-time replacement was not applied and delivered to this live query before its result observation.`
+const representativeSourceDifference = `The exact equal-time replacement was not applied and delivered to this live query before its result observation.`
 type RepresentativeApplication = {
   rows: number
   id: string | undefined
@@ -1300,8 +1299,7 @@ function checkRepresentativeReplacementSource(
     ({ checkpoint }) => checkpoint === representativeApplicationCut,
   )
   const applied = trace[application]?.value as
-    | RepresentativeApplication
-    | undefined
+    RepresentativeApplication | undefined
   const delivery = trace.findIndex((entry) => {
     if (entry.checkpoint !== representativeDeliveryCut) return false
     const receipt = entry.value as RepresentativeDelivery
@@ -1369,15 +1367,17 @@ oracleProperty({
           return input
         },
       })),
-      ...representativeReplacementConstructions.map(({ replacement, name }) => ({
-        name,
-        enters: [representativeReplacementState(replacement)],
-        build(sample: RepresentativeHistory): RepresentativeHistory {
-          const input = { ...sample, replacement }
-          requiredArrivalOrder.set(input, input.order)
-          return input
-        },
-      })),
+      ...representativeReplacementConstructions.map(
+        ({ replacement, name }) => ({
+          name,
+          enters: [representativeReplacementState(replacement)],
+          build(sample: RepresentativeHistory): RepresentativeHistory {
+            const input = { ...sample, replacement }
+            requiredArrivalOrder.set(input, input.order)
+            return input
+          },
+        }),
+      ),
     ],
     fixed: [
       {
@@ -1442,7 +1442,9 @@ oracleProperty({
       revision: 1,
     }
     const replacementRow =
-      replacement === `representative` ? smallestReplacement : largestReplacement
+      replacement === `representative`
+        ? smallestReplacement
+        : largestReplacement
     const peer = replacement === `representative` ? largest : smallest
     const source = createCollection(
       mockSyncCollectionOptions<DateRow>({
@@ -1608,8 +1610,15 @@ oracleProperty({
     for (const [index, checkpoint] of representativeHistoryCuts(
       replacement,
     ).entries()) {
-      if (replacement !== undefined && checkpoint === representativeReplacementCuts[0]) {
-        const premise = checkRepresentativeReplacementSource(replacement, id, trace)
+      if (
+        replacement !== undefined &&
+        checkpoint === representativeReplacementCuts[0]
+      ) {
+        const premise = checkRepresentativeReplacementSource(
+          replacement,
+          id,
+          trace,
+        )
         if (premise) return premise
       }
       const actual = trace.find(
@@ -1663,76 +1672,91 @@ oracleProperty({
       name: `${name} rejects missing replacement reach`,
       law: representativeLaw,
       history: { constructed: name },
-      corrupt: (trace: ReadonlyArray<Observation>) => trace.filter(
-        ({ checkpoint, value }) =>
-          checkpoint !== `reach` || value !== representativeReplacementState(replacement),
-      ),
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(
+          ({ checkpoint, value }) =>
+            checkpoint !== `reach` ||
+            value !== representativeReplacementState(replacement),
+        ),
     })),
     ...representativeReplacementModes.flatMap((replacement) => [
-      ...[representativeApplicationCut, representativeDeliveryCut].map((checkpoint) => ({
-        name: `${replacement} replacement requires ${checkpoint}`,
-        law: representativeLaw,
-        difference: representativeSourceDifference,
-        history: { constructed: `${replacement} replacement/0` },
-        corrupt: (trace: ReadonlyArray<Observation>) => trace.filter(
-          (entry) => entry.checkpoint !== checkpoint,
-        ),
-      })),
+      ...[representativeApplicationCut, representativeDeliveryCut].map(
+        (checkpoint) => ({
+          name: `${replacement} replacement requires ${checkpoint}`,
+          law: representativeLaw,
+          difference: representativeSourceDifference,
+          history: { constructed: `${replacement} replacement/0` },
+          corrupt: (trace: ReadonlyArray<Observation>) =>
+            trace.filter((entry) => entry.checkpoint !== checkpoint),
+        }),
+      ),
       {
         name: `${replacement} replacement requires installed exact replacement`,
         law: representativeLaw,
         difference: representativeSourceDifference,
         history: { constructed: `${replacement} replacement/0` },
-        corrupt: (trace: ReadonlyArray<Observation>) => trace.map((entry) =>
-          entry.checkpoint === representativeApplicationCut
-            ? {
-                ...entry,
-                value: { ...(entry.value as RepresentativeApplication), exact: false },
-              }
-            : entry,
-        ),
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) =>
+            entry.checkpoint === representativeApplicationCut
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as RepresentativeApplication),
+                    exact: false,
+                  },
+                }
+              : entry,
+          ),
       },
       {
         name: `${replacement} replacement requires query-owned delivery`,
         law: representativeLaw,
         difference: representativeSourceDifference,
         history: { constructed: `${replacement} replacement/0` },
-        corrupt: (trace: ReadonlyArray<Observation>) => trace.map((entry) =>
-          entry.checkpoint === representativeDeliveryCut
-            ? {
-                ...entry,
-                value: { ...(entry.value as RepresentativeDelivery), query: false },
-              }
-            : entry,
-        ),
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) =>
+            entry.checkpoint === representativeDeliveryCut
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as RepresentativeDelivery),
+                    query: false,
+                  },
+                }
+              : entry,
+          ),
       },
       {
         name: `${replacement} replacement keeps its public group key`,
         law: LAW_KEPT,
         history: { constructed: `${replacement} replacement/0` },
-        corrupt: (trace: ReadonlyArray<Observation>) => trace.map((entry) =>
-          entry.checkpoint === `${representativeReplacementCuts[0]} keys`
-            ? { ...entry, value: [1] }
-            : entry,
-        ),
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) =>
+            entry.checkpoint === `${representativeReplacementCuts[0]} keys`
+              ? { ...entry, value: [1] }
+              : entry,
+          ),
       },
       {
         name: `${replacement} replacement rejects the retired equal-time instance`,
         law: representativeLaw,
         history: { constructed: `${replacement} replacement/0` },
-        corrupt: (trace: ReadonlyArray<Observation>) => trace.map((entry) => {
-          const checkpoint = replacement === `representative`
-            ? representativeReplacementCuts[0]
-            : representativeReplacementCuts[1]
-          if (entry.checkpoint !== checkpoint || !Array.isArray(entry.value)) return entry
-          return {
-            ...entry,
-            value: entry.value.map((row) => ({
-              ...row,
-              source: replacement === `representative` ? `a` : `b`,
-            })),
-          }
-        }),
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) => {
+            const checkpoint =
+              replacement === `representative`
+                ? representativeReplacementCuts[0]
+                : representativeReplacementCuts[1]
+            if (entry.checkpoint !== checkpoint || !Array.isArray(entry.value))
+              return entry
+            return {
+              ...entry,
+              value: entry.value.map((row) => ({
+                ...row,
+                source: replacement === `representative` ? `a` : `b`,
+              })),
+            }
+          }),
       },
     ]),
     ...representativeConstructions.map(({ name }) => ({

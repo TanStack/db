@@ -41,7 +41,8 @@ import type { Observation } from '../oracle-config.js'
 // experiment in the private review; it is not proof for this new receiving path.
 type AncestorProjectionHistory = {
   kind: `Date reference` | `signed zero` | `record reference`
-  placement: `nested FROM QueryRef` | `FROM QueryRef` | `JOIN QueryRef` | `direct JOIN`
+  placement:
+    `nested FROM QueryRef` | `FROM QueryRef` | `JOIN QueryRef` | `direct JOIN`
   instant: number
 }
 const ancestorProjectionKinds = [
@@ -117,9 +118,7 @@ async function driveAncestorProjection(
     | `undefined replacement`
     | `throw exact B callback`,
   resultControl?:
-    | `reuse replacement result`
-    | `stale first result`
-    | `mutated first result`,
+    `reuse replacement result` | `stale first result` | `mutated first result`,
 ) {
   type Parent = { id: number; value: unknown; revision: number }
   const firstValue: unknown =
@@ -232,11 +231,11 @@ async function driveAncestorProjection(
   const project = (value: unknown) => {
     let received = value
     if (
-      (fault === `unrelated replacement` || fault === `undefined replacement`) &&
+      (fault === `unrelated replacement` ||
+        fault === `undefined replacement`) &&
       Object.is(value, replacementValue)
     ) {
-      received =
-        fault === `undefined replacement` ? undefined : unrelatedValue
+      received = fault === `undefined replacement` ? undefined : unrelatedValue
       wrongLeafInjected ||=
         !Object.is(received, firstValue) &&
         !Object.is(received, replacementValue)
@@ -325,7 +324,9 @@ async function driveAncestorProjection(
                           eq(anchor.id, derived.parentId),
                         `inner`,
                       )
-                      .fn.select(({ derived }) => project(derived.ancestorValue)),
+                      .fn.select(({ derived }) =>
+                        project(derived.ancestorValue),
+                      ),
                   )
                 : toArray(
                     new Query()
@@ -345,7 +346,9 @@ async function driveAncestorProjection(
                           })),
                       })
                       .where(({ captured: row }) => eq(row.parentId, parent.id))
-                      .fn.select(({ captured: row }) => project(row.ancestorValue)),
+                      .fn.select(({ captured: row }) =>
+                        project(row.ancestorValue),
+                      ),
                   )
         return { id: parent.id, values }
       }),
@@ -445,7 +448,10 @@ async function driveAncestorProjection(
           exact: Object.is(parent?.value, replacementValue),
         }
         observe(`ancestor replacement source application`, receipt)
-        if (fault === `unrelated replacement` || fault === `undefined replacement`)
+        if (
+          fault === `unrelated replacement` ||
+          fault === `undefined replacement`
+        )
           observe(`ancestor wrong-leaf callback control`, {
             injected: wrongLeafInjected,
           })
@@ -531,9 +537,7 @@ async function driveAncestorProjection(
     )
       return
     if (
-      !(await drain(`child retirement`, () =>
-        children.write(`delete`, child),
-      ))
+      !(await drain(`child retirement`, () => children.write(`delete`, child)))
     )
       return
     await drain(`child reentry`, () => {
@@ -592,11 +596,14 @@ function checkAncestorProjection(
   const initial = trace.findIndex(
     (entry) => entry.checkpoint === `initial ancestor`,
   )
-  const admission = [construction, preload].map((index) =>
-    trace[index]?.value as {
-      admitted: boolean
-      failure?: AncestorFailureObservation | AncestorOperationError | null
-    } | undefined,
+  const admission = [construction, preload].map(
+    (index) =>
+      trace[index]?.value as
+        | {
+            admitted: boolean
+            failure?: AncestorFailureObservation | AncestorOperationError | null
+          }
+        | undefined,
   )
   if (
     construction < 0 ||
@@ -628,19 +635,19 @@ function checkAncestorProjection(
       const initialResultIndex = trace.findIndex(
         (entry) => entry.checkpoint === `initial ancestor`,
       )
-      const result = trace.findIndex(
-        (entry) => entry.checkpoint === checkpoint,
-      )
+      const result = trace.findIndex((entry) => entry.checkpoint === checkpoint)
       const application = trace.findIndex(
         (entry) =>
           entry.checkpoint === `ancestor replacement source application`,
       )
-      const applied = trace[application]?.value as {
-        rows: number
-        id: number
-        revision: number
-        exact: boolean
-      } | undefined
+      const applied = trace[application]?.value as
+        | {
+            rows: number
+            id: number
+            revision: number
+            exact: boolean
+          }
+        | undefined
       const delivery = trace.findIndex((entry) => {
         if (entry.checkpoint !== `ancestor replacement source delivery`)
           return false
@@ -700,8 +707,7 @@ function checkAncestorProjection(
         (entry.value as AncestorPublicHealthObservation).cut === checkpoint,
     )
     const publicHealth = trace[publicHealthIndex]?.value as
-      | AncestorPublicHealthObservation
-      | undefined
+      AncestorPublicHealthObservation | undefined
     if (
       publicHealthIndex < 0 ||
       publicHealthIndex >= resultIndex ||
@@ -714,15 +720,19 @@ function checkAncestorProjection(
       )
     if (checkpoint === `exact ancestor replacement`) {
       const receipt = trace.find(
-        (entry) => entry.checkpoint === `ancestor graph-failure control receipt`,
-      )?.value as {
-        injected: boolean
-        exactCause: boolean
-        failure: AncestorProblemObservation | null
-      } | undefined
+        (entry) =>
+          entry.checkpoint === `ancestor graph-failure control receipt`,
+      )?.value as
+        | {
+            injected: boolean
+            exactCause: boolean
+            failure: AncestorProblemObservation | null
+          }
+        | undefined
       if (receipt) {
         const injection = trace.find(
-          (entry) => entry.checkpoint === `ancestor graph-failure control injection`,
+          (entry) =>
+            entry.checkpoint === `ancestor graph-failure control injection`,
         )?.value as { failure: AncestorFailureObservation } | undefined
         if (
           !receipt.injected ||
@@ -788,8 +798,7 @@ function checkAncestorProjection(
         { actual: invalidInput.value, expected: `A or B` },
       )
     const actual = trace[resultIndex]?.value as
-      | AncestorProjectionSnapshot
-      | undefined
+      AncestorProjectionSnapshot | undefined
     let comparable: unknown = actual
     if (checkpoint === `child reentry`) {
       const current = actual
@@ -799,7 +808,11 @@ function checkAncestorProjection(
           `The retained first ancestor result changed.`,
           ancestorProjectionLaw,
         )
-      if (current && Array.isArray(current.values) && current.values.length === 1) {
+      if (
+        current &&
+        Array.isArray(current.values) &&
+        current.values.length === 1
+      ) {
         const initialRetainedSnapshot = trace.find(
           (entry) => entry.checkpoint === `initial ancestor`,
         )?.value as AncestorProjectionSnapshot | undefined
@@ -870,7 +883,9 @@ async function driveAncestorReentryControl(
     modelAncestorProjection(),
   )
   if (judgment.kind !== `pass` || reused?.reusedReplacement !== true)
-    throw new Error(`The shared check did not accept the exact held-B reuse control.`)
+    throw new Error(
+      `The shared check did not accept the exact held-B reuse control.`,
+    )
   observe(`lawful ancestor reentry reuse control`, { accepted: true })
   await driveAncestorProjection(history, observe, undefined, control)
 }
@@ -1106,7 +1121,8 @@ export function registerTypedAncestorInputOracle() {
         driver: (
           history: AncestorProjectionHistory,
           observe: (checkpoint: string, value: unknown) => void,
-        ) => driveAncestorProjection(history, observe, `throw exact B callback`),
+        ) =>
+          driveAncestorProjection(history, observe, `throw exact B callback`),
       },
       {
         name: `requires exact cause receipt for the native graph-failure control`,

@@ -1055,7 +1055,7 @@ describe(`named oracle replay manifest`, () => {
       `tests/query/includes-functional-projection-oracle.test.ts`,
       `tests/query/includes-ancestor-input-oracle.ts`,
       `tests/query/includes-projection-conservation-oracle.ts`,
-  `tests/query/includes-effect-conservation-oracle.ts`,
+      `tests/query/includes-effect-conservation-oracle.ts`,
       `tests/query/includes-temporal-oracle.test.ts`,
       `tests/query/includes-work-counter-oracle.test.ts`,
       `tests/query/virtual-row-fields-oracle.test.ts`,

@@ -31,8 +31,14 @@ export function deriveCompilerValue<T extends object>(
   return value
 }
 
-export function compilerIdentity(value: unknown, values: ValueIdentity): unknown {
-  if (value !== null && (typeof value === `object` || typeof value === `function`)) {
+export function compilerIdentity(
+  value: unknown,
+  values: ValueIdentity,
+): unknown {
+  if (
+    value !== null &&
+    (typeof value === `object` || typeof value === `function`)
+  ) {
     const known = scope(values).get(value)
     if (known) return known.identity
   }
@@ -47,7 +53,8 @@ export function compilerPublicValue(
     !values ||
     value === null ||
     (typeof value !== `object` && typeof value !== `function`)
-  ) return undefined
+  )
+    return undefined
   const known = scope(values).get(value)
   return known?.hasPublicValue ? { value: known.publicValue } : undefined
 }
@@ -83,15 +90,22 @@ export function reduceCompilerOutput<K, V, R>(
   project: (current: Array<[V, number]>) => Array<[R, number]>,
 ): IStreamBuilder<[K, R]> {
   return input.pipe(
-    map(([key, value]) => [
-      key,
-      opaqueCompilerValue(value, values, identify(value)),
-    ] as [K, OpaqueCompilerValue<V>]),
+    map(
+      ([key, value]) =>
+        [key, opaqueCompilerValue(value, values, identify(value))] as [
+          K,
+          OpaqueCompilerValue<V>,
+        ],
+    ),
     reduce((current: Array<[OpaqueCompilerValue<V>, number]>) =>
-      project(current.map(([packet, weight]): [V, number] => [
-        readCompilerValue(packet), weight,
-      ])).map(([value, weight]): [OpaqueCompilerValue<R>, number] => [
-        opaqueCompilerValue(value, values), weight,
+      project(
+        current.map(([packet, weight]): [V, number] => [
+          readCompilerValue(packet),
+          weight,
+        ]),
+      ).map(([value, weight]): [OpaqueCompilerValue<R>, number] => [
+        opaqueCompilerValue(value, values),
+        weight,
       ]),
     ),
     map(([key, packet]) => [key, readCompilerValue(packet)] as [K, R]),

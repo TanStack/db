@@ -1,6 +1,9 @@
 /** The host observation adds a listener; existing error reporters stay active. */
 type RejectionHost = {
-  on: (event: 'unhandledRejection', receive: (reason: unknown) => void) => unknown
+  on: (
+    event: 'unhandledRejection',
+    receive: (reason: unknown) => void,
+  ) => unknown
   removeListener: (
     event: 'unhandledRejection',
     receive: (reason: unknown) => void,

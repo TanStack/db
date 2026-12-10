@@ -771,7 +771,9 @@ type WindowAdmission = {
 const admissionWidth = (kind: WindowAdmissionKind) =>
   kind === 'many'
     ? undefined
-    : kind === 'ordered-many' || kind === 'computed-many' || kind === 'grouped-includes'
+    : kind === 'ordered-many' ||
+        kind === 'computed-many' ||
+        kind === 'grouped-includes'
       ? 2
       : kind === 'zero-one'
         ? 0
@@ -811,7 +813,9 @@ oracleProperty({
         ...history,
         kind,
         limit:
-          kind === 'ordered-many' || kind === 'computed-many' || kind === 'grouped-includes'
+          kind === 'ordered-many' ||
+          kind === 'computed-many' ||
+          kind === 'grouped-includes'
             ? history.limit === 2 || history.limit === undefined
               ? 1
               : history.limit
@@ -864,8 +868,13 @@ oracleProperty({
         if (history.kind === 'grouped-includes')
           return ordered.limit(2).select(({ row }) => ({
             id: row.id,
-            children: toArray(q.from({ child: rows }).where(({ child }) => eq(child.id, row.id))
-              .orderBy(({ child }) => child.rank).limit(1)),
+            children: toArray(
+              q
+                .from({ child: rows })
+                .where(({ child }) => eq(child.id, row.id))
+                .orderBy(({ child }) => child.rank)
+                .limit(1),
+            ),
           }))
         if (history.kind === 'ordered-many' || history.kind === 'computed-many')
           return ordered.limit(2)

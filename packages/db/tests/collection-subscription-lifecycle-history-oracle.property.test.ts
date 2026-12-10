@@ -410,11 +410,7 @@ type ReturnedResult = {
     | { status: `rejected`; error: unknown }
 }
 type CallerFault =
-  | `early`
-  | `pending`
-  | `wrong-value`
-  | `wrong-error`
-  | `missing-signal`
+  `early` | `pending` | `wrong-value` | `wrong-error` | `missing-signal`
 type ExpectedCaller = {
   ownerId: number
   attemptId: number | `unacquired`
@@ -1703,9 +1699,15 @@ const callerOutcomeHistoryName = (
 // caller outcome counts as the check rejecting the wrong answer.
 const corruptedCallerOutcomeCalibrations = ([`initial`, `detached`] as const)
   .flatMap((origin) =>
-    ([`early`, `pending`, `wrong-value`, `wrong-error`, `missing-signal`] as const).map(
-      (fault) => ({ origin, fault }),
-    ),
+    (
+      [
+        `early`,
+        `pending`,
+        `wrong-value`,
+        `wrong-error`,
+        `missing-signal`,
+      ] as const
+    ).map((fault) => ({ origin, fault })),
   )
   .map(({ origin, fault }) => {
     const target = callerOutcomeHistoryName(

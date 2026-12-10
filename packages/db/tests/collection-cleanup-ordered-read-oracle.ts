@@ -261,8 +261,7 @@ export const orderedReadRetirement = {
       await flushPromises()
       // The only retirement writer disarms the getter first, so retirement
       // already proves that the one-shot trigger ran.
-      if (getterPreserved && readState.retired)
-        observe(`reach`, state(plan))
+      if (getterPreserved && readState.retired) observe(`reach`, state(plan))
       observe(`retirement`, {
         status: query.status,
         cleanup,

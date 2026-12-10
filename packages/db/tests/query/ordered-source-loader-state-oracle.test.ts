@@ -1062,21 +1062,24 @@ async function checkRetirementReceiver(
         const held = acquisitions.filter(
           (request) => request.replay && !request.released,
         )
-        compareAt(`retirement receiver: replay retains unreached demand`, () => {
-          for (const options of replay.retained) {
-            const replacementIndex = held.findIndex((request) =>
-              isDeepStrictEqual(
-                requestData(request.options),
-                requestData(options),
-              ),
-            )
-            expect(
-              replacementIndex,
-              `replay reacquires each demand transferred by retirement`,
-            ).toBeGreaterThanOrEqual(0)
-            held.splice(replacementIndex, 1)
-          }
-        })
+        compareAt(
+          `retirement receiver: replay retains unreached demand`,
+          () => {
+            for (const options of replay.retained) {
+              const replacementIndex = held.findIndex((request) =>
+                isDeepStrictEqual(
+                  requestData(request.options),
+                  requestData(options),
+                ),
+              )
+              expect(
+                replacementIndex,
+                `replay reacquires each demand transferred by retirement`,
+              ).toBeGreaterThanOrEqual(0)
+              held.splice(replacementIndex, 1)
+            }
+          },
+        )
         if (replay.retained.length > 0) reached(`held-replay-demand`)
       }
       // Every delete unload owes the replacement this held answer delays.
