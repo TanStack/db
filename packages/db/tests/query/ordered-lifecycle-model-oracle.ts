@@ -12,11 +12,11 @@ import { expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { fullSourceFeatures } from './ordered-lifecycle-support.js'
 import { numericWindowExpectation } from './pagination-model-oracle.js'
+import { rejectAt } from './ordered-comparison-oracle.js'
 import type {
   NumericWindowOptions,
   PaginationWindow,
 } from './pagination-model-oracle.js'
-import { rejectAt } from './ordered-comparison-oracle.js'
 import type {
   InitialSettlementObservation,
   InitialSettlementShape,
