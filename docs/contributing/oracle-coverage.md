@@ -10871,7 +10871,8 @@ the changed functions.
 
 Limits: one string order term, WHERE absent or one or two equality conjuncts,
 at most 72 synced rows and three optimistic changes, limits 1 to 3 plus the
-zero and unbounded snapshots. Indexed traversal and its tie order stay with
+zero and unbounded snapshots, and the requested-limit snapshot of the window
+count section below. Indexed traversal and its tie order stay with
 the reverse-index and ordered-work owners. `CollectionStateManager.visitEntriesPassing`
 is judged here for results only: its Collection histories read the clock. The
 stored-row scan owner below judges the rows it visits and copies.
@@ -10953,6 +10954,35 @@ the mutant table, the gap comparison, and the removed index-path filter.
 Limits: no index on a WHERE field, no BasicIndex, a numeric second order
 term only, and no throwing order read; `cursor.throwing-order-read` below
 owns that read.
+
+### A snapshot limit is a window count (2026-12-10)
+
+`cursor.filtered-bounded-scan`, its host property, and
+`cursor.indexed-snapshot` judge the limit of an ordered
+`currentStateAsChanges` snapshot as a PostgreSQL window count, the rule of
+`query.limit()`: a fraction rounds with halves away from zero, and a count
+that rounds below zero, NaN, an infinity or 2^63 or more throws
+`RangeError("Invalid window count")`. Authority: `normalizeWindowCount` and
+the `limit()` JSDoc, with AGENTS.md "Code Weight and Fail-Fast Design" (an
+invalid argument throws). Each history reads one more snapshot at a
+generated requested limit (whole counts -3 to 6, quarter steps, doubles in
+that range, NaN, the infinities and doubles from 2^53), and an independent
+model gives its prefix or its refusal. Eleven window states, and two on the
+index route, have constructed histories. `cursor.refused-limit-message`
+adds limits -1, 1.5 and NaN without an order: the refusal comes first.
+
+The loader reads its local prefix of offset + limit rows through
+`CollectionSubscription.readOrderedSnapshot`, and two valid counts can sum
+past 2^63. Such a prefix reads every row. `pagination.numeric-scan` and
+`-indexed` receive that: after the result settles, an optimistic delete of
+a delivered row must return, and rollback must restore the result, with a
+construction whose offset and limit are each 2^62 or 2^63 - 1024.
+
+The [review record](oracle-reviews/2026-12-10-snapshot-limit-window-count.md)
+holds the public paths, RED, GREEN, mutants and gap comparison. Limits: the
+requested-limit snapshot has no comparison bound;
+`requestLimitedSnapshot` and the provider limit of `requestSnapshot` are not
+normalized, as only the loader and an `@internal` option reach them.
 
 ### An order read that throws (2026-12-09)
 
