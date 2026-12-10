@@ -2,58 +2,74 @@
 /**
  * This oracle owns the order in which `SQLiteCorePersistenceAdapter.loadSubset`
  * returns persisted rows for an `orderBy` over a column whose values have
- * different kinds, checked on the returned rows of an offset window and of a
- * cursor page. It owns the adapter's subset read and its in-memory order.
+ * different kinds, and the order of rows that the order ties, checked on the
+ * returned rows of an offset window and of a cursor page. It owns the
+ * adapter's subset read and its in-memory order.
  *
  * ```ts
  * loadSubset(target, { orderBy: v asc })   // → 2 and new Date(1) among the numbers, then [1], then { a: 1 }, then Temporal, then '5'
  * loadSubset(target, { orderBy: v desc, nulls: 'first' }) // → null first, then the reverse of every other class and value
  * loadSubset(target, { orderBy, offset: 1, limit: 2 }) // → the second and third rows of that order
  * loadSubset(target, { orderBy, cursor, limit: 1 }) // → every whereCurrent row and the first whereFrom row, in that order
- * loadSubset(target, { orderBy: [v, w] })  // → rows that v ties (2 and 2n) in the order of w
+ * loadSubset(target, { orderBy: [v, w] })  // → rows that v ties (2 and 2n, { a: 1 } and { a: 2 }) in the order of w
+ * loadSubset(target, { orderBy: v, offset: 1 }) // → rows tied on every clause by storage key: 10 before 2 before 'a'
  * ```
  *
  * Why is `new Date(5)` after `2` and before `10n`? SQLite persistence stores a
  * Date as ISO text and NaN as a tagged string, so the stored column is not in
  * the core order: SQLite sorts TEXT after every number. The order that a
- * subset read owes is the core comparator's, not the storage's.
+ * subset read owes is the core comparator's, not the storage's. And why is
+ * key `10` before key `2` when their rows tie? The tie order is the storage
+ * key's text, not the key's value.
  *
- * Three parts decide a returned row's place. The class is the value's place
+ * Four parts decide a returned row's place. The class is the value's place
  * in the list numeric, array, plain object, Temporal, string. The numeric
  * class holds numbers, bigints, booleans and Dates by value: a Date as its
  * timestamp, a boolean as 0 or 1, -Infinity and Infinity at the ends and NaN
- * after Infinity. The null place is first or last, as `nulls` says, in either
- * direction; a missing field is a null. A second clause orders the rows
- * that the first ties, and only those. The window is the offset and limit
- * of the request; a cursor request returns its complete whereCurrent tie and
- * the first `limit` rows of whereFrom, as `CursorExpressions` describes.
+ * after Infinity. Two plain objects tie: a scan orders them by runtime
+ * identity, which each read assigns anew. The null place is first or last,
+ * as `nulls` says, in either direction; a missing field is a null. A second
+ * clause orders the rows that the first ties, and only those. The storage
+ * key orders the rows that every clause ties, in either direction: every
+ * number key before every string key, a number key by its decimal text (`-0`
+ * as `-0`), and text by UTF-16 code units, as JavaScript compares strings.
+ * The window is the offset and limit of the request; a cursor request returns
+ * its complete whereCurrent tie and the first `limit` rows of whereFrom, as
+ * `CursorExpressions` describes.
  *
- * The law: for every set of persisted rows of these kinds, `loadSubset`
- * returns the rows of its window or cursor page in the core mixed-kind order
- * (`comparison.mixed-kind-order` in `packages/db`), ascending or descending,
- * with lexical or locale strings. Rows that the order ties (`2` and `2n`, `1`
- * and `true`, `new Date(2)` and `2`, a missing field and null) may come in
- * either order unless a second clause orders them, and two plain objects
- * may come in either order, since a scan orders them by identity. A caller that pages a mixed column sees a row twice or never when
- * the order breaks.
+ * The law: for every set of persisted rows of these kinds and keys,
+ * `loadSubset` returns the rows of its window or cursor page in the core
+ * mixed-kind order (`comparison.mixed-kind-order` in `packages/db`),
+ * ascending or descending, with lexical or locale strings, and rows tied on
+ * every clause in storage-key order. A caller that pages a mixed column sees
+ * a row twice or never when the order breaks; when a window cuts through a
+ * run of tied rows, a tie order that changes between reads does the same.
+ * The storage-key order is not core's `compareKeys` order, which puts string
+ * keys first and orders numbers by value, nor SQLite's `key` order, which
+ * compares UTF-8 bytes, so an astral character follows U+FFFD there.
  *
  * The model never sees a value. It gives each row a sort key from its kind
- * and generated integer and returns, for each returned position, the tie
- * group owed there. The core model lives in a test file that registers its
+ * and generated integer, breaks a tie by the generated key, and returns the
+ * keys owed in order. The core model lives in a test file that registers its
  * campaigns when imported, so this model restates the class list for the
- * kinds that SQLite persistence stores. The driver writes the rows through
- * `applyCommittedTx` into `node:sqlite` and records the keys that
- * `loadSubset` returns, or the error it rejects with. The check maps each
- * returned key to its tie group and compares the sequence with the owed one,
- * and requires each whereCurrent row once.
+ * kinds that SQLite persistence stores. The generated keys mix integers, a
+ * few fractional and extreme numbers, `-0`, and short strings, and are
+ * written in an order unrelated to their storage-key order, so neither the
+ * write order nor SQLite's own `key` order passes for the tie order. The
+ * driver writes the rows through `applyCommittedTx` into `node:sqlite` and
+ * records the keys that `loadSubset` returns, or the error it rejects with.
+ * The check compares that sequence with the owed one.
  *
  * Limits: one value shape for each kind, from an integer from -3 to 3, with
  * single-digit strings; at most one Temporal type in a history, because two
  * Temporal types have no scan order. Binary values, invalid Dates, symbols
  * and other Temporal types are not stored with their kind, so they are not
- * generated. The WHERE prefilter and the cursor predicates are judged by the
- * boolean-arity and cursor owners; here the cursor predicates select rows by
- * a boolean field. One in-memory `node:sqlite` database, no reopen, no host.
+ * generated. Keys are integers from -12 to 12, `-0`, -2.5, 0.5, 1e21, and
+ * strings of at most two characters from a, B, 0, -, é, U+FFFD and an emoji;
+ * lone surrogates are not generated. The WHERE prefilter and the cursor
+ * predicates are judged by the boolean-arity and cursor owners; here the
+ * cursor predicates select rows by a boolean field. One in-memory
+ * `node:sqlite` database, no reopen, no host.
  */
 import { fc } from '@fast-check/vitest'
 import { Temporal } from 'temporal-polyfill'
@@ -90,8 +106,9 @@ const kinds = [
   `missing`,
 ] as const
 type Kind = (typeof kinds)[number]
+type Key = string | number
 // `w` is the value of the second clause, when the history has one.
-type Row = { kind: Kind; at: number; w: number; held: boolean }
+type Row = { kind: Kind; at: number; w: number; held: boolean; key: Key }
 type History = {
   direction: `asc` | `desc`
   nulls: `first` | `last`
@@ -121,8 +138,7 @@ const isNull = (kind: Kind) => kind === `null` || kind === `missing`
 
 // A row's place, ascending, as [class, value]. A boolean is 0 or 1;
 // -Infinity and Infinity bound the generated integers, and NaN follows
-// Infinity. Every plain object takes one value: a scan orders two of them by
-// identity, so either order is allowed.
+// Infinity. Every plain object takes one value, so two of them tie.
 function sortKey({ kind, at }: Row): [number, number] {
   const place = classes.findIndex((members) => members.includes(kind))
   const value =
@@ -140,20 +156,12 @@ function sortKey({ kind, at }: Row): [number, number] {
   return [place, value]
 }
 
-type Owed = {
-  // The tie group of each row by key, numbered in the owed order.
-  groupOf: Record<string, number>
-  // The tie group owed at each returned position.
-  sequence: Array<number>
-  // The rows that a cursor request must return: its whereCurrent tie.
-  required: Array<string>
-}
-
-const rowKey = (position: number) => `r${position}`
-
-function model(history: History): Owed {
+// How two rows compare on every clause, without their keys: the first clause
+// by class, value and null place, then `w` when the history has a second
+// clause.
+function compareClauses(history: History, left: Row, right: Row): number {
   const sign = history.direction === `asc` ? 1 : -1
-  const compareFirst = (left: Row, right: Row): number => {
+  const first = (): number => {
     if (isNull(left.kind) || isNull(right.kind)) {
       if (isNull(left.kind) && isNull(right.kind)) return 0
       return isNull(left.kind) === (history.nulls === `first`) ? -1 : 1
@@ -162,44 +170,73 @@ function model(history: History): Owed {
     const [rightClass, rightValue] = sortKey(right)
     return sign * (leftClass - rightClass || leftValue - rightValue)
   }
-  // Two plain objects never tie, so the second clause never sees them.
-  const compare = (left: Row, right: Row): number =>
-    compareFirst(left, right) ||
-    (history.second && !(left.kind === `Object` && right.kind === `Object`)
-      ? left.w - right.w
-      : 0)
-  const positions = history.rows.map((_, position) => position)
-  positions.sort((a, b) => compare(history.rows[a]!, history.rows[b]!))
-  const groupOf: Record<string, number> = {}
-  let group = -1
-  positions.forEach((position, index) => {
-    const previous = positions[index - 1]
-    if (
-      previous === undefined ||
-      compare(history.rows[previous]!, history.rows[position]!) !== 0
+  return first() || (history.second ? left.w - right.w : 0)
+}
+
+// The storage-key order (maintainer decision, 2026-12-10): every number key
+// before every string key, a number key by its decimal text with `-0` as
+// `-0`, and text by UTF-16 code units, as JavaScript's `<` compares strings.
+// It does not depend on the direction.
+const keyText = (key: Key): [number, string] =>
+  typeof key === `number`
+    ? [0, Object.is(key, -0) ? `-0` : String(key)]
+    : [1, key]
+function compareStorageKeys(left: Key, right: Key): number {
+  const [leftKind, leftText] = keyText(left)
+  const [rightKind, rightText] = keyText(right)
+  return (
+    leftKind - rightKind ||
+    (leftText < rightText ? -1 : leftText > rightText ? 1 : 0)
+  )
+}
+
+// A tie rule orders rows that every clause ties. The model uses the storage
+// key; the calibrations use plausible wrong rules.
+type TieRule = (history: History, left: number, right: number) => number
+const byStorageKey: TieRule = (history, left, right) =>
+  compareStorageKeys(history.rows[left]!.key, history.rows[right]!.key)
+
+// Each key as the driver records it: a string key in quotes, so `2` and
+// `'2'` stay apart, and `-0` as `-0`.
+const keyLabel = (key: Key) =>
+  typeof key === `number` ? keyText(key)[1] : JSON.stringify(key)
+
+// The positions of the rows in the owed order.
+function ordered(history: History, tie: TieRule): Array<number> {
+  return history.rows
+    .map((_, position) => position)
+    .sort(
+      (a, b) =>
+        compareClauses(history, history.rows[a]!, history.rows[b]!) ||
+        tie(history, a, b),
     )
-      group++
-    groupOf[rowKey(position)] = group
-  })
-  const groupsOf = (selected: ReadonlyArray<number>) =>
-    selected.map((position) => groupOf[rowKey(position)]!)
+}
+
+// The rows a request returns, as positions in their returned order. A cursor
+// request returns its whereCurrent rows and the first `limit` whereFrom rows,
+// in one order.
+function returned(history: History, tie: TieRule): Array<number> {
+  const positions = ordered(history, tie)
   const end = (start: number) =>
     history.limit === undefined ? undefined : start + history.limit
   if (history.route === `window`)
-    return {
-      groupOf,
-      sequence: groupsOf(positions).slice(history.offset, end(history.offset)),
-      required: [],
-    }
-  const held = positions.filter((position) => history.rows[position]!.held)
+    return positions.slice(history.offset, end(history.offset))
   const from = positions.filter((position) => !history.rows[position]!.held)
-  return {
-    groupOf,
-    sequence: [...groupsOf(held), ...groupsOf(from).slice(0, end(0))].sort(
-      (a, b) => a - b,
-    ),
-    required: held.map(rowKey),
-  }
+  const page = new Set(from.slice(0, end(0)))
+  return positions.filter(
+    (position) => history.rows[position]!.held || page.has(position),
+  )
+}
+
+const owedKeys = (history: History, tie: TieRule) =>
+  returned(history, tie).map((position) =>
+    keyLabel(history.rows[position]!.key),
+  )
+
+type Owed = { keys: Array<string> }
+
+function model(history: History): Owed {
+  return { keys: owedKeys(history, byStorageKey) }
 }
 
 // The value that the driver stores for a row. The model reads only the kind
@@ -287,11 +324,11 @@ async function driver(
       term: 1,
       seq: 1,
       rowVersion: 1,
-      mutations: history.rows.map((row, position) => {
+      mutations: history.rows.map((row) => {
         const v = rowValue(history, row)
         return {
           type: `insert` as const,
-          key: rowKey(position),
+          key: row.key,
           value:
             v === undefined
               ? { held: row.held, w: row.w }
@@ -301,7 +338,7 @@ async function driver(
     })
     try {
       const rows = await adapter.loadSubset(target, request(history))
-      observe(`loaded`, { keys: rows.map(({ key }) => String(key)) })
+      observe(`loaded`, { keys: rows.map(({ key }) => keyLabel(key)) })
     } catch (error) {
       observe(`loaded`, {
         rejected: error instanceof Error ? error.name : typeof error,
@@ -314,31 +351,15 @@ async function driver(
 
 const law = `mixed-kind order`
 
-// Each returned key becomes its owed tie group, so rows of one group may
-// come in any order. A key twice, or a whereCurrent row left out, breaks the
-// law even when the groups match.
+// The returned keys must be the owed keys in the owed order. A key twice, a
+// key left out, or two tied rows swapped each break the law.
 function check(
   _history: History,
   trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
   owed: Owed,
 ) {
-  const seen = trace.find(({ checkpoint }) => checkpoint === `loaded`)
-    ?.value as { keys?: Array<string>; rejected?: string } | undefined
-  const keys = seen?.keys
-  return (
-    differs(
-      `loaded`,
-      law,
-      keys
-        ? {
-            groups: keys.map((key) => owed.groupOf[key] ?? `unknown ${key}`),
-            repeated: keys.length - new Set(keys).size,
-            missing: owed.required.filter((key) => !keys.includes(key)),
-          }
-        : seen,
-      { groups: owed.sequence, repeated: 0, missing: [] },
-    ) ?? pass
-  )
+  const seen = trace.find(({ checkpoint }) => checkpoint === `loaded`)?.value
+  return differs(`loaded`, law, seen, { keys: owed.keys }) ?? pass
 }
 
 const states = {
@@ -351,11 +372,26 @@ const states = {
   cutWindow: `a window that leaves out ordered rows`,
   cursorPage: `a cursor page cut by its limit beside a whereCurrent row`,
   secondClause: `two rows that the first clause ties and the second orders`,
+  tieCutWindow: `a window cuts through a run of tied rows`,
+  tieCutCursor: `a cursor page's limit cuts through a run of tied whereFrom rows`,
+  tiedObjects: `two plain objects that the first clause ties`,
+  tiedKeyKinds: `a number key and a string key on two tied rows`,
+  tiedNumberText: `two tied number keys whose decimal text and value disagree`,
+  tiedCodeUnits: `two tied string keys whose UTF-16 and UTF-8 order disagree`,
 } as const
 const measured = {
-  twoObjects: `two plain objects`,
   locale: `locale strings beside another string`,
 } as const
+
+// Whether two strings order differently by UTF-16 code units and by code
+// points, which is the UTF-8 byte order that SQLite's `key` column uses.
+function codeUnitsDisagree(left: string, right: string): boolean {
+  const points = (text: string) => [...text].map((c) => c.codePointAt(0)!)
+  const [a, b] = [points(left), points(right)]
+  const at = a.findIndex((point, index) => point !== b[index])
+  const byPoint = at === -1 ? a.length < b.length : a[at]! < (b[at] ?? -1)
+  return left !== right && left < right !== byPoint
+}
 
 function reached(history: History): Array<string> {
   const { rows } = history
@@ -368,6 +404,28 @@ function reached(history: History): Array<string> {
     .filter(({ kind }) => (numericKinds as ReadonlyArray<Kind>).includes(kind))
     .map((row) => ({ kind: row.kind, value: sortKey(row)[1] }))
   const nonHeld = rows.filter(({ held }) => !held).length
+  // Pairs of distinct rows that every clause ties.
+  const tiedPairs = rows.flatMap((left, l) =>
+    rows.flatMap((right, r) =>
+      l < r && compareClauses(history, left, right) === 0
+        ? [[left, right] as const]
+        : [],
+    ),
+  )
+  // Whether a selection of positions splits a run of tied rows: some row
+  // inside it ties a row of `pool` outside it.
+  const splits = (pool: Array<number>, inside: Set<number>) =>
+    pool.some(
+      (a) =>
+        inside.has(a) &&
+        pool.some(
+          (b) =>
+            !inside.has(b) &&
+            compareClauses(history, rows[a]!, rows[b]!) === 0,
+        ),
+    )
+  const order = ordered(history, byStorageKey)
+  const from = order.filter((position) => !rows[position]!.held)
   const reachedStates: Array<string> = []
   const add = (condition: boolean, state: string) => {
     if (condition) reachedStates.push(state)
@@ -418,7 +476,6 @@ function reached(history: History): Array<string> {
         rows.some(
           (right) =>
             left.w !== right.w &&
-            left.kind !== `Object` &&
             (isNull(left.kind)
               ? isNull(right.kind)
               : !isNull(right.kind) &&
@@ -428,8 +485,44 @@ function reached(history: History): Array<string> {
     states.secondClause,
   )
   add(
+    history.route === `window` &&
+      splits(order, new Set(returned(history, byStorageKey))),
+    states.tieCutWindow,
+  )
+  add(
+    history.route === `cursor` &&
+      history.limit !== undefined &&
+      splits(from, new Set(from.slice(0, history.limit))),
+    states.tieCutCursor,
+  )
+  add(
     rows.filter(({ kind }) => kind === `Object`).length > 1,
-    measured.twoObjects,
+    states.tiedObjects,
+  )
+  add(
+    tiedPairs.some(
+      ([left, right]) => typeof left.key !== typeof right.key,
+    ),
+    states.tiedKeyKinds,
+  )
+  add(
+    tiedPairs.some(
+      ([left, right]) =>
+        typeof left.key === `number` &&
+        typeof right.key === `number` &&
+        Math.sign(left.key - right.key) !==
+          Math.sign(compareStorageKeys(left.key, right.key)),
+    ),
+    states.tiedNumberText,
+  )
+  add(
+    tiedPairs.some(
+      ([left, right]) =>
+        typeof left.key === `string` &&
+        typeof right.key === `string` &&
+        codeUnitsDisagree(left.key, right.key),
+    ),
+    states.tiedCodeUnits,
   )
   add(
     history.mode === `locale` &&
@@ -439,11 +532,22 @@ function reached(history: History): Array<string> {
   return reachedStates
 }
 
+// A key identity, as a Collection keys its rows: `0` and `-0` are one key.
+const keyIdentity = (key: Key) => `${typeof key} ${String(key)}`
+const arbitraryKey: fc.Arbitrary<Key> = fc.oneof(
+  fc.integer({ min: -12, max: 12 }),
+  fc.constantFrom(-0, -2.5, 0.5, 1e21),
+  fc.string({
+    unit: fc.constantFrom(`a`, `B`, `0`, `-`, `é`, `�`, `😀`),
+    maxLength: 2,
+  }),
+)
 const arbitraryRow: fc.Arbitrary<Row> = fc.record({
   kind: fc.constantFrom(...kinds),
   at: fc.integer({ min: -3, max: 3 }),
   w: fc.integer({ min: 0, max: 1 }),
   held: fc.boolean(),
+  key: arbitraryKey,
 })
 const maxRows = 8
 const arbitraryHistory: fc.Arbitrary<History> = fc.record({
@@ -454,35 +558,93 @@ const arbitraryHistory: fc.Arbitrary<History> = fc.record({
     `Temporal.Instant` as const,
     `Temporal.PlainDate` as const,
   ),
-  rows: fc.array(arbitraryRow, { minLength: 1, maxLength: maxRows }),
+  rows: fc.uniqueArray(arbitraryRow, {
+    minLength: 1,
+    maxLength: maxRows,
+    selector: (row) => keyIdentity(row.key),
+  }),
   second: fc.boolean(),
   route: fc.constantFrom(`window` as const, `cursor` as const),
   limit: fc.option(fc.integer({ min: 0, max: maxRows }), { nil: undefined }),
   offset: fc.integer({ min: 0, max: maxRows }),
 })
 
-// A constructed history keeps the generated options and at most six
-// generated rows, and adds the rows that enter its state.
-function withRows(
-  base: History,
-  added: ReadonlyArray<Omit<Row, `held` | `w`>>,
-): History {
+type Added = Omit<Row, `held` | `w` | `key`> & Partial<Row>
+// A constructed history keeps the generated options and generated rows up to
+// `maxRows`, and adds the rows that enter its state. An added row without a
+// key takes a free integer key, counting down from 12, so added rows are not
+// written in their storage-key order.
+function withRows(base: History, added: ReadonlyArray<Added>): History {
+  const named = new Set(
+    added.flatMap(({ key }) => (key === undefined ? [] : [keyIdentity(key)])),
+  )
+  const kept = base.rows
+    .filter(({ key }) => !named.has(keyIdentity(key)))
+    .slice(0, maxRows - added.length)
+  const used = new Set([...named, ...kept.map(({ key }) => keyIdentity(key))])
+  let free = 12
+  const freeKey = () => {
+    while (used.has(keyIdentity(free))) free--
+    return free--
+  }
   return {
     ...base,
     rows: [
-      ...base.rows.slice(0, maxRows - added.length),
-      ...added.map((row) => ({ ...row, w: 0, held: false })),
+      ...kept,
+      ...added.map((row) => ({
+        w: 0,
+        held: false,
+        ...row,
+        key: row.key ?? freeKey(),
+      })),
     ],
   }
 }
 const low = (base: History) => Math.min(base.rows[0]!.at, 2)
 
+// A run of three rows that every clause ties: one value as three numeric
+// kinds, which SQLite stores as a REAL and as two tagged texts, so its own
+// order is not the storage-key order either.
+const tieRun = (at: number): Array<Added> => [
+  { kind: `Date`, at },
+  { kind: `bigint`, at },
+  { kind: `number`, at },
+]
+// The window or cursor page that starts inside the run of the last `run`
+// rows: two rows from one past the run's first row, or a cursor limit that
+// ends one row past it.
+function intoRun(history: History, run: number): History {
+  const added = new Set(
+    history.rows.slice(-run).map(({ key }) => keyIdentity(key)),
+  )
+  const inRun = (position: number) =>
+    added.has(keyIdentity(history.rows[position]!.key))
+  const order = ordered(history, byStorageKey)
+  if (history.route === `window`)
+    return { ...history, offset: order.findIndex(inRun) + 1, limit: 2 }
+  const from = order.filter((position) => !history.rows[position]!.held)
+  return { ...history, limit: from.findIndex(inRun) + 1 }
+}
+const wholeRead = { route: `window`, offset: 0, limit: undefined } as const
+
+// A wrong tie rule's answer in place of the returned keys.
+const answerWith =
+  (tie: TieRule) =>
+  (trace: ReadonlyArray<{ checkpoint: string; value: unknown }>, history: History) =>
+    trace.map((entry) =>
+      entry.checkpoint === `loaded`
+        ? { ...entry, value: { keys: owedKeys(history, tie) } }
+        : entry,
+    )
+const keyOf = (history: History, position: number) =>
+  history.rows[position]!.key
+
 oracleProperty({
   id: `sqlite-persistence.mixed-kind-order`,
   law: {
-    statement: `For every set of rows stored through SQLite persistence whose ordered values are numbers, bigints, booleans, Dates, NaN, the infinities, arrays, plain objects, one Temporal type, strings, nulls or missing fields, loadSubset returns the rows of its offset window, or its cursor page (every whereCurrent row and the first limit whereFrom rows), in the core mixed-kind order: numeric, array, plain object, Temporal, string, with the numeric class by value, a Date as its timestamp and NaN after Infinity; nulls first or last as requested in either direction; descending reverses the other places; a second clause orders the rows that the first ties; rows tied on every clause and two plain objects come in either order.`,
-    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the SQLite persistence path follows the core mixed-kind order, which comparison.mixed-kind-order in packages/db/tests/comparison-oracle.property.test.ts states. CompareOptions.nulls places nulls; an OrderBy compares its clauses in turn; LoadSubsetOptions documents offset and cursor as alternatives, and CursorExpressions the whereCurrent tie and the whereFrom rows.`,
-    limits: `One value shape for each kind, built from an integer from -3 to 3; single-digit strings; at most one Temporal type in a history; one in-memory node:sqlite database without reopen. Binary values, invalid Dates, symbols and Temporal types other than Instant and PlainDate are not stored with their kind and are not generated. The WHERE prefilter and the cursor predicates belong to the boolean-arity and cursor owners.`,
+    statement: `For every set of rows stored through SQLite persistence under string or number keys, whose ordered values are numbers, bigints, booleans, Dates, NaN, the infinities, arrays, plain objects, one Temporal type, strings, nulls or missing fields, loadSubset returns the rows of its offset window, or its cursor page (every whereCurrent row and the first limit whereFrom rows), in the core mixed-kind order: numeric, array, plain object, Temporal, string, with the numeric class by value, a Date as its timestamp and NaN after Infinity, and two plain objects tied; nulls first or last as requested in either direction; descending reverses the other places; a second clause orders the rows that the first ties; and rows tied on every clause come in storage-key order, in either direction: every number key before every string key, a number key by its decimal text with -0 as -0, and text by UTF-16 code units.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the SQLite persistence path follows the core mixed-kind order, which comparison.mixed-kind-order in packages/db/tests/comparison-oracle.property.test.ts states. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10: "Stable ordering is good": rows that a subset read ties come back in storage-key order, so offset pages neither repeat nor skip a tied row. CompareOptions.nulls places nulls; an OrderBy compares its clauses in turn; LoadSubsetOptions documents offset and cursor as alternatives, and CursorExpressions the whereCurrent tie and the whereFrom rows.`,
+    limits: `One value shape for each kind, built from an integer from -3 to 3; single-digit strings; at most one Temporal type in a history; one in-memory node:sqlite database without reopen. Keys are integers from -12 to 12, -0, -2.5, 0.5, 1e21, and strings of at most two characters from a, B, 0, -, é, U+FFFD and an emoji; no lone surrogates. Binary values, invalid Dates, symbols and Temporal types other than Instant and PlainDate are not stored with their kind and are not generated. The WHERE prefilter and the cursor predicates belong to the boolean-arity and cursor owners. A read without an orderBy owes no order and is not generated.`,
   },
   owns: [`src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`],
   histories: {
@@ -501,9 +663,7 @@ oracleProperty({
             { kind: `Date`, at: low(base) },
             { kind: `number`, at: low(base) + 1 },
           ]),
-          route: `window`,
-          limit: undefined,
-          offset: 0,
+          ...wholeRead,
         }),
       },
       {
@@ -571,12 +731,10 @@ oracleProperty({
         name: `a number and a bigint that the second clause orders`,
         enters: [states.secondClause],
         build: (base): History => ({
-          ...base,
-          rows: [
-            ...base.rows.slice(0, maxRows - 2),
-            { kind: `number`, at: base.rows[0]!.at, w: 1, held: false },
-            { kind: `bigint`, at: base.rows[0]!.at, w: 0, held: false },
-          ],
+          ...withRows(base, [
+            { kind: `number`, at: base.rows[0]!.at, w: 1 },
+            { kind: `bigint`, at: base.rows[0]!.at, w: 0 },
+          ]),
           second: true,
         }),
       },
@@ -584,15 +742,87 @@ oracleProperty({
         name: `a one-row cursor page beside a held row`,
         enters: [states.cursorPage],
         build: (base): History => ({
-          ...base,
-          rows: [
-            ...base.rows.slice(0, maxRows - 3),
-            { kind: `Object`, at: 0, w: 0, held: true },
-            { kind: `Date`, at: low(base), w: 0, held: false },
-            { kind: `number`, at: low(base) + 1, w: 0, held: false },
-          ],
+          ...withRows(base, [
+            { kind: `Object`, at: 0, held: true },
+            { kind: `Date`, at: low(base) },
+            { kind: `number`, at: low(base) + 1 },
+          ]),
           route: `cursor`,
           limit: 1,
+        }),
+      },
+      {
+        name: `a window into a run of tied numeric kinds`,
+        enters: [states.tieCutWindow],
+        build: (base): History =>
+          intoRun(
+            {
+              ...withRows(base, tieRun(base.rows[0]!.at)),
+              route: `window`,
+            },
+            3,
+          ),
+      },
+      {
+        // The held row ties the run, so the page merges it into the run's
+        // place by its key.
+        name: `a cursor page into a run of tied rows beside a tied held row`,
+        enters: [states.tieCutCursor, states.cursorPage],
+        build: (base): History =>
+          intoRun(
+            {
+              ...withRows(base, [
+                { kind: `Date`, at: base.rows[0]!.at, held: true },
+                ...tieRun(base.rows[0]!.at),
+              ]),
+              route: `cursor`,
+            },
+            3,
+          ),
+      },
+      {
+        name: `three plain objects, two of them tied on w`,
+        enters: [states.tiedObjects],
+        build: (base): History => ({
+          ...withRows(base, [
+            { kind: `Object`, at: 1, w: 1 },
+            { kind: `Object`, at: -1, w: 0 },
+            { kind: `Object`, at: 0, w: 0 },
+          ]),
+          ...wholeRead,
+        }),
+      },
+      {
+        name: `a string key tied with a number key`,
+        enters: [states.tiedKeyKinds],
+        build: (base): History => ({
+          ...withRows(base, [
+            { kind: `number`, at: base.rows[0]!.at, key: `a` },
+            { kind: `bigint`, at: base.rows[0]!.at, key: 3 },
+          ]),
+          ...wholeRead,
+        }),
+      },
+      {
+        name: `tied number keys 2 and 10`,
+        enters: [states.tiedNumberText],
+        build: (base): History => ({
+          ...withRows(base, [
+            { kind: `number`, at: base.rows[0]!.at, key: 2 },
+            { kind: `number`, at: base.rows[0]!.at, key: 10 },
+          ]),
+          ...wholeRead,
+        }),
+      },
+      {
+        name: `tied string keys U+FFFD and an emoji`,
+        enters: [states.tiedCodeUnits],
+        build: (base): History => ({
+          ...withRows(base, [
+            { kind: `string`, at: base.rows[0]!.at, key: `�` },
+            { kind: `string`, at: base.rows[0]!.at, key: `😀` },
+          ]),
+          ...wholeRead,
         }),
       },
     ],
@@ -625,6 +855,70 @@ oracleProperty({
             ? { ...entry, value: { keys: [value.keys[0]!, ...value.keys] } }
             : entry
         }),
+    },
+    {
+      name: `breaks ties in write order`,
+      law,
+      history: { constructed: `a window into a run of tied numeric kinds` },
+      corrupt: answerWith((_history, left, right) => left - right),
+    },
+    {
+      name: `breaks ties in reverse storage-key order`,
+      law,
+      history: {
+        constructed: `a cursor page into a run of tied rows beside a tied held row`,
+      },
+      corrupt: answerWith((history, left, right) =>
+        byStorageKey(history, right, left),
+      ),
+    },
+    {
+      name: `breaks ties in core compareKeys order`,
+      law,
+      history: { constructed: `a string key tied with a number key` },
+      // String keys first, and number keys by value.
+      corrupt: answerWith((history, left, right) => {
+        const [a, b] = [keyOf(history, left), keyOf(history, right)]
+        if (typeof a !== typeof b) return typeof a === `string` ? -1 : 1
+        return a < b ? -1 : a > b ? 1 : 0
+      }),
+    },
+    {
+      name: `breaks ties by number key value`,
+      law,
+      history: { constructed: `tied number keys 2 and 10` },
+      corrupt: answerWith((history, left, right) => {
+        const [a, b] = [keyOf(history, left), keyOf(history, right)]
+        return typeof a === `number` && typeof b === `number`
+          ? a - b
+          : byStorageKey(history, left, right)
+      }),
+    },
+    {
+      name: `breaks ties in SQLite key order`,
+      law,
+      history: { constructed: `tied string keys U+FFFD and an emoji` },
+      // SQLite compares the stored key text as UTF-8 bytes: by code point.
+      corrupt: answerWith((history, left, right) => {
+        const [a, b] = [keyOf(history, left), keyOf(history, right)]
+        return typeof a === `string` && typeof b === `string`
+          ? codeUnitsDisagree(a, b)
+            ? -byStorageKey(history, left, right)
+            : byStorageKey(history, left, right)
+          : byStorageKey(history, left, right)
+      }),
+    },
+    {
+      name: `orders two plain objects by write order`,
+      law,
+      history: { constructed: `three plain objects, two of them tied on w` },
+      // A scan's runtime identity, assigned as the rows are read.
+      corrupt: answerWith((history, left, right) =>
+        history.rows[left]!.kind === `Object` &&
+        history.rows[right]!.kind === `Object`
+          ? left - right
+          : byStorageKey(history, left, right),
+      ),
     },
   ],
 })
