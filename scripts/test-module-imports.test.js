@@ -32,7 +32,8 @@ async function lint(code, filePath) {
   }))
 }
 
-describe(`DB test-module import boundary`, () => {
+// The first lint builds a TypeScript program, which takes seconds on CI.
+describe(`DB test-module import boundary`, { timeout: 60_000 }, () => {
   it.each([
     [
       `test runner`,
