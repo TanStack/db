@@ -6,8 +6,10 @@ import type { CollectionConfigBuilder } from './collection-config-builder.js'
  * A live-query Collection keeps its config, so `collection.config` finds the
  * builder however the Collection was built: `createLiveQueryCollection`,
  * `createCollection(liveQueryCollectionOptions(...))`, the same options
- * spread with other utils, or `DbClient.collection()`. Used to discover a
- * live query's sources and when a live query depends on another live query.
+ * spread with other utils, or `DbClient.collection()`. A wrapper that builds
+ * a new `sync` object from the options drops the builder, and the Collection
+ * reads as one that is not a live-query Collection. Used to discover a live
+ * query's sources and when a live query depends on another live query.
  *
  * @param config - The collection config object
  * @returns The attached builder, or `undefined` for a Collection that is not

@@ -930,8 +930,9 @@ export class CollectionConfigBuilder<
   scheduleGraphRun(options?: { contextId?: SchedulerContextId }) {
     if (!this.currentSyncConfig || !this.currentSyncState) {
       // A dependent schedules this graph before its own (with options). A
-      // live query whose sync start is still deferred has no graph to run;
-      // when it starts, it schedules its own runs.
+      // dependency with no sync run has no graph to run: its sync start is
+      // still deferred, and it schedules its own runs when it starts, or it
+      // was cleaned up, and its next sync run starts with a fresh graph.
       if (options) return
       throw new Error(
         devBuild() && process.env.NODE_ENV !== `production`
