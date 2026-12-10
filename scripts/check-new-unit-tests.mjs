@@ -278,8 +278,8 @@ function testRegistrations(text, file) {
       : isNode(value) &&
         !isFunction(value) &&
         ((value.type === `CallExpression` &&
-          value.callee.type === `Identifier` &&
-          routes.has(value.callee.name)) ||
+          unwrap(value.callee).type === `Identifier` &&
+          routes.has(unwrap(value.callee).name)) ||
           children(value).some(callsRoute))
   const routed = (call) => {
     const run = testFunction(call)

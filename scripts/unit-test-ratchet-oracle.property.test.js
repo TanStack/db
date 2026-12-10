@@ -76,8 +76,9 @@
  * oracle's driver and check. Lint cannot see reuse, so the maintainer decided
  * its syntactic form on 2026-12-09: a witness's test is exempt when its body
  * calls `oracleRoute`, the framework's marker for a receiving witness, whatever
- * the file imports (a call among the registration's other arguments, or in a
- * function that the body declares, does not count); a known-defects file that imports a local oracle module,
+ * the file imports, also through a cast of its name (a call among the
+ * registration's other arguments, or in a function that the body declares,
+ * does not count); a known-defects file that imports a local oracle module,
  * other than the oracle configuration, may gain `.fails` registrations. A
  * routed test in any other file is judged.
  *
@@ -284,7 +285,14 @@ const addition = fc.record({
   // Whether the test's body calls `oracleRoute`, a witness's marker; the
   // registration passes the call as another argument; or a helper in the body
   // that the test never calls holds it.
-  routed: weighted([3, false], [1, true], [1, `argument`], [1, `nested`]),
+  // `cast` calls it in the body through a TypeScript cast of its name.
+  routed: weighted(
+    [3, false],
+    [1, true],
+    [1, `cast`],
+    [1, `argument`],
+    [1, `nested`],
+  ),
 })
 
 const arbitrary = fc.record({
@@ -392,7 +400,7 @@ const shown = (title, style) =>
   style === `computed` ? titleText(title, style) : title
 
 // Only a call of `oracleRoute` in the test's own body marks a witness's test.
-const routedBody = (added) => added.routed === true
+const routedBody = (added) => added.routed === true || added.routed === `cast`
 
 const registers = (added) => added.form !== `condition`
 
@@ -609,6 +617,12 @@ function styleOf({ module, imports, ext = `ts` }) {
   return { prefix, jsx: !/^[cm]?ts$/.test(ext), types: isTypeScript(ext) }
 }
 
+/**
+ * A registration's text. `routed` is how its test reaches `oracleRoute`, as
+ * the grammar's `routed` draws it.
+ *
+ * @param {boolean | string} [routed]
+ */
 function registration(
   form,
   title,
@@ -627,7 +641,12 @@ function registration(
   const constants = quoting === `named` || quoting === `namedCast`
   const named = constants ? `${id}Title` : titleText(title, quoting)
   const statements = [
-    ...(routed === true ? [`oracleRoute('fixed history')`] : []),
+    ...(routed === true || (routed === `cast` && !style.types)
+      ? [`oracleRoute('fixed history')`]
+      : []),
+    ...(routed === `cast` && style.types
+      ? [`;(oracleRoute as typeof oracleRoute)('fixed history')`]
+      : []),
     ...(routed === `nested`
       ? [`const unusedRoute = () => oracleRoute('fixed history')`]
       : []),
@@ -1469,6 +1488,11 @@ function statesOf(history) {
       ),
   )
   add(
+    `cast-route-in-witness`,
+    (fresh.kind === `witnessLinked` || fresh.kind === `witnessUnlinked`) &&
+      freshTests.some((added) => added.routed === `cast`),
+  )
+  add(
     `nested-route-in-witness`,
     (fresh.kind === `witnessLinked` || fresh.kind === `witnessUnlinked`) &&
       freshTests.some((added) => added.routed === `nested`),
@@ -1842,6 +1866,11 @@ const constructions = [
           ext: isTypeScript(history.rows.ext) ? history.rows.ext : `ts`,
         },
       ),
+  },
+  {
+    name: `cast-route-in-witness`,
+    build: (history) =>
+      withFresh(history, `witnessLinked`, { form: `test`, routed: `cast` }),
   },
   {
     name: `nested-route-in-witness`,
@@ -2518,6 +2547,15 @@ const mutants = [
     file: FEEDBACK,
     find: `staged: scope === \`named\`,`,
     replace: `staged: false,`,
+  },
+  {
+    id: `cast-routes-unread`,
+    history: { constructed: `cast-route-in-witness` },
+    file: CHECK,
+    find: `          unwrap(value.callee).type === \`Identifier\` &&
+          routes.has(unwrap(value.callee).name)) ||`,
+    replace: `          value.callee.type === \`Identifier\` &&
+          routes.has(value.callee.name)) ||`,
   },
   {
     id: `command-line-always-fails`,
