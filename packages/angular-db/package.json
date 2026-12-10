@@ -61,6 +61,6 @@
     "@angular/platform-browser-dynamic": "^20.3.36",
     "@vitest/coverage-istanbul": "^5.1.2",
     "rxjs": "^7.8.2",
-    "zone.js": "~0.16.4"
+    "zone.js": "~0.15.0"
   }
 }

@@ -31,7 +31,7 @@
     "@tanstack/db": "^1.0.0-rc.1.8",
     "rxjs": "^7.8.2",
     "tslib": "^2.9.1",
-    "zone.js": "~0.16.4"
+    "zone.js": "~0.15.0"
   },
   "devDependencies": {
     "@angular/build": "^20.3.43",
