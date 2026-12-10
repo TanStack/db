@@ -1178,6 +1178,7 @@ const ownerGroups: ReadonlyArray<
     `oracle-replay`,
     `enumerated-calibration enumerated-calibration-neighbor`,
   ],
+  [`db/tests/oracle-replay-routes-oracle.test.ts`, `oracle-replay`, `routes`],
   [
     `db-ivm/tests/structural-identity-oracle.property.test.ts`,
     `structural-identity`,
@@ -2823,6 +2824,7 @@ const enumeratedProperties = new Set([
   `live-query.deferred-sibling`,
   `oracle-replay.enumerated-calibration`,
   `oracle-replay.enumerated-calibration-neighbor`,
+  `oracle-replay.routes`,
 ])
 
 // These converted receivers register the framework's native campaign names.

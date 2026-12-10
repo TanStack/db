@@ -449,6 +449,7 @@ const staticOracleProperties = [
   `oracle-replay.calibration`,
   `oracle-replay.enumerated-calibration`,
   `oracle-replay.enumerated-calibration-neighbor`,
+  `oracle-replay.routes`,
   `structural-identity.equal-representations`,
   `structural-identity.independent-values`,
   `opfs-worker.diagnostics`,

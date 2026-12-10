@@ -2061,16 +2061,5 @@ export function runSuite(rawDriver: LiveQueryDriver) {
         h.unmount()
       },
     )
-
-    it(`registers every distinct scenario without whole-test waivers`, () => {
-      // The suite registered 66 scenarios before the first family moved. The
-      // six lifecycle scenarios (no-updates-after-unmount,
-      // owned-query-retirement, replaced-query-retirement,
-      // caller-owned-query-retention, undefined-retention-is-omitted,
-      // positive-caller-owned-retention) now belong to
-      // binding-retention-oracle.ts; oracle-replay.test.ts checks that each
-      // framework's conformance oracle file registers it.
-      expect(registry.size).toBe(60)
-    })
   })
 }
