@@ -661,6 +661,35 @@ not a promise to undo arbitrary handler side effects after a remote commit.
 Limits: unique ascending numeric ranks, one application operation at a time,
 bounded strings, no rich-value/reload/health API coverage.
 
+A confirmed delete ahead of a served offset scope is a fixed history of
+`convex.lazy-app` (`confirmed delete ahead of a served offset scope`; random
+seed 1065150366 found it). Core counts every acquired source row through its
+settled boundary for a continuation offset, so a served `offset 6, limit 2`
+scope ends exactly at the loaded prefix. The delete makes that scope need one
+more page. The adapter used to republish only when every scope was complete,
+and the SDK still withheld the growth page's notification. The handler then
+read the stale published result and acknowledged the delete while the source
+still held the row.
+
+The adapter now compares each published range's current cache value with the
+value it published. When one changed and every published range is still
+present, it republishes the published ranges at once. Open scopes stay pending,
+and new or split ranges wait for the complete chain. `convex.lazy-work` judges
+this with the fake transport in every generated history:
+`published-change-during-growth` edits a published row while a deeper load
+waits for a held tail, then requires `awaitSync()` to show the edit and the
+deeper load to stay open. `published-split-during-change` inserts a row that
+splits a published range, then requires every loaded row to remain and no sync
+error. RED: the earlier adapter fails the receiving fixed history at
+`lazy-app-write-oracle.test.ts:420:toEqual` and the unit step with "a published
+range change waited behind growth". Mutants: resolving incomplete demands on the
+republish fails "a deeper load settled before its scope arrived"; dropping the
+every-range guard fails "a split published range lost rows". Open: republishing
+when no published value changed (hand mutant M-d) survives. It re-sends identical
+rows that `accept` drops, so only its work differs, and no work bound covers
+lazy mode yet. Limit: a split of a published range still keeps the stale result
+until both halves arrive.
+
 `tests/lazy-paging-load-outcome-oracle.property.test.ts` compares the same
 generated failed-replay/ordinary-write/retry history under synchronous throw and
 Promise rejection, through direct subscriptions and live queries. It checks

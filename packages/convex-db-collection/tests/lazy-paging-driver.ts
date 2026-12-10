@@ -252,8 +252,9 @@ export function lazyProvider(
       online = true
     },
     // Install a coherent SDK cache revision while its callbacks remain queued.
-    installCaches() {
-      for (const slot of slots.filter((entry) => entry.active)) {
+    // A held slot keeps its cache, as an answer the SDK has not received yet.
+    installCaches(hold: (slot: Slot) => boolean = () => false) {
+      for (const slot of slots.filter((entry) => entry.active && !hold(entry))) {
         slot.current = result(slot)
         if (slot.current.pageStatus !== `SplitRequired`)
           for (const row of slot.current.page) {
@@ -558,6 +559,9 @@ export function lazyFixture(
         },
         request,
         result,
+        get settled() {
+          return settled
+        },
         release: () => {
           remote.scopes.delete(request)
           source._sync.unloadSubset(request)

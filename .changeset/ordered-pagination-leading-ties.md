@@ -1,6 +1,7 @@
 ---
 '@tanstack/db': patch
 '@tanstack/query-db-collection': patch
+'@tanstack/convex-db-collection': patch
 ---
 
 Fix ordered on-demand pagination when the first sort column has ties.
@@ -11,3 +12,4 @@ Fix ordered on-demand pagination when the first sort column has ties.
 - Index range optimization requires the index to support each bound operation of a compound range and reads only the tightest bounds. A range comparison with a `null` or `undefined` operand selects no index candidates, which matches query evaluation.
 - Reverse-direction index reads with nulls last no longer gather the whole nullish group when the page ends before it.
 - Query collections report `invalidateLoadedSubsets()` once the refetch writes are accepted, compare page ends on every sort column, and repair when an empty page gains rows.
+- On-demand Convex collections apply a change to a loaded range at once, also while a request still waits for a later page. A successful mutation handler no longer settles before its own delete or update is visible.
