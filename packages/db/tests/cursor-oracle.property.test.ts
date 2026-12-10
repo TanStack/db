@@ -4020,7 +4020,10 @@ oracleProperty({
  * first, then the sync updates (in one sync transaction, or one each), then
  * the optimistic deletes in one open transaction. A new value that throws,
  * an update over an optimistic row, and a row whose top-level fields throw
- * are not generated. The warnings' text is not judged.
+ * are not generated. The writes run in a development build, a production
+ * build or a runtime without `process`; the reads run in the test's own.
+ * This property counts the warnings, and `cursor.failed-update-publication`
+ * judges their text.
  */
 type RemovalRow = { key: number; rank: number; fragile: boolean }
 type RemovalCase = {
@@ -4038,6 +4041,8 @@ type RemovalCase = {
   updates: Array<{ target: number; rank: number }>
   // The updates commit in one sync transaction, or in one each.
   batched: boolean
+  // The build that the writes run in, which decides each warning's text.
+  build: RefusalBuild
 }
 // Each entry is a row's key and the rank of the value returned, or `no row`.
 type RemovalSnapshot = Array<[number, number | `no row`]> | string
@@ -4072,6 +4077,8 @@ const updateStates = {
   sameRank: `a sync update whose old row throws keeps its rank`,
   leavesWhere: `a sync update whose old row throws changes whether the row passes WHERE`,
   readableSame: `a sync update of a readable row keeps its rank`,
+  production: `a production build warns of a sync update whose old row throws`,
+  noProcess: `a runtime without process warns of a sync update whose old row throws`,
 } as const
 const removalLaw = `visible rows only`
 const publicationLaw = `published as changed`
@@ -4088,6 +4095,30 @@ const passesRemovalWhere = (
 
 const byChangeKey = (left: PublishedChange, right: PublishedChange) =>
   left[1] - right[1]
+
+// A warning the model owes: its code and the key it names.
+type OwedWarning = { code: 216 | 266; key: number }
+// The texts that the error message contract allows for a warning in a
+// build: the frozen development text of fixtures/error-site-messages.json,
+// or the code line of production-error-messages-oracle.test.ts. A runtime
+// without `process` may show either (cursor.refused-limit-message).
+function warningTexts(
+  build: RefusalBuild,
+  { code, key }: OwedWarning,
+): Array<string> {
+  const development =
+    code === 266
+      ? `Failed to compare the previous value of key ${key}; publishing it as changed:`
+      : `Failed to evaluate index expression for key ${key} during removal:`
+  const production = `TanStack DB warning ${code} (key=${key}): https://tanstack.com/db/latest/docs/errors#warning-${code}`
+  return build === `development`
+    ? [development]
+    : build === `production`
+      ? [production]
+      : [development, production]
+}
+const warningName = ({ code, key }: OwedWarning) =>
+  `warning ${code} for key ${key}`
 
 function owedRemoval(plan: RemovalCase) {
   const removed = new Set(plan.removals.map(({ target }) => target))
@@ -4112,10 +4143,20 @@ function owedRemoval(plan: RemovalCase) {
     ({ key, fragile }) => fragile && updated.has(key),
   )
   // An index reads a removed row; the update's comparison reads the old row,
-  // and each index reads it again to drop its entry. Each failed read warns.
+  // and each index reads it again to drop its entry. Each failed read warns:
+  // warning 216 for an index's read, and warning 266 for a comparison.
+  const warned: Array<OwedWarning> = [
+    ...failed.flatMap(({ key }) =>
+      Array.from({ length: indexes }, () => ({ code: 216 as const, key })),
+    ),
+    ...failedUpdates.flatMap(({ key }) => [
+      { code: 266 as const, key },
+      ...Array.from({ length: indexes }, () => ({ code: 216 as const, key })),
+    ]),
+  ]
   const index: IndexObservation = {
     keyCounts: Array<number>(indexes).fill(visible.length),
-    warnings: indexes * failed.length + (1 + indexes) * failedUpdates.length,
+    warnings: warned.length,
   }
   const throwing = [...(indexes ? failed : []), ...failedUpdates].map(
     ({ key }) => key,
@@ -4203,7 +4244,11 @@ function owedRemoval(plan: RemovalCase) {
     )
   )
     states.push(updateStates.readableSame)
-  return { visible, passing, index, throwing, steps, states }
+  if (failedUpdates.length > 0 && plan.build === `production`)
+    states.push(updateStates.production)
+  if (failedUpdates.length > 0 && plan.build === `no process`)
+    states.push(updateStates.noProcess)
+  return { visible, passing, index, warned, throwing, steps, states }
 }
 
 /**
@@ -4360,37 +4405,50 @@ async function driveRemoval(
           ? [plan.updates]
           : []
         : plan.updates.map((update) => [update])
-      const steps = [
-        ...plan.removals
-          .filter(({ optimistic }) => !optimistic)
-          .map(({ target }) =>
+      // The writes run in the plan's build; the reads after them do not.
+      if (plan.build === `no process`) vi.stubGlobal(`process`, undefined)
+      else vi.stubEnv(`NODE_ENV`, plan.build)
+      const steps: Array<PublishedStep> = []
+      try {
+        steps.push(
+          ...plan.removals
+            .filter(({ optimistic }) => !optimistic)
+            .map(({ target }) =>
+              step(() => {
+                retire([target])
+                return commit([{ type: `delete`, key: target }])
+              }),
+            ),
+          ...updateCommits.map((batch) =>
             step(() => {
-              retire([target])
-              return commit([{ type: `delete`, key: target }])
+              retire(batch.map(({ target }) => target))
+              return commit(
+                batch.map(({ target, rank: next }) => ({
+                  type: `update` as const,
+                  value: { key: target, meta: { rank: next } },
+                })),
+              )
             }),
           ),
-        ...updateCommits.map((batch) =>
-          step(() => {
-            retire(batch.map(({ target }) => target))
-            return commit(
-              batch.map(({ target, rank: next }) => ({
-                type: `update` as const,
-                value: { key: target, meta: { rank: next } },
-              })),
-            )
-          }),
-        ),
-        ...plan.removals
-          .filter(({ optimistic }) => optimistic)
-          .map(({ target }) =>
-            step(() => {
-              retire([target])
-              transaction.mutate(() => collection.delete(target))
-              return `mutated`
-            }),
-          ),
-      ]
+          ...plan.removals
+            .filter(({ optimistic }) => optimistic)
+            .map(({ target }) =>
+              step(() => {
+                retire([target])
+                transaction.mutate(() => collection.delete(target))
+                return `mutated`
+              }),
+            ),
+        )
+      } finally {
+        vi.unstubAllGlobals()
+        vi.unstubAllEnvs()
+      }
       observe(`writes`, steps)
+      observe(
+        `warned`,
+        warn.mock.calls.map(([message]) => String(message)),
+      )
       observe(
         `throws`,
         [...throws].sort(([left], [right]) => left - right),
@@ -4545,6 +4603,11 @@ const removalCase: fc.Arbitrary<RemovalCase> = fc.record({
     { maxLength: 3, selector: ({ target }) => target },
   ),
   batched: fc.boolean(),
+  build: fc.constantFrom(
+    `development` as const,
+    `production` as const,
+    `no process` as const,
+  ),
 })
 
 // A fragile row of the leading rank, removed, beside generated rows of other
@@ -4582,6 +4645,8 @@ const failedUpdate =
     eager: boolean,
     batched: boolean,
     keepRank: boolean,
+    // The generated build, unless the construction names one.
+    build?: RefusalBuild,
   ) =>
   (base: RemovalCase): RemovalCase => {
     const rank = base.literal
@@ -4591,6 +4656,7 @@ const failedUpdate =
       index,
       eager,
       batched,
+      build: build ?? base.build,
       comparison: `eq`,
       rows: [
         { key: 14, rank, fragile: true },
@@ -4638,14 +4704,15 @@ const removalConstructions: ReadonlyArray<ConstructedHistory<RemovalCase>> = [
 
 const updateConstructions: ReadonlyArray<ConstructedHistory<RemovalCase>> = [
   {
-    name: `a batched sync update moves a throwing row out of WHERE in a manual BTreeIndex`,
+    name: `a batched sync update moves a throwing row out of WHERE in a manual BTreeIndex, in a production build`,
     enters: [
       updateStates.bTree,
       updateStates.manual,
       updateStates.batched,
       updateStates.leavesWhere,
+      updateStates.production,
     ],
-    build: failedUpdate(`BTreeIndex`, false, true, false),
+    build: failedUpdate(`BTreeIndex`, false, true, false, `production`),
   },
   {
     name: `a batched sync update moves a throwing row out of WHERE in an eager BasicIndex`,
@@ -4663,14 +4730,15 @@ const updateConstructions: ReadonlyArray<ConstructedHistory<RemovalCase>> = [
     build: failedUpdate(`BTreeIndex`, true, false, false),
   },
   {
-    name: `a batched sync update keeps the rank of a throwing row without an index`,
+    name: `a batched sync update keeps the rank of a throwing row without an index, in a runtime without process`,
     enters: [
       updateStates.unindexed,
       updateStates.batched,
       updateStates.sameRank,
       updateStates.readableSame,
+      updateStates.noProcess,
     ],
-    build: failedUpdate(`none`, false, true, true),
+    build: failedUpdate(`none`, false, true, true, `no process`),
   },
   {
     name: `a sync update keeps the rank of a throwing row in a manual BasicIndex`,
@@ -4713,7 +4781,7 @@ oracleProperty({
   law: {
     statement: `For every history in which a read of a row that a removal drops or that a sync update replaces throws, every snapshot, a WHERE snapshot and an ordered snapshot with and without WHERE and a limit, returns only visible rows with their visible values: exactly the visible rows that pass WHERE, or distinct such rows in the ranks of the ordered prefix; the keyCount of each index is the number of visible rows, and each failed read of an index or of an update's comparison writes one warning.`,
     authority: `The snapshot contract of cursor.indexed-snapshot ("distinct visible rows that pass WHERE") and of the WHERE publication owner's indexed snapshot; IndexInterface.keyCount; warnRemovalFailure in src/indexes/base-index.ts and warning 216 of docs/errors.md, which let the removal go on after the failed read, so the Collection drops the row; and Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10: when a read fails on a value that is being thrown away, the code goes on with a warning.`,
-    limits: `One ascending BTreeIndex or BasicIndex on meta.rank with the Collection's default compare options, manual or eager, or none; integer ranks 0 to 5, WHERE eq, gt or in on that field, at most 10 synced rows, 3 removals and 3 updates of other rows (sync deletes, then sync updates in one transaction or one each, then optimistic deletes in one open transaction). A new value that throws, an update over an optimistic row and a throwing top-level field are not generated, and the warnings' text is not judged.`,
+    limits: `One ascending BTreeIndex or BasicIndex on meta.rank with the Collection's default compare options, manual or eager, or none; integer ranks 0 to 5, WHERE eq, gt or in on that field, at most 10 synced rows, 3 removals and 3 updates of other rows (sync deletes, then sync updates in one transaction or one each, then optimistic deletes in one open transaction). A new value that throws, an update over an optimistic row and a throwing top-level field are not generated. The writes run in a development build, a production build or a runtime without process; the warnings' text is judged by cursor.failed-update-publication.`,
   },
   owns: [
     `src/collection/change-events.ts#currentStateAsChanges`,
@@ -4792,7 +4860,7 @@ oracleProperty({
       name: `answers WHERE with the updated row under its old rank`,
       law: removalLaw,
       history: {
-        constructed: `a batched sync update moves a throwing row out of WHERE in a manual BTreeIndex`,
+        constructed: `a batched sync update moves a throwing row out of WHERE in a manual BTreeIndex, in a production build`,
       },
       corrupt: replaceObservation(
         `snapshots returned`,
@@ -4839,15 +4907,23 @@ oracleProperty({
  * publishes are a delete for each delete, an update with its new value for
  * each updated row whose old value throws or whose rank changes, and none
  * for a readable row whose rank stays; the Collection stays `ready`; and
- * each failed read writes one warning. The authority is Decision by Kyle
+ * each failed read writes one warning with its build's text: the frozen
+ * development text of `fixtures/error-site-messages.json` in a development
+ * build, the code line of the error message contract in a production build,
+ * and either in a runtime without `process`, as `cursor.refused-limit-message`
+ * allows. The authority is Decision by Kyle
  * Mathews (GitHub KyleAMathews), 2026-12-10: when a read fails on a value
  * that is being thrown away, the code goes on with a warning, and when a
- * read fails on a value that must still be read, it throws.
+ * read fails on a value that must still be read, it throws; and the error
+ * message contract of `production-error-messages-oracle.test.ts`.
  *
  * The model reads the plan alone: the rows that are fragile and the ranks
- * before and after. It shares the grammar, the driver and the warning count
- * of `cursor.failed-index-removal`. A write's changes are compared in key
- * order: the order of one batch's changes is free.
+ * before and after, and the build. It shares the grammar and the driver of
+ * `cursor.failed-index-removal`. The driver records the first argument of
+ * each `console.warn` call while the writes run. A write's changes, and the
+ * warnings, are compared in key order: the order of one batch's changes is
+ * free. The build switch reads `process.env.NODE_ENV` after the build probe,
+ * so only a runtime without `process` tells the two reads apart.
  *
  * Limits: those of `cursor.failed-index-removal`. A new value that throws
  * on a read, a row whose top-level fields throw, a filtered subscriber, a
@@ -4856,9 +4932,9 @@ oracleProperty({
 oracleProperty({
   id: `cursor.failed-update-publication`,
   law: {
-    statement: `For every history of sync deletes, sync updates and optimistic deletes, some of whose old rows throw on a read, each sync commit returns true and each optimistic delete returns; each write publishes a delete for each deleted row, an update with its new value for each updated row whose old value throws or whose rank changes, and nothing for a readable row whose rank stays; the Collection stays ready; and each failed read writes one warning.`,
-    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10: when a read fails on a value that is being thrown away, the code goes on with a warning; when a read fails on a value that must still be read, it throws. SyncAppliedReceipt in src/types.ts: an accepted transaction's receipt is true once it is visible.`,
-    limits: `The grammar of cursor.failed-index-removal. A new value that throws on a read, a throwing top-level field, a filtered subscriber, a truncate and a persisting optimistic transaction are not generated, and the warnings' text is not judged.`,
+    statement: `For every history of sync deletes, sync updates and optimistic deletes, some of whose old rows throw on a read, each sync commit returns true and each optimistic delete returns; each write publishes a delete for each deleted row, an update with its new value for each updated row whose old value throws or whose rank changes, and nothing for a readable row whose rank stays; the Collection stays ready; and each failed read writes one warning, with the development text in a development build, the production code line in a production build, and either in a runtime without process.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10: when a read fails on a value that is being thrown away, the code goes on with a warning; when a read fails on a value that must still be read, it throws. SyncAppliedReceipt in src/types.ts: an accepted transaction's receipt is true once it is visible. The error message contract (production-error-messages-oracle.test.ts) with warnings 216 and 266 of fixtures/error-site-messages.json and docs/errors.md.`,
+    limits: `The grammar of cursor.failed-index-removal. A new value that throws on a read, a throwing top-level field, a filtered subscriber, a truncate and a persisting optimistic transaction are not generated.`,
   },
   owns: [
     `src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`,
@@ -4874,7 +4950,7 @@ oracleProperty({
   model: owedRemoval,
   reached: throwingReadsThrew,
   driver: driveRemoval,
-  check: (_plan, trace, owed) =>
+  check: (plan, trace, owed) =>
     differs(
       `writes`,
       publicationLaw,
@@ -4889,14 +4965,22 @@ oracleProperty({
       `ready`,
     ) ??
     differs(
-      `index`,
+      `warned`,
       publicationLaw,
       (
-        trace.find(({ checkpoint }) => checkpoint === `index`)?.value as
-          IndexObservation | undefined
-      )?.warnings,
-      owed.index.warnings,
-      `a failed read warns otherwise than once`,
+        (trace.find(({ checkpoint }) => checkpoint === `warned`)?.value ??
+          []) as Array<string>
+      )
+        .map((text) => {
+          // Name each text by the owed warning whose allowed texts hold it.
+          const owner = owed.warned.find((warning) =>
+            warningTexts(plan.build, warning).includes(text),
+          )
+          return owner ? warningName(owner) : text
+        })
+        .sort(),
+      owed.warned.map(warningName).sort(),
+      `a failed read warns otherwise than once, or not with its build's text`,
     ) ??
     pass,
   calibrations: [
@@ -4904,7 +4988,7 @@ oracleProperty({
       name: `drops the update of a row whose old value throws`,
       law: publicationLaw,
       history: {
-        constructed: `a batched sync update keeps the rank of a throwing row without an index`,
+        constructed: `a batched sync update keeps the rank of a throwing row without an index, in a runtime without process`,
       },
       corrupt: replaceObservation(`writes`, (steps: Array<PublishedStep>) =>
         steps.map((written) => ({
@@ -4958,12 +5042,26 @@ oracleProperty({
       name: `drops the comparison warning`,
       law: publicationLaw,
       history: {
-        constructed: `a batched sync update keeps the rank of a throwing row without an index`,
+        constructed: `a batched sync update keeps the rank of a throwing row without an index, in a runtime without process`,
       },
-      corrupt: replaceObservation(`index`, (value: IndexObservation) => ({
-        ...value,
-        warnings: value.warnings - 1,
-      })),
+      corrupt: replaceObservation(`warned`, (texts: Array<string>) =>
+        texts.filter((text) => !/\b266\b|Failed to compare/.test(text)),
+      ),
+    },
+    {
+      name: `warns with the development text in a production build`,
+      law: publicationLaw,
+      history: {
+        constructed: `a batched sync update moves a throwing row out of WHERE in a manual BTreeIndex, in a production build`,
+      },
+      corrupt: replaceObservation(`warned`, (texts: Array<string>) =>
+        texts.map((text) =>
+          text.replace(
+            /^TanStack DB warning 266 \(key=(\d+)\).*$/,
+            `Failed to compare the previous value of key $1; publishing it as changed:`,
+          ),
+        ),
+      ),
     },
   ],
 })
