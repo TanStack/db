@@ -1700,8 +1700,7 @@ const capabilityRegistries = [
   'native then restricted',
 ] as const
 type CapabilityRegistry =
-  | (typeof capabilityRegistries)[number]
-  | CompoundRegistry
+  (typeof capabilityRegistries)[number] | CompoundRegistry
 type CapabilityInput = {
   kind: Kind
   index: 'BasicIndex' | 'BTreeIndex'
@@ -2309,7 +2308,10 @@ const compoundReaderKind: Record<CompoundRegistry, string> = {
   'two directions': 'two-direction',
 }
 const compoundState = (
-  h: Pick<CompoundInput, 'registry' | 'index' | 'lower' | 'upper' | 'direction'>,
+  h: Pick<
+    CompoundInput,
+    'registry' | 'index' | 'lower' | 'upper' | 'direction'
+  >,
 ) =>
   `compound range over a ${compoundReaderKind[h.registry]} index, ${h.index}, ${h.registry}, ${h.lower} and ${h.upper} bounds, physical ${h.direction}`
 const compoundArbitrary: fc.Arbitrary<CompoundInput> = fc.record({
@@ -2583,11 +2585,16 @@ function tightnessFeatures(h: TightnessInput): Array<TightnessFeature> {
   const exact = h.bounds
     .filter((bound) => bound.value !== null)
     .map((bound) => ({
-      lower: (bound.reversed ? tightnessMirror[bound.operation] : bound.operation).startsWith('g'),
+      lower: (bound.reversed
+        ? tightnessMirror[bound.operation]
+        : bound.operation
+      ).startsWith('g'),
       value: bound.value!,
     }))
   const lower = exact.filter((bound) => bound.lower).map((bound) => bound.value)
-  const upper = exact.filter((bound) => !bound.lower).map((bound) => bound.value)
+  const upper = exact
+    .filter((bound) => !bound.lower)
+    .map((bound) => bound.value)
   const features: Array<TightnessFeature> = []
   if (h.bounds.length === 4) features.push('four bounds')
   if (h.bounds.length === 1)
@@ -2598,7 +2605,8 @@ function tightnessFeatures(h: TightnessInput): Array<TightnessFeature> {
     )
   if (h.bounds.some((bound) => bound.value === null))
     features.push('nullish operand')
-  if (h.bounds.some((bound) => bound.reversed)) features.push('reversed operand')
+  if (h.bounds.some((bound) => bound.reversed))
+    features.push('reversed operand')
   if (h.codes.some((code) => code == null)) features.push('nullish row')
   const hasPair = (values: Array<number>) =>
     values.some((value, i) => values.indexOf(value) !== i)
@@ -2630,7 +2638,8 @@ function tightnessFeatures(h: TightnessInput): Array<TightnessFeature> {
     )
   )
     features.push('exclusive after inclusive equal bound')
-  if (lower.some((a) => upper.some((b) => a > b))) features.push('crossed bounds')
+  if (lower.some((a) => upper.some((b) => a > b)))
+    features.push('crossed bounds')
   const semantic = h.bounds
     .filter((bound) => bound.value !== null)
     .map((bound) => ({
@@ -2663,20 +2672,24 @@ function tightnessModel(plan: TightnessPlan) {
     features: tightnessFeatures(h),
     emptyRequired,
     nullishIds: rows.filter((row) => row.code == null).map((row) => row.id),
-    expectedIds: emptyRequired ? [] : rows
-      .filter(
-        (row) =>
-          row.code != null &&
-          exact.every((bound) =>
-            inRange(
-              row.code!,
-              bound.value!,
-              bound.reversed ? tightnessMirror[bound.operation] : bound.operation,
-            ),
-          ),
-      )
-      .map((row) => row.id)
-      .sort(),
+    expectedIds: emptyRequired
+      ? []
+      : rows
+          .filter(
+            (row) =>
+              row.code != null &&
+              exact.every((bound) =>
+                inRange(
+                  row.code!,
+                  bound.value!,
+                  bound.reversed
+                    ? tightnessMirror[bound.operation]
+                    : bound.operation,
+                ),
+              ),
+          )
+          .map((row) => row.id)
+          .sort(),
   }
 }
 function tightnessExpression(h: TightnessInput): BasicExpression<boolean> {
@@ -2717,10 +2730,7 @@ async function driveTightness(
         },
       },
     })
-    const result = optimizeExpressionWithIndexes(
-      tightnessExpression(h),
-      source,
-    )
+    const result = optimizeExpressionWithIndexes(tightnessExpression(h), source)
     observe('candidates', {
       canOptimize: result.canOptimize,
       ids:
@@ -2890,7 +2900,9 @@ function registerCompoundRangeTightnessHistories(options: {
           law: compoundTightnessLaw('receiving reach'),
           difference: `Missing ${feature}`,
           corrupt: (trace: ReadonlyArray<Observation>) =>
-            trace.filter((o) => !(o.checkpoint === 'reach' && o.value === feature)),
+            trace.filter(
+              (o) => !(o.checkpoint === 'reach' && o.value === feature),
+            ),
         }
       }),
       {
@@ -2905,7 +2917,10 @@ function registerCompoundRangeTightnessHistories(options: {
                   ...o,
                   value: {
                     canOptimize: true,
-                    ids: [...(o.value as { ids: Array<string> }).ids, 'r0'].sort(),
+                    ids: [
+                      ...(o.value as { ids: Array<string> }).ids,
+                      'r0',
+                    ].sort(),
                   },
                 }
               : o,

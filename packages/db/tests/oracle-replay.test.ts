@@ -763,20 +763,23 @@ describe(`named oracle replay manifest`, () => {
   it.each([
     `pagination.eager-window-direct-return`,
     `pagination.eager-window-settlement`,
-  ])(`keeps generated converted property %s replayable by coordinates`, (property) => {
-    expect(
-      oracleReplayManifest.find((entry) => entry.property === property),
-    ).toMatchObject({
-      status: `assertion`,
-      testNamePattern: `${property.replaceAll(`.`, `\\.`)} > random seed`,
-      environment: [
-        `TANSTACK_DB_ORACLE_SEED`,
-        `TANSTACK_DB_ORACLE_PATH`,
-        `TANSTACK_DB_ORACLE_PROPERTY`,
-        `TANSTACK_DB_ORACLE_UNIT`,
-      ],
-    })
-  })
+  ])(
+    `keeps generated converted property %s replayable by coordinates`,
+    (property) => {
+      expect(
+        oracleReplayManifest.find((entry) => entry.property === property),
+      ).toMatchObject({
+        status: `assertion`,
+        testNamePattern: `${property.replaceAll(`.`, `\\.`)} > random seed`,
+        environment: [
+          `TANSTACK_DB_ORACLE_SEED`,
+          `TANSTACK_DB_ORACLE_PATH`,
+          `TANSTACK_DB_ORACLE_PROPERTY`,
+          `TANSTACK_DB_ORACLE_UNIT`,
+        ],
+      })
+    },
+  )
 
   it(`partitions every converted property by explicit campaign kind`, () => {
     expect(
