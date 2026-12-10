@@ -5,6 +5,7 @@ import {
   absentMarker,
   cachedMetadata,
   createSessionModel,
+  missingRowMetadataBatch,
   persistedPeerFullGrammar,
   persistedPeerGrammar,
   persistedPeerOnDemandGrammar,
@@ -20,20 +21,22 @@ import {
   registerReadHoldDurabilityProperty,
   registerSeedReinsertReloadProperty,
 } from './sync-metadata-session-campaign-oracle'
+import { createSQLiteDriver } from './sync-metadata-session-sqlite-driver'
 import {
   PersistedOperationFailed,
-  createSQLiteDriver,
+  createSQLiteRecoveryDriver,
   restoreMetadataKey,
   runSQLiteSessionWithRestore,
-} from './sync-metadata-session-sqlite-driver'
+} from './sync-metadata-session-sqlite-recovery-driver'
 import {
   checkSessionRuns,
   completedSessionRuns,
   observeSessionRun,
+  sessionRunCalibrations,
 } from './sync-metadata-session-runs'
-import type { OwedSessionRun } from './sync-metadata-session-runs'
+import type { OwedSessionRun, SessionRun } from './sync-metadata-session-runs'
 import type { PersistedTx } from '../src'
-import type { RestoredSessionValues } from './sync-metadata-session-sqlite-driver'
+import type { RestoredSessionValues } from './sync-metadata-session-sqlite-recovery-driver'
 import type {
   SessionAction,
   SessionGrammar,
@@ -106,30 +109,306 @@ registerSeedReinsertReloadProperty({
  *
  * The on-demand production path also reaches a host fact: a completed run
  * whose recovery crossed a cached prior-run version (row version 0 to 2 or
- * later) without replay details. Every on-demand run of every batch reaches
+ * later). Every on-demand run of every batch reaches
  * it, so the batch construction enters it too.
  */
-const recoveryState = `on-demand: cached prior-run version crossed without replay details`
+const recoveryState = `on-demand: recovery crossed a cached prior-run write`
+const startupJournalState = `on-demand: journal included the cached prior-run write`
+const crossedCachedStartup = (
+  result: Awaited<ReturnType<typeof runSessionHistory>>,
+) =>
+  result.recoveryInputs.some(
+    (input) => input.fromRowVersion === 0 && input.latestRowVersion >= 2,
+  )
 registerKeptMetadataDurabilityProperty({
   property: `sync-metadata-session.sqlite-kept-metadata-durability`,
   runHistory: check,
   owns: [`src/persisted.ts`, `src/sqlite-core-adapter.ts`],
   extraStates: [recoveryState],
   extraReached: (productionPath, result) =>
-    productionPath.onDemand &&
-    result.recoveryInputs.some(
-      (input) => input.fromRowVersion === 0 && input.latestRowVersion >= 2,
-    )
+    productionPath.onDemand && crossedCachedStartup(result)
       ? [recoveryState]
       : [],
   timeout: 240_000,
+})
+
+// Each real peer notice is correlated by transaction ID in the native driver.
+// Interleave a core application hold and retain metadata on the other key.
+// The existing session model judges source reads after each action, then
+// checks consumer state and SQLite durability. Notice kinds and the two key
+// roles come from the generator rather than from the observed message.
+const peerNoticeKinds = [
+  `row`,
+  `metadata`,
+  `delete`,
+  `reload`,
+  `partial`,
+  `partial gap`,
+  `row gap`,
+  `delete gap`,
+  `delete gap without a held row`,
+  `older peer metadata before a local keep`,
+  `later peer metadata after a local keep`,
+  `cached startup with unrelated write`,
+  `cached startup with named write`,
+] as const
+type NativePeerInput = {
+  notice: (typeof peerNoticeKinds)[number]
+  key: 1 | 2
+  hold: boolean
+  keepsValue: boolean
+  metadataWrites: number
+}
+const nativePeerInput: fc.Arbitrary<NativePeerInput> = fc.record({
+  notice: fc.constantFrom(...peerNoticeKinds),
+  key: fc.constantFrom<1 | 2>(1, 2),
+  hold: fc.boolean(),
+  keepsValue: fc.boolean(),
+  metadataWrites: fc.integer({ min: 1, max: 3 }),
+})
+const leaderRoles = [0, 1] as const
+const noticeCase = (notice: NativePeerInput[`notice`], leader: 0 | 1) =>
+  `${notice} notice with tab ${leader} elected`
+const isCachedStartup = (notice: NativePeerInput[`notice`]) =>
+  notice === `cached startup with unrelated write` ||
+  notice === `cached startup with named write`
+const isLocalKeep = (notice: NativePeerInput[`notice`]) =>
+  notice === `older peer metadata before a local keep` ||
+  notice === `later peer metadata after a local keep`
+const pathsFor = (notice: NativePeerInput[`notice`]) => {
+  if (isCachedStartup(notice) || isLocalKeep(notice))
+    return [persistedPeerOnDemandGrammar]
+  if (notice === `partial` || notice === `partial gap`)
+    return productionPaths.filter(({ fullRows }) => !fullRows)
+  return productionPaths
+}
+// Each sync transaction is independent and applies in commit order (decision
+// 6), and a named peer notice is a source write in the receiving run (D11).
+// After each action the driver waits for every correlated notice on both
+// coordinators and drains them, so each committed transaction has applied at
+// that checkpoint. The peer law is therefore compared after every action as
+// well as after settlement. The peer's sync run can read that metadata through
+// `metadata.row.get` at any time, and a later write to the same key can hide a
+// loss from a settlement-only comparison. Under decision 23 metadata lives
+// with its row: a delete clears it and a write for a missing row is refused,
+// so the peer's run-local metadata is its durable metadata at every cut, and
+// the per-action comparison sees any lost or misapplied named write.
+const statesFor = (notice: NativePeerInput[`notice`]) =>
+  pathsFor(notice)
+    .map(({ name }) =>
+      leaderRoles.map((leader) => `${name}: ${noticeCase(notice, leader)}`),
+    )
+    .flat()
+const declaredStates = new Set(peerNoticeKinds.flatMap(statesFor))
+oracleProperty({
+  id: `sync-metadata-session.sqlite-peer-notices`,
+  law: {
+    statement: `A real peer's full row, partial update, metadata or delete remains a named source write on delivery or journal recovery. A reload preserves the shared session's unknown-write rules, including for a cached write from before the current run. The other tab's sync run shows committed rows and their metadata after every action and after settlement; a metadata write for a missing row is refused, so none survives its row.`,
+    authority: `Session decisions 6 (independent sync transactions that apply in commit order), D9, D11, D15, D18 and 23, and the two-coordinator receiving path requested by #2272. The driver waits for each correlated notice on both coordinators before the per-action peer comparison.`,
+    limits: `Two real Browser coordinators sharing Node SQLite, with partial, full and on-demand peer production paths. Crosses immediate application, a core hold, one or two dropped notices followed by journal recovery, and recovery across the startup row version on the on-demand path. Each per-action checkpoint follows delivery of each correlated notice to both coordinators and a quiesced drain; reads during a delivery or a peer-local reload are not observed. The file's other properties compare the peer after settlement only.`,
+  },
+  owns: [
+    `src/broadcast-coordinator.ts`,
+    `src/persisted.ts`,
+    `src/sqlite-core-adapter.ts`,
+  ],
+  histories: {
+    arbitrary: nativePeerInput,
+    fixedSeeds: [2272],
+    runs: 8,
+    states: [...declaredStates],
+    constructed: peerNoticeKinds.map((notice) => ({
+      name: `real peer ${notice} with a live neighboring row`,
+      enters: statesFor(notice),
+      build: (input: NativePeerInput) => ({ ...input, notice }),
+    })),
+  },
+  resolve: ({ notice, key: selectedKey, hold, keepsValue, metadataWrites }) => {
+    if (notice === `delete gap without a held row`) {
+      // Row 2 is absent when this run sets its metadata, so the source
+      // refuses each write (decision 23). A peer then inserts and deletes
+      // row 2 while both notices are lost; the receiver never held the row,
+      // and recovery leaves it with neither the row nor metadata.
+      const actions: Array<SessionAction> = [
+        { type: `begin` },
+        ...Array.from({ length: metadataWrites }, (): SessionAction => ({
+          type: `rowSet`,
+          key: 2,
+        })),
+        { type: `commit` },
+        {
+          type: `peer`,
+          key: 2,
+          notice: `row`,
+          gap: `before-same-key-replacement`,
+        },
+        { type: `peer`, key: 2, notice: `delete`, gap: `unchanged-marker` },
+      ]
+      return { notice, actions }
+    }
+    if (isLocalKeep(notice)) {
+      // A later local delete and set supersede this lost metadata notice,
+      // including when the local commit prompts recovery. The next keeping
+      // update recreates the row without making the local metadata durable.
+      // The batch first creates row 1 with a metadata-free commit; the older
+      // notice follows it, because a commit that only keeps metadata would
+      // expose the gap before any write supersedes the key.
+      const { history } = missingRowMetadataBatch(metadataWrites)[0]!
+      const created = history.findIndex(({ type }) => type === `commit`) + 1
+      const actions: Array<SessionAction> =
+        notice === `older peer metadata before a local keep`
+          ? [
+              ...history.slice(0, created),
+              {
+                type: `peer`,
+                key: 1,
+                notice: `metadata`,
+                gap: `before-same-key-replacement`,
+              },
+              ...history.slice(created),
+            ]
+          : [
+              ...history,
+              { type: `peer`, key: 1, notice: `metadata`, gap: true },
+            ]
+      return { notice, actions }
+    }
+    if (notice === `cached startup with named write`) {
+      const actions: Array<SessionAction> = [
+        { type: `seed`, key: 1, bare: keepsValue },
+        { type: `peer`, key: 1, notice: `row` },
+      ]
+      return { notice, actions }
+    }
+    if (notice === `cached startup with unrelated write`) {
+      const actions: Array<SessionAction> = [
+        { type: `seed`, key: 1, bare: keepsValue },
+        { type: `begin` },
+        { type: `upsert`, key: 2, metadata: true },
+        { type: `commit` },
+        { type: `peer`, key: 2, notice: `row` },
+      ]
+      return { notice, actions }
+    }
+    const gap =
+      notice === `partial gap` ||
+      notice === `row gap` ||
+      notice === `delete gap`
+    const key = gap ? 1 : selectedKey
+    const other = key === 1 ? 2 : 1
+    const peerNotice =
+      notice === `partial gap`
+        ? `partial`
+        : notice === `row gap`
+          ? `row`
+          : notice === `delete gap`
+            ? `delete`
+            : notice
+    const actions: Array<SessionAction> = [
+      { type: `begin` },
+      { type: `upsert`, key: other, metadata: true },
+      ...(!gap ? [{ type: `upsert` as const, key, metadata: true }] : []),
+      { type: `commit` },
+      // Key 1 starts as a cached row in both tabs. The receiver's new client
+      // seed remains visible after unknown storage reload, whereas replaying
+      // an authored source transaction replaces it (D11/D13/D15).
+      ...(gap ? [{ type: `seed` as const, key }] : []),
+      ...(hold ? [{ type: `hold` as const }] : []),
+      {
+        type: `peer`,
+        key,
+        notice: peerNotice,
+        keepsValue: peerNotice === `row` && keepsValue,
+        gap,
+      },
+      ...(hold ? [{ type: `release` as const }] : []),
+    ]
+    return { notice, actions }
+  },
+  model: ({ notice, actions }) =>
+    pathsFor(notice).flatMap(({ name }) =>
+      leaderRoles.map((leader) => ({
+        path: name,
+        name: noticeCase(notice, leader),
+        actions: actions.length,
+      })),
+    ),
+  // The shared runner compares the peer replica with the model after every
+  // action, as well as after settlement.
+  driver: async ({ notice, actions }, observe) => {
+    for (const productionPath of pathsFor(notice))
+      for (const leader of leaderRoles) {
+        await observeSessionRun(
+          observe,
+          {
+            path: productionPath.name,
+            name: noticeCase(notice, leader),
+            actions: actions.length,
+          },
+          actions,
+          () =>
+            runSessionHistory(productionPath, actions, async () => ({
+              ...(await createSQLiteDriver(productionPath, leader)),
+              peerReplicaCheckpoint: `each-step` as const,
+            })),
+          (result) => [
+            ...(isCachedStartup(notice) &&
+            result.recoveryInputs.some(
+              (input) => input.journalIncludesCachedStartup,
+            )
+              ? [startupJournalState]
+              : []),
+          ],
+        )
+      }
+  },
+  // Every run of a construction must enter the states its notice names,
+  // including runs that generated histories build from it.
+  check: ({ notice }, observations, owed) => {
+    const verdict = checkSessionRuns(observations, owed)
+    if (verdict.kind === `violation`) return verdict
+    const required = isCachedStartup(notice) ? [startupJournalState] : []
+    for (const run of completedSessionRuns(observations)) {
+      const missing = required.find((state) => !run.facts?.includes(state))
+      if (missing) return violation(`run`, run.name, missing)
+    }
+    return verdict
+  },
+  reached: ({ notice }, observations) =>
+    completedSessionRuns(observations).flatMap(({ path, name, facts }) => [
+      ...(!isCachedStartup(notice) || facts?.includes(startupJournalState)
+        ? [`${path}: ${name}`]
+        : []),
+    ]),
+  calibrations: [
+    ...sessionRunCalibrations().map((calibration) => ({
+      ...calibration,
+      history: { constructed: `real peer row with a live neighboring row` },
+    })),
+    {
+      name: `a startup run lacks journal evidence`,
+      law: startupJournalState,
+      history: {
+        constructed: `real peer cached startup with unrelated write with a live neighboring row`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `run`
+            ? { ...entry, value: { ...(entry.value as SessionRun), facts: [] } }
+            : entry,
+        ),
+    },
+  ],
+  timeout: 90_000,
 })
 
 registerPeerMetadataObservationProperty({
   property: `sync-metadata-session.sqlite-observed-peer-metadata`,
   owns: [`src/persisted.ts`],
   runHistory: (history, grammar) =>
-    runSessionHistory(grammar, history, () => createSQLiteDriver(grammar)),
+    runSessionHistory(grammar, history, () =>
+      createSQLiteRecoveryDriver(grammar),
+    ),
 })
 
 /**
@@ -144,7 +423,7 @@ registerReadHoldDurabilityProperty({
   limits: `One-process native node:sqlite with BrowserCollectionCoordinator; two rows, one sync run. With no initial demand, the first source notice can trigger unknown-authorship recovery before the late seed.`,
   runHistory: (history, grammar, preloadDemand) =>
     runSessionHistory(grammar, history, () =>
-      createSQLiteDriver(grammar, { preloadDemand }),
+      createSQLiteRecoveryDriver(grammar, { preloadDemand }),
     ),
   bases: 1,
   constructionName: `native SQLite read-hold application, abandonment, and failed-load baseline recovery`,
@@ -353,8 +632,12 @@ oracleProperty<RestoreInput, RestoreModel, RestorePlan>({
  * PersistedTx can name a set or a clear on its row mutation. An explicit
  * rowMetadataMutations entry for that key takes precedence in SQLite. A
  * later row deletion clears metadata and drops an earlier inline write.
- * A named notice can deliver metadata to a source before any query demands
- * its row. That source cannot recover the metadata by reloading its row.
+ *
+ * Metadata exists only with its row (decision 23), and a row's metadata lives
+ * with the row in this tab's view (maintainer decision, 2026-12-10). An
+ * undemanded on-demand source that lacks the row reads no metadata from the
+ * notice; storage and the replay delta still carry it, and loading the row
+ * brings it from storage.
  */
 const peerWriteModes = [
   `row-only update`,
@@ -369,6 +652,8 @@ const peerWriteModes = [
 type PeerWriteHistory = { mode: (typeof peerWriteModes)[number]; value: number }
 type PeerWriteExpected = {
   value: unknown
+  /** The receiving source's metadata before it loads the row, when it differs. */
+  unloaded?: unknown
   writes: PersistedTx[`rowMetadataMutations`]
 }
 const peerWriteLaw = `a committed peer notice carries its row metadata changes`
@@ -376,8 +661,8 @@ const peerWriteLaw = `a committed peer notice carries its row metadata changes`
 oracleProperty<PeerWriteHistory, PeerWriteExpected>({
   id: `sync-metadata-session.sqlite-coordinator-inline-metadata`,
   law: {
-    statement: `A receiving source reads a peer's committed row metadata after the named notice. The replay delta carries the same metadata writes, including sets and clears supplied on a PersistedTx row mutation.`,
-    authority: `Sync metadata session decisions D9, D11 and D18, and the PersistedTx row mutation contract.`,
+    statement: `A receiving source that holds the row reads a peer's committed row metadata after the named notice; a source that lacks the row reads none until it loads the row, which brings the metadata from storage. Storage and the replay delta carry the same metadata writes, including sets and clears supplied on a PersistedTx row mutation.`,
+    authority: `Sync metadata session decisions D9, D11, D18 and 23, the maintainer decision of 2026-12-10 that a row's metadata lives with the row in this tab's view, and the PersistedTx row mutation contract.`,
     limits: `Two real Node SQLite coordinators and an eager or undemanded on-demand receiver. An update of an existing row with inline and explicit metadata writes, optionally followed by a delete, and row-only updates and deletes.`,
   },
   owns: [
@@ -421,19 +706,23 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
       mode === `explicit override` ? { explicit: value } : { inline: value }
     return {
       value: metadata,
+      ...(mode === `inline set without demand`
+        ? { unloaded: absentMarker }
+        : {}),
       writes: [{ type: `set`, key: 1, value: metadata }],
     }
   },
   driver: async ({ mode, value }, observe) => {
-    let driver: Awaited<ReturnType<typeof createSQLiteDriver>> | undefined
+    let driver:
+      Awaited<ReturnType<typeof createSQLiteRecoveryDriver>> | undefined
     try {
       const noDemand = mode === `inline set without demand`
       driver = noDemand
-        ? await createSQLiteDriver(persistedPeerOnDemandGrammar, {
+        ? await createSQLiteRecoveryDriver(persistedPeerOnDemandGrammar, {
             preloadDemand: false,
             recordRecoveryInputs: false,
           })
-        : await createSQLiteDriver(persistedPeerGrammar)
+        : await createSQLiteRecoveryDriver(persistedPeerGrammar)
       if (noDemand) {
         await driver.writeThroughPeerCoordinator({
           mutations: [{ type: `insert`, key: 2, value: { id: 2, v: value } }],
@@ -467,6 +756,13 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
       })
       observe(`mode`, mode)
       observe(`durable row metadata`, driver.storedRowMetadata?.()[1])
+      if (noDemand) {
+        observe(
+          `receiving source metadata before load`,
+          driver.observe().rowMetadata[1],
+        )
+        await driver.restoreDemand()
+      }
       observe(`receiving source metadata`, driver.observe().rowMetadata[1])
       observe(`metadata in the replay delta`, replay)
     } catch (error) {
@@ -497,6 +793,18 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
         `the requested peer write did not run`,
         peerWriteLaw,
       )
+    if (`unloaded` in expected) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === `receiving source metadata before load`,
+      )?.value
+      if (!isDeepStrictEqual(actual, expected.unloaded))
+        return violation(
+          `receiving source metadata before load`,
+          `a source that lacks the row reads its metadata`,
+          peerWriteLaw,
+          { actual, expected: expected.unloaded },
+        )
+    }
     for (const checkpoint of [
       `durable row metadata`,
       `receiving source metadata`,
@@ -547,6 +855,30 @@ oracleProperty<PeerWriteHistory, PeerWriteExpected>({
         trace.map((entry) =>
           entry.checkpoint === `receiving source metadata`
             ? { ...entry, value: cachedMetadata }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a source that reads metadata for a row it lacks`,
+      history: { constructed: `inline set without demand` },
+      law: peerWriteLaw,
+      difference: `a source that lacks the row reads its metadata`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `receiving source metadata before load`
+            ? { ...entry, value: { inline: `leaked` } }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a load that does not bring the row's metadata`,
+      history: { constructed: `inline set without demand` },
+      law: peerWriteLaw,
+      difference: `the metadata differs from the committed peer write`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `receiving source metadata`
+            ? { ...entry, value: absentMarker }
             : entry,
         ),
     },

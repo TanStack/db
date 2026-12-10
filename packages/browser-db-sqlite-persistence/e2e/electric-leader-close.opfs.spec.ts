@@ -8,10 +8,9 @@
  *
  * This fixed receiving history covers Chromium, OPFS, Web Locks,
  * BroadcastChannel, PostgreSQL, and Electric. The manual-source owner checks
- * the alternate before-durable and peer schedules. Multiple Electric
- * Collections and other browser engines remain outside this history.
- * The first-term leader has a manual source, so this does not model two
- * Electric streams contending in both tabs or the reported seven Collections.
+ * the alternate before-durable and peer schedules. The composed case runs
+ * seven Electric Collections per tab over the shared handle, including both
+ * eager and on-demand sync. Other browser engines remain outside the witness.
  */
 import { expect, test } from '@playwright/test'
 import { makePgClient } from '../../db-collection-e2e/support/global-setup'
@@ -66,19 +65,40 @@ function resumeIdentity(resume: unknown): {
   return { kind: 'resume', offset, handle, shapeId }
 }
 
-async function runHistory(context: BrowserContext): Promise<void> {
+async function runHistory(
+  context: BrowserContext,
+  liveTopology = false,
+): Promise<void> {
   const token = crypto.randomUUID().replaceAll('-', '').slice(0, 12)
   const databaseId = 'electric-2085-' + token
   const collectionId = databaseId + '-items'
   const table = 'electric_2085_' + token
   const pageUrl = (role: 'leader' | 'follower') =>
     '/e2e/electric-leader-close.opfs.html?' +
-    new URLSearchParams({ databaseId, collectionId, table, role })
+    new URLSearchParams({
+      databaseId,
+      collectionId,
+      table,
+      role,
+      liveTopology: String(liveTopology),
+    })
   const postgres = makePgClient()
   const pages: Array<Page> = []
   const cleanupFailures: Array<string> = []
   let connected = false
   let primaryFailure: unknown
+  const auxiliaryTables = liveTopology
+    ? Array.from({ length: 6 }, (_, index) => `${table}_${index + 1}`)
+    : []
+  const warmRow = { id: 'warm', label: 'initial live row' }
+  const laterAuxiliaryRow = { id: 'after-takeover', label: 'later live row' }
+  const auxiliaryState = (rows: Array<Item>, isLeader: boolean) =>
+    auxiliaryTables.map((_, index) => ({
+      rows,
+      isLeader: (index + 1) % 2 === 0 ? isLeader : undefined,
+      status: 'ready',
+      healthError: undefined,
+    }))
 
   try {
     await postgres.connect()
@@ -88,6 +108,15 @@ async function runHistory(context: BrowserContext): Promise<void> {
         table +
         ' (id TEXT PRIMARY KEY, label TEXT NOT NULL)',
     )
+    for (const extraTable of auxiliaryTables) {
+      await postgres.query(
+        `CREATE TABLE public.${extraTable} (id TEXT PRIMARY KEY, label TEXT NOT NULL)`,
+      )
+      await postgres.query(`INSERT INTO public.${extraTable} VALUES ($1, $2)`, [
+        warmRow.id,
+        warmRow.label,
+      ])
+    }
     const leader = await context.newPage()
     pages.push(leader)
     await openProbe(leader, pageUrl('leader'))
@@ -97,6 +126,26 @@ async function runHistory(context: BrowserContext): Promise<void> {
     pages.push(follower)
     await openProbe(follower, pageUrl('follower'))
     expect((await observe(follower)).isLeader).toBe(false)
+    if (liveTopology) {
+      // Both tabs have already opened the shared OPFS database. Start the
+      // six extra source streams after their handles are established.
+      await leader.evaluate(() =>
+        window.__electricLeaderCloseProbe!.startAuxiliary(),
+      )
+      await follower.evaluate(() =>
+        window.__electricLeaderCloseProbe!.startAuxiliary(),
+      )
+      await expect
+        .poll(async () => (await observe(leader)).auxiliary, {
+          timeout: 30_000,
+        })
+        .toEqual(auxiliaryState([warmRow], true))
+      await expect
+        .poll(async () => (await observe(follower)).auxiliary, {
+          timeout: 30_000,
+        })
+        .toEqual(auxiliaryState([warmRow], false))
+    }
     const beforeSource = await follower.evaluate(() =>
       window.__electricLeaderCloseProbe!.durableState(),
     )
@@ -200,6 +249,18 @@ async function runHistory(context: BrowserContext): Promise<void> {
       'INSERT INTO public.' + table + ' (id, label) VALUES ($1, $2)',
       [later.id, later.label],
     )
+    for (const extraTable of auxiliaryTables)
+      await postgres.query(`INSERT INTO public.${extraTable} VALUES ($1, $2)`, [
+        laterAuxiliaryRow.id,
+        laterAuxiliaryRow.label,
+      ])
+    if (liveTopology) {
+      await expect
+        .poll(async () => (await observe(follower)).auxiliary, {
+          timeout: 45_000,
+        })
+        .toEqual(auxiliaryState([laterAuxiliaryRow, warmRow], true))
+    }
     await expect
       .poll(
         async () => {
@@ -263,6 +324,8 @@ async function runHistory(context: BrowserContext): Promise<void> {
   if (connected) {
     try {
       await postgres.query('DROP TABLE IF EXISTS public.' + table)
+      for (const extraTable of auxiliaryTables)
+        await postgres.query(`DROP TABLE IF EXISTS public.${extraTable}`)
       await postgres.end()
     } catch (error) {
       cleanupFailures.push('PostgreSQL cleanup: ' + String(error))
@@ -282,3 +345,7 @@ async function runHistory(context: BrowserContext): Promise<void> {
 test('Electric source Collection survives a committed, unanswered leader RPC', async ({
   context,
 }) => runHistory(context))
+
+test('seven live Electric Collections remain ready through normal leader close', async ({
+  context,
+}) => runHistory(context, true))

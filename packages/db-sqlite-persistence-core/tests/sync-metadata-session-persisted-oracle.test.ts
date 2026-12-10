@@ -130,6 +130,8 @@ const sessionProductionPaths: Array<{
       `open transaction over a held transaction`,
       `store hold`,
       `core hold`,
+      // Decision 23: the sync API rejects row metadata for a missing row.
+      `row metadata for a missing row`,
     ],
   },
   {
@@ -137,7 +139,14 @@ const sessionProductionPaths: Array<{
     property: `sync-metadata-session.persisted-nested`,
     seed: 2_220_012,
     runs: 50,
-    reach: [`nested commit`, `nested commit during a hold`, `store hold`],
+    reach: [
+      `nested commit`,
+      `nested commit during a hold`,
+      `store hold`,
+      // Decision 23: an inner delete that commits first puts the enclosing
+      // transaction's legal metadata write on the missing row.
+      `metadata write lands on a missing row`,
+    ],
   },
   {
     productionPath: persistedSeedGrammar,

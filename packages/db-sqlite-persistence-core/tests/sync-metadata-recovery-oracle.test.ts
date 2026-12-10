@@ -22,11 +22,12 @@ import {
   persistedPeerOnDemandGrammar,
   persistedReadUnhydratedGrammar,
 } from '../../db/tests/sync-metadata-session-oracle'
+import { createSQLiteDriver } from './sync-metadata-session-sqlite-driver'
 import {
   PersistedOperationFailed,
-  createSQLiteDriver,
+  createSQLiteRecoveryDriver,
   restoreMetadataKey,
-} from './sync-metadata-session-sqlite-driver'
+} from './sync-metadata-session-sqlite-recovery-driver'
 import { createEventGate } from './persisted-support'
 import type { Observation } from '../../db/tests/oracle-property'
 import type { RecoverySchedule } from '../../db/tests/sync-metadata-recovery-oracle'
@@ -94,8 +95,11 @@ oracleProperty<number, Array<string>, Array<RecoverySchedule>>({
     for (const schedule of batch) {
       let run: ScheduleRun
       try {
+        // Any changed row exceeds this configured journal limit. SQLite
+        // returns an unnamed recovery response, so the model's D15 premise
+        // still holds when production can skip an exact local journal echo.
         const outcome = await runRecoverySchedule(schedule, () =>
-          createSQLiteDriver(persistedPeerOnDemandGrammar),
+          createSQLiteDriver(persistedPeerOnDemandGrammar, undefined, 0),
         )
         run = {
           schedule: stateOf(schedule),
@@ -463,17 +467,20 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
       : row === `changed row`
         ? { id: 1, v: { peer: value } }
         : cachedRow
-    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      preloadDemand: !metadataOnly && !unseenRow,
-      recordRecoveryInputs: false,
-      includeReplayDetails: replayed,
-      beforePullSince: () => {
-        if (!pullFailure.planned) return
-        pullFailure.planned = false
-        pullFailure.thrown = true
-        throw new Error(`the peer could not answer the gap pull`)
+    const driver = await createSQLiteRecoveryDriver(
+      persistedPeerOnDemandGrammar,
+      {
+        preloadDemand: !metadataOnly && !unseenRow,
+        recordRecoveryInputs: false,
+        includeReplayDetails: replayed,
+        beforePullSince: () => {
+          if (!pullFailure.planned) return
+          pullFailure.planned = false
+          pullFailure.thrown = true
+          throw new Error(`the peer could not answer the gap pull`)
+        },
       },
-    })
+    )
     const live = () => {
       const { base, rowMetadata, collection } = driver.observe()
       return {
@@ -752,31 +759,36 @@ oracleProperty<BaselineHistory, unknown>({
     let cleanupError: string | undefined
     let metadataAtReceipt: unknown
     let rejectedReceipt: { error: unknown } | undefined
-    const driver = await createSQLiteDriver(persistedReadUnhydratedGrammar, {
-      preloadDemand: false,
-      // The earlier no-demand reload reads collection metadata only. This
-      // property checks the later row recovery directly.
-      recordRecoveryInputs: false,
-      sourceCommitController: () =>
-        mode === `cached baseline without an abort signal` ? null : controller,
-      onReceiptApplied: () => {
-        // A later gap recovery can supply new metadata. The receipt
-        // observes the metadata from the failed-read baseline itself.
-        if (keepsClear || reloadsDeletedSeed(mode))
-          metadataAtReceipt = driver.observe().rowMetadata[1]
+    const driver = await createSQLiteRecoveryDriver(
+      persistedReadUnhydratedGrammar,
+      {
+        preloadDemand: false,
+        // The earlier no-demand reload reads collection metadata only. This
+        // property checks the later row recovery directly.
+        recordRecoveryInputs: false,
+        sourceCommitController: () =>
+          mode === `cached baseline without an abort signal`
+            ? null
+            : controller,
+        onReceiptApplied: () => {
+          // A later gap recovery can supply new metadata. The receipt
+          // observes the metadata from the failed-read baseline itself.
+          if (keepsClear || reloadsDeletedSeed(mode))
+            metadataAtReceipt = driver.observe().rowMetadata[1]
+        },
+        onReceiptRejection: (error) => {
+          rejectedReceipt = { error }
+          if (cleanup)
+            cleanupError = error instanceof Error ? error.name : String(error)
+        },
+        beforeRowKeyLookup: (row) => {
+          if (!armed || row.id !== 1) return
+          armed = false
+          if (cleanup) stopping = driver.stopSource()
+          else controller.abort()
+        },
       },
-      onReceiptRejection: (error) => {
-        rejectedReceipt = { error }
-        if (cleanup)
-          cleanupError = error instanceof Error ? error.name : String(error)
-      },
-      beforeRowKeyLookup: (row) => {
-        if (!armed || row.id !== 1) return
-        armed = false
-        if (cleanup) stopping = driver.stopSource()
-        else controller.abort()
-      },
-    })
+    )
     try {
       if (mode === `unobserved peer baseline after truncate`) {
         driver.begin()
@@ -1083,20 +1095,23 @@ oracleProperty<
     const ownNotice = timing === `own notice arrives after restart`
     const keysOnlyReplies: Array<number> = []
     let hold = false
-    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      includeReplayDetails: replay,
-      recordRecoveryInputs: !ownNotice,
-      observePullSince: (reply) => {
-        if (reply.ok && !reply.requiresFullReload && !reply.deltas)
-          keysOnlyReplies.push(reply.latestRowVersion)
+    const driver = await createSQLiteRecoveryDriver(
+      persistedPeerOnDemandGrammar,
+      {
+        includeReplayDetails: replay,
+        recordRecoveryInputs: !ownNotice,
+        observePullSince: (reply) => {
+          if (reply.ok && !reply.requiresFullReload && !reply.deltas)
+            keysOnlyReplies.push(reply.latestRowVersion)
+        },
+        beforeHydrationScope: async () => {
+          if (!hold || (replay && !driver.replayedDroppedNotice())) return
+          hold = false
+          entered.resolve()
+          await released.promise
+        },
       },
-      beforeHydrationScope: async () => {
-        if (!hold || (replay && !driver.replayedDroppedNotice())) return
-        hold = false
-        entered.resolve()
-        await released.promise
-      },
-    })
+    )
     const observeFreshSeed = async () => {
       await driver.restoreDemand()
       driver.seed!(1, { id: 1, v: { seed: value } }, { seed: value })
@@ -1367,9 +1382,12 @@ oracleProperty<NamedMetadataReload, NamedMetadataReloadExpected>({
   },
   driver: async (history, observe) => {
     const { demand, changesRow, covered, edit, heldSeed, value } = history
-    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      recordRecoveryInputs: false,
-    })
+    const driver = await createSQLiteRecoveryDriver(
+      persistedPeerOnDemandGrammar,
+      {
+        recordRecoveryInputs: false,
+      },
+    )
     let unsubscribe: (() => void) | undefined
     try {
       await driver.writeThroughPeerCoordinator({
@@ -1584,9 +1602,12 @@ oracleProperty<OrderedPeerMetadata, unknown>({
     }
   },
   driver: async ({ cut, value }, observe) => {
-    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      recordRecoveryInputs: false,
-    })
+    const driver = await createSQLiteRecoveryDriver(
+      persistedPeerOnDemandGrammar,
+      {
+        recordRecoveryInputs: false,
+      },
+    )
     const read = () => {
       const { base, rowMetadata } = driver.observe()
       return { row: base[1], metadata: rowMetadata[1] }
@@ -1950,41 +1971,44 @@ oracleProperty<NamedGapHistory, unknown>({
         true,
       )
     }
-    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      recordRecoveryInputs: false,
-      includeReplayDetails: route === `detailed`,
-      beforePullSince: async () => {
-        if (following) {
-          nextPullEntered.resolve()
-          await allowNextPull.promise
-        }
-        if (!observing) return
-        pulls++
-        if (route === `rejected`) {
-          rejected = true
-          throw new Error(`the history rejected gap recovery`)
-        }
-        if (laterWriteCut === `before pull reply` && pulls === 1)
-          await commitLaterWrite()
+    const driver = await createSQLiteRecoveryDriver(
+      persistedPeerOnDemandGrammar,
+      {
+        recordRecoveryInputs: false,
+        includeReplayDetails: route === `detailed`,
+        beforePullSince: async () => {
+          if (following) {
+            nextPullEntered.resolve()
+            await allowNextPull.promise
+          }
+          if (!observing) return
+          pulls++
+          if (route === `rejected`) {
+            rejected = true
+            throw new Error(`the history rejected gap recovery`)
+          }
+          if (laterWriteCut === `before pull reply` && pulls === 1)
+            await commitLaterWrite()
+        },
+        observePullSince: (response) => {
+          if (!observing) return
+          replies.push(
+            !response.ok
+              ? { route: `failure` }
+              : response.requiresFullReload
+                ? { route: `full reload`, watermark: response.latestRowVersion }
+                : {
+                    route: response.deltas ? `detailed` : `keys only`,
+                    watermark: response.latestRowVersion,
+                    touchedKeys: [
+                      ...response.changedKeys,
+                      ...response.deletedKeys,
+                    ],
+                  },
+          )
+        },
       },
-      observePullSince: (response) => {
-        if (!observing) return
-        replies.push(
-          !response.ok
-            ? { route: `failure` }
-            : response.requiresFullReload
-              ? { route: `full reload`, watermark: response.latestRowVersion }
-              : {
-                  route: response.deltas ? `detailed` : `keys only`,
-                  watermark: response.latestRowVersion,
-                  touchedKeys: [
-                    ...response.changedKeys,
-                    ...response.deletedKeys,
-                  ],
-                },
-        )
-      },
-    })
+    )
     let unsubscribe: (() => void) | undefined
     try {
       const streamVersion = await driver.submitPeerCommit({
@@ -2363,22 +2387,25 @@ oracleProperty<NativeReadRetirement, unknown>({
     let scope: string | undefined
     let armed = false
     let retirement: Promise<void> | undefined
-    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      preloadDemand: read !== `bounded demand`,
-      recordRecoveryInputs: false,
-      afterHydrationScope: (error) => {
-        if (!retirement || scope !== undefined) return
-        scope = error instanceof Error ? error.name : `retired`
-        scopeSettled.resolve()
+    const driver = await createSQLiteRecoveryDriver(
+      persistedPeerOnDemandGrammar,
+      {
+        preloadDemand: read !== `bounded demand`,
+        recordRecoveryInputs: false,
+        afterHydrationScope: (error) => {
+          if (!retirement || scope !== undefined) return
+          scope = error instanceof Error ? error.name : `retired`
+          scopeSettled.resolve()
+        },
+        beforeRowKeyLookup: (row) => {
+          if (!armed || row.id !== 1) return
+          armed = false
+          retirement =
+            action === `reload` ? driver.reloadSource() : driver.stopSource()
+          void retirement.catch(() => {})
+        },
       },
-      beforeRowKeyLookup: (row) => {
-        if (!armed || row.id !== 1) return
-        armed = false
-        retirement =
-          action === `reload` ? driver.reloadSource() : driver.stopSource()
-        void retirement.catch(() => {})
-      },
-    })
+    )
     const settled = (promise: Promise<void>, success: string) =>
       promise.then(
         () => success,

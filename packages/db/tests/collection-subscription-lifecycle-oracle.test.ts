@@ -185,6 +185,18 @@ async function runAsyncRestartScenario(
   const unloads: Array<{ syncRunGeneration: number; demand: DemandName }> = []
   const settlements: Array<SettlementEvent> = []
   const settledAttempts = new Set<Attempt>()
+  // The model folds authored source writes. Cleanup ends the source run
+  // while keeping the subscriber fold until the next applied transaction.
+  const expectedSource = new Map<DemandName, Row>()
+  let expectedVisible = new Map<DemandName, Row>()
+  const expectedRows = () =>
+    [...expectedVisible.values()].sort((a, b) => a.id.localeCompare(b.id))
+  const assertRawRows = () =>
+    oracleAssertion(`applied restart source rows`, () =>
+      expect(
+        [...visible.values()].sort((a, b) => a.id.localeCompare(b.id)),
+      ).toEqual(expectedRows()),
+    )
   const publishedBeforeRetirement = new Set<number>()
   const failures = scenario.syncRunOutcomes.map((_, restartIndex) =>
     scenario.demands.map(
@@ -204,9 +216,25 @@ async function runAsyncRestartScenario(
 
   const settleAttempt = async (attempt: Attempt): Promise<void> => {
     const outcome = outcomeFor(attempt)
+    const publicationStart = publications.length
+    const applies =
+      attempt.syncRunGeneration === syncRunGeneration && outcome === `resolve`
+    if (applies) {
+      expectedSource.set(attempt.demand, {
+        id: attempt.demand,
+        version: attempt.syncRunGeneration + 1,
+      })
+      expectedVisible = new Map(expectedSource)
+    }
     if (outcome === `resolve`) attempt.deferred.resolve()
     else attempt.deferred.reject(failureFor(attempt))
     await flushPromises()
+    assertRawRows()
+    oracleAssertion(`one raw row batch per applied source write`, () =>
+      expect(publications.slice(publicationStart)).toEqual(
+        applies ? [expectedRows()] : [],
+      ),
+    )
     settlements.push({
       attempt,
       syncRunGeneration: attempt.syncRunGeneration,
@@ -297,15 +325,10 @@ async function runAsyncRestartScenario(
       attempt.deferred.resolve()
     }
     await flushPromises()
-    oracleAssertion('existing comparison at 322', () =>
-      expect(
-        [...visible.values()].sort((a, b) => a.id.localeCompare(b.id)),
-      ).toEqual(
-        [...scenario.demands]
-          .sort((a, b) => a.localeCompare(b))
-          .map((id) => ({ id, version: 1 })),
-      ),
-    )
+    for (const id of scenario.demands)
+      expectedSource.set(id, { id, version: 1 })
+    expectedVisible = new Map(expectedSource)
+    assertRawRows()
 
     for (
       let restartIndex = 0;
@@ -314,20 +337,15 @@ async function runAsyncRestartScenario(
     ) {
       const discardedSyncRunGeneration = syncRunGeneration
       const prefixStart = publications.length
-      const retainedVersion = publishedBeforeRetirement.size
-        ? Math.max(...publishedBeforeRetirement) + 1
-        : 1
-      const retainedRows = [...scenario.demands]
-        .sort((a, b) => a.localeCompare(b))
-        .map((id) => ({ id, version: retainedVersion }))
+      const retainedRows = expectedRows()
       const assertRetainedPrefix = () => {
         oracleAssertion('existing comparison at 344', () =>
           expect(
             [...visible.values()].sort((a, b) => a.id.localeCompare(b.id)),
           ).toEqual(retainedRows),
         )
-        // Repeated coherent notifications are legal; each copied snapshot
-        // must retain the last complete publication until replacement settles.
+        // Cleanup alone sends no source transaction. The subscriber fold
+        // is retained until the next run applies its first transaction.
         for (const snapshot of publications.slice(prefixStart)) {
           oracleAssertion('existing comparison at 350', () =>
             expect(snapshot).toEqual(retainedRows),
@@ -336,6 +354,7 @@ async function runAsyncRestartScenario(
       }
       assertRetainedPrefix()
       await collection.cleanup()
+      expectedSource.clear()
       assertRetainedPrefix()
       for (const attempt of attempts.filter(
         ({ syncRunGeneration: attemptSyncRunGeneration }) =>
@@ -381,24 +400,13 @@ async function runAsyncRestartScenario(
           (outcome) => outcome === `resolve`,
         )
       if (publishesBeforeLaterRestart) {
-        const publicationCount = publications.length
         for (const attempt of attempts.filter(
           ({ syncRunGeneration: attemptSyncRunGeneration }) =>
             attemptSyncRunGeneration === expectedSyncRunGeneration,
         )) {
           await settleAttempt(attempt)
         }
-        const expectedRows = [...scenario.demands]
-          .sort((a, b) => a.localeCompare(b))
-          .map((id) => ({ id, version: expectedSyncRunGeneration + 1 }))
-        oracleAssertion('existing comparison at 406', () =>
-          expect(
-            [...visible.values()].sort((a, b) => a.id.localeCompare(b.id)),
-          ).toEqual(expectedRows),
-        )
-        oracleAssertion('existing comparison at 409', () =>
-          expect(publications.slice(publicationCount)).toEqual([expectedRows]),
-        )
+        assertRawRows()
         publishedBeforeRetirement.add(expectedSyncRunGeneration)
       }
     }
@@ -447,28 +455,10 @@ async function runAsyncRestartScenario(
               )
 
     const settledCurrent: Array<Attempt> = []
-    const publicationTraceStart = publications.length
     const statusTraceStart = statuses.length
-    const retainedVersion = publishedBeforeRetirement.size
-      ? Math.max(...publishedBeforeRetirement) + 1
-      : 1
     const assertObservableState = () => {
       const currentComplete = settledCurrent.length === current.length
-      const currentSucceeded = current.every(
-        (attempt) => outcomeFor(attempt) === `resolve`,
-      )
-      const visibleVersion =
-        currentComplete && currentSucceeded
-          ? currentSyncRunGeneration + 1
-          : retainedVersion
-      const expectedRows = [...scenario.demands]
-        .sort((a, b) => a.localeCompare(b))
-        .map((id) => ({ id, version: visibleVersion }))
-      oracleAssertion('existing comparison at 473', () =>
-        expect(
-          [...visible.values()].sort((a, b) => a.id.localeCompare(b.id)),
-        ).toEqual(expectedRows),
-      )
+      assertRawRows()
       const expectedFailedAttempts = settledCurrent.filter(
         (attempt) => outcomeFor(attempt) === `reject`,
       )
@@ -494,11 +484,6 @@ async function runAsyncRestartScenario(
           currentComplete ? `ready` : `loadingSubset`,
         ),
       )
-      oracleAssertion('existing comparison at 493', () =>
-        expect(publications.slice(publicationTraceStart)).toEqual(
-          currentComplete && currentSucceeded ? [expectedRows] : [],
-        ),
-      )
       oracleAssertion('existing comparison at 496', () =>
         expect(statuses.slice(statusTraceStart)).toEqual(
           currentComplete ? [`ready`] : [],
@@ -516,18 +501,7 @@ async function runAsyncRestartScenario(
     const currentSucceeded = current.every(
       (attempt) => outcomeFor(attempt) === `resolve`,
     )
-    const expectedVersion = currentSucceeded
-      ? currentSyncRunGeneration + 1
-      : retainedVersion
-    oracleAssertion('existing comparison at 514', () =>
-      expect(
-        [...visible.values()].sort((a, b) => a.id.localeCompare(b.id)),
-      ).toEqual(
-        [...scenario.demands]
-          .sort((a, b) => a.localeCompare(b))
-          .map((id) => ({ id, version: expectedVersion })),
-      ),
-    )
+    assertRawRows()
     if (currentSucceeded) {
       oracleAssertion('existing comparison at 522', () =>
         expect(errors).toEqual([]),
@@ -1147,8 +1121,8 @@ describe(`CollectionSubscription demand lifecycle oracle`, () => {
           oracleAssertion('existing comparison at 1115', () =>
             expect(settlements).toEqual([]),
           )
-          oracleAssertion('existing comparison at 1116', () =>
-            expect([...rows.values()]).toEqual([]),
+          oracleAssertion(`raw row applies while its load is held`, () =>
+            expect([...rows.values()].map(({ id }) => id)).toEqual([`row`]),
           )
         }
       }
@@ -1176,8 +1150,10 @@ describe(`CollectionSubscription demand lifecycle oracle`, () => {
         oracleAssertion('existing comparison at 1132', () =>
           expect(settlements[0]).toBe(failure),
         )
-        oracleAssertion('existing comparison at 1133', () =>
-          expect([...rows.values()]).toEqual([]),
+        oracleAssertion(`load failure does not retract an applied row`, () =>
+          expect([...rows.values()].map(({ id }) => id)).toEqual(
+            outcome === `throw` ? [] : [`row`],
+          ),
         )
       } else {
         oracleAssertion('existing comparison at 1135', () =>

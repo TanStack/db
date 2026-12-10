@@ -239,6 +239,16 @@ Cannot insert document with key "key-1" from sync because it already exists in t
 Cannot insert document with key "key-1" from sync because it already exists in the collection "collection-1". This collection uses a custom getKey with joined queries. Joined queries can produce multiple rows with the same key when relationships are not 1:1. Consider: (1) using a composite key in your getKey function (e.g., `${item.key1}-${item.key2}`), (2) ensuring your join produces unique rows per key, or (3) removing the custom getKey to use the default composite key behavior.
 ```
 
+<a id="error-266"></a>
+
+## Error 266: `MissingSyncRowError`
+
+Development builds show the full message. For example:
+
+```text
+Cannot set row metadata for key "123" from sync because the row does not exist in the collection "collection-1". Write the row first.
+```
+
 <a id="error-18"></a>
 
 ## Error 18: `MissingUpdateArgumentError`

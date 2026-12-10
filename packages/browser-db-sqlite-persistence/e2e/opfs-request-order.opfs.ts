@@ -31,6 +31,7 @@ export type OPFSRequestOrderResult =
 
 declare global {
   interface Window {
+    opfsRequestOrderReady?: boolean
     __tanstackOPFSRequestOrderOracle?: OPFSRequestOrderResult
   }
 }
@@ -98,4 +99,5 @@ async function run(): Promise<void> {
   }
 }
 
+window.opfsRequestOrderReady = true
 void run()

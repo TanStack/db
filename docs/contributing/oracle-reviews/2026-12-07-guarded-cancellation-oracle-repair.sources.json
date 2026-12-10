@@ -1,0 +1,123 @@
+{
+  "date": "2026-12-07",
+  "scope": "Guarded-cancellation source reviewed; full native execution reviewed; final OPFS/replay pending",
+  "head": "6f2474d795c86ec32683cdb9e3b0bdb03d5a05cf",
+  "baselineArchiveSha256": "29cceb118e19d7bd37016761a87079d48c6c2a78e8c1740776bd0e897f9c3685",
+  "sourceRevision": "r13",
+  "sourceSha256": {
+    "packages/db/tests/sync-metadata-session-oracle.ts": "70f36c1c8021ee5504cc5aa05c7a3c9cfdaabe735b3417eaa610f54d16bfb871",
+    "packages/db/tests/oracle-config.ts": "ee8c3585c993412707866e1bb469f796cb4e0e35247c03cbb3d8be7ae7d4944f",
+    "packages/db/tests/oracle-replay-manifest.ts": "6af1e8bef0c00662f2ed24dc1331a8c1b8bf9f5484ef1ea38d9da953b0e2a0c7",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-session-receiving-driver.ts": "be650ee8555beeee3c773906301637f561181e7097def3e5684b0d60f761425a",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-guarded-cancellation-oracle.ts": "d53084bddd53f524e371a1b62011f5888ced23090e515ab3dc2033ce9c8eadad",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-guarded-cancellation-driver.ts": "cd48ee96a501ac6d5273f7f53fcfe7c24a504c12f88bbf4cb0f30b0226c225d3",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-guarded-cancellation-native-driver.ts": "3830725e5460d4c04183a286efaa61226f6e4c37d624ec5af5ac5d6c9bacfc73",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-guarded-cancellation-campaign-oracle.ts": "25dad15df882f1375857f6d8e0a5cb08f63993ed9e744c9eff70c0959cbcfca9",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-guarded-cancellation-oracle.test.ts": "d041e0f4d0a0892032fcba229b8980ef708c6e41c14cae994a5f92307ecb16f9",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-guarded-cancellation-model.test.ts": "e29a5ee7643b46f9d984c891e65c061be571b23e9a92d27e5290f365555d4264",
+    "packages/db-sqlite-persistence-core/vite.config.ts": "5ceee662cdd3a97206b8e2f2ac764b87bb2c19aac48167a7689cc97faa44da6d",
+    "packages/db-sqlite-persistence-core/package.json": "64155334bc8dc3381c75d51e9f1db66e96bcd43498524f6107ab85ae4a66fb34",
+    "packages/browser-db-sqlite-persistence/e2e/sync-metadata-session.opfs.ts": "5f53720714febd884b556244ed8b4c2220a03bdbd10bf57b4a47f1687817b8c1",
+    "packages/browser-db-sqlite-persistence/e2e/sync-metadata-session-oracle.browser.test.ts": "145ae46d514719ea79ca51ff421ef9cffdb4ad426c6777d57b77a68e2dcabd5d",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-fresh-run-driver.ts": "3baf54e2c434929b00db16047d1abe2eccac72b9099ff2ebe9cdbcddb8466d8a",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-recreation-recorder.test.ts": "9f7b6a75a16a25a8cdf0964b8d389ffea069a73932bcb63d81ddd0ddb93fb9ca"
+  },
+  "productionFiles": 469,
+  "productionUnchangedAtR13Checkpoint": true,
+  "sourceReviews": [
+    {
+      "reviewer": "guarded_cancellation_model_review",
+      "revision": "r13",
+      "verdict": "No further supported finding in declared model/campaign scope; execution pending."
+    },
+    {
+      "reviewer": "guarded_cancellation_driver_review",
+      "revision": "r13",
+      "verdict": "No remaining material receiving-source finding; execution pending."
+    }
+  ],
+  "completedEvidence": {
+    "r13NativePreflight": {
+      "passed": 20,
+      "failed": 0,
+      "skipped": 677,
+      "positiveDiagnosticControls": 21,
+      "allPositiveControlsAccepted": true
+    },
+    "r12Preflights": {
+      "nativePassed": 20,
+      "opfsPassed": 20,
+      "sameAsR13Evidence": false
+    },
+    "r5Neighbors": {
+      "sessionPassed": 137,
+      "abortGraphPassed": 5,
+      "sameAsR13Evidence": false
+    },
+    "r13OPFSPreflight": {
+      "passed": 20,
+      "failed": 0,
+      "skipped": 4768,
+      "positiveDiagnosticControls": 21,
+      "allPositiveControlsAccepted": true
+    },
+    "r13NativeFull": {
+      "normalPassed": 140,
+      "normalRed": 194,
+      "calibrationsPassed": 97,
+      "calibrationsBaselineBlocked": 97,
+      "determinismPassed": 169,
+      "skipped": 0,
+      "profilesPerCampaign": 166,
+      "rawExecutions": 3874,
+      "positiveDiagnosticControls": 519,
+      "allPositiveControlsAccepted": true,
+      "firstNormalFailures": {
+        "sourcePublication": 137,
+        "sourceSettledMetadata": 41,
+        "orphanPeerBaseline": 16
+      },
+      "productionUnchangedAfterRun": true
+    }
+  },
+  "pending": [
+    "Final actual OPFS campaign and its independent execution audit",
+    "Exact-source final combined review",
+    "Exact direct replay",
+    "Broader metadata ordering/named-detail/journal/lifecycle gates",
+    "Production repair, GREEN and changed-function gap closure"
+  ],
+  "artifactArchives": {
+    "initial-results.tar.gz": "4d344d3d642c080890900bd1ce2405cd63ca886414313e216e0e460d9d9bffa0",
+    "completed-results-1.tar.gz": "48f6c4fba619b27b666e7ae1ed005e4744dc2a585e23f24188ec1510222749a7",
+    "completed-results-2.tar.gz": "a5c8828bf59769ee04282be48f7723c249fa7c2ea20a985bed005ce4a0063ef0",
+    "overlay-r13.tar.gz": "631a733be4d6a0eede7116ec79ecdf935decef9db5cb33f30403741b4592da55",
+    "completed-results-3.tar.gz": "05f604f922583ed635290b6d4951ff05d8ff708227319a3ea6f57ce58116d1dd",
+    "completed-results-4.tar.gz": "def481abc108ca9aa67ebb3f8159e13e4e84a5db80ff5fcbffde84722c672f00",
+    "completed-results-5.tar.gz": "c10343dfa01bf3854a5b5062c58616466941260778dbb8379bb847808bc37107"
+  },
+  "r14FinalEvidence": {
+    "scope": "Completed native SQLite and actual Chromium OPFS; production REDs remain open",
+    "sources": {
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-guarded-cancellation-oracle.ts": "0ee6ac1328f24f3a7c29d2f2ae6d55a694c6c5628cf506092f9a0650157b646e",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-guarded-cancellation-campaign-oracle.ts": "e487e1aa3e8ba2d415b9800392b834f2fe88628520e7e92dec9c7d203eb52e55",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-guarded-cancellation-model.test.ts": "b8143cf3579360f36405b59965661744f2f4023ce2aa9bbd0a05c8626efd42bd"
+    },
+    "perHost": {
+      "selected": 863,
+      "normalPass": 140,
+      "normalRed": 194,
+      "oldCalibrationPass": 97,
+      "oldCalibrationBaselineBlocked": 97,
+      "profileControlPass": 70,
+      "profileControlBaselineBlocked": 96,
+      "repeatabilityPass": 169,
+      "profilesPerCampaign": 166
+    },
+    "artifacts": {
+      "native-full-r14-review-audit.json": "30b39fee0eab13db1e82785038b27e45cf445f500116d803c2636b99982709ca",
+      "opfs-full-r14-review-audit.json": "6512a407c42c6ded3d1614ee92cebcb8cf188c01cb1006735f36d3a339dc07e6",
+      "guarded-r14-review-integrity.json": "66c5a9338ff4963f1aa4fd36e6791e10fc465c7a6f9583154812f0de9d41c6a9"
+    }
+  }
+}

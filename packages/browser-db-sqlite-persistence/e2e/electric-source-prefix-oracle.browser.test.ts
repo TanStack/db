@@ -1,0 +1,109 @@
+// @vitest-environment node
+/**
+ * An eager Electric Collection with incompatible durable source progress
+ * rebuilds the source baseline. An interrupted replacement preserves the
+ * cached rows and reset marker until a complete source result applies. An
+ * explicit caller position cannot supersede that recovery.
+ *
+ * The thirty histories and their observations are shared with Playwright.
+ * The comparison uses rows read directly from PostgreSQL. It also compares
+ * the cached baseline, first SDK request, and status before replacement.
+ */
+import { resolve } from 'node:path'
+import { afterAll, beforeAll } from 'vitest'
+import {
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+  rejectAt,
+} from '../../db/tests/oracle-assertion-adapter'
+import { oracleProperty, violation } from '../../db/tests/oracle-property'
+import { startAdapterChromium } from '../tests/adapter-chromium-host'
+import {
+  runElectricSourcePrefix,
+  sourcePrefixCellName,
+  sourcePrefixCells,
+  sourcePrefixCuts,
+} from './electric-source-prefix-driver'
+
+const entry = `/e2e/electric-source-prefix.opfs.html`
+let browser: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
+beforeAll(async () => {
+  browser = await startAdapterChromium({
+    entry: `${entry}?receiver`,
+    ready: `electricSourcePrefixReceiverReady`,
+    root: resolve(import.meta.dirname, `..`),
+  })
+}, 120_000)
+afterAll(async () => {
+  await browser?.close()
+}, 120_000)
+
+const law = `Electric source-prefix recovery`
+const reachLaw = `source-prefix receiving reach`
+
+oracleProperty({
+  id: `browser.electric-source-prefix.postgres-opfs`,
+  law: {
+    statement: `The reopened eager tabs and SQLite agree with a complete source result. Incompatible durable progress requires a fresh baseline, even when the caller supplies a later position or the previous replacement was interrupted.`,
+    authority: `Electric collection cleanup and resume safety and the issue-2281 source-progress recovery decision.`,
+    limits: `Thirty existing legal startup histories on real PostgreSQL, Electric HTTP, and Chromium OPFS. One shape, two membership directions, empty or disjoint peer advancement, and current or missing provenance.`,
+  },
+  owns: [
+    `src/browser-persistence.ts`,
+    `src/browser-coordinator.ts`,
+    `../db-sqlite-persistence-core/src/persisted.ts`,
+    `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
+  ],
+  histories: {
+    enumerated: sourcePrefixCells,
+    states: [...new Set(sourcePrefixCells.flatMap(sourcePrefixCuts))],
+  },
+  label: sourcePrefixCellName,
+  resolve: (history) => ({ history }),
+  // The shared judgment compares a fresh source query with public and durable
+  // rows after reopen. Browser startup and provider errors retain their cause.
+  model: recordedAssertionJudgment,
+  driver: (plan, observe) =>
+    recordAssertionJudgment(law, plan, observe, async () => {
+      if (!browser) throw new Error(`Electric receiving browser did not start`)
+      const { cuts, cleanupErrors, browserErrors } =
+        await browser.captureFreshHistory((page) =>
+          runElectricSourcePrefix(
+            page.context(),
+            new URL(entry, page.url()).href,
+            plan.history,
+            async (checkpoint, compare) => {
+              try {
+                await compare()
+              } catch (error) {
+                if (error instanceof Error && `matcherResult` in error)
+                  rejectAt(checkpoint, error)
+                throw error
+              }
+            },
+          ),
+        )
+      if (cleanupErrors.length || browserErrors.length)
+        throw new Error([...cleanupErrors, ...browserErrors].join(`\n`))
+      for (const cut of cuts) observe(cut, true)
+    }),
+  reached: ({ history }, trace) =>
+    sourcePrefixCuts(history).filter((cut) =>
+      trace.some(
+        ({ checkpoint, value }) => checkpoint === cut && value === true,
+      ),
+    ),
+  check: ({ history }, trace, judgment) => {
+    if (judgment.kind !== `pass`) return judgment
+    const missing = sourcePrefixCuts(history).find(
+      (cut) =>
+        !trace.some(
+          ({ checkpoint, value }) => checkpoint === cut && value === true,
+        ),
+    )
+    return missing
+      ? violation(missing, `missing real startup observation`, reachLaw)
+      : judgment
+  },
+  timeout: 180_000,
+})

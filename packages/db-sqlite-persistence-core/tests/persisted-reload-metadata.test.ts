@@ -8,7 +8,6 @@ import {
   NoPendingSyncTransactionWriteError,
   collectionOptions,
   createCollection,
-  whenSyncAccepted,
 } from '@tanstack/db'
 import { persistedCollectionOptions } from '../src'
 import {
@@ -25,7 +24,47 @@ import {
 } from './persisted-support'
 import type { LoadSubsetOptions, SyncConfig } from '@tanstack/db'
 import type { CollectionReset, PersistedTx, TxCommitted } from '../src'
-import type { Todo, TodoSyncParams } from './persisted-support'
+import type {
+  RecordingAdapter,
+  Todo,
+  TodoSyncParams,
+} from './persisted-support'
+
+// A completed hydration scope includes the reload's applied receipt. Waiting
+// for one old adapter method counted neither that receipt nor atomic reads.
+// Keep row-read work observable while allowing position-only certificates.
+async function recordPeerReload(
+  adapter: RecordingAdapter,
+  deliver: () => void,
+) {
+  const settled = createEventGate()
+  const originalScope = adapter.runInHydrationScope
+  const subsetStart = adapter.loadSubsetCalls.length
+  const snapshotStart = adapter.loadResumeSnapshotCalls.length
+  const metadataStart = adapter.loadCollectionMetadataCalls.length
+  adapter.runInHydrationScope = async (task) => {
+    const result = await (originalScope ? originalScope(task) : task(adapter))
+    settled.resolve()
+    return result
+  }
+  try {
+    deliver()
+    await atPersistedOracleCheckpoint(settled.promise, `peer reload applied`)
+    const reads = {
+      subsets: adapter.loadSubsetCalls.slice(subsetStart),
+      snapshots: adapter.loadResumeSnapshotCalls.slice(snapshotStart),
+    }
+    expect(
+      reads.subsets.length +
+        reads.snapshots.length +
+        adapter.loadCollectionMetadataCalls.length -
+        metadataStart,
+    ).toBeGreaterThan(0)
+    return reads
+  } finally {
+    adapter.runInHydrationScope = originalScope
+  }
+}
 
 describe(`persistedCollectionOptions`, () => {
   it(`keeps a bare truncate away from another owner's queued marker`, async () => {
@@ -205,6 +244,8 @@ describe(`persistedCollectionOptions`, () => {
     }
 
     let remoteBegin: (() => void) | undefined
+    let remoteWrite:
+      Parameters<SyncConfig<Todo, string>[`sync`]>[0][`write`] | undefined
     let remoteCommit: (() => void) | undefined
     let remoteTruncate: (() => void) | undefined
     let remoteMetadata:
@@ -215,8 +256,9 @@ describe(`persistedCollectionOptions`, () => {
         id: `sync-present-metadata-read`,
         getKey: (item) => item.id,
         sync: {
-          sync: ({ begin, commit, truncate, markReady, metadata }) => {
+          sync: ({ begin, write, commit, truncate, markReady, metadata }) => {
             remoteBegin = begin
+            remoteWrite = write
             remoteCommit = commit
             remoteTruncate = truncate
             remoteMetadata = metadata
@@ -240,6 +282,12 @@ describe(`persistedCollectionOptions`, () => {
     expect(remoteMetadata).toBeDefined()
 
     remoteBegin?.()
+    // The storage read has not loaded the cached row yet, and row metadata
+    // needs its row (decision 23), so the source writes it first.
+    remoteWrite?.({
+      type: `insert`,
+      value: { id: `cached-1`, title: `Cached row` },
+    })
     remoteMetadata?.row.set(`cached-1`, { source: `staged` })
     remoteMetadata?.collection.set(`runtime:key`, { persisted: true })
 
@@ -565,26 +613,23 @@ describe(`persistedCollectionOptions`, () => {
       await collection.stateWhenReady()
       expect(collection.has(`stored`)).toBe(false)
       expect(adapter.loadSubsetCalls).toHaveLength(0)
-      const metadataReadsBefore = adapter.loadCollectionMetadataCalls.length
-      coordinator.emit(
-        {
-          type: `tx:committed`,
-          term: 1,
-          seq: 1,
-          txId: `zero-demand-reload`,
-          latestRowVersion: 1,
-          requiresFullReload: true,
-        },
-        undefined,
-        collectionId,
-      )
-      await vi.waitFor(() =>
-        expect(adapter.loadCollectionMetadataCalls).toHaveLength(
-          metadataReadsBefore + 1,
+      const emptyReload = await recordPeerReload(adapter, () =>
+        coordinator.emit(
+          {
+            type: `tx:committed`,
+            term: 1,
+            seq: 1,
+            txId: `zero-demand-reload`,
+            latestRowVersion: 1,
+            requiresFullReload: true,
+          },
+          undefined,
+          collectionId,
         ),
       )
-      await flushAsyncWork()
-      await flushAsyncWork()
+      expect(
+        emptyReload.snapshots.every((read) => read.includeRows === false),
+      ).toBe(true)
       expect(adapter.loadSubsetCalls).toHaveLength(0)
       expect(collection.has(`stored`)).toBe(false)
 
@@ -597,37 +642,31 @@ describe(`persistedCollectionOptions`, () => {
       // A peer removes the row after demand retirement. Its full-reload notice
       // must retract the visible row without creating a new row demand.
       adapter.rows.delete(`stored`)
-      const metadataReadsAfterRetirement =
-        adapter.loadCollectionMetadataCalls.length
+      const retiredReload = await recordPeerReload(adapter, () =>
+        coordinator.emit(
+          {
+            type: `tx:committed`,
+            term: 1,
+            seq: 2,
+            txId: `retired-demand-reload`,
+            latestRowVersion: 2,
+            requiresFullReload: true,
+          },
+          undefined,
+          collectionId,
+        ),
+      )
+      expect(
+        retiredReload.snapshots.filter((read) => read.includeRows !== false),
+      ).toHaveLength(1)
       const validationReads = adapter.loadResumeSnapshotCalls.length
-      coordinator.emit(
-        {
-          type: `tx:committed`,
-          term: 1,
-          seq: 2,
-          txId: `retired-demand-reload`,
-          latestRowVersion: 2,
-          requiresFullReload: true,
-        },
-        undefined,
-        collectionId,
-      )
-      await vi.waitFor(() => {
-        expect(adapter.loadResumeSnapshotCalls).toHaveLength(
-          validationReads + 1,
-        )
-        expect(collection.has(`stored`)).toBe(false)
-      })
-      expect(adapter.loadCollectionMetadataCalls).toHaveLength(
-        metadataReadsAfterRetirement,
-      )
       expect(adapter.loadSubsetCalls).toHaveLength(1)
       expect(collection.has(`stored`)).toBe(false)
       expect(stripVirtualProps(collection.get(`retained`))).toEqual(retained)
       const newDemand = {}
       await collection._sync.loadSubset(newDemand)
       expect(adapter.loadSubsetCalls).toHaveLength(2)
-      expect(adapter.loadResumeSnapshotCalls).toHaveLength(validationReads + 1)
+      expect(adapter.loadResumeSnapshotCalls).toHaveLength(validationReads)
       expect(collection.has(`stored`)).toBe(false)
       expect(stripVirtualProps(collection.get(`retained`))).toEqual(retained)
       collection._sync.unloadSubset(newDemand)
@@ -831,27 +870,26 @@ describe(`persistedCollectionOptions`, () => {
           await collection._sync.loadSubset(demand)
           collection._sync.unloadSubset(demand)
         } else {
-          const reads = adapter.loadResumeSnapshotCalls.length
-          const subsetReads = adapter.loadSubsetCalls.length
-          coordinator.emit(
-            {
-              type: `tx:committed`,
-              term: 1,
-              seq: 1,
-              txId: `hydrated-validation`,
-              latestRowVersion: 1,
-              requiresFullReload: true,
-            },
-            undefined,
-            collectionId,
+          const reload = await recordPeerReload(adapter, () =>
+            coordinator.emit(
+              {
+                type: `tx:committed`,
+                term: 1,
+                seq: 1,
+                txId: `hydrated-validation`,
+                latestRowVersion: 1,
+                requiresFullReload: true,
+              },
+              undefined,
+              collectionId,
+            ),
           )
-          await vi.waitFor(() => {
-            if (path === `bounded peer notice`)
-              expect(adapter.loadSubsetCalls).toHaveLength(subsetReads + 1)
-            else expect(adapter.loadResumeSnapshotCalls).toHaveLength(reads + 1)
-          })
-          await flushAsyncWork()
-          await flushAsyncWork()
+          expect(reload.subsets).toHaveLength(
+            path === `bounded peer notice` ? 1 : 0,
+          )
+          expect(
+            reload.snapshots.every((read) => read.includeRows === false),
+          ).toBe(true)
         }
         expect({
           publicRow: stripVirtualProps(collection.get(seed.id)),
@@ -915,28 +953,24 @@ describe(`persistedCollectionOptions`, () => {
       adapter.rows.set(fresh.id, fresh)
       adapter.rows.delete(removed.id)
       adapter.rows.set(added.id, added)
-      const firstReads =
-        adapter.loadSubsetCalls.length + adapter.loadResumeSnapshotCalls.length
-      coordinator.emit(
-        {
-          type: `tx:committed`,
-          term: 1,
-          seq: 1,
-          txId: `mixed-first`,
-          latestRowVersion: 1,
-          requiresFullReload: true,
-        },
-        undefined,
-        collectionId,
+      const firstReload = await recordPeerReload(adapter, () =>
+        coordinator.emit(
+          {
+            type: `tx:committed`,
+            term: 1,
+            seq: 1,
+            txId: `mixed-first`,
+            latestRowVersion: 1,
+            requiresFullReload: true,
+          },
+          undefined,
+          collectionId,
+        ),
       )
-      await vi.waitFor(() =>
-        expect(
-          adapter.loadSubsetCalls.length +
-            adapter.loadResumeSnapshotCalls.length,
-        ).toBe(firstReads + 1),
-      )
-      await flushAsyncWork()
-      await flushAsyncWork()
+      expect(firstReload.subsets).toHaveLength(1)
+      expect(
+        firstReload.snapshots.every((read) => read.includeRows === false),
+      ).toBe(true)
       expect({
         seed: stripVirtualProps(collection.get(seed.id)),
         ordinary: stripVirtualProps(collection.get(old.id)),
@@ -952,28 +986,24 @@ describe(`persistedCollectionOptions`, () => {
       })
 
       adapter.rows.set(seed.id, { id: seed.id, title: `Stale cache` })
-      const secondReads =
-        adapter.loadSubsetCalls.length + adapter.loadResumeSnapshotCalls.length
-      coordinator.emit(
-        {
-          type: `tx:committed`,
-          term: 1,
-          seq: 2,
-          txId: `mixed-second`,
-          latestRowVersion: 2,
-          requiresFullReload: true,
-        },
-        undefined,
-        collectionId,
+      const secondReload = await recordPeerReload(adapter, () =>
+        coordinator.emit(
+          {
+            type: `tx:committed`,
+            term: 1,
+            seq: 2,
+            txId: `mixed-second`,
+            latestRowVersion: 2,
+            requiresFullReload: true,
+          },
+          undefined,
+          collectionId,
+        ),
       )
-      await vi.waitFor(() =>
-        expect(
-          adapter.loadSubsetCalls.length +
-            adapter.loadResumeSnapshotCalls.length,
-        ).toBe(secondReads + 1),
-      )
-      await flushAsyncWork()
-      await flushAsyncWork()
+      expect(secondReload.subsets).toHaveLength(1)
+      expect(
+        secondReload.snapshots.every((read) => read.includeRows === false),
+      ).toBe(true)
       expect(stripVirtualProps(collection.get(seed.id))).toEqual(seed)
       expect(collection._hasHydratedKey(seed.id)).toBe(true)
     } catch (error) {
@@ -984,93 +1014,6 @@ describe(`persistedCollectionOptions`, () => {
       await cleanupPersistedOracle([() => client.cleanup()], hasPrimaryFailure)
     }
   })
-
-  // Row metadata of a key with no row is not durable, but this tab keeps it
-  // until a source deletes the row (decision 16 in docs/contributing/
-  // oracle-reviews/2026-10-22-sync-metadata-session.md; a full-reload notice
-  // cleared it before). That holds when no subset demand remains: a public
-  // row's presence changes whether the wrapper reads a durable row snapshot,
-  // not that judgment. The sync metadata API is the observable boundary at
-  // the settled notice checkpoint. A source metadata-only transaction
-  // establishes the orphan through the real path.
-  it.each([false, true])(
-    `keeps orphan row metadata after a no-demand peer reload (public row=%s)`,
-    async (hasPublicRow) => {
-      const row = { id: `visible`, title: `Visible row` }
-      const adapter = createRecordingAdapter(hasPublicRow ? [row] : [])
-      const coordinator = createCoordinatorHarness()
-      const collectionId = `zero-demand-orphan-${hasPublicRow}`
-      let source!: TodoSyncParams
-      const collection = createCollection(
-        persistedCollectionOptions<Todo, string>({
-          id: collectionId,
-          syncMode: `on-demand`,
-          getKey: (value) => value.id,
-          sync: {
-            sync: (params) => {
-              source = params
-              params.markReady()
-              return { loadSubset: () => true }
-            },
-          },
-          persistence: { adapter, coordinator },
-        }),
-      )
-      let hasPrimaryFailure = false
-      try {
-        await collection.stateWhenReady()
-        if (hasPublicRow) {
-          const demand = {}
-          await collection._sync.loadSubset(demand)
-          collection._sync.unloadSubset(demand)
-        }
-        expect(collection.has(row.id)).toBe(hasPublicRow)
-        source.begin()
-        source.metadata?.row.set(`ghost`, { obsolete: true })
-        await whenSyncAccepted(source.commit())
-        expect(source.metadata?.row.get(`ghost`)).toEqual({ obsolete: true })
-        expect(collection.has(row.id)).toBe(hasPublicRow)
-        expect(adapter.rows.has(row.id)).toBe(hasPublicRow)
-        const metadataReads = adapter.loadCollectionMetadataCalls.length
-        const snapshotReads = adapter.loadResumeSnapshotCalls.length
-        coordinator.emit(
-          {
-            type: `tx:committed`,
-            term: 1,
-            seq: 2,
-            txId: `orphan-peer-reload`,
-            latestRowVersion: 2,
-            requiresFullReload: true,
-          },
-          undefined,
-          collectionId,
-        )
-        await vi.waitFor(() =>
-          expect(
-            adapter.loadCollectionMetadataCalls.length +
-              adapter.loadResumeSnapshotCalls.length,
-          ).toBe(metadataReads + snapshotReads + 1),
-        )
-        await flushAsyncWork()
-        await flushAsyncWork()
-        expect({
-          orphan: source.metadata?.row.get(`ghost`),
-          publicRow: stripVirtualProps(collection.get(row.id)),
-        }).toEqual({
-          orphan: { obsolete: true },
-          publicRow: hasPublicRow ? row : undefined,
-        })
-      } catch (error) {
-        hasPrimaryFailure = true
-        throw error
-      } finally {
-        await cleanupPersistedOracle(
-          [() => collection.cleanup()],
-          hasPrimaryFailure,
-        )
-      }
-    },
-  )
 
   // An equal durable value and row metadata require no public change batch.
   // This controlled history reaches the real sync metadata controls, then
@@ -1111,24 +1054,24 @@ describe(`persistedCollectionOptions`, () => {
         changes.push(...batch.map((change) => `${change.type}:${change.key}`))
       })
       try {
-        const reads = adapter.loadResumeSnapshotCalls.length
-        coordinator.emit(
-          {
-            type: `tx:committed`,
-            term: 1,
-            seq: 1,
-            txId: `same-metadata-peer`,
-            latestRowVersion: 1,
-            requiresFullReload: true,
-          },
-          undefined,
-          collectionId,
+        const reload = await recordPeerReload(adapter, () =>
+          coordinator.emit(
+            {
+              type: `tx:committed`,
+              term: 1,
+              seq: 1,
+              txId: `same-metadata-peer`,
+              latestRowVersion: 1,
+              requiresFullReload: true,
+            },
+            undefined,
+            collectionId,
+          ),
         )
-        await vi.waitFor(() =>
-          expect(adapter.loadResumeSnapshotCalls).toHaveLength(reads + 1),
-        )
-        await flushAsyncWork()
-        await flushAsyncWork()
+        expect(reload.subsets).toHaveLength(0)
+        expect(
+          reload.snapshots.filter((read) => read.includeRows !== false),
+        ).toHaveLength(1)
         expect({
           row: stripVirtualProps(collection.get(row.id)),
           metadata: source.metadata?.row.get(row.id),
@@ -1207,27 +1150,25 @@ describe(`persistedCollectionOptions`, () => {
         id: `unrequested`,
         title: `Not in the filtered demand`,
       })
-      const metadataReads = adapter.loadCollectionMetadataCalls.length
-      const validationReads = adapter.loadResumeSnapshotCalls.length
-      coordinator.emit(
-        {
-          type: `tx:committed`,
-          term: 1,
-          seq: 1,
-          txId: `constrained-peer-delete`,
-          latestRowVersion: 1,
-          requiresFullReload: true,
-        },
-        undefined,
-        collectionId,
+      const reload = await recordPeerReload(adapter, () =>
+        coordinator.emit(
+          {
+            type: `tx:committed`,
+            term: 1,
+            seq: 1,
+            txId: `constrained-peer-delete`,
+            latestRowVersion: 1,
+            requiresFullReload: true,
+          },
+          undefined,
+          collectionId,
+        ),
       )
-      await vi.waitFor(() => {
-        expect(adapter.loadResumeSnapshotCalls).toHaveLength(
-          validationReads + 1,
-        )
-        expect(collection.has(`stored`)).toBe(false)
-      })
-      expect(adapter.loadCollectionMetadataCalls).toHaveLength(metadataReads)
+      expect(reload.subsets).toHaveLength(0)
+      expect(
+        reload.snapshots.filter((read) => read.includeRows !== false),
+      ).toHaveLength(1)
+      const validationReads = adapter.loadResumeSnapshotCalls.length
       expect(adapter.loadSubsetCalls).toHaveLength(1)
       expect(collection.has(`stored`)).toBe(false)
       expect(collection.get(`retained`)?.title).toBe(`New durable value`)
@@ -1235,14 +1176,14 @@ describe(`persistedCollectionOptions`, () => {
       expect(collection.has(`unrequested`)).toBe(false)
       await collection._sync.loadSubset(demand)
       expect(adapter.loadSubsetCalls).toHaveLength(2)
-      expect(adapter.loadResumeSnapshotCalls).toHaveLength(validationReads + 1)
+      expect(adapter.loadResumeSnapshotCalls).toHaveLength(validationReads)
       expect(collection.has(`stored`)).toBe(false)
       expect(collection.get(`retained`)?.title).toBe(`New durable value`)
       expect(collection.has(`unrequested`)).toBe(false)
       collection._sync.unloadSubset(demand)
 
       await collection._sync.loadSubset(demand)
-      expect(adapter.loadResumeSnapshotCalls).toHaveLength(validationReads + 1)
+      expect(adapter.loadResumeSnapshotCalls).toHaveLength(validationReads)
       collection._sync.unloadSubset(demand)
     } catch (error) {
       hasPrimaryFailure = true
@@ -3012,23 +2953,46 @@ describe(`persistedCollectionOptions`, () => {
   it(`does not let stale reload metadata start row loading after restart`, async () => {
     const adapter = createRecordingAdapter([{ id: `1`, title: `Initial` }])
     const coordinator = createCoordinatorHarness()
-    const originalLoadCollectionMetadata =
-      adapter.loadCollectionMetadata!.bind(adapter)
+    const originalLoadSnapshot = adapter.loadResumeSnapshot.bind(adapter)
     const originalLoadSubset = adapter.loadSubset.bind(adapter)
-    let metadataCalls = 0
-    let subsetCalls = 0
-    let releaseStaleMetadata!: () => void
-    const staleMetadataGate = new Promise<void>((resolve) => {
-      releaseStaleMetadata = resolve
-    })
-    adapter.loadCollectionMetadata = async (...args) => {
-      metadataCalls++
-      if (metadataCalls === 1) await staleMetadataGate
-      return originalLoadCollectionMetadata(...args)
-    }
-    adapter.loadSubset = async (...args) => {
-      subsetCalls++
-      return originalLoadSubset(...args)
+    const metadataHeld = createEventGate()
+    const releaseMetadata = createEventGate()
+    const oldReloadSettled = createEventGate()
+    const oldRunReads: Array<string> = []
+    let armed = false
+    let retired = false
+    let nextScope = 0
+    let heldScope: number | undefined
+    // A legacy reload now gets metadata from a position-only certificate.
+    // Capture its completed result, then retire that exact scope. A new sync
+    // run may read; the retired scope may neither read nor publish afterward.
+    adapter.runInHydrationScope = async (task) => {
+      const scope = ++nextScope
+      const recordRead = (method: string) => {
+        if (retired && scope === heldScope) oldRunReads.push(method)
+      }
+      try {
+        return await task({
+          ...adapter,
+          loadResumeSnapshot: async (...args) => {
+            recordRead(`loadResumeSnapshot`)
+            const snapshot = await originalLoadSnapshot(...args)
+            if (armed && args[1]?.includeRows === false) {
+              armed = false
+              heldScope = scope
+              metadataHeld.resolve()
+              await releaseMetadata.promise
+            }
+            return snapshot
+          },
+          loadSubset: (...args) => {
+            recordRead(`loadSubset`)
+            return originalLoadSubset(...args)
+          },
+        })
+      } finally {
+        if (scope === heldScope) oldReloadSettled.resolve()
+      }
     }
 
     const collection = createCollection(
@@ -3044,44 +3008,51 @@ describe(`persistedCollectionOptions`, () => {
       }),
     )
 
-    await collection.preload()
-    await flushAsyncWork()
-    expect(metadataCalls).toBe(0)
-    expect(subsetCalls).toBe(0)
+    let hasPrimaryFailure = false
+    try {
+      await collection.preload()
+      armed = true
+      coordinator.emit({
+        type: `tx:committed`,
+        term: 1,
+        seq: 1,
+        txId: `tx-stale-metadata`,
+        latestRowVersion: 1,
+        requiresFullReload: true,
+      })
+      await atPersistedOracleCheckpoint(
+        metadataHeld.promise,
+        `reload certificate held`,
+      )
+      expect(adapter.loadSubsetCalls).toHaveLength(0)
 
-    coordinator.emit({
-      type: `tx:committed`,
-      term: 1,
-      seq: 1,
-      txId: `tx-stale-metadata`,
-      latestRowVersion: 1,
-      requiresFullReload: true,
-    })
-    for (let attempt = 0; attempt < 20 && metadataCalls < 1; attempt++) {
-      await flushAsyncWork()
+      const cleanup = collection.cleanup()
+      retired = true
+      await cleanup
+      adapter.rows.set(`1`, { id: `1`, title: `Restarted` })
+      collection.startSyncImmediate()
+      releaseMetadata.resolve()
+      await atPersistedOracleCheckpoint(
+        oldReloadSettled.promise,
+        `retired reload settled`,
+      )
+      await collection.stateWhenReady()
+      expect(oldRunReads).toEqual([])
+      expect(adapter.loadSubsetCalls).toHaveLength(0)
+      expect(stripVirtualProps(collection.get(`1`))).toEqual({
+        id: `1`,
+        title: `Restarted`,
+      })
+    } catch (error) {
+      hasPrimaryFailure = true
+      throw error
+    } finally {
+      releaseMetadata.resolve()
+      await cleanupPersistedOracle(
+        [() => collection.cleanup()],
+        hasPrimaryFailure,
+      )
     }
-    expect(metadataCalls).toBe(1)
-    expect(subsetCalls).toBe(0)
-
-    await collection.cleanup()
-    adapter.rows.set(`1`, { id: `1`, title: `Restarted` })
-    collection.startSyncImmediate()
-    releaseStaleMetadata()
-    for (
-      let attempt = 0;
-      attempt < 20 && collection.get(`1`)?.title !== `Restarted`;
-      attempt++
-    ) {
-      await flushAsyncWork()
-    }
-
-    expect(metadataCalls).toBe(1)
-    expect(subsetCalls).toBe(0)
-    expect(stripVirtualProps(collection.get(`1`))).toEqual({
-      id: `1`,
-      title: `Restarted`,
-    })
-    await collection.cleanup()
   })
 
   it.each(

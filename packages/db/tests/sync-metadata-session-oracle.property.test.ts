@@ -11,6 +11,7 @@ import {
 } from './oracle-assertion-adapter.js'
 import {
   absentMarker,
+  constructRegime,
   describeMismatch,
   flatGrammar,
   historyRegimes,
@@ -29,6 +30,7 @@ import {
 import { witnesses } from './sync-metadata-session-witness-grammar-oracle.js'
 import type { Verdict } from './oracle-property.js'
 import type {
+  ConstructedRegime,
   ReceiptState,
   SessionAction,
   SessionDriver,
@@ -336,6 +338,8 @@ const declaredReach: Record<string, Array<[string, number]>> = {
     [`open transaction over a held transaction`, common],
     [`truncate during a hold`, common],
     [`duplicate source insert`, rare],
+    // Decision 23: the sync API rejects row metadata for a missing row.
+    [`row metadata for a missing row`, common],
   ],
   nested: [
     [`nested commit`, common],
@@ -370,7 +374,31 @@ const declaredReach: Record<string, Array<[string, number]>> = {
     [`transaction invalidated`, common],
     [`commit of an invalid transaction`, common],
     [`write to an invalid transaction`, rare],
+    // Decision 23: an inner delete that commits first puts the enclosing
+    // transaction's legal metadata write on the missing row.
+    [`metadata write lands on a missing row`, rare],
+    // A dropped write stays dropped when the row is recreated.
+    [`recreation after a dropped metadata write`, rare],
   ],
+}
+
+/**
+ * States a grammar's campaign enters by construction rather than by its
+ * measured minimum. In the nested grammar, decision 23 drops a metadata write
+ * that applies after its row's delete, and the row's recreation must not
+ * revive it, whether the write shared the recreating transaction or
+ * committed beneath it. An accepted inner set can also apply before the
+ * enclosing transaction creates its row. Random histories rarely reach
+ * these shapes.
+ */
+const constructedReach: Partial<Record<string, Array<ConstructedRegime>>> = {
+  nested: [
+    `recreation after a dropped metadata write`,
+    `recreation after a dropped committed metadata write`,
+    `an accepted set lands before its row`,
+  ],
+  'nested-conflicts': [`an accepted set lands before its row`],
+  'nested-seeds': [`an accepted set lands before its row`],
 }
 
 describe(`sync metadata session oracle`, () => {
@@ -510,16 +538,28 @@ describe(`sync metadata session campaigns`, () => {
       const states = declaredReach[grammar.name]!
       let counts = new Map<string, number>()
       let fixedCampaign = false
+      const constructedStates = constructedReach[grammar.name] ?? []
       const histories = {
         arbitrary: sessionHistoryArbitrary(grammar),
         runs: 100,
         fixedSeeds: [seed],
         measured: states.map(([state]) => state),
+        states: constructedStates,
+        constructed: constructedStates.map((state) => ({
+          name: state,
+          enters: [state],
+          build: (generated: Array<SessionAction>) =>
+            constructRegime(grammar, state, generated),
+        })),
       }
       // Native registration reads the budget when the campaign executes. Keep
       // the original fixed150/450 exceptions and the random100 budget.
       beforeEach(({ task }) => {
-        fixedCampaign = task.name.startsWith(`fixed seed `)
+        // Measured minimums judge the generated fixed campaign; a construction
+        // reaches its own state by construction.
+        fixedCampaign =
+          task.name.startsWith(`fixed seed `) &&
+          task.name.endsWith(`: generated`)
         histories.runs = fixedCampaign && `runs` in entry ? entry.runs : 100
         counts = new Map(states.map(([state]) => [state, 0]))
       })
@@ -553,9 +593,15 @@ describe(`sync metadata session campaigns`, () => {
                 observe(`reach`, state)
                 if (fixedCampaign) counts.set(state, counts.get(state)! + 1)
               }
+            for (const state of constructedStates)
+              if (regimes.has(state)) observe(`reach`, state)
             await assertSessionHistory(grammar, history)
           }),
         check: forwardAssertionJudgment,
+        reached: (_plan, trace) =>
+          trace.flatMap(({ checkpoint, value }) =>
+            checkpoint === `reach` ? [value as string] : [],
+          ),
         timeout: 120_000,
       })
     })

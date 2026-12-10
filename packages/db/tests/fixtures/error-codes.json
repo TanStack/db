@@ -18,6 +18,7 @@
   "InvalidKeyError": 15,
   "DuplicateKeyError": 16,
   "DuplicateKeySyncError": 17,
+  "MissingSyncRowError": 266,
   "MissingUpdateArgumentError": 18,
   "NoKeysPassedToUpdateError": 19,
   "UpdateKeyNotFoundError": 20,

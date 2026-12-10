@@ -1,6 +1,7 @@
 import {
   InvalidPersistedCollectionConfigError,
   SingleProcessCoordinator,
+  persistedRowShape,
   resolvePersistedStorageTarget,
 } from '@tanstack/db-sqlite-persistence-core'
 import { ElectronCollectionCoordinator } from './electron-coordinator'
@@ -264,6 +265,8 @@ function createResolvedRendererAdapter(
   resolution?: ElectronPersistenceResolution,
 ): ElectronRendererResolvedAdapter {
   const adapter: ElectronRendererResolvedAdapter = {
+    // Main applies storage's codec, and IPC preserves its result.
+    durableRowShape: persistedRowShape,
     loadSubset: async (
       target: PersistedStorageTarget,
       subsetOptions: LoadSubsetOptions,

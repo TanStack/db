@@ -4,6 +4,7 @@
 import type { ConvertedOwnerGroup } from './index.js'
 
 export const properties: ReadonlyArray<string> = [
+  `subscription-lifecycle.raw-replay-publication`,
   // section: publication
   `subscription-lifecycle.publication-selection`,
   `subscription-lifecycle.publication-deferral-cleanup`,
@@ -98,6 +99,11 @@ export const properties: ReadonlyArray<string> = [
 ]
 
 export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
+  [
+    `db/tests/collection-raw-replay-publication-oracle.test.ts`,
+    `subscription-lifecycle`,
+    `raw-replay-publication`,
+  ],
   // section: publication
   [
     `db/tests/collection-subscription-lifecycle-publication-oracle.property.test.ts`,

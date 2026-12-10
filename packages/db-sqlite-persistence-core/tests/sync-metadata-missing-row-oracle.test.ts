@@ -20,12 +20,13 @@ import {
 import type { OwedSessionRun } from './sync-metadata-session-runs'
 
 /**
- * Both receivers use the session oracle's D16/D9/D18 model and comparison.
- * A nested delete leaves source metadata for a missing durable row. The outer
- * update recreates only its row unless it explicitly writes metadata. Reads
- * and durable metadata are compared at each completed commit, then after a
- * named peer notice. Core holds vary application without delaying durability.
- * This is one sync run; restart and intermediate SQL statements are outside it.
+ * Both receivers use the session oracle's model and comparison for row
+ * metadata that exists only with its row (decision 23, with D9/D18). An
+ * enclosing write that lands, in commit order, after an inner delete writes no
+ * metadata, and a recreation without metadata revives none. Reads and durable
+ * metadata are compared at each completed commit, then after a named peer
+ * notice. Core holds vary application without delaying durability. This is
+ * one sync run; restart and intermediate SQL statements are outside it.
  *
  * History: the number of times the missing row's metadata is written. Its
  * plan is the constructive batch of `missingRowMetadataCases`, which holds
@@ -87,8 +88,8 @@ const runMissingRowBatch = async (
 oracleProperty<number, Array<OwedSessionRun>, Batch>({
   id: `sync-metadata-session.persisted-missing-row-metadata`,
   law: {
-    statement: `Metadata written while a row is missing in this run stays local unless explicitly written: an enclosing update that recreates the row after an inner delete commits first keeps it without storing it, named metadata-free peer updates keep it, named metadata writes replace it, unknown writes follow D15, and source deletes and truncates clear it. Source reads and durable metadata agree with the session model at every checkpoint (persisted receiver).`,
-    authority: `Sync metadata session oracle decisions D5, D9, D11, D15, D16 and D18 (packages/db/tests/sync-metadata-session-oracle.ts).`,
+    statement: `Row metadata exists only with its row: a metadata write that lands where its row is missing writes nothing, a recreation without metadata revives none, named metadata-free peer updates keep it, named metadata writes replace it, unknown writes follow D15, and source deletes and truncates clear it. Source reads and durable metadata agree with the session model at every checkpoint (persisted receiver).`,
+    authority: `Sync metadata session oracle decisions D5, D9, D11, D15, D18 and 23 (packages/db/tests/sync-metadata-session-oracle.ts).`,
     limits: `One sync run per history over the three peer production paths; restart and intermediate SQL statements are outside it.`,
   },
   owns: [`src/persisted.ts`],
@@ -118,8 +119,8 @@ oracleProperty<number, Array<OwedSessionRun>, Batch>({
 oracleProperty<number, Array<OwedSessionRun>, Batch>({
   id: `sync-metadata-session.sqlite-missing-row-metadata`,
   law: {
-    statement: `Metadata written while a row is missing in this run stays local unless explicitly written: an enclosing update that recreates the row after an inner delete commits first keeps it without storing it, named metadata-free peer updates keep it, named metadata writes replace it, unknown writes follow D15, and source deletes and truncates clear it. Source reads and durable metadata agree with the session model at every checkpoint (sqlite receiver).`,
-    authority: `Sync metadata session oracle decisions D5, D9, D11, D15, D16 and D18 (packages/db/tests/sync-metadata-session-oracle.ts).`,
+    statement: `Row metadata exists only with its row: a metadata write that lands where its row is missing writes nothing, a recreation without metadata revives none, named metadata-free peer updates keep it, named metadata writes replace it, unknown writes follow D15, and source deletes and truncates clear it. Source reads and durable metadata agree with the session model at every checkpoint (sqlite receiver).`,
+    authority: `Sync metadata session oracle decisions D5, D9, D11, D15, D18 and 23 (packages/db/tests/sync-metadata-session-oracle.ts).`,
     limits: `One sync run per history over the three peer production paths; restart and intermediate SQL statements are outside it.`,
   },
   owns: [`src/persisted.ts`, `src/sqlite-core-adapter.ts`],

@@ -77,7 +77,7 @@ function createPublicationProductCase(
   const history: Array<PublicationCommand> = []
   const push = (command: PublicationCommand): number =>
     history.push(command) - 1
-  const hasPeer = phase === `private-settling` || phase === `private-failed`
+  const hasPeer = phase === `replay-settling` || phase === `replay-failed`
 
   if (priorIndependentRow === `present`) {
     push({ type: `source`, key: `d`, action: `upsert`, value: 30 })
@@ -88,9 +88,9 @@ function createPublicationProductCase(
     push(settleCurrent(`a`, `resolve`))
     if (hasPeer) push(settleCurrent(`b`, `resolve`))
     push({ type: `truncate` })
-    if (phase === `private-settling`) {
+    if (phase === `replay-settling`) {
       push(settleCurrent(`b`, `resolve`))
-    } else if (phase === `private-failed`) {
+    } else if (phase === `replay-failed`) {
       push(settleCurrent(`b`, `reject`))
     }
   }
@@ -149,9 +149,9 @@ function createPublicationProductCase(
 
 const publicationPhases = [
   `public`,
-  `private-pending`,
-  `private-settling`,
-  `private-failed`,
+  `replay-pending`,
+  `replay-settling`,
+  `replay-failed`,
 ] as const
 
 const sourceEffects = [`insert`, `update`, `delete`] as const
@@ -187,14 +187,14 @@ export const publicationProductCases = publicationPhases.flatMap((phase) =>
 
 export const successfulReplacementCases = publicationProductCases.filter(
   ({ phase, sourceEffect, settlement }) =>
-    (phase === `private-pending` || phase === `private-settling`) &&
+    (phase === `replay-pending` || phase === `replay-settling`) &&
     sourceEffect !== `delete` &&
     settlement === `resolve`,
 )
 
 export const replacementOrderingCases = publicationProductCases.filter(
   ({ phase, sourceEffect, settlement, suffix, priorIndependentRow }) =>
-    (phase === `private-pending` || phase === `private-settling`) &&
+    (phase === `replay-pending` || phase === `replay-settling`) &&
     sourceEffect === `delete` &&
     settlement === `resolve` &&
     suffix !== `release` &&

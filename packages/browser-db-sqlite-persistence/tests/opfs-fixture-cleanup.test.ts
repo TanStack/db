@@ -2,9 +2,15 @@
 /** Cleanup calibration only. Product results retain their shared oracle checks. */
 import { expect, it } from 'vitest'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
+import {
+  checkElectricGuardedAdmission,
+  checkElectricGuardedAdmissionRecording,
+  electricAdmissionPlan,
+} from '../../electric-db-collection/tests/electric-guarded-admission-oracle'
 import { directOwnershipHistories } from '../../query-db-collection/tests/persisted-direct-ownership-oracle'
 import { baselineLifecycleHistories } from '../../db-adapter-conformance/tests/persisted-baseline-lifecycle-oracle'
 import { startAdapterChromium } from './adapter-chromium-host'
+import { receiveElectricGuardedAdmissionOPFS } from './electric-guarded-admission-receiving'
 
 const receivers = [
   {
@@ -60,6 +66,21 @@ const receivers = [
       `cleanup-calibration`,
     ],
   },
+  {
+    name: `Convex accepted predecessor`,
+    entry: `adapter-persisted-demand-acceptance.opfs.html`,
+    ready: `runAdapterPersistedAcceptance`,
+    databaseName: `adapter-demand-acceptance-0.sqlite`,
+    args: [
+      {
+        size: 6,
+        text: `@l{!!$`,
+        descending: false,
+        acceptance: `before-next-callback`,
+      },
+      `cleanup-calibration`,
+    ],
+  },
   ...([`rxdb`, `powersync`] as const).map((adapter) => ({
     name: `${adapter} baseline lifecycle`,
     entry: `persisted-baseline-lifecycle.html`,
@@ -85,14 +106,22 @@ it.each(receivers)(
       const result = await host.page.evaluate(
         async ({ ready: method, databaseName: file, args: input }) => {
           const removeEntry = FileSystemDirectoryHandle.prototype.removeEntry
+          const terminate = Worker.prototype.terminate
           let removals = 0
           let injected = 0
+          let terminations = 0
+          let terminationsAtInjection = 0
+          Worker.prototype.terminate = function () {
+            terminations++
+            return terminate.call(this)
+          }
           FileSystemDirectoryHandle.prototype.removeEntry = function (
             name,
             options,
           ) {
             if (name === file && ++removals === 2) {
               injected++
+              terminationsAtInjection = terminations
               return Promise.reject(
                 new DOMException(
                   `fixture handle release pending`,
@@ -111,14 +140,19 @@ it.each(receivers)(
             )[method]!
             const first = await receive(...input)
             const second = await receive(...input)
-            return { injected, first, second }
+            return { injected, first, second, terminationsAtInjection }
           } finally {
             FileSystemDirectoryHandle.prototype.removeEntry = removeEntry
+            Worker.prototype.terminate = terminate
           }
         },
         { ready, databaseName, args },
       )
       expect(result.injected).toBe(1)
+      // close() received the worker's close reply and requested termination
+      // before this post-close native removal can encounter a busy handle.
+      // Native handle release itself can finish in a later browser task.
+      expect(result.terminationsAtInjection).toBeGreaterThan(0)
       expect(result.first).not.toHaveProperty(`failure`)
       expect(result.second).not.toHaveProperty(`failure`)
       expect(result.first).not.toHaveProperty(`cleanupErrors.0`)
@@ -129,6 +163,151 @@ it.each(receivers)(
         expect(result.first).toEqual(result.second)
       expect(host.errors).toEqual([])
     }, [() => host.close()])
+  },
+  120_000,
+)
+
+// The exact guarded receiving callback must preserve what the lower host kept.
+// Close the real context before injecting its failure; no database result is
+// supplied by this fault. The shared product checker still judges the trace.
+it.each([
+  [`clean`, `page`],
+  [`clean`, `context`],
+  [`clean`, `combined`],
+  [`mismatch`, `page`],
+  [`mismatch`, `context`],
+  [`mismatch`, `combined`],
+] as const)(
+  `preserves guarded %s judgment with %s receiving diagnostics`,
+  async (outcome, fault) => {
+    const host = await startAdapterChromium({
+      entry: `/packages/browser-db-sqlite-persistence/e2e/electric-source-delivery-sdk.opfs.html`,
+      ready: `runElectricDelivery`,
+    })
+    const browser = host.page.context().browser()!
+    const newContext = browser.newContext.bind(browser)
+    let closed = 0
+    browser.newContext = async (options) => {
+      const context = await newContext(options)
+      const close = context.close.bind(context)
+      context.close = async () => {
+        if (fault !== `context`) {
+          const page = context.pages()[0]!
+          const delivered = page.waitForEvent(`pageerror`)
+          await page.evaluate(() => {
+            setTimeout(() => {
+              throw new Error(`injected guarded page error`)
+            }, 0)
+          })
+          await delivered
+        }
+        await close()
+        closed++
+        if (fault !== `page`) throw new Error(`injected guarded context close`)
+      }
+      return context
+    }
+    await withOracleCleanup(async () => {
+      const plan = electricAdmissionPlan({
+        scenario:
+          outcome === `clean`
+            ? `partial unseen update after ready`
+            : `complete unseen update after ready`,
+        key: 9,
+        label: `context-fidelity`,
+        paged: true,
+      })
+      const recording = await receiveElectricGuardedAdmissionOPFS(host, plan)
+      expect(recording.trace.at(-1)?.checkpoint).toBe(`settled`)
+      expect(closed).toBe(1)
+      if (fault !== `context`)
+        expect(recording.cleanupErrors.join(`\n`)).toContain(
+          `injected guarded page error`,
+        )
+      if (fault !== `page`)
+        expect(recording.cleanupErrors.join(`\n`)).toContain(
+          `injected guarded context close`,
+        )
+      const verdict = checkElectricGuardedAdmission(plan, recording.trace)
+      if (outcome === `clean`) {
+        expect(verdict.kind).toBe(`pass`)
+        expect(() =>
+          checkElectricGuardedAdmissionRecording(plan, recording),
+        ).toThrow(AggregateError)
+      } else {
+        expect(verdict).toMatchObject({
+          kind: `violation`,
+          checkpoint: `settled`,
+          law: `complete versus partial rows`,
+        })
+        const mixed = checkElectricGuardedAdmissionRecording(plan, recording)
+        expect(mixed).toMatchObject(verdict)
+        if (mixed.kind !== `violation`)
+          throw new Error(`Expected the original semantic judgment`)
+        expect(mixed.cause).toBeInstanceOf(AggregateError)
+      }
+    }, [
+      () => {
+        browser.newContext = newContext
+      },
+      () => host.close(),
+    ])
+  },
+  120_000,
+)
+
+it.each([`record`, `startup`] as const)(
+  `preserves guarded %s primary before context cleanup fails`,
+  async (phase) => {
+    const host = await startAdapterChromium({
+      entry: `/packages/browser-db-sqlite-persistence/e2e/electric-source-delivery-sdk.opfs.html`,
+      ready: `runElectricDelivery`,
+    })
+    const browser = host.page.context().browser()!
+    const newContext = browser.newContext.bind(browser)
+    const primary = new Error(`injected guarded ${phase} failure`)
+    const secondary = new Error(`injected guarded context release`)
+    let closed = 0
+    browser.newContext = async (options) => {
+      const context = await newContext(options)
+      const newPage = context.newPage.bind(context)
+      context.newPage = async () => {
+        const page = await newPage()
+        if (phase === `startup`) page.goto = () => Promise.reject(primary)
+        else page.evaluate = () => Promise.reject(primary)
+        return page
+      }
+      const close = context.close.bind(context)
+      context.close = async () => {
+        await close()
+        closed++
+        throw secondary
+      }
+      return context
+    }
+    await withOracleCleanup(async () => {
+      const plan = electricAdmissionPlan({
+        scenario: `partial unseen update after ready`,
+        key: 10,
+        label: `primary`,
+        paged: false,
+      })
+      let failure: unknown
+      try {
+        await receiveElectricGuardedAdmissionOPFS(host, plan)
+      } catch (error) {
+        failure = error
+      }
+      expect(failure).toBeInstanceOf(AggregateError)
+      expect((failure as AggregateError).cause).toBe(primary)
+      expect((failure as AggregateError).errors).toEqual([primary, secondary])
+      expect(closed).toBe(1)
+    }, [
+      () => {
+        browser.newContext = newContext
+      },
+      () => host.close(),
+    ])
   },
   120_000,
 )

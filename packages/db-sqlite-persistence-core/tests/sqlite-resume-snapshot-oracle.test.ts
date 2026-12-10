@@ -1,7 +1,12 @@
 import fc from 'fast-check'
 import { describe, expect } from 'vitest'
-import { createCollection } from '@tanstack/db'
-import { oracleProperty, violation } from '../../db/tests/oracle-config'
+import { IR, createCollection } from '@tanstack/db'
+import { withReceivingDiagnostics } from '../../db/tests/receiving-diagnostics'
+import { oracleProperty, pass, violation } from '../../db/tests/oracle-config'
+import {
+  retainOracleCleanupObservation,
+  withOracleCleanup,
+} from '../../db/tests/oracle-cleanup'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -14,6 +19,20 @@ import {
   encodePersistedStorageKey,
   persistedCollectionOptions,
 } from '../src'
+import { runSeedContinuation } from './source-progress-seed-continuation-driver'
+import { registerSeedContinuationProperty } from './source-progress-seed-continuation-oracle'
+import {
+  checkPrefixAuthority,
+  prefixAdditionalKey,
+  prefixAuthorityModel,
+  prefixAuthorityReached,
+  prefixDeepConstructions,
+  prefixLosses,
+  prefixRequestedKeys,
+} from './source-prefix-authority-oracle'
+import { recordGuardedSourceSlot } from './guarded-source-slot-driver'
+import { registerGuardedSourceSlot } from './guarded-source-slot-campaign-oracle'
+import { createSourcePrefixReadRecorder } from './source-prefix-read-recorder'
 import { runOrdinaryTransactionWorkOracle } from './ordinary-transaction-work-oracle'
 import { checkResumeRowProjection } from './resume-row-projection-oracle'
 import {
@@ -23,9 +42,14 @@ import {
   expectStartupRows,
   reachCheckpoint,
 } from './sqlite-resume-snapshot-support'
+import type {
+  PrefixAuthorityHistory,
+  PrefixAuthorityResult,
+} from './source-prefix-authority-oracle'
 import type { SQLiteDriver } from '../src'
-import type { Collection } from '@tanstack/db'
+import type { Collection, LoadSubsetOptions } from '@tanstack/db'
 import type { Observation } from '../../db/tests/oracle-config'
+import type { GuardCollisionResult } from './guarded-source-slot-oracle'
 
 // Node 22 omits node:sqlite from builtinModules, which Vitest uses to
 // externalize imports in jsdom. Load the real built-in directly.
@@ -1511,9 +1535,525 @@ describe(`SQLite resume snapshots`, () => {
 // The ordinary committed-transaction work law extends this SQLite owner.
 runOrdinaryTransactionWorkOracle()
 
+/**
+ * A native atomic subset read serves the same requested selection as the
+ * ordinary native read. The optional atomic capability changes the read cut,
+ * not the demand. Authority: HydrationPersistenceAdapter.loadSubsetsSnapshot
+ * and LoadSubsetOptions' immutable request and cursor contracts.
+ *
+ * The independent selection uses numeric ranks and array sets. Cursor demand
+ * keeps the complete boundary tie and limits only the following rows. Offset
+ * demand keeps its ordinary slice. This scoped adapter law does not prescribe
+ * which strategy an unrelated provider chooses for cursor/offset requests.
+ */
+type SelectionHistory = {
+  route: `ordinary` | `atomic`
+  demand: `cursor` | `offset`
+  boundary: number
+  descending: boolean
+  limit: number
+  offset: number
+  tail: Array<number>
+}
+const selectionHistory = fc.record<SelectionHistory>({
+  route: fc.constantFrom(`ordinary`, `atomic`),
+  demand: fc.constantFrom(`cursor`, `offset`),
+  boundary: fc.integer({ min: -5, max: 5 }),
+  descending: fc.boolean(),
+  limit: fc.integer({ min: 0, max: 2 }),
+  offset: fc.integer({ min: 0, max: 2 }),
+  tail: fc.array(fc.integer({ min: -6, max: 6 }), { maxLength: 5 }),
+})
+const selectionState = (history: SelectionHistory) =>
+  `${history.route} ${history.demand} selection`
+const selectionConstructions = ([`ordinary`, `atomic`] as const).flatMap(
+  (route) =>
+    ([`cursor`, `offset`] as const).map((demand) => ({
+      name: `${route} ${demand} selection`,
+      enters: [`${route} ${demand} selection`],
+      build: (history: SelectionHistory): SelectionHistory => ({
+        ...history,
+        route,
+        demand,
+        limit: 1,
+      }),
+    })),
+)
+const selectionRows = (history: SelectionHistory) =>
+  [
+    history.boundary - 1,
+    history.boundary,
+    history.boundary,
+    history.boundary + 1,
+    ...history.tail,
+  ].map((rank, index) => ({ id: `row-${index}`, group: `wanted`, rank }))
+const selectionModel = (history: SelectionHistory) => {
+  const rows = selectionRows(history).sort(
+    (left, right) =>
+      (history.descending ? right.rank - left.rank : left.rank - right.rank) ||
+      left.id.localeCompare(right.id),
+  )
+  return history.demand === `offset`
+    ? rows.slice(history.offset, history.offset + history.limit)
+    : rows
+        .filter((row) => row.rank === history.boundary)
+        .concat(
+          rows
+            .filter((row) =>
+              history.descending
+                ? row.rank < history.boundary
+                : row.rank > history.boundary,
+            )
+            .slice(0, history.limit),
+        )
+}
+oracleProperty({
+  id: `sqlite-resume.subset-selection`,
+  law: {
+    statement: `Ordinary and atomic native reads serve the authored cursor or offset demand at their return cut.`,
+    authority: `HydrationPersistenceAdapter.loadSubsetsSnapshot and LoadSubsetOptions cursor/immutable-request contracts.`,
+    limits: `One native in-memory SQLite Collection, scalar numeric ranks, a boundary tie, up to five generated extra rows, one predicate and order term. The separate atomic reload owner supplies multi-demand, peer interleaving and real host receiving cuts.`,
+  },
+  owns: [
+    `src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubsetUnscheduled`,
+    `src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadResumeSnapshotUnscheduled`,
+  ],
+  histories: {
+    arbitrary: selectionHistory,
+    runs: 16,
+    fixedSeeds: [50075],
+    states: selectionConstructions.flatMap(({ enters }) => enters),
+    constructed: selectionConstructions,
+  },
+  model: selectionModel,
+  driver: async (history, observe) => {
+    const database = new DatabaseSync(`:memory:`)
+    await withOracleCleanup(async () => {
+      const adapter = new SQLiteCorePersistenceAdapter({
+        driver: createDriver(database),
+      })
+      const target = { kind: `eager` as const, collectionId: `selection` }
+      await adapter.applyCommittedTx(target, {
+        txId: `selection-seed`,
+        term: 1,
+        seq: 1,
+        rowVersion: 1,
+        truncate: true,
+        mutations: [
+          ...selectionRows(history),
+          { id: `excluded`, group: `other`, rank: history.boundary },
+        ].map((value) => ({ type: `insert` as const, key: value.id, value })),
+      })
+      const options: LoadSubsetOptions = {
+        where: new IR.Func(`eq`, [
+          new IR.PropRef([`group`]),
+          new IR.Value(`wanted`),
+        ]),
+        orderBy: [
+          {
+            expression: new IR.PropRef([`rank`]),
+            compareOptions: {
+              direction: history.descending ? `desc` : `asc`,
+              nulls: `last`,
+            },
+          },
+        ],
+        limit: history.limit,
+        ...(history.demand === `offset`
+          ? { offset: history.offset }
+          : {
+              cursor: {
+                whereCurrent: new IR.Func(`eq`, [
+                  new IR.PropRef([`rank`]),
+                  new IR.Value(history.boundary),
+                ]),
+                whereFrom: new IR.Func(history.descending ? `lt` : `gt`, [
+                  new IR.PropRef([`rank`]),
+                  new IR.Value(history.boundary),
+                ]),
+              },
+            }),
+      }
+      const selected =
+        history.route === `ordinary`
+          ? await adapter.loadSubset(target, options)
+          : await adapter.runInHydrationScope(async (scoped) => {
+              if (!scoped.loadSubsetsSnapshot)
+                throw new Error(`The native atomic subset receiver is absent`)
+              return (
+                await scoped.loadSubsetsSnapshot(target, {
+                  subsets: [options],
+                  rowKeys: [],
+                })
+              ).rows
+            })
+      observe(
+        `selected rows at native return`,
+        selected.map(({ value }) => value),
+      )
+      observe(`entered`, selectionState(history))
+    }, [() => database.close()])
+  },
+  check: (history, trace, expected) => {
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `selected rows at native return`,
+    )?.value
+    // Public selection is a set; the Collection reload owner observes its
+    // subscriber fold separately. Sorting both by ID preserves wrong members.
+    const byId = (rows: typeof expected) =>
+      [...rows].sort((left, right) => left.id.localeCompare(right.id))
+    if (
+      !Array.isArray(actual) ||
+      JSON.stringify(byId(actual)) !== JSON.stringify(byId(expected))
+    )
+      return violation(
+        `native selection return`,
+        `The returned rows do not serve ${selectionState(history)}`,
+        `native subset selection`,
+      )
+    if (
+      !trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `entered` && value === selectionState(history),
+      )
+    )
+      return violation(
+        `native selection reach`,
+        `The selected native entry did not return`,
+        `native selection reach`,
+      )
+    return pass
+  },
+  reached: (_history, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `entered` ? [String(value)] : [],
+    ),
+  calibrations: [
+    ...selectionConstructions.map((construction) => ({
+      name: `selection cannot omit ${construction.name}`,
+      history: { constructed: construction.name },
+      law: `native selection reach`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `entered`),
+    })),
+    {
+      name: `a cursor continuation cannot omit its boundary and next rows`,
+      history: { constructed: `ordinary cursor selection` },
+      law: `native subset selection`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((point) =>
+          point.checkpoint === `selected rows at native return`
+            ? { ...point, value: [] }
+            : point,
+        ),
+    },
+  ],
+})
+
+/**
+ * A source deletion proves omission only while the physical key set remains
+ * trustworthy. The authored source log is independent of physical storage.
+ * A raw DELETE below is an invariant witness at the SQLite boundary: the real
+ * trigger supplies incompatible key evidence. No fake contradictory evidence
+ * response or invented provider policy supplies that premise.
+ */
+const prefixAuthorityHistory: fc.Arbitrary<PrefixAuthorityHistory> = fc.record(
+  {
+    loss: fc.constantFrom(...prefixLosses),
+    key: fc.string({ minLength: 1, maxLength: 8 }),
+    value: fc.integer(),
+    olderEdges: fc.integer({ min: 0, max: 12 }),
+    proofGap: fc.option(fc.integer({ min: 0, max: 130 }), { nil: undefined }),
+    additionalMissing: fc.option(
+      fc.constantFrom(`tracked` as const, `unproven` as const),
+      { nil: undefined },
+    ),
+  },
+  { requiredKeys: [`loss`, `key`, `value`, `olderEdges`] },
+)
+oracleProperty({
+  id: `sqlite-resume.source-prefix-authority`,
+  law: {
+    statement: `A durable source-prefix omission proof cannot credit an earlier deletion after reinsertion and untracked physical loss; a tracked later deletion remains valid evidence.`,
+    authority: `SyncPersistenceCapabilityV1.resumeSnapshot.hasAppliedSourcePrefix, source progress token in the glossary, and the November 25 source-publication decision in issue-2209-investigation.md.`,
+    limits: `Native SQLite, one repeated string key plus an optional tracked or unproven missing key, up to twelve irrelevant older entries and 130 empty advances inside the required prefix. Exact-token identity without missing keys is separate. Rows, UTF-8 bytes and query batches are measurements with no numeric work law. Browser/SDK callback recovery remains a separate receiving obligation.`,
+  },
+  owns: [
+    `src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.hasAppliedSourcePrefix`,
+  ],
+  histories: {
+    arbitrary: prefixAuthorityHistory,
+    fixedSeeds: [50076],
+    runs: 16,
+    states: [
+      ...prefixLosses,
+      ...prefixDeepConstructions.map(({ name }) => name),
+    ],
+    constructed: [
+      ...prefixLosses.map((loss) => ({
+        name: loss,
+        enters: [loss],
+        build: (history: PrefixAuthorityHistory): PrefixAuthorityHistory => ({
+          ...history,
+          loss,
+          proofGap: undefined,
+          additionalMissing: undefined,
+        }),
+      })),
+      ...prefixDeepConstructions.map((profile) => ({
+        name: profile.name,
+        enters: [profile.name],
+        build: (history: PrefixAuthorityHistory): PrefixAuthorityHistory => ({
+          ...history,
+          loss: profile.loss,
+          proofGap:
+            profile.center -
+            (profile.additionalMissing === `tracked` ? 4 : 3) +
+            ((history.proofGap ?? history.olderEdges) % 5) -
+            2,
+          additionalMissing: profile.additionalMissing,
+        }),
+      })),
+    ],
+  },
+  model: prefixAuthorityModel,
+  driver: async (history, observe) => {
+    const database = new DatabaseSync(`:memory:`)
+    const result =
+      await retainOracleCleanupObservation<PrefixAuthorityResult>(async () => {
+        const reads = createSourcePrefixReadRecorder(createDriver(database))
+        const adapter = new SQLiteCorePersistenceAdapter({
+          driver: reads.driver,
+        })
+        const target = {
+          kind: `eager` as const,
+          collectionId: `prefix-authority`,
+        }
+        const progressKey = `oracle:source-prefix`
+        let seq = 0
+        let token: string | undefined
+        const commit = async (
+          next: string,
+          kind: `insert` | `delete` | `empty`,
+          truncate = false,
+          keys: ReadonlyArray<string> = [history.key],
+        ) => {
+          const previous = token
+          seq++
+          await adapter.applyCommittedTx(target, {
+            txId: `prefix-${seq}`,
+            term: 1,
+            seq,
+            rowVersion: seq,
+            truncate,
+            sourceProgress: { key: progressKey, previous },
+            collectionMetadataMutations: [
+              { type: `set`, key: progressKey, value: next },
+            ],
+            mutations:
+              kind === `empty`
+                ? []
+                : keys.map((key) => ({
+                    type: kind,
+                    key,
+                    value: { id: key, value: history.value },
+                  })),
+          })
+          token = next
+        }
+        await commit(`old-0`, `insert`, true, [
+          history.key,
+          ...(history.additionalMissing === `tracked`
+            ? [prefixAdditionalKey(history)]
+            : []),
+        ])
+        for (let index = 0; index < history.olderEdges; index++)
+          await commit(`old-${index + 1}`, `empty`)
+        const from = token!
+        const fromSeq = seq
+        await commit(`deleted`, `delete`)
+        await commit(`reinserted`, `insert`)
+        if (history.loss === `tracked-delete`)
+          await commit(`deleted-again`, `delete`)
+        // Empty advances sit inside the required prefix. Separate requested
+        // deletion witnesses span this distance without changing their law.
+        const gapStart = seq
+        for (let index = 0; index < (history.proofGap ?? 0); index++)
+          await commit(`gap-${index}`, `empty`)
+        const gapEnd = seq
+        let extraDeletionSeq = -1
+        if (history.additionalMissing === `tracked`) {
+          await commit(`extra-deleted`, `delete`, false, [
+            prefixAdditionalKey(history),
+          ])
+          extraDeletionSeq = seq
+        }
+        if (history.loss === `raw-after-reinsert`)
+          database
+            .prepare(
+              `DELETE FROM "${createPersistedTableName(target.collectionId, `c`)}" WHERE key = ?`,
+            )
+            .run(encodePersistedStorageKey(history.key))
+        const snapshot = await adapter.loadResumeSnapshot(target)
+        reads.start()
+        const missingKeys = prefixRequestedKeys(history)
+        const proof = await adapter.hasAppliedSourcePrefix(target, {
+          metadataKey: progressKey,
+          from,
+          through: `deleted`,
+          missingKeys,
+        })
+        const readWork = reads.stop()
+        const exactIdentity = await adapter.hasAppliedSourcePrefix(target, {
+          metadataKey: progressKey,
+          from: token!,
+          through: token!,
+          missingKeys: [],
+        })
+        return {
+          proof,
+          exactIdentity,
+          keyEvidence: snapshot.keySet.status,
+          sourceCompatible: snapshot.sourceProgressCompatible,
+          present: snapshot.rows.some(({ key }) => key === history.key),
+          ...readWork,
+          chain: {
+            relevantRows: Number(
+              (
+                await reads.driver.query<{ count: number }>(
+                  `SELECT COUNT(*) AS count FROM applied_tx WHERE collection_id = ? AND term = 1 AND seq > ?`,
+                  [target.collectionId, fromSeq],
+                )
+              )[0]!.count,
+            ),
+            committedGapRows: Number(
+              (
+                await reads.driver.query<{ count: number }>(
+                  `SELECT COUNT(*) AS count FROM applied_tx WHERE collection_id = ? AND term = 1 AND seq > ? AND seq <= ?`,
+                  [target.collectionId, gapStart, gapEnd],
+                )
+              )[0]!.count,
+            ),
+            missingKeys,
+            extraDeletionRows: Number(
+              (
+                await reads.driver.query<{ count: number }>(
+                  `SELECT COUNT(*) AS count FROM applied_tx WHERE collection_id = ? AND term = 1 AND seq = ?`,
+                  [target.collectionId, extraDeletionSeq],
+                )
+              )[0]!.count,
+            ),
+          },
+          reached: history.loss,
+        } satisfies PrefixAuthorityResult
+      }, [() => database.close()])
+    observe(`source-prefix proof return`, result)
+  },
+  check: (history, trace, expected) => {
+    const difference = checkPrefixAuthority(
+      history,
+      trace[0]?.value as PrefixAuthorityResult | undefined,
+      expected,
+    )
+    return withReceivingDiagnostics(
+      difference
+        ? violation(
+            difference.checkpoint,
+            difference.difference,
+            difference.law,
+          )
+        : pass,
+      (trace[0]?.value as PrefixAuthorityResult | undefined)?.cleanupErrors ??
+        [],
+    )
+  },
+  reached: (history, trace) =>
+    prefixAuthorityReached(
+      history,
+      trace[0]?.value as PrefixAuthorityResult | undefined,
+    ),
+  calibrations: [
+    ...[
+      ...prefixLosses,
+      ...prefixDeepConstructions.map(({ name }) => name),
+    ].map((state) => ({
+      name: `source-prefix cannot omit ${state}`,
+      history: { constructed: state },
+      law: `source-prefix reach`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((point) => ({
+          ...point,
+          value: {
+            ...(point.value as PrefixAuthorityResult),
+            reached: undefined,
+          },
+        })),
+    })),
+    {
+      name: `physical loss cannot acquire tracked-deletion authority`,
+      history: { constructed: `tracked-delete` },
+      law: `source-prefix omission authority`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((point) => ({
+          ...point,
+          value: { ...(point.value as PrefixAuthorityResult), proof: false },
+        })),
+    },
+    {
+      name: `a deep valid prefix cannot be refused at a retrieval boundary`,
+      history: { constructed: `deep valid proof near 64` },
+      law: `source-prefix omission authority`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((point) => ({
+          ...point,
+          value: { ...(point.value as PrefixAuthorityResult), proof: false },
+        })),
+    },
+    {
+      name: `a deep proof cannot omit an unproven missing key`,
+      history: { constructed: `deep missing-key refusal near 128` },
+      law: `source-prefix omission authority`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((point) => ({
+          ...point,
+          value: { ...(point.value as PrefixAuthorityResult), proof: true },
+        })),
+    },
+  ],
+})
+
+// Shared guarded-slot law and its native SQLite receiving driver.
+registerGuardedSourceSlot(
+  async (history) => {
+    const database = new DatabaseSync(`:memory:`)
+    return retainOracleCleanupObservation<GuardCollisionResult>(
+      () => recordGuardedSourceSlot(history, createDriver(database)),
+      [() => database.close()],
+    )
+  },
+  {
+    id: `sqlite-resume.guarded-source-slot`,
+    owns: [
+      `src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.applyCommittedTxInternal`,
+      `src/persisted.ts#SingleProcessCoordinator.requestApplyCommittedTx`,
+    ],
+  },
+)
+
 // The selected upgrade policy is an explicit schema reset. Frozen old bytes
 // include an ordinary record that the new decoder would reinterpret as a tag.
 // At the first new-schema read, this collection must be empty and all its old
 // registry/physical indexes gone. Another collection must survive. Re-seeding
 // then preserves the marker record, and a same-schema reopen must retain it.
 // This reset/re-seed history does not claim lossless old-byte migration.
+
+// Cross-boundary source certification reuses its explicit provider-fold model;
+// it does not change the adapter continuity model above.
+registerSeedContinuationProperty({
+  id: `sqlite-resume.seed-continuation`,
+  owns: [
+    `src/persisted.ts#PersistedCollectionRuntime.readSourceProgress`,
+    `src/persisted.ts#PersistedCollectionRuntime.applyBufferedSyncTransactionUnsafe`,
+  ],
+  driver: runSeedContinuation,
+})

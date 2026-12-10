@@ -19,7 +19,7 @@ import {
   createSessionModel,
   persistedReadUnhydratedGrammar,
 } from '../../db/tests/sync-metadata-session-oracle'
-import { createSQLiteDriver } from './sync-metadata-session-sqlite-driver'
+import { createSQLiteRecoveryDriver } from './sync-metadata-session-sqlite-recovery-driver'
 import type { Observation } from '../../db/tests/oracle-property'
 import type { SessionObservation } from '../../db/tests/sync-metadata-session-oracle'
 import type { PersistedTx } from '../src'
@@ -170,26 +170,29 @@ oracleProperty<History, Expected>({
       observe(`receiver at receipt settlement`, publishedRow(driver.observe()))
       observe(`receipt rejection`, error instanceof Error ? error.name : error)
     }
-    const driver = await createSQLiteDriver(persistedReadUnhydratedGrammar, {
-      preloadDemand: false,
-      recordRecoveryInputs: false,
-      sourceCommitController: () => controller,
-      beforeRowKeyLookup: (row) => {
-        if (
-          abortOnApplication &&
-          isDeepStrictEqual(row.v, { source: sourceValue })
-        ) {
-          abortOnApplication = false
-          abortedDuringApplication = true
-          controller.abort()
-        }
+    const driver = await createSQLiteRecoveryDriver(
+      persistedReadUnhydratedGrammar,
+      {
+        preloadDemand: false,
+        recordRecoveryInputs: false,
+        sourceCommitController: () => controller,
+        beforeRowKeyLookup: (row) => {
+          if (
+            abortOnApplication &&
+            isDeepStrictEqual(row.v, { source: sourceValue })
+          ) {
+            abortOnApplication = false
+            abortedDuringApplication = true
+            controller.abort()
+          }
+        },
+        onHeldSubsetReadFailure: () => {
+          failedReads++
+        },
+        onReceiptApplied: () => receiptSettled(),
+        onReceiptRejection: receiptSettled,
       },
-      onHeldSubsetReadFailure: () => {
-        failedReads++
-      },
-      onReceiptApplied: () => receiptSettled(),
-      onReceiptRejection: receiptSettled,
-    })
+    )
     const publications: Array<PublishedRow> = []
     const unsubscribe = driver.subscribeRows(() => {
       publications.push(publishedRow(driver.observe()))

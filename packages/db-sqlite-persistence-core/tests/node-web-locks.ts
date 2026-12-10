@@ -3,12 +3,17 @@
  * requests, optionally with AbortSignal. Grants run in a task, requests for one
  * name are FIFO, and the callback's settlement releases the lock. Aborting a
  * queued request removes it; aborting a granted request does not release it.
+ * `query` snapshots those actual held and pending requests, so a receiving
+ * checkpoint can establish that a writer is queued before delivering a peer.
  *
  * This supplies only that host premise, independently of coordinator state.
  * It does not model cross-process locks. Native Chromium/OPFS and Electron
  * receiving witnesses remain responsible for their real host boundaries.
  */
-export function createInProcessWebLocks(): Pick<LockManager, `request`> {
+export function createInProcessWebLocks(): Pick<
+  LockManager,
+  `request` | `query`
+> {
   type Request = { start: () => void }
   type Resource = { held: boolean; scheduled: boolean; pending: Array<Request> }
   const resources = new Map<string, Resource>()
@@ -99,5 +104,16 @@ export function createInProcessWebLocks(): Pick<LockManager, `request`> {
     })
   }
 
-  return { request }
+  function query(): Promise<LockManagerSnapshot> {
+    const held: Array<LockInfo> = []
+    const pending: Array<LockInfo> = []
+    for (const [name, resource] of resources) {
+      if (resource.held) held.push({ name, mode: `exclusive` })
+      for (let index = 0; index < resource.pending.length; index++)
+        pending.push({ name, mode: `exclusive` })
+    }
+    return Promise.resolve({ held, pending })
+  }
+
+  return { request, query }
 }

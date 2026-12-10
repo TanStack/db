@@ -729,14 +729,7 @@ describe(`Collection truncate operations`, () => {
     expect(collection.state.has(2)).toBe(false)
   })
 
-  it(`should buffer subscription changes during truncate until loadSubset refetch completes`, async () => {
-    // This test verifies that when a truncate occurs:
-    // 1. The subscription buffers delete events from the truncate
-    // 2. The subscription re-requests its previously loaded subsets
-    // 3. Insert events from the refetch are also buffered
-    // 4. All buffered events are emitted together when loadSubset completes
-    // This prevents a flash of missing content during must-refetch scenarios
-
+  it(`publishes a raw truncate before its asynchronous refetch completes`, async () => {
     const changeEvents: Array<any> = []
     let syncOps:
       | Parameters<SyncConfig<{ id: number; value: string }, number>[`sync`]>[0]
@@ -825,28 +818,21 @@ describe(`Collection truncate operations`, () => {
     syncOps!.truncate()
     syncOps!.commit()
 
-    // The truncate event should trigger the subscription to buffer and re-request
-    // loadSubset should be called again
     await vi.waitFor(() => expect(loadSubsetCallCount).toBe(1))
 
-    // Changes should be buffered - subscriber should NOT see deletes yet
-    // (The subscription is buffering until loadSubset completes)
-    expect(changeEvents.length).toBe(0)
+    expect(stripChanges(changeEvents)).toEqual([
+      { type: `delete`, key: 1, value: { id: 1, value: `initial-1` } },
+      { type: `delete`, key: 2, value: { id: 2, value: `initial-2` } },
+    ])
+    expect(collection.state.size).toBe(0)
+    changeEvents.length = 0
 
-    // Now resolve the loadSubset - this should flush the buffer
     loadSubsetResolver!()
-
-    // Wait for buffered events to be flushed
-    await vi.waitFor(() => expect(changeEvents.length).toBeGreaterThan(0))
-
-    // The raw truncate/refetch stream is reduced to one semantic replacement.
-    const deletes = changeEvents.filter((e) => e.type === `delete`)
-    const inserts = changeEvents.filter((e) => e.type === `insert`)
-    const updates = changeEvents.filter((e) => e.type === `update`)
-
-    expect(deletes).toHaveLength(0)
-    expect(inserts).toHaveLength(0)
-    expect(updates).toHaveLength(2)
+    await vi.waitFor(() => expect(changeEvents.length).toBe(2))
+    expect(stripChanges(changeEvents)).toEqual([
+      { type: `insert`, key: 1, value: { id: 1, value: `refetched-1` } },
+      { type: `insert`, key: 2, value: { id: 2, value: `refetched-2` } },
+    ])
 
     // Verify final state is correct
     expect(collection.state.size).toBe(2)
@@ -910,9 +896,7 @@ describe(`Collection truncate operations`, () => {
     expect(changeEvents.length).toBeGreaterThan(0)
   })
 
-  it(`should handle unsubscribe during truncate buffering`, async () => {
-    // Verifies that unsubscribing while buffering cleans up properly
-
+  it(`stops raw notifications when unsubscribing during a truncate refetch`, async () => {
     let syncOps:
       | Parameters<SyncConfig<{ id: number; value: string }, number>[`sync`]>[0]
       | undefined
@@ -966,6 +950,10 @@ describe(`Collection truncate operations`, () => {
     syncOps!.begin()
     syncOps!.truncate()
     syncOps!.commit()
+
+    expect(changeEvents).toHaveLength(1)
+    expect(changeEvents[0]).toMatchObject({ type: `delete`, key: 1 })
+    changeEvents.length = 0
 
     // Unsubscribe before loadSubset completes
     subscription.unsubscribe()
@@ -1075,22 +1063,21 @@ describe(`Collection truncate operations`, () => {
       expect(loadSubsetCallCount).toBeGreaterThan(previousLoadSubsetCount),
     )
 
-    // Resolve the new loadSubset promise
+    expect(changeEvents.map(({ type, key }) => [type, key])).toEqual([
+      [`delete`, 1],
+      [`delete`, 2],
+    ])
     loadSubsetResolver!()
-
-    // Wait for events to be emitted
-    await vi.waitFor(() => expect(changeEvents.length).toBeGreaterThan(0))
-
-    // Even with loadedInitialState, the replacement must publish the exact
-    // semantic changes rather than filtering the truncate stream away.
-    expect(
-      changeEvents.filter((event) => event.type === `update`),
-    ).toHaveLength(2)
+    await vi.waitFor(() => expect(changeEvents).toHaveLength(4))
+    expect(changeEvents.slice(2).map(({ type, key }) => [type, key])).toEqual([
+      [`insert`, 1],
+      [`insert`, 2],
+    ])
 
     subscription.unsubscribe()
   })
 
-  it(`should buffer truncate deletes even when loadSubset is synchronous`, async () => {
+  it(`publishes truncate deletes before synchronous refetch inserts`, async () => {
     // This test verifies that even when loadSubset returns synchronously (true),
     // we still capture the truncate delete events in the buffer.
     // The truncate event is emitted BEFORE delete events are sent, so if we
@@ -1159,14 +1146,12 @@ describe(`Collection truncate operations`, () => {
     // Wait for events to settle
     await vi.advanceTimersByTimeAsync(10)
 
-    // The synchronous replay publishes one semantic replacement.
-    const deletes = changeEvents.filter((e) => e.type === `delete`)
-    const inserts = changeEvents.filter((e) => e.type === `insert`)
-    const updates = changeEvents.filter((e) => e.type === `update`)
-
-    expect(deletes).toHaveLength(0)
-    expect(inserts).toHaveLength(0)
-    expect(updates).toHaveLength(2)
+    expect(changeEvents.map(({ type, key }) => [type, key])).toEqual([
+      [`delete`, 1],
+      [`delete`, 2],
+      [`insert`, 1],
+      [`insert`, 2],
+    ])
 
     // Verify collection state is correct
     expect(collection.state.size).toBe(2)

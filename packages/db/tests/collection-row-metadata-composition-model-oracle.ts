@@ -31,20 +31,32 @@ export const writeMetadata = (step: number) => ({ m: `w${step}` })
 /**
  * The model folds the writes in order over the starting value. It keeps no
  * staging state: each write replaces, keeps, or clears the one current value,
- * as the contract above states.
+ * as the contract above states. It tracks only whether the row exists where
+ * the writes apply: a `set` that applies to a missing row is dropped, because
+ * metadata exists only with its row (decision 23).
  */
 export function expectedMetadata(start: Start, sequence: ReadonlyArray<Write>) {
   return foldMetadata(
     start === `present-with-metadata` ? startMetadata : undefined,
     sequence,
+    start !== `absent`,
   )
 }
 
-export function foldMetadata(initial: unknown, sequence: ReadonlyArray<Write>) {
+export function foldMetadata(
+  initial: unknown,
+  sequence: ReadonlyArray<Write>,
+  present: boolean,
+) {
   let current = initial
   sequence.forEach((write, step) => {
-    if (write.kind === `set`) current = writeMetadata(step)
-    else if (
+    if (write.kind === `set`) {
+      if (present) current = writeMetadata(step)
+      return
+    }
+    if (write.kind === `truncate` || write.kind === `delete`) present = false
+    else if (write.kind !== `unset`) present = true
+    if (
       write.kind === `unset` ||
       write.kind === `truncate` ||
       write.kind === `delete`
@@ -60,12 +72,14 @@ export function foldMetadata(initial: unknown, sequence: ReadonlyArray<Write>) {
 /**
  * Legal histories follow the change-message protocol for the row: an insert
  * names an absent key, and an update or delete names a present one. A
- * truncate leaves the row absent. Metadata API calls are legal in any row
- * state.
+ * truncate leaves the row absent. `metadata.row.set` needs the row in the
+ * transaction's own view, because the sync API refuses it for a missing row
+ * (decision 23); `metadata.row.delete` is legal in any row state.
  */
 export function isLegal(start: Start, sequence: ReadonlyArray<Write>): boolean {
   let present = start !== `absent`
   for (const write of sequence) {
+    if (write.kind === `set` && !present) return false
     if (write.kind === `truncate`) present = false
     else if (write.kind === `insert`) {
       if (present) return false
@@ -147,7 +161,11 @@ export const rebuiltHistories = starts.flatMap((start) => {
  * - `seed`: a hydration seed inserts the absent row with its own metadata.
  *   The Collection places a seed ahead of the first open transaction.
  *
- * A nested transaction can also call `metadata.row.set` after its row write.
+ * A nested insert can also call `metadata.row.set` after its row write. A
+ * nested delete cannot: the sync API refuses a set for a row the transaction
+ * itself deleted (decision 23). A `set` that T1 calls while the row exists
+ * can apply after the nested delete, where it lands on a missing row and is
+ * dropped.
  *
  * A transaction begun inside T1 is independent and commits first, so it
  * applies first: sync transactions apply in commit order (maintainer
@@ -189,6 +207,7 @@ export function isNestedLegal(
   sequence: ReadonlyArray<Write>,
 ): boolean {
   for (const write of sequence) {
+    if (write.kind === `set` && !writePresent) return false
     if (write.kind === `truncate`) writePresent = applyPresent = false
     else if (write.kind === `insert`) writePresent = applyPresent = true
     else if (write.kind === `update` || write.kind === `delete`) {
@@ -201,11 +220,7 @@ export function isNestedLegal(
 export const nestedVariants: ReadonlyArray<Omit<NestedHistory, `sequence`>> = [
   ...([`present-with-metadata`, `present-without-metadata`] as const).flatMap(
     (start) =>
-      [false, true].map((nestedSet) => ({
-        start,
-        nested: `delete` as const,
-        nestedSet,
-      })),
+      ({ start, nested: `delete` as const, nestedSet: false }) as const,
   ),
   { start: `absent`, nested: `insert`, nestedSet: false },
   { start: `absent`, nested: `insert`, nestedSet: true },
@@ -258,6 +273,7 @@ export function expectedNestedMetadata(history: NestedHistory): unknown {
   return foldMetadata(
     metadata,
     reclassify(history.nested === `insert`, history.sequence),
+    history.nested !== `delete`,
   )
 }
 export const describeNested = ({
@@ -295,7 +311,11 @@ export function expectedProductionPathMetadata(
   earlier: EarlierWrite | undefined,
 ): unknown {
   return earlier?.key === 1
-    ? foldMetadata(expectedMetadata(start, [asWrite(earlier)]), sequence)
+    ? foldMetadata(
+        expectedMetadata(start, [asWrite(earlier)]),
+        sequence,
+        earlier.kind !== `delete`,
+      )
     : expectedMetadata(start, sequence)
 }
 

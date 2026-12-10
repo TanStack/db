@@ -66,6 +66,8 @@ it(`retains missing-row metadata boundaries in every generated batch`, () => {
     `immediate: explicit`,
     `core held: kept`,
     `core held: explicit`,
+    `committed sets dropped before recreation: immediate`,
+    `committed sets dropped before recreation: core held`,
     `after source truncate: immediate`,
     `after source truncate: core held`,
     `peer row replaces metadata`,
@@ -325,7 +327,11 @@ it.each(recoveryPhases)(
       runRecoverySchedule(
         { phase, interruption: `seed`, bare: false, value: 7 },
         async () => {
-          const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar)
+          const driver = await createSQLiteDriver(
+            persistedPeerOnDemandGrammar,
+            undefined,
+            0,
+          )
           const hold = driver.holdRecovery
           let holding = false
           driver.holdRecovery = (selected) => {
@@ -369,7 +375,11 @@ it.each(recoveryPhases)(
       runRecoverySchedule(
         { phase, interruption: `cleanup`, bare: true, value: 7 },
         async () => {
-          const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar)
+          const driver = await createSQLiteDriver(
+            persistedPeerOnDemandGrammar,
+            undefined,
+            0,
+          )
           const stop = driver.stopSource
           const observe = driver.observe
           let ended = false

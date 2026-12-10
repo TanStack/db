@@ -35,7 +35,6 @@ import type {
   PersistedMutationEnvelope,
   PersistedStorageTarget,
   PersistedTx,
-  PersistenceAdapter,
   ProtocolEnvelope,
   PullSinceResponse,
   ReconcileCommittedTxResponse,
@@ -78,6 +77,7 @@ type RPCRequest =
       envelopeId: string
       mutations: Array<PersistedMutationEnvelope>
       cacheGenerationClaimId?: string
+      schemaVersion?: number
     }
   | {
       type: `rpc:applyCommittedTx:req`
@@ -137,29 +137,14 @@ type CollectionState = {
 // Adapter capabilities used by coordinator-side operations. Resume snapshots
 // belong to the persisted sync wrapper, not the elected writer transport.
 type CoordinatorAdapter = Pick<
-  PersistenceAdapter,
+  HydrationPersistenceAdapter,
   | `loadSubset`
   | `applyCommittedTx`
   | `reconcileCommittedTx`
   | `ensureIndex`
   | `runInRegularScope`
+  | `pullSince`
 > & {
-  pullSince?: (
-    target: PersistedStorageTarget,
-    fromRowVersion: number,
-    ctx?: { cacheGenerationClaimId?: string },
-  ) => Promise<
-    | {
-        latestRowVersion: number
-        requiresFullReload: true
-      }
-    | {
-        latestRowVersion: number
-        requiresFullReload: false
-        changedKeys: Array<string | number>
-        deletedKeys: Array<string | number>
-      }
-  >
   getStreamPosition?: (
     target: PersistedStorageTarget,
     ctx?: { cacheGenerationClaimId?: string },
@@ -756,26 +741,21 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
     collectionId: string,
     mutations: Array<PersistedMutationEnvelope>,
     cacheGenerationClaimId?: string,
+    schemaVersion?: number,
   ): Promise<ApplyLocalMutationsResponse> {
     const initialRoute = this.waitForInitialRoute(collectionId)
     if (initialRoute) await initialRoute
-    if (this.isLeader(collectionId)) {
-      return this.handleApplyLocalMutations(collectionId, {
-        type: `rpc:applyLocalMutations:req`,
-        rpcId: safeRandomUUID(),
-        envelopeId: safeRandomUUID(),
-        mutations,
-        cacheGenerationClaimId,
-      })
-    }
-
-    return this.sendRPC<ApplyLocalMutationsResponse>(collectionId, {
-      type: `rpc:applyLocalMutations:req`,
+    const request = {
+      type: `rpc:applyLocalMutations:req` as const,
       rpcId: safeRandomUUID(),
       envelopeId: safeRandomUUID(),
       mutations,
       cacheGenerationClaimId,
-    })
+      schemaVersion,
+    }
+    if (this.isLeader(collectionId))
+      return this.handleApplyLocalMutations(collectionId, request)
+    return this.sendRPC<ApplyLocalMutationsResponse>(collectionId, request)
   }
 
   async requestApplyCommittedTx(
@@ -954,20 +934,20 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
     const abortController = new AbortController()
     state.lockAbortController?.abort()
     state.lockAbortController = abortController
+    // Every abort also replaces or clears the controller, so this attempt is
+    // current only while it still owns it.
+    const electionCurrent = () =>
+      !this.isDisposed() &&
+      this.participatesInLeadership(state) &&
+      this.collections.get(collectionId) === state &&
+      state.lockAbortController === abortController
 
     try {
       await navigator.locks.request(
         lockName,
         { signal: abortController.signal },
         async () => {
-          if (
-            this.isDisposed() ||
-            !this.participatesInLeadership(state) ||
-            this.collections.get(collectionId) !== state ||
-            state.lockAbortController !== abortController
-          ) {
-            return
-          }
+          if (!electionCurrent()) return
 
           // The lock is exclusive, so a route that another node advertised
           // is gone. A need belongs to this election: one that still waits
@@ -998,16 +978,11 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
                 })
               }),
             ])
-            // Every abort also replaces or clears the controller.
-            if (
-              this.isDisposed() ||
-              !this.participatesInLeadership(state) ||
-              this.collections.get(collectionId) !== state ||
-              state.lockAbortController !== abortController
-            ) {
-              return
-            }
-            const pos = await this.withWriterLock(() => {
+            if (!electionCurrent()) return
+            // The writer lock can be granted after disposal. A disposed
+            // election reserves no durable term.
+            const pos = await this.withWriterLock(async () => {
+              if (!electionCurrent()) return undefined
               const claimId = this.collectionClaimIds.get(collectionId)
               return reserveTerm.call(
                 adapter,
@@ -1018,19 +993,12 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
                 { cacheGenerationClaimId: claimId },
               )
             })
+            if (!pos) return
             state.latestTerm = pos.latestTerm
             state.latestSeq = pos.latestSeq
             state.latestRowVersion = pos.latestRowVersion
 
-            if (
-              this.isDisposed() ||
-              !this.participatesInLeadership(state) ||
-              this.collections.get(collectionId) !== state ||
-              abortController.signal.aborted ||
-              state.lockAbortController !== abortController
-            ) {
-              return
-            }
+            if (!electionCurrent()) return
 
             state.isLeader = true
             state.leaderId = this.nodeId
@@ -2036,6 +2004,7 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
       envelopeId: string
       mutations: Array<PersistedMutationEnvelope>
       cacheGenerationClaimId?: string
+      schemaVersion?: number
     },
   ): Promise<ApplyLocalMutationsResponse> {
     const envelopeKey = appliedEnvelopeKey(collectionId, request.envelopeId)
@@ -2093,6 +2062,8 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
     const pendingTx = {
       txId: safeRandomUUID(),
       cacheGenerationClaimId: request.cacheGenerationClaimId,
+      // The originating Collection's schema, judged by the writing adapter.
+      schemaVersion: request.schemaVersion,
       mutations: request.mutations.map((m) => ({
         type: m.type,
         key: m.key,
@@ -2542,6 +2513,7 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
       requiresFullReload: false,
       changedKeys: result.changedKeys,
       deletedKeys: result.deletedKeys,
+      ...(result.deltas === undefined ? {} : { deltas: result.deltas }),
     }
   }
 

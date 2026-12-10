@@ -57,6 +57,9 @@
     "Cannot insert document with key \"key-1\" from sync because it already exists in the collection \"collection-1\". This collection uses a custom getKey with .distinct(). The .distinct() operator deduplicates by the ENTIRE selected object (standard SQL behavior), but your custom getKey extracts only a subset of fields. This causes multiple distinct rows (with different values in non-key fields) to receive the same key. To fix this, either: (1) ensure your SELECT only includes fields that uniquely identify each row, (2) use .groupBy() with min()/max() aggregates to select one value per group, or (3) remove the custom getKey to use the default key behavior.",
     "Cannot insert document with key \"key-1\" from sync because it already exists in the collection \"collection-1\". This collection uses a custom getKey with joined queries. Joined queries can produce multiple rows with the same key when relationships are not 1:1. Consider: (1) using a composite key in your getKey function (e.g., `${item.key1}-${item.key2}`), (2) ensuring your join produces unique rows per key, or (3) removing the custom getKey to use the default composite key behavior."
   ],
+  "MissingSyncRowError": [
+    "Cannot set row metadata for key \"123\" from sync because the row does not exist in the collection \"collection-1\". Write the row first."
+  ],
   "MissingUpdateArgumentError": ["The first argument to update is missing"],
   "NoKeysPassedToUpdateError": ["No keys were passed to update"],
   "UpdateKeyNotFoundError": [

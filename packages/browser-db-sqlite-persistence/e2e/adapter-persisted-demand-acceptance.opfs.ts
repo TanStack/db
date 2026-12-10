@@ -6,6 +6,7 @@ import {
   openBrowserWASQLiteOPFSDatabase,
 } from '../src'
 import { removeStartupOPFSArtifacts } from './persisted-startup-opfs-cleanup'
+import { removeClosedArtifacts } from './query-rejected-write-cutoff-cleanup'
 import type { DeferredBaselineHistory } from '../../convex-db-collection/tests/lazy-deferred-baseline-oracle'
 
 let sequence = 0
@@ -24,7 +25,13 @@ async function runAdapterPersistedAcceptance(
           close: () => database.close?.(),
         }
       }),
-    [() => removeStartupOPFSArtifacts(databaseName)],
+    [
+      () =>
+        removeClosedArtifacts(
+          () => removeStartupOPFSArtifacts(databaseName),
+          (cut, value) => console.info(`convex-acceptance.opfs ${cut}`, value),
+        ),
+    ],
   )
 }
 declare global {

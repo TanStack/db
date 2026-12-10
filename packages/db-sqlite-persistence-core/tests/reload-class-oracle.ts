@@ -76,7 +76,8 @@
  * commit to the leader, which receives it and closes without an answer; a
  * managed source starts a scoped recovery that rotates its cache
  * generation; the first Collection restarts; or the tab closes while its
- * terms still wait. A managed schema change resets its generation in place;
+ * terms still wait. The writer-wait companion completes eager startup, then
+ * closes the tab while its actual writer requests wait. A managed schema change resets its generation in place;
  * it does not rotate it.
  * A second tab opens after the first is ready, so the first tab's reload is
  * observed alone. Excluded: dropped row tables.
@@ -104,12 +105,18 @@
  */
 import fc from 'fast-check'
 import { createCollection, createLiveQueryCollection } from '@tanstack/db'
+import { captureMetadataDiagnosticError } from '../../db/tests/sync-metadata-diagnostics'
+import {
+  retainOracleCleanupObservation,
+  withOracleCleanup,
+} from '../../db/tests/oracle-cleanup'
 import {
   SQLiteCorePersistenceAdapter,
   createPersistedTableName,
   persistedCollectionOptions,
   resolvePersistedStorageTarget,
 } from '../src'
+import type { MetadataDiagnosticError } from '../../db/tests/sync-metadata-diagnostics'
 import type { Collection, SyncConfig } from '@tanstack/db'
 import type { PersistedCollectionPersistence } from '../src'
 
@@ -162,6 +169,22 @@ export type ReloadHistory = {
     | `rotate`
     | `restart`
     | `dispose-while-waiting`
+  /** Finish startup, then dispose (or keep live) while the real writer lock waits. */
+  writerWait?: true
+  /** Recorder calibration: corrupt the captured term, then fail its later diagnostic. */
+  writerWaitDiagnosticFault?:
+    | `term`
+    | `contents`
+    | `partial-term`
+    | `partial-contents`
+    | `diagnostic`
+    | `fill`
+  /** A peer's named notice is withheld until the reconciliation cut is read. */
+  reconciliation?: {
+    /** The earlier case writes a different key before the own source commit. */
+    peer: `none` | `same-key` | `different-key` | `earlier-different-key`
+    value: number
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -176,6 +199,8 @@ export type ReloadHistory = {
 export type ReloadTab = {
   persistence: PersistedCollectionPersistence
   isLeader: (storageId: string) => boolean
+  /** End election participation without closing its database or IPC handler. */
+  disposeCoordinator: () => void
   close: () => Promise<void>
 }
 
@@ -202,6 +227,8 @@ export type ReloadHost = {
   seams: ReloadSeams
   /** Whether `statementLatency` reaches the database. */
   controlsLatency: boolean
+  /** Recorder-control observation, after a filler Collection is acquired. */
+  onFillerCollection?: (collection: Collection<Row, string>) => void
   /**
    * Whether each tab has its own adapter. Electron renderers share their
    * main process's adapter, so a second renderer reuses its setup reads.
@@ -220,6 +247,8 @@ export type ReloadHost = {
     params?: ReadonlyArray<unknown>,
   ) => Promise<Array<Record<string, unknown>>>
   rawExec: (sql: string) => Promise<void>
+  /** Hosts that retain their raw reader close it here; others open one per query. */
+  reopenReadConnection?: () => Promise<void>
 }
 
 export type Logged = { sql: string; params: ReadonlyArray<unknown> }
@@ -232,6 +261,15 @@ export type ReloadObservation = {
   reloadLog: ReadonlyArray<Logged>
   /** Every statement after the fill. */
   log: ReadonlyArray<Logged>
+  /** Half-open SQL cuts closed by each actual preload, before later actions. */
+  startupCuts: ReadonlyArray<{ name: string; start: number; end: number }>
+  reconciliation?: ReloadReconciliationObservation
+  writerWait?: ReloadWriterWaitObservation
+  writerWaitDiagnostics?: ReadonlyArray<{
+    checkpoint: string
+    error: MetadataDiagnosticError
+  }>
+  cleanupErrors?: ReadonlyArray<string>
   preloadsCalledAtEveryGrant: boolean
   termDuringHold: boolean | undefined
   needSettled: boolean | undefined
@@ -256,9 +294,78 @@ export type ReloadObservation = {
   factsPresent: Record<string, boolean>
   storedRow: Record<string, boolean>
   databaseFactsPresent: boolean
+  inspectionComplete?: boolean
 }
 
+/** A lower-boundary observation; it maps no private coordinator state. */
+export type ReloadWriterWaitObservation = {
+  startupComplete: boolean
+  seededEvidence: boolean
+  pendingWriters: number
+  reservationsBeforeRelease: number
+  disposedBeforeRelease: boolean
+  drained: boolean
+  baselineTerms: ReadonlyArray<number>
+  finalTerms: ReadonlyArray<number>
+  reopenedTerms: ReadonlyArray<number>
+  contents: {
+    before: ReadonlyArray<ReloadWriterContents>
+    after?: ReadonlyArray<ReloadWriterContents>
+    reopened?: ReadonlyArray<ReloadWriterContents>
+  }
+}
+
+export type ReloadWriterContents = Partial<
+  Record<
+    `rows` | `metadata` | `version` | `expectedKeys` | `epoch`,
+    ReadonlyArray<Record<string, unknown>>
+  >
+>
+export const reloadWriterContentFields = [
+  `rows`,
+  `metadata`,
+  `version`,
+  `expectedKeys`,
+  `epoch`,
+] as const
+
 type Row = { id: string; title: string }
+
+export type ReloadReconciliationObservation = {
+  entered: boolean
+  alreadyApplied: boolean
+  /** Whether the public source row has storage's plain shape at its cut. */
+  sourceRowPlain: boolean
+  sourceDurableAtClose: boolean
+  peerCommitted: boolean
+  peerNoticeHeld: boolean
+  peerCommittedBeforeSource: boolean
+  sourceNoticeHeld: boolean
+  beforeSourceRows: ReadonlyArray<Row>
+  knownRows: ReadonlyArray<Row>
+  rows: ReadonlyArray<Row>
+  /** Raw public query rows, including enumerable virtual fields, for diagnosis. */
+  queryRows: ReadonlyArray<Row>
+  queryIsLoadingSubset: boolean
+  queryReplaysSettled: boolean
+  queryReplaysFulfilled: boolean
+  /** Scheduling diagnostics before the query's existing replay completes. */
+  queryAtSourceCut?: {
+    rows: ReadonlyArray<Row>
+    isLoadingSubset: boolean
+    sourceStatuses: ReadonlyArray<string>
+  }
+  durableRows: ReadonlyArray<Row>
+  receipt: `pending` | `fulfilled` | `rejected`
+  receiptError?: { name: string; message: string; code?: unknown }
+  status: string
+  hasErrors: boolean
+  queryStatus: string
+  queryHasErrors: boolean
+  queryLoad: `pending` | `fulfilled` | `rejected`
+  /** Real row SELECTs from reconciliation entry through its applied cut. */
+  rowReads: ReadonlyArray<Logged>
+}
 
 /**
  * Settlement bounds for a takeover's source commit. One RPC timeout is 10 s
@@ -314,7 +421,12 @@ async function holdUntilTermOrElapsed(
   while (Date.now() < deadline && !termAppeared()) await nextTask()
 }
 
-type RecoveryCapability = { startScopedRecovery?: () => Promise<void> }
+type RecoveryCapability = {
+  startScopedRecovery?: () => Promise<void>
+  scanPersistedRows?: (options?: {
+    metadataOnly?: boolean
+  }) => Promise<ReadonlyArray<unknown>>
+}
 
 /** A managed source's own sync controls, as a source commits a change. */
 type SourceControls = Pick<
@@ -330,10 +442,11 @@ function openCollections(
   // A managed source's persistence capability, as Electric's source uses it.
   capabilities: Map<number, RecoveryCapability> = new Map(),
   sources: Map<number, SourceControls> = new Map(),
+  onCreate: (collection: Collection<Row, string>) => void = () => {},
 ): Array<Collection<Row, string>> {
   return history.collections.map((collection, index) => {
     if (collection.kind === `eager`) {
-      return createCollection(
+      const current = createCollection(
         persistedCollectionOptions<Row, string>({
           id: ids[index]!,
           getKey: (row) => row.id,
@@ -341,6 +454,8 @@ function openCollections(
           schemaVersion: schemaVersionFor(index),
         }),
       )
+      onCreate(current)
+      return current
     }
     const source: SyncConfig<Row, string> = {
       sync: (params) => {
@@ -354,7 +469,7 @@ function openCollections(
         return { loadSubset: () => Promise.resolve() }
       },
     }
-    return createCollection(
+    const current = createCollection(
       persistedCollectionOptions<Row, string>({
         id: ids[index]!,
         getKey: (row) => row.id,
@@ -364,6 +479,8 @@ function openCollections(
         schemaVersion: schemaVersionFor(index),
       }),
     )
+    onCreate(current)
+    return current
   })
 }
 
@@ -473,6 +590,57 @@ export const inProcessSeams: ReloadSeams = {
     holdFirstCall(`loadSubsetUnscheduled`, (id) => id === storageId),
 }
 
+/**
+ * Withhold one real commit reply after the server dispatched the request.
+ * `postMessage` is outside the adapter's scheduler and writer scopes; delaying
+ * an adapter return would keep those scopes and could block a legal peer write.
+ * The leader closes while this reply is withheld, then we discard it. The real
+ * requester still waits for its own RPC timeout and reconciles the exact ID.
+ * All receiving hosts run their BroadcastChannel coordinators in this context,
+ * including Electron, whose adapter itself runs in the main process.
+ */
+function withholdFirstCommitReply(dbName: string, storageId: string) {
+  const transport = BroadcastChannel.prototype
+  const postMessage = transport.postMessage
+  let rpcId: string | undefined
+  let held = false
+  transport.postMessage = function (message: unknown) {
+    if (
+      message !== null &&
+      typeof message === `object` &&
+      `dbName` in message &&
+      message.dbName === dbName &&
+      `collectionId` in message &&
+      message.collectionId === storageId &&
+      `payload` in message &&
+      message.payload !== null &&
+      typeof message.payload === `object` &&
+      `type` in message.payload &&
+      `rpcId` in message.payload &&
+      typeof message.payload.rpcId === `string`
+    ) {
+      const requestId = message.payload.rpcId
+      const type = message.payload.type
+      if (rpcId === undefined && type === `rpc:applyCommittedTx:req`)
+        rpcId = requestId
+      if (type === `rpc:applyCommittedTx:res` && requestId === rpcId) {
+        held = true
+        return
+      }
+    }
+    postMessage.call(this, message)
+  }
+  return {
+    isHeld: () => held,
+    discard: () => {
+      held = false
+    },
+    uninstall: () => {
+      transport.postMessage = postMessage
+    },
+  }
+}
+
 function removeFactSql(storageId: string, fact: Fact): string {
   const row = createPersistedTableName(storageId, `c`)
   const tombstone = createPersistedTableName(storageId, `t`)
@@ -531,8 +699,13 @@ async function closeTab(
   tab: ReloadTab,
   collections: ReadonlyArray<Collection<Row, string>>,
 ) {
-  for (const collection of collections) await collection.cleanup()
-  await tab.close()
+  await withOracleCleanup(
+    () => undefined,
+    [
+      ...collections.map((collection) => () => collection.cleanup()),
+      () => tab.close(),
+    ],
+  )
 }
 
 /** The shared driver loop. A host supplies only its production boundary. */
@@ -543,11 +716,30 @@ export async function observeReload(
   const ids = history.collections.map((_, index) => `reload-${index}`)
   const dbName = `reload-${Math.random().toString(36).slice(2, 10)}`
   const cleanups: Array<() => unknown> = []
-  try {
+  return retainOracleCleanupObservation<ReloadObservation>(async () => {
     // Fill: one stored row per eager Collection and a cache generation for
     // each managed one. Then remove the chosen setup facts.
     const filler = await host.openTab(dbName)
-    const filled = openCollections(filler.persistence, history, ids, () => 1)
+    const filled: Array<Collection<Row, string>> = []
+    let fillerClosed = false
+    const closeFiller = async () => {
+      if (fillerClosed) return
+      fillerClosed = true
+      await closeTab(filler, filled)
+    }
+    cleanups.push(closeFiller)
+    openCollections(
+      filler.persistence,
+      history,
+      ids,
+      () => 1,
+      new Map(),
+      new Map(),
+      (collection) => {
+        filled.push(collection)
+        host.onFillerCollection?.(collection)
+      },
+    )
     await Promise.all(filled.map((collection) => collection.preload()))
     for (const [index, collection] of filled.entries()) {
       if (history.collections[index]!.kind !== `eager`) continue
@@ -555,7 +747,45 @@ export async function observeReload(
         .insert({ id: `row`, title: collection.id })
         .when(`settled`)
     }
-    await closeTab(filler, filled)
+    if (history.writerWait) {
+      // Exercise preservation with real nonempty metadata and source evidence.
+      // The fill is outside the measured reload, on the actual adapter route.
+      if (history.writerWaitDiagnosticFault === `fill`)
+        throw new Error(`injected writer-wait seed failure`)
+      for (const id of ids) {
+        const persistence =
+          filler.persistence.resolvePersistenceForCollection?.({
+            collectionId: id,
+            mode: `sync-absent`,
+            schemaVersion: 1,
+          }) ?? filler.persistence
+        const target = { kind: `eager` as const, collectionId: id }
+        const prior = await persistence.adapter.loadResumeSnapshot(target)
+        await persistence.adapter.applyCommittedTx(target, {
+          txId: `writer-wait-baseline-${id}`,
+          term: prior.latestTerm,
+          seq: prior.latestSeq + 1,
+          rowVersion: prior.latestRowVersion + 1,
+          truncate: true,
+          mutations: [
+            {
+              type: `insert`,
+              key: `row`,
+              value: { id: `row`, title: id },
+              metadata: { retained: id },
+            },
+          ],
+          rowMetadataMutations: [
+            { type: `set`, key: `row`, value: { retained: id } },
+          ],
+          sourceProgress: { key: `writer:token`, previous: undefined },
+          collectionMetadataMutations: [
+            { type: `set`, key: `writer:token`, value: `retained-${id}` },
+          ],
+        })
+      }
+    }
+    await closeFiller()
     const generations = await host.rawQuery(
       `SELECT logical_id, physical_id FROM cache_generation WHERE retired = 0`,
     )
@@ -580,6 +810,19 @@ export async function observeReload(
 
     // Reload: the first tab alone, with a recorder and the history's seams.
     const log: Array<Logged> = []
+    const startupCuts: Array<{ name: string; start: number; end: number }> = []
+    const captureStartup = async (name: string, start: number) => {
+      // Real Electron sends SQL notices separately from invoke replies. Drain
+      // through this acknowledged cut before recording its numeric boundary.
+      await host.flushRecord?.()
+      startupCuts.push({ name, start, end: log.length })
+    }
+    let reconciliation: ReloadReconciliationObservation | undefined
+    let writerWait: ReloadWriterWaitObservation | undefined
+    const writerWaitDiagnostics: Array<{
+      checkpoint: string
+      error: MetadataDiagnosticError
+    }> = []
     let termDuringHold: boolean | undefined
     let leaderHeldCommitAtClose: boolean | undefined
     let sourceCommitSettledMs: number | undefined
@@ -651,6 +894,107 @@ export async function observeReload(
         : host.seams.holdFirstRowSnapshot(ids[heldId]!)
     if (hold) cleanups.push(hold.uninstall)
 
+    // A real writer Web Lock blocks election after the scheduler barrier.
+    // Storage remains open until the queued callbacks have actually drained.
+    const writerName = `tsdb:writer:${dbName}`
+    let releaseWriter!: () => void
+    const writerRelease = new Promise<void>((resolve) => {
+      releaseWriter = resolve
+    })
+    let writerHeld!: () => void
+    const writerAcquired = new Promise<void>((resolve) => {
+      writerHeld = resolve
+    })
+    const heldWriter = history.writerWait
+      ? navigator.locks.request(writerName, async () => {
+          writerHeld()
+          await writerRelease
+        })
+      : undefined
+    if (heldWriter) {
+      cleanups.push(async () => {
+        releaseWriter()
+        await heldWriter
+      })
+      await writerAcquired
+    }
+    const readTerms = async (
+      output: Array<number> = [],
+      phase: `baseline` | `final` | `reopened` = `baseline`,
+    ) => {
+      for (const [index, id] of ids.entries()) {
+        if (
+          phase === `final` &&
+          history.writerWaitDiagnosticFault === `partial-term` &&
+          index === 1
+        )
+          throw new Error(`injected writer-wait later term read failure`)
+        const rows = await host.rawQuery(
+          `SELECT latest_term FROM leader_term WHERE collection_id = ?`,
+          [storageIds[id]!],
+        )
+        output.push(Number(rows[0]?.latest_term ?? 0))
+        if (
+          phase === `final` &&
+          history.writerWaitDiagnosticFault === `partial-term` &&
+          index === 0
+        )
+          output[0] = baselineTerms[0]!
+      }
+      return output
+    }
+    const readContents = async (
+      output: Array<ReloadWriterContents> = [],
+      phase: `before` | `after` | `reopened` = `before`,
+    ) => {
+      for (const [index, id] of ids.entries()) {
+        const storageId = storageIds[id]!
+        const cut: ReloadWriterContents = {}
+        output.push(cut)
+        cut.rows = structuredClone(
+          await host.rawQuery(
+            `SELECT key, value, metadata, row_version FROM "${createPersistedTableName(storageId, `c`)}" ORDER BY key`,
+          ),
+        )
+        if (
+          phase === `after` &&
+          history.writerWaitDiagnosticFault === `partial-contents` &&
+          index === 0
+        ) {
+          cut.rows = cut.rows.map((row, at) =>
+            at === 0 ? { ...row, metadata: `wrong partial metadata` } : row,
+          )
+          throw new Error(`injected writer-wait later content read failure`)
+        }
+        cut.metadata = structuredClone(
+          await host.rawQuery(
+            `SELECT key, value FROM collection_metadata WHERE collection_id = ? ORDER BY key`,
+            [storageId],
+          ),
+        )
+        cut.version = structuredClone(
+          await host.rawQuery(
+            `SELECT latest_row_version, key_set_evidence_available, key_set_evidence_incompatible, source_progress_incompatible FROM collection_version WHERE collection_id = ?`,
+            [storageId],
+          ),
+        )
+        cut.expectedKeys = structuredClone(
+          await host.rawQuery(
+            `SELECT key FROM collection_expected_keys WHERE collection_id = ? ORDER BY key`,
+            [storageId],
+          ),
+        )
+        cut.epoch = structuredClone(
+          await host.rawQuery(
+            `SELECT reset_epoch FROM collection_reset_epoch WHERE collection_id = ?`,
+            [storageId],
+          ),
+        )
+      }
+      return output
+    }
+    const baselineTerms = history.writerWait ? await readTerms() : []
+
     const leader = await host.openTab(dbName)
     const leaderCapabilities = new Map<number, RecoveryCapability>()
     const leaderCollections = openCollections(
@@ -662,8 +1006,17 @@ export async function observeReload(
     )
     let leaderOpen = true
     cleanups.push(async () => {
-      if (leaderOpen) await closeTab(leader, leaderCollections)
+      if (leaderOpen) {
+        leaderOpen = false
+        await closeTab(leader, leaderCollections)
+      }
     })
+    // Release first on a failed premise too, before closing the receiving storage.
+    if (heldWriter)
+      cleanups.push(async () => {
+        releaseWriter()
+        await heldWriter
+      })
     const preloads = leaderCollections.map((collection) => collection.preload())
     preloadsCalled = true
     for (const preload of preloads) void preload.catch(() => undefined)
@@ -729,17 +1082,149 @@ export async function observeReload(
       return await finish()
     }
     await Promise.all(preloads)
+    if (history.writerWait) {
+      let pendingWriters = 0
+      // A time bound here diagnoses missing setup; it is never a law kill.
+      const deadline = Date.now() + 15_000
+      for (;;) {
+        const inventory = await navigator.locks.query()
+        pendingWriters =
+          inventory.pending?.filter((lock) => lock.name === writerName)
+            .length ?? 0
+        if (pendingWriters === ids.length) break
+        if (Date.now() >= deadline)
+          throw new Error(
+            `unreached premise: every election waits for the real writer lock`,
+          )
+        await nextTask()
+      }
+      await host.flushRecord?.()
+      const reservationsBeforeRelease = log.filter((entry) =>
+        ids.some((id) => isTermFor(entry, storageIds[id]!)),
+      ).length
+      await captureStartup(`leader startup`, 0)
+      const before = await readContents()
+      const seededEvidence = before.every(
+        (value) =>
+          value.rows?.some(
+            (row) => row.metadata !== undefined && row.metadata !== null,
+          ) &&
+          value.metadata?.some(
+            (entry) =>
+              entry.key === `writer:token` &&
+              entry.value !== undefined &&
+              entry.value !== null,
+          ) &&
+          value.expectedKeys?.some((row) => row.key === `s:row`),
+      )
+      const disposedBeforeRelease =
+        history.lifecycle === `dispose-while-waiting`
+      if (disposedBeforeRelease) {
+        await Promise.all(
+          leaderCollections.map((collection) => collection.cleanup()),
+        )
+        leader.disposeCoordinator()
+      }
+      releaseWriter()
+      await heldWriter
+      if (disposedBeforeRelease) {
+        const drainDeadline = Date.now() + 15_000
+        for (;;) {
+          const inventory = await navigator.locks.query()
+          if (
+            ![...(inventory.held ?? []), ...(inventory.pending ?? [])].some(
+              (lock) =>
+                lock.name === writerName ||
+                lock.name?.startsWith(`tsdb:leader:${dbName}:`),
+            )
+          )
+            break
+          if (Date.now() >= drainDeadline)
+            throw new Error(
+              `unreached checkpoint: disposed election callbacks did not drain`,
+            )
+          await nextTask()
+        }
+      } else {
+        await waitFor(
+          () => ids.every((id) => leader.isLeader(storageIds[id]!)),
+          `live elections after writer release`,
+        )
+      }
+      await host.flushRecord?.()
+      const finalTerms: Array<number> = []
+      // Freeze the deciding durable cut before any fallible close/reopen or
+      // diagnostic read. An empty reopened certificate means not observed.
+      writerWait = {
+        startupComplete: true,
+        seededEvidence,
+        pendingWriters,
+        reservationsBeforeRelease,
+        disposedBeforeRelease,
+        drained: true,
+        baselineTerms,
+        finalTerms,
+        reopenedTerms: [],
+        contents: { before },
+      }
+      try {
+        await readTerms(finalTerms, `final`)
+        if (
+          history.writerWaitDiagnosticFault &&
+          history.writerWaitDiagnosticFault !== `partial-term` &&
+          history.writerWaitDiagnosticFault !== `partial-contents`
+        ) {
+          if (history.writerWaitDiagnosticFault === `term`)
+            writerWait.finalTerms = [...baselineTerms]
+          if (history.writerWaitDiagnosticFault === `contents`)
+            writerWait.contents.after = before.map((content, index) =>
+              index === 0
+                ? {
+                    ...content,
+                    rows: content.rows?.map((row) => ({
+                      ...row,
+                      metadata: `wrong captured metadata`,
+                    })),
+                  }
+                : content,
+            )
+          throw new Error(`injected writer-wait post-drain diagnostic failure`)
+        }
+        const after: Array<ReloadWriterContents> = []
+        writerWait.contents.after = after
+        await readContents(after, `after`)
+        leaderOpen = false
+        await closeTab(leader, leaderCollections)
+        await host.reopenReadConnection?.()
+        const reopenedTerms: Array<number> = []
+        writerWait.reopenedTerms = reopenedTerms
+        await readTerms(reopenedTerms, `reopened`)
+        const reopened: Array<ReloadWriterContents> = []
+        writerWait.contents.reopened = reopened
+        await readContents(reopened, `reopened`)
+        return await finish()
+      } catch (error) {
+        writerWaitDiagnostics.push({
+          checkpoint: `after writer callbacks drained`,
+          error: captureMetadataDiagnosticError(error),
+        })
+        return snapshotObservation([...log], {}, {}, false, false)
+      }
+    }
     await waitFor(
       () => ids.every((id) => leader.isLeader(storageIds[id]!)),
       `reloaded leaders`,
     )
+    await captureStartup(`leader startup`, 0)
     if (history.lifecycle === `restart`) {
+      const start = log.length
       await leaderCollections[0]!.cleanup()
       await leaderCollections[0]!.preload()
       await waitFor(
         () => leader.isLeader(storageIds[ids[0]!]!),
         `restarted leader`,
       )
+      await captureStartup(`leader restart`, start)
     }
     // A managed source starts a scoped recovery, which rotates its cache
     // generation and subscribes again under the new physical ID.
@@ -767,14 +1252,58 @@ export async function observeReload(
 
     // A second tab opens after the first is ready, as a follower.
     if (followerOpens(history)) {
+      const followerStartupStart = log.length
       const follower = await host.openTab(dbName)
       const followerSources = new Map<number, SourceControls>()
+      const followerCapabilities = new Map<number, RecoveryCapability>()
+      const heldPeerNotices: Array<() => void> = []
+      const heldSourceNotices: Array<() => void> = []
+      const peerTransactionIds = new Set<string>()
+      const sourceTransactionIds = new Set<string>()
+      let sourceReconciliationEntered = false
+      const coordinator = follower.persistence.coordinator
+      if (coordinator) {
+        const subscribe = coordinator.subscribe.bind(coordinator)
+        coordinator.subscribe = (id, listener) =>
+          subscribe(id, (message) => {
+            const payload = message.payload
+            if (
+              payload !== null &&
+              typeof payload === `object` &&
+              `type` in payload &&
+              payload.type === `tx:committed` &&
+              `txId` in payload &&
+              typeof payload.txId === `string`
+            ) {
+              const heldNotices = peerTransactionIds.has(payload.txId)
+                ? heldPeerNotices
+                : sourceTransactionIds.has(payload.txId) &&
+                    !sourceReconciliationEntered
+                  ? heldSourceNotices
+                  : undefined
+              if (heldNotices) {
+                heldNotices.push(() => listener(message))
+                return
+              }
+            }
+            listener(message)
+          })
+        cleanups.push(() => {
+          coordinator.subscribe = subscribe
+        })
+      }
+      // Delayed transport is legal. Release it after observations, even when
+      // the comparison fails, so this premise never leaks a pending callback.
+      cleanups.push(() => {
+        for (const deliver of heldPeerNotices.splice(0)) deliver()
+        for (const deliver of heldSourceNotices.splice(0)) deliver()
+      })
       const followerCollections = openCollections(
         follower.persistence,
         history,
         ids,
         (index) => (history.collections[index]!.schemaChange ? 2 : 1),
-        new Map(),
+        followerCapabilities,
         followerSources,
       )
       let followerOpen = true
@@ -789,6 +1318,7 @@ export async function observeReload(
       await Promise.all(
         followerCollections.map((collection) => collection.preload()),
       )
+      await captureStartup(`follower startup`, followerStartupStart)
       const lastEager = history.collections
         .flatMap((collection, index) =>
           collection.kind === `eager` ? [index] : [],
@@ -804,6 +1334,7 @@ export async function observeReload(
       if (history.need === `bystander-write`) {
         // A third tab comes and goes while the first tab leads. Its request
         // reaches the follower too.
+        const start = log.length
         const bystander = await host.openTab(dbName)
         const bystanderCollections = openCollections(
           bystander.persistence,
@@ -814,6 +1345,7 @@ export async function observeReload(
         await Promise.all(
           bystanderCollections.map((collection) => collection.preload()),
         )
+        await captureStartup(`bystander startup`, start)
         await bystanderCollections[lastEager]!.insert({
           id: `b`,
           title: `b`,
@@ -863,6 +1395,7 @@ export async function observeReload(
           storageIds[ids[restarted]!]!,
         )
         cleanups.push(held.uninstall)
+        const start = log.length
         await followerCollections[restarted]!.cleanup()
         const restart = followerCollections[restarted]!.preload()
         await waitFor(held.isHeld, `held follower read`)
@@ -870,6 +1403,7 @@ export async function observeReload(
         await restart
         await waitFor(followerLeads, `follower takeover`)
         followerLeadsAll = true
+        await captureStartup(`follower restart`, start)
       }
       if (
         history.lifecycle === `takeover-with-commit-queued` ||
@@ -882,11 +1416,28 @@ export async function observeReload(
           (c) => c.kind === `managed`,
         )
         const storageId = storageIds[ids[sourced]!]!
+        const earlierPeer =
+          history.reconciliation?.peer === `earlier-different-key`
         const source = followerSources.get(sourced)!
         const commit = (id: string) => {
           source.begin()
-          source.write({ type: `insert`, value: { id, title: id } })
-          source.commit()
+          const row = {
+            id,
+            title:
+              id === `source` && history.reconciliation
+                ? `source-${history.reconciliation.value}`
+                : id,
+          }
+          source.write({
+            type: `insert`,
+            // The reconciled row is written as a class instance; storage
+            // holds it as a plain record with the same fields (#2088).
+            value:
+              id === `source` && history.reconciliation
+                ? Object.assign(new ReconciledSourceRow(), row)
+                : row,
+          })
+          return source.commit()
         }
         const durable = async (id: string) =>
           (
@@ -906,30 +1457,226 @@ export async function observeReload(
         }
         const held = host.seams.holdFirstSubsetLoad(storageId)
         cleanups.push(held.uninstall)
+        // Capture only subscriptions this query really creates. Their current
+        // replay promises establish completion without requesting more data.
+        const querySource = followerCollections[sourced]!
+        const querySourceSubscriptions: Array<
+          ReturnType<typeof querySource.subscribeChanges>
+        > = []
+        const subscribeToQuerySource =
+          querySource.subscribeChanges.bind(querySource)
+        querySource.subscribeChanges = (...args) => {
+          const subscription = subscribeToQuerySource(...args)
+          querySourceSubscriptions.push(subscription)
+          return subscription
+        }
+        cleanups.push(() => {
+          querySource.subscribeChanges = subscribeToQuerySource
+        })
         const query = createLiveQueryCollection({
-          query: (q) => q.from({ row: followerCollections[sourced]! }),
+          query: (q) =>
+            q
+              .from({ row: followerCollections[sourced]! })
+              .select(({ row }) => ({ id: row.id, title: row.title })),
         })
         cleanups.push(() => query.cleanup())
-        const loaded = query.preload().catch(() => undefined)
+        // This models a live consumer throughout the real 10 s RPC timeout.
+        // Preload owns only initial readiness; afterward an unobserved live
+        // query can be collected at its default 5 s retention deadline.
+        const querySubscription = query.subscribeChanges(() => {})
+        cleanups.push(() => querySubscription.unsubscribe())
+        let queryLoad: ReloadReconciliationObservation[`queryLoad`] = `pending`
+        const loaded = query.preload().then(
+          () => {
+            queryLoad = `fulfilled`
+          },
+          () => {
+            queryLoad = `rejected`
+          },
+        )
         await waitFor(held.isHeld, `held follower subset read`)
-        commit(`source`)
+        let receipt: ReloadReconciliationObservation[`receipt`] = `pending`
+        const sourceOutcome = (): ReloadReconciliationObservation[`receipt`] =>
+          receipt
+        let receiptError: ReloadReconciliationObservation[`receiptError`]
+        let beforeSourceRows: Array<Row> = []
+        const commitSource = () => {
+          beforeSourceRows = [
+            ...followerCollections[sourced]!.base.values(),
+          ].map((row) => ({ ...row }))
+          const sourceReceipt = commit(`source`)
+          void Promise.resolve(sourceReceipt).then(
+            () => {
+              receipt = `fulfilled`
+            },
+            (error: unknown) => {
+              receipt = `rejected`
+              receiptError =
+                error instanceof Error
+                  ? {
+                      name: error.name,
+                      message: error.message,
+                      ...(`code` in error ? { code: error.code } : {}),
+                    }
+                  : { name: typeof error, message: String(error) }
+            },
+          )
+        }
+        if (!earlierPeer) commitSource()
+        let reconciliationStart: number | undefined
+        let reconciledExistingId = false
+        let sourceDurableAtClose = false
+        let knownRows: Array<Row> = []
+        let peerCommitted = false
+        let peerCommittedBeforeSource = false
+        const commitPeer = async () => {
+          if (!history.reconciliation || history.reconciliation.peer === `none`)
+            return
+          // This is a real peer source transaction. Withhold only its
+          // direct notice to the requester; the exact-ID result must not
+          // imply that the requester's public prefix includes this write.
+          const startupStart = log.length
+          const peer = await host.openTab(dbName)
+          const peerSources = new Map<number, SourceControls>()
+          const peerCollections = openCollections(
+            peer.persistence,
+            history,
+            ids,
+            (index) => (history.collections[index]!.schemaChange ? 2 : 1),
+            new Map(),
+            peerSources,
+          )
+          cleanups.push(() => closeTab(peer, peerCollections))
+          const peerCoordinator = peer.persistence.coordinator
+          if (!peerCoordinator) throw new Error(`The peer has no coordinator`)
+          const apply =
+            peerCoordinator.requestApplyCommittedTx.bind(peerCoordinator)
+          peerCoordinator.requestApplyCommittedTx = (...request) => {
+            peerTransactionIds.add(request[1].txId)
+            return apply(...request)
+          }
+          let peerStartupSettled = false
+          const startup = Promise.all(
+            peerCollections.map((collection) => collection.preload()),
+          ).finally(() => {
+            peerStartupSettled = true
+          })
+          void startup.catch(() => undefined)
+          await waitFor(
+            () => peerStartupSettled,
+            `peer startup before source reconciliation`,
+          )
+          await startup
+          await captureStartup(`reconciliation peer startup`, startupStart)
+          const peerSource = peerSources.get(sourced)!
+          peerSource.begin()
+          peerSource.write({
+            type: `insert`,
+            value: {
+              id:
+                history.reconciliation.peer === `same-key` ? `source` : `peer`,
+              title: `peer-${history.reconciliation.value}`,
+            },
+          })
+          let peerSettled = false
+          const peerFailure: { failed: boolean; error: unknown } = {
+            failed: false,
+            error: undefined,
+          }
+          void Promise.resolve(peerSource.commit()).then(
+            () => {
+              peerSettled = true
+            },
+            (error: unknown) => {
+              peerFailure.failed = true
+              peerFailure.error = error
+              peerSettled = true
+            },
+          )
+          await waitFor(
+            () => peerSettled,
+            `peer commit before source reconciliation`,
+          )
+          if (peerFailure.failed) throw peerFailure.error
+          peerCommitted = true
+          await waitFor(
+            () => heldPeerNotices.length > 0,
+            `withheld peer source notice`,
+          )
+        }
+        if (earlierPeer) {
+          // Finish the query's initial read before the peer writes. Otherwise
+          // that first read would supply the missing prefix without a notice.
+          held.release()
+          await loaded
+          await commitPeer()
+          peerCommittedBeforeSource = await durable(`peer`)
+          if (!coordinator)
+            throw new Error(`The source has no receiving coordinator`)
+          const apply = coordinator.requestApplyCommittedTx.bind(coordinator)
+          coordinator.requestApplyCommittedTx = (...request) => {
+            // A later own notice could backfill the earlier journal entry.
+            // Withhold original delivery only until reconciliation starts;
+            // a later delivery may recover rows through any correct strategy.
+            sourceTransactionIds.add(request[1].txId)
+            return apply(...request)
+          }
+          cleanups.push(() => {
+            coordinator.requestApplyCommittedTx = apply
+          })
+        }
+        if (history.lifecycle === `takeover-with-commit-unanswered`) {
+          if (!coordinator?.reconcileCommittedTx)
+            throw new Error(
+              `The receiving coordinator cannot reconcile source commits`,
+            )
+          const reconcile = coordinator.reconcileCommittedTx.bind(coordinator)
+          coordinator.reconcileCommittedTx = async (...args) => {
+            sourceReconciliationEntered = true
+            await host.flushRecord?.()
+            reconciliationStart = log.length
+            knownRows = [...followerCollections[sourced]!.base.values()].map(
+              (row) => ({ ...row }),
+            )
+            const response = await reconcile(...args)
+            reconciledExistingId = response.ok && response.alreadyApplied
+            return response
+          }
+          cleanups.push(() => {
+            coordinator.reconcileCommittedTx = reconcile
+          })
+        }
         let released: number
         if (history.lifecycle === `takeover-with-commit-queued`) {
           await takeOverWhileHeld(held)
           released = Date.now()
         } else {
-          // The leader receives the flushed commit and closes without an
-          // answer. Closing a tab releases its locks, so its held write
-          // ends with its connection.
-          const leaderWrite = host.seams.holdFirstWrite(storageId)
-          cleanups.push(leaderWrite.uninstall)
-          held.release()
+          // A reconciliation history loses the actual transport reply after
+          // the durable adapter and server dispatch return. A later peer can
+          // therefore commit through the still-live leader before it closes.
+          // The earlier-prefix case already committed its peer and completed
+          // the query read; issue its own source only after installing this seam.
+          // Injecting that peer inside the requester's reconciliation would
+          // make it wait behind the hydration scope awaiting this receipt.
+          const lostReply = history.reconciliation
+            ? withholdFirstCommitReply(dbName, storageId)
+            : undefined
+          const leaderWrite = lostReply
+            ? undefined
+            : host.seams.holdFirstWrite(storageId)
+          cleanups.push((lostReply ?? leaderWrite!).uninstall)
           released = Date.now()
-          await waitFor(leaderWrite.isHeld, `leader holding the commit`)
+          if (earlierPeer) commitSource()
+          else held.release()
+          const unanswered = lostReply ?? leaderWrite!
+          await waitFor(unanswered.isHeld, `leader holding the commit reply`)
+          sourceDurableAtClose = await durable(`source`)
+          if (!earlierPeer) await commitPeer()
           leaderOpen = false
           await leader.close()
-          leaderHeldCommitAtClose = leaderWrite.isHeld()
-          leaderWrite.release()
+          leaderHeldCommitAtClose = unanswered.isHeld()
+          lostReply?.discard()
+          leaderWrite?.release()
           for (const collection of leaderCollections) {
             await collection.cleanup().catch(() => undefined)
           }
@@ -954,11 +1701,111 @@ export async function observeReload(
           sourceCommitSettledMs = Date.now() - released
         }
         await loaded
+        if (history.lifecycle === `takeover-with-commit-unanswered`) {
+          await settledWithin(
+            async () => sourceOutcome() !== `pending`,
+            COMMIT_UNANSWERED_BOUND_MS,
+          )
+          // A metadata-only scan is an observation barrier on the source's
+          // apply mutex. These histories write no row metadata, so it returns
+          // no row and cannot repair the public result. Its one SQL statement
+          // is excluded from the measured work; queued recovery work is kept.
+          if (sourceOutcome() !== `pending`) {
+            const scan = followerCapabilities.get(sourced)?.scanPersistedRows
+            if (!scan)
+              throw new Error(`The source has no persisted scan capability`)
+            await scan({ metadataOnly: true })
+          }
+          await host.flushRecord?.()
+          const durableRows = await host.rawQuery(
+            `SELECT value FROM "${createPersistedTableName(storageId, `c`)}" ORDER BY key`,
+          )
+          const sourceRowPlain =
+            Object.getPrototypeOf(
+              followerCollections[sourced]!.base.get(`source`),
+            ) === Object.prototype
+          const rowsAtSourceCut = [
+            ...followerCollections[sourced]!.base.values(),
+          ].map((row) => ({ ...row }))
+          const statusAtSourceCut = followerCollections[sourced]!.status
+          const errorsAtSourceCut =
+            followerCollections[sourced]!.health.hasErrors
+          const queryAtSourceCut = {
+            rows: query.toArray.map((row) => ({ ...row })),
+            isLoadingSubset: query.isLoadingSubset,
+            sourceStatuses: querySourceSubscriptions.map(
+              (subscription) => subscription.status,
+            ),
+          }
+          // A source receipt does not finish a live query's truncate replay.
+          // Its prior complete snapshot is allowed while that replay loads.
+          // Await only replay work already accepted by this query, keeping
+          // the earlier source observation unchanged even if that work writes.
+          let queryReplayDeadline: ReturnType<typeof setTimeout> | undefined
+          const queryReplays = await Promise.race([
+            Promise.allSettled(
+              querySourceSubscriptions.flatMap((subscription) => {
+                const pending = subscription.pendingTruncateReplacement
+                return pending ? [pending] : []
+              }),
+            ),
+            // A stalled receiving premise must return the earlier source
+            // result, so its semantic failure survives this later deadline.
+            new Promise<undefined>((resolve) => {
+              queryReplayDeadline = setTimeout(() => resolve(undefined), 15_000)
+            }),
+          ])
+          clearTimeout(queryReplayDeadline)
+          await host.flushRecord?.()
+          const rowReads =
+            reconciliationStart === undefined
+              ? []
+              : log
+                  .slice(reconciliationStart)
+                  .filter((entry) => readsRowsFor(entry, storageId))
+          const observerRead = rowReads
+            .map((entry) => entry.sql.endsWith(`WHERE metadata IS NOT NULL`))
+            .lastIndexOf(true)
+          if (observerRead >= 0) rowReads.splice(observerRead, 1)
+          reconciliation = {
+            entered: reconciliationStart !== undefined,
+            alreadyApplied: reconciledExistingId,
+            sourceDurableAtClose,
+            peerCommitted,
+            peerNoticeHeld: heldPeerNotices.length > 0,
+            peerCommittedBeforeSource,
+            sourceNoticeHeld: heldSourceNotices.length > 0,
+            beforeSourceRows,
+            knownRows,
+            rows: rowsAtSourceCut,
+            sourceRowPlain,
+            queryRows: query.toArray.map((row) => ({ ...row })),
+            queryIsLoadingSubset: query.isLoadingSubset,
+            queryReplaysSettled: queryReplays !== undefined,
+            queryReplaysFulfilled:
+              queryReplays?.every((result) => result.status === `fulfilled`) ??
+              false,
+            queryAtSourceCut,
+            durableRows: durableRows.map(
+              (row) => JSON.parse(String(row.value)) as Row,
+            ),
+            receipt: sourceOutcome(),
+            ...(receiptError ? { receiptError } : {}),
+            status: statusAtSourceCut,
+            hasErrors: errorsAtSourceCut,
+            queryStatus: query.status,
+            queryHasErrors: query.health.hasErrors,
+            queryLoad,
+            rowReads,
+          }
+        }
       }
     }
     return await finish(reloadLog)
 
-    async function finish(reloadLog?: ReadonlyArray<Logged>) {
+    async function finish(
+      reloadLog?: ReadonlyArray<Logged>,
+    ): Promise<ReloadObservation> {
       await host.record(null)
       const firstReload = reloadLog ?? [...log]
       const factsPresent: Record<string, boolean> = {}
@@ -987,13 +1834,36 @@ export async function observeReload(
       const headIndex = await host.rawQuery(
         `SELECT 1 AS found FROM sqlite_master WHERE name = 'cache_generation_head'`,
       )
+      return snapshotObservation(
+        firstReload,
+        factsPresent,
+        storedRow,
+        migrated.length > 0 && headIndex.length > 0,
+      )
+    }
+    // Unknown inspection facts stay absent; a later diagnostic never fabricates
+    // successful setup and cannot replace an already captured term mismatch.
+    function snapshotObservation(
+      firstReload: ReadonlyArray<Logged>,
+      factsPresent: Record<string, boolean> = {},
+      storedRow: Record<string, boolean> = {},
+      databaseFactsPresent = false,
+      inspectionComplete = true,
+    ): ReloadObservation {
       return {
-        databaseFactsPresent: migrated.length > 0 && headIndex.length > 0,
+        databaseFactsPresent,
+        inspectionComplete,
         adapterPerTab: host.adapterPerTab,
         ids,
         storageIds,
         reloadLog: firstReload,
         log: [...log],
+        startupCuts: [...startupCuts],
+        ...(reconciliation ? { reconciliation } : {}),
+        ...(writerWait ? { writerWait } : {}),
+        ...(writerWaitDiagnostics.length
+          ? { writerWaitDiagnostics: [...writerWaitDiagnostics] }
+          : {}),
         preloadsCalledAtEveryGrant,
         termDuringHold,
         needSettled,
@@ -1009,9 +1879,7 @@ export async function observeReload(
         storedRow,
       }
     }
-  } finally {
-    for (const cleanup of cleanups.reverse()) await cleanup()
-  }
+  }, [() => withOracleCleanup(() => undefined, [...cleanups].reverse())])
 }
 
 function isTakeover(history: ReloadHistory): boolean {
@@ -1036,6 +1904,7 @@ function rotatedCollection(history: ReloadHistory): number | undefined {
 
 /** The held read: the last eager Collection, when the history holds one. */
 function heldCollection(history: ReloadHistory): number | undefined {
+  if (history.writerWait) return undefined
   if (
     history.need !== `local-write` &&
     history.need !== `local-write-before-grant` &&
@@ -1069,6 +1938,14 @@ function isRowScanFor(entry: Logged, storageId: string): boolean {
   )
 }
 
+function readsRowsFor(entry: Logged, storageId: string): boolean {
+  const table = `FROM "${createPersistedTableName(storageId, `c`)}"`
+  return (
+    entry.sql.startsWith(`SELECT key, value, metadata`) &&
+    entry.sql.includes(table)
+  )
+}
+
 function isRegistryReadFor(entry: Logged, storageId: string): boolean {
   return (
     entry.sql.startsWith(`SELECT table_name, tombstone_table_name`) &&
@@ -1076,11 +1953,26 @@ function isRegistryReadFor(entry: Logged, storageId: string): boolean {
   )
 }
 
-// One startup snapshot reads the reset epoch once, at its end.
+// A resume snapshot reads the reset epoch once, at its end. Its SQL shape
+// alone says nothing about whether its caller is startup or later recovery.
 function isSnapshotFor(entry: Logged, storageId: string): boolean {
   return (
     entry.sql.startsWith(`SELECT reset_epoch FROM collection_reset_epoch`) &&
     entry.params[0] === storageId
+  )
+}
+
+export function reloadStartupSnapshotCounts(
+  observed: ReloadObservation,
+): Array<number> {
+  const startupLog = observed.startupCuts.flatMap(({ start, end }) =>
+    observed.log.slice(start, end),
+  )
+  return observed.ids.map(
+    (id) =>
+      startupLog.filter((entry) =>
+        isSnapshotFor(entry, observed.storageIds[id]!),
+      ).length,
   )
 }
 
@@ -1153,12 +2045,14 @@ export function expectedReload(
   const tabs =
     1 +
     (followerOpens(history) ? 1 : 0) +
-    (history.need === `bystander-write` ? 1 : 0)
+    (history.need === `bystander-write` ? 1 : 0) +
+    (history.reconciliation && history.reconciliation.peer !== `none` ? 1 : 0)
   const followerRestarts =
     history.lifecycle === `takeover-while-read-held`
       ? history.collections.findIndex((c) => c.kind === `eager`)
       : -1
   const disposed = history.lifecycle === `dispose-while-waiting`
+  const startupDisposed = disposed && !history.writerWait
   const held = heldCollection(history)
   return {
     tabs,
@@ -1182,7 +2076,7 @@ export function expectedReload(
       const tabsOnThisGeneration =
         index === rotatedCollection(history) ? 1 : tabs
       const neverRead =
-        disposed &&
+        startupDisposed &&
         (index >= (held ?? Infinity) || collection.kind === `managed`)
       return {
         setupRuns: neverRead ? undefined : collection.missing.length > 0,
@@ -1199,11 +2093,11 @@ export function expectedReload(
             : 1,
         // Each tab reads an eager Collection's rows once; a restart rereads.
         rowScans:
-          eager && !disposed
+          eager && !startupDisposed
             ? expectedEagerRowScans(tabs, restarted ? 1 : 0)
             : undefined,
         // A held snapshot may or may not run after its tab closes.
-        snapshots: disposed
+        snapshots: startupDisposed
           ? undefined
           : (eager ? 2 : 1) * (tabsOnThisGeneration + (restarted ? 1 : 0)),
         // Each election reserves one term: the first tab's, a takeover's,
@@ -1218,13 +2112,99 @@ export function expectedReload(
   }
 }
 
+/** One term per live election; none for a reservation still waiting at disposal. */
+export function reloadWriterWaitTermViolations(
+  history: ReloadHistory,
+  cut: ReloadWriterWaitObservation | undefined,
+): Array<string> {
+  if (!cut) return []
+  const violations: Array<string> = []
+  history.collections.forEach((_collection, index) => {
+    const baseline = cut.baselineTerms[index]
+    const final = cut.finalTerms[index]
+    const reopened = cut.reopenedTerms[index]
+    if (baseline === undefined) return
+    const disposed = history.lifecycle === `dispose-while-waiting`
+    if (
+      final !== undefined &&
+      (disposed ? final !== baseline : final <= baseline)
+    )
+      violations.push(
+        `reload-${index}: durable election term ${final}, expected ${disposed ? baseline : `greater than ${baseline}`}`,
+      )
+    if (reopened !== undefined && final !== undefined && reopened !== final)
+      violations.push(
+        `reload-${index}: reopened election term ${reopened}, expected ${final}`,
+      )
+  })
+  return violations
+}
+
+/** Same lower-boundary judgment for the receiver and its trace calibrations. */
+export function reloadWriterWaitViolations(
+  history: ReloadHistory,
+  actual: ReloadWriterWaitObservation | undefined,
+): Array<string> {
+  const violations: Array<string> = []
+  if (history.writerWait) {
+    const cut = actual
+    if (
+      !cut ||
+      !cut.startupComplete ||
+      !cut.seededEvidence ||
+      !cut.drained ||
+      cut.pendingWriters !== history.collections.length ||
+      cut.reservationsBeforeRelease !== 0 ||
+      cut.disposedBeforeRelease !==
+        (history.lifecycle === `dispose-while-waiting`)
+    ) {
+      violations.push(
+        `premise: missing complete startup and real writer-wait/disposal cut`,
+      )
+    }
+    if (cut) {
+      if (cut.contents.before.length !== history.collections.length)
+        violations.push(`missing pre-release content certificate`)
+      for (const observed of [cut.contents.after, cut.contents.reopened]) {
+        observed?.forEach((content, index) => {
+          for (const field of reloadWriterContentFields) {
+            if (
+              content[field] !== undefined &&
+              JSON.stringify(content[field]) !==
+                JSON.stringify(cut.contents.before[index]?.[field])
+            )
+              violations.push(
+                `writer-wait election changed durable rows, metadata, row version or reset epoch: ${index}/${field}`,
+              )
+          }
+        })
+      }
+      violations.push(...reloadWriterWaitTermViolations(history, cut))
+      if (
+        cut.baselineTerms.length !== history.collections.length ||
+        cut.finalTerms.length > history.collections.length ||
+        cut.reopenedTerms.length > history.collections.length
+      )
+        violations.push(`missing durable term certificate`)
+    }
+  }
+  return violations
+}
+
 export function reloadViolations(
   history: ReloadHistory,
   observed: ReloadObservation,
   expected = expectedReload(history, observed),
+  includeReconciliation = true,
 ): Array<string> {
   const violations: Array<string> = []
+  violations.push(
+    ...(observed.cleanupErrors ?? []).map(
+      (error) => `receiver cleanup: ${error}`,
+    ),
+  )
   const { ids, storageIds, log, reloadLog } = observed
+  const startupSnapshots = reloadStartupSnapshotCounts(observed)
   const count = (
     entries: ReadonlyArray<Logged>,
     test: (e: Logged) => boolean,
@@ -1232,6 +2212,7 @@ export function reloadViolations(
   if (!observed.preloadsCalledAtEveryGrant) {
     violations.push(`premise: a leader grant ran before every preload began`)
   }
+  violations.push(...reloadWriterWaitViolations(history, observed.writerWait))
   history.collections.forEach((collection, index) => {
     const id = ids[index]!
     const storageId = storageIds[id]!
@@ -1244,10 +2225,15 @@ export function reloadViolations(
     if (want.setupRuns === true && setup === 0) {
       violations.push(`${id}: partial setup was not repaired`)
     }
-    if (want.setupRuns !== undefined && !observed.factsPresent[id]) {
+    if (
+      observed.inspectionComplete !== false &&
+      want.setupRuns !== undefined &&
+      !observed.factsPresent[id]
+    ) {
       violations.push(`${id}: setup facts missing`)
     }
     if (
+      observed.inspectionComplete !== false &&
       want.storedRow !== undefined &&
       observed.storedRow[id] !== want.storedRow
     ) {
@@ -1264,7 +2250,7 @@ export function reloadViolations(
       const scans = count(log, (e) => isRowScanFor(e, storageId))
       if (scans !== want.rowScans) violations.push(`${id}: ${scans} row scans`)
     }
-    const snapshots = count(log, (e) => isSnapshotFor(e, storageId))
+    const snapshots = startupSnapshots[index]!
     if (want.snapshots !== undefined && snapshots !== want.snapshots) {
       violations.push(`${id}: ${snapshots} startup snapshots`)
     }
@@ -1427,21 +2413,174 @@ export function reloadViolations(
   if (history.databaseDamage !== `none` && databaseSetup === 0) {
     violations.push(`damaged database setup was not repaired`)
   }
-  if (!observed.databaseFactsPresent) {
+  if (observed.inspectionComplete !== false && !observed.databaseFactsPresent) {
     violations.push(`database setup facts missing`)
   }
+  if (
+    includeReconciliation &&
+    history.lifecycle === `takeover-with-commit-unanswered`
+  ) {
+    violations.push(...reloadReconciliationViolations(history, observed))
+  }
   return violations
+}
+
+const orderedRows = (rows: ReadonlyArray<Row>) =>
+  [...rows].sort((left, right) => left.id.localeCompare(right.id))
+/** This source-history law judges the authored id/title payload only. */
+export const reloadAuthoredRows = (rows: ReadonlyArray<Row>): Array<Row> =>
+  rows.map(({ id, title }) => ({ id, title }))
+const sameRows = (left: ReadonlyArray<Row>, right: ReadonlyArray<Row>) =>
+  JSON.stringify(orderedRows(reloadAuthoredRows(left))) ===
+  JSON.stringify(orderedRows(reloadAuthoredRows(right)))
+
+/**
+ * An exact transaction ID proves only that transaction. It does not prove
+ * that this receiver has applied the rest of the durable prefix. Fold the
+ * authored source writes, including a peer whose direct notice is still held.
+ * An earlier different-key peer commutes with the own source write, so both
+ * remain owed even when neither ordinary notice reached this receiver.
+ * With no peer, the original source result is already known to this receiver:
+ * the accepted reload-work law forbids rereading its rows. With a peer, allow
+ * any implementation that recovers its exact rows; no reload is prescribed.
+ * Compare authored id/title values. Query virtual fields have their own laws;
+ * their enumerable presence and runtime Collection IDs are not source writes.
+ * The receiving observation retains them for diagnosis.
+ */
+/** A source row class; storage keeps only its fields. */
+class ReconciledSourceRow {
+  declare id: string
+  declare title: string
+}
+
+export function expectedReloadReconciliationRows(
+  history: ReloadHistory,
+): Array<Row> {
+  const rows = new Map<string, Row>([
+    [`warm`, { id: `warm`, title: `warm` }],
+    [
+      `source`,
+      {
+        id: `source`,
+        title: history.reconciliation
+          ? `source-${history.reconciliation.value}`
+          : `source`,
+      },
+    ],
+  ])
+  const peer = history.reconciliation
+  if (peer && peer.peer !== `none`) {
+    const id = peer.peer === `same-key` ? `source` : `peer`
+    rows.set(id, { id, title: `peer-${peer.value}` })
+  }
+  return orderedRows([...rows.values()])
+}
+
+export function reloadReconciliationViolations(
+  history: ReloadHistory,
+  observation: Pick<ReloadObservation, `reconciliation`>,
+): Array<string> {
+  const actual = observation.reconciliation
+  if (!actual) return [`source reconciliation observation is missing`]
+  const failures: Array<string> = []
+  if (!actual.entered)
+    failures.push(`premise: exact-ID reconciliation was not entered`)
+  if (
+    history.reconciliation &&
+    (!actual.alreadyApplied || !actual.sourceDurableAtClose)
+  )
+    failures.push(
+      `premise: the source transaction was not durable before close and reconciled by its existing ID`,
+    )
+  if (actual.receipt !== `fulfilled`)
+    failures.push(
+      `source receipt ${actual.receipt}: ${JSON.stringify(actual.receiptError)}`,
+    )
+  if (actual.status !== `ready` || actual.hasErrors)
+    failures.push(
+      `source reconciliation did not keep a healthy ready Collection`,
+    )
+  const peer = history.reconciliation?.peer ?? `none`
+  if (peer !== `none` && (!actual.peerCommitted || !actual.peerNoticeHeld))
+    failures.push(
+      `premise: the peer source write or its withheld notice is missing`,
+    )
+  if (
+    peer === `earlier-different-key` &&
+    (!actual.peerCommittedBeforeSource ||
+      !actual.sourceNoticeHeld ||
+      actual.beforeSourceRows.some((row) => row.id === `peer`))
+  )
+    failures.push(
+      `premise: the earlier durable peer was not missing before the source commit with its original notice held`,
+    )
+  const expected = expectedReloadReconciliationRows(history)
+  for (const [name, rows] of [
+    [`public source`, actual.rows],
+    [`durable source`, actual.durableRows],
+  ] as const) {
+    if (!sameRows(rows, expected))
+      failures.push(
+        `${name} lost the authored source result at reconciliation: ${JSON.stringify(rows)}`,
+      )
+  }
+  if (!actual.queryReplaysSettled)
+    failures.push(
+      `premise: the query's existing replay did not settle within the receiving deadline`,
+    )
+  else if (actual.queryIsLoadingSubset)
+    failures.push(
+      `premise: the query still has pending acquisition after its observed replay settled`,
+    )
+  else {
+    if (
+      actual.queryStatus !== `ready` ||
+      actual.queryHasErrors ||
+      actual.queryLoad !== `fulfilled` ||
+      !actual.queryReplaysFulfilled
+    )
+      failures.push(
+        `source reconciliation did not keep a healthy fulfilled live query: ${actual.queryStatus}/${actual.queryLoad}`,
+      )
+    // Failure retains the old query snapshot by contract. A successful replay
+    // owes the authored result; a receiving timeout proves no row violation.
+    if (actual.queryReplaysFulfilled && !sameRows(actual.queryRows, expected))
+      failures.push(
+        `live query lost the authored source result at reconciliation: ${JSON.stringify(actual.queryRows)}`,
+      )
+  }
+  // After reconciling a result storage already holds, this tab shows it as
+  // storage holds it (#2088), not in the shape its source wrote.
+  if (history.reconciliation && actual.alreadyApplied && !actual.sourceRowPlain)
+    failures.push(
+      `the reconciled source row keeps its written shape instead of storage's`,
+    )
+  if (peer === `none`) {
+    if (!sameRows(actual.knownRows, expected))
+      failures.push(
+        `premise: the source result was not already public before reconciliation`,
+      )
+    // Law (e) bounds rereads of a result storage already holds. A commit the
+    // old leader never made durable is written by the reconciliation itself,
+    // and that write's own row read is write work, not a reread.
+    if (actual.alreadyApplied && actual.rowReads.length > 0)
+      failures.push(
+        `a known source result caused ${actual.rowReads.length} row rereads during reconciliation`,
+      )
+  }
+  return failures
 }
 
 // ---------------------------------------------------------------------------
 // Histories
 // ---------------------------------------------------------------------------
 
-const collectionArb: fc.Arbitrary<CollectionHistory> = fc.record({
-  kind: fc.constantFrom(`eager` as const, `managed` as const),
-  missing: fc.subarray([...derivedFacts]),
-  schemaChange: fc.boolean(),
-})
+export const reloadCollectionHistoryArb: fc.Arbitrary<CollectionHistory> =
+  fc.record({
+    kind: fc.constantFrom(`eager` as const, `managed` as const),
+    missing: fc.subarray([...derivedFacts]),
+    schemaChange: fc.boolean(),
+  })
 
 /** Repairs a generated history so its need and lifecycle have a target. */
 function legal(history: ReloadHistory): ReloadHistory {
@@ -1479,7 +2618,10 @@ function legal(history: ReloadHistory): ReloadHistory {
 
 export const reloadHistoryArb: fc.Arbitrary<ReloadHistory> = fc
   .record({
-    collections: fc.array(collectionArb, { minLength: 1, maxLength: 4 }),
+    collections: fc.array(reloadCollectionHistoryArb, {
+      minLength: 1,
+      maxLength: 4,
+    }),
     databaseDamage: fc.constantFrom(
       `none` as const,
       `none` as const,

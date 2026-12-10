@@ -24,6 +24,7 @@ import {
   observeSettlement,
   stripVirtualProps,
 } from './persisted-support'
+import { assertRotatedReacquisition } from './follower-rotation-support'
 import type {
   PersistedCollectionCoordinator,
   PersistedTx,
@@ -245,6 +246,11 @@ describe(`persistedCollectionOptions`, () => {
       })
 
       remoteBegin?.()
+      // Row metadata needs its row (decision 23).
+      remoteWrite?.({
+        type: `insert`,
+        value: { id: `shared`, title: `shared` },
+      })
       sourceParams.metadata!.row.set(`shared`, { owner: `aborted` })
       abortedReceipt = Promise.resolve(remoteCommit?.(aborted.signal)).then(
         () => undefined,
@@ -1195,6 +1201,11 @@ describe(`persistedCollectionOptions`, () => {
       )
 
       sourceParams.begin()
+      // Row metadata needs its row (decision 23).
+      sourceParams.write({
+        type: `insert`,
+        value: { id: `shared`, title: `shared` },
+      })
       sourceParams.metadata!.row.set(`shared`, { owner: `aborted` })
       abortedReceipt = Promise.resolve(
         sourceParams.commit(aborted.signal),
@@ -1903,3 +1914,18 @@ it.each([false, true])(
     }
   },
 )
+
+// Characterize the current outcome for new demand after a superseding leader
+// rotation. #2139 leaves that outcome as an open policy question.
+it(`releases the older recovery when a rotation supersedes it as leader`, () =>
+  assertRotatedReacquisition(
+    { order: [`a`, `b`], noticeBetween: false, fails: `none` },
+    undefined,
+    undefined,
+    (observation) =>
+      expect(observation).toEqual({
+        outcome: `fulfilled`,
+        cEnsures: 2,
+        c: undefined,
+      }),
+  ))

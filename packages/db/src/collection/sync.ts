@@ -6,6 +6,7 @@ import {
   CollectionReloadDuringSyncEntryError,
   DuplicateKeySyncError,
   LoadSubsetOperationAbortedError,
+  MissingSyncRowError,
   NoPendingSyncTransactionCommitError,
   NoPendingSyncTransactionWriteError,
   SyncCleanupError,
@@ -596,12 +597,18 @@ export class CollectionSyncManager<
       : undefined
   }
 
-  /** Record an explicit row metadata write and its place among the operations. */
+  /**
+   * Record an explicit row metadata write and its place among the operations.
+   * Row metadata lives with its row, so a set needs the row in the source's
+   * own view; a delete of a missing row's metadata changes nothing.
+   */
   private writeExplicitRowMetadata(
     key: TKey,
     write: PendingMetadataWrite,
   ): void {
     const pendingTransaction = this.getActivePendingSyncTransaction()
+    if (write.type === `set` && !this.state.hasAcceptedSyncedRow(key))
+      throw new MissingSyncRowError(key, this.id)
     pendingTransaction.explicitRowMetadataWrites.set(key, {
       position: pendingTransaction.operations.length,
       write,
@@ -638,7 +645,9 @@ export class CollectionSyncManager<
       persistence: null,
       row: {
         get: (key) => {
-          if (!isCurrentSync()) return undefined
+          // A missing row has no metadata.
+          if (!isCurrentSync() || !this.state.hasAcceptedSyncedRow(key))
+            return undefined
           // A source reads its own session: every accepted or open sync
           // transaction that no invalidation ended, newest first, then
           // applied state. A truncate hides older row metadata, except a

@@ -318,6 +318,18 @@ export class DuplicateKeySyncError extends CollectionOperationError {
   }
 }
 
+/** Row metadata lives with its row, so a sync write needs the row. */
+export class MissingSyncRowError extends CollectionOperationError {
+  constructor(key: string | number, collectionId: string) {
+    super(
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `Cannot set row metadata for key "${key}" from sync because the row does not exist in the collection "${collectionId}". Write the row first.`
+        : codedMessage(266, { key, collectionId }),
+    )
+    this.name = `MissingSyncRowError`
+  }
+}
+
 export class MissingUpdateArgumentError extends CollectionOperationError {
   constructor() {
     super(

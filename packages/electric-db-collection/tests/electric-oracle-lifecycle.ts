@@ -52,9 +52,29 @@ export function startUnmetWaits(utils: {
         : (`one of two rejected` as never)
 }
 
-export async function atCheckpoint<T>(
+export function atCheckpoint<T>(
   promise: Promise<T>,
   label: string,
+): Promise<T> {
+  return waitAtCheckpoint(promise, label, 2000)
+}
+
+/**
+ * The first provider request waits for worker schema and metadata setup. The
+ * setup-only probe observed that work still progressing after two seconds.
+ * Later source, acceptance, application and comparison cuts keep atCheckpoint.
+ */
+export function atSetupCheckpoint<T>(
+  promise: Promise<T>,
+  label: string,
+): Promise<T> {
+  return waitAtCheckpoint(promise, label, 10_000)
+}
+
+async function waitAtCheckpoint<T>(
+  promise: Promise<T>,
+  label: string,
+  timeoutMs: number,
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
@@ -64,7 +84,7 @@ export async function atCheckpoint<T>(
         timer = setTimeout(
           () =>
             reject(new Error(`Electric oracle checkpoint timed out: ${label}`)),
-          2000,
+          timeoutMs,
         )
       }),
     ])

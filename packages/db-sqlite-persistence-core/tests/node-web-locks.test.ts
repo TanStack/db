@@ -12,6 +12,58 @@ function deferred() {
 
 // Calibrate the replacement host premise independently of any coordinator.
 describe(`Node test Web Locks`, () => {
+  it(`reports actual held and queued requests without exposing mutable state`, async () => {
+    const locks = createInProcessWebLocks()
+    const entered = deferred()
+    const gate = deferred()
+    const first = locks.request(`same`, async () => {
+      entered.resolve()
+      await gate.promise
+    })
+    expect(await locks.query()).toEqual({
+      held: [],
+      pending: [{ name: `same`, mode: `exclusive` }],
+    })
+    await entered.promise
+    const second = locks.request(`same`, () => {})
+    const controller = new AbortController()
+    const canceled = locks.request(
+      `same`,
+      { signal: controller.signal },
+      () => {},
+    )
+    const snapshot = await locks.query()
+    expect(snapshot).toEqual({
+      held: [{ name: `same`, mode: `exclusive` }],
+      pending: [
+        { name: `same`, mode: `exclusive` },
+        { name: `same`, mode: `exclusive` },
+      ],
+    })
+    snapshot.held!.length = 0
+    snapshot.pending![0]!.name = `changed by observer`
+    const reason = new Error(`cancel observed request`)
+    const rejected = expect(canceled).rejects.toBe(reason)
+    controller.abort(reason)
+    await rejected
+    expect(await locks.query()).toEqual({
+      held: [{ name: `same`, mode: `exclusive` }],
+      pending: [{ name: `same`, mode: `exclusive` }],
+    })
+    await locks.request(`other`, async () => {
+      expect(await locks.query()).toEqual({
+        held: [
+          { name: `same`, mode: `exclusive` },
+          { name: `other`, mode: `exclusive` },
+        ],
+        pending: [{ name: `same`, mode: `exclusive` }],
+      })
+    })
+    gate.resolve()
+    await Promise.all([first, second])
+    expect(await locks.query()).toEqual({ held: [], pending: [] })
+  })
+
   it(`grants exclusive requests asynchronously in FIFO order and returns callback results`, async () => {
     const locks = createInProcessWebLocks()
     const entered = deferred()

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import {
   BasicIndex,
@@ -14,6 +14,7 @@ import {
 } from '@tanstack/db'
 import {
   PersistedCollectionDurabilityError,
+  SingleProcessCoordinator,
   persistedCollectionOptions,
   resolvePersistedStorageTarget,
 } from '../src'
@@ -66,12 +67,27 @@ import {
   requestLocalFailureHistory,
 } from './persisted-durability-model-oracle'
 import {
+  assertFollowerFailedClaimExpiry,
+  assertFollowerGenerationNoticeHistory,
   assertFollowerRemoteDemandHistory,
-  assertRotatedReacquisition,
+  assertFollowerReplyRenewal,
+  followerGenerationNoticeHistory,
   followerRemoteDemandHistories,
-  reacquisitionLimit,
-  rotatedReacquisitionHistories,
 } from './persisted-follower-recovery-oracle'
+import {
+  followerErrorRepresentations,
+  followerReacquisitionErrorInputs,
+  followerRetirementInputs,
+  rotatedReacquisitionHistories,
+} from './follower-rotation-oracle'
+import { assertRotatedReacquisition } from './follower-rotation-support'
+import {
+  assertFollowerReservedNotices,
+  reservedNoticeInputs,
+  reservedNoticeRegression,
+  reservedNoticeState,
+  reservedNoticeStates,
+} from './persisted-reservation-notice-order-oracle'
 import type {
   AbortGraphHistory,
   DurabilityLedgerEvent,
@@ -439,9 +455,9 @@ oracleProperty<ValidationLifetime, unknown>({
  * The durability models, checks, and grammar live in
  * persisted-durability-model-oracle.ts, and their calibrations, which run no
  * production, in persisted-model-calibration.test.ts. The follower recovery
- * drivers and models live in persisted-follower-recovery-oracle.ts; the
- * histories that known limit #2139 makes fail today are known-defect witnesses
- * in persisted-known-defects.test.ts.
+ * notice and remote-demand observations live in persisted-follower-recovery-oracle.ts.
+ * The retained-demand model in follower-rotation-oracle.ts is also used by
+ * the native Node and Chromium OPFS receivers.
  *
  * Known omissions: driver SQL behavior, native host ownership, and the shared
  * conformance portfolio have separate owners. This file proves the role
@@ -1177,10 +1193,6 @@ describe(`generated persistence durability oracles`, () => {
 // The block needs no replay guard: each property in it stands aside during
 // another property's replay.
 describe(`persistedCollectionOptions`, () => {
-  it.todo(
-    `loads active subsets and collection metadata from one atomic full-reload generation`,
-  )
-
   const hydrationBoundaryPositions = [`during`, `straddles`, `after`] as const
 
   async function runHydrationBoundaryCommit(
@@ -4663,23 +4675,981 @@ describe(`persistedCollectionOptions`, () => {
     check: forwardAssertionJudgment,
   })
 
-  const rotatedReacquisitionCells = rotatedReacquisitionHistories.filter(
-    (history) => !reacquisitionLimit(history),
-  )
+  const checkFollowerGeneratedReach = (
+    required: ReadonlyArray<string>,
+    plan: unknown,
+    trace: Parameters<typeof forwardAssertionJudgment>[1],
+    judgment: ReturnType<typeof recordedAssertionJudgment>,
+  ): ReturnType<typeof forwardAssertionJudgment> => {
+    const semantic = forwardAssertionJudgment(plan, trace, judgment)
+    if (semantic.kind === `violation`) return semantic
+    const missing = required.find(
+      (state) =>
+        !trace.some(
+          ({ checkpoint, value }) => checkpoint === state && value === true,
+        ),
+    )
+    return missing === undefined
+      ? semantic
+      : {
+          kind: `violation`,
+          law: `follower generated reach`,
+          checkpoint: `complete generated follower history`,
+          difference: `missing ${missing}`,
+        }
+  }
+
+  const followerNoticeStates = [
+    `fresh acquisition reached after rotation`,
+  ] as const
+  oracleProperty({
+    id: `persistence.follower-generation-notice`,
+    law: {
+      statement: `When the elected owner reacquires demand into the fresh cache, the follower trusts its durable rows and a later notice does not repeat acquisition.`,
+      authority: `#2139 design items 1, 2 and 5 and the published on-demand cache contract.`,
+      limits: `Controlled elected owner that commits on every ensure. Includes normal, gap and reconciliation notices and an old read crossing rotation.`,
+    },
+    owns: [`src/persisted.ts`],
+    histories: {
+      arbitrary: followerGenerationNoticeHistory,
+      runs: 12,
+      fixedSeeds: [2128],
+      states: followerNoticeStates,
+      constructed: [
+        {
+          name: `fresh elected-owner notice following rotation`,
+          enters: followerNoticeStates,
+          build: (history) => ({ ...history }),
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `fresh elected-owner notice`,
+        plan,
+        observe,
+        async () => {
+          for (const noticeShape of [`plain`, `gap`, `reconciliation`] as const)
+            await assertFollowerGenerationNoticeHistory(
+              { ...plan.history, noticeShape },
+              () => observe(followerNoticeStates[0], true),
+            )
+          await assertFollowerGenerationNoticeHistory({
+            ownerCommit: `before-rotation`,
+            later: `none`,
+            ownerRead: `ok`,
+            readFailsAsRotationStarts: true,
+          })
+        },
+      ),
+    check: (plan, trace, judgment) =>
+      checkFollowerGeneratedReach(followerNoticeStates, plan, trace, judgment),
+    // A regenerated construction must still prove every state it promises.
+    // These corruptions exposed the former semantic-only check on v86.
+    calibrations: followerNoticeStates.map((state) => ({
+      name: `a generated construction cannot omit ${state}`,
+      law: `follower generated reach`,
+      history: { constructed: `fresh elected-owner notice following rotation` },
+      corrupt: (trace: Parameters<typeof forwardAssertionJudgment>[1]) =>
+        trace.filter(({ checkpoint }) => checkpoint !== state),
+    })),
+    reached: (_plan, trace) =>
+      trace
+        .filter(({ value }) => value === true)
+        .map(({ checkpoint }) => checkpoint),
+    timeout: 30_000,
+  })
+
+  const checkFollowerReplyReach = (
+    required: string,
+    plan: unknown,
+    trace: Parameters<typeof forwardAssertionJudgment>[1],
+    judgment: ReturnType<typeof recordedAssertionJudgment>,
+  ) => {
+    const semantic = forwardAssertionJudgment(plan, trace, judgment)
+    if (semantic.kind === `violation`) return semantic
+    return trace.some(
+      ({ checkpoint, value }) => checkpoint === required && value === true,
+    )
+      ? semantic
+      : {
+          kind: `violation` as const,
+          law: `follower reply reach`,
+          checkpoint: `complete generated follower reply history`,
+          difference: `missing ${required}`,
+        }
+  }
+  const replyRotationStates = [
+    `direct load reply wait starts rotated ensure`,
+    `compiled live query reply wait starts rotated ensure`,
+    `direct load expiry after the durable apply scope starts rotated ensure`,
+    `compiled live query expiry after the durable apply scope starts rotated ensure`,
+  ] as const
+  const replyRotationConstructionNames = [
+    `rotate during a direct load's reply wait`,
+    `rotate during a compiled live query's reply wait`,
+    `expire after a direct load's durable apply scope`,
+    `expire after a compiled live query's durable apply scope`,
+  ] as const
+  const replyRotationState = (history: {
+    consumer: `load` | `live-query`
+    renewal: `rotates-at-reply` | `rotates-after-flush`
+  }) =>
+    history.renewal === `rotates-at-reply`
+      ? history.consumer === `load`
+        ? replyRotationStates[0]
+        : replyRotationStates[1]
+      : history.consumer === `load`
+        ? replyRotationStates[2]
+        : replyRotationStates[3]
+  oracleProperty({
+    id: `persistence.follower-reply-rotation`,
+    law: {
+      statement: `A follower load discovering claim loss inside the old owner's reply wait remains pending until the new owner's establishing rows apply.`,
+      authority: `#2139 design item 7 and the reply-wait case from #2128 review; ARCHITECTURE.md law 7.`,
+      limits: `Controlled coordinator, controlled clock, one direct consumer or a compiled live query, and successful or failing local application.`,
+    },
+    owns: [`src/persisted.ts`],
+    histories: {
+      arbitrary: fc.record({
+        apply: fc.constantFrom(`ok` as const, `fails` as const),
+        consumer: fc.constantFrom(`load` as const, `live-query` as const),
+        renewal: fc.constantFrom(
+          `rotates-at-reply` as const,
+          `rotates-after-flush` as const,
+        ),
+      }),
+      runs: 12,
+      fixedSeeds: [21391],
+      states: replyRotationStates,
+      constructed: [
+        {
+          name: replyRotationConstructionNames[0],
+          enters: [replyRotationStates[0]],
+          build: (history) => ({
+            ...history,
+            consumer: `load` as const,
+            renewal: `rotates-at-reply` as const,
+          }),
+        },
+        {
+          name: replyRotationConstructionNames[1],
+          enters: [replyRotationStates[1]],
+          build: (history) => ({
+            ...history,
+            consumer: `live-query` as const,
+            renewal: `rotates-at-reply` as const,
+          }),
+        },
+        {
+          name: replyRotationConstructionNames[2],
+          enters: [replyRotationStates[2]],
+          build: (history) => ({
+            ...history,
+            consumer: `load` as const,
+            renewal: `rotates-after-flush` as const,
+          }),
+        },
+        {
+          name: replyRotationConstructionNames[3],
+          enters: [replyRotationStates[3]],
+          build: (history) => ({
+            ...history,
+            consumer: `live-query` as const,
+            renewal: `rotates-after-flush` as const,
+          }),
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `reply crosses cache rotation`,
+        plan,
+        observe,
+        () =>
+          assertFollowerRemoteDemandHistory(
+            {
+              ...plan.history,
+              placement: `direct`,
+            },
+            () => observe(replyRotationState(plan.history), true),
+          ),
+      ),
+    check: (plan, trace, judgment) =>
+      checkFollowerReplyReach(
+        replyRotationState(plan.history),
+        plan,
+        trace,
+        judgment,
+      ),
+    calibrations: replyRotationStates.map((state, index) => ({
+      name: `a rotation history cannot omit ${state}`,
+      history: {
+        constructed: replyRotationConstructionNames[index]!,
+      },
+      law: `follower reply reach`,
+      corrupt: (trace: Parameters<typeof forwardAssertionJudgment>[1]) =>
+        trace.filter(({ checkpoint }) => checkpoint !== state),
+    })),
+    reached: (_plan, trace) =>
+      trace
+        .filter(({ value }) => value === true)
+        .map(({ checkpoint }) => checkpoint),
+  })
+
+  const replyRenewalStates = [
+    `reply renewal rejects with its current error`,
+    `reply renewal succeeds with its applied rows`,
+  ] as const
+  oracleProperty({
+    id: `persistence.follower-reply-renewal`,
+    law: {
+      statement: `A transient claim-renewal error rejects the current follower load without releasing its owner's acquisition or crashing the Collection; successful renewal preserves applied settlement.`,
+      authority: `LoadSubsetFn failure contract and the transient reply-renewal contract in persisted-cache-claims.test.ts.`,
+      limits: `Controlled clock and coordinator, a direct load, one already-applied owner row, and a single transient renewal failure or successful renewal.`,
+    },
+    owns: [`src/persisted.ts`],
+    histories: {
+      arbitrary: fc.record({
+        group: fc.constantFrom(`a` as const, `b` as const),
+        renewal: fc.constantFrom(
+          `fails-at-reply` as const,
+          `renews-at-reply` as const,
+        ),
+      }),
+      runs: 12,
+      fixedSeeds: [21392],
+      states: replyRenewalStates,
+      constructed: [
+        {
+          name: `a current renewal error reaches its caller`,
+          enters: [replyRenewalStates[0]],
+          build: (history) => ({
+            ...history,
+            renewal: `fails-at-reply` as const,
+          }),
+        },
+        {
+          name: `a current renewal retains its applied row`,
+          enters: [replyRenewalStates[1]],
+          build: (history) => ({
+            ...history,
+            renewal: `renews-at-reply` as const,
+          }),
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `reply renews its cache claim`,
+        plan,
+        observe,
+        () =>
+          assertFollowerReplyRenewal(plan.history, () =>
+            observe(
+              replyRenewalStates[
+                plan.history.renewal === `fails-at-reply` ? 0 : 1
+              ],
+              true,
+            ),
+          ),
+      ),
+    check: (plan, trace, judgment) =>
+      checkFollowerReplyReach(
+        replyRenewalStates[plan.history.renewal === `fails-at-reply` ? 0 : 1],
+        plan,
+        trace,
+        judgment,
+      ),
+    calibrations: replyRenewalStates.map((state, index) => ({
+      name: `a renewal history cannot omit ${state}`,
+      history: {
+        constructed:
+          index === 0
+            ? `a current renewal error reaches its caller`
+            : `a current renewal retains its applied row`,
+      },
+      law: `follower reply reach`,
+      corrupt: (trace: Parameters<typeof forwardAssertionJudgment>[1]) =>
+        trace.filter(({ checkpoint }) => checkpoint !== state),
+    })),
+    reached: (_plan, trace) =>
+      trace
+        .filter(({ value }) => value === true)
+        .map(({ checkpoint }) => checkpoint),
+  })
+
+  const failedClaimExpiryStates = [
+    `expired failed claim obtains current owner rows`,
+    `expired failed claim returns the current owner error`,
+  ] as const
+  oracleProperty({
+    id: `persistence.follower-failed-claim-expiry`,
+    law: {
+      statement: `Once a cache claim is lost, a retained failure in that generation cannot settle a later follower load; the current elected owner's acquisition decides its rows or exact error.`,
+      authority: `#2139 retained-demand and cache-generation rules, #2128 applied settlement, and the glossary's persisted cache claim.`,
+      limits: `Controlled clock/coordinator, two direct subset demands, a retained first-generation failure, and successful or failing second-rotation owner acquisition.`,
+    },
+    owns: [`src/persisted.ts`],
+    histories: {
+      arbitrary: fc.record({
+        failedGroup: fc.constantFrom(`a` as const, `b` as const),
+        currentResult: fc.constantFrom(`resolve` as const, `reject` as const),
+      }),
+      runs: 12,
+      fixedSeeds: [21394],
+      states: failedClaimExpiryStates,
+      constructed: [
+        {
+          name: `a lost failed claim reacquires its retained demands`,
+          enters: [failedClaimExpiryStates[0]],
+          build: (history) => ({
+            ...history,
+            currentResult: `resolve` as const,
+          }),
+        },
+        {
+          name: `a lost failed claim reports the current owner's failure`,
+          enters: [failedClaimExpiryStates[1]],
+          build: (history) => ({
+            ...history,
+            currentResult: `reject` as const,
+          }),
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `current acquisition supersedes an expired failed claim`,
+        plan,
+        observe,
+        () =>
+          assertFollowerFailedClaimExpiry(plan.history, () =>
+            observe(
+              failedClaimExpiryStates[
+                plan.history.currentResult === `resolve` ? 0 : 1
+              ],
+              true,
+            ),
+          ),
+      ),
+    check: (plan, trace, judgment) =>
+      checkFollowerReplyReach(
+        failedClaimExpiryStates[
+          plan.history.currentResult === `resolve` ? 0 : 1
+        ],
+        plan,
+        trace,
+        judgment,
+      ),
+    calibrations: failedClaimExpiryStates.map((state, index) => ({
+      name: `an expired failed claim history cannot omit ${state}`,
+      history: {
+        constructed:
+          index === 0
+            ? `a lost failed claim reacquires its retained demands`
+            : `a lost failed claim reports the current owner's failure`,
+      },
+      law: `follower reply reach`,
+      corrupt: (trace: Parameters<typeof forwardAssertionJudgment>[1]) =>
+        trace.filter(({ checkpoint }) => checkpoint !== state),
+    })),
+    reached: (_plan, trace) =>
+      trace
+        .filter(({ value }) => value === true)
+        .map(({ checkpoint }) => checkpoint),
+  })
+
+  // One generated input crosses both ways to retire a demand with all late
+  // transport outcomes. A retained owner result must apply even when the
+  // retired transport is still pending. The late rejection and fulfillment
+  // controls preserve the same rows and health.
+  const overlappingRotationStates = {
+    rotation: {
+      success: `original callers receive current rows after overlapping bindings`,
+      failure: `original callers receive current error after overlapping bindings`,
+    },
+    index: {
+      success: `original callers receive current rows after overlapping index setup`,
+      failure: `original callers receive current error after overlapping index setup`,
+    },
+  } as const
+  const recoveryControlStates = {
+    'current-route': `a current routed failure rejects without recovery`,
+    unmanaged: `a same-route failure survives unmanaged recovery`,
+    'local-leader': `owner takeover cannot fulfill without current source rows`,
+  } as const
+  const retirementStates = [
+    `release leaves transport pending`,
+    `abort leaves transport pending`,
+    `obsolete success arrives after retained failure`,
+    `superseded owner returns success after current failure`,
+    `superseded owner returns failure after current success`,
+    `original loads settle while superseded owner results are held`,
+    `original loads settle while initial owner results are held`,
+    overlappingRotationStates.rotation.success,
+    overlappingRotationStates.rotation.failure,
+    overlappingRotationStates.index.success,
+    overlappingRotationStates.index.failure,
+    recoveryControlStates.unmanaged,
+    recoveryControlStates[`local-leader`],
+    recoveryControlStates[`current-route`],
+  ] as const
+  // Every generated input runs the complete construction. The framework also
+  // checks the named constructed unit; this shared check makes its required
+  // states mandatory in generated units and calibrations as well. Preserve a
+  // semantic mismatch before diagnosing an incomplete trace.
+  const checkRetirement: typeof forwardAssertionJudgment = (
+    plan,
+    trace,
+    judgment,
+  ) => {
+    const semantic = forwardAssertionJudgment(plan, trace, judgment)
+    if (semantic.kind === `violation`) return semantic
+    const missing = retirementStates.find(
+      (state) =>
+        !trace.some(
+          ({ checkpoint, value }) => checkpoint === state && value === true,
+        ),
+    )
+    return missing
+      ? {
+          kind: `violation`,
+          law: `follower retirement reach`,
+          checkpoint: `complete generated retirement history`,
+          difference: `missing ${missing}`,
+        }
+      : semantic
+  }
+  oracleProperty({
+    id: `persistence.follower-retirement`,
+    law: {
+      statement: `An elected-owner follower handoff settles a retained caller from the fresh acquisition's result and applied rows. Retired transport cannot change its rows or health. Ordinary and unmanaged request errors remain failures; local owner takeover cannot fulfill a caller without current applied rows.`,
+      authority: `#2139 design items 1, 2, 6 and 7, the glossary's abort and applied-settlement laws, and #2168 remote health.`,
+      limits: `Two retained demands through the controlled persisted wrapper. Covers release, abort, overlapping follower rotations, ordinary request failure, unmanaged recovery and managed owner takeover; an unmanaged control holds and cancels a separate adapter read.`,
+    },
+    owns: [`src/persisted.ts`],
+    histories: {
+      arbitrary: followerRetirementInputs,
+      fixedSeeds: [21393],
+      runs: 4,
+      states: retirementStates,
+      constructed: [
+        {
+          name: `retire a pending demand by release and abort`,
+          enters: retirementStates,
+          build: (history) => ({ ...history }),
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `follower retirement`,
+        plan,
+        observe,
+        async () => {
+          for (const [supersededResult, trigger, state] of [
+            [`resolve`, plan.history.trigger, retirementStates[3]],
+            [`reject`, `initial-transport-held`, retirementStates[6]],
+            [`reject`, `claim-lost-during-reads`, retirementStates[4]],
+          ] as const) {
+            // When an old result succeeds, use a current failure to expose
+            // a stale health clear. The other two cases hold real callers.
+            await assertRotatedReacquisition(
+              {
+                ...plan.history,
+                noticeBetween: false,
+                newDemand: false,
+                trigger,
+                fails:
+                  supersededResult === `resolve`
+                    ? plan.history.order[1]
+                    : `none`,
+                supersededResult,
+              },
+              undefined,
+              undefined,
+              undefined,
+              () => {
+                observe(state, true)
+                if (
+                  trigger === `claim-lost-during-reads` &&
+                  supersededResult === `reject`
+                )
+                  observe(retirementStates[5], true)
+              },
+            )
+          }
+          // R1 is held at a real adapter await. The old original transport
+          // rejects on either side of R2 starting; only R2 may decide the
+          // retained caller, including when R1 never dispatched reacquisition.
+          for (const boundary of [`rotation`, `index`] as const) {
+            for (const rejection of [
+              `before-supersession`,
+              `after-supersession`,
+            ] as const) {
+              for (const outcome of [`success`, `failure`] as const) {
+                await assertRotatedReacquisition(
+                  {
+                    ...plan.history,
+                    noticeBetween: false,
+                    newDemand: false,
+                    trigger: `initial-transport-held`,
+                    fails:
+                      outcome === `failure` ? plan.history.order[1] : `none`,
+                    supersededResult:
+                      outcome === `failure` ? `resolve` : `reject`,
+                    overlappingRotation: {
+                      boundary,
+                      rejection,
+                      idleTurns: plan.history.overlapIdleTurns,
+                    },
+                  },
+                  () =>
+                    observe(overlappingRotationStates[boundary][outcome], true),
+                )
+              }
+            }
+          }
+          for (const recoveryControl of [
+            `current-route`,
+            `unmanaged`,
+            `local-leader`,
+          ] as const)
+            await assertRotatedReacquisition(
+              {
+                ...plan.history,
+                noticeBetween: false,
+                newDemand: false,
+                trigger: `initial-transport-held`,
+                fails: plan.history.order[0],
+                recoveryControl,
+                recoveryControlIdleTurns: plan.history.overlapIdleTurns,
+              },
+              () => observe(recoveryControlStates[recoveryControl], true),
+            )
+          for (const retirement of [`release`, `abort`] as const) {
+            for (const retiredSettlement of [
+              `held`,
+              `resolve`,
+              `reject`,
+            ] as const) {
+              await assertRotatedReacquisition(
+                {
+                  ...plan.history,
+                  fails: `released`,
+                  retirement,
+                  retiredSettlement,
+                },
+                undefined,
+                undefined,
+                undefined,
+                () => observe(`${retirement} leaves transport pending`, true),
+              )
+            }
+            await assertRotatedReacquisition(
+              {
+                ...plan.history,
+                fails: `released`,
+                retirement,
+                retiredSettlement: `resolve`,
+                retainedFailure: true,
+              },
+              undefined,
+              undefined,
+              undefined,
+              () =>
+                observe(
+                  `obsolete success arrives after retained failure`,
+                  true,
+                ),
+            )
+          }
+        },
+      ),
+    check: checkRetirement,
+    calibrations: retirementStates.map((state) => ({
+      name: `a complete retirement history cannot omit ${state}`,
+      history: { constructed: `retire a pending demand by release and abort` },
+      law: `follower retirement reach`,
+      corrupt: (trace: Parameters<typeof forwardAssertionJudgment>[1]) =>
+        trace.filter(({ checkpoint }) => checkpoint !== state),
+    })),
+    reached: (_plan, trace) =>
+      trace
+        .filter(({ value }) => value === true)
+        .map(({ checkpoint }) => checkpoint),
+    timeout: 30_000,
+  })
+
+  const deferredPeerApplication = `deferred peer receipt establishes a crossing load`
+  const earlyCrossingDemand = `fresh crossing demand before source restart finishes`
+  const restartRaces = [
+    `retired fresh demand fulfills after retained failure`,
+    `old transport resolves while source restart is held`,
+    `old transport rejects while source restart is held`,
+    `old transport rejects during fresh index setup`,
+  ] as const
+  type RestartHandoffInput = {
+    input: typeof followerRetirementInputs extends fc.Arbitrary<infer Input>
+      ? Input
+      : never
+    race: (typeof restartRaces)[number]
+  }
+  oracleProperty({
+    id: `persistence.follower-restart-handoff`,
+    law: {
+      statement: `Only the current retained acquisition may settle its caller or change the failure reasons, including while source restart is held.`,
+      authority: `#2139 design items 4, 6 and 7, and the glossary's applied-settlement and abort laws.`,
+      limits: `Controlled coordinator outcomes over the production persisted wrapper; a retained original caller and a new demand admitted before source restart finishes.`,
+    },
+    owns: [`src/persisted.ts`],
+    histories: {
+      arbitrary: fc.record({
+        input: followerRetirementInputs,
+        race: fc.constantFrom(...restartRaces),
+      }),
+      fixedSeeds: [21395],
+      runs: 4,
+      states: restartRaces,
+      constructed: restartRaces.map((race) => ({
+        name: race,
+        enters: [race],
+        build: (history: RestartHandoffInput) => ({ ...history, race }),
+      })),
+    },
+    resolve: ({ input, race }) => ({ input, race }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(`source restart handoff`, plan, observe, () => {
+        const retiredNewDemand = plan.race === restartRaces[0]
+        const indexing = plan.race === restartRaces[3]
+        return assertRotatedReacquisition(
+          {
+            ...plan.input,
+            fails: retiredNewDemand ? `released` : `none`,
+            newDemand: false,
+            noticeBetween: false,
+            demandBeforeSourceRestart: !indexing,
+            trigger: retiredNewDemand ? `source` : `initial-transport-held`,
+            ...(retiredNewDemand
+              ? {
+                  retiredNewDemand: true,
+                  retainedFailure: true,
+                  retirement: `release`,
+                  retiredSettlement: `held`,
+                }
+              : indexing
+                ? { oldRejectionDuringIndex: true }
+                : {
+                    oldResultDuringRestart:
+                      plan.race === restartRaces[1] ? `resolve` : `reject`,
+                  }),
+          },
+          () => observe(plan.race, true),
+        )
+      }),
+    check: (plan, trace, judgment) =>
+      checkFollowerGeneratedReach([plan.race], plan, trace, judgment),
+    // A regenerated construction must still prove every state it promises.
+    // These corruptions exposed the former semantic-only check on v86.
+    calibrations: restartRaces.map((state) => ({
+      name: `a generated construction cannot omit ${state}`,
+      law: `follower generated reach`,
+      history: { constructed: state },
+      corrupt: (trace: Parameters<typeof forwardAssertionJudgment>[1]) =>
+        trace.filter(({ checkpoint }) => checkpoint !== state),
+    })),
+    reached: (_plan, trace) =>
+      trace
+        .filter(({ value }) => value === true)
+        .map(({ checkpoint }) => checkpoint),
+    timeout: 30_000,
+  })
+
+  // A restart hook can remain pending after its rotation releases the mutex.
+  // Only the current recovery may terminalize the runtime. The stale hook's
+  // own caller outcome is deliberately outside this runtime-authority law.
+  const restartFailureStates = {
+    current: `current source restart rejection remains terminal`,
+    'before-current-result': `obsolete restart rejects while current acquisition is held`,
+    'after-current-result': `obsolete restart rejects after current rows apply`,
+  } as const
+  type RestartFailure = keyof typeof restartFailureStates
+  type RestartFailureInput = {
+    input: typeof followerRetirementInputs extends fc.Arbitrary<infer Input>
+      ? Input
+      : never
+    restartFailure: RestartFailure
+  }
+  oracleProperty({
+    id: `persistence.follower-restart-failure`,
+    law: {
+      statement: `A superseded source restart cannot terminalize the current recovery, before or after its result applies; a current restart failure remains terminal.`,
+      authority: `#2139 generation and retained-demand rules; the glossary's generation fence; SyncConfigRes.restartAfterScopedRecovery.`,
+      limits: `A controlled custom source hook and coordinator over the production persisted wrapper; no policy for the obsolete recovery caller's promise, and no provider-specific restart implementation.`,
+    },
+    owns: [`src/persisted.ts#PersistedCollectionRuntime.startScopedRecovery`],
+    histories: {
+      arbitrary: fc.record({
+        input: followerRetirementInputs,
+        restartFailure: fc.constantFrom<RestartFailure>(
+          `current`,
+          `before-current-result`,
+          `after-current-result`,
+        ),
+      }),
+      fixedSeeds: [21396],
+      runs: 6,
+      states: Object.values(restartFailureStates),
+      constructed: (
+        [`current`, `before-current-result`, `after-current-result`] as const
+      ).map((restartFailure) => ({
+        name: restartFailureStates[restartFailure],
+        enters: [restartFailureStates[restartFailure]],
+        build: (history: RestartFailureInput) => ({
+          ...history,
+          restartFailure,
+        }),
+      })),
+    },
+    resolve: (history) => history,
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `source restart failure authority`,
+        plan,
+        observe,
+        () =>
+          assertRotatedReacquisition(
+            {
+              order: plan.input.order,
+              fails: `none`,
+              noticeBetween: false,
+              trigger: `source`,
+              restartFailure: plan.restartFailure,
+              ...(plan.restartFailure === `current`
+                ? {}
+                : { supersededResult: `resolve` as const }),
+            },
+            () => observe(restartFailureStates[plan.restartFailure], true),
+          ),
+      ),
+    check: (plan, trace, judgment) =>
+      checkFollowerReplyReach(
+        restartFailureStates[plan.restartFailure],
+        plan,
+        trace,
+        judgment,
+      ),
+    reached: (_plan, trace) =>
+      trace
+        .filter(({ value }) => value === true)
+        .map(({ checkpoint }) => checkpoint),
+    calibrations: (
+      [`current`, `before-current-result`, `after-current-result`] as const
+    ).map((restartFailure) => ({
+      name: `missing ${restartFailureStates[restartFailure]}`,
+      history: { constructed: restartFailureStates[restartFailure] },
+      law: `follower reply reach`,
+      corrupt: (trace: Parameters<typeof forwardAssertionJudgment>[1]) =>
+        trace.filter(
+          ({ checkpoint }) =>
+            checkpoint !== restartFailureStates[restartFailure],
+        ),
+    })),
+    timeout: 30_000,
+  })
+
+  oracleProperty({
+    id: `persistence.follower-deferred-application`,
+    law: {
+      statement: `A crossing load follows its current elected owner and fulfills only with its applied row, including admission before local source restart finishes and application held by optimism.`,
+      authority: `#2139 design item 7 and live-query ARCHITECTURE.md law 7.`,
+      limits: `Controlled coordinator and one crossing demand. The histories hold a source restart or a real optimistic transaction and record the caller's row at fulfillment.`,
+    },
+    owns: [`src/persisted.ts`],
+    histories: {
+      arbitrary: followerRetirementInputs,
+      fixedSeeds: [21394],
+      runs: 4,
+      states: [deferredPeerApplication, earlyCrossingDemand],
+      constructed: [
+        {
+          name: `cross a held peer application`,
+          enters: [deferredPeerApplication, earlyCrossingDemand],
+          build: (history) => ({ ...history }),
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `follower applied settlement`,
+        plan,
+        observe,
+        async () => {
+          await assertRotatedReacquisition({
+            ...plan.history,
+            fails: `none`,
+            newDemand: true,
+            trigger: `source`,
+            demandBeforeSourceRestart: true,
+          })
+          observe(earlyCrossingDemand, true)
+          await assertRotatedReacquisition(
+            { ...plan.history, fails: `none`, newDemand: true },
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            () => observe(deferredPeerApplication, true),
+          )
+        },
+      ),
+    check: (plan, trace, judgment) =>
+      checkFollowerGeneratedReach(
+        [deferredPeerApplication, earlyCrossingDemand],
+        plan,
+        trace,
+        judgment,
+      ),
+    // A regenerated construction must still prove every state it promises.
+    // These corruptions exposed the former semantic-only check on v86.
+    calibrations: [deferredPeerApplication, earlyCrossingDemand].map(
+      (state) => ({
+        name: `a generated construction cannot omit ${state}`,
+        law: `follower generated reach`,
+        history: { constructed: `cross a held peer application` },
+        corrupt: (trace: Parameters<typeof forwardAssertionJudgment>[1]) =>
+          trace.filter(({ checkpoint }) => checkpoint !== state),
+      }),
+    ),
+    reached: (_plan, trace) =>
+      trace
+        .filter(({ value }) => value === true)
+        .map(({ checkpoint }) => checkpoint),
+    timeout: 30_000,
+  })
+
+  const rejectionStates = [
+    `retained AbortError rejected`,
+    `retired ordinary error rejected`,
+    `later owner notice after failed demand retires`,
+  ] as const
+  oracleProperty({
+    id: `persistence.follower-reacquisition-errors`,
+    law: {
+      statement: `Demand retention decides whether a failed reacquisition holds quarantine and reports failure, independently of the rejection value.`,
+      authority: `#2139 design items 2, 3, and 6; #2168 for the remote health frame.`,
+      limits: `Controlled coordinator that preserves error identity; native RPC normalization is a separate premise.`,
+    },
+    owns: [`src/persisted.ts`],
+    histories: {
+      arbitrary: followerReacquisitionErrorInputs,
+      fixedSeeds: [21392],
+      runs: 6,
+      states: rejectionStates,
+      constructed: [
+        {
+          name: `retained and retired error representations`,
+          enters: rejectionStates,
+          build: (history) => ({ ...history }),
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `follower error classification`,
+        plan,
+        observe,
+        async () => {
+          for (const errorRepresentation of followerErrorRepresentations) {
+            for (const retired of [false, true]) {
+              await assertRotatedReacquisition(
+                {
+                  ...plan.history,
+                  errorRepresentation,
+                  fails: retired ? `released` : plan.history.fails,
+                },
+                undefined,
+                (ignored) => {
+                  if (!ignored && errorRepresentation === `abort-error`)
+                    observe(rejectionStates[0], true)
+                  if (ignored && errorRepresentation === `error`)
+                    observe(rejectionStates[1], true)
+                },
+              )
+            }
+          }
+          for (const [fails, failedDemand] of [
+            [`b`, `retain`],
+            [`both`, plan.history.retirement],
+            [`b`, plan.history.retirement],
+          ] as const)
+            await assertRotatedReacquisition(
+              {
+                order: [`a`, `b`],
+                fails,
+                noticeBetween: false,
+                failedDemand,
+                errorRepresentation: `error`,
+              },
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              () => {
+                if (failedDemand !== `retain`) observe(rejectionStates[2], true)
+              },
+            )
+        },
+      ),
+    check: (plan, trace, judgment) =>
+      checkFollowerGeneratedReach(rejectionStates, plan, trace, judgment),
+    // A regenerated construction must still prove every state it promises.
+    // These corruptions exposed the former semantic-only check on v86.
+    calibrations: rejectionStates.map((state) => ({
+      name: `a generated construction cannot omit ${state}`,
+      law: `follower generated reach`,
+      history: { constructed: `retained and retired error representations` },
+      corrupt: (trace: Parameters<typeof forwardAssertionJudgment>[1]) =>
+        trace.filter(({ checkpoint }) => checkpoint !== state),
+    })),
+    reached: (_plan, trace) =>
+      trace
+        .filter(({ value }) => value === true)
+        .map(({ checkpoint }) => checkpoint),
+    timeout: 30_000,
+  })
 
   oracleProperty({
     id: `persistence.rotated-reacquisition`,
     law: {
       statement: `A follower ends scoped recovery only after every reacquisition into the rotated generation succeeds, holding the generation's notices until then, as the reacquisition model predicts.`,
       authority: `RFC #1659, the public persistence and sync contracts, and the law stated beside this test.`,
-      limits: `The rotated reacquisition cells that production satisfies today; the cells that the known limit #2139 covers are known-defect witnesses in persisted-known-defects.test.ts.`,
+      limits: `The exhaustive two-demand grid through the controlled coordinator, including a third demand crossing recovery.`,
     },
     owns: [
       `src/persisted.ts`,
       `src/sqlite-core-adapter.ts`,
       `src/remote-subset-owner.ts`,
     ],
-    histories: rotatedReacquisitionCells,
+    histories: rotatedReacquisitionHistories,
     label: (history) =>
       `ends a follower's scoped recovery only after every reacquisition succeeds: order [ ${history.order.map((demand) => `'${demand}'`).join(`, `)} ], notice between ${history.noticeBetween}, fails ${history.fails}, new demand ${history.newDemand}`,
     resolve: (history) => ({ history }),
@@ -4694,25 +5664,25 @@ describe(`persistedCollectionOptions`, () => {
     check: forwardAssertionJudgment,
     timeout: 10_000,
   })
-  // Two hydrations that both find the claim lost queue work while the
-  // follower reacquires. Their flushes must leave the held notices alone;
-  // otherwise each notice refreshes the scoped demand and the follower spins.
+  // Two callers request hydration while the first old-generation adapter read
+  // is held. Claim loss starts recovery after that read resumes. Their flushes
+  // must leave held notices alone rather than repeatedly refresh the demand.
   const rotatedReacquisitionFixedHistories = [
     {
-      name: `releases held notices when a second rotation supersedes reacquisition as leader`,
-      history: {
-        order: [`a`, `b`],
-        noticeBetween: false,
-        fails: `none`,
-        supersededAsLeader: true,
-      },
-    },
-    {
-      name: `holds a rotated follower's notices when two reads find the claim lost: fails 'a'`,
+      name: `holds a rotated follower's notices for two callers after a held old read: fails 'a'`,
       history: {
         order: [`a`, `b`],
         noticeBetween: false,
         fails: `a`,
+        trigger: `claim-lost-during-reads`,
+      },
+    },
+    {
+      name: `holds a rotated follower's notices for two callers after a held old read and both succeed`,
+      history: {
+        order: [`a`, `b`],
+        noticeBetween: false,
+        fails: `none`,
         trigger: `claim-lost-during-reads`,
       },
     },
@@ -4724,9 +5694,9 @@ describe(`persistedCollectionOptions`, () => {
   oracleProperty({
     id: `persistence.rotated-reacquisition-fixed`,
     law: {
-      statement: `A follower releases held notices when a second rotation supersedes reacquisition as leader, and holds a rotated follower's notices when two reads find the claim lost.`,
+      statement: `When two callers encounter claim loss after a held old-generation read, their flushes leave new-generation notices held until retained reacquisition succeeds.`,
       authority: `RFC #1659, the public persistence and sync contracts, and the law stated beside this test.`,
-      limits: `Two fixed reacquisition histories through the same driver and model.`,
+      limits: `Two invoked callers and one entered old-generation read held before gate release, with and without a retained failure, through the shared controlled driver. This establishes no parallel adapter-read premise.`,
     },
     owns: [
       `src/persisted.ts`,
@@ -4749,10 +5719,10 @@ describe(`persistedCollectionOptions`, () => {
   })
 
   const followerRemoteDemandHistory = fc.record({
-    // Known limit: see #2139. The rotated placement is a fixed history above.
     placement: fc.constantFrom<FollowerRemoteDemandHistory[`placement`]>(
       `direct`,
       `queued`,
+      `rotated`,
       `expired`,
     ),
     apply: fc.constantFrom<FollowerRemoteDemandHistory[`apply`]>(`ok`, `fails`),
@@ -4776,15 +5746,11 @@ describe(`persistedCollectionOptions`, () => {
     histories: {
       arbitrary: followerRemoteDemandHistory,
       runs: 12,
-      fixedSeeds: [],
-      // Every placement that production satisfies today, as named fixed
-      // histories; the rotated placement is a known-defect witness (#2139).
-      fixed: followerRemoteDemandHistories
-        .filter(({ placement }) => placement !== `rotated`)
-        .map((history) => ({
-          name: `settles a follower's remote demand with the owner's applied rows: ${history.placement} broadcast, apply ${history.apply}, ${history.consumer}`,
-          history,
-        })),
+      fixedSeeds: [2128],
+      fixed: followerRemoteDemandHistories.map((history) => ({
+        name: `settles a follower's remote demand with the owner's applied rows: ${history.placement} broadcast, apply ${history.apply}, ${history.consumer}`,
+        history,
+      })),
     },
     resolve: (history) => ({ history }),
     model: recordedAssertionJudgment,
@@ -5363,7 +6329,9 @@ describe(`persistedCollectionOptions`, () => {
   // The ending says how the reserved transaction ends: it `commits`, is
   // `abandoned` (committed with an aborted signal), meets `cleanup` of the
   // Collection, or the route's demand is aborted while it waits (`demand
-  // aborted`); with `source awaits own baseline` the source also awaits
+  // aborted). Cleanup during pullSince crosses both reply orders. A reply
+  // delivered after cleanup cannot start a read from the retired sync run.
+  // With `source awaits own baseline` the source also awaits
   // `hydrateBaseline` inside its reservation. A follow-up delivers, while
   // the route waits, a peer reset and then a pre-reset peer commit whose row
   // the reset superseded. After an aborted demand, the follow-up
@@ -5423,6 +6391,7 @@ describe(`persistedCollectionOptions`, () => {
     truncateReplay: `none` | `before` | `after`
     commitTiming: PersistedReadTiming
     ending: PersistedReadEnding
+    pullReplyAfterCleanup?: true
     // For `owner replies, then the source reserves again`: the microtasks
     // the source takes after the owner replies to commit its reservation,
     // then to reserve a second transaction.
@@ -5441,6 +6410,7 @@ describe(`persistedCollectionOptions`, () => {
     | `reservation opened before the route was admitted`
     | `unreserved transaction committed while recovery waited for pullSince`
     | `reservation opened while recovery waited for pullSince`
+    | `peer reply released after the sync run cleaned up`
     | `reservation opened while a read was in progress`
     | `reservation opened in the route's first publication`
     | `reservation opened before startup settled`
@@ -5712,7 +6682,13 @@ describe(`persistedCollectionOptions`, () => {
     }
   }
 
-  const runPersistedReadHistory = async (history: PersistedReadHistory) => {
+  const runPersistedReadHistory = async (
+    history: PersistedReadHistory,
+    teardownProbe?: {
+      failure: Error
+      beforeTeardown: (pullReleased: boolean) => void
+    },
+  ) => {
     const { syncMode, route, operation, commitTiming, ending, followUp } =
       history
     const fixtureRows = createPersistedReadRows()
@@ -5839,6 +6815,14 @@ describe(`persistedCollectionOptions`, () => {
         ? { entered: createEventGate(), release: createEventGate() }
         : undefined
     const pullHold = pullSinceHold
+    let pullReplyReleased = false
+    if (pullHold) {
+      const release = pullHold.release.resolve
+      pullHold.release.resolve = () => {
+        pullReplyReleased = true
+        release()
+      }
+    }
     coordinator.pullSince =
       route === `seq-gap`
         ? undefined
@@ -6028,6 +7012,9 @@ describe(`persistedCollectionOptions`, () => {
         : []),
       ...(commitTiming === `open during pullSince`
         ? ([`reservation opened while recovery waited for pullSince`] as const)
+        : []),
+      ...(history.pullReplyAfterCleanup
+        ? ([`peer reply released after the sync run cleaned up`] as const)
         : []),
       ...(commitTiming === `open during the read`
         ? ([`reservation opened while a read was in progress`] as const)
@@ -6455,7 +7442,7 @@ describe(`persistedCollectionOptions`, () => {
           )
           beginReservedSourceStep()
           reach.reach(`reservation opened while recovery waited for pullSince`)
-          pullHold!.release.resolve()
+          if (!history.pullReplyAfterCleanup) pullHold!.release.resolve()
         } else if (commitTiming === `open before admission`) {
           // The reservation opened before the route was admitted.
           releasePersistence.resolve()
@@ -6518,9 +7505,16 @@ describe(`persistedCollectionOptions`, () => {
           cleanupStarted = true
           reservationOpen = false
           await atPersistedOracleCheckpoint(
-            collection.cleanup(),
+            teardownProbe
+              ? Promise.reject(teardownProbe.failure)
+              : collection.cleanup(),
             `cleanup settles while the route waits`,
           )
+          if (history.pullReplyAfterCleanup) {
+            pullHold!.release.resolve()
+            await persistenceQuiesced(`retired pull reply returned`)
+            reach.reach(`peer reply released after the sync run cleaned up`)
+          }
         } else {
           if (ending === `demand aborted`) {
             abortDemand.abort()
@@ -6571,7 +7565,7 @@ describe(`persistedCollectionOptions`, () => {
         await flushAsyncWork()
         subscription.unsubscribe()
         reach.assertReached()
-        oracleAssertion('existing comparison at 6305', () =>
+        oracleAssertion(`retired sync does not start persisted reads`, () =>
           expect({ status: collection.status, readsAfterCleanup }).toEqual({
             status: `cleaned-up`,
             readsAfterCleanup: [],
@@ -6769,6 +7763,13 @@ describe(`persistedCollectionOptions`, () => {
       throw error
     } finally {
       releasePersistence.resolve()
+      pullHold?.release.resolve()
+      if (teardownProbe) {
+        // Observe the existing teardown before rescue. The diagnostic must
+        // fail for an orphaned reply without itself retaining that reply.
+        teardownProbe.beforeTeardown(pullReplyReleased)
+        pullHold?.release.resolve()
+      }
       await cleanupPersistedOracle(
         [
           ...(demandRoute
@@ -6781,6 +7782,62 @@ describe(`persistedCollectionOptions`, () => {
       )
     }
   }
+
+  // This fixture law concerns every failure at the held cleanup cut. It is
+  // separate from the product's successful late-reply ordering law above.
+  oracleProperty({
+    id: `persistence.persisted-read-failure-teardown`,
+    owns: [
+      `src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`,
+    ],
+    law: {
+      statement: `Failure at cleanup cannot retain the fixture's held peer reply, and teardown preserves the original failure.`,
+      authority: `ORC-010 failure fidelity and resource release.`,
+      limits: `One injected cleanup rejection after actual pull entry; rescue occurs only after the release observation.`,
+    },
+    histories: [
+      {
+        syncMode: `on-demand`,
+        route: `seq-gap pull`,
+        operation: `insert`,
+        truncateReplay: `none`,
+        commitTiming: `open during pullSince`,
+        ending: `cleanup`,
+        followUp: `none`,
+        pullReplyAfterCleanup: true,
+      } as PersistedReadHistory,
+    ],
+    model: () => ({ released: true, preserved: true }),
+    driver: async (history, observe) => {
+      const failure = new Error(`injected cleanup rejection`)
+      let released: boolean | undefined
+      let caught: unknown
+      try {
+        await runPersistedReadHistory(history, {
+          failure,
+          beforeTeardown: (value) => {
+            released = value
+          },
+        })
+      } catch (error) {
+        caught = error
+      }
+      observe(`failure teardown`, { released, preserved: caught === failure })
+    },
+    check: (_history, trace, expected) => {
+      const result = trace[0]?.value as typeof expected | undefined
+      return result?.released === expected.released &&
+        result.preserved === expected.preserved
+        ? { kind: `pass` as const }
+        : {
+            kind: `violation` as const,
+            law: `held reply released on failure`,
+            checkpoint: `failure teardown`,
+            difference: JSON.stringify(result),
+          }
+    },
+    timeout: 30_000,
+  })
 
   // Row-algebra cross: the original routes and timings, every operation and
   // truncate replay, with a reservation that commits.
@@ -6872,8 +7929,8 @@ describe(`persistedCollectionOptions`, () => {
     { syncMode: `eager`, route: `seq-gap deltas` },
     { syncMode: `eager`, route: `targeted` },
   ] as const
-  const reservationHistories = reservationRoutes.flatMap(
-    ({ syncMode, route }) =>
+  const reservationHistories = reservationRoutes
+    .flatMap(({ syncMode, route }) =>
       (
         [
           `after read`,
@@ -6971,7 +8028,13 @@ describe(`persistedCollectionOptions`, () => {
           })),
         )
       }),
-  )
+    )
+    .flatMap((history) =>
+      history.commitTiming === `open during pullSince` &&
+      history.ending === `cleanup`
+        ? [history, { ...history, pullReplyAfterCleanup: true as const }]
+        : [history],
+    )
   // The follower window: a second reservation after the owner replied.
   const reReserveHistories = Array.from({ length: 9 }, (_, commitDelay) =>
     Array.from(
@@ -7028,7 +8091,7 @@ describe(`persistedCollectionOptions`, () => {
     ],
     histories: reservationHistories,
     label: (history) =>
-      `keeps reserved commits and their neighbours lawful (${history.syncMode}, ${history.route}, timing=${history.commitTiming}, ending=${history.ending}, follow-up=${history.followUp})`,
+      `keeps reserved commits and their neighbours lawful (${history.syncMode}, ${history.route}, timing=${history.commitTiming}, ending=${history.ending}, follow-up=${history.followUp}${history.pullReplyAfterCleanup ? `, reply after cleanup` : ``})`,
     resolve: (history) => ({ history }),
     model: recordedAssertionJudgment,
     driver: (plan, observe) =>
@@ -7039,6 +8102,98 @@ describe(`persistedCollectionOptions`, () => {
         () => runPersistedReadHistory(plan.history),
       ),
     check: forwardAssertionJudgment,
+  })
+
+  // A later notice may coalesce data from earlier peer invalidations. It may
+  // not let the original routed load fulfill without its establishing row.
+  // Each construction keeps randomized row fields, demand and task delays.
+  // Reach is checked on every generated trace as well as constructed units.
+  const checkReservedNoticeSettlement = (
+    plan: { history: typeof reservedNoticeRegression },
+    trace: Parameters<typeof forwardAssertionJudgment>[1],
+    judgment: ReturnType<typeof recordedAssertionJudgment>,
+  ): ReturnType<typeof forwardAssertionJudgment> => {
+    const semantic = forwardAssertionJudgment(plan, trace, judgment)
+    if (semantic.kind === `violation`) return semantic
+    const reached = trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `reserved owner notice state` &&
+        value === reservedNoticeState(plan.history),
+    )
+    return reached
+      ? semantic
+      : {
+          kind: `violation`,
+          checkpoint: `complete generated reserved owner history`,
+          law: `reserved notice settlement reach`,
+          difference: `missing ${reservedNoticeState(plan.history)}`,
+        }
+  }
+  oracleProperty({
+    id: `persistence.persisted-read-notice-settlement`,
+    law: {
+      statement: `A follower load fulfills only with its owner's complete applied row, including while several later notices arrive around a deferred establishing notice. At a held unrelated scan, the caller may remain pending or already have that correct result.`,
+      authority: `ARCHITECTURE.md law 7, reserveCommitTurn in packages/db/src/types.ts, and the #2226/#2265 reservation decisions beside the primary persisted-read model.`,
+      limits: `Controlled coordinator and recording adapter with two to five notices, a cancelled unrelated subset read, and a held persisted-row scan. Progress may come from a delayed rejected scope result or the cancelled load's settlement. This does not require every peer notice to publish or establish native channel delivery.`,
+    },
+    owns: [`src/persisted.ts`],
+    histories: {
+      arbitrary: reservedNoticeInputs,
+      fixedSeeds: [22263],
+      runs: 8,
+      states: reservedNoticeStates,
+      constructed: [2, 3, 4, 5].map((noticeCount) => ({
+        name: `${noticeCount} deferred owner notices`,
+        enters: [reservedNoticeStates[noticeCount - 2]!],
+        build: (history: typeof reservedNoticeRegression) => ({
+          ...history,
+          ownerRow: { ...history.ownerRow },
+          noticeCount,
+        }),
+      })),
+      fixed: [
+        {
+          name: `minimal three-notice owner settlement`,
+          history: reservedNoticeRegression,
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `reserved follower applied settlement`,
+        plan,
+        observe,
+        () =>
+          assertFollowerReservedNotices(
+            plan.history,
+            () =>
+              observe(
+                `reserved owner notice state`,
+                reservedNoticeState(plan.history),
+              ),
+            (progress) => observe(`reserved owner progress boundary`, progress),
+          ),
+      ),
+    check: checkReservedNoticeSettlement,
+    calibrations: [2, 3, 4, 5].map((noticeCount) => ({
+      name: `${noticeCount} notices cannot omit their held application state`,
+      history: { constructed: `${noticeCount} deferred owner notices` },
+      law: `reserved notice settlement reach`,
+      corrupt: (trace: Parameters<typeof forwardAssertionJudgment>[1]) =>
+        trace.filter(
+          ({ checkpoint }) => checkpoint !== `reserved owner notice state`,
+        ),
+    })),
+    reached: (_plan, trace) =>
+      trace.flatMap(({ checkpoint, value }) =>
+        checkpoint === `reserved owner notice state` &&
+        typeof value === `string`
+          ? [value]
+          : [],
+      ),
+    timeout: 10_000,
   })
 })
 
@@ -7283,6 +8438,18 @@ describe(`hydration source durability routing`, () => {
       : []
     const modelTransactions = structuredClone(transactions)
     const adapter = createRecordingAdapter(structuredClone(baseline))
+    const peerAfterCrash =
+      phase === `after-ready` && failAt !== undefined
+        ? createCoordinatorHarness()
+        : undefined
+    const coordinator =
+      peerAfterCrash &&
+      Object.assign(new SingleProcessCoordinator(), {
+        subscribe: peerAfterCrash.subscribe,
+        pullSince: peerAfterCrash.pullSince!,
+      })
+    let readAfterCrash = false
+    let readsFromCrashedRun = 0
     let readEntered = createDeferred()
     let releaseRead = createDeferred()
     let holdRead = phase === `startup`
@@ -7297,10 +8464,19 @@ describe(`hydration source durability routing`, () => {
       return snapshot
     }
     adapter.loadResumeSnapshot = async (...args) => {
+      if (readAfterCrash) readsFromCrashedRun++
       const result = await resume(...args)
       return args[1]?.includeRows === false ? result : held(result)
     }
-    adapter.loadSubset = async (...args) => held(await load(...args))
+    adapter.loadSubset = async (...args) => {
+      if (readAfterCrash) readsFromCrashedRun++
+      return held(await load(...args))
+    }
+    const readMetadata = adapter.loadCollectionMetadata!.bind(adapter)
+    adapter.loadCollectionMetadata = async (...args) => {
+      if (readAfterCrash) readsFromCrashedRun++
+      return readMetadata(...args)
+    }
     const durableTransactions =
       expectedDurableHydrationTransactions(modelTransactions)
     const admissions = durableTransactions.map(() => createDeferred())
@@ -7337,7 +8513,7 @@ describe(`hydration source durability routing`, () => {
             return { loadSubset: () => true }
           },
         },
-        persistence: { adapter },
+        persistence: { adapter, coordinator },
       }),
     )
     const preload = (
@@ -7593,6 +8769,53 @@ describe(`hydration source durability routing`, () => {
             ),
           ),
         )
+        if (peerAfterCrash) {
+          // The failing run relinquishes its authority, while a peer may
+          // still commit to the same database under a later leader term.
+          const peer = { id: `peer`, title: `later peer write` }
+          const version = failAt + 2
+          await store(
+            { kind: `eager`, collectionId: `hydration-source-routing` },
+            {
+              txId: `after-crash`,
+              term: 2,
+              seq: 1,
+              rowVersion: version,
+              mutations: [{ type: `insert`, key: peer.id, value: peer }],
+            },
+          )
+          readAfterCrash = true
+          peerAfterCrash.setPullSinceResponse({
+            type: `rpc:pullSince:res`,
+            rpcId: `after-crash`,
+            ok: true,
+            latestTerm: 2,
+            latestSeq: 1,
+            latestRowVersion: version,
+            requiresFullReload: true,
+          })
+          peerAfterCrash.emit(
+            {
+              type: `tx:committed`,
+              term: 2,
+              seq: 1,
+              txId: `after-crash`,
+              latestRowVersion: version,
+              requiresFullReload: true,
+            },
+            `remote-node`,
+            `hydration-source-routing`,
+          )
+          await flushAsyncWork()
+          oracleAssertion(
+            `a peer notice cannot restart a crashed persistence run`,
+            () => {
+              expect(readsFromCrashedRun).toBe(0)
+              expect(collection.status).toBe(`crashed`)
+              expect(collection._lifecycle.getSyncError()).toBe(rejected.reason)
+            },
+          )
+        }
       } else {
         await atPersistedOracleCheckpoint(preload, `Collection readiness`)
         const expected = hydrationSourceSnapshot(baseline, modelTransactions)

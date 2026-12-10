@@ -4,12 +4,12 @@ import {
   persistedPeerGrammar,
   persistedReadSeedGrammar,
 } from '../../db/tests/sync-metadata-session-oracle'
-import { createSQLiteDriver } from './sync-metadata-session-sqlite-driver'
+import { createSQLiteRecoveryDriver } from './sync-metadata-session-sqlite-recovery-driver'
 
 it(`reports a failed scoped trace read without rejecting the durable commit`, async () => {
   const failure = new Error(`durable metadata trace read failed`)
   let scopedRead = false
-  const driver = await createSQLiteDriver(persistedReadSeedGrammar, {
+  const driver = await createSQLiteRecoveryDriver(persistedReadSeedGrammar, {
     beforeMetadataTraceRead: (scoped) => {
       if (scoped) {
         scopedRead = true
@@ -41,7 +41,7 @@ it(`reports a failed scoped trace read without rejecting the durable commit`, as
 })
 
 it(`reports when a held subset request settles before it reaches storage`, async () => {
-  const driver = await createSQLiteDriver(persistedPeerGrammar)
+  const driver = await createSQLiteRecoveryDriver(persistedPeerGrammar)
   try {
     // Eager sync has no subset reader, so this request settles immediately.
     driver.hold(false, true)

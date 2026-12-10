@@ -23,7 +23,8 @@ import {
 
 describe(`row metadata composition oracle`, () => {
   it(`enumerates every legal one-key history of up to three writes`, () => {
-    expect(histories).toHaveLength(1457)
+    // Decision 23 removes the histories that set metadata for a missing row.
+    expect(histories).toHaveLength(1312)
     const labels = new Set(
       histories.map(
         ({ start, sequence }) =>
@@ -34,14 +35,16 @@ describe(`row metadata composition oracle`, () => {
     // Named witnesses for each write rule must remain in the grammar.
     for (const witness of [
       `present-with-metadata: delete+metadata`,
-      `absent: set, insert`,
+      `present-without-metadata: set, delete, insert`,
       `absent: insert+metadata, set`,
       `present-with-metadata: update`,
-      `present-without-metadata: delete, set`,
       `present-with-metadata: reinsert`,
       `absent: insert+metadata, reinsert`,
     ])
       expect(labels).toContain(witness)
+    // The sync API refuses a set for a missing row (decision 23).
+    expect(labels).not.toContain(`absent: set`)
+    expect(labels).not.toContain(`present-without-metadata: delete, set`)
     expect(labels).not.toContain(`absent: update`)
     expect(labels).not.toContain(`absent: reinsert`)
     expect(labels).not.toContain(`present-with-metadata: insert`)
@@ -77,7 +80,7 @@ describe(`row metadata composition oracle`, () => {
 
   it(`enumerates rebuilt histories against every earlier write`, () => {
     // 1457 after a key-2 update, plus 310 after a key-1 write.
-    expect(rebuiltHistories).toHaveLength(1767)
+    expect(rebuiltHistories).toHaveLength(1597)
     expect(
       rebuiltHistories.some(
         ({ earlier, sequence }) =>
@@ -91,16 +94,17 @@ describe(`row metadata composition oracle`, () => {
   it(`enumerates nested histories for every nested write`, () => {
     const labels = new Set(nestedHistories.map(describeNested))
     // 275 sequences for each of the seven nested variants.
-    expect(nestedHistories).toHaveLength(1925)
+    expect(nestedHistories).toHaveLength(1160)
     expect(labels.size).toBe(nestedHistories.length)
     // Each variant must keep the writes that reclassify or reorder positions.
     for (const witness of [
       `present-with-metadata, nested delete: set, insert`,
-      `absent, nested insert: set, insert`,
-      `absent, nested seed: set, insert`,
+      `absent, nested insert: insert, set`,
+      `absent, nested seed: insert, set`,
+      `present-with-metadata, nested delete: set`,
       `absent, nested insert+set: insert+metadata`,
       `present-without-metadata, nested delete: insert, set, delete`,
-      `absent, nested insert: set, truncate, insert`,
+      `absent, nested insert: insert, set, truncate`,
       `absent, nested seed: insert, update, set`,
     ])
       expect(labels).toContain(witness)
@@ -122,16 +126,30 @@ describe(`row metadata composition oracle`, () => {
         start: `absent`,
         nested: `insert`,
         nestedSet: false,
-        sequence: [{ kind: `set` }, { kind: `insert`, metadata: false }],
+        sequence: [
+          { kind: `insert`, metadata: false },
+          { kind: `set` },
+          { kind: `insert`, metadata: false },
+        ],
       }),
-    ).toEqual(writeMetadata(0))
-    // T1's insert replaces the seeded row, so it clears T1's earlier set.
+    ).toEqual(writeMetadata(1))
+    // A set that applies after the nested delete lands on a missing row and
+    // is dropped (decision 23).
+    expect(
+      expectedNestedMetadata({
+        start: `present-with-metadata`,
+        nested: `delete`,
+        nestedSet: false,
+        sequence: [{ kind: `set` }],
+      }),
+    ).toBeUndefined()
+    // T1's insert replaces the seeded row, so it clears the seed's metadata.
     expect(
       expectedNestedMetadata({
         start: `absent`,
         nested: `seed`,
         nestedSet: false,
-        sequence: [{ kind: `set` }, { kind: `insert`, metadata: false }],
+        sequence: [{ kind: `insert`, metadata: false }],
       }),
     ).toBeUndefined()
     // T1 applies after the nested set, so T1's later write wins.

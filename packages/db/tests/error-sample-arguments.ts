@@ -51,6 +51,7 @@ export const errorSampleArguments: Record<string, Array<Array<unknown>>> = {
     ['key-1', 'collection-1', { hasCustomGetKey: true, hasDistinct: true }],
     ['key-1', 'collection-1', { hasCustomGetKey: true, hasJoins: true }],
   ],
+  MissingSyncRowError: [[123, 'collection-1']],
   MissingUpdateArgumentError: [[]],
   NoKeysPassedToUpdateError: [[]],
   UpdateKeyNotFoundError: [['key-1']],

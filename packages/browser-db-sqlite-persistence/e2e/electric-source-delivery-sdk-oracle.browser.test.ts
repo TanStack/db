@@ -1,0 +1,106 @@
+// @vitest-environment node
+import { afterAll, beforeAll } from 'vitest'
+import { startAdapterChromium } from '../tests/adapter-chromium-host'
+import { receiveElectricGuardedAdmissionOPFS } from '../tests/electric-guarded-admission-receiving'
+import { registerElectricResetDelivery } from '../tests/electric-reset-delivery-oracle'
+import { registerElectricGuardedAdmission } from '../../electric-db-collection/tests/electric-guarded-admission-oracle'
+import { registerElectricCausalOutage } from '../../electric-db-collection/tests/electric-causal-outage-oracle'
+import { registerElectricDelivery } from '../tests/electric-source-delivery-sdk-oracle'
+import type {} from './electric-source-delivery-sdk.opfs'
+
+let browser: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
+beforeAll(async () => {
+  browser = await startAdapterChromium({
+    entry: `/packages/browser-db-sqlite-persistence/e2e/electric-source-delivery-sdk.opfs.html`,
+    ready: `runElectricDelivery`,
+  })
+}, 120_000)
+afterAll(async () => {
+  await browser?.close()
+}, 120_000)
+
+registerElectricDelivery(
+  async (plan) => {
+    if (!browser) throw new Error(`Electric receiving browser did not start`)
+    const { browserErrors, ...observation } = await browser.captureFreshHistory(
+      (page) =>
+        page.evaluate((input) => window.runElectricDelivery(input), plan),
+    )
+    return {
+      ...observation,
+      cleanupErrors: [...observation.cleanupErrors, ...browserErrors],
+    }
+  },
+  {
+    id: `browser.electric-source-delivery-sdk.opfs`,
+    host: `Chromium OPFS with Browser coordination`,
+    owns: [
+      `src/browser-persistence.ts`,
+      `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
+    ],
+  },
+)
+
+registerElectricResetDelivery(
+  async (plan) => {
+    if (!browser) throw new Error(`Electric receiving browser did not start`)
+    const { browserErrors, ...observation } = await browser.captureFreshHistory(
+      (page) =>
+        page.evaluate((input) => window.runElectricResetDelivery(input), plan),
+    )
+    return {
+      ...observation,
+      cleanupErrors: [...observation.cleanupErrors, ...browserErrors],
+    }
+  },
+  {
+    id: `browser.electric-reset-delivery-sdk.opfs`,
+    host: `Chromium OPFS with Browser coordination`,
+    owns: [
+      `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
+    ],
+  },
+)
+
+registerElectricGuardedAdmission(
+  async (plan) => {
+    if (!browser) throw new Error(`Electric receiving browser did not start`)
+    return receiveElectricGuardedAdmissionOPFS(browser, plan)
+  },
+  {
+    id: `browser.electric-guarded-admission-sdk.opfs`,
+    host: `installed Electric SDK, controlled HTTP and real Chromium OPFS with two Browser coordinators`,
+    owns: [
+      `src/browser-persistence.ts`,
+      `src/browser-coordinator.ts`,
+      `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
+    ],
+  },
+)
+
+registerElectricCausalOutage(
+  async (history, fault) => {
+    if (!browser)
+      throw new Error(`Electric causal-health receiving browser did not start`)
+    const result = await browser.captureFreshHistory((page) =>
+      page.evaluate(
+        (input) => window.runElectricCausalOutage(input.history, input.fault),
+        { history, fault },
+      ),
+    )
+    const { browserErrors, ...recording } = result
+    return {
+      ...recording,
+      cleanupErrors: [...recording.cleanupErrors, ...browserErrors],
+    }
+  },
+  {
+    id: `browser.electric-causal-outage-sdk.opfs`,
+    host: `installed Electric SDK and real Chromium OPFS with a Browser coordinator`,
+    owns: [
+      `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
+      `../db-sqlite-persistence-core/src/persisted.ts#createWrappedSyncConfig`,
+      `src/browser-coordinator.ts#BrowserCollectionCoordinator.requestApplyCommittedTx`,
+    ],
+  },
+)

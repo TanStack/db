@@ -90,7 +90,7 @@ it.each(
         ),
       )
       await flushPromises()
-      for (const view of views) expect([...view.values()]).toEqual([1])
+      for (const view of views) expect([...view.values()]).toEqual([2])
       // Distinct logical owners may share one adapter resource. Retiring one
       // must never stop it while another successful owner still holds a lease.
       if (owners === 2) expect(stops).toBe(0)
@@ -111,8 +111,7 @@ it.each(
         ),
       )
       await flushPromises()
-      for (const view of views)
-        expect([...view.values()]).toEqual([outcome === `resolve` ? 2 : 1])
+      for (const view of views) expect([...view.values()]).toEqual([2])
 
       generation = 3
       sync.begin()

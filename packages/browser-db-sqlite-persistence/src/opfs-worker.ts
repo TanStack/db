@@ -257,8 +257,27 @@ async function executeSqlInWorker(
     }
 
     let columns = [...sqlite3.column_names(statement)]
+    const startedInAutocommit = sqlite3.get_autocommit(dbHandle) !== 0
+    let firstStep = true
     for (;;) {
-      const stepResult = await sqlite3.step(statement)
+      const stepResult = await sqlite3
+        .step(statement)
+        .catch((error: unknown) => {
+          // A handoff can exhaust wa-sqlite's internal lock attempts. SQLite
+          // permits retrying this prepared statement before it returns a row.
+          // BUSY can roll back an explicit transaction, so both autocommit cuts
+          // are required before retrying outside a transaction.
+          if (
+            !firstStep ||
+            !startedInAutocommit ||
+            !(error instanceof SQLite.SQLiteError) ||
+            error.code !== SQLite.SQLITE_BUSY ||
+            sqlite3.get_autocommit(dbHandle) === 0
+          )
+            throw error
+          return sqlite3.step(statement)
+        })
+      firstStep = false
 
       if (stepResult === SQLITE_ROW) {
         if (columns.length === 0) {
