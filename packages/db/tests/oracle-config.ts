@@ -728,6 +728,7 @@ const staticOracleProperties = [
   `source-health.on-demand`,
   `source-health.lazy-demand`,
   `source-health.request-errors`,
+  `live-query-dependency.atomic-publication`,
   `trailbase.page-event`,
   `electric.bound-descriptor-history`,
   `electric.persisted-tag-history`,

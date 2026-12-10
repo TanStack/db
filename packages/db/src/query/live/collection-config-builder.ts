@@ -19,7 +19,7 @@ import { findProblems } from '../../collection/health-tree.js'
 import { isFailedStatus } from '../../live-query-primitives.js'
 import { reducePublicKeys } from './public-key-reduction.js'
 import { CollectionSubscriber } from './collection-subscriber.js'
-import { getCollectionBuilder } from './collection-registry.js'
+import { getBuilderFromConfig } from './collection-registry.js'
 import { LIVE_QUERY_INTERNAL } from './internal.js'
 import { scheduleQueryGraphRun } from './graph-scheduler.js'
 import { hasPendingJoinedWork as hasPendingJoinedSourceWork } from './on-demand-runtime.js'
@@ -112,7 +112,6 @@ export type LiveQueryCollectionUtils = UtilsRecord & {
    * @returns The current window settings, or `undefined` if the query is not windowed
    */
   getWindow: () => { offset: number; limit: number } | undefined
-  [LIVE_QUERY_INTERNAL]: LiveQueryInternalUtils
 }
 
 // Global counter for auto-generated collection IDs
@@ -399,12 +398,6 @@ export class CollectionConfigBuilder<
         },
         setWindow: this.setWindow.bind(this),
         getWindow: this.getWindow.bind(this),
-        [LIVE_QUERY_INTERNAL]: {
-          getBuilder: () => this,
-          hasCustomGetKey: !!this.config.getKey,
-          hasJoins: this.hasJoins(this.query),
-          hasDistinct: !!this.query.distinct,
-        },
       },
     }
   }
@@ -979,6 +972,11 @@ export class CollectionConfigBuilder<
    */
   scheduleGraphRun(options?: { contextId?: SchedulerContextId }) {
     if (!this.currentSyncConfig || !this.currentSyncState) {
+      // A dependent schedules this graph before its own (with options). A
+      // dependency with no sync run has no graph to run: its sync start is
+      // still deferred, and it schedules its own runs when it starts, or it
+      // was cleaned up, and its next sync run starts with a fresh graph.
+      if (options) return
       throw new Error(
         devBuild() && process.env.NODE_ENV !== `production`
           ? `scheduleGraphRun called without active sync run. This should not happen.`
@@ -1003,10 +1001,21 @@ export class CollectionConfigBuilder<
     )
   }
 
-  private getSyncConfig(): SyncConfig<TResult> {
+  // The sync config carries the builder: a caller that spreads the options and
+  // replaces their utils still keeps `sync`, and an object spread of `sync`
+  // copies this enumerable symbol.
+  private getSyncConfig(): SyncConfig<TResult> & {
+    [LIVE_QUERY_INTERNAL]: LiveQueryInternalUtils
+  } {
     return {
       rowUpdateMode: `full`,
       sync: this.syncFn.bind(this),
+      [LIVE_QUERY_INTERNAL]: {
+        getBuilder: () => this,
+        hasCustomGetKey: !!this.config.getKey,
+        hasJoins: this.hasJoins(this.query),
+        hasDistinct: !!this.query.distinct,
+      },
     }
   }
 
@@ -1595,7 +1604,7 @@ export class CollectionConfigBuilder<
       const { sourceId, alias, collection } = source
       const collectionId = collection.id
 
-      const dependencyBuilder = getCollectionBuilder(collection)
+      const dependencyBuilder = getBuilderFromConfig(collection.config)
       if (dependencyBuilder && dependencyBuilder !== this) {
         this.builderDependencies.add(dependencyBuilder)
       }
