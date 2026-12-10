@@ -74,11 +74,11 @@
     }
   },
   "devDependencies": {
-    "@react-native-community/netinfo": "11.5.2",
+    "@react-native-community/netinfo": ">=11.0.0",
     "@tanstack/db": "workspace:*",
     "@types/node": "^25.2.2",
     "eslint": "^9.39.5",
-    "react-native": "0.89.0",
+    "react-native": ">=0.70.0",
     "typescript": "^5.9.2",
     "vitest": "^5.1.2"
   }

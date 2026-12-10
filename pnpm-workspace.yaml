@@ -6,6 +6,10 @@ trustPolicy: 'no-downgrade'
 trustPolicyExclude:
   # Babel, ESLint React, and Istanbul still require semver 6, whose last release lacks provenance.
   - 'semver@6.3.1'
+  # Solid 1.x releases are published by hand without provenance. Solid 2.x uses
+  # trusted publishing and was released earlier, so pnpm reads 1.9.20 as a
+  # downgrade. Earlier 1.9.x releases have the same publisher and no provenance.
+  - 'solid-js@1.9.20'
 
 packages:
   - packages/**
@@ -17,23 +21,23 @@ overrides:
   # campaigns and fast-check's types on the version the oracles use.
   '@fast-check/vitest>fast-check': '^4.11.0'
   # Chokidar 4.0.2 and 4.0.3 fail the trust policy; 4.0.1 satisfies v4 consumers.
-  'chokidar@^4.0.0': '4.0.3'
+  'chokidar@^4.0.0': '4.0.1'
   # UUID 13.0.2 includes the security fix and retains trusted publishing evidence.
   'trailbase>uuid': '13.0.2'
-  metro: '0.88.2'
-  metro-babel-transformer: '0.88.2'
-  metro-cache: '0.88.2'
-  metro-cache-key: '0.88.2'
-  metro-config: '0.88.2'
-  metro-core: '0.88.2'
-  metro-file-map: '0.88.2'
-  metro-minify-terser: '0.88.2'
-  metro-resolver: '0.88.2'
-  metro-runtime: '0.88.2'
-  metro-source-map: '0.88.2'
-  metro-symbolicate: '0.88.2'
-  metro-transform-plugins: '0.88.2'
-  metro-transform-worker: '0.88.2'
+  metro: '0.82.5'
+  metro-babel-transformer: '0.82.5'
+  metro-cache: '0.82.5'
+  metro-cache-key: '0.82.5'
+  metro-config: '0.82.5'
+  metro-core: '0.82.5'
+  metro-file-map: '0.82.5'
+  metro-minify-terser: '0.82.5'
+  metro-resolver: '0.82.5'
+  metro-runtime: '0.82.5'
+  metro-source-map: '0.82.5'
+  metro-symbolicate: '0.82.5'
+  metro-transform-plugins: '0.82.5'
+  metro-transform-worker: '0.82.5'
 
 allowBuilds:
   better-sqlite3: true
