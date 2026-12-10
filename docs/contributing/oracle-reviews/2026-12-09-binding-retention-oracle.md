@@ -257,20 +257,23 @@ The first gap check to own Angular's `injectLiveQuery` (after-run
   `vi.resetModules()` does not reload those modules. Reproduction with
   `--only index.ts:M2,M3,M4,M6`: M2 is killed, and M3, M4 and M6 fail with
   `ngDevMode is not defined`, with both pools. Three setup-file workarounds
-  failed, and none is kept. 88 of 120 mutants cannot be judged until it is
-  fixed.
+  failed, and none is kept. In the final runs, 93 of 120 mutants cannot be
+  judged until it is fixed.
 
 Allowance (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-09),
 tracked in [#2553](https://github.com/TanStack/db/issues/2553): this pull
 request ships with the remaining anchored `injectLiveQuery` gaps listed
-in "Gap reports". They are the 88 blocked mutants and five survivors, which
-belong to the status-flag and pooling family conversions:
+in "Gap reports". In the final runs they are 93 mutants that the gap runner
+cannot judge and three survivors, which belong to the status-flag and pooling
+family conversions:
 
-- `index.ts:M5`: `pool` dropped;
 - `index.ts:M57`: an idle supplied Collection reads as `disabled`;
 - `index.ts:M76`: a data read before the first effect;
-- `index.ts:M109`: a disabled query's `isReady`;
-- `index.ts:M117`: `isCleanedUp`.
+- `index.ts:M109`: a disabled query's `isReady`.
+
+An earlier run (`a29064432a1e`) also reported `index.ts:M5` (`pool` dropped)
+and `index.ts:M117` (`isCleanedUp`) as survivors. In the final runs both are
+setup errors under TanStack/oracles#430, so they stay in the same allowance.
 
 ## Limits
 
@@ -332,8 +335,10 @@ passed after the driver-race fix.
 
 ## Gap reports
 
-Before: `origin/main` `37f544e32`. After: this branch. Both use seed 2541,
-two contexts, and 300000 ms limits:
+Before: `origin/main` `37f544e32`. After: this branch at `1ad67d78e`, rerun
+after the CodeRabbit fixes. The last commit, `9635259d1`, only adds checks
+and relaxes none, so its kills can only equal or exceed these. Both use seed
+2541, two contexts, and 300000 ms limits:
 
 ```sh
 pnpm gap-report --package packages/<adapter> --source <hook source> --seed 2541 --contexts 2 \
@@ -349,8 +354,26 @@ before-run had.
 | preact-db | `35002b00858d` (provisional) | `bce59cac32dd` (provisional) | blocked 1, crashed 20, killed 18, survived 13 | blocked 1, killed 41, survived 10 | 52 | 0 | 23 |
 | solid-db | `02ac2a266e26` | `29310619aa3a` | crashed 33, killed 36, survived 76, unreached 49 | crashed 1, killed 98, setup-error 1, survived 77, unreached 17 | 194 | 0 | 62 |
 | vue-db | `7e9abb5c962e` | `c9c7f84f1e65` | crashed 18, killed 14, survived 60, unreached 13 | crashed 2, killed 66, survived 33, unreached 4 | 105 | 0 | 52 |
-| angular-db | refused: no owner on main | `b6ccfd959e26` | none owned | killed 24, setup-error 93, survived 3 | — | 0 | — |
-| react-db | `10b76a60d81d` (provisional) | pending | blocked 32, crashed 6, killed 101, survived 103, timeout 2 | pending | | | |
+| angular-db | refused: no owner on main | `a94c471d0177` | none owned | killed 24, setup-error 93, survived 3 | — | 0 | — |
+| react-db | `10b76a60d81d` (provisional) | `77349ae8a626` (provisional) | blocked 32, crashed 6, killed 101, survived 103, timeout 2 | blocked 32, crashed 5, killed 101, survived 104, timeout 2 | 244 | 0 (see below) | 1 |
+
+The run ids hash each package's own inputs, so Svelte, Preact, Solid and
+Vue keep the ids of their earlier after-runs. Their outcomes match those
+runs mutant for mutant. Angular's id changed because its input oracle
+changed; its outcomes did not.
+
+React kept 101 kills. `useLiveQuery.ts:M135` (`if (inputIsCollection)`
+forced false) went from crashed to killed. `useLiveQuery.ts:M85` in
+`prepareDerivedQuery` (`profiler.maxMs` set to `undefined`) went from killed
+to survived. Its before-run killer was `react.cache-first-registration`, a
+file this branch does not change, and `src` is unchanged. The mutant fails
+only when the derived-identity hot-path warning fires, and that warning
+fires on wall-clock thresholds, once per call site. Run alone with
+`--only useLiveQuery.ts:M85`, it survived 3 of 3 times at `37f544e32` and
+3 of 3 times at `1ad67d78e`. The killer file alone, on the laptop, passes all
+1153 tests against it. The before-run kill was a timing accident on a busy
+host, not a kill that this branch lost. The mutant is an open gap on `main`
+in a function that this pull request does not change.
 
 The provisional runs come from oracle files that already fail on `main`
 under the gap runner. `bound-schema-options-oracle` fails every test with
