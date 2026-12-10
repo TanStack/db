@@ -390,15 +390,11 @@ export class CollectionSyncManager<
               throw new SyncTransactionAlreadyCommittedError()
             }
 
-            if (
-              signal?.aborted ||
-              pendingTransaction.invalidationError !== undefined
-            ) {
+            const invalidationError = pendingTransaction.invalidationError
+            if (signal?.aborted || invalidationError !== undefined) {
               this.state.cancelPendingSyncedTransaction(
                 pendingTransaction,
-                signal?.aborted
-                  ? undefined
-                  : pendingTransaction.invalidationError,
+                signal?.aborted ? undefined : invalidationError,
               )
               return pendingTransaction.applied.promise
             }
@@ -409,7 +405,14 @@ export class CollectionSyncManager<
             // held by a persisting optimistic transaction becomes visible when
             // that transaction settles.
             this.state.acceptSyncTransaction(pendingTransaction)
-            if (!pendingTransaction.applied.isPending()) return true
+            // Cleanup can synchronously abandon this transaction, or retire
+            // its run after it applied. Preserve rejection in the former case
+            // and the synchronous applied receipt in the latter.
+            if (
+              !pendingTransaction.applied.isPending() &&
+              pendingTransaction.invalidationError === undefined
+            )
+              return true
             return withAcceptedReceipt(pendingTransaction.applied.promise, true)
           },
           markReady: () => {

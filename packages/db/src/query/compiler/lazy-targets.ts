@@ -1,13 +1,12 @@
 import {
+  Func,
   PropRef,
-  collectCollectionSources,
   followRef,
   getFromSources,
   requireCollectionSource,
 } from '../ir.js'
 import type {
   BasicExpression,
-  CollectionRef,
   CollectionSourceRef,
   From,
   QueryIR,
@@ -17,34 +16,37 @@ import type { Collection } from '../../collection/index.js'
 
 export type LazyLoadTarget = {
   sourceId: string
-  alias: string
   collection: Collection
   path: Array<string>
+}
+
+function hasResultWindow(query: QueryIR): boolean {
+  return (
+    !!query.singleResult ||
+    query.limit !== undefined ||
+    query.offset !== undefined
+  )
 }
 
 export function getLazyLoadTargets(
   rawQuery: QueryIR,
   lazyFrom: From,
-  lazyAlias: string,
   lazySourceExpr: BasicExpression,
-  lazySource: Collection | undefined,
-  aliasRemapping: Record<string, string>,
 ): Array<LazyLoadTarget> {
+  // A join on a bare result union names an input field in this scope.
+  // Only a QueryRef exposes the selected output of that union as a source.
+  if (lazyFrom.type === `unionAll`) return []
+
   if (lazyFrom.type === `unionFrom`) {
     return getTargetsFromExpression(rawQuery, lazySourceExpr)
   }
 
   if (lazyFrom.type === `queryRef` && containsUnionFrom(lazyFrom.query.from)) {
-    const targets = getTargetsFromQueryRef(
+    return getTargetsFromQueryRef(
       lazyFrom.query,
-      lazyAlias,
+      lazyFrom.alias,
       lazySourceExpr,
     )
-    return dedupeLazyLoadTargets(targets)
-  }
-
-  if (!lazySource) {
-    return []
   }
 
   const lazySourceRef = toPropRef(lazySourceExpr)
@@ -52,143 +54,115 @@ export function getLazyLoadTargets(
     return []
   }
 
-  const followRefResult = followRef(rawQuery, lazySourceRef, lazySource)
-  if (!followRefResult) {
-    return []
+  // A join or include consumes the result of each source. Its key may
+  // constrain that result's stored field only before crossing a source window.
+  const canReadQuery = (query: QueryIR) =>
+    query === rawQuery || !hasResultWindow(query)
+  const targets: Array<LazyLoadTarget> = []
+  const addBranches = (branches: Array<QueryIR>, field: PropRef) => {
+    for (const branch of branches) addTarget(branch, field)
   }
-
-  const alias = followRefResult.alias || aliasRemapping[lazyAlias] || lazyAlias
-  const source = resolveLazySource(rawQuery, lazyFrom, {
-    alias,
-    collection: followRefResult.collection,
-    sourceId: followRefResult.sourceId,
-  })
-  if (!source) {
-    return []
+  function addTarget(query: QueryIR, ref: PropRef) {
+    const result = followRef(query, ref, undefined, canReadQuery, addBranches)
+    if (result) {
+      const { sourceId, collection, path } = result
+      targets.push({ sourceId, collection, path })
+    }
   }
-
-  // The subscription we drive lazy loading through must be the one for the
-  // collection the join key actually resolves to. When the key traces through a
-  // subquery's select into a *joined* source, that collection differs from the
-  // subquery's from clause (which is what `aliasRemapping[lazyAlias]` yields),
-  // so prefer the alias reported by `followRef`. Fall back to the from-clause
-  // remapping when the key resolves directly to the from source.
-  return [
-    {
-      sourceId: source.sourceId,
-      alias,
-      collection: followRefResult.collection,
-      path: followRefResult.path,
-    },
-  ]
+  addTarget(rawQuery, lazySourceRef)
+  return targets
 }
 
-export function containsUnionFrom(from: From): boolean {
-  if (from.type === `unionFrom`) {
-    return true
+function containsUnionFrom(from: From): boolean {
+  while (from.type === `queryRef`) {
+    from = from.query.from
   }
-  if (from.type === `queryRef`) {
-    return containsUnionFrom(from.query.from)
-  }
-  if (from.type === `unionAll`) {
-    return from.queries.some((query) => containsUnionFrom(query.from))
-  }
-  return false
+  return from.type === `unionFrom`
 }
 
 function getTargetsFromQueryRef(
   query: QueryIR,
   outerAlias: string,
-  expr: unknown,
+  expression: BasicExpression,
 ): Array<LazyLoadTarget> {
-  if (!expr || typeof expr !== `object` || !(`type` in expr)) {
-    return []
-  }
-
-  const expression = expr as BasicExpression
-  if (expression.type === `func` && expression.name === `coalesce`) {
-    return dedupeLazyLoadTargets(
-      expression.args.flatMap((arg) =>
-        getTargetsFromQueryRef(query, outerAlias, arg),
-      ),
-    )
-  }
+  if (hasResultWindow(query)) return []
 
   const ref = toPropRef(expression)
-  if (!ref || ref.path[0] !== outerAlias) {
-    return []
-  }
-
-  return getTargetsFromPropRef(query, new PropRef(ref.path.slice(1)))
+  return ref?.path[0] === outerAlias
+    ? getTargetsFromPropRef(query, new PropRef(ref.path.slice(1)))
+    : []
 }
 
 function getTargetsFromExpression(
   query: QueryIR,
   expr: unknown,
 ): Array<LazyLoadTarget> {
-  if (!expr || typeof expr !== `object` || !(`type` in expr)) {
+  if (expr instanceof PropRef) return getTargetsFromPropRef(query, expr)
+  const from = query.from
+  if (
+    !(expr instanceof Func) ||
+    expr.name !== `coalesce` ||
+    from.type !== `unionFrom`
+  )
     return []
-  }
 
-  const expression = expr as BasicExpression
-  if (expression.type === `ref`) {
-    return getTargetsFromPropRef(query, expression)
-  }
-
-  if (expression.type === `func` && expression.name === `coalesce`) {
-    return dedupeLazyLoadTargets(
-      expression.args.flatMap((arg) => getTargetsFromExpression(query, arg)),
+  const { sources } = from
+  const targets: Array<LazyLoadTarget> = []
+  const derivedBranches = new Set<QueryRef>()
+  // A source-union row belongs to one branch. Every key alternative must
+  // trace to that branch's stored rows. A joined or opaque fallback can
+  // match even when none of the branch's eligible stored fields matches.
+  function addTargets(arg: BasicExpression): boolean | undefined {
+    if (arg.type === `val`) return arg.value == null
+    if (arg.type === `func`)
+      return arg.name === `coalesce` && arg.args.every(addTargets)
+    const [alias, field] = arg.path
+    if (field === undefined) return
+    const branch = sources.find(
+      (source) =>
+        source.alias === alias &&
+        (arg.bindingId === undefined || source.bindingId === arg.bindingId),
     )
+    if (!branch) return
+    if (branch.type === `queryRef`) {
+      // Two projected fields of one branch could require distinct joined
+      // rows at once. A single projected field owns its whole derivation.
+      if (derivedBranches.has(branch)) return
+      derivedBranches.add(branch)
+    }
+    targets.push(...getTargetsFromSource(branch, arg))
+    return true
   }
-
-  return []
+  return expr.args.every(addTargets) ? dedupeLazyLoadTargets(targets) : []
 }
 
 function getTargetsFromPropRef(
   query: QueryIR,
   ref: PropRef,
 ): Array<LazyLoadTarget> {
-  if (ref.path.length === 0) {
-    return []
-  }
+  const [first, next] = ref.path
+  if (first === undefined) return []
+  if (next === undefined)
+    return getTargetsFromExpression(query, query.select?.[first])
 
-  if (ref.path.length === 1) {
-    const field = ref.path[0]!
-    const selectedField = query.select?.[field]
-    if (selectedField) {
-      return getTargetsFromExpression(query, selectedField)
-    }
-    return []
-  }
+  const source = getSourceFromAlias(query, first, ref.bindingId)
+  return source ? getTargetsFromSource(source, ref) : []
+}
 
-  const [alias, ...path] = ref.path
-  const source = getSourceFromAlias(query, alias!, ref.bindingId)
-  if (!source) {
-    return []
-  }
+function getTargetsFromSource(
+  source: CollectionSourceRef | QueryRef,
+  ref: PropRef,
+): Array<LazyLoadTarget> {
+  if (source.type === `queryRef`)
+    return getTargetsFromQueryRef(source.query, source.alias, ref)
 
-  if (source.type === `collectionRef`) {
-    return [
-      {
-        sourceId: source.sourceId,
-        alias: source.alias,
-        collection: source.collection,
-        path,
-      },
-    ]
-  }
-
-  if (source.type === `descriptorRef`) return requireCollectionSource(source)
-
-  if (
-    source.query.limit !== undefined ||
-    source.query.offset !== undefined ||
-    source.query.singleResult
-  ) {
-    return []
-  }
-
-  return getTargetsFromQueryRef(source.query, source.alias, ref)
+  return [
+    {
+      sourceId: source.sourceId,
+      collection: requireCollectionSource(source),
+      path: ref.path.slice(1),
+    },
+  ]
 }
 
 function getSourceFromAlias(
@@ -212,34 +186,6 @@ function getSourceFromAlias(
       source.alias === alias &&
       (bindingId === undefined || source.bindingId === bindingId),
   )
-}
-
-function resolveLazySource(
-  query: QueryIR,
-  lazyFrom: From,
-  target: { alias: string; collection: Collection; sourceId?: string },
-): CollectionRef | undefined {
-  // Subscription and demand callbacks belong to one lexical source. An alias
-  // may also name a source in a nested scope, so text cannot resolve it here.
-  if (target.sourceId !== undefined) {
-    return collectCollectionSources(query).find(
-      (source) =>
-        source.sourceId === target.sourceId &&
-        source.collection === target.collection,
-    )
-  }
-
-  // A direct source has no recursive alias ambiguity. A recursive source with
-  // no resolved ID cannot safely receive a keyed demand.
-  if (
-    lazyFrom.type === `collectionRef` &&
-    lazyFrom.collection === target.collection &&
-    lazyFrom.alias === target.alias
-  ) {
-    return lazyFrom
-  }
-
-  return undefined
 }
 
 function dedupeLazyLoadTargets(

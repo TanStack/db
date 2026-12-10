@@ -4,7 +4,6 @@ import {
   filter,
   join as joinOperator,
   map,
-  reduce,
   serializeValue,
   tap,
 } from '@tanstack/db-ivm'
@@ -35,7 +34,11 @@ import {
   BaseQueryBuilder,
   collectExternalRefsFromQuery,
 } from '../builder/index.js'
-import { isRefProxy } from '../builder/ref-proxy-identity.js'
+import {
+  isRefProxy,
+  isSelectedResultRef,
+  readsAuthoredSelected,
+} from '../builder/ref-proxy-identity.js'
 import {
   CaseWhenWrapper,
   ConcatToArrayWrapper,
@@ -70,11 +73,16 @@ import { processJoins, processSource, registerLazyDemandPlan } from './joins.js'
 import { findAggregate } from './find-aggregate.js'
 import { getLazyLoadTargets } from './lazy-targets.js'
 import { processOrderBy } from './order-by.js'
-import { crossJoinParentRoutes } from './parent-routes.js'
+import {
+  crossJoinParentRoutes,
+  opaqueParentRouteInput,
+  readParentRouteInput,
+} from './parent-routes.js'
 import {
   INCLUDES_PUBLIC_KEY,
   INCLUDES_ROUTING,
   ROW_METADATA,
+  SELECTED_SOURCE_VALUE,
   attachRouteMetadata,
   attachRouteMetadataToResult,
   getNamespacedRouteMetadata,
@@ -83,12 +91,24 @@ import {
   getSourceMetadata,
   getSourceRouting,
   isPublicContainer,
+  namespaceIdentity,
   restoreInternalRouteMetadata,
+  sourceMetadataIdentity,
   stripInternalCallbackMetadata,
   stripInternalRouteMetadata,
   wrapInputRow,
 } from './route-metadata.js'
 import { processSelect } from './select.js'
+import { retainFunctionalOutput } from './functional-output.js'
+import {
+  compilerIdentity,
+  compilerPublicValue,
+  deriveCompilerValue,
+  opaqueCompilerValue,
+  readCompilerValue,
+  reduceCompilerOutput,
+} from './compiler-provenance.js'
+import type { OpaqueCompilerValue } from './compiler-provenance.js'
 import type { RowMetadata } from './route-metadata.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
 import type { IncludesRuntime } from '../live/includes-runtime.js'
@@ -204,7 +224,7 @@ function projectParentContext(
       projection.alias,
       projection.bindingKey,
       projection.field,
-      valueIdentity.equality(projectedValue),
+      valueIdentity.exact(projectedValue),
     ])
     if (projection.bindingKey !== undefined) {
       projectedBindings[projection.bindingKey] = projectedValue
@@ -252,9 +272,11 @@ function parameterizeByParentRoutes(
   valueIdentity: ValueIdentity,
 ): NamespacedAndKeyedStream {
   return crossJoinParentRoutes(
-    pipeline,
-    parentKeyStream,
-    (rowKey, row, correlationKey, parentContext) => {
+    opaqueParentRouteInput(pipeline, valueIdentity),
+    opaqueParentRouteInput(parentKeyStream, valueIdentity, true),
+    (_rowKey, rowValue, _correlationKey, parentValue) => {
+      const [rowKey, row] = readParentRouteInput(rowValue)
+      const [correlationKey, parentContext] = readParentRouteInput(parentValue)
       const namespaced = {
         ...getParentContextValue(parentContext),
         ...(row as Record<string, unknown>),
@@ -268,7 +290,8 @@ function parameterizeByParentRoutes(
           valueIdentity.equality(correlationKey),
           getParentContextIdentity(parentContext),
         ]),
-        namespaced,
+        deriveCompilerValue(namespaced,
+          [compilerIdentity(row, valueIdentity), valueIdentity.exact(correlationKey), getParentContextIdentity(parentContext)], valueIdentity),
       ] as [string, NamespacedRow]
     },
   ) as NamespacedAndKeyedStream
@@ -286,22 +309,14 @@ function correlationValuesEqual(left: unknown, right: unknown): boolean {
  * and metadata needed to route child results to parent-scoped Collections.
  */
 export interface IncludesCompilationResult {
-  /** Filtered child pipeline (post inner-join with parent keys) */
-  pipeline: ResultStream
   /** Result field name on parent (e.g., "issues") */
   fieldName: string
   /** Path where the included value is written in the parent result */
   resultPath: Array<string>
-  /** Parent-side correlation ref (e.g., project.id) */
-  correlationField: PropRef
-  /** Child-side correlation ref (e.g., issue.projectId) */
-  childCorrelationField: PropRef
   /** Whether the child query has an ORDER BY clause */
   hasOrderBy: boolean
   /** Full compilation result for the child query (for nested includes + alias tracking) */
   childCompilationResult: CompilationResult
-  /** Parent-side projection refs for parent-referencing filters */
-  parentProjection?: Array<PropRef>
   /** How the output layer materializes the child result on the parent row */
   materialization: IncludesMaterialization
   /** Internal field used to unwrap scalar child selects */
@@ -362,6 +377,11 @@ function getCompilationValueIdentity(cache: QueryCache): ValueIdentity {
 
 /**
  * Compiles a query IR into a D2 pipeline
+ *
+ * Each input stream carries `[key, row]` records. The compiled query identifies
+ * a row value by its key and object reference: a retraction must send the exact
+ * object that the input received for that key, as Collection subscriptions do.
+ * A retraction by an equal copy is not supported.
  * @param rawQuery The query IR to compile
  * @param inputs Mapping of source aliases to input streams (e.g., `{ employee: input1, manager: input2 }`)
  * @param collections Mapping of collection IDs to Collection instances
@@ -397,7 +417,7 @@ export function compileQuery(...args: CompileQueryArgs): CompilationResult {
 export function compileCollectionQuery(
   ...args: CompileQueryArgs
 ): CompilationResult {
-  return compileQueryInternal(args, false, true)
+  return compileQueryInternal(args, false, undefined, true)
 }
 
 function compileQueryInternal(
@@ -417,6 +437,7 @@ function compileQueryInternal(
     ancestorHasTopK = false,
   ]: CompileQueryArgs,
   scopeValidated: boolean,
+  followsParentWindow?: boolean,
   isCollectionRoot = false,
 ): CompilationResult {
   // Publication changes metadata. A separately compiled authored root also
@@ -442,8 +463,7 @@ function compileQueryInternal(
     rawQuery,
     aliasWhereClauses,
   )
-  // Use a mutable binding so we can shallow-clone select before includes mutation
-  let query = optimizedQuery
+  const query = optimizedQuery
 
   // Create mapping from optimized query to original for caching
   queryMapping.set(query, rawQuery)
@@ -455,28 +475,26 @@ function compileQueryInternal(
 
   // Track alias to collection id relationships discovered during compilation.
   // This includes all user-declared aliases plus inner aliases from subqueries.
-  const aliasToCollectionId: Record<string, string> = {}
+  const aliasToCollectionId = createSourceRecord<string>()
 
   // Track alias remapping for subqueries (outer alias → inner alias)
   // e.g., when .join({ activeUser: subquery }) where subquery uses .from({ user: collection })
   // we store: aliasRemapping['activeUser'] = 'user'
-  const aliasRemapping: Record<string, string> = {}
+  const aliasRemapping = createSourceRecord<string>()
 
-  // Create a map of source aliases to input streams.
-  // Inputs MUST be keyed by alias (e.g., `{ employee: input1, manager: input2 }`),
-  // not by collection ID. This enables per-alias subscriptions where different aliases
-  // of the same collection (e.g., self-joins) maintain independent filtered streams.
-  const sources: Record<string, KeyedStream> = {}
+  // Union shape belongs to the optimized IR, not to parallel return metadata.
+  const isUnionFrom =
+    query.from.type === `unionFrom` || query.from.type === `unionAll`
 
   // Process the FROM clause to get the source stream.
   const {
-    alias: mainSource,
+    // A union has no single source namespace.
+    alias: mainSource = ``,
     collectionId: mainCollectionId,
     pipeline: initialPipeline,
-    sources: fromSources,
+    input: mainInput,
     sourceIncludes,
     directIncludes,
-    isUnionFrom,
     isParentRouted,
   } = processFromClause(
     query.from,
@@ -493,13 +511,10 @@ function compileQueryInternal(
     aliasRemapping,
     sourceWhereClauses,
     parentKeyStream,
+    // A FROM source inherits the enclosing include's route. Its own query's
+    // top-K still runs downstream of the source.
+    followsParentWindow,
   )
-  Object.assign(sources, fromSources)
-  const sourceCarriesInternalRouteState =
-    parentKeyStream !== undefined ||
-    sourceIncludes.length > 0 ||
-    directIncludes.length > 0
-
   // If this is an includes child query, inner-join the raw input with parent keys.
   // This filters the child collection to only rows matching parents in the result set.
   // The inner join happens BEFORE namespace wrapping / WHERE / SELECT / ORDER BY,
@@ -507,38 +522,34 @@ function compileQueryInternal(
   let pipeline: NamespacedAndKeyedStream = initialPipeline
   const childCorrelationAlias = childCorrelationField?.path[0]
   const joinsParentDirectly =
-    !isUnionFrom &&
+    mainInput !== undefined &&
     !isParentRouted &&
     parentKeyStream !== undefined &&
     childCorrelationField !== undefined &&
     childCorrelationAlias === mainSource
-  if (parentKeyStream && childCorrelationField && joinsParentDirectly) {
-    const mainInput = sources[mainSource]!
-    let filteredMainInput = mainInput
+  if (joinsParentDirectly) {
     // Join on query equality rather than raw JavaScript identity. Keep the raw
     // child value beside the row so result routing can still expose it.
     const childFieldPath = childCorrelationField.path.slice(1) // remove alias prefix
     const childRekeyed = mainInput.pipe(
       map(([key, row, metadata]: [...InputRow, unknown?]) => {
         const correlationValue = getNestedValue(row, childFieldPath)
+        // The row determines its correlation value, so the carrier's identity
+        // needs only the key, the row and its metadata.
         return [
           valueIdentity.serializeEquality(correlationValue),
-          [key, row, correlationValue, metadata],
-        ] as [unknown, [unknown, any, unknown, unknown?]]
+          opaqueCompilerValue([key, row, correlationValue, metadata], valueIdentity,
+            [valueIdentity.exact(key), compilerIdentity(row, valueIdentity), sourceMetadataIdentity(metadata as RowMetadata | undefined, valueIdentity)]),
+        ] as [string, OpaqueCompilerValue<[unknown, Record<string, unknown>, unknown, unknown?]>]
       }),
     )
 
-    const equalityParentKeys = parentKeyStream.pipe(
+    const equalityParentKeys = reduceCompilerOutput(parentKeyStream.pipe(
       map(([correlationValue, parentContext]: [unknown, unknown]) => [
-        valueIdentity.serializeEquality(correlationValue),
-        parentContext,
-      ]),
-      reduce((values: Array<[unknown, number]>) =>
-        values.map(([value, multiplicity]) => [
-          value,
-          multiplicity > 0 ? 1 : 0,
-        ]),
-      ),
+        valueIdentity.serializeEquality(correlationValue), parentContext,
+      ] as [string, unknown]),
+    ), valueIdentity, getParentContextIdentity,
+      (values) => values.map(([value]) => [value, 1]),
     )
 
     // Inner join: only children whose correlation key exists in parent keys pass through
@@ -546,12 +557,12 @@ function compileQueryInternal(
 
     // Extract: [correlationValue, [[childKey, childRow], parentContext]] → [childKey, childRow]
     // Keep routing metadata outside the user-visible row namespace.
-    filteredMainInput = joined.pipe(
+    const filteredMainInput = joined.pipe(
       filter(([_correlationValue, [childSide]]: any) => {
         return childSide != null
       }),
       map(([_correlationIdentity, [childSide, parentSide]]: any) => {
-        const [childKey, childRow, correlationValue, metadata] = childSide
+        const [childKey, childRow, correlationValue, metadata] = readCompilerValue<[unknown, Record<string, unknown>, unknown, unknown]>(childSide)
         const tagged: any = attachRouteMetadata(
           {
             ...childRow,
@@ -560,6 +571,8 @@ function compileQueryInternal(
           correlationValue,
           parentSide,
         )
+        deriveCompilerValue(tagged,
+          [compilerIdentity(childRow, valueIdentity), valueIdentity.exact(correlationValue), getParentContextIdentity(parentSide)], valueIdentity, childRow)
         const effectiveKey =
           parentSide != null
             ? serializeValue([
@@ -571,10 +584,7 @@ function compileQueryInternal(
       }),
     )
 
-    // Update sources so the rest of the pipeline uses the filtered input
-    sources[mainSource] = filteredMainInput
-
-    pipeline = wrapInputWithAlias(filteredMainInput, mainSource)
+    pipeline = wrapInputWithAlias(filteredMainInput, mainSource, true, valueIdentity)
   } else if (parentKeyStream && !isParentRouted) {
     // QueryRefs, unions, and joined-source correlations need the route before
     // source-local joins, filters, grouping, ordering, or windows run.
@@ -586,11 +596,10 @@ function compileQueryInternal(
   }
 
   // Process JOIN clauses if they exist
-  if (query.join && query.join.length > 0) {
+  if (query.join) {
     pipeline = processJoins(
       pipeline,
       query.join,
-      sources,
       mainCollectionId,
       mainSource,
       allInputs,
@@ -616,7 +625,7 @@ function compileQueryInternal(
             parentRoutes,
           ],
           true,
-          false,
+          parentRoutes ? followsParentWindow : undefined,
         ),
       aliasToCollectionId,
       aliasRemapping,
@@ -651,7 +660,7 @@ function compileQueryInternal(
   }
 
   // Process the WHERE clause if it exists
-  if (query.where && query.where.length > 0) {
+  if (query.where) {
     // Apply each WHERE condition as a filter (they are ANDed together)
     for (const where of query.where) {
       const whereExpression = getWhereExpression(where)
@@ -665,22 +674,20 @@ function compileQueryInternal(
   }
 
   // Process functional WHERE clauses if they exist
-  if (query.fnWhere && query.fnWhere.length > 0) {
+  if (query.fnWhere) {
     for (const fnWhere of query.fnWhere) {
-      pipeline = pipeline.pipe(
-        filter(([_key, namespacedRow]) => {
-          const callbackRow = stripInternalCallbackMetadata(
-            namespacedRow,
-          ) as NamespacedRow
-          return toBooleanPredicate(fnWhere(callbackRow))
-        }),
-      )
+      pipeline = retainFunctionalOutput(pipeline, (namespacedRow) => {
+        const callbackRow = stripInternalCallbackMetadata(
+          namespacedRow, valueIdentity,
+        ) as NamespacedRow
+        return toBooleanPredicate(fnWhere(callbackRow)) ? [namespacedRow] : []
+      }, valueIdentity)
     }
   }
 
-  // Extract includes from SELECT, compile child pipelines, and replace with placeholders.
-  // This must happen AFTER WHERE (so parent pipeline is filtered) but BEFORE processSelect
-  // (so IncludesSubquery nodes are stripped before select compilation).
+  // Extract includes after WHERE so their parent routes use filtered rows.
+  // processSelect compiles IncludesSubquery values to null placeholders; the
+  // materialization graph fills those fields without rewriting the authored IR.
   const inputIncludes = [
     ...directIncludes,
     ...sourceIncludes.map(({ include }) => include),
@@ -698,16 +705,13 @@ function compileQueryInternal(
   const inheritedIncludes = [
     ...sourceIncludes.map(({ sourceAlias, include }) => ({
       include,
-      keyPrefix: `${sourceAlias}.`,
       paths:
         query.select != null
           ? findProjectedIncludePaths(query.select, [
               sourceAlias,
               ...include.resultPath,
             ])
-          : query.fnSelect && !materializeSelectInput
-            ? []
-            : [{ path: [sourceAlias, ...include.resultPath], guards: [] }],
+          : [{ path: [sourceAlias, ...include.resultPath], guards: [] }],
       route: (nsRow: NamespacedRow) =>
         (
           getSourceRouting(nsRow, sourceAlias) as
@@ -716,15 +720,14 @@ function compileQueryInternal(
     })),
     ...(query.select ? directIncludes : []).map((include) => ({
       include,
-      keyPrefix: ``,
       paths: findProjectedIncludePaths(query.select!, include.resultPath),
       route: (nsRow: NamespacedRow) => readRouteTag(nsRow, include.fieldName),
     })),
   ]
-  for (const { include, keyPrefix, paths, route } of inheritedIncludes) {
+  for (const { include, paths, route } of inheritedIncludes) {
     for (const { path: resultPath, guards } of paths) {
       const fieldName = getUniqueIncludesRoutingKey(
-        keyPrefix + resultPath.join(`.`),
+        resultPath.join(`.`),
         includesRoutingFns,
       )
       includesResults.push({ ...include, fieldName, resultPath })
@@ -738,25 +741,24 @@ function compileQueryInternal(
   // compiler.
   const selectAggregate = findAggregate(query.select)
   const selectHasAggregates = selectAggregate !== undefined
+  const grouped = (query.groupBy?.length ?? 0) > 0
   // A windowed query's or a findOne's includes compile after its top-K and
   // route only from the rows it shows (law 12); others compile here.
   const hasOrderBy = (query.orderBy?.length ?? 0) > 0
   const parentHasTopK = hasOrderBy || !!query.singleResult
+  // A recursive include inherits its parent's route, even if the include
+  // materializes a Collection with its own top-K.
+  const followsWindow =
+    followsParentWindow ?? (isCollectionRoot && parentHasTopK)
   const deferredIncludes: Array<(windowRows: WindowRows) => void> = []
   if (query.select) {
     const includesEntries = extractIncludesFromSelect(query.select)
     // A nested include has one Collection per row, not one value per group,
     // so it cannot sit in a grouped or aggregate select.
-    if (
-      includesEntries.length > 0 &&
-      ((query.groupBy?.length ?? 0) > 0 || selectHasAggregates)
-    )
+    if (includesEntries.length > 0 && (grouped || selectHasAggregates))
       throw new NonAggregateExpressionNotInGroupByError(
         includesEntries[0]!.path.join(`.`),
       )
-    if (includesEntries.length > 0) {
-      query = { ...query, select: { ...query.select } }
-    }
     for (const { key, path, subquery, guards } of includesEntries) {
       // Query IR built by hand must carry the runtime its include needs.
       const runtime = subquery.runtime as Partial<IncludesRuntime> | undefined
@@ -794,119 +796,90 @@ function compileQueryInternal(
         // Deduplicate: when multiple parents share the same correlation key (and
         // parentContext), clamp multiplicity to 1 so the inner join doesn't
         // produce duplicate child entries that cause incorrect deletions.
-        let parentKeys: KeyedStream = routes.pipe(
+        let parentKeys = reduceCompilerOutput(routes.pipe(
           filter((routing: IncludeRouting) => routing.active),
-          // A parent key may carry no parent context (null).
-          map(
-            (routing) =>
-              [routing.correlationKey, routing.parentContext] as InputRow,
-          ),
-          reduce((values) =>
-            values.map(
-              ([v, mult]) => [v, mult > 0 ? 1 : 0] as [typeof v, number],
-            ),
-          ),
-        )
+          map((routing) => [routing.correlationKey, routing.parentContext] as [unknown, unknown]),
+        ), valueIdentity, getParentContextIdentity,
+          (values) => values.map(([value]) => [value, 1]),
+        ) as KeyedStream
 
         // --- Includes lazy loading (mirrors join lazy loading in joins.ts) ---
         // Resolve the child correlation field to concrete collection targets so
         // subquery and union child sources can load by branch when it is safe.
-        const childSourceAlias = subquery.childCorrelationField.path[0]!
-        const directChildCollection =
-          subquery.query.from.type === `collectionRef`
-            ? subquery.query.from.collection
-            : undefined
         const lazyTargets = getLazyLoadTargets(
           subquery.query,
           subquery.query.from,
-          childSourceAlias,
           subquery.childCorrelationField,
-          directChildCollection,
-          aliasRemapping,
         )
 
-        if (lazyTargets.length > 0) {
-          // Mark each child source as lazy so CollectionSubscriber skips its
-          // initial full load, and index the correlation field for lookups.
-          for (const target of lazyTargets) {
-            lazySources.add(target.sourceId)
-            const targetFieldName = target.path[0]
-            if (targetFieldName) {
-              ensureIndexForField(
-                targetFieldName,
-                target.path,
-                target.collection,
+        // All targets consume the same current correlation set. Keep one
+        // demand adapter, including route updates that retain that set: a
+        // failed acquisition still needs retry when its context changes.
+        const staticKeys = getStaticDemandKeys(
+          rawQuery,
+          subquery.correlationField,
+        )
+        const initialKeys =
+          !ancestorHasTopK &&
+          (!windowRows ||
+            (query.singleResult &&
+              query.offset === undefined &&
+              (query.limit ?? 1) > 0 &&
+              staticKeys.size === 1))
+            ? staticKeys
+            : new Set<unknown>()
+        const demandPlans = lazyTargets.map((target) => {
+          lazySources.add(target.sourceId)
+          ensureIndexForField(target.path, target.collection)
+          return registerLazyDemandPlan(
+            callbacks,
+            target,
+            initialKeys,
+            followsWindow,
+          )
+        })
+        const demandWeights = new Map<
+          string,
+          { key: unknown; weight: number }
+        >()
+        parentKeys = parentKeys.pipe(
+          tap((data: MultiSet<InputRow>) => {
+            for (const [[candidate], weight] of data.getInner()) {
+              if (candidate == null) continue
+              const encoded = valueIdentity.serializeEquality(candidate)
+              const nextWeight =
+                (demandWeights.get(encoded)?.weight ?? 0) + weight
+              if (nextWeight === 0) demandWeights.delete(encoded)
+              else
+                demandWeights.set(encoded, {
+                  key: candidate,
+                  weight: nextWeight,
+                })
+            }
+            const keys = new Set(
+              [...demandWeights.values()].map(
+                ({ key: candidate }) => candidate,
+              ),
+            )
+            for (let index = 0; index < lazyTargets.length; index++) {
+              callbacks[lazyTargets[index]!.sourceId]!.setDemand?.(
+                demandPlans[index]!,
+                keys,
               )
             }
-          }
-
-          // Static demand starts at once only when no top-K here or in an
-          // enclosing query can drop the rows it names: no window and no
-          // findOne, or a findOne showing one row for one named value.
-          const staticKeys = getStaticDemandKeys(
-            rawQuery,
-            subquery.correlationField,
-          )
-          const initialKeys =
-            !ancestorHasTopK &&
-            (!windowRows ||
-              (query.singleResult &&
-                query.offset === undefined &&
-                (query.limit ?? 1) > 0 &&
-                staticKeys.size === 1))
-              ? staticKeys
-              : new Set<unknown>()
-          const demandPlans = lazyTargets.map((target) =>
-            registerLazyDemandPlan(callbacks, target, initialKeys),
-          )
-          const demandWeights = new Map<
-            string,
-            { key: unknown; weight: number }
-          >()
-
-          // Keep the async demand adapter in sync with the current parent-key
-          // relation. Retired keys stop participating in readiness immediately.
-          parentKeys = parentKeys.pipe(
-            tap((data: MultiSet<InputRow>) => {
-              for (const [[correlationValue], weight] of data.getInner()) {
-                if (correlationValue == null) continue
-                const encoded =
-                  valueIdentity.serializeEquality(correlationValue)
-                const nextWeight =
-                  (demandWeights.get(encoded)?.weight ?? 0) + weight
-                if (nextWeight === 0) demandWeights.delete(encoded)
-                else
-                  demandWeights.set(encoded, {
-                    key: correlationValue,
-                    weight: nextWeight,
-                  })
-              }
-              const keys = new Set(
-                [...demandWeights.values()]
-                  .filter(({ weight }) => weight > 0)
-                  .map(({ key: demandedKey }) => demandedKey),
-              )
-              lazyTargets.forEach((target, index) =>
-                callbacks[target.sourceId]?.setDemand?.(
-                  demandPlans[index]!,
-                  keys,
-                ),
-              )
-            }),
-          )
-        }
+          }),
+        )
 
         // If parent filters exist, append them to the child query's WHERE
-        const childQuery =
-          subquery.parentFilters && subquery.parentFilters.length > 0
-            ? {
-                ...subquery.query,
-                where: [
-                  ...(subquery.query.where || []),
-                  ...subquery.parentFilters,
-                ],
-              }
-            : subquery.query
+        const childQuery = subquery.parentFilters
+          ? {
+              ...subquery.query,
+              where: [
+                ...(subquery.query.where || []),
+                ...subquery.parentFilters,
+              ],
+            }
+          : subquery.query
 
         // Recursively compile child query WITH the parent key stream
         const childResult = compileQueryInternal(
@@ -926,6 +899,7 @@ function compileQueryInternal(
             ancestorHasTopK || parentHasTopK,
           ],
           true,
+          followsWindow,
           subquery.materialization === `collection`,
         )
 
@@ -937,14 +911,10 @@ function compileQueryInternal(
         }
 
         includesResults.push({
-          pipeline: childResult.pipeline,
           fieldName,
           resultPath: path,
-          correlationField: subquery.correlationField,
-          childCorrelationField: subquery.childCorrelationField,
           hasOrderBy: (subquery.query.orderBy?.length ?? 0) > 0,
           childCompilationResult: childResult,
-          parentProjection: subquery.parentProjection,
           materialization: subquery.materialization,
           scalarField: subquery.scalarField,
           runtime: subquery.runtime,
@@ -954,12 +924,6 @@ function compileQueryInternal(
       else compileInclude()
 
       includesRoutingFns.push({ fieldName, getRouting })
-
-      // Replace includes entry in select with a null placeholder
-      query = {
-        ...query,
-        select: replaceIncludesInSelectValue(query.select!, path),
-      }
     }
   }
 
@@ -972,7 +936,7 @@ function compileQueryInternal(
     throw new DistinctRequiresSelectError()
   }
 
-  if (query.fnSelect && query.groupBy && query.groupBy.length > 0) {
+  if (query.fnSelect && grouped) {
     throw new FnSelectWithGroupByError()
   }
 
@@ -1019,10 +983,6 @@ function compileQueryInternal(
         pipeline: inputPipeline,
         includes: includesResults,
         valueIdentity,
-        collectionId: mainCollectionId,
-        sourceWhereClauses,
-        aliasToCollectionId,
-        aliasRemapping,
       })
     const resolveInput = materializedInput.resolve
     pipeline = materializedInput.pipeline.pipe(
@@ -1032,11 +992,12 @@ function compileQueryInternal(
         const resolved = resolveInput
           ? resolveInput(value, (leaf) => leaf)
           : value
-        const row = (
-          resolved === value ? { ...value } : resolved
-        ) as NamespacedRow & Record<PropertyKey, unknown>
+        // The namespace is scratch for this stage; never edit a graph value.
+        const row = { ...resolved } as NamespacedRow &
+          Record<PropertyKey, unknown>
         restoreInternalRouteMetadata(row, value)
         delete row[INCLUDES_ROUTING]
+        deriveCompilerValue(row, valueIdentity.exact(value), valueIdentity)
         return [key, row]
       }),
     ) as NamespacedAndKeyedStream
@@ -1049,39 +1010,41 @@ function compileQueryInternal(
   )
   const sourceAliases = [...sourceBindings.keys()]
   const unionRows = query.from.type === `unionAll`
+  // A bound source and the unbound SELECT result can share this spelling.
+  // Preserve only the colliding source; ordinary aliases need no extra slot.
+  if (
+    sourceBindings.has(`$selected`) ||
+    (unionRows &&
+      query.orderBy?.some(({ expression }) =>
+        collectPropRefs(expression).some(readsAuthoredSelected),
+      ))
+  )
+    pipeline = pipeline.pipe(
+      map(([key, row]) => [
+        key,
+        deriveCompilerValue({ ...row, [SELECTED_SOURCE_VALUE]: row.$selected }, compilerIdentity(row, valueIdentity), valueIdentity),
+      ]),
+    )
   // Process the SELECT clause early - always create $selected
   // This eliminates duplication and allows for DISTINCT implementation
   if (query.fnSelect) {
     // Handle functional select - apply the function to transform the row
-    pipeline = pipeline.pipe(
-      map(([key, namespacedRow]) => {
-        const callbackRow = stripInternalCallbackMetadata(
-          namespacedRow,
-        ) as NamespacedRow
-        const selectResults = query.fnSelect!(callbackRow)
-        validateFnSelectResult(selectResults)
-        let selected = selectResults
-        const routing = (namespacedRow as any)[INCLUDES_ROUTING]
-        if (routing && isPublicContainer(selectResults)) {
-          selected = copySelectedRow(selectResults)
-          selected[INCLUDES_ROUTING] = routing
-        }
-        return [
-          key,
-          {
-            ...namespacedRow,
-            $selected: selected,
-          },
-        ]
-      }),
-    )
+    pipeline = retainFunctionalOutput(pipeline, (namespacedRow) => {
+      const callbackRow = stripInternalCallbackMetadata(
+        namespacedRow, valueIdentity,
+      ) as NamespacedRow
+      const selectResults = query.fnSelect!(callbackRow)
+      validateFnSelectResult(selectResults)
+      return [deriveCompilerValue({ ...namespacedRow, $selected: selectResults },
+        [compilerIdentity(namespacedRow, valueIdentity), valueIdentity.exact(selectResults)], valueIdentity)]
+    }, valueIdentity)
   } else if (query.select) {
     // An aggregate query computes its select values from each group, so it
     // does not project rows first.
-    if (!selectHasAggregates && !(query.groupBy && query.groupBy.length > 0))
-      pipeline = processSelect(pipeline, query.select, allInputs)
-  } else {
-    // If no SELECT clause, create $selected with the main table data
+    if (!selectHasAggregates && !grouped)
+      pipeline = processSelect(pipeline, query.select, allInputs, valueIdentity)
+  } else if (!grouped) {
+    // Build the default projection only when grouping does not produce it.
     pipeline = pipeline.pipe(
       map(([key, namespacedRow]) => {
         const routedScalar = getRoutedScalarMetadata(namespacedRow)
@@ -1094,10 +1057,8 @@ function compileQueryInternal(
 
         return [
           key,
-          {
-            ...namespacedRow,
-            $selected: selectResults,
-          },
+          deriveCompilerValue({ ...namespacedRow, $selected: selectResults },
+            compilerIdentity(namespacedRow, valueIdentity), valueIdentity),
         ] as [string, typeof namespacedRow & { $selected: any }]
       }),
     )
@@ -1110,7 +1071,7 @@ function compileQueryInternal(
       map(([key, namespacedRow]: any) => {
         const selected = copySelectedRow(namespacedRow.$selected)
         selected[INCLUDES_ROUTING] = getRowIncludesRouting(namespacedRow)
-        return [key, { ...namespacedRow, $selected: selected }]
+        return [key, deriveCompilerValue({ ...namespacedRow, $selected: selected }, compilerIdentity(namespacedRow, valueIdentity), valueIdentity)]
       }),
     )
   }
@@ -1124,10 +1085,11 @@ function compileQueryInternal(
   // unionAll, an unbound ref names a field of the union's rows.
   const isSourceRef = (ref: PropRef) => {
     const binding = sourceBindings.get(ref.path[0]!)
-    if (binding !== undefined) return (ref.bindingId ?? binding) === binding
-    // `$selected` names the query's own select values, not a source.
     return (
-      unionRows && ref.bindingId === undefined && ref.path[0] !== `$selected`
+      !isSelectedResultRef(ref) &&
+      (binding !== undefined
+        ? (ref.bindingId ?? binding) === binding
+        : unionRows && ref.bindingId === undefined)
     )
   }
   // An aggregate value or groupKeys brings the grouping compiler. A groupBy,
@@ -1140,7 +1102,6 @@ function compileQueryInternal(
       query.orderBy?.map((clause) => clause.expression),
     ])
   const grouping = query.grouping ?? aggregate?.grouping
-  const grouped = (query.groupBy?.length ?? 0) > 0
   if ((grouped || aggregate) && !grouping)
     throw new GroupingOperatorRequiredError()
   // SELECT aggregates without GROUP BY make one implicit group.
@@ -1154,48 +1115,53 @@ function compileQueryInternal(
       query.select,
       query.fnHaving,
       groupByMainSource,
-      sourceCarriesInternalRouteState || includesRoutingFns.length > 0,
     )
   }
 
   // Process the HAVING clause if it exists (only applies after GROUP BY)
   // An aggregate anywhere in SELECT, wrapped or not, makes one implicit group.
-  if (
-    query.having &&
-    (!query.groupBy || query.groupBy.length === 0) &&
-    !selectHasAggregates
-  ) {
+  if (query.having && !grouped && !selectHasAggregates) {
     throw new HavingRequiresGroupByError()
   }
 
   // Process functional HAVING clauses outside of GROUP BY (treat as additional WHERE filters)
-  if (
-    query.fnHaving &&
-    query.fnHaving.length > 0 &&
-    (!query.groupBy || query.groupBy.length === 0)
-  ) {
+  if (query.fnHaving && !grouped) {
     // If there's no GROUP BY but there are fnHaving clauses, apply them as filters
     for (const fnHaving of query.fnHaving) {
-      pipeline = pipeline.pipe(
-        filter(([_key, namespacedRow]) => {
-          const callbackRow = stripInternalCallbackMetadata(
-            namespacedRow,
-          ) as NamespacedRow
-          // $selected is compiler-created context at this stage. A flat
-          // union's implicit selection can still hold namespace sidecars at
-          // its root; remove them without visiting authored payloads.
-          const selected = stripInternalCallbackMetadata(
-            callbackRow.$selected,
-          ) as Record<string, unknown>
-          return fnHaving(
-            selected === callbackRow.$selected
-              ? callbackRow
-              : { ...callbackRow, $selected: selected },
-          )
-        }),
-      )
+      pipeline = retainFunctionalOutput(pipeline, (namespacedRow) => {
+        const callbackRow = stripInternalCallbackMetadata(
+          namespacedRow, valueIdentity,
+        ) as NamespacedRow
+        // $selected is compiler-created context at this stage. A flat
+        // union's implicit selection can still hold namespace sidecars at
+        // its root; remove them without visiting authored payloads.
+        const selected = stripInternalCallbackMetadata(
+          callbackRow.$selected, valueIdentity,
+        ) as Record<string, unknown>
+        return fnHaving(
+          selected === callbackRow.$selected
+            ? callbackRow
+            : { ...callbackRow, $selected: selected },
+        )
+          ? [namespacedRow]
+          : []
+      }, valueIdentity)
     }
   }
+
+  const getRoutePartition = parentKeyStream
+    ? (row: unknown) => {
+        // Every row in a parent-routed compilation carries its route.
+        const route = getNamespacedRouteMetadata(row, mainSource)!
+        const correlation = valueIdentity.equality(route.correlationKey)
+        return route.parentContext == null
+          ? correlation
+          : serializeValue([
+              correlation,
+              getParentContextIdentity(route.parentContext),
+            ])
+      }
+    : undefined
 
   // DISTINCT tracks visibility by selected value, so an insert-before-delete
   // replacement with the same key must be normalized first; joined
@@ -1205,24 +1171,27 @@ function compileQueryInternal(
   // materialized relations reduce by public key, so other queries keep their
   // compiled rows.
   if (!selectHasAggregates && query.distinct) {
-    pipeline = canonicalizeSelectedRows(
-      pipeline,
-      query,
-      mainSource,
-      parentKeyStream !== undefined,
-    )
+    pipeline = canonicalizeSelectedRows(pipeline, query, valueIdentity)
   }
 
-  // Process the DISTINCT clause if it exists
   if (query.distinct) {
-    pipeline = pipeline.pipe(distinct(([_key, row]) => row.$selected))
+    // Each parent sees the distinct values of its own child relation.
+    pipeline = pipeline.pipe(
+      distinct(([_key, row]) =>
+        getRoutePartition
+          ? [getRoutePartition(row), row.$selected]
+          : row.$selected,
+      ),
+      map(([key, row]) => [key, deriveCompilerValue({ ...row },
+        [`distinct`, valueIdentity.exact(row)], valueIdentity)]),
+    )
   }
 
   const metadataSource = query.select
     ? getWholeRowSourceAliases(query.select)
     : query.from.type === `unionAll`
       ? undefined
-      : query.join
+      : query.join || isUnionFrom
         ? []
         : [mainSource]
   const finalizeRow = (
@@ -1230,7 +1199,7 @@ function compileQueryInternal(
     row: Record<PropertyKey, any>,
     orderByIndex: string | undefined,
   ) => {
-    const selected = unwrapValue(row.$selected)
+    const selected = row.$selected
     // Grouping supplies a public key even before Collection publication.
     // Authored fields still win at intermediate boundaries, including null.
     const selectedValue =
@@ -1258,6 +1227,7 @@ function compileQueryInternal(
       metadata = { ...metadata }
       delete metadata.$key
     }
+    const publicView = !isCollectionRoot ? compilerPublicValue(selectedValue, valueIdentity) : undefined
     const finalResults = stripInternalRouteMetadata(
       isCollectionRoot
         ? attachVirtualPropsToSelected(selectedValue, metadata)
@@ -1266,17 +1236,17 @@ function compileQueryInternal(
     const route = parentKeyStream
       ? getNamespacedRouteMetadata(row, mainSource)
       : undefined
-    return [
-      key,
-      [
+    const payload = [
         finalResults,
         orderByIndex,
         route?.correlationKey,
-        parentKeyStream ? (route?.parentContext ?? null) : undefined,
+        parentKeyStream ? (route!.parentContext ?? null) : undefined,
         parentKeyStream ? (row[INCLUDES_PUBLIC_KEY] ?? key) : undefined,
         metadata,
-      ],
-    ] as unknown as [unknown, [any, string | undefined]]
+    ]
+    if (!isCollectionRoot) deriveCompilerValue(payload, valueIdentity.exact(payload), valueIdentity,
+      publicView ? publicView.value : stripInternalCallbackMetadata(finalResults, valueIdentity))
+    return [key, payload] as unknown as [unknown, [any, string | undefined]]
   }
 
   // A single-result query must expose only its first row when another query
@@ -1286,30 +1256,20 @@ function compileQueryInternal(
     : query.limit
   if (
     !hasOrderBy &&
-    (query.limit !== undefined || query.offset !== undefined)
+    (query.offset !== undefined ||
+      (!query.singleResult && query.limit !== undefined))
   ) {
     throw new LimitOffsetRequireOrderByError()
   }
   let resultPipeline: ResultStream
-  let ownWindowFn: ((options: WindowOptions) => void) | undefined
+  let ownWindowFn!: (options: WindowOptions) => void
   if (hasOrderBy || query.singleResult) {
     // When in includes mode with limit/offset, use grouped ordering so that
     // the limit is applied per parent (per correlation key), not globally.
     const includesGroupKeyFn =
-      parentKeyStream &&
+      getRoutePartition &&
       (resultLimit !== undefined || query.offset !== undefined)
-        ? (_key: unknown, row: unknown) => {
-            const route = getNamespacedRouteMetadata(row, mainSource)
-            const correlationKey = route?.correlationKey
-            const parentContext = route?.parentContext
-            if (parentContext != null) {
-              return serializeValue([
-                valueIdentity.equality(correlationKey),
-                getParentContextIdentity(parentContext),
-              ])
-            }
-            return valueIdentity.equality(correlationKey)
-          }
+        ? (_key: unknown, row: unknown) => getRoutePartition(row)
         : undefined
 
     const ordered = processOrderBy(
@@ -1327,15 +1287,26 @@ function compileQueryInternal(
       includesGroupKeyFn,
     )
     for (const compileInclude of deferredIncludes) compileInclude(ordered)
-    // Only after its includes compile, so a failed child leaves no window.
-    if (ownWindowFn) setWindowFn(ownWindowFn)
-    resultPipeline = ordered.pipe(
-      map(([key, [row, orderByIndex]]) => finalizeRow(key, row, orderByIndex)),
-    ) as ResultStream
+    // Both ordering operators install their window callback synchronously.
+    // Publish it only after includes compile, so a failed child leaves no window.
+    setWindowFn(ownWindowFn)
+    resultPipeline = isCollectionRoot
+      ? ordered.pipe(map(([key, [row, orderByIndex]]) => finalizeRow(key, row, orderByIndex))) as ResultStream
+      : reduceCompilerOutput(ordered.pipe(map(([key, [row, orderByIndex]]) => [key,
+          deriveCompilerValue({ key, row, orderByIndex }, [namespaceIdentity(row, valueIdentity), orderByIndex], valueIdentity),
+        ] as [unknown, { key: unknown; row: Record<PropertyKey, unknown>; orderByIndex: string | undefined }])), valueIdentity,
+          (value) => compilerIdentity(value, valueIdentity),
+          (values) => values.map(([value, weight]) => [finalizeRow(value.key, value.row, value.orderByIndex)[1], weight]),
+        ) as ResultStream
   } else {
-    resultPipeline = pipeline.pipe(
-      map(([key, row]) => finalizeRow(key, row, undefined)),
-    ) as ResultStream
+    resultPipeline = isCollectionRoot
+      ? pipeline.pipe(map(([key, row]) => finalizeRow(key, row, undefined))) as ResultStream
+      : reduceCompilerOutput(pipeline.pipe(map(([key, row]) => [key,
+          deriveCompilerValue({ key, row }, namespaceIdentity(row, valueIdentity), valueIdentity),
+        ] as [unknown, { key: unknown; row: Record<PropertyKey, unknown> }])), valueIdentity,
+          (value) => compilerIdentity(value, valueIdentity),
+          (values) => values.map(([value, weight]) => [finalizeRow(value.key, value.row, undefined)[1], weight]),
+        ) as ResultStream
   }
 
   // Cache by original query and compilation role, preserving independent roots.
@@ -1400,34 +1371,27 @@ function bindSourceInputs(
 function canonicalizeSelectedRows(
   pipeline: NamespacedAndKeyedStream,
   query: QueryIR,
-  mainSource: string,
-  isIncludedRelation: boolean,
+  valueIdentity: ValueIdentity,
 ): NamespacedAndKeyedStream {
   const compiledOrder = (query.orderBy ?? []).map(({ expression }) =>
     compileExpression(expression),
   )
   const signature = (row: any) => {
-    const route = isIncludedRelation
-      ? getNamespacedRouteMetadata(row, mainSource)
-      : undefined
+    // The input key already identifies its containing route. Congruence
+    // compares the value (including its enumerable include routes) and order.
     return {
       value: row.$selected,
-      routing: row.$selected?.[INCLUDES_ROUTING],
-      outerCorrelation: route?.correlationKey,
-      parentContext: isIncludedRelation
-        ? (route?.parentContext ?? null)
-        : undefined,
       order: compiledOrder.map((evaluate) => evaluate(row)),
     }
   }
 
-  return pipeline.pipe(
-    reduce((values: Array<[any, number]>) => {
+  return reduceCompilerOutput(pipeline, valueIdentity,
+    (row) => namespaceIdentity(row, valueIdentity),
+    (values) => {
       const totalMultiplicity = values.reduce(
         (total, [, multiplicity]) => total + multiplicity,
         0,
       )
-      if (totalMultiplicity === 0) return []
       if (totalMultiplicity < 0) {
         throw new Error(
           devBuild() && process.env.NODE_ENV !== `production`
@@ -1436,20 +1400,14 @@ function canonicalizeSelectedRows(
         )
       }
 
-      const visible = values.find(([, multiplicity]) => multiplicity > 0)?.[0]
-      if (!visible)
-        throw new Error(
-          devBuild() && process.env.NODE_ENV !== `production`
-            ? `Query row has no positive contributor`
-            : codedMessage(130),
-        )
+      if (totalMultiplicity === 0) return []
+      // Legal relation states retain nonnegative support per contribution.
+      // D2's index drops zero support, so every retained contributor is positive.
+      const visible = values[0]![0]
       const visibleSignature = signature(visible)
 
-      for (const [candidate, multiplicity] of values) {
-        if (
-          multiplicity > 0 &&
-          !deepEquals(visibleSignature, signature(candidate))
-        ) {
+      for (const [candidate] of values) {
+        if (!deepEquals(visibleSignature, signature(candidate))) {
           throw new Error(
             devBuild() && process.env.NODE_ENV !== `production`
               ? `Query contributors with the same row key are not congruent`
@@ -1459,7 +1417,7 @@ function canonicalizeSelectedRows(
       }
 
       return [[visible, 1]]
-    }),
+    },
   ) as NamespacedAndKeyedStream
 }
 
@@ -1621,14 +1579,16 @@ function processFromClause(
   aliasRemapping: Record<string, string>,
   sourceWhereClauses: Map<string, BasicExpression<boolean>>,
   parentKeyStream?: KeyedStream,
+  followsParentWindow?: boolean,
 ): {
-  alias: string
+  alias?: string
   pipeline: NamespacedAndKeyedStream
   collectionId: string
-  sources: Record<string, KeyedStream>
+  // Only a direct source can take the direct parent-correlation join above.
+  // Union branches already contribute through their combined pipeline.
+  input?: KeyedStream
   sourceIncludes: Array<SourceInclude>
   directIncludes: Array<IncludesCompilationResult>
-  isUnionFrom: boolean
   isParentRouted: boolean
 } {
   const valueIdentity = getCompilationValueIdentity(cache)
@@ -1648,6 +1608,7 @@ function processFromClause(
       aliasRemapping,
       sourceWhereClauses,
       parentKeyStream,
+      followsParentWindow,
     )
   }
 
@@ -1672,6 +1633,7 @@ function processFromClause(
             parentRoutes,
           ],
           true,
+          followsParentWindow,
         ),
       aliasToCollectionId,
       aliasRemapping,
@@ -1698,12 +1660,11 @@ function processFromClause(
 
     return {
       alias,
-      pipeline: wrapInputWithAlias(input, alias, from.type === `queryRef`),
+      pipeline: wrapInputWithAlias(input, alias, from.type === `queryRef`, valueIdentity),
       collectionId,
-      sources: { [alias]: input },
+      input,
       sourceIncludes,
       directIncludes: [],
-      isUnionFrom: false,
       isParentRouted,
     }
   }
@@ -1712,10 +1673,8 @@ function processFromClause(
     throw new UnsupportedFromTypeError(`empty unionFrom`)
   }
 
-  const sources: Record<string, KeyedStream> = {}
   const sourceIncludes: Array<SourceInclude> = []
   let pipeline: NamespacedAndKeyedStream | undefined
-  let mainAlias = ``
   let mainCollectionId = ``
 
   for (const source of from.sources) {
@@ -1727,21 +1686,18 @@ function processFromClause(
       isParentRouted,
     } = compileSource(source)
 
-    if (!mainAlias) {
-      mainAlias = alias
-      mainCollectionId = collectionId
-    }
-    sources[alias] = input
     sourceIncludes.push(...childSourceIncludes)
 
+    const namespaced = wrapInputWithAlias(
+      input,
+      alias,
+      source.type === `queryRef`,
+      valueIdentity,
+    )
     const routedBranch =
       parentKeyStream && !isParentRouted
-        ? parameterizeByParentRoutes(
-            wrapInputWithAlias(input, alias, source.type === `queryRef`),
-            parentKeyStream,
-            valueIdentity,
-          )
-        : wrapInputWithAlias(input, alias, source.type === `queryRef`)
+        ? parameterizeByParentRoutes(namespaced, parentKeyStream, valueIdentity)
+        : namespaced
     const branch = routedBranch.pipe(
       map(([key, row]) => {
         const branchKey = `${alias}:${encodeKeyForUnionBranch(key)}`
@@ -1754,21 +1710,33 @@ function processFromClause(
               [INCLUDES_PUBLIC_KEY]: branchPublicKey,
             }
           : row
+        // Inactive local aliases still shadow an ancestor of the same name.
+        // Captured references keep their binding in the separate route context.
+        for (const sibling of from.sources) {
+          if (sibling.alias !== alias) delete branchRow[sibling.alias]
+        }
+        // The copy keeps its row's identity. The branch key and public key
+        // both follow from this record's key, and every re-keying operator
+        // keeps that key beside the value, so the identity needs neither.
+        if (branchRow !== row) deriveCompilerValue(branchRow,
+          compilerIdentity(row, valueIdentity), valueIdentity)
         return [branchKey, branchRow] as [string, typeof row]
       }),
     )
 
-    pipeline = pipeline ? pipeline.pipe(concatOperator(branch)) : branch
+    if (pipeline) {
+      pipeline = pipeline.pipe(concatOperator(branch))
+    } else {
+      pipeline = branch
+      mainCollectionId = collectionId
+    }
   }
 
   return {
-    alias: mainAlias,
     pipeline: pipeline!,
     collectionId: mainCollectionId,
-    sources,
     sourceIncludes,
     directIncludes: [],
-    isUnionFrom: true,
     isParentRouted: parentKeyStream !== undefined,
   }
 }
@@ -1788,21 +1756,19 @@ function processUnionAll(
   aliasRemapping: Record<string, string>,
   sourceWhereClauses: Map<string, BasicExpression<boolean>>,
   parentKeyStream?: KeyedStream,
+  followsParentWindow?: boolean,
 ): {
-  alias: string
   pipeline: NamespacedAndKeyedStream
   collectionId: string
-  sources: Record<string, KeyedStream>
   sourceIncludes: Array<SourceInclude>
   directIncludes: Array<IncludesCompilationResult>
-  isUnionFrom: boolean
   isParentRouted: boolean
 } {
   if (from.queries.length === 0) {
     throw new UnsupportedFromTypeError(`empty unionAll`)
   }
 
-  const sources: Record<string, KeyedStream> = {}
+  const valueIdentity = getCompilationValueIdentity(cache)
   const sourceIncludes: Array<SourceInclude> = []
   const directIncludes: Array<IncludesCompilationResult> = []
   let pipeline: NamespacedAndKeyedStream | undefined
@@ -1838,6 +1804,7 @@ function processUnionAll(
         undefined,
       ],
       true,
+      followsParentWindow,
     )
 
     if (!mainCollectionId) {
@@ -1845,8 +1812,16 @@ function processUnionAll(
     }
     Object.assign(aliasToCollectionId, branchResult.aliasToCollectionId)
     Object.assign(aliasRemapping, branchResult.aliasRemapping)
-    directIncludes.push(...(branchResult.includes ?? []))
-    Object.assign(sources, allInputs)
+    const branchIncludes = branchResult.includes
+    const branchPrefix = `${index}:`
+    // Branches can export the same field path. Give each branch's route its
+    // own key before the union combines their rows.
+    branchIncludes?.forEach((include) => {
+      directIncludes.push({
+        ...include,
+        fieldName: branchPrefix + include.fieldName,
+      })
+    })
     for (const [alias, where] of branchResult.sourceWhereClauses) {
       sourceWhereClauses.set(alias, where)
     }
@@ -1855,13 +1830,15 @@ function processUnionAll(
       map((data: any) => {
         const [
           key,
-          [row, _order, correlationKey, parentContext, publicKey, metadata],
+          payload,
         ] = data
-        const branchKey = `${index}:${encodeKeyForUnionBranch(key)}`
-        const branchPublicKey = `${index}:${encodeKeyForUnionBranch(
-          publicKey ?? key,
-        )}`
-        const routedRow = parentKeyStream
+        const [row, _order, correlationKey, parentContext, publicKey, metadata] = payload
+        const producerIdentity = [branchPrefix, valueIdentity.exact(payload)]
+        // Metadata belongs to a compiler copy, not an authored shared row.
+        const branchKey = branchPrefix + encodeKeyForUnionBranch(key)
+        const branchPublicKey =
+          branchPrefix + encodeKeyForUnionBranch(publicKey ?? key)
+        let routedRow = parentKeyStream
           ? attachRouteMetadataToResult(
               row,
               correlationKey,
@@ -1869,14 +1846,27 @@ function processUnionAll(
               branchPublicKey,
             )
           : row
-        return [
-          branchKey,
-          metadata != null && isPublicContainer(routedRow)
-            ? Object.assign(copySelectedRow(routedRow), {
-                [ROW_METADATA]: metadata ?? null,
-              })
-            : routedRow,
-        ] as [string, Record<string, any>]
+        if (
+          isPublicContainer(routedRow) &&
+          (metadata != null || branchIncludes)
+        ) {
+          const selected = copySelectedRow(routedRow)
+          selected[ROW_METADATA] = metadata
+          if (branchIncludes)
+            selected[INCLUDES_ROUTING] = Object.fromEntries(
+              branchIncludes.map(({ fieldName }) => [
+                branchPrefix + fieldName,
+                readRouteTag(routedRow, fieldName),
+              ]),
+            )
+          routedRow = selected
+        }
+        if (routedRow !== row && routedRow !== null && typeof routedRow === `object`) {
+          const clean = compilerPublicValue(payload, valueIdentity)
+          deriveCompilerValue(routedRow, producerIdentity, valueIdentity,
+            clean ? clean.value : row)
+        }
+        return [branchKey, routedRow] as [string, Record<string, any>]
       }),
     )
 
@@ -1886,13 +1876,10 @@ function processUnionAll(
   }
 
   return {
-    alias: ``,
     pipeline: pipeline!,
     collectionId: mainCollectionId,
-    sources,
     sourceIncludes,
     directIncludes,
-    isUnionFrom: true,
     isParentRouted: parentKeyStream !== undefined,
   }
 }
@@ -1900,7 +1887,8 @@ function processUnionAll(
 function wrapInputWithAlias(
   input: KeyedStream,
   alias: string,
-  hasInternalState = true,
+  hasInternalState: boolean,
+  valueIdentity: ValueIdentity,
 ): NamespacedAndKeyedStream {
   return input.pipe(
     map(([key, row, metadata]: [...InputRow, unknown?]) => [
@@ -1910,6 +1898,7 @@ function wrapInputWithAlias(
         row,
         metadata as RowMetadata | null | undefined,
         hasInternalState,
+        valueIdentity,
       ),
     ]),
   )
@@ -1922,12 +1911,6 @@ function encodeKeyForUnionBranch(key: unknown): string {
       ? String(key)
       : JSON.stringify(key)
   return `${type}:${value}`
-}
-
-// Only compiler-created Value instances are wrappers; user rows may have
-// ordinary `type` and `value` fields with the same shape.
-function unwrapValue(value: any): any {
-  return value instanceof ValClass ? value.value : value
 }
 
 // A nullish spread contributes no properties. Keep source order so the last
@@ -2255,36 +2238,6 @@ function assertNoNestedIncludes(
       assertNoNestedIncludes(value, `${parentPath}.${key}`)
     }
   }
-}
-
-/**
- * Replaces the IncludesSubquery at `path` inside a select value, through
- * nested objects and conditional branches, with a null Value placeholder, so
- * processSelect() never sees it. Unchanged values retain their identity, so
- * each level rebuilds only the objects that changed.
- */
-function replaceIncludesInSelectValue(value: any, path: Array<string>): any {
-  if (path.length === 0 && value instanceof IncludesSubquery)
-    return new ValClass(null)
-  if (value instanceof ConditionalSelect) {
-    const branches = value.branches.map((branch) => {
-      const next = replaceIncludesInSelectValue(branch.value, path)
-      return Object.is(next, branch.value) ? branch : { ...branch, value: next }
-    })
-    const defaultValue =
-      value.defaultValue === undefined
-        ? undefined
-        : replaceIncludesInSelectValue(value.defaultValue, path)
-    return branches.some((branch, index) => branch !== value.branches[index]) ||
-      !Object.is(defaultValue, value.defaultValue)
-      ? new ConditionalSelect(branches, defaultValue)
-      : value
-  }
-  if (path.length === 0 || !isNestedSelectObject(value)) return value
-  const [head, ...rest] = path
-  const child = value[head!]
-  const next = replaceIncludesInSelectValue(child, rest)
-  return Object.is(next, child) ? value : { ...value, [head!]: next }
 }
 
 /**

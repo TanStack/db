@@ -9,20 +9,31 @@
 // Fixed scenarios and literal identities live in ir-stable-identity.test.ts.
 import { describe, expect } from 'vitest'
 import fc from 'fast-check'
+import { createCollection } from '../../src/collection/index.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import {
   BaseQueryBuilder,
   createLiveQueryCollection,
   groupKeys,
   include,
   pooledLiveQueries,
+  toArray,
 } from '../../src/query/index.js'
 import {
   GroupingOperatorRequiredError,
   IncludeOperatorRequiredError,
+  QueryCompilationError,
 } from '../../src/errors.js'
 import { getPreparedLiveQueryIdentity } from '../../src/live-query-options.js'
 import { Query, getQueryIR } from '../../src/query/builder/index.js'
-import { caseWhen, count, eq } from '../../src/query/builder/functions.js'
+import {
+  and,
+  caseWhen,
+  count,
+  eq,
+  gt,
+  sum,
+} from '../../src/query/builder/functions.js'
 import { compileExpression } from '../../src/query/compiler/evaluators.js'
 import {
   getLoadSubsetDemandKey,
@@ -30,8 +41,11 @@ import {
 } from '../../src/query/ir-stable-identity.js'
 import { Func, IncludesSubquery, PropRef, Value } from '../../src/query/ir.js'
 import { oracleProperty, pass, violation } from '../oracle-config.js'
+import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
+import { mockSyncCollectionOptions, withOracleCleanup } from '../utils.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
   rejectAt,
@@ -51,6 +65,7 @@ import {
   usersCollection,
 } from './ir-stable-identity-support.js'
 import type { Observation, Verdict } from '../oracle-config.js'
+import type { ExtractContext } from '../../src/query/index.js'
 import type { BasicExpression, QueryIR } from '../../src/query/ir.js'
 
 // These metamorphic laws specify relations, rather than one literal identity.
@@ -85,6 +100,1152 @@ function checkIdentityRelations<TPlan>(
   }
   return pass
 }
+
+/** Scope is part of query meaning. The input group field and the selected
+ * result can differ even when both references are spelled $selected.name.
+ * The projected name differs from the input search value by a suffix, so a
+ * source row matching the literal distinguishes the predicates. Placing a
+ * query as a QueryRef must retain that distinction. The public IR keeps the
+ * string sourceAlias that custom Collection consumers can read and spread.
+ * A lexical reference carries its nonenumerable binding. Bare and projected
+ * references carry no lexical binding.
+ */
+const groupedHavingInputs = [`flat result union`, `bound source`] as const
+const groupedHavingFields = [`$selected`, `ordinary`] as const
+const groupedHavingPlacements = [`root`, `query source`] as const
+type GroupedHavingIdentityShape = {
+  input: (typeof groupedHavingInputs)[number]
+  field: (typeof groupedHavingFields)[number]
+  placement: (typeof groupedHavingPlacements)[number]
+}
+type GroupedHavingIdentityHistory = GroupedHavingIdentityShape & {
+  seed: number
+}
+const groupedHavingIdentityState = ({
+  input,
+  field,
+  placement,
+}: GroupedHavingIdentityShape) => `${placement}, ${input}, ${field}`
+const groupedHavingIdentityShapes = groupedHavingInputs.flatMap((input) =>
+  groupedHavingFields.flatMap((field) =>
+    groupedHavingPlacements.map((placement) => ({ input, field, placement })),
+  ),
+)
+const requiredGroupedHavingIdentity = new WeakMap<
+  GroupedHavingIdentityHistory,
+  string
+>()
+const groupedHavingIdentityLaw = `A grouped HAVING preserves its public string alias and distinguishes references to input and SELECT projection in query identity.`
+
+oracleProperty({
+  id: `ir-identity.grouped-having-scope`,
+  law: {
+    statement: groupedHavingIdentityLaw,
+    authority: `Live-query ARCHITECTURE.md, Identity and alpha-renaming, live-query guide, Having Clauses, and the public IR.PropRef sourceAlias field for custom Collections.`,
+    limits: `Identity of grouped builder plans over a bound source or a flat result union at the root and after QueryRef placement. Compares equivalent reconstructions, sourceAlias on compiled references, and changes the HAVING reference scope or projected field within a plan pair. The aggregate oracle observes publication separately.`,
+  },
+  owns: [
+    `src/query/ir.ts#PropRef.constructor`,
+    `src/query/ir-stable-identity.ts#canonicalizeExpression`,
+    `src/query/ir-stable-identity.ts#getQueryIdentity`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      input: fc.noShrink(fc.constantFrom(...groupedHavingInputs)),
+      field: fc.noShrink(fc.constantFrom(...groupedHavingFields)),
+      placement: fc.noShrink(fc.constantFrom(...groupedHavingPlacements)),
+      seed: fc.integer({ min: 0, max: 100 }),
+    }),
+    runs: 16,
+    fixedSeeds: [2326],
+    states: groupedHavingIdentityShapes.map(groupedHavingIdentityState),
+    constructed: groupedHavingIdentityShapes.map((shape) => ({
+      name: groupedHavingIdentityState(shape),
+      enters: [groupedHavingIdentityState(shape)],
+      build(sample: GroupedHavingIdentityHistory) {
+        const history = { ...sample, ...shape }
+        requiredGroupedHavingIdentity.set(
+          history,
+          groupedHavingIdentityState(shape),
+        )
+        return history
+      },
+    })),
+  },
+  resolve(history) {
+    return {
+      ...history,
+      literal: `matches-input-${history.seed}`,
+      requiredState: requiredGroupedHavingIdentity.get(history),
+    }
+  },
+  model: () => ({
+    'bare IR omits alias and binding': true,
+    'input IR source alias': true,
+    'projection IR source alias': true,
+    'rebuilt input scope': true,
+    'rebuilt projection scope': true,
+    'different scope': false,
+    'different projected field': false,
+  }),
+  driver(plan, observe) {
+    const build = (
+      readsInput: boolean,
+      projectedField: `name` | `alternate`,
+    ) => {
+      const q = new Query()
+      const project = () => ({
+        name: `${plan.literal}!`,
+        alternate: plan.literal,
+      })
+      if (plan.input === `bound source`) {
+        const grouped = q
+          .from({ [plan.field]: usersCollection })
+          .groupBy(groupKeys((refs) => refs[plan.field]!.name))
+        const filtered = readsInput
+          ? grouped.having((refs) => eq(refs[plan.field]!.name, plan.literal))
+          : grouped
+        const selected = filtered.select(project)
+        return readsInput
+          ? selected
+          : selected.having(({ $selected }) =>
+              eq($selected[projectedField], plan.literal),
+            )
+      }
+      const grouped = q
+        .unionAll(
+          q.from({ user: usersCollection }).select(({ user }) => ({
+            $selected: { name: user.name },
+            ordinary: { name: user.name },
+          })),
+          q.from({ post: postsCollection }).select(({ post }) => ({
+            $selected: { name: post.title },
+            ordinary: { name: post.title },
+          })),
+        )
+        .groupBy(groupKeys((refs) => refs[plan.field].name))
+      const filtered = readsInput
+        ? grouped.having((refs) => eq(refs[plan.field].name, plan.literal))
+        : grouped
+      const selected = filtered.select(project)
+      return readsInput
+        ? selected
+        : selected.having(({ $selected }) =>
+            eq($selected[projectedField], plan.literal),
+          )
+    }
+    const planIR = (
+      readsInput: boolean,
+      field: `name` | `alternate` = `name`,
+    ) => {
+      const inner = build(readsInput, field)
+      return getQueryIR(
+        plan.placement === `root`
+          ? inner
+          : new Query().from({ grouped: inner }),
+      )
+    }
+    const carriesAlias = (
+      query: QueryIR,
+      alias: string,
+      expectsBinding: boolean,
+    ) => {
+      const grouped = query.from.type === `queryRef` ? query.from.query : query
+      const having = grouped.having?.[0]
+      if (having === undefined || !(`type` in having) || having.type !== `func`)
+        return false
+      const ref = having.args[0]
+      if (ref?.type !== `ref`) return false
+      const publicFields = { ...ref }
+      const binding = Object.getOwnPropertyDescriptor(ref, `bindingId`)
+      return (
+        ref.sourceAlias === alias &&
+        publicFields.sourceAlias === alias &&
+        Object.getOwnPropertySymbols(publicFields).length === 0 &&
+        (expectsBinding
+          ? typeof binding?.value === `string` && binding.enumerable === false
+          : binding === undefined)
+      )
+    }
+    const bare = new PropRef([plan.field])
+    observe(
+      `bare IR omits alias and binding`,
+      !Object.hasOwn(bare, `sourceAlias`) && !Object.hasOwn(bare, `bindingId`),
+    )
+    const inputIR = planIR(true)
+    const projectionIR = planIR(false)
+    observe(
+      `input IR source alias`,
+      carriesAlias(inputIR, plan.field, plan.input === `bound source`),
+    )
+    observe(
+      `projection IR source alias`,
+      carriesAlias(projectionIR, `$selected`, false),
+    )
+    const input = getQueryIdentity(inputIR)
+    const projection = getQueryIdentity(projectionIR)
+    observe(`rebuilt input scope`, input === getQueryIdentity(planIR(true)))
+    observe(
+      `rebuilt projection scope`,
+      projection === getQueryIdentity(planIR(false)),
+    )
+    observe(`different scope`, input === projection)
+    observe(
+      `different projected field`,
+      projection === getQueryIdentity(planIR(false, `alternate`)),
+    )
+    const inputFrom = inputIR.from
+    const samePlacement = inputFrom.type === projectionIR.from.type
+    const placed = inputFrom.type === `queryRef`
+    const groupedFrom = placed ? inputFrom.query.from : inputFrom
+    if (
+      samePlacement &&
+      (groupedFrom.type === `unionAll` || groupedFrom.type === `collectionRef`)
+    ) {
+      observe(
+        `reach`,
+        groupedHavingIdentityState({
+          ...plan,
+          input:
+            groupedFrom.type === `unionAll`
+              ? `flat result union`
+              : `bound source`,
+          placement: placed ? `query source` : `root`,
+        }),
+      )
+    }
+  },
+  check(plan, trace, expected) {
+    const judgment = checkIdentityRelations(plan, trace, expected)
+    if (judgment.kind !== `pass`) return judgment
+    return trace.find(({ checkpoint }) => checkpoint === `reach`)?.value ===
+      (plan.requiredState ?? groupedHavingIdentityState(plan))
+      ? pass
+      : violation(
+          `reach`,
+          `The constructed HAVING scopes were not observed.`,
+          groupedHavingIdentityLaw,
+        )
+  },
+  calibrations: groupedHavingIdentityShapes.map((shape) => ({
+    name: `${groupedHavingIdentityState(shape)} rejects missing constructed reach`,
+    law: groupedHavingIdentityLaw,
+    history: { constructed: groupedHavingIdentityState(shape) },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/** ORDER BY can name the source before projection or the projected result
+ * afterward. The two rank columns sort in opposite directions. When both
+ * references are spelled $selected.rank, the spelling cannot choose which
+ * rank the query uses or whether the two plans share a cache identity.
+ */
+const orderedScopeInputs = [
+  `bound source`,
+  `flat result union`,
+  `bounded on-demand source`,
+] as const
+const orderedScopeColumns = [`$selected`, `ordinary`] as const
+type OrderedScopeShape = {
+  input: (typeof orderedScopeInputs)[number]
+  column: (typeof orderedScopeColumns)[number]
+}
+type OrderedScopeHistory = OrderedScopeShape & { seed: number }
+const orderedScopeState = ({ input, column }: OrderedScopeShape) =>
+  `${input}, ${column}`
+const orderedScopeShapes = orderedScopeInputs.flatMap((input) =>
+  orderedScopeColumns.map((column) => ({ input, column })),
+)
+const requiredOrderedScope = new WeakMap<OrderedScopeHistory, string>()
+const orderedScopeLaw = `ORDER BY reads the scope named at construction, and queries that can publish opposite orderings have different identities.`
+
+oracleProperty({
+  id: `ir-identity.selected-ordering-scope`,
+  law: {
+    statement: orderedScopeLaw,
+    authority: `Live-query guide, Ordering, Ordering by SELECT Fields, and Query-Branch unionAll. Live-query ARCHITECTURE.md, Identity and alpha-renaming.`,
+    limits: `Two eager rows with opposing input and projected ranks. Compares source and SELECT ordering at preload and query identity at construction. Covers an ordinary or $selected field on a bound source or flat union result. A finite on-demand receiver serves the raw provider field and compares the requested order and visible winner.`,
+  },
+  owns: [
+    `src/query/builder/ref-proxy.ts#createRefProxyWithSelected`,
+    `src/query/ir.ts#followRef`,
+    `src/query/compiler/evaluators.ts#compileRef`,
+    `src/query/ir-stable-identity.ts#canonicalizeExpression`,
+    `src/query/ir-stable-identity.ts#getQueryIdentity`,
+    `src/query/compiler/order-by.ts#processOrderBy`,
+    `src/query/compiler/index.ts#compileQueryInternal`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      input: fc.noShrink(fc.constantFrom(...orderedScopeInputs)),
+      column: fc.noShrink(fc.constantFrom(...orderedScopeColumns)),
+      seed: fc.integer({ min: 0, max: 100 }),
+    }),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: orderedScopeShapes.map(orderedScopeState),
+    constructed: orderedScopeShapes.map((shape) => ({
+      name: orderedScopeState(shape),
+      enters: [orderedScopeState(shape)],
+      build(sample: OrderedScopeHistory) {
+        const history = { ...sample, ...shape }
+        requiredOrderedScope.set(history, orderedScopeState(shape))
+        return history
+      },
+    })),
+  },
+  resolve(history) {
+    return {
+      ...history,
+      requiredState: requiredOrderedScope.get(history),
+      rows: [
+        { id: 1, rank: history.seed, projectedRank: history.seed + 1 },
+        { id: 2, rank: history.seed + 1, projectedRank: history.seed },
+      ],
+    }
+  },
+  model(plan) {
+    const limit = plan.input === `bounded on-demand source` ? 1 : undefined
+    const positionBy = (field: `rank` | `projectedRank`) =>
+      plan.rows
+        .slice()
+        .sort((left, right) => left[field] - right[field])
+        .map(({ id }) => id)
+        .slice(0, limit)
+    return {
+      'source order': positionBy(`rank`),
+      'projection order': positionBy(`projectedRank`),
+      'wrong finite provider fields': [],
+      'same query identity': false,
+      reach: plan.requiredState ?? orderedScopeState(plan),
+    }
+  },
+  async driver(plan, observe) {
+    type Row = (typeof plan.rows)[number]
+    const source = (name: string, initialData: Array<Row>) =>
+      createCollection(
+        mockSyncCollectionOptions({
+          id: `ordering-scope-${name}`,
+          getKey: (row: Row) => row.id,
+          initialData,
+        }),
+      )
+    const installed = new Set<number>()
+    const wrongFields: Array<unknown> = []
+    let expectedProviderField: keyof Row = `rank`
+    const bounded = plan.input === `bounded on-demand source`
+    const bound = bounded
+      ? createCollection<Row, number>({
+          id: `ordering-scope-on-demand`,
+          getKey: (row) => row.id,
+          syncMode: `on-demand`,
+          autoIndex: `eager`,
+          defaultIndexType: BTreeIndex,
+          sync: {
+            sync(operations) {
+              operations.markReady()
+              return {
+                async loadSubset(options) {
+                  const expression = options.orderBy?.[0]?.expression
+                  const path = expression?.type === `ref` ? expression.path : []
+                  const field = path.length === 1 ? path[0] : undefined
+                  if (
+                    options.limit !== undefined &&
+                    field !== expectedProviderField
+                  )
+                    wrongFields.push(path)
+                  const matching = plan.rows.filter((row) =>
+                    [options.where, options.cursor?.whereFrom].every(
+                      (predicate) =>
+                        predicate === undefined ||
+                        evaluateReferenceExpression(predicate, row) === true,
+                    ),
+                  )
+                  if (field === `rank` || field === `projectedRank`)
+                    matching.sort((left, right) => left[field] - right[field])
+                  const offset = options.cursor ? 0 : (options.offset ?? 0)
+                  const end =
+                    options.limit === undefined
+                      ? undefined
+                      : offset + options.limit
+                  const fresh = matching
+                    .slice(offset, end)
+                    .filter(({ id }) => !installed.has(id))
+                  if (fresh.length === 0) return
+                  operations.begin()
+                  for (const row of fresh) {
+                    installed.add(row.id)
+                    operations.write({ type: `insert`, value: row })
+                  }
+                  await operations.commit()
+                },
+              }
+            },
+          },
+        })
+      : source(`bound`, plan.rows)
+    const left = source(`left`, plan.rows.slice(0, 1))
+    const right = source(`right`, plan.rows.slice(1))
+    const build = (ordersSource: boolean) => {
+      const q = new Query()
+      if (plan.input !== `flat result union`) {
+        const from = q.from({ [plan.column]: bound })
+        const ordered = ordersSource
+          ? from.orderBy((refs) => refs[plan.column]!.rank)
+          : from
+        const selected = ordered.select((refs) => ({
+          id: refs[plan.column]!.id,
+          rank: refs[plan.column]!.projectedRank,
+        }))
+        const result = ordersSource
+          ? selected
+          : selected.orderBy(({ $selected }) => $selected.rank)
+        return bounded ? result.limit(1) : result
+      }
+      const from = q.unionAll(
+        q.from({ left }).select(({ left: row }) => ({
+          id: row.id,
+          $selected: { rank: row.rank },
+          ordinary: { rank: row.rank },
+          projectedRank: row.projectedRank,
+        })),
+        q.from({ right }).select(({ right: row }) => ({
+          id: row.id,
+          $selected: { rank: row.rank },
+          ordinary: { rank: row.rank },
+          projectedRank: row.projectedRank,
+        })),
+      )
+      const ordered = ordersSource
+        ? from.orderBy((refs) => refs[plan.column].rank)
+        : from
+      const selected = ordered.select(({ id, projectedRank }) => ({
+        id,
+        rank: projectedRank,
+      }))
+      return ordersSource
+        ? selected
+        : selected.orderBy(({ $selected }) => $selected.rank)
+    }
+    const liveQuery = (query: ReturnType<typeof build>) =>
+      createLiveQueryCollection(() => query)
+    let sourceOrder: ReturnType<typeof liveQuery> | undefined
+    let projectionOrder: ReturnType<typeof liveQuery> | undefined
+    let checkpoint = `source order`
+    await withOracleCleanup(async () => {
+      try {
+        const input = build(true)
+        const projection = build(false)
+        sourceOrder = liveQuery(input)
+        await sourceOrder.preload()
+        observe(
+          checkpoint,
+          sourceOrder.toArray.map(({ id }) => id),
+        )
+        checkpoint = `projection order`
+        expectedProviderField = `projectedRank`
+        projectionOrder = liveQuery(projection)
+        await projectionOrder.preload()
+        observe(
+          checkpoint,
+          projectionOrder.toArray.map(({ id }) => id),
+        )
+        checkpoint = `same query identity`
+        const inputIR = getQueryIR(input)
+        observe(
+          checkpoint,
+          getQueryIdentity(inputIR) ===
+            getQueryIdentity(getQueryIR(projection)),
+        )
+        observe(`wrong finite provider fields`, wrongFields)
+        const from = inputIR.from
+        if (from.type === `collectionRef` || from.type === `unionAll`) {
+          const column =
+            from.type === `collectionRef`
+              ? from.alias
+              : inputIR.orderBy?.[0]?.expression.type === `ref`
+                ? inputIR.orderBy[0].expression.path[0]
+                : undefined
+          if (column === `$selected` || column === `ordinary`)
+            observe(
+              `reach`,
+              orderedScopeState({
+                input:
+                  from.type === `unionAll`
+                    ? `flat result union`
+                    : from.collection.config.syncMode === `on-demand`
+                      ? `bounded on-demand source`
+                      : `bound source`,
+                column,
+              }),
+            )
+        }
+      } catch (error) {
+        observe(
+          checkpoint,
+          error instanceof Error
+            ? { name: error.name, message: error.message }
+            : error,
+        )
+      }
+    }, [
+      () => projectionOrder?.cleanup(),
+      () => sourceOrder?.cleanup(),
+      () => bound.cleanup(),
+      () => left.cleanup(),
+      () => right.cleanup(),
+    ])
+  },
+  check(_plan, trace, expected) {
+    for (const [checkpoint, wanted] of Object.entries(expected)) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(wanted))
+        return violation(
+          checkpoint,
+          `The ordered query did not use or retain its declared reference scope.`,
+          orderedScopeLaw,
+          { expected: wanted, actual },
+        )
+    }
+    return pass
+  },
+  calibrations: orderedScopeShapes.map((shape) => ({
+    name: `${orderedScopeState(shape)} rejects missing constructed reach`,
+    law: orderedScopeLaw,
+    history: { constructed: orderedScopeState(shape) },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/** Persistence stores demand coverage under the exact demand key. These
+ * finite records describe the existing saved address format for simple
+ * reference predicates, including membership with repeated candidates.
+ * Looking up earlier coverage must still use that address after a restart.
+ */
+const persistedRefPaths = [
+  `flat field`,
+  `nested field`,
+  `qualified field`,
+] as const
+const persistedOrderPredicates = [`gt`, `gte`, `lt`, `lte`] as const
+const persistedRefPredicates = [
+  `reference`,
+  `eq`,
+  ...persistedOrderPredicates,
+  `in`,
+] as const
+type PersistedRefShape = {
+  path: (typeof persistedRefPaths)[number]
+  predicate: (typeof persistedRefPredicates)[number]
+}
+type PersistedRefHistory = PersistedRefShape & { seed: number; value: number }
+const persistedRefState = ({ path, predicate }: PersistedRefShape) =>
+  `${path}, ${predicate}`
+const persistedRefShapes = persistedRefPaths.flatMap((path) =>
+  persistedRefPredicates.map((predicate) => ({ path, predicate })),
+)
+const requiredPersistedRef = new WeakMap<PersistedRefHistory, string>()
+const persistedRefLaw = `A reference predicate keeps its existing persisted demand coverage address.`
+
+oracleProperty({
+  id: `ir-identity.persisted-reference-demand`,
+  law: {
+    statement: persistedRefLaw,
+    authority: `db-sqlite-persistence-core/src/persisted.ts stores settled demand coverage at persisted:coverage:<demand key>. The saved key format for this finite grammar predates the grouped reference-scope repair.`,
+    limits: `The demand-key entry point for one reference, a positive integer literal, ordering against signed zero, or a finite positive-integer membership list. Covers flat and nested paths, including explicit qualification, with a fixed finite window size. Persistence I/O belongs to the adapter's receiving oracle.`,
+  },
+  owns: [
+    `src/query/ir-stable-identity.ts#canonicalizeExpression`,
+    `src/query/ir-stable-identity.ts#getLoadSubsetDemandKey`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      path: fc.noShrink(fc.constantFrom(...persistedRefPaths)),
+      predicate: fc.noShrink(fc.constantFrom(...persistedRefPredicates)),
+      seed: fc.integer({ min: 0, max: 30 }),
+      value: fc.integer({ min: 1, max: 4 }),
+    }),
+    runs: 16,
+    fixedSeeds: [2326],
+    states: persistedRefShapes.map(persistedRefState),
+    constructed: persistedRefShapes.map((receiverShape) => ({
+      name: persistedRefState(receiverShape),
+      enters: [persistedRefState(receiverShape)],
+      build(sample: PersistedRefHistory) {
+        const history = { ...sample, ...receiverShape }
+        requiredPersistedRef.set(history, persistedRefState(receiverShape))
+        return history
+      },
+    })),
+  },
+  resolve(input) {
+    const leaf = `bit-"${input.seed}`
+    const sourceAlias =
+      input.path === `qualified field` ? `source-${input.seed}` : undefined
+    const ordering = persistedOrderPredicates.some(
+      (predicate) => predicate === input.predicate,
+    )
+    return {
+      ...input,
+      requiredState: requiredPersistedRef.get(input),
+      sourceAlias,
+      literal: ordering ? -0 : input.value,
+      segments:
+        input.path === `flat field` ? [leaf] : [sourceAlias ?? `nested`, leaf],
+      other: input.value + 5,
+    }
+  },
+  model(plan) {
+    const ref = {
+      type: `ref`,
+      path: plan.segments.map((field) => [`string`, field]),
+      ...(plan.sourceAlias === undefined
+        ? {}
+        : { sourceAlias: [`string`, plan.sourceAlias] }),
+    }
+    const where =
+      plan.predicate === `reference`
+        ? ref
+        : {
+            type: `func`,
+            name: plan.predicate,
+            args: [
+              ref,
+              {
+                type: `val`,
+                value:
+                  plan.predicate === `in`
+                    ? [
+                        `set`,
+                        [
+                          [`number`, plan.value],
+                          [`number`, plan.other],
+                        ],
+                      ]
+                    : [`number`, plan.literal === 0 ? 0 : plan.literal],
+              },
+            ],
+          }
+    return `persisted:coverage:${JSON.stringify({
+      type: `loadSubsetDemand`,
+      query: { type: `loadSubsetQuery`, where },
+      limit: [`number`, 2],
+    })}`
+  },
+  driver(plan, observe) {
+    const ref = new PropRef<boolean>(plan.segments, plan.sourceAlias)
+    const where =
+      plan.predicate === `reference`
+        ? ref
+        : new Func<boolean>(plan.predicate, [
+            ref,
+            new Value(
+              plan.predicate === `in`
+                ? [plan.other, plan.value, plan.other]
+                : plan.literal,
+            ),
+          ])
+    try {
+      observe(
+        `coverage address`,
+        `persisted:coverage:${getLoadSubsetDemandKey({ where, limit: 2 })}`,
+      )
+    } catch (error) {
+      observe(
+        `coverage address`,
+        error instanceof Error
+          ? { name: error.name, message: error.message }
+          : error,
+      )
+    }
+    observe(`reach`, persistedRefState(plan))
+  },
+  check(plan, trace, expected) {
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `coverage address`,
+    )?.value
+    if (actual !== expected)
+      return violation(
+        `coverage address`,
+        `The demand no longer addresses its saved coverage.`,
+        persistedRefLaw,
+        { expected, actual },
+      )
+    return trace.find(({ checkpoint }) => checkpoint === `reach`)?.value ===
+      (plan.requiredState ?? persistedRefState(plan))
+      ? pass
+      : violation(
+          `reach`,
+          `The constructed demand address was not observed.`,
+          persistedRefLaw,
+        )
+  },
+  calibrations: persistedRefShapes.map((receiverShape) => ({
+    name: `${persistedRefState(receiverShape)} rejects missing constructed reach`,
+    law: persistedRefLaw,
+    history: { constructed: persistedRefState(receiverShape) },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/** Renaming declared sources preserves these plans. Choosing the other
+ * declaration with the same member path, or the other flat output path,
+ * changes which value the projection can read.
+ */
+const referenceAddressKinds = [`lexical binding`, `flat output field`] as const
+type ReferenceAddressHistory = {
+  kind: (typeof referenceAddressKinds)[number]
+  seed: number
+}
+const requiredReferenceAddress = new WeakMap<ReferenceAddressHistory, string>()
+const referenceAddressLaw = `Query identity preserves the binding and field path that a projection actually reads.`
+
+oracleProperty({
+  id: `ir-identity.reference-addresses`,
+  law: {
+    statement: referenceAddressLaw,
+    authority: `Live-query ARCHITECTURE.md, Identity and alpha-renaming. Structured aliases can change spelling while their binding role and the value read remain fixed.`,
+    limits: `Two placements of one Collection under a declared join, and two flat projected fields from a result union. Pairs vary a source alias or change a selected reference. The property judges the query's identity through its exported entry point.`,
+  },
+  owns: [
+    `src/query/ir-stable-identity.ts#canonicalizeExpression`,
+    `src/query/ir-stable-identity.ts#getQueryIdentity`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      kind: fc.noShrink(fc.constantFrom(...referenceAddressKinds)),
+      seed: fc.integer({ min: 1, max: 50 }),
+    }),
+    runs: 16,
+    fixedSeeds: [2326],
+    states: referenceAddressKinds,
+    constructed: referenceAddressKinds.map((kind) => ({
+      name: kind,
+      enters: [kind],
+      build(sample: ReferenceAddressHistory) {
+        const history = { ...sample, kind }
+        requiredReferenceAddress.set(history, kind)
+        return history
+      },
+    })),
+  },
+  resolve(history) {
+    return { ...history, requiredState: requiredReferenceAddress.get(history) }
+  },
+  model: () => ({ 'renamed sources': true, 'different reference': false }),
+  driver(plan, observe) {
+    const build = (renamed: boolean, second: boolean) => {
+      const q = new Query()
+      const firstAlias = `${renamed ? `member` : `first`}-${plan.seed}`
+      const secondAlias = `${renamed ? `peer` : `second`}-${plan.seed}`
+      if (plan.kind === `lexical binding`) {
+        return q
+          .from({ [firstAlias]: usersCollection })
+          .innerJoin({ [secondAlias]: usersCollection }, (refs) =>
+            eq(refs[firstAlias]!.teamId, refs[secondAlias]!.teamId),
+          )
+          .select((refs) => ({
+            value: refs[second ? secondAlias : firstAlias]!.name,
+          }))
+      }
+      return q
+        .unionAll(
+          q.from({ [firstAlias]: usersCollection }).select((refs) => ({
+            details: {
+              left: refs[firstAlias]!.name,
+              right: refs[firstAlias]!.teamId,
+            },
+          })),
+          q.from({ [secondAlias]: usersCollection }).select((refs) => ({
+            details: {
+              left: refs[secondAlias]!.name,
+              right: refs[secondAlias]!.teamId,
+            },
+          })),
+        )
+        .select(({ details }) => ({
+          value: second ? details.right : details.left,
+        }))
+    }
+    const identity = (renamed: boolean, second: boolean) =>
+      getQueryIdentity(getQueryIR(build(renamed, second)))
+    try {
+      const original = identity(false, false)
+      observe(`renamed sources`, original === identity(true, false))
+      observe(`different reference`, original === identity(false, true))
+    } catch (error) {
+      observe(
+        `renamed sources`,
+        error instanceof Error
+          ? { name: error.name, message: error.message }
+          : error,
+      )
+    }
+    observe(`reach`, plan.kind)
+  },
+  check(plan, trace, expected) {
+    const judgment = checkIdentityRelations(plan, trace, expected)
+    if (judgment.kind !== `pass`) return judgment
+    return trace.find(({ checkpoint }) => checkpoint === `reach`)?.value ===
+      (plan.requiredState ?? plan.kind)
+      ? pass
+      : violation(
+          `reach`,
+          `The constructed reference address was not observed.`,
+          referenceAddressLaw,
+        )
+  },
+  calibrations: referenceAddressKinds.map((kind) => ({
+    name: `${kind} rejects missing constructed reach`,
+    law: referenceAddressLaw,
+    history: { constructed: kind },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/** Each pair can publish a different value on legal input. The construction
+ * changes one authored part at a time so a second change cannot mask a lost
+ * condition, branch, aggregate, correlation field or materialization mode.
+ */
+const structuredAddressAxes = [
+  `aggregate operator`,
+  `aggregate operand`,
+  `conditional test`,
+  `conditional value`,
+  `conditional default presence`,
+  `conditional default value`,
+  `parent correlation`,
+  `child correlation`,
+  `parent filter`,
+  `materialization`,
+  `scalar include field`,
+] as const
+type StructuredAddressHistory = {
+  axis: (typeof structuredAddressAxes)[number]
+  seed: number
+}
+const requiredStructuredAddress = new WeakMap<
+  StructuredAddressHistory,
+  string
+>()
+const structuredAddressLaw = `Semantically distinct structured projection choices have distinct query identities.`
+
+oracleProperty({
+  id: `ir-identity.structured-projection-addresses`,
+  law: {
+    statement: structuredAddressLaw,
+    authority: `Live-query ARCHITECTURE.md, Identity and the include route relation. Query identity distinguishes a change that can change the published value or shape.`,
+    limits: `Builder plans over eager user and post sources. Varies one aggregate, object conditional, or inferred include route input. The parent filter changes a literal while keeping the same route-context fields. Scalar and object includes can use the same child projection shape. Records native query identities. Public publication coverage belongs to the aggregate and include owners.`,
+  },
+  owns: [
+    `src/query/ir-stable-identity.ts#canonicalizeExpression`,
+    `src/query/ir-stable-identity.ts#getQueryIdentity`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      axis: fc.noShrink(fc.constantFrom(...structuredAddressAxes)),
+      seed: fc.integer({ min: 1, max: 100 }),
+    }),
+    runs: 16,
+    fixedSeeds: [2326],
+    states: structuredAddressAxes,
+    constructed: structuredAddressAxes.map((axis) => ({
+      name: axis,
+      enters: [axis],
+      build(sample: StructuredAddressHistory) {
+        const history = { ...sample, axis }
+        requiredStructuredAddress.set(history, axis)
+        return history
+      },
+    })),
+  },
+  resolve(history) {
+    return { ...history, requiredState: requiredStructuredAddress.get(history) }
+  },
+  model: () => ({ rebuilt: true, changed: false }),
+  driver(plan, observe) {
+    const query = (changed: boolean) => {
+      const q = new Query()
+      const source = q.from({ user: usersCollection })
+      const varies = (axis: StructuredAddressHistory[`axis`]) =>
+        changed && plan.axis === axis
+      if (plan.axis.startsWith(`aggregate`)) {
+        return source.select(({ user }) => ({
+          summary: varies(`aggregate operator`)
+            ? count(user.age)
+            : sum(varies(`aggregate operand`) ? user.salary : user.age),
+        }))
+      }
+      if (plan.axis.startsWith(`conditional`)) {
+        return source.select(({ user }) => {
+          const condition = eq(
+            user.id,
+            plan.seed + Number(varies(`conditional test`)),
+          )
+          const value = {
+            score: varies(`conditional value`) ? user.age : user.salary,
+          }
+          return {
+            summary: varies(`conditional default presence`)
+              ? caseWhen(condition, value)
+              : caseWhen(condition, value, {
+                  score:
+                    plan.seed + Number(varies(`conditional default value`)),
+                }),
+          }
+        })
+      }
+      return source.select(({ user }) => {
+        const related = q.from({ post: postsCollection }).where(({ post }) => {
+          const matches = eq(
+            varies(`parent correlation`) ? user.age : user.id,
+            varies(`child correlation`) ? post.views : post.userId,
+          )
+          return plan.axis === `parent filter`
+            ? and(
+                matches,
+                gt(user.age, plan.seed + Number(varies(`parent filter`))),
+              )
+            : matches
+        })
+        if (plan.axis === `scalar include field`) {
+          return {
+            summary: varies(`scalar include field`)
+              ? toArray(related.select(({ post }) => post.title))
+              : toArray(
+                  related.select(({ post }) => ({
+                    __includes_scalar__: post.title,
+                  })),
+                ),
+          }
+        }
+        const selected = related.select(({ post }) => ({ title: post.title }))
+        return {
+          summary: varies(`materialization`)
+            ? toArray(selected)
+            : include(selected),
+        }
+      })
+    }
+    const identity = (changed: boolean) =>
+      getQueryIdentity(getQueryIR(query(changed)))
+    let checkpoint = `rebuilt`
+    try {
+      const baseline = identity(false)
+      observe(checkpoint, baseline === identity(false))
+      checkpoint = `changed`
+      observe(checkpoint, baseline === identity(true))
+    } catch (error) {
+      observe(
+        checkpoint,
+        error instanceof Error
+          ? { name: error.name, message: error.message }
+          : error,
+      )
+    }
+    observe(`reach`, plan.axis)
+  },
+  check(plan, trace, expected) {
+    const judgment = checkIdentityRelations(plan, trace, expected)
+    if (judgment.kind !== `pass`) return judgment
+    return trace.find(({ checkpoint }) => checkpoint === `reach`)?.value ===
+      (plan.requiredState ?? plan.axis)
+      ? pass
+      : violation(
+          `reach`,
+          `The constructed projection choice was not observed.`,
+          structuredAddressLaw,
+        )
+  },
+  calibrations: structuredAddressAxes.map((axis) => ({
+    name: `${axis} rejects missing constructed reach`,
+    law: structuredAddressLaw,
+    history: { constructed: axis },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+// The include's child reads the captured parent field. Dropping that capture
+// from the supplied IR must reject admission. A live-query pool must therefore
+// distinguish the complete and incomplete plans even when the child
+// expressions are identical.
+const captureFailures = [`omitted capture`, `substituted capture`] as const
+type CaptureFailure = (typeof captureFailures)[number]
+type CaptureHistory = { failure: CaptureFailure; score: number }
+const requiredCapture = new WeakMap<CaptureHistory, CaptureFailure>()
+const capturedParentLaw = `A plan that can publish a captured parent field has a different identity from a plan missing that capture.`
+
+oracleProperty({
+  id: `ir-identity.captured-parent-admission`,
+  law: {
+    statement: capturedParentLaw,
+    authority: `Live-query ARCHITECTURE.md, Identity and alpha-renaming and Route-context transport. The opt-in operator identity contract permits sharing only equal compilation outcomes.`,
+    limits: `One controlled eager parent with one child. The child reads a captured field through a structured SELECT. The fault replaces or omits this field in the supplied include IR. Checks the valid child value and the faulted plan's typed admission error at preload, and the pair's native query identity at construction.`,
+  },
+  owns: [
+    `src/query/ir-stable-identity.ts#canonicalizeExpression`,
+    `src/query/ir-stable-identity.ts#getQueryIdentity`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      failure: fc.noShrink(fc.constantFrom(...captureFailures)),
+      score: fc.integer({ min: -100, max: 100 }),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: captureFailures,
+    constructed: captureFailures.map((failure) => ({
+      name: failure,
+      enters: [failure],
+      build(sample: CaptureHistory) {
+        const history = { ...sample, failure }
+        requiredCapture.set(history, failure)
+        return history
+      },
+    })),
+  },
+  resolve(history) {
+    return { ...history, required: requiredCapture.get(history) }
+  },
+  model(plan) {
+    return {
+      'complete capture reads the parent': plan.score,
+      'incomplete capture rejects': true,
+      'same query identity': false,
+      reach: plan.required ?? plan.failure,
+    }
+  },
+  async driver(plan, observe) {
+    const parent = createCollection(
+      mockSyncCollectionOptions({
+        id: `identity-capture-parent`,
+        getKey: (row: { id: number; score: number; other: number }) => row.id,
+        initialData: [{ id: 1, score: plan.score, other: plan.score + 1 }],
+      }),
+    )
+    const child = createCollection(
+      mockSyncCollectionOptions({
+        id: `identity-capture-child`,
+        getKey: (row: { id: number; parentId: number }) => row.id,
+        initialData: [{ id: 2, parentId: 1 }],
+      }),
+    )
+    const q = new Query()
+    const complete = q.from({ parent }).select(({ parent: row }) => ({
+      id: row.id,
+      children: toArray(
+        q
+          .from({ child })
+          .where(({ child: related }) => eq(related.parentId, row.id))
+          .select(() => ({ score: row.score })),
+      ),
+    }))
+    const ir = getQueryIR(complete)
+    const included = ir.select?.children
+    const captures =
+      included instanceof IncludesSubquery
+        ? included.parentProjection
+        : undefined
+    const capture = captures?.find((ref) => ref.path[1] === `score`)
+    let cleanupValid: (() => Promise<void>) | undefined
+    let cleanupInvalid: (() => Promise<void>) | undefined
+    await withOracleCleanup(async () => {
+      if (!(included instanceof IncludesSubquery) || !captures || !capture)
+        return
+      const changed = new IncludesSubquery(
+        included.query,
+        included.correlationField,
+        included.childCorrelationField,
+        included.fieldName,
+        included.runtime,
+        included.parentFilters,
+        plan.failure === `omitted capture`
+          ? captures.filter((ref) => ref !== capture)
+          : captures.map((ref) =>
+              ref === capture
+                ? new PropRef([`parent`, `other`], `parent`, capture.bindingId)
+                : ref,
+            ),
+        included.materialization,
+        included.scalarField,
+      )
+      const incomplete = { ...ir, select: { ...ir.select, children: changed } }
+      observe(
+        `same query identity`,
+        getQueryIdentity(ir) === getQueryIdentity(incomplete),
+      )
+      const missing = changed.parentProjection!
+      if (!missing.some((ref) => ref.path[1] === `score`)) {
+        observe(
+          `reach`,
+          missing.length === captures.length
+            ? `substituted capture`
+            : `omitted capture`,
+        )
+      }
+      const completeCollection = createLiveQueryCollection(() => complete)
+      cleanupValid = () => completeCollection.cleanup()
+      await completeCollection.preload()
+      observe(
+        `complete capture reads the parent`,
+        completeCollection.toArray[0]?.children[0]?.score,
+      )
+      try {
+        const incompleteCollection = createLiveQueryCollection({
+          query: new BaseQueryBuilder<ExtractContext<typeof complete>>(
+            incomplete,
+          ),
+        })
+        cleanupInvalid = () => incompleteCollection.cleanup()
+        await incompleteCollection.preload()
+        observe(`incomplete capture rejects`, false)
+      } catch (error) {
+        observe(
+          `incomplete capture rejects`,
+          error instanceof QueryCompilationError,
+        )
+      }
+    }, [
+      () => cleanupInvalid?.(),
+      () => cleanupValid?.(),
+      () => child.cleanup(),
+      () => parent.cleanup(),
+    ])
+  },
+  check(_plan, trace, expected) {
+    for (const [checkpoint, wanted] of Object.entries(expected)) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      if (actual !== wanted) {
+        return violation(
+          checkpoint,
+          `Expected ${String(wanted)}, observed ${String(actual)}.`,
+          capturedParentLaw,
+        )
+      }
+    }
+    return pass
+  },
+  calibrations: captureFailures.map((failure) => ({
+    name: `${failure} rejects shared identity`,
+    law: capturedParentLaw,
+    history: { constructed: failure },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.map((entry) =>
+        entry.checkpoint === `same query identity`
+          ? { ...entry, value: true }
+          : entry,
+      ),
+  })),
+})
 
 const referenceSemanticPairArbitrary = fc.oneof(
   fc
@@ -961,12 +2122,15 @@ function expectIdentitySharingMatchesOutcome(
     for (const { label, ir, outcome } of built) {
       const identity = identityOf(ir)
       const seen = byIdentity.get(identity)
-      if (seen)
-        expect(
-          outcome,
-          `${name} identity shared by ${seen.label} and ${label}`,
-        ).toBe(seen.outcome)
-      else byIdentity.set(identity, { label, outcome })
+      if (seen) {
+        const checkpoint = `${name} compile outcome for shared identity`
+        oracleAssertion(checkpoint, () =>
+          expect(
+            outcome,
+            `${name} identity shared by ${seen.label} and ${label}`,
+          ).toBe(seen.outcome),
+        )
+      } else byIdentity.set(identity, { label, outcome })
     }
   }
 }
@@ -1051,13 +2215,18 @@ describe(`operator-code identity`, () => {
       const ir = buildIR(groupBy, agg, inc)
       const label = `${groupBy} groupBy, ${agg} aggregate, ${inc} include`
       const outcome = modelOutcome(groupBy, agg, inc)
-      expect(productionOutcome(ir), `${label}: compile outcome`).toBe(outcome)
+      const actual = productionOutcome(ir)
+      oracleAssertion(`${label} compile outcome`, () =>
+        expect(actual).toBe(outcome),
+      )
       return { label, outcome, identity: getQueryIdentity(ir) }
     })
     for (const a of results)
       for (const b of results)
         if (a.outcome !== b.outcome)
-          expect(a.identity, `${a.label} vs ${b.label}`).not.toBe(b.identity)
+          oracleAssertion(`identity across different compile outcomes`, () =>
+            expect(a.identity, `${a.label} vs ${b.label}`).not.toBe(b.identity),
+          )
   }
 
   /**

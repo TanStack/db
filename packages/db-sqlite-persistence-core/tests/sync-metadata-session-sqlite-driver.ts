@@ -382,6 +382,11 @@ export async function createSQLiteDriver(
       await stopped
     },
     consumerCheckpoint: `final`,
+    onTruncate: (callback) => collection.on(`truncate`, callback),
+    onChange: (callback) => {
+      const subscription = collection.subscribeChanges(callback)
+      return () => subscription.unsubscribe()
+    },
     begin: () => {
       sync.begin()
       depth++

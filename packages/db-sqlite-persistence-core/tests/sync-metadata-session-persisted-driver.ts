@@ -342,6 +342,11 @@ export async function createPersistedDriver(
 
   return {
     consumerCheckpoint: `final`,
+    onTruncate: (callback) => collection.on(`truncate`, callback),
+    onChange: (callback) => {
+      const subscription = collection.subscribeChanges(callback)
+      return () => subscription.unsubscribe()
+    },
     storedMetadataTrace: peers ? store.storedMetadataTrace : undefined,
     begin: () => {
       sync.begin()
@@ -428,12 +433,12 @@ export async function createPersistedDriver(
           },
         ],
       }),
-    peer: async (key, notice, row, metadata, rewrites) => {
+    peer: async (key, notice, row, rowMetadataValue, rewrites) => {
       const position = store.peerWrite(
         key,
         notice,
         row as Row,
-        metadata,
+        rowMetadataValue,
         rewrites,
       )
       const named =
@@ -442,7 +447,7 @@ export async function createPersistedDriver(
               changedRows: [{ key, value: row as Record<string, unknown> }],
               deletedKeys: [],
               rowMetadataMutations: [
-                { type: `set` as const, key, value: metadata },
+                { type: `set` as const, key, value: rowMetadataValue },
               ],
             }
           : notice === `metadata`
@@ -450,7 +455,7 @@ export async function createPersistedDriver(
                 changedRows: [],
                 deletedKeys: [],
                 rowMetadataMutations: [
-                  { type: `set` as const, key, value: metadata },
+                  { type: `set` as const, key, value: rowMetadataValue },
                 ],
               }
             : { changedRows: [], deletedKeys: [key] }

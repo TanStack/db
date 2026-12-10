@@ -31,7 +31,7 @@ export function expectScheduledDemandObservation(
 
 export type ReleaseReentryObservation = {
   changed: boolean
-  empty: boolean
+  empty: boolean | undefined
   loadCount: number
   requestedKeys: Array<Array<number>>
 }

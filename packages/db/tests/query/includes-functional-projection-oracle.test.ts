@@ -1,3 +1,4 @@
+import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import {
   createLiveQueryCollection,
@@ -6,18 +7,32 @@ import {
   materialize,
   toArray,
 } from '../../src/query/index.js'
-import { oracleProperty } from '../oracle-config.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
+import { FnSelectWithGroupByError } from '../../src/errors.js'
+import errorSites from '../fixtures/error-site-messages.json'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
+  rejectAt,
 } from '../oracle-assertion-adapter.js'
+import { registerEffectConservationOracles } from './includes-effect-conservation-oracle.js'
+import {
+  registerIgnoredPayloadIncludeOracle,
+  registerIgnoredPayloadOracle,
+} from './functional-ignored-payload-oracle.js'
+import { registerSharedAuthoredUnionInputOracle } from './shared-authored-union-input-oracle.js'
+import { registerProjectionConservationOracles } from './includes-projection-conservation-oracle.js'
 import { createControlledCollection } from './includes-oracle-helpers.js'
+import { registerTypedAncestorInputOracle } from './includes-ancestor-input-oracle.js'
 import {
   Projection,
+  boundaries,
   cells,
   cleanupAfterOracle,
   collectionInputError,
+  initialStates,
   noPrimaryFailure,
   operatorCells,
   orderedPairCells,
@@ -27,6 +42,8 @@ import {
   renamedCells,
   selectedRows,
 } from './includes-functional-projection-support.js'
+import type { Collection } from '../../src/collection/index.js'
+import type { Observation } from '../oracle-config.js'
 import type {
   Child,
   ChildView,
@@ -99,9 +116,28 @@ function expectedOperatorRows(
   return expected
 }
 
-// Each judge below is the former test body, unchanged: it drives one cell
-// through the public API and compares it with the truth Maps above.
+// Each judge drives one cell through the public API and compares it with the
+// truth Maps above.
 const operatorLaw = `A downstream custom-key, selected-order, or distinct operator consumes the functional callback's projected value, whether or not the callback reads its include input.`
+
+// A history admitted by the functional projection contract must finish both
+// public admission steps. Count a failure at its own step before judging rows.
+async function admitValidQuery<T>(
+  checkpoint: `query construction` | `preload`,
+  receive: () => T | Promise<T>,
+  cleanup: ReadonlyArray<() => void | Promise<void>> = [],
+): Promise<T> {
+  try {
+    return await receive()
+  } catch (cause) {
+    const failure = new Error(
+      `A valid functional projection failed to ${checkpoint === `preload` ? `preload` : `compile`}.`,
+      { cause },
+    )
+    await cleanupAfterOracle(failure, cleanup)
+    return rejectAt(checkpoint, failure)
+  }
+}
 
 async function judgeOperatorCell({
   form,
@@ -169,8 +205,14 @@ async function judgeOperatorCell({
   if (rejectsCollectionInput(form, true)) {
     let primaryFailure: unknown = noPrimaryFailure
     try {
-      expect(buildQuery).toThrow(collectionInputError)
-      expect(observed).toEqual([])
+      oracleAssertion(
+        `functional projection judgeOperatorCell comparison at 197`,
+        () => expect(buildQuery).toThrow(collectionInputError),
+      )
+      oracleAssertion(
+        `functional projection judgeOperatorCell comparison at 198`,
+        () => expect(observed).toEqual([]),
+      )
     } catch (error) {
       primaryFailure = error
       throw error
@@ -182,28 +224,46 @@ async function judgeOperatorCell({
     }
     return
   }
-  const live = buildQuery()
+  const live = await admitValidQuery(`query construction`, buildQuery, [
+    () => parents.collection.cleanup(),
+    () => children.collection.cleanup(),
+  ])
   const check = () => {
     const expected = expectedOperatorRows(expectedScores, operator)
     const sort = (rows: Array<{ id: number; score: number }>) =>
       rows.sort((left, right) => left.id - right.id || left.score - right.score)
-    expect
-      .soft(sort(live.toArray.map(({ id, score }) => ({ id, score }))))
-      .toEqual(sort(expected))
+    oracleAssertion(
+      `functional projection judgeOperatorCell comparison at 218`,
+      () =>
+        expect(
+          sort(live.toArray.map(({ id, score }) => ({ id, score }))),
+        ).toEqual(sort(expected)),
+    )
     if (operator === `custom-key`)
-      expect
-        .soft([...live.keys()].sort())
-        .toEqual(expected.map((row) => `result:${row.id}`).sort())
+      oracleAssertion(
+        `functional projection judgeOperatorCell comparison at 222`,
+        () =>
+          expect([...live.keys()].sort()).toEqual(
+            expected.map((row) => `result:${row.id}`).sort(),
+          ),
+      )
     for (const view of observed) {
-      expect.soft(view.valid, `operator callback input form`).toBe(true)
+      oracleAssertion(
+        `functional projection judgeOperatorCell comparison at 226`,
+        () => expect(view.valid, `operator callback input form`).toBe(true),
+      )
       if (form === `collection`)
-        expect.soft(view.ready, `operator callback input readiness`).toBe(true)
+        oracleAssertion(
+          `functional projection judgeOperatorCell comparison at 228`,
+          () =>
+            expect(view.ready, `operator callback input readiness`).toBe(true),
+        )
     }
     observed.length = 0
   }
   let primaryFailure: unknown = noPrimaryFailure
   try {
-    await live.preload()
+    await admitValidQuery(`preload`, () => live.preload())
     check()
     if (readsInclude && form !== `collection`) expectedScores.set(1, 7)
     children.write(`update`, { id: 10, parentGroup: 1, value: 7 })
@@ -337,8 +397,14 @@ async function judgeRenamedCell({
   ) {
     let primaryFailure: unknown = noPrimaryFailure
     try {
-      expect(buildQuery).toThrow(collectionInputError)
-      expect(calls).toEqual([])
+      oracleAssertion(
+        `functional projection judgeRenamedCell comparison at 368`,
+        () => expect(buildQuery).toThrow(collectionInputError),
+      )
+      oracleAssertion(
+        `functional projection judgeRenamedCell comparison at 369`,
+        () => expect(calls).toEqual([]),
+      )
     } catch (error) {
       primaryFailure = error
       throw error
@@ -350,11 +416,20 @@ async function judgeRenamedCell({
     }
     return
   }
-  const live = buildQuery()
+  const live = await admitValidQuery(`query construction`, buildQuery, [
+    () => parents.collection.cleanup(),
+    () => children.collection.cleanup(),
+  ])
   const check = () => {
     const row = live.toArray[0]?.value
-    expect.soft(live.toArray, `${phase}: row count`).toHaveLength(1)
-    expect.soft(row?.id, `${phase}: public id`).toBe(1)
+    oracleAssertion(
+      `functional projection judgeRenamedCell comparison at 387`,
+      () => expect(live.toArray, `${phase}: row count`).toHaveLength(1),
+    )
+    oracleAssertion(
+      `functional projection judgeRenamedCell comparison at 388`,
+      () => expect(row?.id, `${phase}: public id`).toBe(1),
+    )
     const expectedPrimary = expectedGroupChildren(truth, group)
     const expectedSibling = withSibling ? expectedGroupChildren(truth, 2) : []
     for (const [value, expected] of [
@@ -364,45 +439,64 @@ async function judgeRenamedCell({
         : []),
     ] as const) {
       const view = readChildren(value, form)
-      expect.soft(view.valid, `${phase}: renamed public form`).toBe(true)
-      expect
-        .soft(publicRows(view.rows), `${phase}: renamed public rows`)
-        .toEqual(expected)
+      oracleAssertion(
+        `functional projection judgeRenamedCell comparison at 398`,
+        () => expect(view.valid, `${phase}: renamed public form`).toBe(true),
+      )
+      oracleAssertion(
+        `functional projection judgeRenamedCell comparison at 399`,
+        () =>
+          expect(
+            publicRows(view.rows),
+            `${phase}: renamed public rows`,
+          ).toEqual(expected),
+      )
       if (form === `collection`)
-        expect.soft(view.ready, `${phase}: renamed public readiness`).toBe(true)
+        oracleAssertion(
+          `functional projection judgeRenamedCell comparison at 403`,
+          () =>
+            expect(view.ready, `${phase}: renamed public readiness`).toBe(true),
+        )
     }
     if (row)
-      expect
-        .soft(
-          `children` in row || `row` in row,
-          `${phase}: input paths do not leak`,
-        )
-        .toBe(false)
+      oracleAssertion(
+        `functional projection judgeRenamedCell comparison at 406`,
+        () =>
+          expect(
+            `children` in row || `row` in row,
+            `${phase}: input paths do not leak`,
+          ).toBe(false),
+      )
     if (
       form !== `collection` ||
       phase === `initial` ||
       phase === `route-move`
     ) {
       if (projection === `functional` || consumer === `functional`)
-        expect
-          .soft(row?.total, `${phase}: derived total`)
-          .toBe(
-            [...expectedPrimary, ...expectedSibling].reduce(
-              (sum, child) => sum + child.value,
-              0,
+        oracleAssertion(
+          `functional projection judgeRenamedCell comparison at 418`,
+          () =>
+            expect(row?.total, `${phase}: derived total`).toBe(
+              [...expectedPrimary, ...expectedSibling].reduce(
+                (sum, child) => sum + child.value,
+                0,
+              ),
             ),
-          )
+        )
       for (const stage of [
         ...(projection === `functional` ? [`projection` as const] : []),
         ...(consumer === `functional` ? [`consumer` as const] : []),
       ]) {
-        expect
-          .soft(
-            calls.filter((call) => call.phase === phase && call.stage === stage)
-              .length,
-            `${phase}: ${stage} callback reach`,
-          )
-          .toBeGreaterThan(0)
+        oracleAssertion(
+          `functional projection judgeRenamedCell comparison at 430`,
+          () =>
+            expect(
+              calls.filter(
+                (call) => call.phase === phase && call.stage === stage,
+              ).length,
+              `${phase}: ${stage} callback reach`,
+            ).toBeGreaterThan(0),
+        )
       }
     }
     for (const call of calls.filter((item) => item.phase === phase)) {
@@ -410,17 +504,24 @@ async function judgeRenamedCell({
         call.primary,
         ...(call.sibling ? [call.sibling] : []),
       ]) {
-        expect.soft(view.valid, `${phase}: callback input form`).toBe(true)
+        oracleAssertion(
+          `functional projection judgeRenamedCell comparison at 444`,
+          () => expect(view.valid, `${phase}: callback input form`).toBe(true),
+        )
         if (form === `collection`)
-          expect
-            .soft(view.ready, `${phase}: callback input readiness`)
-            .toBe(true)
+          oracleAssertion(
+            `functional projection judgeRenamedCell comparison at 446`,
+            () =>
+              expect(view.ready, `${phase}: callback input readiness`).toBe(
+                true,
+              ),
+          )
       }
     }
   }
   let primaryFailure: unknown = noPrimaryFailure
   try {
-    await live.preload()
+    await admitValidQuery(`preload`, () => live.preload())
     check()
     phase = `child-update`
     const changed = { id: 10, parentGroup: 1, value: 7 }
@@ -452,12 +553,75 @@ async function judgeRenamedCell({
 
 const boundaryLaw = `Query references, recursive references, and unions preserve each supported include form and its public row shape; functional callbacks receive complete values from the current graph step, and Collection inputs are rejected before user code runs.`
 
+type BoundaryCell = (typeof cells | typeof orderedPairCells)[number]
+
+// Both campaigns construct the same public query shape. Each supplies its own
+// callback so the diagnosis records entry without reading an invalid input.
+function buildBoundaryQuery(
+  {
+    boundary,
+    form,
+    output,
+  }: Pick<BoundaryCell, `boundary` | `form` | `output`>,
+  parents: Collection<{ id: number; group: number }>,
+  children: Collection<Child>,
+  absent: Collection<{ id: number }>,
+  project: (row: Input) => Projection | (Input & { total: number }),
+) {
+  return createLiveQueryCollection((q) => {
+    const included = q.from({ parent: parents }).select(({ parent }) => {
+      const childRows = q
+        .from({ child: children })
+        .where(({ child }) => eq(child.parentGroup, parent.group))
+        .orderBy(({ child }) => child.id)
+        .select(({ child }) => ({
+          id: child.id,
+          parentGroup: child.parentGroup,
+          value: child.value,
+        }))
+      return {
+        id: parent.id,
+        kind: `included`,
+        total: 0,
+        children:
+          form === `collection`
+            ? include(childRows)
+            : form === `array`
+              ? toArray(childRows)
+              : materialize(childRows),
+      }
+    })
+    if (boundary === `union`) {
+      const withoutInclude = q.from({ other: absent }).select(({ other }) => ({
+        id: other.id,
+        kind: `absent`,
+        total: 0,
+      }))
+      const union = q.unionAll(included, withoutInclude)
+      return output === `expression` ? union : union.fn.select(project)
+    }
+    if (boundary === `recursive-query-ref`) {
+      const intermediate = q
+        .from({ inner: included })
+        .select(({ inner }) => inner)
+      const outer = q.from({ row: intermediate })
+      return output === `expression`
+        ? outer.select(({ row }) => row)
+        : outer.fn.select(({ row }) => project(row))
+    }
+    const outer = q.from({ row: included })
+    return output === `expression`
+      ? outer.select(({ row }) => row)
+      : outer.fn.select(({ row }) => project(row))
+  })
+}
+
 async function judgeBoundaryCell({
   boundary,
   form,
   output,
   initial,
-}: (typeof cells | typeof orderedPairCells)[number]): Promise<void> {
+}: BoundaryCell): Promise<void> {
   const parents = createControlledCollection(`projection-parents`, [
     { id: 1, group: 1 },
   ])
@@ -501,56 +665,13 @@ async function judgeBoundaryCell({
       : { id: row.id, kind: row.kind, children: child, total }
   }
   const buildQuery = () =>
-    createLiveQueryCollection((q) => {
-      const included = q
-        .from({ parent: parents.collection })
-        .select(({ parent }) => {
-          const childRows = q
-            .from({ child: children.collection })
-            .where(({ child }) => eq(child.parentGroup, parent.group))
-            .orderBy(({ child }) => child.id)
-            .select(({ child }) => ({
-              id: child.id,
-              parentGroup: child.parentGroup,
-              value: child.value,
-            }))
-          return {
-            id: parent.id,
-            kind: `included`,
-            total: 0,
-            children:
-              form === `collection`
-                ? include(childRows)
-                : form === `array`
-                  ? toArray(childRows)
-                  : materialize(childRows),
-          }
-        })
-      if (boundary === `union`) {
-        const withoutInclude = q
-          .from({ other: absent.collection })
-          .select(({ other }) => ({
-            id: other.id,
-            kind: `absent`,
-            total: 0,
-          }))
-        const union = q.unionAll(included, withoutInclude)
-        return output === `expression` ? union : union.fn.select(project)
-      }
-      if (boundary === `recursive-query-ref`) {
-        const intermediate = q
-          .from({ inner: included })
-          .select(({ inner }) => inner)
-        const outer = q.from({ row: intermediate })
-        return output === `expression`
-          ? outer.select(({ row }) => row)
-          : outer.fn.select(({ row }) => project(row))
-      }
-      const outer = q.from({ row: included })
-      return output === `expression`
-        ? outer.select(({ row }) => row)
-        : outer.fn.select(({ row }) => project(row))
-    })
+    buildBoundaryQuery(
+      { boundary, form, output },
+      parents.collection,
+      children.collection,
+      absent.collection,
+      project,
+    )
   if (rejectsCollectionInput(form, output !== `expression`)) {
     let primaryFailure: unknown = noPrimaryFailure
     try {
@@ -568,7 +689,11 @@ async function judgeBoundaryCell({
     }
     return
   }
-  const live = buildQuery()
+  const live = await admitValidQuery(`query construction`, buildQuery, [
+    () => parents.collection.cleanup(),
+    () => children.collection.cleanup(),
+    () => absent.collection.cleanup(),
+  ])
   let facade: unknown
   const check = () => {
     expect
@@ -652,7 +777,7 @@ async function judgeBoundaryCell({
   }
   let primaryFailure: unknown = noPrimaryFailure
   try {
-    await live.preload()
+    await admitValidQuery(`preload`, () => live.preload())
     check()
     phase = `child-update`
     const changed = { id: 10, parentGroup: 1, value: 7 }
@@ -748,3 +873,362 @@ describe(`functional include projection boundary grammar`, () => {
     check: forwardAssertionJudgment,
   })
 })
+
+// The rejection is synchronous. Cross the same public construction path with
+// each runtime environment, then compare the thrown Error with the frozen
+// site's documented text and code. Callback entry is a separate observation.
+// An opaque fn.select callback cannot supply GROUP BY's statically inspected
+// select expressions (live-queries.md, Functional Select; errors.md#error-51).
+// The same callback without grouping remains a valid row projection. Vary the
+// source rows in both forms so blanket rejection cannot satisfy this law.
+type GroupedFunctionHistory = { grouped: boolean; count: number; base: number }
+const groupedFunctionStates = [
+  `grouped function`,
+  `ungrouped function`,
+] as const
+const groupedFunctionState = ({ grouped }: GroupedFunctionHistory) =>
+  grouped ? groupedFunctionStates[0] : groupedFunctionStates[1]
+const requiredGroupedFunction = new WeakMap<GroupedFunctionHistory, string>()
+const groupedFunctionConstructions = [true, false].flatMap((grouped) =>
+  Array.from({ length: 5 }, (_, index) => ({
+    name: `${groupedFunctionState({ grouped, count: 1, base: 0 })}/${index}`,
+    enters: [grouped ? groupedFunctionStates[0] : groupedFunctionStates[1]],
+    build(sample: GroupedFunctionHistory): GroupedFunctionHistory {
+      const history = { ...sample, grouped }
+      requiredGroupedFunction.set(history, groupedFunctionState(history))
+      return history
+    },
+  })),
+)
+const groupedFunctionLaw = `Functional selection with GROUP BY throws FnSelectWithGroupByError before callback entry; the ungrouped projection publishes each source row.`
+const groupedFunctionReachLaw = `Each constructed functional-selection history reaches its declared grouping admission path.`
+oracleProperty({
+  id: `includes-functional-projection.grouped-admission`,
+  law: {
+    statement: groupedFunctionLaw,
+    authority: `docs/guides/live-queries.md, Functional Select: fn.select cannot be used with groupBy because grouped selects require static aggregate analysis; docs/errors.md#error-51.`,
+    limits: `Direct public live-query construction over one controlled source with one through four rows, an opaque row projection, and one grouping key. Nested includes and provider timing are outside this admission law.`,
+  },
+  owns: [`src/query/compiler/index.ts#compileQueryInternal`],
+  histories: {
+    arbitrary: fc.record({
+      grouped: fc.boolean(),
+      count: fc.integer({ min: 1, max: 4 }),
+      base: fc.integer({ min: -100, max: 100 }),
+    }),
+    runs: 16,
+    fixedSeeds: [51],
+    states: groupedFunctionStates,
+    constructed: groupedFunctionConstructions,
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredState:
+      requiredGroupedFunction.get(history) ?? groupedFunctionState(history),
+  }),
+  model({ grouped, count, base }) {
+    return {
+      error: grouped ? `FnSelectWithGroupByError` : `none`,
+      callbackEntered: !grouped,
+      rows: grouped
+        ? []
+        : Array.from({ length: count }, (_, id) => ({ id, value: base + id })),
+    }
+  },
+  async driver(history, observe) {
+    const source = createControlledCollection(
+      `grouped-function-source`,
+      Array.from({ length: history.count }, (_, id) => ({
+        id,
+        group: id % 2,
+        value: history.base + id,
+      })),
+    ).collection
+    let cleanupLive: (() => Promise<void>) | undefined
+    let callbackEntries = 0
+    const admission = { entered: false }
+    let error = `none`
+    let rows: Array<{ id: number; value: number }> = []
+    try {
+      try {
+        const live = createLiveQueryCollection({
+          query(q) {
+            admission.entered = true
+            const input = q.from({ row: source })
+            const project = ({
+              row,
+            }: {
+              row: { id: number; value: number }
+            }) => {
+              callbackEntries++
+              return { id: row.id, value: row.value }
+            }
+            return history.grouped
+              ? input.groupBy(({ row }) => row.group).fn.select(project)
+              : input.fn.select(project)
+          },
+        })
+        cleanupLive = () => live.cleanup()
+        await live.preload()
+        rows = live.toArray
+          .map((row) => ({ id: row.id, value: row.value }))
+          .sort((left, right) => left.id - right.id)
+      } catch (failure) {
+        error =
+          failure instanceof FnSelectWithGroupByError
+            ? `FnSelectWithGroupByError`
+            : failure instanceof Error
+              ? failure.name
+              : String(failure)
+      }
+      observe(`functional grouping admission`, {
+        error,
+        callbackEntered: callbackEntries > 0,
+        rows,
+      })
+      if (admission.entered) observe(`reach`, groupedFunctionState(history))
+    } finally {
+      await cleanupLive?.()
+      await source.cleanup()
+    }
+  },
+  check({ requiredState }, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === requiredState,
+      )
+    )
+      return violation(
+        `functional grouping reach`,
+        `The construction did not enter its grouping path.`,
+        groupedFunctionReachLaw,
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `functional grouping admission`,
+    )?.value
+    return (
+      differs(
+        `functional grouping admission`,
+        groupedFunctionLaw,
+        actual,
+        expected,
+      ) ?? pass
+    )
+  },
+  calibrations: groupedFunctionConstructions.map(({ name }) => ({
+    name: `${name}: rejects missing grouping admission`,
+    law: groupedFunctionReachLaw,
+    history: { constructed: name },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+const projectionDiagnosticModes = [
+  `development`,
+  `production`,
+  `processless`,
+] as const
+type ProjectionDiagnosticHistory = {
+  mode: (typeof projectionDiagnosticModes)[number]
+  boundary: (typeof boundaries)[number]
+  initial: (typeof initialStates)[number]
+  opaque: boolean
+}
+const projectionDiagnosticStates = projectionDiagnosticModes.flatMap((mode) =>
+  boundaries.map((boundary) => ({
+    mode,
+    boundary,
+    name: `${mode}/${boundary}`,
+  })),
+)
+const requiredProjectionDiagnostic = new WeakMap<
+  ProjectionDiagnosticHistory,
+  string
+>()
+
+function requireProjectionDiagnostic(
+  sample: ProjectionDiagnosticHistory,
+  { mode, boundary }: Pick<ProjectionDiagnosticHistory, `mode` | `boundary`>,
+) {
+  const history = { ...sample, mode, boundary }
+  requiredProjectionDiagnostic.set(history, `${mode}/${boundary}`)
+  return history
+}
+
+const projectionDiagnosticLaw = `Constructing a functional projection over a Collection-valued include throws Error 128 before entering the callback. Development exposes the documented text, and production or a process-less runtime exposes the documented code line.`
+
+oracleProperty({
+  id: `includes-functional-projection.rejection-diagnostics`,
+  law: {
+    statement: projectionDiagnosticLaw,
+    authority: `The functional-projection contract in packages/db/src/query/live/ARCHITECTURE.md and the message and runtime forms documented in docs/errors.md#error-128.`,
+    limits: `Synchronous live-query construction over the three projection boundaries with controlled sources. The process-less case simulates the missing global for that call. It does not exercise a packaged browser bundle or arbitrary user callback bodies.`,
+  },
+  owns: [`src/query/compiler/index.ts#compileQueryInternal`],
+  histories: {
+    arbitrary: fc
+      .record({
+        mode: fc.constantFrom(...projectionDiagnosticModes),
+        boundary: fc.constantFrom(...boundaries),
+        initial: fc.constantFrom(...initialStates),
+        opaque: fc.boolean(),
+      })
+      .map(
+        (sample) => requireProjectionDiagnostic(sample, sample),
+        (history) => history as ProjectionDiagnosticHistory,
+      ),
+    runs: 12,
+    fixedSeeds: [128],
+    states: projectionDiagnosticStates.map(({ name }) => name),
+    constructed: projectionDiagnosticStates.flatMap((state) =>
+      Array.from({ length: 3 }, (_, index) => ({
+        name: `${state.name}/${index}`,
+        enters: [state.name],
+        build: (sample: ProjectionDiagnosticHistory) =>
+          requireProjectionDiagnostic(sample, state),
+      })),
+    ),
+  },
+  resolve: (history) => ({
+    ...history,
+    required:
+      requiredProjectionDiagnostic.get(history) ??
+      `${history.mode}/${history.boundary}`,
+  }),
+  model({ mode }) {
+    return {
+      errorClass: `Error`,
+      message:
+        mode === `development`
+          ? errorSites[128].template
+          : `TanStack DB error 128: https://tanstack.com/db/latest/docs/errors#error-128`,
+      callbackEntries: 0,
+    }
+  },
+  async driver({ mode, boundary, initial, opaque }, observe) {
+    const parents = createControlledCollection(`diagnostic-parent`, [
+      { id: 1, group: 1 },
+    ]).collection
+    const children = createControlledCollection<Child>(
+      `diagnostic-child`,
+      initial === `empty` ? [] : [{ id: 2, parentGroup: 1, value: 3 }],
+    ).collection
+    const absent = createControlledCollection(`diagnostic-absent`, [
+      { id: 3 },
+    ]).collection
+    const runtimeProcess = process
+    const previousEnv = runtimeProcess.env.NODE_ENV
+    const processDescriptor = Object.getOwnPropertyDescriptor(
+      globalThis,
+      `process`,
+    )
+    let live: ReturnType<typeof buildBoundaryQuery> | undefined
+    let callbackEntries = 0
+    let observedMode: string | undefined
+    let diagnostic: { errorClass: string; message: string } | undefined
+    let primaryFailure: unknown = noPrimaryFailure
+    try {
+      if (mode === `processless`) {
+        if (
+          !processDescriptor ||
+          !Reflect.deleteProperty(globalThis, `process`)
+        )
+          throw new Error(`The fixture could not remove the process global`)
+      } else {
+        Reflect.set(runtimeProcess.env, `NODE_ENV`, mode)
+      }
+      try {
+        observedMode =
+          typeof process === `undefined` ? `processless` : process.env.NODE_ENV
+        live = buildBoundaryQuery(
+          {
+            boundary,
+            form: `collection`,
+            output: opaque ? `opaque-root` : `record`,
+          },
+          parents,
+          children,
+          absent,
+          (row) => {
+            callbackEntries++
+            return opaque
+              ? new Projection(row.id, row.kind, row.children, 0)
+              : { id: row.id, kind: row.kind, total: 0 }
+          },
+        )
+      } catch (error) {
+        diagnostic =
+          error instanceof Error
+            ? { errorClass: error.constructor.name, message: error.message }
+            : { errorClass: typeof error, message: String(error) }
+      } finally {
+        if (mode === `processless` && processDescriptor) {
+          Object.defineProperty(globalThis, `process`, processDescriptor)
+        } else if (previousEnv === undefined) {
+          Reflect.deleteProperty(runtimeProcess.env, `NODE_ENV`)
+        } else {
+          Reflect.set(runtimeProcess.env, `NODE_ENV`, previousEnv)
+        }
+      }
+      if (observedMode === mode) observe(`reach`, `${observedMode}/${boundary}`)
+      observe(`query construction diagnostic`, {
+        ...diagnostic,
+        callbackEntries,
+      })
+    } catch (error) {
+      primaryFailure = error
+      throw error
+    } finally {
+      await cleanupAfterOracle(primaryFailure, [
+        () => live?.cleanup(),
+        () => parents.cleanup(),
+        () => children.cleanup(),
+        () => absent.cleanup(),
+      ])
+    }
+  },
+  check({ required }, trace, expected) {
+    const reached = trace.find(
+      ({ checkpoint }) => checkpoint === `reach`,
+    )?.value
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `query construction diagnostic`,
+    )?.value
+    return (
+      differs(
+        `diagnostic runtime`,
+        projectionDiagnosticLaw,
+        reached,
+        required,
+      ) ??
+      differs(
+        `query construction diagnostic`,
+        projectionDiagnosticLaw,
+        actual,
+        expected,
+      ) ??
+      pass
+    )
+  },
+  calibrations: projectionDiagnosticStates.map(({ name }) => ({
+    name: `${name}: rejects a missing runtime state`,
+    law: projectionDiagnosticLaw,
+    history: { constructed: `${name}/0` },
+    corrupt: (trace) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+registerTypedAncestorInputOracle()
+
+registerProjectionConservationOracles()
+
+registerEffectConservationOracles()
+
+registerIgnoredPayloadOracle()
+
+registerIgnoredPayloadIncludeOracle()
+
+registerSharedAuthoredUnionInputOracle()

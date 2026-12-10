@@ -419,10 +419,19 @@ describe(`CollectionSubscription status tracking`, () => {
         subscription.requestSnapshot({ optimizedOnly: false })
         expect(eventsAfterTeardown).toEqual([])
         expect(collection.subscriberCount).toBe(0)
-        expect(deferredMicrotasks).toHaveLength(releaseKind === `throw` ? 1 : 0)
-        if (releaseKind === `throw`) {
-          expect(() => deferredMicrotasks[0]!()).toThrow(releaseFailure)
-        }
+        // Order-independent: the subscription may queue its own settle callback
+        // alongside the release report, so count callbacks that throw.
+        const reported = deferredMicrotasks.flatMap((callback) => {
+          try {
+            callback()
+            return []
+          } catch (error) {
+            return [error]
+          }
+        })
+        expect(reported).toEqual(
+          releaseKind === `throw` ? [releaseFailure] : [],
+        )
 
         pending.resolve()
         await flushPromises()

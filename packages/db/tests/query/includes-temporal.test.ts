@@ -43,6 +43,7 @@ import type { Deferred } from '../../src/deferred.js'
 import type { LoadSubsetOptions, SyncAppliedReceipt } from '../../src/types.js'
 import type { LazyDemandPlan } from '../../src/query/compiler/joins.js'
 import type { BasicExpression } from '../../src/query/ir.js'
+import type { DemandUpdate } from '../../src/query/live/subset-demand-controller.js'
 import type { TraceDriver, TraceProjection } from '../trace-runner.js'
 import type {
   CapturedFailure,
@@ -997,7 +998,7 @@ async function expectDemandChurnPreservesCoverage(
     collectionId: collection.id,
     initialKeys: new Set(),
   }
-  const settle = async (index: number, ready: Promise<unknown> | true) => {
+  const settle = async (index: number, ready: DemandUpdate['ready']) => {
     requests[index]!.deferred.resolve()
     await requests[index]!.outcome
     if (ready instanceof Promise) await ready
@@ -1207,7 +1208,11 @@ function expectContradictoryReplacementStartCrashes(): void {
       options?: Parameters<CollectionSubscription[`requestSnapshot`]>[0],
     ) => {
       requestCount += 1
-      options?.onLoadSubsetResult?.(true, { where: options.where }, () => {})
+      options?.onLoadSubsetResult?.(
+        true,
+        { where: options.where, signal: options.signal },
+        () => {},
+      )
       return requestCount === 1
     },
     releaseSnapshot,

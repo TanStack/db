@@ -1,5 +1,6 @@
 import { fc, test as fcTest } from '@fast-check/vitest'
-import { describe, expect } from 'vitest'
+import { describe, expect, vi } from 'vitest'
+import * as db from '../../src/index.js'
 import { createCollection } from '../../src/collection/index.js'
 import { createDeferred } from '../../src/deferred.js'
 import { BasicIndex } from '../../src/indexes/basic-index.js'
@@ -22,13 +23,22 @@ import {
   oracleRoute,
   oracleRouteOf,
   oracleRuns,
+  pass,
+  violation,
 } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
-import { captureMicrotaskErrors, flushPromises } from '../utils.js'
+import {
+  captureMicrotaskErrors,
+  flushPromises,
+  mockSyncCollectionOptions,
+  withOracleCleanup,
+} from '../utils.js'
+import snapshotAdmissionErrorCatalog from '../fixtures/error-site-messages.json'
 import {
   expectReleaseReentryObservation,
   expectScheduledDemandObservation,
@@ -44,8 +54,16 @@ import {
   nextCollectionId,
   startPreload,
 } from './includes-temporal-support.js'
+import { controlledIncludeProvider } from './ordered-include-publication-oracle.js'
+import {
+  controlledCachedDemandProvider,
+  registerCompletedDemandRetry,
+} from './includes-demand-retry-oracle.js'
+import type { Observation } from '../oracle-config.js'
 import type { ScheduledDemandObservation } from './includes-temporal-check-oracle.js'
 import type { Collection } from '../../src/collection/index.js'
+import type { CollectionSubscription } from '../../src/collection/subscription.js'
+import type { DemandUpdate } from '../../src/query/live/subset-demand-controller.js'
 import type { Deferred } from '../../src/deferred.js'
 import type { LoadSubsetOptions } from '../../src/types.js'
 import type { LazyDemandPlan } from '../../src/query/compiler/joins.js'
@@ -61,6 +79,2398 @@ import type {
   ProgressivePost,
   User,
 } from './includes-temporal-support.js'
+
+registerCompletedDemandRetry({
+  id: 'includes-temporal.completed-demand-retry',
+  owns: [
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.setDemand',
+  ],
+  provider: controlledCachedDemandProvider(db),
+})
+
+/**
+ * Current parent routes determine demand; physical coverage may contain extra
+ * keys only while it still intersects that demand (ARCHITECTURE.md, Demand
+ * grouping and ownership). D2, rather than another weight ledger, can collapse
+ * several parent contexts onto one key. This receiver checks that boundary by
+ * moving and removing parents while source rows remain installed.
+ *
+ * The model is a sequence of plain parent snapshots. It requires coverage of
+ * every current group and forbids a retained acquisition disjoint from them.
+ * It permits shared acquisitions and partial shrink, without choosing the
+ * controller's segmentation. This is a synchronous controlled-adapter cut;
+ * cancellation schedules and real-provider resource release have other owners.
+ */
+const routeDemandContexts = [`shared context`, `distinct context`] as const
+type RouteDemandHistory = {
+  context: (typeof routeDemandContexts)[number]
+  first: number
+  gap: number
+}
+// The WeakMap carries a builder's obligation into generated units too. It is
+// harness state, not a product state or part of the row reference model.
+const requiredRouteDemandState = new WeakMap<RouteDemandHistory, string>()
+type RouteDemandParent = { id: number; group: number; label: string }
+type RouteDemandObservation = {
+  rows: Array<{ id: number; children: Array<{ id: number; label: string }> }>
+  leases: Array<{ keys: Array<number>; unloads: number }>
+}
+const routeDemandLaw = `Current routes retain covering acquisitions, and an acquisition disjoint from every current route retires.`
+
+oracleProperty({
+  id: `includes-temporal.route-demand-ownership`,
+  law: {
+    statement: routeDemandLaw,
+    authority: `Live-query ARCHITECTURE.md, Demand grouping and ownership, lazy-demand growth and contraction, and normative laws 10 and 13.`,
+    limits: `Two parents, three distinct integer groups, shared or distinct captured parent context, and synchronous applied receipts. Checks settled rows and adapter acquisition leases, not provider transport lifetime.`,
+  },
+  owns: [
+    `src/query/compiler/index.ts#compileQueryInternal`,
+    `src/query/compiler/lazy-targets.ts#getLazyLoadTargets`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      context: fc.constantFrom(...routeDemandContexts),
+      first: fc.integer({ min: -20, max: 20 }),
+      gap: fc.integer({ min: 1, max: 10 }),
+    }),
+    runs: 20,
+    fixedSeeds: [2326],
+    states: routeDemandContexts,
+    constructed: routeDemandContexts.flatMap((context) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        name: `${context}/${index}`,
+        enters: [context],
+        build: (sample: RouteDemandHistory) => {
+          const history = { ...sample, context }
+          requiredRouteDemandState.set(history, context)
+          return history
+        },
+      })),
+    ),
+  },
+  resolve(history) {
+    const { context, first, gap } = history
+    const a = { id: 1, group: first, label: `first` }
+    const b = {
+      id: 2,
+      group: first,
+      label: context === `shared context` ? `first` : `second`,
+    }
+    const movedA = { ...a, group: first + gap }
+    const movedB = { ...b, group: first + 2 * gap }
+    return {
+      context,
+      requiredContext: requiredRouteDemandState.get(history),
+      frames: [[a, b], [movedA, b], [b], [movedB], [], [a], []] satisfies Array<
+        Array<RouteDemandParent>
+      >,
+      children: [first, first + gap, first + 2 * gap].map((group) => ({
+        id: group,
+        group,
+      })),
+    }
+  },
+  model({ frames, children }) {
+    return frames.map((parents) => ({
+      groups: parents.map(({ group }) => group),
+      rows: parents.map((parent) => ({
+        id: parent.id,
+        children: children
+          .filter(({ group }) => group === parent.group)
+          .map(({ id }) => ({ id, label: parent.label })),
+      })),
+    }))
+  },
+  async driver({ context, frames, children: childRows }, observe) {
+    const parents = createCollection(
+      mockSyncCollectionOptions({
+        id: `route-demand-parents`,
+        getKey: (row: RouteDemandParent) => row.id,
+        initialData: frames[0]!.map((parent) => ({ ...parent })),
+      }),
+    )
+    const acquisitions: Array<{
+      options: LoadSubsetOptions
+      keys: Array<number>
+      unloads: number
+    }> = []
+    const children = createCollection({
+      id: `route-demand-children`,
+      getKey: (row: { id: number; group: number }) => row.id,
+      syncMode: `on-demand`,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          markReady()
+          return {
+            loadSubset(options) {
+              const keys = correlationKeys([options], `group`)
+              acquisitions.push({ options, keys, unloads: 0 })
+              begin()
+              for (const value of childRows)
+                if (keys.includes(value.group) && !children.has(value.id))
+                  write({ type: `insert`, value: { ...value } })
+              return commit()
+            },
+            unloadSubset(options) {
+              const acquisition = acquisitions.find(
+                (entry) => entry.options === options,
+              )
+              if (!acquisition)
+                throw new Error(`Unloading an unknown acquisition`)
+              acquisition.unloads++
+            },
+          }
+        },
+      },
+    })
+    children.createIndex((row) => row.group, { indexType: BasicIndex })
+    const construct = () =>
+      createLiveQueryCollection((q) =>
+        q.from({ parent: parents }).select(({ parent }) => ({
+          id: parent.id,
+          children: toArray(
+            q
+              .from({ child: children })
+              .where(({ child }) => eq(child.group, parent.group))
+              .select(({ child }) => ({ id: child.id, label: parent.label })),
+          ),
+        })),
+      )
+    let live: ReturnType<typeof construct> | undefined
+    await withOracleCleanup(async () => {
+      try {
+        live = construct()
+        await live.preload()
+        let before = frames[0]!
+        for (const [index, frame] of frames.entries()) {
+          if (index > 0) {
+            parents.utils.begin()
+            for (const parent of before)
+              if (!frame.some(({ id }) => id === parent.id))
+                parents.utils.write({ type: `delete`, value: { ...parent } })
+            for (const parent of frame)
+              parents.utils.write({
+                type: before.some(({ id }) => id === parent.id)
+                  ? `update`
+                  : `insert`,
+                value: { ...parent },
+              })
+            await parents.utils.commit()
+            await flushPromises()
+          }
+          observe(`settled/${index}`, {
+            rows: live.toArray
+              .map(({ id, children: rows }) => ({
+                id,
+                children: rows.map(({ id: childId, label }) => ({
+                  id: childId,
+                  label,
+                })),
+              }))
+              .sort((a, b) => a.id - b.id),
+            leases: acquisitions.map(({ keys, unloads }) => ({
+              keys: [...keys],
+              unloads,
+            })),
+          } satisfies RouteDemandObservation)
+          before = frame
+        }
+        if (acquisitions.length > 0 && live.size === 0)
+          observe(`reach`, context)
+      } catch (error) {
+        observe(
+          `query failure`,
+          error instanceof Error ? error.message : String(error),
+        )
+      }
+    }, [
+      () => live?.cleanup(),
+      () => parents.cleanup(),
+      () => children.cleanup(),
+    ])
+  },
+  check({ context, frames, requiredContext }, trace, expected) {
+    const failure = trace.find(
+      ({ checkpoint }) => checkpoint === `query failure`,
+    )
+    if (failure)
+      return violation(
+        failure.checkpoint,
+        `A legal route history failed.`,
+        routeDemandLaw,
+        { actual: failure.value, expected: `successful materialization` },
+      )
+    for (const [index, frame] of expected.entries()) {
+      const actual = trace.find(
+        ({ checkpoint }) => checkpoint === `settled/${index}`,
+      )?.value as RouteDemandObservation | undefined
+      const active = actual?.leases.filter(({ unloads }) => unloads === 0) ?? []
+      if (
+        !actual ||
+        JSON.stringify(actual.rows) !== JSON.stringify(frame.rows) ||
+        actual.leases.some(({ unloads }) => unloads > 1) ||
+        active.some(
+          ({ keys }) => !keys.some((key) => frame.groups.includes(key)),
+        ) ||
+        frame.groups.some(
+          (key) => !active.some(({ keys }) => keys.includes(key)),
+        )
+      )
+        return violation(
+          `settled/${index}`,
+          `Rows or retained acquisition leases disagree with current routes.`,
+          routeDemandLaw,
+          {
+            actual,
+            expected: {
+              rows: frame.rows,
+              coveredGroups: frame.groups,
+              noDisjointAcquisition: true,
+            },
+          },
+        )
+    }
+    return trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `reach` && value === (requiredContext ?? context),
+    )
+      ? pass
+      : violation(
+          `reach`,
+          `The route history did not finish its retirement.`,
+          routeDemandLaw,
+          { actual: trace, expected: frames.length },
+        )
+  },
+  calibrations: routeDemandContexts.flatMap((context) => [
+    {
+      name: `${context}: rejects a disjoint retained acquisition`,
+      law: routeDemandLaw,
+      history: { constructed: `${context}/0` },
+      corrupt: (trace) =>
+        trace.map((event) =>
+          event.checkpoint === `settled/4`
+            ? {
+                ...event,
+                value: {
+                  ...(event.value as RouteDemandObservation),
+                  leases: [{ keys: [999], unloads: 0 }],
+                },
+              }
+            : event,
+        ),
+    },
+    {
+      name: `${context}: rejects missing retirement reach`,
+      law: routeDemandLaw,
+      history: { constructed: `${context}/0` },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    },
+  ]),
+})
+
+/**
+ * A changed parent context can keep the same source key. It still updates the
+ * current route, and cannot hide failed source coverage from the demand plane.
+ * ARCHITECTURE.md's Replay participants and failure requires a failed lazy
+ * demand to be retried while a sibling replay holds publication. Its healthy
+ * counterpart retains an already pending acquisition instead of starting one
+ * for each context value.
+ *
+ * The independent model uses only the authored parent, its two child keys and
+ * the failed/held response schedule. One include initially has no satisfiable
+ * demand. A sibling include of the same source then holds a truncate replay
+ * while that first include gains its key. Change its captured label without
+ * changing that key, and inspect requests before allowing any success. This
+ * crosses the real compiler, controller, subscription and Collection receiver;
+ * provider transport sharing and other framework receivers are outside it.
+ */
+const contextRetryStates = [`failed coverage`, `healthy held coverage`] as const
+type ContextRetryHistory = {
+  state: (typeof contextRetryStates)[number]
+  first: number
+  gap: number
+  label: string
+}
+const requiredContextRetry = new WeakMap<ContextRetryHistory, string>()
+type ContextRetryRows = Array<{
+  id: number
+  children: Array<{ id: number; label: string }>
+  peers: Array<{ id: number }>
+}>
+type ContextRetryObservation = {
+  rows: ContextRetryRows
+  primaryRequests: number
+  siblingPending: boolean
+  retainedHealthyPrimary: boolean | undefined
+}
+const contextRetryLaw = `A context-only route change preserves a healthy pending acquisition and cannot suppress retry of failed coverage while a sibling replay holds publication.`
+
+oracleProperty({
+  id: `includes-temporal.context-only-retry`,
+  law: {
+    statement: contextRetryLaw,
+    authority: `Live-query ARCHITECTURE.md, Route-context transport; Source cancellation and applied settlement; Replay participants and failure; normative laws 9, 10 and 16.`,
+    limits: `One ready unwindowed Collection query, two includes of one controlled on-demand source, one null-to-key demand change, one captured-label change, and held versus rejected primary acquisition. Checks request admission and public rows before and after applied settlement.`,
+  },
+  owns: [
+    `src/query/compiler/index.ts#compileQueryInternal`,
+    `src/query/live/collection-subscriber.ts#CollectionSubscriber.setDemand`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      state: fc.constantFrom(...contextRetryStates),
+      first: fc.integer({ min: 1, max: 30 }),
+      gap: fc.integer({ min: 1, max: 10 }),
+      label: fc.string({ maxLength: 8 }),
+    }),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: contextRetryStates,
+    constructed: contextRetryStates.flatMap((state) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        name: `${state}/${index}`,
+        enters: [state],
+        build(sample: ContextRetryHistory) {
+          const history = { ...sample, state }
+          requiredContextRetry.set(history, state)
+          return history
+        },
+      })),
+    ),
+  },
+  resolve(history) {
+    return { ...history, required: requiredContextRetry.get(history) }
+  },
+  model({ state, first, gap, label }) {
+    const prior: ContextRetryRows = [
+      { id: 1, children: [], peers: [{ id: first + gap }] },
+    ]
+    return {
+      held: {
+        rows: prior,
+        primaryRequests: state === `failed coverage` ? 2 : 1,
+        siblingPending: true,
+        retainedHealthyPrimary:
+          state === `healthy held coverage` ? true : undefined,
+      },
+      settled: [
+        {
+          id: 1,
+          children: [{ id: first, label: `after:${label}` }],
+          peers: [{ id: first + gap }],
+        },
+      ] satisfies ContextRetryRows,
+    }
+  },
+  async driver({ state, first, gap, label }, observe) {
+    type Parent = {
+      id: number
+      group: number | null
+      peer: number
+      label: string
+    }
+    const before: Parent = { id: 1, group: null, peer: first + gap, label }
+    const parents = createCollection(
+      mockSyncCollectionOptions({
+        id: nextCollectionId(`context-retry-parent`),
+        getKey: (row: Parent) => row.id,
+        initialData: [before],
+      }),
+    )
+    const sibling = createDeferred<void>()
+    const primary = createDeferred<void>()
+    const retried = createDeferred<void>()
+    const failure = new Error(`context-only demand failed`)
+    void primary.promise.catch(() => {})
+    const requests: Array<{ key: number; signal?: AbortSignal }> = []
+    let holding = false
+    let truncate!: () => true | Promise<void>
+    const children = createCollection({
+      id: nextCollectionId(`context-retry-child`),
+      getKey: (row: { id: number; group: number }) => row.id,
+      syncMode: `on-demand`,
+      autoIndex: `eager`,
+      defaultIndexType: BasicIndex,
+      sync: {
+        sync({ begin, truncate: clear, write, commit, markReady }) {
+          markReady()
+          truncate = () => {
+            begin()
+            clear()
+            return commit()
+          }
+          return {
+            async loadSubset(options) {
+              const keys = correlationKeys([options], `group`)
+              for (const key of keys)
+                requests.push({ key, signal: options.signal })
+              if (holding) {
+                if (keys.includes(first + gap)) await sibling.promise
+                else {
+                  const count = requests.filter(
+                    ({ key }) => key === first,
+                  ).length
+                  await (count === 1 ? primary.promise : retried.promise)
+                }
+              }
+              if (options.signal?.aborted) return
+              begin()
+              for (const group of keys)
+                if (!children.has(group))
+                  write({ type: `insert`, value: { id: group, group } })
+              await commit()
+            },
+          }
+        },
+      },
+    })
+    const live = createLiveQueryCollection((q) =>
+      q.from({ parent: parents }).select(({ parent }) => ({
+        id: parent.id,
+        children: toArray(
+          q
+            .from({ child: children })
+            .where(({ child }) => eq(child.group, parent.group))
+            .select(({ child }) => ({ id: child.id, label: parent.label })),
+        ),
+        peers: toArray(
+          q
+            .from({ peer: children })
+            .where(({ peer }) => eq(peer.group, parent.peer))
+            .select(({ peer }) => ({ id: peer.id })),
+        ),
+      })),
+    )
+    const rows = (): ContextRetryRows =>
+      live.toArray.map(({ id, children: values, peers }) => ({
+        id,
+        children: values.map(({ id: childId, label: value }) => ({
+          id: childId,
+          label: value,
+        })),
+        peers: peers.map(({ id: peerId }) => ({ id: peerId })),
+      }))
+    await withOracleCleanup(async () => {
+      await live.preload()
+      holding = true
+      await truncate()
+      await flushPromises()
+      parents.utils.begin()
+      parents.utils.write({
+        type: `update`,
+        value: { ...before, group: first },
+      })
+      await parents.utils.commit()
+      await flushPromises()
+      const initialPrimary = requests.find(({ key }) => key === first)
+      if (state === `failed coverage`) primary.reject(failure)
+      await flushPromises()
+      observe(`before context change`, {
+        primaryRequests: requests.filter(({ key }) => key === first).length,
+      })
+      parents.utils.begin()
+      parents.utils.write({
+        type: `update`,
+        value: { ...before, group: first, label: `after:${label}` },
+      })
+      await parents.utils.commit()
+      await flushPromises()
+      observe(`held`, {
+        rows: rows(),
+        primaryRequests: requests.filter(({ key }) => key === first).length,
+        siblingPending: sibling.isPending(),
+        retainedHealthyPrimary:
+          state === `healthy held coverage`
+            ? initialPrimary?.signal?.aborted === false
+            : undefined,
+      } satisfies ContextRetryObservation)
+      if (
+        initialPrimary?.signal !== undefined &&
+        requests.some(
+          ({ key, signal }) => key === first + gap && !signal?.aborted,
+        ) &&
+        sibling.isPending() &&
+        (state === `healthy held coverage`
+          ? primary.isPending()
+          : !primary.isPending())
+      )
+        observe(`reach`, state)
+      sibling.resolve()
+      primary.resolve()
+      retried.resolve()
+      await flushPromises()
+      observe(`settled`, rows())
+    }, [
+      () => {
+        sibling.resolve()
+        primary.resolve()
+        retried.resolve()
+      },
+      () => live.cleanup(),
+      () => parents.cleanup(),
+      () => children.cleanup(),
+    ])
+  },
+  check({ state, required }, trace, expected) {
+    for (const checkpoint of [`held`, `settled`] as const) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(expected[checkpoint]))
+        return violation(
+          checkpoint,
+          `The context-only route update lost its demand or replaced healthy work.`,
+          contextRetryLaw,
+          { actual, expected: expected[checkpoint] },
+        )
+    }
+    return trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `reach` && value === (required ?? state),
+    )
+      ? pass
+      : violation(
+          `reach`,
+          `The sibling-held context change did not occur.`,
+          contextRetryLaw,
+        )
+  },
+  calibrations: contextRetryStates.flatMap((state) => [
+    {
+      name: `${state}: rejects missing context-change reach`,
+      law: contextRetryLaw,
+      history: { constructed: `${state}/0` },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    },
+    {
+      name: `${state}: rejects the wrong acquisition count`,
+      law: contextRetryLaw,
+      history: { constructed: `${state}/0` },
+      corrupt: (trace) =>
+        trace.map((event) =>
+          event.checkpoint === `held`
+            ? {
+                ...event,
+                value: {
+                  ...(event.value as ContextRetryObservation),
+                  primaryRequests: 99,
+                },
+              }
+            : event,
+        ),
+    },
+  ]),
+})
+
+// The controller receives applied subset receipts and reports key outcomes to
+// its query. Any callback can change the demand before the next key is judged.
+// Read this boundary directly because a query health tree can deduplicate two
+// key errors with the same cause and hide which key received the stale result.
+const outcomeReentry = ['retire-on-error', 'replace-on-success'] as const
+type OutcomeReentry = (typeof outcomeReentry)[number]
+type OutcomeHistory = { reentry: OutcomeReentry; first: number; count: number }
+
+oracleProperty({
+  id: 'includes-temporal.key-outcome-reentry',
+  law: {
+    statement:
+      'A key outcome can reenter demand admission. A retired acquisition can decide no later key in the callback sequence.',
+    authority:
+      'Live-query ARCHITECTURE.md, stale demand and request error laws 6 and 16. The controller gives each needed key to its current acquisition.',
+    limits:
+      'A real on-demand subscription, one multi-key receipt, and retirement or replacement requested from its first key callback.',
+  },
+  owns: [
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.recordOutcome',
+  ],
+  histories: {
+    arbitrary: fc.record({
+      reentry: fc.constantFrom(...outcomeReentry),
+      first: fc.integer({ min: 1, max: 20 }),
+      count: fc.integer({ min: 2, max: 4 }),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: outcomeReentry,
+    constructed: outcomeReentry.map((reentry) => ({
+      name: reentry,
+      enters: [reentry],
+      build: (sample: OutcomeHistory) => ({ ...sample, reentry }),
+    })),
+  },
+  resolve: (history) => history,
+  model: ({ reentry }) => ({
+    outcomes: [reentry === 'retire-on-error' ? 'own-error' : 'success'],
+    receipt: reentry === 'retire-on-error' ? 'own-error' : 'success',
+  }),
+  async driver({ reentry, first, count }, observe) {
+    const keys = Array.from({ length: count }, (_, index) => first + index)
+    const tail = keys.at(-1)!
+    const failure = new Error('multi-key demand failed')
+    const held = createDeferred<void>()
+    const successor = createDeferred<void>()
+    const requests: Array<{ keys: Array<number>; signal?: AbortSignal }> = []
+    const retires = reentry === 'retire-on-error'
+    const comments = createCollection<Comment>({
+      getKey: (row) => row.id,
+      syncMode: 'on-demand',
+      autoIndex: 'eager',
+      defaultIndexType: BasicIndex,
+      sync: {
+        sync({ markReady }) {
+          markReady()
+          return {
+            loadSubset(options) {
+              requests.push({
+                keys: correlationKeys([options], 'postId'),
+                signal: options.signal,
+              })
+              if (!retires && requests.length === 1) return true
+              return requests.length === (retires ? 1 : 2)
+                ? held.promise
+                : successor.promise
+            },
+          }
+        },
+      },
+    })
+    const subscription = comments.subscribeChanges(() => {}, {
+      includeInitialState: false,
+    })
+    const plan: LazyDemandPlan = {
+      id: 'key-outcome',
+      path: ['postId'],
+      collectionId: comments.id,
+      initialKeys: new Set(),
+    }
+    const outcomes: Array<string> = []
+    let delivering = false
+    const callback = { changedDemand: false }
+    let changingDemand = false
+    const controller = new SubsetDemandController((_planId, _key, error) => {
+      // Changes to the authored demand clear the retired keys themselves.
+      // Record only outcomes produced by the delivered old receipt.
+      if (!delivering || changingDemand) return
+      outcomes.push(
+        error === undefined
+          ? 'success'
+          : error === failure
+            ? 'own-error'
+            : 'other-error',
+      )
+      if (callback.changedDemand) return
+      callback.changedDemand = true
+      changingDemand = true
+      try {
+        const next = controller.setDemand(
+          subscription,
+          plan,
+          new Set(retires ? [] : [tail]),
+        )
+        if (next.ready instanceof Promise) void next.ready.catch(() => {})
+      } finally {
+        changingDemand = false
+      }
+    })
+    try {
+      if (!retires)
+        controller.setDemand(subscription, plan, new Set([first - 1]))
+      const update = controller.setDemand(subscription, plan, new Set(keys))
+      const request = requests.at(-1)
+      const active =
+        request?.keys.length === keys.length &&
+        keys.every((key) => request.keys.includes(key)) &&
+        !request.signal?.aborted
+      const receipt = Promise.resolve(update.ready).then(
+        () => 'success',
+        (error: unknown) => (error === failure ? 'own-error' : 'other-error'),
+      )
+      delivering = true
+      if (retires) held.reject(failure)
+      else held.resolve()
+      const result = await receipt
+      delivering = false
+      if (
+        active &&
+        callback.changedDemand &&
+        (retires || requests.at(-1)?.keys.join() === String(tail))
+      )
+        observe('reach', reentry)
+      observe('delivered outcome', { outcomes, receipt: result })
+    } finally {
+      held.resolve()
+      successor.resolve()
+      controller.clear()
+      subscription.unsubscribe()
+      await comments.cleanup()
+    }
+  },
+  check({ reentry }, trace, expected) {
+    const actual = trace.find(
+      (event) => event.checkpoint === 'delivered outcome',
+    )?.value
+    return JSON.stringify(actual) === JSON.stringify(expected) &&
+      trace.some(
+        (event) => event.checkpoint === 'reach' && event.value === reentry,
+      )
+      ? pass
+      : violation(
+          'delivered outcome',
+          'a retired acquisition continued judging its keys',
+          'current key outcome ownership',
+          { actual, expected },
+        )
+  },
+
+})
+
+// A provider may reenter demand admission before returning from loadSubset.
+// The cancellation signal is the provider's authority to apply its rows.
+// Observe it after retirement returns, while the original load is still on
+// the stack. An otherwise identical active request serves as the control.
+// Repeating the same keys at that cut leaves that acquisition responsible for
+// the original consumer's pending receipt.
+const startingDemandStates = [
+  'active-at-return',
+  'retired-at-return',
+  'same keys requested during acquisition',
+  'adapter retires the subscription',
+] as const
+const startingDemandLaw =
+  'Retiring a starting demand aborts it before provider return and supersedes its admission. Repeating its keys preserves the original admission and receipt. An acquisition interrupted by subscription teardown cannot admit readiness or publish rows.'
+
+oracleProperty({
+  id: 'includes-temporal.starting-demand-retirement',
+  law: {
+    statement: startingDemandLaw,
+    authority:
+      'Live-query ARCHITECTURE.md, Source cancellation and applied settlement and laws 6, 7, 9, and 10. LoadSubsetOptions defines the subscription lifecycle during acquisition.',
+    limits:
+      'A controlled on-demand provider and a real Collection subscription. One keyed request reenters its own demand controller during loadSubset.',
+  },
+  owns: [
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.setDemand',
+    'src/query/live/subset-demand-controller.ts#startSegment',
+  ],
+  histories: {
+    arbitrary: fc.record({
+      state: fc.constantFrom(...startingDemandStates),
+      keys: fc.uniqueArray(fc.integer({ min: 1, max: 20 }), {
+        minLength: 1,
+        maxLength: 4,
+      }),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: startingDemandStates,
+    constructed: startingDemandStates.map((state) => ({
+      name: state,
+      enters: [state],
+      build: (sample: { keys: ReadonlyArray<number> }) => ({
+        keys: [...sample.keys],
+        state,
+      }),
+    })),
+  },
+  resolve: (history) => history,
+  model({ state, keys }) {
+    const tornDown = state === 'adapter retires the subscription'
+    const cancelled = tornDown || state === 'retired-at-return'
+    const repeated = state === 'same keys requested during acquisition'
+    const requested = [...keys].sort((a, b) => a - b)
+    const applied = cancelled ? [] : requested
+    return {
+      cancelled,
+      originalAccepted: tornDown ? null : !cancelled,
+      admissionFailure: tornDown ? 'error' : null,
+      repeatedAccepted: repeated ? false : null,
+      subscribers: tornDown ? 0 : 1,
+      requested,
+      applied,
+      delivered: applied,
+      originalReceipt: repeated
+        ? {
+            held: { outcome: 'pending', applied: [] },
+            settled: { outcome: 'fulfilled', applied },
+          }
+        : null,
+    }
+  },
+  async driver({ state, keys }, observe) {
+    const controller = new SubsetDemandController()
+    const requests: Array<Array<number>> = []
+    const releaseResponse = createDeferred<void>()
+    const repeats = state === 'same keys requested during acquisition'
+    let cancelled: boolean | undefined
+    let originalAccepted: boolean | null = null
+    let admissionFailure: 'error' | 'non-Error' | null = null
+    let repeatedAccepted: boolean | null = null
+    const comments = createCollection<Comment, number>({
+      getKey: (row) => row.id,
+      syncMode: 'on-demand',
+      autoIndex: 'eager',
+      defaultIndexType: BasicIndex,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          markReady()
+          return {
+            loadSubset(options) {
+              const requested = correlationKeys([options], 'postId')
+              requests.push(requested)
+              if (repeats && requests.length === 1) {
+                const repeated = controller.setDemand(
+                  subscription,
+                  plan,
+                  new Set([...keys].reverse()),
+                )
+                repeatedAccepted = repeated.changed
+                void Promise.resolve(repeated.ready).catch(() => undefined)
+              }
+              const retired =
+                state === 'retired-at-return'
+                  ? controller.setDemand(subscription, plan, new Set())
+                  : undefined
+              const tearsDown = state === 'adapter retires the subscription'
+              if (tearsDown && options.subscription === subscription)
+                subscription.unsubscribe()
+              cancelled = options.signal?.aborted === true
+              if (
+                (!retired || retired.empty) &&
+                requested.length > 0 &&
+                (!tearsDown || (cancelled && comments.subscriberCount === 0))
+              )
+                observe('reach', state)
+              if (cancelled) return true
+              const apply = () => {
+                if (options.signal?.aborted) return true
+                begin()
+                for (const postId of requested)
+                  write({
+                    type: 'insert',
+                    value: { id: postId, postId, body: '' },
+                  })
+                return commit()
+              }
+              return repeats
+                ? releaseResponse.promise.then(async () => {
+                    await apply()
+                  })
+                : apply()
+            },
+          }
+        },
+      },
+    })
+    const delivered = new Set<number>()
+    const subscription = comments.subscribeChanges(
+      (changes) => {
+        for (const change of changes) {
+          if (change.type === 'delete') delivered.delete(change.key)
+          else delivered.add(change.key)
+        }
+      },
+      { includeInitialState: false },
+    )
+    const plan: LazyDemandPlan = {
+      id: 'starting-demand',
+      path: ['postId'],
+      collectionId: comments.id,
+      initialKeys: new Set(),
+    }
+    const applied = () => [...comments.base.keys()].sort((a, b) => a - b)
+    try {
+      let receipt = { outcome: 'pending', applied: applied() }
+      try {
+        const update = controller.setDemand(subscription, plan, new Set(keys))
+        originalAccepted = update.changed
+        void Promise.resolve(update.ready).then(
+          () => (receipt = { outcome: 'fulfilled', applied: applied() }),
+          () => (receipt = { outcome: 'rejected', applied: applied() }),
+        )
+      } catch (error) {
+        admissionFailure = error instanceof Error ? 'error' : 'non-Error'
+      }
+      await flushPromises()
+      const held = { outcome: receipt.outcome, applied: applied() }
+      releaseResponse.resolve()
+      if (repeats) await flushPromises()
+      observe('starting acquisition outcome', {
+        cancelled,
+        originalAccepted,
+        admissionFailure,
+        repeatedAccepted,
+        subscribers: comments.subscriberCount,
+        requested: requests.flat().sort((a, b) => a - b),
+        applied: applied(),
+        delivered: [...delivered].sort((a, b) => a - b),
+        originalReceipt: repeats ? { held, settled: receipt } : null,
+      })
+    } finally {
+      releaseResponse.resolve()
+      controller.clear()
+      subscription.unsubscribe()
+      await comments.cleanup()
+    }
+  },
+  check({ state }, trace, expected) {
+    const checkpoint = 'starting acquisition outcome'
+    const actual = trace.find((event) => event.checkpoint === checkpoint)?.value
+    return JSON.stringify(actual) === JSON.stringify(expected) &&
+      trace.some(
+        (event) => event.checkpoint === 'reach' && event.value === state,
+      )
+      ? pass
+      : violation(
+          checkpoint,
+          'the admission, acquisition signal, receipt or applied rows differed',
+          startingDemandLaw,
+          { actual, expected },
+        )
+  },
+  calibrations: [
+    {
+      name: 'rejects missing same-key acquisition reentry',
+      law: startingDemandLaw,
+      history: { constructed: 'same keys requested during acquisition' },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== 'reach'),
+    },
+  ],
+})
+
+/**
+ * A snapshot's return value and result callback jointly admit a replacement.
+ * Inject a contradictory collaborator response at that boundary. The older
+ * lease must stay intact until a valid replacement has an applied receipt.
+ * The frozen error-site catalog supplies the diagnostic independently of the
+ * controller. Controlled build environments also distinguish the intended
+ * invariant Error from a missing-process TypeError; both reject the call, but
+ * only the former explains the actual collaborator contradiction.
+ */
+const snapshotAdmissionStates = [
+  'accepted snapshot',
+  'rejected snapshot with receipt',
+  'accepted snapshot without receipt',
+] as const
+const snapshotAdmissionEnvironments = [
+  'development',
+  'production',
+  'without process',
+] as const
+type SnapshotAdmissionHistory = {
+  state: (typeof snapshotAdmissionStates)[number]
+  environment: (typeof snapshotAdmissionEnvironments)[number]
+  first: number
+  count: number
+}
+const snapshotAdmissionEnvironmentState = ({
+  state,
+  environment,
+}: Pick<SnapshotAdmissionHistory, 'state' | 'environment'>) =>
+  `${state} in ${environment}`
+const snapshotAdmissionCells = snapshotAdmissionStates.flatMap((state) =>
+  snapshotAdmissionEnvironments.map((environment) => ({ state, environment })),
+)
+const requiredSnapshotAdmission = new WeakMap<
+  SnapshotAdmissionHistory,
+  ReadonlyArray<string>
+>()
+const snapshotAdmissionConstructions = [
+  ...snapshotAdmissionStates.map((state) => ({
+    name: state,
+    enters: [state],
+    build(sample: SnapshotAdmissionHistory) {
+      const history = { ...sample, state }
+      requiredSnapshotAdmission.set(history, [state])
+      return history
+    },
+  })),
+  ...snapshotAdmissionCells.map((cell) => ({
+    name: snapshotAdmissionEnvironmentState(cell),
+    enters: [snapshotAdmissionEnvironmentState(cell)],
+    build(sample: SnapshotAdmissionHistory) {
+      const history = { ...sample, ...cell }
+      requiredSnapshotAdmission.set(history, [
+        snapshotAdmissionEnvironmentState(cell),
+      ])
+      return history
+    },
+  })),
+]
+const snapshotAdmissionLaw =
+  'Contradictory replacement admission fails before linking coverage, releasing an established acquisition, or reporting readiness.'
+
+oracleProperty({
+  id: 'includes-temporal.snapshot-admission',
+  law: {
+    statement: snapshotAdmissionLaw,
+    authority:
+      'Live-query ARCHITECTURE.md, Source cancellation and applied settlement and laws 7 and 10. The snapshot return and receipt jointly establish admission. The frozen error 159 catalog entry and the production-message maintainer decision described by production-error-messages-oracle.test.ts fix the invariant diagnostic.',
+    limits:
+      'One controller with established overlapping coverage. A test subscription injects the two contradictory admission outcomes in controlled development, production and unbundled missing-process environments. No real-browser or recovery claim.',
+  },
+  owns: [
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.setDemand',
+    'src/query/live/subset-demand-controller.ts#startSegment',
+  ],
+  histories: {
+    arbitrary: fc.record({
+      state: fc.constantFrom(...snapshotAdmissionStates),
+      environment: fc.constantFrom(...snapshotAdmissionEnvironments),
+      first: fc.integer({ min: 1, max: 50 }),
+      count: fc.integer({ min: 2, max: 4 }),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: [
+      ...snapshotAdmissionStates,
+      ...snapshotAdmissionCells.map(snapshotAdmissionEnvironmentState),
+    ],
+    constructed: snapshotAdmissionConstructions,
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredStates: requiredSnapshotAdmission.get(history) ?? [],
+  }),
+  model({ state, environment, first, count }) {
+    const established = Array.from(
+      { length: count },
+      (_, index) => first + index,
+    )
+    const accepted = state === 'accepted snapshot'
+    return {
+      initial: { ready: true, failure: null },
+      replacement: {
+        acquisitions: [established, established.map((key) => key + 1)],
+        outcome: accepted ? 'ready' : 'error',
+        failure: accepted
+          ? null
+          : {
+              name: 'Error',
+              message:
+                environment === 'development'
+                  ? snapshotAdmissionErrorCatalog['159'].template
+                  : 'TanStack DB error 159: https://tanstack.com/db/latest/docs/errors#error-159',
+            },
+        linked: accepted,
+        establishedActive: !accepted,
+        released: accepted ? [established] : [],
+      },
+    }
+  },
+  driver({ state, environment, first, count }, observe) {
+    const established = Array.from(
+      { length: count },
+      (_, index) => first + index,
+    )
+    const replacement = established.map((key) => key + 1)
+    const acquisitions: Array<{
+      keys: Array<number>
+      signal?: AbortSignal
+    }> = []
+    const released: Array<Array<number>> = []
+    let linked = false
+    let establishedReady = false
+    const subscription = {
+      requestSnapshot(
+        options: Parameters<CollectionSubscription['requestSnapshot']>[0],
+      ) {
+        if (!options) throw new Error('missing snapshot options')
+        const keys = correlationKeys([options], 'postId')
+        acquisitions.push({ keys, signal: options.signal })
+        const initial = acquisitions.length === 1
+        const accepted = initial || state !== 'rejected snapshot with receipt'
+        const receipt =
+          initial || state !== 'accepted snapshot without receipt'
+            ? options.onLoadSubsetResult
+            : undefined
+        receipt?.(
+          true,
+          { where: options.where, signal: options.signal },
+          () => {},
+        )
+        if (
+          !initial &&
+          establishedReady &&
+          keys.join() === replacement.join() &&
+          acquisitions[0]?.signal?.aborted === false &&
+          accepted === (state !== 'rejected snapshot with receipt') &&
+          (receipt !== undefined) ===
+            (state !== 'accepted snapshot without receipt') &&
+          (environment === 'without process'
+            ? typeof process === 'undefined'
+            : process.env.NODE_ENV === environment)
+        ) {
+          observe('reach', state)
+          observe(
+            'reach',
+            snapshotAdmissionEnvironmentState({ state, environment }),
+          )
+        }
+        return accepted
+      },
+      replaceSnapshots() {
+        linked = true
+      },
+      releaseSnapshot(
+        ...wheres: Parameters<CollectionSubscription['releaseSnapshot']>
+      ) {
+        for (const where of wheres)
+          released.push(correlationKeys([{ where }], 'postId'))
+      },
+    } as unknown as CollectionSubscription
+    const controller = new SubsetDemandController()
+    const plan: LazyDemandPlan = {
+      id: 'snapshot-admission',
+      path: ['postId'],
+      collectionId: 'snapshot-admission',
+      initialKeys: new Set(),
+    }
+    try {
+      let initialFailure: { name: string; message: string } | null = null
+      try {
+        const original = controller.setDemand(
+          subscription,
+          plan,
+          new Set(established),
+        )
+        establishedReady = original.changed && original.ready === true
+      } catch (error) {
+        initialFailure =
+          error instanceof Error
+            ? { name: error.name, message: error.message }
+            : { name: typeof error, message: String(error) }
+      }
+      observe('established admission', {
+        ready: establishedReady,
+        failure: initialFailure,
+      })
+      if (!establishedReady) return
+      let outcome: string
+      let failure: { name: string; message: string } | null = null
+      try {
+        if (environment === 'without process')
+          vi.stubGlobal('process', undefined)
+        else vi.stubEnv('NODE_ENV', environment)
+        const updated = controller.setDemand(
+          subscription,
+          plan,
+          new Set(replacement),
+        )
+        outcome = updated.changed && updated.ready === true ? 'ready' : 'other'
+      } catch (error) {
+        outcome = error instanceof Error ? 'error' : 'non-Error'
+        failure =
+          error instanceof Error
+            ? { name: error.name, message: error.message }
+            : { name: typeof error, message: String(error) }
+      } finally {
+        vi.unstubAllGlobals()
+        vi.unstubAllEnvs()
+      }
+      observe('replacement admission', {
+        acquisitions: acquisitions.map(({ keys }) => keys),
+        outcome,
+        failure,
+        linked,
+        establishedActive: acquisitions[0]?.signal?.aborted === false,
+        released,
+      })
+    } finally {
+      controller.clear()
+    }
+  },
+  check({ state, environment, requiredStates }, trace, expected) {
+    const initial = trace.find(
+      (event) => event.checkpoint === 'established admission',
+    )?.value
+    if (JSON.stringify(initial) !== JSON.stringify(expected.initial))
+      return violation(
+        'established admission',
+        'The accepted initial snapshot did not establish usable coverage.',
+        snapshotAdmissionLaw,
+        { actual: initial, expected: expected.initial },
+      )
+    const checkpoint = 'replacement admission'
+    const actual = trace.find((event) => event.checkpoint === checkpoint)?.value
+    return JSON.stringify(actual) === JSON.stringify(expected.replacement) &&
+      trace.some(
+        (event) => event.checkpoint === 'reach' && event.value === state,
+      ) &&
+      trace.some(
+        (event) =>
+          event.checkpoint === 'reach' &&
+          event.value ===
+            snapshotAdmissionEnvironmentState({ state, environment }),
+      ) &&
+      requiredStates.every((required) =>
+        trace.some(
+          ({ checkpoint: cut, value }) => cut === 'reach' && value === required,
+        ),
+      )
+      ? pass
+      : violation(
+          checkpoint,
+          'The replacement changed its invariant diagnostic, readiness or the established acquisition incorrectly.',
+          snapshotAdmissionLaw,
+          { actual, expected: expected.replacement },
+        )
+  },
+  calibrations: [
+    ...snapshotAdmissionConstructions.map(({ name }) => ({
+      name: `${name}: rejects missing construction reach`,
+      law: snapshotAdmissionLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== 'reach'),
+    })),
+    ...snapshotAdmissionCells.flatMap((cell) => [
+      {
+        name: `${snapshotAdmissionEnvironmentState(cell)}: rejects missing environment reach`,
+        law: snapshotAdmissionLaw,
+        history: { constructed: snapshotAdmissionEnvironmentState(cell) },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.filter(
+            ({ checkpoint, value }) =>
+              checkpoint !== 'reach' ||
+              value !== snapshotAdmissionEnvironmentState(cell),
+          ),
+      },
+      ...(cell.state === 'accepted snapshot'
+        ? []
+        : [
+            {
+              name: `${snapshotAdmissionEnvironmentState(cell)}: rejects wrong invariant diagnostic`,
+              law: snapshotAdmissionLaw,
+              history: { constructed: snapshotAdmissionEnvironmentState(cell) },
+              corrupt: (trace: ReadonlyArray<Observation>) =>
+                trace.map((event) =>
+                  event.checkpoint === 'replacement admission'
+                    ? {
+                        ...event,
+                        value: {
+                          ...(event.value as Record<string, unknown>),
+                          failure: {
+                            name: 'Error',
+                            message: 'wrong invariant diagnostic',
+                          },
+                        },
+                      }
+                    : event,
+                ),
+            },
+          ]),
+    ]),
+  ],
+})
+
+/**
+ * A held replacement covers all requested keys. Failure of older overlapping
+ * work cannot cancel that replacement when the same keys are requested again.
+ */
+const retainedReplacementState = 'older overlapping coverage failed'
+const failedReplacementState = 'replacement failed after older coverage applied'
+const replacementStates = [
+  retainedReplacementState,
+  failedReplacementState,
+] as const
+const retainedReplacementLaw =
+  'Repeating a demand retains a live replacement or retries a failed replacement over the same full key set.'
+
+oracleProperty({
+  id: 'includes-temporal.retained-replacement',
+  law: {
+    statement: retainedReplacementLaw,
+    authority:
+      'Live-query ARCHITECTURE.md, Demand grouping and ownership, and laws 6, 7, and 10.',
+    limits:
+      'One direct demand controller and subscription. A sliding key set starts a replacement over two to four keys.',
+  },
+  owns: [
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.setDemand',
+  ],
+  histories: {
+    arbitrary: fc.record({
+      first: fc.integer({ min: 1, max: 50 }),
+      size: fc.integer({ min: 2, max: 4 }),
+      state: fc.constantFrom(...replacementStates),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: replacementStates,
+    constructed: replacementStates.map((state) => ({
+      name: state,
+      enters: [state],
+      build: (history: { first: number; size: number }) => ({
+        ...history,
+        state,
+      }),
+    })),
+  },
+  resolve: (history) => history,
+  model({ first, size, state }) {
+    const keys = (start: number) =>
+      Array.from({ length: size }, (_, offset) => start + offset)
+    const retry = state === failedReplacementState
+    const requests = [
+      { keys: keys(first), refetch: false },
+      { keys: keys(first + 1), refetch: false },
+    ]
+    if (retry) requests.push({ keys: keys(first + 1), refetch: true })
+    return {
+      held: {
+        requests,
+        replacementActive: true,
+        outcome: 'pending',
+        establishedCoverageHeld: retry,
+        requestErrors: retry ? size : 0,
+      },
+      settled: {
+        outcome: 'fulfilled',
+        applied: retry ? [first, ...keys(first + 1)] : keys(first + 1),
+        previousLeaseReleased: true,
+        requestErrors: 0,
+      },
+    }
+  },
+  async driver({ first, size, state }, observe) {
+    const retry = state === failedReplacementState
+    const oldKeys = Array.from({ length: size }, (_, offset) => first + offset)
+    const newKeys = oldKeys.map((key) => key + 1)
+    const fault = new Error('the selected acquisition failed')
+    const requests: Array<{
+      keys: Array<number>
+      signal?: AbortSignal
+      response: Deferred<void>
+      refetch: boolean
+    }> = []
+    const comments = createCollection<Comment, number>({
+      getKey: (row) => row.id,
+      syncMode: 'on-demand',
+      autoIndex: 'eager',
+      defaultIndexType: BasicIndex,
+      sync: {
+        sync(operations) {
+          operations.markReady()
+          return {
+            async loadSubset(options) {
+              const response = createDeferred<void>()
+              const keys = correlationKeys([options], 'postId')
+              requests.push({
+                keys,
+                signal: options.signal,
+                response,
+                refetch: options.refetch === true,
+              })
+              await response.promise
+              if (options.signal?.aborted) return
+              operations.begin()
+              for (const postId of keys)
+                operations.write({
+                  type: comments.has(postId) ? 'update' : 'insert',
+                  value: { id: postId, postId, body: '' },
+                })
+              await operations.commit()
+            },
+          }
+        },
+      },
+    })
+    const subscription = comments.subscribeChanges(() => {}, {
+      includeInitialState: false,
+    })
+    const errors = new Map<string, Error>()
+    const controller = new SubsetDemandController((_plan, key, error) => {
+      if (error) errors.set(key, error)
+      else errors.delete(key)
+    })
+    const plan: LazyDemandPlan = {
+      id: 'retained-replacement',
+      path: ['postId'],
+      collectionId: comments.id,
+      initialKeys: new Set(),
+    }
+    const setDemand = (keys: Array<number>) => {
+      const receipt = { outcome: 'pending' }
+      const settled = Promise.resolve(
+        controller.setDemand(subscription, plan, new Set(keys)).ready,
+      ).then(
+        () => (receipt.outcome = 'fulfilled'),
+        (error: unknown) =>
+          (receipt.outcome = error === fault ? 'own-error' : 'other-error'),
+      )
+      return { receipt, settled }
+    }
+    try {
+      const oldOutcome = setDemand(oldKeys)
+      const old = requests[0]
+      if (retry) {
+        old?.response.resolve()
+        await flushPromises()
+      }
+      const replacement = setDemand(newKeys)
+      const firstReplacement = requests[1]
+      const failed = retry ? firstReplacement : old
+      const failedOutcome = retry ? replacement : oldOutcome
+      failed?.response.reject(fault)
+      const observedFailure = await Promise.race([
+        failedOutcome.settled,
+        flushPromises().then(() => 'pending'),
+      ])
+      if (
+        observedFailure === 'own-error' &&
+        (retry
+          ? oldOutcome.receipt.outcome === 'fulfilled' &&
+            old?.signal?.aborted === false
+          : firstReplacement?.signal?.aborted === false &&
+            firstReplacement.response.isPending())
+      )
+        observe('reach', state)
+      const repeated = setDemand([...newKeys].reverse())
+      const active = retry ? repeated : replacement
+      const held = retry ? requests[2] : firstReplacement
+      await flushPromises()
+      observe('held', {
+        requests: requests.map(({ keys, refetch }) => ({ keys, refetch })),
+        replacementActive: held?.signal?.aborted === false,
+        outcome: active.receipt.outcome,
+        establishedCoverageHeld:
+          retry &&
+          old?.signal?.aborted === false &&
+          oldKeys.every((key) => comments.has(key)),
+        requestErrors: [...errors.values()].every((error) => error === fault)
+          ? errors.size
+          : 'wrong-error',
+      })
+      held?.response.resolve()
+      await flushPromises()
+      observe('settled', {
+        outcome: active.receipt.outcome,
+        applied: [...comments.base.keys()].sort((a, b) => a - b),
+        previousLeaseReleased: old?.signal?.aborted === true,
+        requestErrors: errors.size,
+      })
+    } finally {
+      controller.clear()
+      subscription.unsubscribe()
+      for (const request of requests) request.response.resolve()
+      await comments.cleanup()
+    }
+  },
+  check({ state }, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) => checkpoint === 'reach' && value === state,
+      )
+    )
+      return violation(
+        'rejected receipt',
+        'The selected acquisition did not fail with the expected overlapping coverage.',
+        retainedReplacementLaw,
+      )
+    for (const checkpoint of ['held', 'settled'] as const) {
+      const actual = trace.find(
+        (event) => event.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(expected[checkpoint]))
+        return violation(
+          checkpoint,
+          'The held replacement lost its authority.',
+          retainedReplacementLaw,
+          { actual, expected: expected[checkpoint] },
+        )
+    }
+    return pass
+  },
+  calibrations: replacementStates.map((state) => ({
+    name: `rejects missing ${state}`,
+    law: retainedReplacementLaw,
+    history: { constructed: state },
+    corrupt: (trace) =>
+      trace.filter(({ checkpoint }) => checkpoint !== 'reach'),
+  })),
+})
+
+/**
+ * Clearing the failed key can synchronously admit a newer demand. From that
+ * callback onward only the newer demand can decide which work stays pending.
+ */
+const clearReentryStates = [
+  'retire to empty',
+  'replace while clearing',
+  'retain another failed key',
+  'clear the controller while retiring failed keys',
+] as const
+const clearReentryLaw =
+  'Retired-key callbacks leave the latest demand authoritative and release each retired acquisition even if a callback clears the controller.'
+
+oracleProperty({
+  id: 'includes-temporal.retired-key-reentry',
+  law: {
+    statement: clearReentryLaw,
+    authority:
+      'Live-query ARCHITECTURE.md, Demand grouping and ownership, and laws 6, 9, and 16.',
+    limits:
+      'One controlled on-demand source. A retired-key callback admits a new held demand or clears the controller while another failed key still retires.',
+  },
+  owns: [
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.setDemand',
+  ],
+  histories: {
+    arbitrary: fc.record({
+      id: fc.integer({ min: 1, max: 50 }),
+      state: fc.constantFrom(...clearReentryStates),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: clearReentryStates,
+    constructed: clearReentryStates.map((state) => ({
+      name: state,
+      enters: [state],
+      build: ({ id }: { id: number }) => ({ id, state }),
+    })),
+  },
+  resolve: (history) => history,
+  model({ id, state }) {
+    const retainsKey = state === 'retain another failed key'
+    const clears = state === 'clear the controller while retiring failed keys'
+    const prior = retainsKey || clears ? [id, id + 1] : [id]
+    const current = clears ? [] : retainsKey ? [id + 1, id + 2] : [id + 2]
+    const acquired = clears ? [prior] : [prior, current]
+    return {
+      returned: {
+        pending: !clears,
+        olderChangeAccepted: false,
+        returnFailure: null,
+        acquired,
+        oldAborted: true,
+        currentAborted: clears ? null : false,
+        requestErrors: retainsKey ? 1 : 0,
+      },
+      repeated: { acquired, pending: !clears },
+      applied: {
+        pending: false,
+        outcome: clears ? 'absent' : 'fulfilled',
+        rows: current,
+        keyReported: true,
+        requestErrors: 0,
+      },
+    }
+  },
+  async driver({ id, state }, observe) {
+    const retainsKey = state === 'retain another failed key'
+    const clears = state === 'clear the controller while retiring failed keys'
+    const oldKeys = retainsKey || clears ? [id, id + 1] : [id]
+    const currentKeys = clears ? [] : retainsKey ? [id + 1, id + 2] : [id + 2]
+    const original = createDeferred<void>()
+    const replacement = createDeferred<void>()
+    const failure = new Error('retired key failed')
+    const requests: Array<{ keys: Array<number>; signal?: AbortSignal }> = []
+    const source = controlledIncludeProvider(db)(async (options) => {
+      const keys = correlationKeys([options], 'parentId')
+      requests.push({ keys, signal: options.signal })
+      await (requests.length === 1 ? original.promise : replacement.promise)
+      return keys.map((key) => ({ id: key, parentId: key, value: key }))
+    })
+    const subscription = source.collection.subscribeChanges(() => {}, {
+      includeInitialState: false,
+    })
+    const plan: LazyDemandPlan = {
+      id: 'retired-key-reentry',
+      path: ['parentId'],
+      collectionId: source.collection.id,
+      initialKeys: new Set(),
+    }
+    const receipt = { outcome: 'absent' }
+    const callback = { enabled: false, entered: false, reported: false }
+    const errors = new Map<string, Error>()
+    let failedKey: string | undefined
+    const controller = new SubsetDemandController((_plan, key, error) => {
+      if (error) {
+        if (error === failure) failedKey ??= key
+        errors.set(key, error)
+        return
+      }
+      errors.delete(key)
+      if (callback.entered && key !== failedKey) callback.reported = true
+      if (!callback.enabled || key !== failedKey) return
+      callback.enabled = false
+      callback.entered = true
+      if (clears) {
+        controller.clear()
+        return
+      }
+      const current = setDemand(currentKeys)
+      receipt.outcome = 'pending'
+      void Promise.resolve(current.ready).then(
+        () => (receipt.outcome = 'fulfilled'),
+        () => (receipt.outcome = 'rejected'),
+      )
+    })
+    const setDemand = (keys: Array<number>) =>
+      controller.setDemand(subscription, plan, new Set(keys))
+    const acquired = () => requests.map(({ keys }) => keys)
+    try {
+      const initial = setDemand(oldKeys)
+      const rejected = Promise.resolve(initial.ready).then(
+        () => 'fulfilled',
+        (error: unknown) => (error === failure ? 'own-error' : 'other-error'),
+      )
+      original.reject(failure)
+      const outcome = await Promise.race([
+        rejected,
+        flushPromises().then(() => 'pending'),
+      ])
+      const failedKeys = errors.size
+      callback.enabled = true
+      let outer: DemandUpdate | undefined
+      let returnFailure: 'error' | 'non-Error' | null = null
+      try {
+        outer = setDemand(state === 'replace while clearing' ? [id + 1] : [])
+      } catch (error) {
+        returnFailure = error instanceof Error ? 'error' : 'non-Error'
+      }
+      void Promise.resolve(outer?.ready).catch(() => undefined)
+      const [old, current] = requests
+      if (
+        outcome === 'own-error' &&
+        failedKeys === oldKeys.length &&
+        callback.entered &&
+        (clears
+          ? requests.length === 1
+          : current?.keys.join() === currentKeys.join())
+      )
+        observe('reach', state)
+      observe('returned', {
+        pending: controller.hasPendingDemand(plan.id),
+        olderChangeAccepted: outer?.changed ?? null,
+        returnFailure,
+        acquired: acquired(),
+        oldAborted: old?.signal?.aborted,
+        currentAborted: current?.signal?.aborted ?? null,
+        requestErrors: [...errors.values()].every((error) => error === failure)
+          ? errors.size
+          : 'wrong-error',
+      })
+      void Promise.resolve(setDemand(currentKeys).ready).catch(() => undefined)
+      observe('repeated', {
+        acquired: acquired(),
+        pending: controller.hasPendingDemand(plan.id),
+      })
+      replacement.resolve()
+      await flushPromises()
+      observe('applied', {
+        pending: controller.hasPendingDemand(plan.id),
+        outcome: receipt.outcome,
+        rows: source.collection.toArray
+          .map(({ id: key }) => key)
+          .sort((a, b) => a - b),
+        keyReported: callback.reported,
+        requestErrors: errors.size,
+      })
+    } finally {
+      controller.clear()
+      subscription.unsubscribe()
+      original.resolve()
+      replacement.resolve()
+      await source.cleanup()
+    }
+  },
+  check({ state }, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) => checkpoint === 'reach' && value === state,
+      )
+    )
+      return violation(
+        'error removal callback',
+        'The callback did not exercise the declared demand change.',
+        clearReentryLaw,
+      )
+    for (const checkpoint of ['returned', 'repeated', 'applied'] as const) {
+      const actual = trace.find(
+        (event) => event.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(expected[checkpoint]))
+        return violation(
+          checkpoint,
+          'The demand change gave an obsolete decision or left retired work active.',
+          clearReentryLaw,
+          { actual, expected: expected[checkpoint] },
+        )
+    }
+    return pass
+  },
+  calibrations: clearReentryStates.map((state) => ({
+    name: `rejects missing ${state}`,
+    law: clearReentryLaw,
+    history: { constructed: state },
+    corrupt: (trace) =>
+      trace.filter(({ checkpoint }) => checkpoint !== 'reach'),
+  })),
+})
+
+// A release can synchronously admit demand through the adapter's abort or
+// unload callback. The retiring call must leave that later admission in
+// charge of the plan. Its caller consumes the empty result as an instruction
+// to retire the live query's readiness participant.
+const releaseCallbackStates = [
+  'abort admits newer demand',
+  'unload admits newer demand',
+  'unload supersedes a nonempty replacement',
+  'release leaves demand empty',
+] as const
+type ReleaseCallbackHistory = {
+  state: (typeof releaseCallbackStates)[number]
+  first: number
+  count: number
+}
+const releaseCallbackLaw =
+  'A demand change reports an accepted result only while it still owns the plan after releasing its old acquisitions.'
+
+oracleProperty({
+  id: 'includes-temporal.release-callback-demand',
+  law: {
+    statement: releaseCallbackLaw,
+    authority:
+      'Live-query ARCHITECTURE.md, Replay participants and failure, and laws 6, 9, and 10.',
+    limits:
+      'One real on-demand subscription and demand controller. While older acquisitions remain held, a provider abort or unload callback can admit newer keys during an empty or nonempty demand change.',
+  },
+  owns: [
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.setDemand',
+  ],
+  histories: {
+    arbitrary: fc.record({
+      state: fc.constantFrom(...releaseCallbackStates),
+      first: fc.integer({ min: 1, max: 50 }),
+      count: fc.integer({ min: 1, max: 4 }),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: releaseCallbackStates,
+    constructed: releaseCallbackStates.map((state) => ({
+      name: state,
+      enters: [state],
+      build: (history: ReleaseCallbackHistory) => ({ ...history, state }),
+    })),
+  },
+  resolve: (history) => history,
+  model({ state, first, count }) {
+    const original = Array.from({ length: count }, (_, index) => first + index)
+    const supersedes = state === 'unload supersedes a nonempty replacement'
+    const intermediate = original.map((key) => key + count)
+    const current = supersedes
+      ? intermediate.map((key) => key + count)
+      : intermediate
+    const reenters = state !== 'release leaves demand empty'
+    return {
+      returned: {
+        retirement: reenters
+          ? { changed: false }
+          : { changed: true, empty: true },
+        pending: reenters,
+        receipt: reenters ? 'pending' : null,
+        requests: [
+          { keys: original, aborted: true },
+          ...(supersedes ? [{ keys: intermediate, aborted: true }] : []),
+          ...(reenters ? [{ keys: current, aborted: false }] : []),
+        ],
+        unloads: supersedes ? [original, intermediate] : [original],
+      },
+      settled: {
+        pending: false,
+        receipt: reenters ? 'fulfilled' : null,
+        delivered: reenters ? current : [],
+      },
+    }
+  },
+  async driver({ state, first, count }, observe) {
+    const originalKeys = Array.from(
+      { length: count },
+      (_, index) => first + index,
+    )
+    const supersedes = state === 'unload supersedes a nonempty replacement'
+    const intermediateKeys = originalKeys.map((key) => key + count)
+    const currentKeys = supersedes
+      ? intermediateKeys.map((key) => key + count)
+      : intermediateKeys
+    const original = createDeferred<void>()
+    const intermediate = createDeferred<void>()
+    const successor = createDeferred<void>()
+    const requests: Array<{ keys: Array<number>; signal?: AbortSignal }> = []
+    const unloads: Array<Array<number>> = []
+    const delivered = new Set<number>()
+    let receipt: string | null = null
+    let retiring = false
+    const reentry = { entered: false }
+    const comments = createCollection<Comment, number>({
+      getKey: (row) => row.id,
+      syncMode: 'on-demand',
+      autoIndex: 'eager',
+      defaultIndexType: BasicIndex,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          markReady()
+          return {
+            async loadSubset(options) {
+              const keys = correlationKeys([options], 'postId')
+              const firstRequest = requests.length === 0
+              requests.push({ keys, signal: options.signal })
+              if (firstRequest && state === 'abort admits newer demand')
+                options.signal?.addEventListener('abort', admitCurrent, {
+                  once: true,
+                })
+              const response = firstRequest
+                ? original
+                : supersedes && requests.length === 2
+                  ? intermediate
+                  : successor
+              await response.promise
+              if (options.signal?.aborted) return
+              begin()
+              for (const postId of keys)
+                write({
+                  type: 'insert',
+                  value: { id: postId, postId, body: '' },
+                })
+              await commit()
+            },
+            unloadSubset(options) {
+              unloads.push(correlationKeys([options], 'postId'))
+              if (state === 'unload admits newer demand' || supersedes)
+                admitCurrent()
+            },
+          }
+        },
+      },
+    })
+    comments.createIndex((row) => row.postId)
+    const subscription = comments.subscribeChanges(
+      (changes) => {
+        for (const change of changes) {
+          if (change.type === 'delete') delivered.delete(change.key)
+          else delivered.add(change.key)
+        }
+      },
+      { includeInitialState: false },
+    )
+    const controller = new SubsetDemandController()
+    const plan: LazyDemandPlan = {
+      id: 'release-callback-demand',
+      path: ['postId'],
+      collectionId: comments.id,
+      initialKeys: new Set(),
+    }
+    function admitCurrent() {
+      if (!retiring || reentry.entered) return
+      reentry.entered = true
+      const current = controller.setDemand(
+        subscription,
+        plan,
+        new Set(currentKeys),
+      )
+      receipt = 'pending'
+      void Promise.resolve(current.ready).then(
+        () => (receipt = 'fulfilled'),
+        () => (receipt = 'rejected'),
+      )
+    }
+    const pending = () => controller.hasPendingDemand(plan.id)
+    const disposition = (update: DemandUpdate | undefined) => ({
+      changed: update?.changed,
+      empty: update?.empty,
+      ready: update?.ready instanceof Promise ? 'promise' : update?.ready,
+    })
+    try {
+      const initial = controller.setDemand(
+        subscription,
+        plan,
+        new Set(originalKeys),
+      )
+      void Promise.resolve(initial.ready).catch(() => undefined)
+      const originalPending = pending()
+      retiring = true
+      const retirement = controller.setDemand(
+        subscription,
+        plan,
+        new Set(supersedes ? intermediateKeys : []),
+      )
+      retiring = false
+      const old = requests[0]
+      const current = requests.at(-1)
+      const replaced = requests[1]
+      const observedReplacement =
+        !supersedes ||
+        (replaced?.keys.join() === intermediateKeys.join() &&
+          replaced.signal?.aborted === true &&
+          intermediate.isPending())
+      if (
+        originalPending &&
+        original.isPending() &&
+        old?.keys.join() === originalKeys.join() &&
+        old.signal?.aborted === true &&
+        unloads.length === (supersedes ? 2 : 1) &&
+        observedReplacement &&
+        (state === 'release leaves demand empty'
+          ? !reentry.entered && requests.length === 1
+          : reentry.entered &&
+            current?.keys.join() === currentKeys.join() &&
+            current.signal?.aborted === false &&
+            successor.isPending())
+      ) {
+        observe('reach', state)
+      }
+      observe('returned', {
+        retirement: disposition(retirement),
+        pending: pending(),
+        receipt,
+        requests: requests.map(({ keys, signal }) => ({
+          keys,
+          aborted: signal?.aborted,
+        })),
+        unloads: [...unloads],
+      })
+      successor.resolve()
+      await flushPromises()
+      observe('settled', {
+        pending: pending(),
+        receipt,
+        delivered: [...delivered].sort((left, right) => left - right),
+      })
+    } finally {
+      retiring = false
+      controller.clear()
+      subscription.unsubscribe()
+      original.resolve()
+      intermediate.resolve()
+      successor.resolve()
+      await comments.cleanup()
+    }
+  },
+  check({ state }, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) => checkpoint === 'reach' && value === state,
+      )
+    )
+      return violation(
+        'release callback',
+        'The retirement did not exercise the declared release boundary.',
+        releaseCallbackLaw,
+      )
+    for (const checkpoint of ['returned', 'settled'] as const) {
+      const actual = trace.find(
+        (event) => event.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(expected[checkpoint]))
+        return violation(
+          checkpoint,
+          'The release returned a disposition inconsistent with current demand.',
+          releaseCallbackLaw,
+          { actual, expected: expected[checkpoint] },
+        )
+    }
+    return pass
+  },
+})
+
+// Truncate cancels the physical request while the same keyed demand stays
+// active. Deliver the retired transport with its replacement still held.
+// Only the replacement's verdict can release the waiting consumer. A later
+// keyed request can fail while the replacement still holds its earlier keys.
+const heldReplayStates = [
+  'obsolete-response-while-replay-held',
+  'new-failure-while-replay-held',
+] as const
+
+oracleProperty({
+  id: 'includes-temporal.keyed-replay-settlement',
+  law: {
+    statement:
+      'A canceled acquisition cannot settle its surviving demand while the replacement replay is held. A new request failure belongs to the replay verdict.',
+    authority:
+      'Live-query ARCHITECTURE.md, Source cancellation and applied settlement, Replay participants and failure, and laws 6, 7, and 10.',
+    limits:
+      'One keyed demand, one truncate replay, a real core subscription, and a controlled source. A disjoint new key can reject before the original keys finish replaying.',
+  },
+  owns: ['src/query/live/subset-demand-controller.ts#startSegment'],
+  histories: {
+    arbitrary: fc.record({
+      state: fc.constantFrom(...heldReplayStates),
+      first: fc.integer({ min: 1, max: 20 }),
+      count: fc.integer({ min: 1, max: 4 }),
+      rejects: fc.boolean(),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: heldReplayStates,
+    constructed: heldReplayStates.map((state) => ({
+      name: state,
+      enters: [state],
+      build: (sample: { first: number; count: number; rejects: boolean }) => ({
+        ...sample,
+        state,
+      }),
+    })),
+  },
+  resolve: (history) => history,
+  model: ({ state, first, count }) => ({
+    held: {
+      outcome: 'pending',
+      replay: 'pending',
+      grownDemand: state === 'new-failure-while-replay-held' ? 'pending' : null,
+      keyErrors: [],
+      pendingDemand: true,
+      applied: [],
+    },
+    settled: {
+      outcome: 'fulfilled',
+      replay:
+        state === 'new-failure-while-replay-held' ? 'own-error' : 'fulfilled',
+      grownDemand:
+        state === 'new-failure-while-replay-held' ? 'fulfilled' : null,
+      keyErrors: [],
+      pendingDemand: false,
+      applied: Array.from({ length: count }, (_, index) => first + index),
+    },
+  }),
+  async driver({ state, first, count, rejects }, observe) {
+    const keys = Array.from({ length: count }, (_, index) => first + index)
+    const retired = createDeferred<void>()
+    const replacement = createDeferred<void>()
+    const added = createDeferred<void>()
+    void retired.promise.catch(() => undefined)
+    void added.promise.catch(() => undefined)
+    const gates = [retired, replacement, added]
+    const failure = new Error('new keyed acquisition failed during replay')
+    const requests: Array<{ keys: Array<number>; signal?: AbortSignal }> = []
+    let truncate!: () => true | Promise<void>
+    const comments = createCollection<Comment, number>({
+      getKey: (row) => row.id,
+      syncMode: 'on-demand',
+      autoIndex: 'eager',
+      defaultIndexType: BasicIndex,
+      sync: {
+        sync(ops) {
+          ops.markReady()
+          truncate = () => {
+            ops.begin()
+            ops.truncate()
+            return ops.commit()
+          }
+          return {
+            async loadSubset(options) {
+              const requested = correlationKeys([options], 'postId')
+              requests.push({ keys: requested, signal: options.signal })
+              await gates[requests.length - 1]!.promise
+              if (options.signal?.aborted) return
+              ops.begin()
+              for (const postId of requested)
+                ops.write({
+                  type: 'insert',
+                  value: { id: postId, postId, body: '' },
+                })
+              await ops.commit()
+            },
+          }
+        },
+      },
+    })
+    const keyErrors: Array<string> = []
+    const controller = new SubsetDemandController((_plan, _key, error) => {
+      if (error) keyErrors.push(error === failure ? 'own-error' : 'other-error')
+    })
+    const subscription = comments.subscribeChanges(() => {}, {
+      includeInitialState: false,
+    })
+    const plan: LazyDemandPlan = {
+      id: 'keyed-replay',
+      path: ['postId'],
+      collectionId: comments.id,
+      initialKeys: new Set(),
+    }
+    let outcome = 'pending'
+    let replay = 'pending'
+    let grownDemand: string | null = null
+    const snapshot = () => ({
+      outcome,
+      replay,
+      grownDemand,
+      keyErrors: [...keyErrors],
+      pendingDemand: controller.hasPendingDemand(plan.id),
+      applied: [...comments.base.keys()].sort((a, b) => a - b),
+    })
+    try {
+      const update = controller.setDemand(subscription, plan, new Set(keys))
+      void Promise.resolve(update.ready).then(
+        () => (outcome = 'fulfilled'),
+        () => (outcome = 'rejected'),
+      )
+      await truncate()
+      await flushPromises()
+      const completion = subscription.pendingTruncateReplacement
+      void completion?.then(
+        () => (replay = 'fulfilled'),
+        (error: unknown) =>
+          (replay = error === failure ? 'own-error' : 'other-error'),
+      )
+      const [oldRequest, currentRequest] = requests
+      const replayHeld =
+        completion !== undefined &&
+        requests.length === 2 &&
+        oldRequest?.signal?.aborted &&
+        currentRequest?.signal?.aborted === false &&
+        [oldRequest, currentRequest].every((request) =>
+          keys.every((key) => request.keys.includes(key)),
+        )
+      if (state === 'new-failure-while-replay-held') {
+        const newKey = first + count
+        grownDemand = 'pending'
+        const next = controller.setDemand(
+          subscription,
+          plan,
+          new Set([...keys, newKey]),
+        )
+        void Promise.resolve(next.ready).then(
+          () => (grownDemand = 'fulfilled'),
+          (error: unknown) =>
+            (grownDemand = error === failure ? 'own-error' : 'other-error'),
+        )
+        const addedRequest = requests[2]
+        if (
+          replayHeld &&
+          addedRequest?.signal?.aborted === false &&
+          addedRequest.keys.join() === String(newKey)
+        )
+          observe('reach', state)
+        added.reject(failure)
+      } else if (replayHeld) {
+        observe('reach', state)
+      }
+      if (rejects) retired.reject(new Error('retired acquisition rejected'))
+      else retired.resolve()
+      await flushPromises()
+      observe('held', snapshot())
+      replacement.resolve()
+      await flushPromises()
+      observe('settled', snapshot())
+    } finally {
+      retired.resolve()
+      replacement.resolve()
+      added.resolve()
+      controller.clear()
+      subscription.unsubscribe()
+      await comments.cleanup()
+    }
+  },
+  check({ state }, trace, expected) {
+    const law = 'surviving demand waits for applied replay coverage'
+    for (const checkpoint of ['held', 'settled'] as const) {
+      const actual = trace.find(
+        (event) => event.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(expected[checkpoint]))
+        return violation(checkpoint, 'keyed demand receipt differs', law, {
+          actual,
+          expected: expected[checkpoint],
+        })
+    }
+    return trace.some(
+      (event) => event.checkpoint === 'reach' && event.value === state,
+    )
+      ? pass
+      : violation('replay start', 'the replacement acquisition was absent', law)
+  },
+})
+
+// Replay replaces the health verdict for a demand. Only an applied success
+// can also turn its previous failed acquisition into established coverage.
+const replayCoverageStates = [
+  'replay applies',
+  'replay rejects',
+  'replay applies and admits a new plan',
+] as const
+const replayCoverageLaw =
+  'A replay verdict replaces earlier key errors, and only an applied successful replay supplies missing key coverage.'
+
+oracleProperty({
+  id: 'includes-temporal.replay-coverage',
+  law: {
+    statement: replayCoverageLaw,
+    authority:
+      'Live-query ARCHITECTURE.md, Replay participants and failure, and laws 7, 10, and 16.',
+    limits:
+      'One real on-demand subscription and an original plan whose request fails. Replay applies every key or rejects. Repeating the same keys observes the retained coverage. Clearing a replayed error can admit a new plan during the verdict callback.',
+  },
+  owns: [
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.clearRequestErrors',
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.setDemand',
+  ],
+  histories: {
+    arbitrary: fc.record({
+      state: fc.constantFrom(...replayCoverageStates),
+      first: fc.integer({ min: 1, max: 30 }),
+      count: fc.integer({ min: 1, max: 3 }),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: replayCoverageStates,
+    constructed: replayCoverageStates.map((state) => ({
+      name: state,
+      enters: [state],
+      build: (history: { first: number; count: number }) => ({
+        ...history,
+        state,
+      }),
+    })),
+  },
+  resolve: ({ first, count, state }) => ({
+    state,
+    keys: Array.from({ length: count }, (_, index) => first + index),
+  }),
+  model({ state, keys }) {
+    const covered = state !== 'replay rejects'
+    const later = state === 'replay applies and admits a new plan'
+    return {
+      verdict: covered ? 'replay applies' : 'replay rejects',
+      errorsRemaining: 0,
+      retryPending: !covered,
+      retryChanged: !covered,
+      laterPending: later,
+      appliedKeys: covered ? keys : [],
+      acquisitions: [
+        keys,
+        keys,
+        ...(later ? [[keys.at(-1)! + 1]] : covered ? [] : [keys]),
+      ],
+    }
+  },
+  async driver({ state, keys }, observe) {
+    const firstFailure = new Error('original acquisition failed')
+    const replayFailure = new Error('replay acquisition failed')
+    const responses = [0, 1, 2].map(() =>
+      createDeferred<Array<{ id: number; parentId: number; value: number }>>(),
+    )
+    const acquisitions: Array<Array<number>> = []
+    const provider = controlledIncludeProvider(db)((options) => {
+      acquisitions.push(correlationKeys([options], 'parentId'))
+      return responses[acquisitions.length - 1]!.promise
+    })
+    const errors = new Map<string, Error>()
+    const health: { onCleared?: () => void } = {}
+    const controller = new SubsetDemandController((_plan, key, error) => {
+      if (error) errors.set(key, error)
+      else if (errors.delete(key)) health.onCleared?.()
+    })
+    let verdict: string | undefined
+    const subscription = provider.collection.subscribeChanges(() => {}, {
+      includeInitialState: false,
+      truncateReplayPublication: {
+        start() {},
+        succeed() {
+          verdict = 'replay applies'
+          controller.clearRequestErrors(true)
+        },
+        fail(failures) {
+          verdict =
+            failures[0] === replayFailure ? 'replay rejects' : 'wrong failure'
+          controller.clearRequestErrors(false)
+        },
+        siblingReplays: () => undefined,
+      },
+    })
+    const plan: LazyDemandPlan = {
+      id: 'replay-coverage',
+      path: ['parentId'],
+      collectionId: provider.collection.id,
+      initialKeys: new Set(),
+    }
+    const laterPlan = { ...plan, id: 'after-replay-coverage' }
+    const laterKey = keys.at(-1)! + 1
+    const admitsLater = state === 'replay applies and admits a new plan'
+    const expectedVerdict =
+      state === 'replay rejects' ? 'replay rejects' : 'replay applies'
+    const setDemand = () =>
+      controller.setDemand(subscription, plan, new Set(keys))
+    try {
+      const original = setDemand()
+      const originalFailed = Promise.resolve(original.ready).then(
+        () => false,
+        (error: unknown) => error === firstFailure,
+      )
+      responses[0]!.reject(firstFailure)
+      const sawOriginalErrors =
+        (await originalFailed) && errors.size === keys.length
+      await provider.truncate?.()
+      await flushPromises()
+      if (admitsLater) {
+        health.onCleared = () => {
+          health.onCleared = undefined
+          const later = controller.setDemand(
+            subscription,
+            laterPlan,
+            new Set([laterKey]),
+          )
+          void Promise.resolve(later.ready).catch(() => undefined)
+        }
+      }
+      if (state !== 'replay rejects') {
+        responses[1]!.resolve(
+          keys.map((key) => ({ id: key, parentId: key, value: key })),
+        )
+      } else {
+        responses[1]!.reject(replayFailure)
+      }
+      await flushPromises()
+      const reachedAtVerdict = admitsLater
+        ? acquisitions.length === 3 &&
+          acquisitions[2]?.join() === String(laterKey) &&
+          responses[2]!.isPending()
+        : acquisitions.length === 2
+      if (sawOriginalErrors && reachedAtVerdict && verdict === expectedVerdict)
+        observe('reach', state)
+      const retry = setDemand()
+      void Promise.resolve(retry.ready).catch(() => undefined)
+      observe('repeated demand', {
+        verdict,
+        errorsRemaining: errors.size,
+        retryPending: controller.hasPendingDemand(plan.id),
+        retryChanged: retry.changed,
+        laterPending: controller.hasPendingDemand(laterPlan.id),
+        appliedKeys: Array.from(
+          provider.collection.base.values(),
+          (row) => row.id,
+        ).sort((a, b) => a - b),
+        acquisitions,
+      })
+    } finally {
+      controller.clear()
+      subscription.unsubscribe()
+      for (const response of responses) response.resolve([])
+      await provider.cleanup()
+    }
+  },
+  check({ state }, trace, expected) {
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === 'repeated demand',
+    )?.value
+    return trace.some(
+      ({ checkpoint, value }) => checkpoint === 'reach' && value === state,
+    ) && JSON.stringify(actual) === JSON.stringify(expected)
+      ? pass
+      : violation(
+          'repeated demand',
+          'Coverage or key errors disagreed with the replay verdict.',
+          replayCoverageLaw,
+          { expected, actual },
+        )
+  },
+})
 
 /**
  * # Which child acquisitions control initial-query readiness and publication?
@@ -798,6 +3208,13 @@ function expectedEffectObservation(
   mode: LaggingSourceMode,
   facts: LaggingSourceFacts,
 ): EffectObservation {
+  // One undisturbed, nonordered fixture has one source alias and one current
+  // predicate/key, so its demand starts one adapter acquisition. In the lazy
+  // equality join that acquisition is keyed: a broad ordinary startup snapshot
+  // bypasses the demand plan (ARCHITECTURE, Demand grouping and Initial demand).
+  // This counts adapter starts, not a provider's internal transport fanout.
+  // observedAcquisitions deliberately judges only presence after disturbance
+  // or ordered refinement, where several covering attempts may be required.
   return {
     enteredPostIds: [...facts.writtenAfterReadiness],
     otherEvents: facts.exitsAfterReadiness,
@@ -1421,7 +3838,9 @@ function laggingSourceProjection(
       twinDisagreement: undefined,
     }),
     assertEqual: (observed, expected) => {
-      expect(observed).toEqual(expected)
+      oracleAssertion(`source readiness projection`, () =>
+        expect(observed).toEqual(expected),
+      )
       return undefined
     },
   }
@@ -1467,7 +3886,7 @@ function temporalCampaigns(property: string, fixedSeed: number) {
 const readinessLaw = `Initial preload completes when every reachable demand is covered by a settled request: an empty outer relation does not wait for an undemanded child, and a demanded child loads before readiness.`
 const demandSchedulingLaw = `An obsolete acquisition's settlement cannot add its child row or settle current readiness, in either completion order.`
 const releaseReentryLaw = `A failed adapter release never suppresses the reacquisition of a later demand incarnation.`
-const laggingSourceLaw = `Source Collection readiness gates initial-query readiness only for an eager source. An on-demand source reaches readiness when its current demand settles, even while an obsolete aborted transport remains unresolved.`
+const laggingSourceLaw = `Source Collection readiness gates initial-query readiness only for an eager source. An on-demand source reaches readiness when its current demand settles, even while an obsolete aborted transport remains unresolved. An undisturbed single-parent lazy equality join acquires its demanded key without an additional broad startup snapshot.`
 
 const readinessFixedHistories = [
   { name: `an empty outer does not wait for an undemanded child`, posts: [] },
@@ -1670,8 +4089,8 @@ describe(`includes temporal oracle`, () => {
       id: `includes-temporal.lagging-source`,
       law: {
         statement: laggingSourceLaw,
-        authority: `The demand, cancellation, progressive timing, and source readiness contracts in packages/db/src/query/live/ARCHITECTURE.md (initial readiness, stale demand, and applied settlement laws), stated at the start of this owner.`,
-        limits: `The enumerated consumer, shape, and disturbed-history cells over controlled source Collections.`,
+        authority: `The demand, cancellation, progressive timing, and source readiness contracts in packages/db/src/query/live/ARCHITECTURE.md (initial readiness, stale demand, applied settlement, Demand grouping and ownership, and Initial demand), stated at the start of this owner.`,
+        limits: `The enumerated consumer, shape, and disturbed-history cells over controlled source Collections. Exact initial acquisition counts cover one source alias and one current predicate/key in an undisturbed nonordered fixture. Ordered refinement and disturbance judge acquisition presence instead; this is no bound on a provider's internal transport fanout or on independently owned requests.`,
       },
       owns: [
         `src/collection/index.ts#createCollection`,

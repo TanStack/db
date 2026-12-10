@@ -1,4 +1,5 @@
-import { describe, expect, vi } from 'vitest'
+import { vi } from 'vitest'
+import fc from 'fast-check'
 import {
   Query,
   createLiveQueryCollection,
@@ -9,16 +10,12 @@ import { BasicIndex } from '../../src/indexes/basic-index.js'
 import { withHistoryCleanup } from '../optimistic-history-oracle.js'
 import { flushPromises } from '../utils.js'
 import { oracleProperty } from '../oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../oracle-assertion-adapter.js'
+import { pass, violation } from '../oracle-property.js'
 import { createScopedSource } from './includes-scope-identity-oracle.js'
 import type { crossJoinParentRoutes } from '../../src/query/compiler/parent-routes.js'
 
 /**
- * # Main-correlated outer joins do not multiply a direct joined input by routes
+ * # Main-correlated outer joins keep unrelated rows out of parent routes
  *
  * ARCHITECTURE.md law 12 says irrelevant rows must not activate unrelated
  * routes when an applicable index exists. A RIGHT or FULL join whose include
@@ -26,12 +23,10 @@ import type { crossJoinParentRoutes } from '../../src/query/compiler/parent-rout
  * absent, regardless of the joined source's rows. The plain-row model below
  * therefore pairs each main row with matching anchors inside its one parent;
  * FULL also retains a main row with no anchor.
- * The direct joined source has no parent-dependent expression, so adding
- * unrelated joined rows must not increase parent-route assembly. This compares
- * a one-anchor baseline with three anchors; it does not require one particular
- * route implementation or an exact operation count. A joined-correlated RIGHT
- * join is a different case:
- * its unmatched joined rows can belong to a parent and do require routing.
+ * Unrelated joined rows and main-source rows with no selected parent must
+ * leave parent-route assembly unchanged. This compares equal public results
+ * as irrelevant source rows grow. A joined-correlated RIGHT join has a different
+ * premise, because its unmatched joined rows can belong to a selected parent.
  *
  * The driver uses public Query and Collection APIs. A transparent wrapper
  * counts calls to the compiler's route assembler at preload and after each
@@ -70,6 +65,13 @@ type Parent = { id: number }
 type Main = { id: number; parentId: number; anchorId: number }
 type Anchor = { id: number }
 type Kind = `right` | `full`
+type Mode = `eager` | `onDemand`
+type RouteWorkHistory = {
+  kind: Kind
+  mode: Mode
+  extraSource: `main` | `anchor`
+  extraCount: number
+}
 type Expected = {
   parentId: number
   mainId: number | undefined
@@ -84,7 +86,7 @@ const sortRows = (rows: Array<Expected>) =>
       (a.anchorId ?? Infinity) - (b.anchorId ?? Infinity),
   )
 
-const model = (
+const expectedRows = (
   parents: ReadonlyArray<Parent>,
   mains: ReadonlyArray<Main>,
   anchors: ReadonlyArray<Anchor>,
@@ -116,19 +118,50 @@ const model = (
     ),
   )
 
-// The existing judgment of one fixture cell: the plain-row model at each cut,
-// and equal route assembly for one and three joined anchors.
-async function judgeOuterJoinRouteWork(
-  kind: Kind,
-  mode: `eager` | `onDemand`,
-): Promise<void> {
-  const parentRows: Array<Parent> = [{ id: 1 }, { id: 2 }]
-  const mainRows: Array<Main> = [
-    { id: 10, parentId: 1, anchorId: 7 },
-    { id: 11, parentId: 1, anchorId: 99 },
-  ]
-  const observe = async (anchorRows: Array<Anchor>, size: string) => {
-    const currentMains = new Map(mainRows.map((row) => [row.id, row]))
+const parentRows: Array<Parent> = [{ id: 1 }, { id: 2 }]
+const mainRows: Array<Main> = [
+  { id: 10, parentId: 1, anchorId: 7 },
+  { id: 11, parentId: 1, anchorId: 99 },
+]
+const anchorRows: Array<Anchor> = [{ id: 7 }]
+const histories = [
+  { cut: `main key moves into match`, row: { ...mainRows[1]!, anchorId: 7 } },
+  { cut: `matched main row disappears`, row: 10 },
+  { cut: `matched main row returns`, row: mainRows[0]! },
+  { cut: `main key moves out of match`, row: mainRows[1]! },
+]
+
+// Plain snapshot recomputation uses only mains belonging to a selected parent
+// and the matching anchors. Extra rows have no bearing on the reference result.
+function model({ kind }: RouteWorkHistory) {
+  const mains = new Map(mainRows.map((row) => [row.id, row]))
+  const rows = [expectedRows(parentRows, mainRows, anchorRows, kind)]
+  for (const { row } of histories) {
+    if (typeof row === `number`) mains.delete(row)
+    else mains.set(row.id, row)
+    rows.push(expectedRows(parentRows, [...mains.values()], anchorRows, kind))
+  }
+  return rows
+}
+
+async function driveRouteWork(
+  history: RouteWorkHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const { kind, mode, extraSource, extraCount } = history
+  const extraIds = Array.from({ length: extraCount }, (_, index) => 100 + index)
+  const run = async (size: `baseline` | `scaled`) => {
+    const mainsInput =
+      size === `scaled` && extraSource === `main`
+        ? [
+            ...mainRows,
+            ...extraIds.map((id) => ({ id, parentId: id, anchorId: 7 })),
+          ]
+        : mainRows
+    const anchorsInput =
+      size === `scaled` && extraSource === `anchor`
+        ? [...anchorRows, ...extraIds.map((id) => ({ id }))]
+        : anchorRows
     const parents = createScopedSource(
       `route-work-parent-${kind}-${mode}-${size}`,
       parentRows,
@@ -136,12 +169,12 @@ async function judgeOuterJoinRouteWork(
     )
     const mains = createScopedSource(
       `route-work-main-${kind}-${mode}-${size}`,
-      mainRows,
+      mainsInput,
       mode,
     )
     const anchors = createScopedSource(
       `route-work-anchor-${kind}-${mode}-${size}`,
-      anchorRows,
+      anchorsInput,
       mode,
     )
     mains.collection.createIndex((row) => row.parentId, {
@@ -177,57 +210,39 @@ async function judgeOuterJoinRouteWork(
 
     return withHistoryCleanup(
       async () => {
-        const cuts: Array<{
-          cut: string
-          rows: Array<Expected>
-          assemblies: number
-        }> = []
-        const check = (cut: string) => {
-          const rows = sortRows(
-            live.toArray.flatMap(({ id, rows: children }) =>
-              children.map(({ mainId, anchorId }) => ({
-                parentId: id,
-                mainId,
-                anchorId,
-              })),
+        const record = (cut: string) => {
+          observe(`${size}: ${cut}`, {
+            rows: sortRows(
+              live.toArray.flatMap(({ id, rows: children }) =>
+                children.map(({ mainId, anchorId }) => ({
+                  parentId: id,
+                  mainId,
+                  anchorId,
+                })),
+              ),
             ),
-          )
-          expect(rows, `${size} at ${cut}`).toEqual(
-            model(parentRows, [...currentMains.values()], anchorRows, kind),
-          )
-          cuts.push({ cut, rows, assemblies: routeWork.assemblies })
+            assemblies: routeWork.assemblies,
+          })
         }
         routeWork.assemblies = 0
         await live.preload()
-        check(`preload`)
-
-        const moved = { id: 11, parentId: 1, anchorId: 7 }
-        currentMains.set(11, moved)
-        routeWork.assemblies = 0
-        mains.put(moved)
-        await flushPromises()
-        check(`main key moves into match`)
-
-        currentMains.delete(10)
-        routeWork.assemblies = 0
-        mains.remove(10)
-        await flushPromises()
-        check(`matched main row disappears`)
-
-        const restored = { id: 10, parentId: 1, anchorId: 7 }
-        currentMains.set(10, restored)
-        routeWork.assemblies = 0
-        mains.put(restored)
-        await flushPromises()
-        check(`matched main row returns`)
-
-        const movedBack = { id: 11, parentId: 1, anchorId: 99 }
-        currentMains.set(11, movedBack)
-        routeWork.assemblies = 0
-        mains.put(movedBack)
-        await flushPromises()
-        check(`main key moves out of match`)
-        return cuts
+        record(`preload`)
+        if (
+          size === `scaled` &&
+          (mode === `onDemand` ||
+            extraIds.every((id) =>
+              (extraSource === `main` ? mains : anchors).collection.has(id),
+            ))
+        ) {
+          observe(`reach`, routeWorkState(history))
+        }
+        for (const { cut, row } of histories) {
+          routeWork.assemblies = 0
+          if (typeof row === `number`) mains.remove(row)
+          else mains.put(row)
+          await flushPromises()
+          record(cut)
+        }
       },
       () => [
         () => live.cleanup(),
@@ -238,45 +253,119 @@ async function judgeOuterJoinRouteWork(
     )
   }
 
-  const baseline = await observe([{ id: 7 }], `baseline`)
-  const scaled = await observe([{ id: 7 }, { id: 8 }, { id: 9 }], `scaled`)
-  expect(scaled.map(({ rows }) => rows)).toEqual(
-    baseline.map(({ rows }) => rows),
-  )
-  expect(scaled.map(({ assemblies }) => assemblies)).toEqual(
-    baseline.map(({ assemblies }) => assemblies),
-  )
+  await run(`baseline`)
+  await run(`scaled`)
 }
 
-const outerJoinRouteWorkLaw = `A RIGHT or FULL join correlated on its main source publishes the plain-row model and does not increase parent-route assembly when unrelated joined rows are added.`
+const routeWorkLaw = `A RIGHT or FULL join correlated on its main source publishes the plain-row join and keeps unrelated source rows out of its parent routes.`
+const routeWorkState = ({
+  kind,
+  mode,
+  extraSource,
+}: Omit<RouteWorkHistory, 'extraCount'>) => `${kind}/${mode}/${extraSource}`
+const routeWorkCells = ([`right`, `full`] as const).flatMap((kind) => [
+  { kind, mode: `eager`, extraSource: `main` } as const,
+  { kind, mode: `eager`, extraSource: `anchor` } as const,
+  { kind, mode: `onDemand`, extraSource: `anchor` } as const,
+])
+type RouteCut = { rows: Array<Expected>; assemblies: number }
 
-const outerJoinRouteWorkCells = ([`right`, `full`] as const).flatMap((kind) =>
-  ([`eager`, `onDemand`] as const).map((mode) => ({ kind, mode })),
-)
-
-describe(`direct outer-join route work`, () => {
-  oracleProperty({
-    id: `includes-outer-join-route-work.main-correlation`,
-    law: {
-      statement: outerJoinRouteWorkLaw,
-      authority: `ARCHITECTURE.md law 12 (work) in packages/db/src/query/live/ARCHITECTURE.md, stated above.`,
-      limits: `The four enumerated RIGHT/FULL by eager/on-demand cells of the finite fixture; no index traversal, real-provider delivery, QueryRef routing, or exact operation-count claim.`,
-    },
-    owns: [
-      `src/collection/change-events.ts#createFilterFunctionFromExpression`,
-      `src/collection/index.ts#createCollection`,
-      `src/indexes/basic-index.ts`,
-      `src/query/live-query-collection.ts#createLiveQueryCollection`,
-    ],
-    histories: outerJoinRouteWorkCells,
-    label: ({ kind, mode }) =>
-      `${kind} main correlation with ${mode} sources avoids work from unrelated joined rows`,
-    resolve: (cell) => ({ ...cell }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(outerJoinRouteWorkLaw, plan, observe, () =>
-        judgeOuterJoinRouteWork(plan.kind, plan.mode),
-      ),
-    check: forwardAssertionJudgment,
-  })
+oracleProperty({
+  id: `includes-outer-join-route-work.main-correlation`,
+  law: {
+    statement: routeWorkLaw,
+    authority: `Live-query ARCHITECTURE.md, law 12 (work), and the main-correlated RIGHT and FULL conditions at the start of this oracle.`,
+    limits: `Two controlled parent routes, direct indexed sources, and two to four additional unrelated rows. The main-source growth histories use eager Collections so irrelevant main rows reach the query. Joined-source growth retains eager and on-demand histories. Checks public rows and growth of route assembly at preload and after four main-source writes, without a traversal count or real-provider claim.`,
+  },
+  owns: [
+    `src/collection/change-events.ts#createFilterFunctionFromExpression`,
+    `src/collection/index.ts#createCollection`,
+    `src/indexes/basic-index.ts`,
+    `src/query/compiler/index.ts#processFromClause`,
+    `src/query/live-query-collection.ts#createLiveQueryCollection`,
+  ],
+  histories: {
+    arbitrary: fc.oneof(
+      fc.record({
+        kind: fc.constantFrom(`right`, `full`),
+        mode: fc.constant(`eager`),
+        extraSource: fc.constant(`main`),
+        extraCount: fc.integer({ min: 2, max: 4 }),
+      }),
+      fc.record({
+        kind: fc.constantFrom(`right`, `full`),
+        mode: fc.constantFrom(`eager`, `onDemand`),
+        extraSource: fc.constant(`anchor`),
+        extraCount: fc.integer({ min: 2, max: 4 }),
+      }),
+    ),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: routeWorkCells.map(routeWorkState),
+    constructed: routeWorkCells.map((cell) => ({
+      name: routeWorkState(cell),
+      enters: [routeWorkState(cell)],
+      build: (history: RouteWorkHistory) => ({ ...history, ...cell }),
+    })),
+  },
+  resolve: (history) => history,
+  model,
+  driver: driveRouteWork,
+  check(history, trace, expected) {
+    const state = routeWorkState(history)
+    if (
+      !trace.some(
+        ({ checkpoint, value }) => checkpoint === `reach` && value === state,
+      )
+    ) {
+      return violation(
+        `scaled source`,
+        `The expanded source history did not reach its observed cut.`,
+        routeWorkLaw,
+      )
+    }
+    const cuts = [`preload`, ...histories.map(({ cut }) => cut)]
+    for (const [index, cut] of cuts.entries()) {
+      const baseline = trace.find(
+        ({ checkpoint }) => checkpoint === `baseline: ${cut}`,
+      )?.value as RouteCut | undefined
+      const scaled = trace.find(
+        ({ checkpoint }) => checkpoint === `scaled: ${cut}`,
+      )?.value as RouteCut | undefined
+      const rows = JSON.stringify(expected[index])
+      if (
+        JSON.stringify(baseline?.rows) !== rows ||
+        JSON.stringify(scaled?.rows) !== rows
+      ) {
+        return violation(
+          cut,
+          `The public rows differ from the plain-row join.`,
+          routeWorkLaw,
+          {
+            actual: { baseline: baseline?.rows, scaled: scaled?.rows },
+            expected: expected[index],
+          },
+        )
+      }
+      if (baseline?.assemblies !== scaled?.assemblies) {
+        return violation(
+          cut,
+          `Unrelated source rows changed the number of assembled parent routes.`,
+          routeWorkLaw,
+          {
+            actual: scaled?.assemblies,
+            expected: baseline?.assemblies,
+          },
+        )
+      }
+    }
+    return pass
+  },
+  calibrations: routeWorkCells.map(routeWorkState).map((state) => ({
+    name: `rejects missing ${state} reach`,
+    law: routeWorkLaw,
+    history: { constructed: state },
+    corrupt: (trace) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
 })

@@ -14,6 +14,7 @@ import { createEffect } from '../../src/query/effect.js'
 import { createLiveQueryCollection } from '../../src/query/live-query-collection.js'
 import { eq, isUndefined, not } from '../../src/query/builder/functions.js'
 import { toArray } from '../../src/query/index.js'
+import { Func, PropRef, Value } from '../../src/query/ir.js'
 import { oracleFixedSeed, readOracleRunConfig } from '../oracle-config.js'
 import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
 import { flushPromises } from '../utils.js'
@@ -25,6 +26,8 @@ import {
   eagerWindow,
   exhaustiveScenarios,
   fillerRows,
+  isCompleteReplayWindowWorkScope,
+  isReplayRankTieScope,
   optimisticWindowViolations,
 } from './ordered-work-model-oracle.js'
 import type { Marker, Row } from './ordered-work-support.js'
@@ -37,6 +40,89 @@ import type { DeltaEvent } from '../../src/query/effect.js'
 import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
 
 let harnessId = 0
+
+// Supplemental checker controls: the production oracle uses this same tie
+// judgment, while its corrupt observations check rejection at the real replay
+// comparison. Equal lower/upper bounds must retain the freedom of eq syntax.
+it(`judges rank ties and complete replay work by predicate scope`, () => {
+  const rank = new PropRef<number>([`rank`])
+  const boundary = new Value(2)
+  const equality = new Func<boolean>(`eq`, [rank, boundary])
+  const equivalent = new Func<boolean>(`and`, [
+    new Func<boolean>(`gte`, [rank, boundary]),
+    new Func<boolean>(`lte`, [rank, boundary]),
+  ])
+  const describePredicate = (expression: Func<boolean>) => ({
+    ordered: false,
+    rankProbes: [-1, 0, 0.5, 1, 1.5, 2, 2.5, 3, 4].map((value) => ({
+      boundary: [0, 1, 2, 3].includes(value),
+      matches:
+        evaluateReferenceExpression(expression, { rank: value }) === true,
+    })),
+  })
+  expect(describePredicate(equivalent)).toEqual(describePredicate(equality))
+  expect(isReplayRankTieScope(describePredicate(equality))).toBe(true)
+  expect(isReplayRankTieScope(describePredicate(equivalent))).toBe(true)
+  expect(
+    isReplayRankTieScope(
+      describePredicate(new Func<boolean>(`gte`, [rank, boundary])),
+    ),
+  ).toBe(false)
+  expect(
+    isReplayRankTieScope(
+      describePredicate(new Func<boolean>(`eq`, [rank, new Value(100)])),
+    ),
+  ).toBe(false)
+  for (const ordered of [false, true]) {
+    expect(
+      isCompleteReplayWindowWorkScope(
+        {
+          ...describePredicate(equality),
+          ordered,
+          cursor: true,
+          limit: undefined,
+        },
+        2,
+      ),
+    ).toBe(true)
+  }
+  expect(
+    isCompleteReplayWindowWorkScope(
+      {
+        ...describePredicate(new Func<boolean>(`gte`, [rank, boundary])),
+        ordered: true,
+        cursor: true,
+        limit: undefined,
+      },
+      2,
+    ),
+  ).toBe(false)
+  const prefix = {
+    ...describePredicate(equality),
+    ordered: true,
+    cursor: false,
+    limit: 2,
+    rankProbes: describePredicate(equality).rankProbes.map((probe) => ({
+      ...probe,
+      matches: true,
+    })),
+  }
+  expect(isCompleteReplayWindowWorkScope(prefix, 2)).toBe(true)
+  expect(
+    isCompleteReplayWindowWorkScope({ ...prefix, ordered: false }, 2),
+  ).toBe(false)
+  expect(
+    isCompleteReplayWindowWorkScope(
+      {
+        ...prefix,
+        rankProbes: describePredicate(
+          new Func<boolean>(`gte`, [rank, boundary]),
+        ).rankProbes,
+      },
+      2,
+    ),
+  ).toBe(false)
+})
 
 async function observeMutationDuringBoundedRepair(): Promise<{
   rows: Array<number>

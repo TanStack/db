@@ -119,7 +119,7 @@ export class CollectionSubscriber<
         // error event can put an initial live query in error before loading
         // state would otherwise let it become ready.
         const trackedResult = result.catch(async (error: unknown) => {
-          await Promise.resolve()
+          await undefined
           throw error
         })
         this.collectionConfigBuilder.trackSubsetLoadPromise(trackedResult)
@@ -145,26 +145,28 @@ export class CollectionSubscriber<
         this.ensureLoadingPromise(subscription)
       } else {
         // status is 'ready'
-        const deferred = this.subscriptionLoadingPromises.get(subscription)
-        if (deferred) {
-          this.subscriptionLoadingPromises.delete(subscription)
-          deferred.resolve()
-        }
+        const deferred = this.subscriptionLoadingPromises.get(subscription)!
+        this.subscriptionLoadingPromises.delete(subscription)
+        deferred.resolve()
       }
     }
     const onLoadSubsetError = (event: SubscriptionLoadSubsetErrorEvent) => {
+      const lazy = this.collectionConfigBuilder.isLazySource(this.sourceId)
       const error = this.collectionConfigBuilder.recordSubsetError(
         event.error,
-        // Lazy demand owns its fatal-error path. For eager sources, one
-        // successful page does not finish initial ordered refinement.
-        !this.collectionConfigBuilder.isLazySource(this.sourceId) &&
-          this.collectionConfigBuilder.liveQueryCollection?._lifecycle
-            .inFirstLoad === true,
+        this.collectionConfigBuilder.liveQueryCollection!._lifecycle
+          .inFirstLoad &&
+          // An ordered root can also serve keyed join demand. That demand
+          // owns its settlement. Until it exists, the root acquisition is
+          // the only way to establish initial coverage.
+          (!lazy ||
+            (orderByInfo !== undefined &&
+              !this.collectionConfigBuilder.hasActiveDemand(this.sourceId))),
       )
       // A replay in flight decides the loads it replays or that join it:
       // their failures show in its verdict, in failure order (law 16).
       if (
-        !this.collectionConfigBuilder.isLazySource(this.sourceId) &&
+        !lazy &&
         !(event.subscription as CollectionSubscription)
           .pendingTruncateReplacement
       ) {
@@ -197,15 +199,6 @@ export class CollectionSubscriber<
         onLoadSubsetError,
       )
       this.registerSubscriptionCleanup(subscription)
-    }
-
-    // Check current status after subscribing - if status is 'loadingSubset', track it.
-    // The onStatusChange listener will catch the transition to 'ready'.
-    if (
-      !this.collectionConfigBuilder.isLazySource(this.sourceId) &&
-      subscription.status === `loadingSubset`
-    ) {
-      this.ensureLoadingPromise(subscription)
     }
 
     return subscription
@@ -248,7 +241,7 @@ export class CollectionSubscriber<
       return
     }
     const generation = this.collectionConfigBuilder.beginDemand(
-      plan.id,
+      plan,
       update.ready instanceof Promise,
     )
     const settle = () =>
@@ -261,6 +254,7 @@ export class CollectionSubscriber<
           plan.id,
           generation,
           error,
+          () => this.setDemand(subscription, plan, keys),
         ),
       )
     } else {
@@ -303,16 +297,14 @@ export class CollectionSubscriber<
       this.sendChangesToPipeline(changes)
     }
 
-    // Get the query's orderBy and limit to pass to loadSubset.
-    const hints = computeSubscriptionOrderByHints(
+    const orderBy = computeSubscriptionOrderByHints(
       this.collectionConfigBuilder.query,
-      this.alias,
+      this.sourceId,
       this.collectionConfigBuilder.queryCompareOptions,
     )
 
-    // Track loading via the loadSubset promise directly.
-    // requestSnapshot uses trackLoadSubsetPromise: false (needed for truncate handling),
-    // so we use onLoadSubsetResult to get the promise and track it ourselves.
+    // Initial root coverage follows the returned load receipt. Subscription
+    // status also reports replay and ordinary acquisition readiness.
     const subscription = this.collection.subscribeChanges(sendChanges, {
       ...(includeInitialState && { includeInitialState }),
       whereExpression,
@@ -321,8 +313,7 @@ export class CollectionSubscriber<
       deferAcquisition: this.defersAcquisition(),
       owner: this.owner(),
       truncateReplayPublication: this.truncateReplayPublicationControl(),
-      orderBy: hints.orderBy,
-      limit: hints.limit,
+      orderBy,
       onLoadSubsetResult: includeInitialState ? onLoadSubsetResult : undefined,
     })
 
@@ -343,20 +334,19 @@ export class CollectionSubscriber<
     const subscriptionHolder: { current?: CollectionSubscription } = {}
 
     const sendChangesInRange = (
-      changes: Iterable<ChangeMessage<any, string | number>>,
+      changes: Array<ChangeMessage<any, string | number>>,
     ) => {
       const subscription = subscriptionHolder.current
       if (!subscription) return
-      const changesArray = Array.isArray(changes) ? changes : [...changes]
 
-      this.orderedLoader?.onSourceChanges(
-        changesArray,
+      this.orderedLoader!.onSourceChanges(
+        changes,
         this.sentToD2Rows,
         (key) => this.collection._hasOptimisticOverlay(key),
       )
 
       // Split live updates into a delete of the old value and an insert of the new value
-      const splittedChanges = splitUpdates(changesArray)
+      const splittedChanges = splitUpdates(changes)
       this.sendChangesToPipeline(splittedChanges)
     }
 
@@ -434,6 +424,12 @@ export class CollectionSubscriber<
       this.orderedLoader = undefined
     })
 
+    // Only a lazy source has keyed plans that can establish initial coverage.
+    const lazySourceId = this.collectionConfigBuilder.isLazySource(
+      this.sourceId,
+    )
+      ? this.sourceId
+      : undefined
     this.orderedLoader = new OrderedSourceLoader(
       orderByInfo,
       subscription,
@@ -448,6 +444,7 @@ export class CollectionSubscriber<
               (settlesAsync ||
                 Boolean(orderByInfo.joinedFilterSourceIds?.length)) &&
               !subscription.hasPendingTruncateReplacement,
+            lazySourceId,
           )
         }
         onLoadSubsetResult(result, options)
@@ -486,7 +483,7 @@ export class CollectionSubscriber<
         this.collectionConfigBuilder.failReplay(this.sourceId, errors)
       else this.collectionConfigBuilder.settleReplayedRequests(this.sourceId)
       this.collectionConfigBuilder.settleRootLoad(this.sourceId)
-      this.demand.clearRequestErrors()
+      this.demand.clearRequestErrors(errors.length === 0)
     }
     return {
       start: (retired) => onStart?.(retired),

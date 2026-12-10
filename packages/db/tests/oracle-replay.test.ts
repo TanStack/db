@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
+import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { oracleReplayManifest } from './oracle-replay-manifest.js'
 import { oracleReplayReporter } from './oracle-replay-witness.js'
@@ -1005,6 +1006,83 @@ describe(`named oracle replay manifest`, () => {
       }
     }
     expect(failures).toEqual([])
+  })
+
+  it(`keeps declared generated receiving campaigns available for seed-and-path replay`, () => {
+    // Campaign kind comes from the declaration, independently of the manifest's
+    // historical conversion groups. Adding a generated property to a converted
+    // owner must not silently classify it as an enumerated source.
+    const receivingOwners = [
+      `tests/core-persistence-receiving-oracle.test.ts`,
+      `tests/core-hydration-callback-oracle.test.ts`,
+      `tests/collection-subscription-reentrancy-oracle.test.ts`,
+      `tests/collection-subscription-replay-oracle.property.test.ts`,
+      `tests/query/aggregate-select-oracle.property.test.ts`,
+      `tests/query/distinct-collision-oracle.test.ts`,
+      `tests/query/includes-alias-shadowing-oracle.test.ts`,
+      `tests/query/includes-context-transport-oracle.test.ts`,
+      `tests/query/includes-collection-oracle.property.test.ts`,
+      `tests/query/includes-functional-projection-oracle.test.ts`,
+      `tests/query/includes-ancestor-input-oracle.ts`,
+      `tests/query/includes-projection-conservation-oracle.ts`,
+  `tests/query/includes-effect-conservation-oracle.ts`,
+      `tests/query/includes-temporal-oracle.test.ts`,
+      `tests/query/includes-work-counter-oracle.test.ts`,
+      `tests/query/virtual-row-fields-oracle.test.ts`,
+    ]
+    const generated: Array<string> = []
+    for (const file of receivingOwners) {
+      const path = join(packageDirectory, file)
+      const source = ts.createSourceFile(
+        path,
+        readFileSync(path, `utf8`),
+        ts.ScriptTarget.Latest,
+        true,
+      )
+      const visit = (node: ts.Node): void => {
+        if (
+          ts.isCallExpression(node) &&
+          node.expression.getText(source) === `oracleProperty`
+        ) {
+          const options = node.arguments[0]
+          if (options && ts.isObjectLiteralExpression(options)) {
+            const fields = new Map(
+              options.properties
+                .filter(ts.isPropertyAssignment)
+                .map((property) => [
+                  property.name.getText(source),
+                  property.initializer,
+                ]),
+            )
+            const id = fields.get(`id`)
+            const histories = fields.get(`histories`)
+            if (
+              id &&
+              ts.isStringLiteralLike(id) &&
+              histories &&
+              ts.isObjectLiteralExpression(histories) &&
+              histories.properties.some(
+                (property) => property.name?.getText(source) === `arbitrary`,
+              )
+            )
+              generated.push(id.text)
+          }
+        }
+        ts.forEachChild(node, visit)
+      }
+      visit(source)
+    }
+    expect(generated.length).toBeGreaterThan(0)
+    expect(
+      generated.flatMap((property) => {
+        const entry = oracleReplayManifest.find(
+          (candidate) => candidate.property === property,
+        )
+        return entry?.status === `assertion`
+          ? []
+          : [{ property, status: entry?.status }]
+      }),
+    ).toEqual([])
   })
 
   it(`names an owner for every registered property`, () => {

@@ -553,7 +553,8 @@ describe(`route-context transport grammar and checks`, () => {
         routeContextGrammar.recursiveSource.phases.length +
       routeContextGrammar.join.keySides.length *
         routeContextGrammar.join.correlationAttachments.length +
-      routeContextGrammar.unionIdentity.forms.length +
+      routeContextGrammar.unionIdentity.forms.length *
+        routeContextGrammar.unionIdentity.keyDomains.length +
       routeContextGrammar.derivedResult.boundaries.length *
         routeContextGrammar.derivedResult.selections.length *
         routeContextGrammar.derivedResult.domains.length +
@@ -576,7 +577,7 @@ describe(`route-context transport grammar and checks`, () => {
       ).length *
         materializationForms.length *
         checkpoints.length,
-    ).toBe(819)
+    ).toBe(855)
     expect(
       grammarCells.filter((cell) => cell.family === `public-field`).length *
         fieldStages.length *

@@ -81,7 +81,10 @@ export function createParentContext(
   identity: unknown,
   projectedBindings: Record<string, unknown> = {},
 ): ParentContext {
-  return { [PARENT_CONTEXT]: true, value, projectedBindings, identity }
+  return Object.defineProperties(
+    { [PARENT_CONTEXT]: true, identity },
+    { value: { value }, projectedBindings: { value: projectedBindings } },
+  ) as ParentContext
 }
 
 export function getParentContextProjectedBindings(

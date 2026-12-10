@@ -25,6 +25,7 @@ import { withHistoryCleanup } from '../optimistic-history-oracle.js'
 import { oracleProperty, pass, violation } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
@@ -725,22 +726,32 @@ async function runCompoundJoinBoundary(
       for (const [variant, { live }] of Object.entries(queries)) {
         await live.preload()
         const expected = expectedCompoundJoinRows(leftRows, rightRows, variant)
-        expectBag(
-          live.toArray.map(({ leftId, rightId }) => ({ leftId, rightId })),
-          expected,
+        const actual = live.toArray.map(({ leftId, rightId }) => ({
+          leftId,
+          rightId,
+        }))
+        oracleAssertion(`${variant} compound join publication`, () =>
+          expectBag(actual, expected),
         )
       }
       const { base, reordered, nested, different } = queries
-      expect(getQueryIdentity(base.ir)).toBe(getQueryIdentity(reordered.ir))
-      expect(getQueryIdentity(base.ir)).toBe(getQueryIdentity(nested.ir))
-      expect(
-        getQueryIdentity(base.ir),
-        `different later operand changes identity`,
-      ).not.toBe(getQueryIdentity(different.ir))
-      expect(
-        queriesMatchForCaching(base.ir, different.ir),
-        `different later operand cannot reuse a subquery`,
-      ).toBe(false)
+      const baseIdentity = getQueryIdentity(base.ir)
+      const reorderedIdentity = getQueryIdentity(reordered.ir)
+      const nestedIdentity = getQueryIdentity(nested.ir)
+      const differentIdentity = getQueryIdentity(different.ir)
+      oracleAssertion(`reordered conjunction identity`, () =>
+        expect(baseIdentity).toBe(reorderedIdentity),
+      )
+      oracleAssertion(`nested conjunction identity`, () =>
+        expect(baseIdentity).toBe(nestedIdentity),
+      )
+      oracleAssertion(`identity after the later operand changes`, () =>
+        expect(baseIdentity).not.toBe(differentIdentity),
+      )
+      const cachesTogether = queriesMatchForCaching(base.ir, different.ir)
+      oracleAssertion(`compiler reuse after the later operand changes`, () =>
+        expect(cachesTogether).toBe(false),
+      )
     },
     () => cleanups,
   )

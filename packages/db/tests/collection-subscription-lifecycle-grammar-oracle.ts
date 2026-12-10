@@ -143,6 +143,8 @@ export function modelSubscriberResumeRetirement({
 export const reentrantSnapshotHistories = [
   { phase: `loadSubset`, action: `release` },
   { phase: `loadSubset`, action: `unsubscribe` },
+  { phase: `loadSubset`, action: `cleanup` },
+  { phase: `loadSubset`, action: `unsubscribe and cleanup` },
   { phase: `onLoadSubsetResult`, action: `release` },
   { phase: `onLoadSubsetResult`, action: `unsubscribe` },
   { phase: `statusLoadingSubset`, action: `release` },
@@ -394,25 +396,29 @@ function setStatus(model: LifecycleModel, queuedReplay = false): void {
 // replaces, so their failure does not fail the replay; a replacement whose
 // attempt an abort ended before it settled loaded nothing, so it covers
 // nothing (law 10: an obsolete replacement cannot retire coverage). An owner
-// without a current acquisition attempt owes nothing, as before, and so does
-// one whose attempt was aborted: the abort ended its load, so it decides
-// nothing.
+// without a current acquisition owes no work and establishes no coverage.
+export function hasCurrentAppliedCoverage(
+  model: LifecycleModel,
+  { attemptId }: LifecycleOwner,
+): boolean {
+  if (attemptId === undefined) return false
+  const attempt = attemptOf(model, attemptId)
+  return attempt.outcome === `resolve` && !attempt.endedByAbort
+}
+
 function replacementSucceeded(model: LifecycleModel): boolean {
-  const loaded = ({ attemptId }: LifecycleOwner) =>
-    attemptId === undefined ||
-    (attemptOf(model, attemptId).outcome === `resolve` &&
-      !attemptOf(model, attemptId).endedByAbort)
   const owesNothing = ({ attemptId }: LifecycleOwner) =>
     attemptId === undefined || attemptOf(model, attemptId).endedByAbort
   return (
     !model.attempts.some(replacementHeld) &&
     model.owners.every(
       (owner) =>
-        loaded(owner) ||
+        hasCurrentAppliedCoverage(model, owner) ||
         owesNothing(owner) ||
         model.owners.some(
           (replacement) =>
-            replacement.replaces?.includes(owner.id) && loaded(replacement),
+            replacement.replaces?.includes(owner.id) &&
+            hasCurrentAppliedCoverage(model, replacement),
         ),
     )
   )

@@ -1686,8 +1686,8 @@ class PersistedCollectionRuntime<
   // run's cache (decisions 9 and 11). A source truncate names no keys, so
   // after one every stored row may be this run's. A notice that requires a
   // full reload names none either, so every stored row may be a peer's write
-  // until this tab's source writes the key; a storage read records each row
-  // it finds changed as a source's write.
+  // until this tab's source writes the key or a storage read reads it; that
+  // read records each row it finds changed as a source's write.
   private runWrittenKeys = new Set<TKey>()
   // Row metadata is a separate object (D5). Its latest writer distinguishes
   // local metadata, which can exist only in this run for a missing row (D16),
@@ -3691,6 +3691,18 @@ class PersistedCollectionRuntime<
     }
   }
 
+  /**
+   * A storage read has applied what storage holds for these keys, so a later
+   * difference comes from this tab or from a notice that names the key: after
+   * a notice that names its keys, a reload keeps a seed's metadata of a row
+   * read since the last unnamed notice (decision 18). A row no read has read
+   * stays unknown, so it still beats a later seed (decision 15).
+   */
+  private noteKeysRead(keys: Iterable<TKey>): void {
+    if (!this.peerWritesUnknown) return
+    for (const key of keys) this.keysKnownSincePeerWrites.add(key)
+  }
+
   setInternalApplyListener(
     listener: ((keys: Iterable<TKey> | undefined) => void) | undefined,
   ): void {
@@ -4216,6 +4228,9 @@ class PersistedCollectionRuntime<
         !(validationRows && base?.has(row.key)) &&
         !this.holdsHydrationSeed(row.key),
     )
+    const readKeys = [...rows, ...(validationRows ?? [])]
+      .filter((row) => !this.holdsHydrationSeed(row.key))
+      .map((row) => row.key)
     // An accepted row a hold keeps from consumers is this tab's too.
     const held = new Set(
       readRows
@@ -4247,6 +4262,7 @@ class PersistedCollectionRuntime<
       for (const row of readRows) this.writeStoredRow(row, held.has(row.key))
       if (collectionMetadata)
         this.applyCollectionMetadataSnapshot(collectionMetadata)
+      this.noteKeysRead(readKeys)
       return this.syncControls.commit?.() ?? true
     })
   }
@@ -4407,6 +4423,9 @@ class PersistedCollectionRuntime<
       }
 
       this.applyCollectionMetadataSnapshot(collectionMetadata)
+      this.noteKeysRead(
+        rows.filter((row) => !hydratedKeys.has(row.key)).map((row) => row.key),
+      )
       return this.syncControls.commit?.() ?? true
     })
   }

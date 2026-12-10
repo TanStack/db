@@ -5,6 +5,15 @@ import type { ConvertedOwnerGroup } from './index.js'
 
 export const properties: ReadonlyArray<string> = [
   // section: publication
+  `subscription-lifecycle.local-ordered-index`,
+  `subscription-lifecycle.limited-snapshot`,
+  `subscription-lifecycle.ordered-read-retirement`,
+  `subscription-lifecycle.ordered-read-reentry`,
+  `subscription-lifecycle.ordered-read-source-deletion`,
+  `subscription-lifecycle.snapshot-boundary`,
+  `subscription-lifecycle.snapshot-source-reentry`,
+  `subscription-lifecycle.source-filter-membership`,
+  `subscription-lifecycle.source-sender-channels`,
   `subscription-lifecycle.publication-selection`,
   `subscription-lifecycle.publication-deferral-cleanup`,
   `subscription-lifecycle.publication-retired-transports`,
@@ -15,6 +24,13 @@ export const properties: ReadonlyArray<string> = [
   `subscription-lifecycle.publication-eager-restart`,
   `subscription-lifecycle.publication-fixed`,
   // section: source-health
+  `source-health.graph-admission`,
+  `source-health.initial-demand-failure-diagnostic`,
+  `source-health.initial-root-failure-diagnostic`,
+  `source-health.effect-initial-gate`,
+  `source-health.initial-root-settlement`,
+  `source-health.root-replay-progress`,
+  `source-health.root-health-listener-retry`,
   `source-health.history-fixed`,
   `source-health.overlap`,
   `source-health.on-demand-reload`,
@@ -32,6 +48,7 @@ export const properties: ReadonlyArray<string> = [
   `subscription-lifecycle.required-coverage`,
   `subscription-lifecycle.change-retirement`,
   `subscription-lifecycle.replay-failed`,
+  `subscription-lifecycle.replay-coverage`,
   `subscription-lifecycle.async-restart-regimes`,
   `subscription-lifecycle.startup-retirement`,
   `subscription-lifecycle.unavailable-demand`,
@@ -43,6 +60,17 @@ export const properties: ReadonlyArray<string> = [
   `subscription-lifecycle.resume-retirement`,
   `subscription-replay.filtered-reentry`,
   `subscription-replay.completion-fixed`,
+  `subscription-replay.rejection-ownership`,
+  `subscription-replay.reentrant-rejection`,
+  `subscription-replay.release-return`,
+  `subscription-replay.parked-during-reload`,
+  `subscription-replay.startup-release`,
+  `subscription-replay.startup-cancellation`,
+  `subscription-replay.deferred-successor`,
+  `subscription-replay.failed-full-selection`,
+  `subscription-replay.restarted-work-readiness`,
+  `subscription-replay.replacement-intent`,
+  `subscription-replay.reload-during-replacement`,
   // section: state
   `collection-state.duration-field-change`,
   `collection-state.deferred-causal-messages`,
@@ -59,6 +87,10 @@ export const properties: ReadonlyArray<string> = [
   `collection-cleanup.dependent-preload`,
   `collection-cleanup.dependent-effect`,
   `collection-cleanup.late-effect`,
+  `collection-cleanup.effect-startup-retirement`,
+  `collection-cleanup.effect-startup-unwind`,
+  `collection-cleanup.effect-ready-retirement`,
+  `collection-cleanup.ordered-read-retirement`,
   `db-client-hydration.authority`,
   `db-client-hydration.absent-seed-metadata`,
   `db-client-hydration.interleaving`,
@@ -90,8 +122,21 @@ export const properties: ReadonlyArray<string> = [
   `sync-metadata-session.witnesses`,
   `truncate-readiness.replacement-intent`,
   `truncate-readiness.reentrant-batches`,
+  `truncate-readiness.cleanup-reentry`,
   `collection-index.signature-classes`,
   `subscription-reentrancy.direct-snapshot`,
+  `subscription-reentrancy.status-replay`,
+  `subscription-reentrancy.cleanup-on-load-result`,
+  `subscription-reentrancy.result-release`,
+  `subscription-reentrancy.restarted-setup`,
+  `subscription-reentrancy.replay-announcement`,
+  `subscription-reentrancy.replay-lease`,
+  `subscription-reentrancy.parked-admission`,
+  `subscription-reentrancy.retired-failure-space`,
+  `subscription-reentrancy.acquisition-error-option`,
+  `subscription-reentrancy.emit-result`,
+  `subscription-reentrancy.queued-replay`,
+  `subscription-reentrancy.abort-startup`,
   `effect-disposal.joined-callers`,
   `local-only.direct-write-fixed`,
 ]
@@ -101,19 +146,19 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/collection-subscription-lifecycle-publication-oracle.property.test.ts`,
     `subscription-lifecycle`,
-    `publication-selection publication-deferral-cleanup publication-retired-transports publication-raw-reset publication-product publication-empty-reset publication-retained-replacement publication-eager-restart publication-fixed`,
+    `local-ordered-index limited-snapshot ordered-read-retirement ordered-read-reentry ordered-read-source-deletion snapshot-boundary snapshot-source-reentry source-filter-membership source-sender-channels publication-selection publication-deferral-cleanup publication-retired-transports publication-raw-reset publication-product publication-empty-reset publication-retained-replacement publication-eager-restart publication-fixed`,
   ],
   // section: source-health
   [
     `db/tests/source-health-oracle.test.ts`,
     `source-health`,
-    `history-fixed overlap on-demand-reload on-demand-fixed lazy-demand-fixed`,
+    `graph-admission initial-demand-failure-diagnostic initial-root-failure-diagnostic effect-initial-gate initial-root-settlement root-replay-progress root-health-listener-retry history-fixed overlap on-demand-reload on-demand-fixed lazy-demand-fixed`,
   ],
   // section: lifecycle
   [
     `db/tests/collection-subscription-lifecycle-history-oracle.property.test.ts`,
     `subscription-lifecycle`,
-    `cleaned-restart-demand parked-reload-demand history-fixed history-cases caller-outcome detached-callers retired-delivery returned-results required-coverage change-retirement replay-failed`,
+    `cleaned-restart-demand parked-reload-demand history-fixed history-cases caller-outcome detached-callers retired-delivery returned-results required-coverage change-retirement replay-failed replay-coverage`,
   ],
   [
     `db/tests/collection-subscription-lifecycle-oracle.test.ts`,
@@ -123,7 +168,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/collection-subscription-replay-oracle.property.test.ts`,
     `subscription-replay`,
-    `filtered-reentry completion-fixed`,
+    `filtered-reentry completion-fixed rejection-ownership reentrant-rejection release-return parked-during-reload startup-release startup-cancellation deferred-successor failed-full-selection restarted-work-readiness replacement-intent reload-during-replacement`,
   ],
   // section: state
   [
@@ -139,7 +184,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/collection-cleanup-restart-oracle.test.ts`,
     `collection-cleanup`,
-    `dependents subscriber-admission restart-boundary loading-restart dependent-preload dependent-effect late-effect`,
+    `dependents subscriber-admission restart-boundary loading-restart dependent-preload dependent-effect late-effect effect-startup-retirement effect-startup-unwind effect-ready-retirement ordered-read-retirement`,
   ],
   [
     `db/tests/db-client-hydration-authority-oracle.test.ts`,
@@ -185,7 +230,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/truncate-readiness-oracle.test.ts`,
     `truncate-readiness`,
-    `replacement-intent reentrant-batches`,
+    `replacement-intent reentrant-batches cleanup-reentry`,
   ],
   [
     `db/tests/collection-index-value-oracle.test.ts`,
@@ -195,7 +240,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/collection-subscription-reentrancy-oracle.test.ts`,
     `subscription-reentrancy`,
-    `direct-snapshot`,
+    `direct-snapshot status-replay cleanup-on-load-result result-release restarted-setup replay-announcement replay-lease parked-admission retired-failure-space acquisition-error-option emit-result queued-replay abort-startup`,
   ],
   [
     `db/tests/effect-disposal-oracle.test.ts`,

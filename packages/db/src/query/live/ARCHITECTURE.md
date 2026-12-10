@@ -194,7 +194,9 @@ was lost raises `CollectionInputNotFoundError`; it never reads a same-named
 source from another scope. The branches of one `unionAll()` share an alias
 namespace, and the compiler rejects a name that two branches repeat. A union row
 holds the branches' projected fields, so a branch alias is not visible to the
-union's own joins or includes.
+union's own joins or includes. Branches can project an include at the same
+field path. Each union row keeps its own branch's include route when an outer
+projection reads that path.
 
 Join conditions are an equality or a nonempty, possibly nested conjunction of
 equalities. `JoinClause.on` keeps the complete expression tree. Every equality
@@ -238,7 +240,14 @@ comparison throws for them; comparator equality still holds only for the same
 symbol. That order is a physical index detail: symbol range predicates fall back
 to the evaluator instead of treating it as query semantics. Range predicates
 also fall back when the live indexed values do not share the bound's relational
-domain. An index's advertised comparison options also define its executable
+domain. Indexes retain stored row values, while query predicates read exposed
+Collection rows. A whole-row identity index over stored rows cannot serve a
+predicate over a different exposed root reference. Such reads use the evaluator;
+automatic planning neither builds that unusable index nor recommends it as a
+scan optimization. An empty field name is still a field path (`['']`), distinct
+from the whole-row path (`[]`).
+
+An index's advertised comparison options also define its executable
 comparator; metadata cannot claim an order that the index does not use. Explicit
 `undefined` range and cursor bounds denote the indexed nullish comparator group,
 while an absent bound denotes the start or end of the index. An ordered index
@@ -322,6 +331,8 @@ the compiler must:
 The third rule fixes the evaluation order. A parent-dependent filter, join key,
 aggregate wrapper, order, or window must run once per parent route. It cannot
 run on a shared child relation first and receive a route after the fact.
+`DISTINCT` compares selected values within each parent route. Each route
+retains its own representative for an equal selected value.
 
 The route-context grammar crosses these dimensions:
 
@@ -329,7 +340,7 @@ The route-context grammar crosses these dimensions:
 lexical dependency scope
   x recursive source boundary (nested include, QueryRef, union)
   x recursive result shape (record, scalar, nullable scalar)
-  x evaluation phase (filter, join, group, aggregate, order, window)
+  x evaluation phase (filter, join, group, aggregate, distinct, order, window)
   x join side and correlation attachment point
   x materialization form
   x parent or child update
@@ -530,6 +541,28 @@ inside D2 do not need their own lifecycle objects or generations.
 
 D2 multisets are the source of truth. A row with positive weight contributes;
 a row with negative weight retracts the same contribution.
+
+A compiled query identifies an input row value by its key and its object
+reference (maintainer decision row-identity-by-reference, 2026-12-08). A
+retraction supplies the exact object that the input received for that key.
+Collection subscriptions and Effects do so by construction:
+`reconcileChangesForD2` resends the value that it last sent for the key. A
+caller that drives `compileQuery` inputs directly owes the same history. A
+retraction by an equal copy is outside the contract. Content comparison
+applies only in the declared comparison domains: predicate and correlation
+equality, `DISTINCT` over selected values, and change-event equality. The
+compiler does not let D2's structural hash compare user objects. This keeps
+an equal replacement, such as a new but equal Date, distinct for callbacks.
+It also leaves unused accessors unread and accepts an ignored cyclic payload.
+A returned source row is an output value with the same identity: both
+`.select(({ c }) => c)` and `.fn.select(({ c }) => c)` hand a downstream
+callback that exact row (maintainer decision, 2026-12-09). A spread, such as
+`.select(({ c }) => ({ ...c }))`, creates a new object.
+
+A functional `select`, `where` or `having` keeps the output that it
+contributed. A retraction removes that retained output without invoking the
+callback again (maintainer decision retained-output-retraction, 2026-12-08).
+A callback runs only for a positive contribution.
 
 Internal contribution identity is independent of the user-visible Collection
 key. When several internal rows collapse to one public key, a keyed D2
@@ -846,6 +879,10 @@ resources if it throws before freeing them. Adapters must make their own
 cleanup reliable.
 Replay replaces acquisition leases sequentially: detach and release the old lease,
 then acquire a fresh one only if the logical demand and replay are still current.
+A truncate wins over every earlier replay at once (maintainer decision,
+2026-12-09): a replay attempt that a newer truncate supersedes during its setup
+releases and acquires no further lease, and the newest replay performs each
+remaining handoff, so a released lease is next reacquired for its own demand.
 A load throw leaves the logical demand detached; a later authoritative replay
 can reacquire it. Neither path restores an already released lease. A sole adapter
 resource may stop and restart in this gap; adapters must not tear down resources
@@ -1331,6 +1368,12 @@ term against that same query default before any source receives `orderBy`. A
 that Collection's downstream default only; it does not change the source query's
 ordering semantics or provider hint admission.
 
+A direct unbounded query over one source preserves its stored-column order in
+the exact provider demand. Two such demands with different orders remain
+distinct. The ordered loader owns prefix bounds because the query's other
+operators can remove a provider's leading rows before the public window is
+selected.
+
 The callback applies only to string/string comparisons. Null placement,
 non-string ordering, and primary direction keep their existing semantics.
 Runtime query identity and local index reuse use the exact callback reference;
@@ -1440,6 +1483,16 @@ truncate replay can finish while an ordered repair still owes a joined-filter
 window. The next graph pass checks that window inside the same repair.
 Any root refill it needs inherits the publication hold even when joined
 demand has already settled.
+After initial-query readiness, lazy join and include demand for the requested
+window holds the same publication barrier. This includes demand discovered
+after the initiating call returns and pending acquisitions retained across
+overlapping windows. A selected include carries this participation through
+subqueries, joined sources, and union branches that receive its parent routes.
+The last complete window stays public until the required
+demand settles successfully. Acquisitions for upstream routes outside that
+window do not delay a move to rows whose coverage is complete. An explicit
+retry reacquires failed coverage if the requested bounds leave the routes
+unchanged. A successful source replay can establish that coverage first.
 Window controllers treat `getWindow()` as settled state, not the current lease
 request. An overlapping preload joins its lease's pending window promise rather
 than replacing it with the smaller committed page count. Lease release may also
@@ -1550,6 +1603,11 @@ A reload can replay a live subscription's demand without emitting a
 truncate. An ordered Effect resets its cursor when either replay starts.
 The current replay's completion resumes its ordered loader and schedules
 the graph pass that checks any remaining refill.
+Overlapping attempts share that completion. A replay-start notification can
+announce the same still-current completion again; consumers follow its identity.
+Notification count grants no acquisition ownership and cannot settle the replay
+before its current work. A notification callback may start a successor attempt;
+the physical acquisition boundary still rejects obsolete attempt work.
 Core installs each tentative acquisition and binds it to the current replay
 attempt before calling adapter code. A reentrant release or newer truncate can
 therefore see and retire the exact work it supersedes; work returned after that
@@ -1628,7 +1686,13 @@ reachable from the initial query graph is covered by a settled request, and
 every eager source Collection is ready. An on-demand source Collection's own
 readiness does not gate it. Demand that is no longer reachable does not block
 completion. An empty outer relation has no child demand, but its root demand
-must still settle. Later readiness transitions follow the existing Collection
+must still settle. An ordered query publishes the initial window before it
+reports ready. If a broad ordered acquisition fails before any keyed demand
+can supply its root rows, preload receives that failure. An already-active
+keyed acquisition keeps its own settlement authority. If a failing move
+overlaps that first load, the caller receives its Error while keyed coverage
+can still establish the previously settled bounds for preload.
+Later readiness transitions follow the existing Collection
 contract until an executable test defines another public behavior.
 
 The simple rule would wait for every source Collection to be ready. A
@@ -1722,13 +1786,13 @@ continuation, core returns to graph work before deciding whether that ordered
 source needs another acquisition. Input progress is graph-wide: a quiet
 ordered source cannot drain its continuation around pending sibling input.
 
-Pending demand does not hide the parent row. An active empty bucket gives it
-the current canonical bucket value, and available partial source rows produce
-the current partial materialization when the source supports progressive
-delivery. Later source rows enter D2 as ordinary deltas and recompute the
-parent. “Fully composed” means that every include field has its canonical value
-for the graph's current input state; it does not mean that asynchronous demand
-has settled.
+Outside a publication barrier, parent rows remain visible while demand is
+pending. An active empty bucket gives the parent the current canonical value.
+When the source supports progressive delivery, available partial source rows
+produce the current partial materialization. Later source rows enter D2 as
+ordinary deltas and recompute the parent. “Fully composed” means that every
+include field has its canonical value for the graph's current input state.
+Asynchronous demand may still be pending.
 
 ## Coherent publication
 
@@ -1851,6 +1915,11 @@ units. Queries without includes retain their original pipeline unless a joined
 custom-key query needs contributor reduction. Inline materialization must not
 create recursive Collection machinery.
 
+Before retry, local ordered snapshot work stays bounded independently of the
+resident row count of an untouched, exhausted sibling branch when a repair
+rejects without applying any rows. An exhaustive local prefix can be expensive
+even when the loader's latch prevents another provider request.
+
 A windowed query has an `orderBy`; its window is the ordered view, by offset
 and limit, that `setWindow` moves. A negative limit throws synchronously at
 `.limit()` or `setWindow()` admission, before changing the authored query,
@@ -1916,8 +1985,9 @@ every row before the top-K (a recorded limit).
    result and later partial source changes private until an authoritative replay
    succeeds. A failed replay with no remaining logical demand cannot gate other
    graph work. A lazy load that fails after initial-query readiness settles
-   its demand: graph output that waited for that load publishes at once, and
-   the failure shows as a request error (law 16). A demand change counts as
+   its demand and shows as a request error (law 16). Outside an ordered
+   window or replay hold, progressive output waiting for that demand
+   publishes at once. A demand change counts as
    one step, so a change that asks for data again leaves the replay its new
    demand.
 10. **Initial demand:** preload completes when every initially reachable demand
@@ -1932,7 +2002,11 @@ every row before the top-K (a recorded limit).
 13. **Space:** state scales with retained D2 relation/index rows, active demands,
     materialization cells, visible rows, the current private replay state, and
     required Collection facades—not with settled historical replay attempts or
-    raw delta history.
+    raw delta history. Reannouncing the same pending replay completion for an
+    unchanged consumer purpose cannot add a lasting completion observer.
+    Independent purposes and distinct completions may establish their own
+    observers. Attempt-scoped synchronous reset remains permitted (maintainer
+    decision `replay-completion-observation-idempotence-2026-12-01`).
 14. **Cleanup:** public cleanup rejects while a live query or Effect reads the
     Collection, and with `{ dependents: true }` it ends those dependents
     first; a direct subscription survives cleanup. Cleanup start

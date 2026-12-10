@@ -7,7 +7,6 @@ import {
 import {
   CollectionInputNotFoundError,
   InvalidJoinCondition,
-  InvalidJoinConditionLeftSourceError,
   InvalidJoinConditionRightSourceError,
   InvalidJoinConditionSameSourceError,
   InvalidJoinConditionSourceMismatchError,
@@ -20,7 +19,6 @@ import { getParentContextIdentity } from '../equality-value-identity.js'
 import { ensureIndexForField } from '../../indexes/auto-index.js'
 import { validateJoinConditions } from '../join-conditions.js'
 import {
-  Value as ValClass,
   collectPropRefs,
   getFromSources,
   getPropRefSourceAlias,
@@ -28,16 +26,28 @@ import {
 } from '../ir.js'
 import { compileExpression } from './evaluators.js'
 import { getLazyLoadTargets } from './lazy-targets.js'
-import { crossJoinParentRoutes } from './parent-routes.js'
+import {
+  crossJoinParentRoutes,
+  opaqueParentRouteInput,
+  readParentRouteInput,
+} from './parent-routes.js'
 import { queriesMatchForCaching } from './query-equivalence.js'
 import {
   INCLUDES_PUBLIC_KEY,
+  INCLUDES_ROUTING,
   attachRouteMetadata,
   attachRouteMetadataToResult,
   getNamespacedRouteMetadata,
   mergeSourceContext,
   wrapInputRow,
 } from './route-metadata.js'
+import {
+  compilerIdentity,
+  compilerPublicValue,
+  deriveCompilerValue,
+  opaqueCompilerValue,
+  readCompilerValue,
+} from './compiler-provenance.js'
 import type { RowMetadata } from './route-metadata.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
 import type {
@@ -63,6 +73,7 @@ import type {
   NamespacedRow,
 } from '../../types.js'
 import type { QueryMapping } from './types.js'
+import type { OpaqueCompilerValue } from './compiler-provenance.js'
 
 type CompileSubquery = (
   query: QueryIR,
@@ -74,6 +85,8 @@ export type LazyDemandPlan = {
   path: Array<string>
   collectionId: string
   initialKeys: Set<unknown>
+  /** Include placement relative to the movable window. Joins use their own load rules. */
+  followsWindow?: boolean
 }
 
 /** Callbacks for managing lazy-loaded collections in optimized joins */
@@ -84,8 +97,7 @@ export type LazyCollectionCallbacks = {
 
 type JoinInputValue = [
   originalKey: unknown,
-  namespacedRow: NamespacedRow,
-  joinValue: unknown,
+  value: OpaqueCompilerValue<{ row: NamespacedRow; joinValue: unknown }>,
 ]
 
 let nextLazyDemandPlanId = 0
@@ -96,22 +108,20 @@ function parameterizeJoinInputByParentRoutes(
   valueIdentity: ValueIdentity,
 ): KeyedStream {
   return crossJoinParentRoutes(
-    input,
-    parentKeyStream,
-    (rowKey, row, correlationKey, parentContext, metadata) => {
+    opaqueParentRouteInput(input, valueIdentity),
+    opaqueParentRouteInput(parentKeyStream, valueIdentity, true),
+    (_rowKey, rowValue, _correlationKey, parentValue) => {
+      const [rowKey, row, metadata] = readParentRouteInput(rowValue)
+      const [correlationKey, parentContext] = readParentRouteInput(parentValue)
       return [
         serializeValue([
           valueIdentity.equality(rowKey),
           valueIdentity.equality(correlationKey),
           getParentContextIdentity(parentContext),
         ]),
-        attachRouteMetadata(
-          {
-            ...(row as Record<string, unknown>),
-          },
-          correlationKey,
-          parentContext,
-        ),
+        deriveCompilerValue(attachRouteMetadata(
+          { ...(row as Record<string, unknown>) }, correlationKey, parentContext,
+        ), [compilerIdentity(row, valueIdentity), valueIdentity.exact(correlationKey), getParentContextIdentity(parentContext)], valueIdentity, row),
         metadata,
       ] as unknown as [unknown, unknown]
     },
@@ -142,7 +152,9 @@ function keyJoinInput(
   valueIdentity: ValueIdentity,
 ): [string, JoinInputValue] {
   const value = expressions[0]!(row)
-  const input: JoinInputValue = [originalKey, row, undefined]
+  const payload = { row, joinValue: undefined as unknown }
+  const input: JoinInputValue = [originalKey, opaqueCompilerValue(payload, valueIdentity,
+    [valueIdentity.exact(originalKey), compilerIdentity(row, valueIdentity)])]
   // NUL-prefixed side-local keys cannot collide with serializeValue output.
   // Unsatisfiable tuples retain their row but contribute no lazy demand.
   const unmatchedKey = side === `main` ? `\0m` : `\0j`
@@ -159,7 +171,7 @@ function keyJoinInput(
     key = values
   }
   // Demand uses the raw value, while matching uses graph-local equality.
-  input[2] = value
+  payload.joinValue = value
   return [
     routeJoinedSource
       ? getRouteJoinKey(row, source, key, valueIdentity)
@@ -171,13 +183,15 @@ function keyJoinInput(
 export function registerLazyDemandPlan(
   callbacks: Record<string, LazyCollectionCallbacks>,
   target: { sourceId: string; path: Array<string>; collection: Collection },
-  initialKeys: Set<unknown> = new Set(),
+  initialKeys?: Set<unknown>,
+  followsWindow?: boolean,
 ): LazyDemandPlan {
   const plan: LazyDemandPlan = {
     id: `lazy-demand-${++nextLazyDemandPlanId}`,
     path: target.path,
     collectionId: target.collection.id,
     initialKeys: new Set(initialKeys),
+    followsWindow,
   }
   const state = (callbacks[target.sourceId] ??= {})
   ;(state.plans ??= []).push(plan)
@@ -191,7 +205,6 @@ export function registerLazyDemandPlan(
 export function processJoins(
   pipeline: NamespacedAndKeyedStream,
   joinClauses: Array<JoinClause>,
-  sources: Record<string, KeyedStream>,
   mainCollectionId: string,
   mainSource: string,
   allInputs: Record<string, KeyedStream>,
@@ -210,8 +223,8 @@ export function processJoins(
   sourceIncludes: Array<SourceInclude>,
   parentKeyStream?: KeyedStream,
 ): NamespacedAndKeyedStream {
-  const localBindings = new Set(
-    getFromSources(localFrom).map((source) => source.bindingId),
+  const localSources = new Map(
+    getFromSources(localFrom).map(({ bindingId, alias }) => [bindingId, alias]),
   )
 
   // The loop owns the source bindings and compiler context for each join.
@@ -220,16 +233,16 @@ export function processJoins(
     joinClause: JoinClause,
   ): NamespacedAndKeyedStream {
     const joinedSource = joinClause.from.alias
-    const mainAliases = Object.keys(sources)
+    const mainAliases = [...localSources.values()]
     const role = (ref: PropRef): JoinRefRole => {
       const alias = getJoinRefAlias(ref)
       if (ref.bindingId !== undefined) {
         if (ref.bindingId === joinClause.from.bindingId) return `joined`
-        return localBindings.has(ref.bindingId) ? `main` : `ancestor`
+        return localSources.has(ref.bindingId) ? `main` : `ancestor`
       }
       if (alias === joinedSource) return `joined`
       if (
-        alias &&
+        alias !== undefined &&
         (mainAliases.includes(alias) || rawQuery.from.type === `unionAll`)
       )
         return `main`
@@ -245,7 +258,7 @@ export function processJoins(
       ({ joinedExpr: expression }) =>
         collectPropRefs(expression).some((ref) => {
           const sourceRole = role(ref)
-          return sourceRole === `ancestor` || sourceRole === `unknown`
+          return sourceRole === `ancestor`
         }),
     )
     const routeJoinedSource =
@@ -257,7 +270,6 @@ export function processJoins(
 
     // Get the joined source alias and input stream
     const {
-      alias: processedJoinedSource,
       input: joinedInput,
       collectionId: joinedCollectionId,
       includes,
@@ -274,12 +286,6 @@ export function processJoins(
       routeJoinedSource ? parentKeyStream : undefined,
     )
 
-    if (processedJoinedSource !== joinedSource) {
-      throw new InvalidJoinConditionSourceMismatchError()
-    }
-
-    // Add the joined source to the sources map
-    sources[joinedSource] = joinedInput
     if (includes)
       sourceIncludes.push(
         ...includes.map((include) => ({ sourceAlias: joinedSource, include })),
@@ -296,16 +302,14 @@ export function processJoins(
       throw new JoinCollectionNotFoundError(joinedCollectionId)
     }
 
-    const sourceActivity = getActiveAndLazySources(
-      joinClause.type,
-      mainCollection,
-      joinedCollection,
-      mainSourceIsParentFiltered,
-    )
     const activeSource = routeJoinedSource
       ? undefined
-      : sourceActivity.activeSource
-    const lazySource = sourceActivity.lazySource
+      : getActiveSource(
+          joinClause.type,
+          mainCollection,
+          joinedCollection,
+          mainSourceIsParentFiltered,
+        )
 
     // Pre-compile the join expressions
     const compiledMainExpressions = conditions.map((condition) =>
@@ -339,6 +343,7 @@ export function processJoins(
             row,
             metadata as RowMetadata | null | undefined,
             routeJoinedSource || joinClause.from.type === `queryRef`,
+            valueIdentity,
           ),
           joinedSource,
           `joined`,
@@ -355,32 +360,15 @@ export function processJoins(
     }
 
     if (activeSource) {
-      // If the lazy collection comes from a subquery that has a limit and/or an offset clause
-      // then we need to deoptimize the join because we don't know which rows are in the result set
-      // since we simply lookup matching keys in the index but the index contains all rows
-      // (not just the ones that pass the limit and offset clauses)
       const lazyFrom = activeSource === `main` ? joinClause.from : rawQuery.from
-      const limitedSubquery =
-        lazyFrom.type === `queryRef` &&
-        (lazyFrom.query.limit !== undefined ||
-          lazyFrom.query.offset !== undefined ||
-          lazyFrom.query.singleResult)
-      const resultUnionLazySide = lazyFrom.type === `unionAll`
-
       const lazySourceJoinExpr = activeSource === `main` ? joinedExpr : mainExpr
-      const lazyAlias = activeSource === `main` ? joinedSource : mainSource
-      const lazyTargets = resultUnionLazySide
-        ? []
-        : getLazyLoadTargets(
-            rawQuery,
-            lazyFrom,
-            lazyAlias,
-            lazySourceJoinExpr,
-            lazySource,
-            aliasRemapping,
-          )
+      const lazyTargets = getLazyLoadTargets(
+        rawQuery,
+        lazyFrom,
+        lazySourceJoinExpr,
+      )
 
-      if (!limitedSubquery && lazyTargets.length > 0) {
+      if (lazyTargets.length) {
         // This join can be optimized by having the active collection
         // dynamically load keys into the lazy collection
         // based on the value of the joinKey and by looking up
@@ -392,6 +380,7 @@ export function processJoins(
         // to know which source aliases should load data lazily (not initially)
         for (const target of lazyTargets) {
           lazySources.add(target.sourceId)
+          ensureIndexForField(target.path, target.collection)
         }
 
         const demandPlans = lazyTargets.map((target) =>
@@ -405,23 +394,14 @@ export function processJoins(
         const activePipeline =
           activeSource === `main` ? mainPipeline : joinedPipeline
 
-        for (const target of lazyTargets) {
-          const fieldName = target.path[0]
-          if (fieldName) {
-            ensureIndexForField(fieldName, target.path, target.collection)
-          }
-        }
-
         // Set up lazy loading: intercept active side's stream and dynamically load
         // matching rows from lazy side based on join keys.
         const activePipelineWithLoading: IStreamBuilder<
           [key: string, value: JoinInputValue]
         > = activePipeline.pipe(
           tap((data) => {
-            for (const [
-              [joinKey, [, , joinValue]],
-              weight,
-            ] of data.getInner()) {
+            for (const [[joinKey, [, packet]], weight] of data.getInner()) {
+              const { joinValue } = readCompilerValue(packet)
               if (joinValue == null) continue
               const previous = demandWeights.get(joinKey)
               const nextWeight = (previous?.weight ?? 0) + weight
@@ -435,11 +415,9 @@ export function processJoins(
               }
             }
 
-            const keys = new Set(
-              [...demandWeights.values()]
-                .filter(({ weight }) => weight > 0)
-                .map(({ key }) => key),
-            )
+            const keys = new Set<unknown>()
+            // Legal relation support is nonnegative; zero entries were removed.
+            for (const { key } of demandWeights.values()) keys.add(key)
             for (let index = 0; index < lazyTargets.length; index++) {
               const target = lazyTargets[index]!
               callbacks[target.sourceId]?.setDemand?.(demandPlans[index]!, keys)
@@ -461,13 +439,14 @@ export function processJoins(
         joinedSource,
         mainAliases,
         parentKeyStream !== undefined,
+        valueIdentity,
       ),
     )
   }
 
   for (const joinClause of joinClauses) {
     pipeline = processJoin(pipeline, joinClause)
-    localBindings.add(joinClause.from.bindingId)
+    localSources.set(joinClause.from.bindingId, joinClause.from.alias)
   }
 
   return pipeline
@@ -493,6 +472,16 @@ function analyzeJoinExpressions(
   const rightRefs = collectPropRefs(right)
   const leftRoles = new Set(leftRefs.map(role))
   const rightRoles = new Set(rightRefs.map(role))
+  // Every operand must name a source, and every named source must be in scope.
+  // A declared ref beside an undeclared ref cannot admit the whole expression.
+  if (
+    leftRefs.length === 0 ||
+    rightRefs.length === 0 ||
+    leftRoles.has(`unknown`) ||
+    rightRoles.has(`unknown`)
+  ) {
+    throw new InvalidJoinConditionSourceMismatchError()
+  }
   const leftMain = leftRoles.has(`main`) || leftRoles.has(`ancestor`)
   const rightMain = rightRoles.has(`main`) || rightRoles.has(`ancestor`)
   const leftJoined = leftRoles.has(`joined`)
@@ -506,11 +495,6 @@ function analyzeJoinExpressions(
   // If left expression refers to joined source and right refers to an available source, swap them
   if (leftJoined && !leftRoles.has(`main`) && rightMain && !rightJoined) {
     return { mainExpr: right, joinedExpr: left }
-  }
-
-  // If one expression doesn't refer to any source, this is an invalid join
-  if (leftRefs.length === 0 || rightRefs.length === 0) {
-    throw new InvalidJoinConditionSourceMismatchError()
   }
 
   // If both expressions refer to the same alias, this is an invalid join
@@ -527,21 +511,13 @@ function analyzeJoinExpressions(
     )
   }
 
-  // Left side must refer to an available source
-  // This cannot happen with the query builder as there is no way to build a ref
-  // to an unavailable source, but just in case, but could happen with the IR
-  if (!leftMain) {
-    throw new InvalidJoinConditionLeftSourceError(
-      getJoinRefAlias(leftRefs[0]!)!,
-    )
-  }
-
   // Right side must refer to the joined source
   if (!rightJoined) {
     throw new InvalidJoinConditionRightSourceError(joinedSource)
   }
 
-  // This should not be reachable given the logic above, but just in case
+  // A computed operand can mix both local sides or omit the available side.
+  // These malformed pairs have no valid orientation.
   throw new InvalidJoinCondition()
 }
 
@@ -567,17 +543,17 @@ export function processSource(
 } {
   switch (from.type) {
     case `descriptorRef`:
-      return requireCollectionSource(from)
     case `collectionRef`: {
+      const collection = requireCollectionSource(from)
       const input = allInputs[from.sourceId]
       if (!input) {
         throw new CollectionInputNotFoundError(
           from.alias,
-          from.collection.id,
+          collection.id,
           Object.keys(allInputs),
         )
       }
-      aliasToCollectionId[from.alias] = from.collection.id
+      aliasToCollectionId[from.alias] = collection.id
       return {
         alias: from.alias,
         input:
@@ -588,7 +564,7 @@ export function processSource(
                 valueIdentity,
               )
             : input,
-        collectionId: from.collection.id,
+        collectionId: collection.id,
       }
     }
     case `queryRef`: {
@@ -606,10 +582,9 @@ export function processSource(
       Object.assign(aliasRemapping, subQueryResult.aliasRemapping)
       // Optimizer-created wrappers already contributed their predicates to the
       // parent. User-authored subqueries must export their own source predicates.
-      if (
-        queryMapping.has(from.query) ||
-        from.alias !== getFromSources(from.query.from)[0]?.alias
-      ) {
+      // Lineage identifies authored QueryRefs; synthetic wrappers retain their
+      // source alias and cannot supply a new authored source scope.
+      if (queryMapping.has(from.query)) {
         for (const [alias, where] of subQueryResult.sourceWhereClauses)
           sourceWhereClauses.set(alias, where)
       }
@@ -619,7 +594,7 @@ export function processSource(
           subQueryResult.aliasToCollectionId[alias] ===
           subQueryResult.collectionId,
       )
-      if (innerAlias && innerAlias !== from.alias)
+      if (innerAlias !== undefined && innerAlias !== from.alias)
         aliasRemapping[from.alias] = innerAlias
 
       // Extract the pipeline from the compilation result
@@ -629,32 +604,23 @@ export function processSource(
       // We need to extract just the value for use in parent queries
       const extractedInput = subQueryInput.pipe(
         map((data: any) => {
+          const [key, payload] = data
           const [
-            key,
-            [
-              value,
-              _orderByIndex,
-              correlationKey,
-              parentContext,
-              publicKey,
-              metadata,
-            ],
-          ] = data
-          if (sourceKind === `join` && !parentKeyStream) {
-            return [key, value, metadata] as unknown as InputRow
-          }
-          return [
-            key,
-            attachRouteMetadataToResult(
-              sourceKind === `from` && value instanceof ValClass
-                ? value.value
-                : value,
-              correlationKey,
-              parentContext,
-              publicKey,
-            ),
+            value,
+            _orderByIndex,
+            correlationKey,
+            parentContext,
+            publicKey,
             metadata,
-          ] as unknown as InputRow
+          ] = payload
+          const clean = compilerPublicValue(payload, valueIdentity)
+          const envelope = attachRouteMetadataToResult(
+            clean ? clean.value : value, correlationKey, parentContext, publicKey,
+            valueIdentity, valueIdentity.exact(payload),
+          ) as Record<PropertyKey, unknown>
+          if (value !== null && typeof value === `object` && INCLUDES_ROUTING in value)
+            envelope[INCLUDES_ROUTING] = value[INCLUDES_ROUTING]
+          return [key, envelope, metadata] as unknown as InputRow
         }),
       )
 
@@ -684,6 +650,7 @@ function processJoinResults(
   joinedSource: string,
   mainAliases: ReadonlyArray<string>,
   parentRouted: boolean,
+  valueIdentity: ValueIdentity,
 ): (
   pipeline: IStreamBuilder<
     [key: string, [JoinInputValue | undefined, JoinInputValue | undefined]]
@@ -694,9 +661,9 @@ function processJoinResults(
       map((result) => {
         const [_key, [main, joined]] = result
         const mainKey = main?.[0]
-        const mainNamespacedRow = main?.[1]
+        const mainNamespacedRow = main ? readCompilerValue(main[1]).row : undefined
         const joinedKey = joined?.[0]
-        const joinedNamespacedRow = joined?.[1]
+        const joinedNamespacedRow = joined ? readCompilerValue(joined[1]).row : undefined
 
         // The main side owns inherited parent aliases. Missing local sides
         // must not expose an ancestor with the same alias.
@@ -740,51 +707,41 @@ function processJoinResults(
             ],
             encodeNonFiniteKey,
           )
+        deriveCompilerValue(mergedNamespacedRow,
+          [main?.[0], main ? compilerIdentity(mainNamespacedRow, valueIdentity) : null,
+            joined?.[0], joined ? compilerIdentity(joinedNamespacedRow, valueIdentity) : null], valueIdentity)
         return [resultKey, mergedNamespacedRow] as [string, NamespacedRow]
       }),
     )
 }
 
-/**
- * Returns the active and lazy collections for a join clause.
- * The active collection is the one that we need to fully iterate over
- * and it can be the main source (i.e. left collection) or the joined source (i.e. right collection).
- * The lazy collection is the one that we should join-in lazily based on matches in the active collection.
- * @param joinClause - The join clause to analyze
- * @param leftCollection - The left collection
- * @param rightCollection - The right collection
- * @returns The active and lazy collections. They are undefined if we need to loop over both collections (i.e. both are active)
- */
-function getActiveAndLazySources(
+/** Choose the side whose rows supply lazy demand for the opposite side. */
+function getActiveSource(
   joinType: JoinClause[`type`],
   leftCollection: Collection,
   rightCollection: Collection,
   mainSourceIsParentFiltered: boolean,
-):
-  | { activeSource: `main` | `joined`; lazySource: Collection }
-  | { activeSource: undefined; lazySource: undefined } {
-  // Self-joins can now be optimized since we track lazy loading by source alias
-  // rather than collection ID. Each alias has its own subscription and lazy state.
-
+): `main` | `joined` | undefined {
   switch (joinType) {
     case `left`:
-      return { activeSource: `main`, lazySource: rightCollection }
+      return `main`
     case `right`:
-      return { activeSource: `joined`, lazySource: leftCollection }
+      return `joined`
     case `inner`:
       // A correlated include has already reduced the main relation to active
       // parent routes. Keep that relation active and load the joined side from
       // its keys; reversing the join would create an independent demand plan
       // that widens the correlated source back to a union of constraints.
       if (mainSourceIsParentFiltered) {
-        return { activeSource: `main`, lazySource: rightCollection }
+        return `main`
       }
-      // The smallest collection should be the active collection
-      // and the biggest collection should be lazy
-      return leftCollection.size < rightCollection.size
-        ? { activeSource: `main`, lazySource: rightCollection }
-        : { activeSource: `joined`, lazySource: leftCollection }
+      // Rank candidates by installed size. Either minimum is valid on a tie;
+      // candidate order is an implementation choice, not a transfer promise.
+      return [
+        { source: `joined` as const, size: rightCollection.size },
+        { source: `main` as const, size: leftCollection.size },
+      ].sort((left, right) => left.size - right.size)[0]!.source
     default:
-      return { activeSource: undefined, lazySource: undefined }
+      return undefined
   }
 }

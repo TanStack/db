@@ -14,7 +14,7 @@ describe(`lazy load target identity`, () => {
   const collection = { id: `items` } as CollectionImpl
 
   function targetsForAlias(alias: string) {
-    const source = new CollectionRef(collection, `inner`)
+    const source = new CollectionRef(collection, alias)
     const inner: QueryIR = {
       from: source,
     }
@@ -27,38 +27,20 @@ describe(`lazy load target identity`, () => {
       targets: getLazyLoadTargets(
         query,
         source,
-        `selected`,
         new PropRef([`selected`, `id`]),
-        collection,
-        { selected: alias },
       ),
     }
   }
 
-  it(`resolves the lexical source even when alias remapping agrees`, () => {
-    const { source, targets } = targetsForAlias(`inner`)
-
-    expect(targets).toEqual([
-      {
-        sourceId: source.sourceId,
-        alias: `inner`,
-        collection,
-        path: [`id`],
-      },
-    ])
-  })
-
-  it(`keeps the lexical source when alias remapping names another source`, () => {
-    const { source, targets } = targetsForAlias(`other`)
-    expect(targets).toEqual([
-      {
-        sourceId: source.sourceId,
-        alias: `inner`,
-        collection,
-        path: [`id`],
-      },
-    ])
-  })
+  it.each([`inner`, `other`])(
+    `retains source identity through the projected source alias %s`,
+    (alias) => {
+      const { source, targets } = targetsForAlias(alias)
+      expect(targets).toEqual([
+        { sourceId: source.sourceId, collection, path: [`id`] },
+      ])
+    },
+  )
 
   it(`retains dotted and nested paths from one lazy source`, () => {
     const source = new CollectionRef(collection, `item`)
@@ -71,13 +53,10 @@ describe(`lazy load target identity`, () => {
     const targets = getLazyLoadTargets(
       query,
       from,
-      `item`,
       new Func(`coalesce`, [
         new PropRef([`item`, `a.b`]),
         new PropRef([`item`, `a`, `b`]),
       ]),
-      undefined,
-      {},
     )
 
     expect(targets.map(({ path }) => path)).toEqual([[`a.b`], [`a`, `b`]])

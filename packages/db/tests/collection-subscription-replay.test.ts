@@ -991,7 +991,6 @@ describe(`CollectionSubscription replay oracle`, () => {
           replayState,
           replayState.currentAttempt,
           ...(replayState.attempts ?? []),
-          ...[...(replayState.pending ?? [])].map(({ attempt }) => attempt),
         ])
         return [...frames].flatMap((frame) => [
           ...(frame.failures?.values() ?? []),
@@ -1190,21 +1189,17 @@ describe(`CollectionSubscription replay oracle`, () => {
         install(2)
         newerReplay.resolve()
         await flushPromises()
+        // The newer replay aborted every older load, including a retained
+        // predecessor that is still pending. An abort ends the load: it holds
+        // neither publication nor readiness, and no replay waits for it
+        // (glossary "abort"; the replay oracle's maintainer decision).
+        expect(sortedRows(visible)).toEqual([{ id: `one`, value: 2 }])
+        expect(subscription.status).toBe(`ready`)
         if (start === `additional pending demand`) {
-          expect(sortedRows(visible)).toEqual([{ id: `one`, value: 0 }])
           predecessor.resolve()
           await flushPromises()
-          // The returning extra demand joined the retained old attempt. Its
-          // transport still holds publication after that attempt's prior work.
-          expect(sortedRows(visible)).toEqual([{ id: `one`, value: 0 }])
-          expect(subscription.status).toBe(`loadingSubset`)
-        } else {
-          // A startup superseded before return does not hold publication. An
-          // ordinary demand still owns its separate readiness participant.
           expect(sortedRows(visible)).toEqual([{ id: `one`, value: 2 }])
-          expect(subscription.status).toBe(
-            start === `replay` ? `ready` : `loadingSubset`,
-          )
+          expect(subscription.status).toBe(`ready`)
         }
         if (!replaySignals[0]?.aborted) install(1)
         olderReplay.resolve()

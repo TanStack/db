@@ -9,10 +9,15 @@ import {
   ConditionalSelect,
   Func,
   PropRef,
+  Value,
   getHavingExpression,
   isExpressionLike,
 } from '../ir.js'
-import { isRefProxy } from '../builder/ref-proxy-identity.js'
+import {
+  SELECTED_RESULT_SCOPE,
+  isRefProxy,
+  isSelectedResultRef,
+} from '../builder/ref-proxy-identity.js'
 import { deepEquals, isTemporal } from '../../utils.js'
 import { normalizedKey } from '../../utils/comparison.js'
 import {
@@ -35,8 +40,9 @@ import {
   INCLUDES_PUBLIC_KEY,
   attachRouteMetadata,
   getNamespacedRouteMetadata,
-  stripInternalCallbackMetadata,
 } from './route-metadata.js'
+import { deriveCompilerValue } from './compiler-provenance.js'
+import { retainFunctionalOutput } from './functional-output.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
 import type { RouteMetadata } from './route-metadata.js'
 import type {
@@ -63,8 +69,8 @@ function createInternalGroupFields(groupCount: number, selectClause?: Select) {
     exactInputs: `${prefix}exact_inputs`,
     correlationIdentity: `${prefix}correlation_identity`,
     parentContextIdentity: `${prefix}parent_context_identity`,
-    singleGroup: `${prefix}single_group`,
     aggregatePrefix: `${prefix}aggregate_`,
+    groupValuesNamespace: `${prefix}values`,
     groupKeys: Array.from(
       { length: groupCount },
       (_, i) => `${prefix}key_${i}`,
@@ -72,10 +78,6 @@ function createInternalGroupFields(groupCount: number, selectClause?: Select) {
     groupValues: Array.from(
       { length: groupCount },
       (_, i) => `${prefix}value_${i}`,
-    ),
-    groupKeyRefs: Array.from(
-      { length: groupCount },
-      (_, i) => `${prefix}key_ref_${i}`,
     ),
   }
 }
@@ -85,27 +87,17 @@ type Representative<T> = {
   [RAW_REPRESENTATIVE]: T
 }
 
-function createPublicGroupKey(values: Array<unknown>): unknown {
+function createPublicGroupKey(values: Array<unknown>): string | number {
   const identities = values.map(getEqualityValueIdentity)
-  if (identities.length === 1) {
-    const identity = identities[0]
-    if (typeof identity === `string` || typeof identity === `number`) {
-      return identity
-    }
-    // Collection keys are strings or numbers. Another primitive group value,
-    // such as `null`, `undefined`, or a boolean, keys its group in the
-    // namespace that `normalizeValue` reserves. No string group value
-    // occupies that namespace, so the key cannot collide with one.
-    if (
-      identity == null ||
-      (typeof identity !== `object` &&
-        typeof identity !== `function` &&
-        typeof identity !== `symbol`)
-    ) {
-      return normalizedKey(typeof identity, String(identity))
-    }
+  if (identities.length !== 1) return serializeValue(identities)
+
+  const identity = identities[0]
+  if (typeof identity === `string` || typeof identity === `number`) {
+    return identity
   }
-  return serializeValue(identities)
+
+  // An authored string copied from a synthetic key remains a distinct group.
+  return normalizedKey(`group`, serializeValue(identities))
 }
 
 function attachPublicGroupKey(
@@ -231,32 +223,28 @@ function getGroupRoute(
   return aggregatedRow[fields.route] as RouteMetadata | undefined
 }
 
-function getCorrelationRouteIdentity(
-  aggregatedRow: Record<string, unknown>,
-  fields: InternalGroupFields,
-): unknown {
-  return getGroupRoute(aggregatedRow, fields)?.parentContext == null
-    ? aggregatedRow[fields.correlationIdentity]
-    : [
-        aggregatedRow[fields.correlationIdentity],
-        aggregatedRow[fields.parentContextIdentity],
-      ]
-}
-
+/** Structured expressions can follow captured bindings. Callbacks see a plain scope. */
 function getGroupEvaluationRow(
   row: Record<string, unknown>,
   fields: InternalGroupFields,
-  selected = row.$selected as Record<string, unknown>,
+  expressionSelection?: Record<string, unknown>,
 ): NamespacedRow {
-  return {
-    ...getParentContextValue(getGroupRoute(row, fields)?.parentContext),
-    $selected: selected,
+  const route = getGroupRoute(row, fields)
+  const namespace: NamespacedRow = {
+    ...getParentContextValue(route?.parentContext),
+    $selected:
+      expressionSelection ?? (row.$selected as Record<string, unknown>),
   }
+  if (expressionSelection !== undefined) {
+    namespace[fields.groupValuesNamespace] = row
+    if (route)
+      attachRouteMetadata(namespace, route.correlationKey, route.parentContext)
+  }
+  return namespace
 }
 
 /**
- * Processes the GROUP BY clause with optional HAVING and SELECT
- * Works with the new $selected structure from early SELECT processing
+ * Reduces namespaced input and constructs the selected result for each group.
  */
 export function processGroupBy(
   pipeline: NamespacedAndKeyedStream,
@@ -268,12 +256,11 @@ export function processGroupBy(
   selectClause?: Select,
   fnHavingClauses?: Array<(row: any) => any>,
   mainSource?: string,
-  sanitizeCallbackRows = false,
 ): NamespacedAndKeyedStream {
   const fields = createInternalGroupFields(groupByClause.length, selectClause)
   const aggregates: Record<string, any> = {}
 
-  if (mainSource) {
+  if (mainSource !== undefined) {
     addCorrelationRouteAggregate(aggregates, mainSource, fields, valueIdentity)
   }
 
@@ -298,27 +285,18 @@ export function processGroupBy(
   )
 
   // Include the complete route so distinct parent inputs stay apart.
-  const keyExtractor = ([, row]: [
-    string,
-    NamespacedRow & { $selected?: any },
-  ]) => {
-    // Use the original namespaced row for GROUP BY expressions, not $selected
-    const namespacedRow = singleGroup ? row : { ...row }
-    if (!singleGroup) delete namespacedRow.$selected
-
-    const key: Record<string, unknown> = singleGroup
-      ? { [fields.singleGroup]: true }
-      : {}
+  const keyExtractor = ([, row]: [string, NamespacedRow]) => {
+    const key: Record<string, unknown> = {}
 
     // D2 must key groups by the same relation as the query evaluator. The raw
     // representative is retained separately as an aggregate for projection.
     for (let i = 0; i < groupByClause.length; i++) {
       const compiledExpr = compiledGroupByExpressions[i]!
-      const value = compiledExpr(namespacedRow)
+      const value = compiledExpr(row)
       key[fields.groupKeys[i]!] = valueIdentity.equality(value)
     }
 
-    if (mainSource) {
+    if (mainSource !== undefined) {
       addCorrelationRouteIdentityToGroupKey(
         key,
         row,
@@ -332,8 +310,7 @@ export function processGroupBy(
   }
 
   // Create aggregate functions for any aggregated columns in the SELECT clause
-  const wrappedAggExprs: Record<string, (data: any) => any> = {}
-  const aggCounter = { value: 0 }
+  const selectFields: Array<[string, (row: NamespacedRow) => unknown]> = []
 
   for (let i = 0; i < compiledGroupByExpressions.length; i++) {
     const compiledExpr = compiledGroupByExpressions[i]!
@@ -366,46 +343,45 @@ export function processGroupBy(
     const name = aggExpr.name.toLowerCase()
     if (name === `min` || name === `max`) {
       exactInputs.push(minMaxInput(compileExpression(aggExpr.args[0]!)))
-    }
-  }
-
-  if (selectClause) {
-    // Scan the SELECT clause for aggregate functions
-    for (const [alias, expr] of Object.entries(selectClause)) {
-      if (expr.type === `agg`) {
-        addAggregate(alias, expr)
-      } else {
-        // Every other value reads the group's key values, the route's parent
-        // context, and the aggregates it wraps.
-        const { transformed, extracted } = extractAndReplaceAggregates(
-          expr as SelectValueExpression,
-          aggCounter,
-          fields.aggregatePrefix,
-        )
-        for (const [syntheticAlias, aggExpr] of Object.entries(extracted)) {
-          addAggregate(syntheticAlias, aggExpr)
-        }
-        wrappedAggExprs[alias] = compileGroupedSelectValue(
-          replaceGroupByRefsInSelectValue(
-            transformed,
-            groupByClause,
-            fields.groupKeyRefs,
+      aggregates[fields.exactInputs] ??= {
+        preMap: (entry: [string, NamespacedRow]) =>
+          exactInputs.map((input) =>
+            exactValueKey(input(entry), entry[0], valueIdentity),
           ),
-        )
+        reduce: () => undefined,
       }
     }
   }
 
-  if (exactInputs.length > 0) {
-    aggregates[fields.exactInputs] = {
-      preMap: (entry: [string, NamespacedRow]) =>
-        exactInputs.map((input) =>
-          exactValueKey(input(entry), entry[0], valueIdentity),
+  if (selectClause) {
+    let aggregateIndex = 0
+    const register = (aggregate: Aggregate, alias?: string) => {
+      const field = alias ?? `${fields.aggregatePrefix}${aggregateIndex++}`
+      addAggregate(field, aggregate)
+      return new PropRef(
+        [fields.groupValuesNamespace, field],
+        SELECTED_RESULT_SCOPE,
+      )
+    }
+    for (const [alias, expr] of Object.entries(selectClause)) {
+      const transformed = extractNestedAggregates(
+        expr as SelectValueExpression,
+        register,
+        alias,
+      )
+      selectFields.push([
+        alias,
+        compileGroupedSelectValue(
+          replaceGroupByRefsInSelectValue(transformed, groupByClause, fields),
         ),
-      reduce: () => undefined,
+      ])
     }
   }
 
+  const aggregateIdentityFields = Object.keys(aggregates).filter(
+    (name) => name !== fields.route &&
+      name !== fields.exactInputs && !fields.groupValues.includes(name),
+  )
   // Apply the groupBy operator
   pipeline = pipeline.pipe(groupBy(keyExtractor, aggregates))
 
@@ -415,19 +391,9 @@ export function processGroupBy(
       const finalResults: Record<string, any> = {}
 
       if (selectClause) {
-        // Every field takes its place in select order. Plain aggregates are
-        // filled first; every other value reads them, the group keys, and
-        // the route's parent context.
-        for (const [alias, expr] of Object.entries(selectClause)) {
-          finalResults[alias] =
-            expr.type === `agg` ? aggregatedRow[alias] : undefined
-        }
-        evaluateWrappedAggregates(
-          finalResults,
-          aggregatedRow as Record<string, any>,
-          wrappedAggExprs,
-          fields,
-        )
+        const scope = getGroupEvaluationRow(aggregatedRow, fields, finalResults)
+        for (const [alias, evaluate] of selectFields)
+          finalResults[alias] = evaluate(scope)
       } else {
         // No SELECT clause - just use the group keys
         for (let i = 0; i < groupByClause.length; i++) {
@@ -435,35 +401,11 @@ export function processGroupBy(
         }
       }
 
-      // Generate a simple key for the live collection using group values.
-      // In includes mode, add the complete route so correlated groups do not
-      // collide.
-      const route = mainSource
-        ? getGroupRoute(aggregatedRow, fields)
-        : undefined
-      const correlationKey = route?.correlationKey
-      const correlationRoute = mainSource
-        ? getCorrelationRouteIdentity(aggregatedRow, fields)
-        : undefined
-      const keyParts: Array<unknown> = []
-      const publicKeyParts: Array<unknown> = []
-      for (let i = 0; i < groupByClause.length; i++) {
-        keyParts.push(aggregatedRow[fields.groupKeys[i]!])
-        publicKeyParts.push(aggregatedRow[fields.groupValues[i]!])
-      }
-      if (correlationRoute !== undefined) {
-        keyParts.push(correlationRoute)
-      }
-      const finalKey = singleGroup
-        ? correlationRoute !== undefined
-          ? `single_group_${serializeValue(correlationRoute)}`
-          : `single_group`
-        : keyParts.length === 1
-          ? keyParts[0]
-          : serializeValue(keyParts)
       const publicKey = singleGroup
         ? `single_group`
-        : createPublicGroupKey(publicKeyParts)
+        : createPublicGroupKey(
+            fields.groupValues.map((field) => aggregatedRow[field]),
+          )
 
       // When in includes mode, restore route metadata for output routing.
       const resultRow: Record<string, any> = {
@@ -471,23 +413,45 @@ export function processGroupBy(
         $selected: finalResults,
       }
       resultRow.$key = publicKey
-      if (mainSource && correlationKey !== undefined) {
+      const route = getGroupRoute(aggregatedRow, fields)
+      let streamKey = publicKey
+      if (route?.correlationKey !== undefined) {
+        const correlationIdentity = aggregatedRow[fields.correlationIdentity]
+        const correlationRoute =
+          route.parentContext == null
+            ? correlationIdentity
+            : [correlationIdentity, aggregatedRow[fields.parentContextIdentity]]
+        // Ordering can share one support map across routes. Only the internal
+        // stream key includes the route; the child Collection key stays local.
+        streamKey = singleGroup
+          ? `single_group_${serializeValue(correlationRoute)}`
+          : serializeValue([
+              ...fields.groupKeys.map((field) => aggregatedRow[field]),
+              correlationRoute,
+            ])
         attachPublicGroupKey(resultRow, publicKey)
         attachRouteMetadata(
           resultRow,
-          correlationKey,
-          route?.parentContext ?? null,
+          route.correlationKey,
+          route.parentContext ?? null,
         )
       }
-      return [mainSource ? finalKey : publicKey, resultRow] as [
-        unknown,
-        Record<string, any>,
-      ]
+      const aggregateValues = aggregateIdentityFields.map((name) => [
+        name, valueIdentity.exact(aggregatedRow[name]),
+      ])
+      deriveCompilerValue(resultRow, [
+        streamKey,
+        fields.groupValues.map((name) => valueIdentity.exact(aggregatedRow[name])),
+        aggregateValues,
+        valueIdentity.exact(route?.correlationKey),
+        getParentContextIdentity(route?.parentContext),
+      ], valueIdentity)
+      return [streamKey, resultRow] as [unknown, Record<string, any>]
     }),
   )
 
   // Apply HAVING clauses if present
-  if (havingClauses && havingClauses.length > 0) {
+  if (havingClauses) {
     for (const havingClause of havingClauses) {
       const havingExpression = getHavingExpression(havingClause)
       // HAVING follows the select rule, and reads group keys the same way.
@@ -496,21 +460,17 @@ export function processGroupBy(
       const transformedHavingClause = replaceGroupByRefsInExpression(
         replaceAggregatesByRefs(havingExpression, selectClause || {}),
         groupByClause,
-        fields.groupKeyRefs,
+        fields,
       )
       const compiledHaving = compileExpression(transformedHavingClause)
 
       pipeline = pipeline.pipe(
         filter(([, row]) => {
-          let selected = row.$selected as Record<string, unknown>
-          if (fields.groupKeyRefs.length > 0) {
-            const withKeys: Record<string, unknown> = { ...selected }
-            fields.groupKeyRefs.forEach((ref, i) => {
-              withKeys[ref] = row[fields.groupValues[i]!]
-            })
-            selected = withKeys
-          }
-          const namespacedRow = getGroupEvaluationRow(row, fields, selected)
+          const namespacedRow = getGroupEvaluationRow(
+            row,
+            fields,
+            row.$selected as Record<string, unknown>,
+          )
           const result = compiledHaving(namespacedRow)
           // Preserve each path's coercion for unchecked nonboolean IR values.
           return singleGroup ? toBooleanPredicate(result) : result
@@ -520,17 +480,13 @@ export function processGroupBy(
   }
 
   // Apply functional HAVING clauses if present
-  if (fnHavingClauses && fnHavingClauses.length > 0) {
+  if (fnHavingClauses) {
     for (const fnHaving of fnHavingClauses) {
-      pipeline = pipeline.pipe(
-        filter(([, row]) => {
-          const namespacedRow = getGroupEvaluationRow(row, fields)
-          const callbackRow = sanitizeCallbackRows
-            ? stripInternalCallbackMetadata(namespacedRow)
-            : namespacedRow
-          return toBooleanPredicate(fnHaving(callbackRow))
-        }),
-      )
+      pipeline = retainFunctionalOutput(pipeline, (row) => {
+        // Preserve the grouped callback's own scope and coercion.
+        const namespacedRow = getGroupEvaluationRow(row, fields)
+        return toBooleanPredicate(fnHaving(namespacedRow)) ? [row] : []
+      }, valueIdentity)
     }
   }
 
@@ -583,46 +539,33 @@ function lacksGroupValue(
   )
 }
 
-/**
- * Helper function to check if two expressions are equal
- */
-function expressionsEqual(expr1: any, expr2: any): boolean {
-  if (!expr1 || !expr2) return false
-  if (expr1.type !== expr2.type) return false
-
-  switch (expr1.type) {
+/** Match the declared group expression, including each ref's scope. */
+function expressionsEqual(first: unknown, second: BasicExpression): boolean {
+  switch (second.type) {
     case `ref`:
-      // Identical paths in different lexical scopes name different values.
-      if (expr1.bindingId !== expr2.bindingId) return false
-      if (!expr1.path || !expr2.path) return false
-      if (expr1.path.length !== expr2.path.length) return false
-      return expr1.path.every(
-        (segment: string, i: number) => segment === expr2.path[i],
+      return (
+        first instanceof PropRef &&
+        first.bindingId === second.bindingId &&
+        isSelectedResultRef(first) === isSelectedResultRef(second) &&
+        first.path.length === second.path.length &&
+        first.path.every((part, index) => part === second.path[index])
       )
     case `val`:
-      // Equal literals are separate objects; -0 and 0 can give different
-      // results.
-      return typeof expr1.value === `number`
-        ? Object.is(expr1.value, expr2.value)
-        : deepEquals(expr1.value, expr2.value)
+      return (
+        first instanceof Value &&
+        (typeof first.value === `number`
+          ? Object.is(first.value, second.value)
+          : deepEquals(first.value, second.value))
+      )
     case `func`:
       return (
-        expr1.name === expr2.name &&
-        expr1.args?.length === expr2.args?.length &&
-        (expr1.args || []).every((arg: any, i: number) =>
-          expressionsEqual(arg, expr2.args[i]),
+        first instanceof Func &&
+        first.name === second.name &&
+        first.args.length === second.args.length &&
+        first.args.every((arg, index) =>
+          expressionsEqual(arg, second.args[index]!),
         )
       )
-    case `agg`:
-      return (
-        expr1.name === expr2.name &&
-        expr1.args?.length === expr2.args?.length &&
-        (expr1.args || []).every((arg: any, i: number) =>
-          expressionsEqual(arg, expr2.args[i]),
-        )
-      )
-    default:
-      return false
   }
 }
 
@@ -716,7 +659,7 @@ export function replaceAggregatesByRefs(
       for (const [alias, selectExpr] of Object.entries(selectClause)) {
         if (selectExpr.type === `agg` && aggregatesEqual(aggExpr, selectExpr)) {
           // Replace with a reference to the computed aggregate
-          return new PropRef([resultAlias, alias], resultAlias)
+          return new PropRef([resultAlias, alias], SELECTED_RESULT_SCOPE)
         }
       }
       // If no matching aggregate found in SELECT, throw error
@@ -748,145 +691,55 @@ export function replaceAggregatesByRefs(
   }
 }
 
-/**
- * Evaluates wrapped-aggregate expressions against the aggregated row.
- * Copies synthetic __agg_N values into finalResults so the compiled wrapper
- * expressions can reference them, evaluates each wrapper, then removes the
- * synthetic keys so they don't leak onto user-visible result rows.
- */
-function evaluateWrappedAggregates(
-  finalResults: Record<string, any>,
-  aggregatedRow: Record<string, any>,
-  wrappedAggExprs: Record<string, (data: any) => any>,
-  fields: InternalGroupFields,
-): void {
-  for (const key of Object.keys(aggregatedRow)) {
-    if (key.startsWith(fields.aggregatePrefix)) {
-      finalResults[key] = aggregatedRow[key]
-    }
-  }
-  for (let i = 0; i < fields.groupKeyRefs.length; i++) {
-    finalResults[fields.groupKeyRefs[i]!] =
-      aggregatedRow[fields.groupValues[i]!]
-  }
-  // Every evaluator reads the same row; its `$selected` is `finalResults`.
-  const evaluationRow = getGroupEvaluationRow(
-    aggregatedRow,
-    fields,
-    finalResults,
-  )
-  for (const [alias, evaluator] of Object.entries(wrappedAggExprs)) {
-    finalResults[alias] = evaluator(evaluationRow)
-  }
-  for (const key of Object.keys(finalResults)) {
-    if (
-      key.startsWith(fields.aggregatePrefix) ||
-      fields.groupKeyRefs.includes(key)
-    ) {
-      delete finalResults[key]
-    }
-  }
-}
-
-/**
- * Walks an expression tree containing nested aggregates.
- * Each Aggregate node is extracted, assigned a synthetic alias (__agg_N),
- * and replaced with PropRef(["$selected", "__agg_N"]) so the wrapper
- * expression can be compiled as a pure BasicExpression after groupBy
- * populates the synthetic values.
- */
-function extractAndReplaceAggregates(
+/** Register each nested aggregate and rewrite its read to the selected slot. */
+function extractNestedAggregates(
   expr: SelectValueExpression,
-  counter: { value: number },
-  aggregatePrefix: string,
-): {
-  transformed: SelectValueExpression
-  extracted: Record<string, Aggregate>
-} {
-  if (expr.type === `agg`) {
-    const alias = `${aggregatePrefix}${counter.value++}`
-    return {
-      transformed: new PropRef([`$selected`, alias], `$selected`),
-      extracted: { [alias]: expr },
-    }
-  }
+  register: (value: Aggregate, alias?: string) => PropRef,
+  alias?: string,
+): SelectValueExpression {
+  if (expr.type === `agg`) return register(expr, alias)
 
   if (expr.type === `func`) {
-    const allExtracted: Record<string, Aggregate> = {}
-    const newArgs = expr.args.map((arg: BasicExpression | Aggregate) => {
-      const result = extractAndReplaceAggregates(arg, counter, aggregatePrefix)
-      Object.assign(allExtracted, result.extracted)
-      return result.transformed as BasicExpression
-    })
-    return {
-      transformed: new Func(expr.name, newArgs),
-      extracted: allExtracted,
-    }
+    return new Func(
+      expr.name,
+      expr.args.map(
+        (arg) => extractNestedAggregates(arg, register) as BasicExpression,
+      ),
+    )
   }
 
   if (isConditionalSelect(expr)) {
-    const allExtracted: Record<string, Aggregate> = {}
-    const branches = expr.branches.map((branch) => {
-      const condition = extractAndReplaceAggregates(
-        branch.condition,
-        counter,
-        aggregatePrefix,
-      )
-      const value = extractAndReplaceAggregates(
-        branch.value,
-        counter,
-        aggregatePrefix,
-      )
-      Object.assign(allExtracted, condition.extracted, value.extracted)
-      return {
-        condition: condition.transformed as BasicExpression,
-        value: value.transformed,
-      }
-    })
-    const defaultValue =
+    return new ConditionalSelect(
+      expr.branches.map(({ condition, value }) => ({
+        condition: extractNestedAggregates(
+          condition,
+          register,
+        ) as BasicExpression,
+        value: extractNestedAggregates(value, register),
+      })),
       expr.defaultValue === undefined
         ? undefined
-        : extractAndReplaceAggregates(
-            expr.defaultValue,
-            counter,
-            aggregatePrefix,
-          )
-
-    if (defaultValue) {
-      Object.assign(allExtracted, defaultValue.extracted)
-    }
-
-    return {
-      transformed: new ConditionalSelect(branches, defaultValue?.transformed),
-      extracted: allExtracted,
-    }
+        : extractNestedAggregates(expr.defaultValue, register),
+    )
   }
 
   if (isNestedSelectObject(expr)) {
-    const allExtracted: Record<string, Aggregate> = {}
     const transformed: Select = {}
-
-    for (const [key, value] of Object.entries(expr)) {
-      const result = extractAndReplaceAggregates(
+    for (const [key, value] of Object.entries(expr))
+      transformed[key] = extractNestedAggregates(
         value as SelectValueExpression,
-        counter,
-        aggregatePrefix,
+        register,
       )
-      Object.assign(allExtracted, result.extracted)
-      transformed[key] = result.transformed
-    }
-
-    return { transformed, extracted: allExtracted }
+    return transformed
   }
 
-  // ref / val – pass through unchanged
-  return { transformed: expr, extracted: {} }
+  return expr
 }
 
 function replaceGroupByRefsInSelectValue(
   value: SelectValueExpression,
   groupByClause: GroupBy,
-  groupKeyRefs: Array<string>,
+  fields: InternalGroupFields,
 ): SelectValueExpression {
   if (isConditionalSelect(value)) {
     return new ConditionalSelect(
@@ -894,12 +747,12 @@ function replaceGroupByRefsInSelectValue(
         condition: replaceGroupByRefsInExpression(
           branch.condition,
           groupByClause,
-          groupKeyRefs,
+          fields,
         ),
         value: replaceGroupByRefsInSelectValue(
           branch.value,
           groupByClause,
-          groupKeyRefs,
+          fields,
         ),
       })),
       value.defaultValue === undefined
@@ -907,7 +760,7 @@ function replaceGroupByRefsInSelectValue(
         : replaceGroupByRefsInSelectValue(
             value.defaultValue,
             groupByClause,
-            groupKeyRefs,
+            fields,
           ),
     )
   }
@@ -918,40 +771,45 @@ function replaceGroupByRefsInSelectValue(
       transformed[key] = replaceGroupByRefsInSelectValue(
         entry as SelectValueExpression,
         groupByClause,
-        groupKeyRefs,
+        fields,
       )
     }
     return transformed
   }
 
-  if (!isExpressionLike(value)) {
-    return value
-  }
-
-  if (value.type === `includesSubquery` || value.type === `agg`) {
-    return value
-  }
-
-  return replaceGroupByRefsInExpression(value, groupByClause, groupKeyRefs)
+  return replaceGroupByRefsInExpression(value, groupByClause, fields)
 }
 
 function replaceGroupByRefsInExpression(
   expr: BasicExpression,
   groupByClause: GroupBy,
-  groupKeyRefs: Array<string>,
-): BasicExpression {
+  fields: InternalGroupFields,
+): BasicExpression
+function replaceGroupByRefsInExpression(
+  expr: SelectValueExpression,
+  groupByClause: GroupBy,
+  fields: InternalGroupFields,
+): SelectValueExpression
+function replaceGroupByRefsInExpression(
+  expr: SelectValueExpression,
+  groupByClause: GroupBy,
+  fields: InternalGroupFields,
+): SelectValueExpression {
   // A group expression, a ref or a computed one, reads the group's value.
   const groupIndex = groupByClause.findIndex((groupExpr) =>
     expressionsEqual(expr, groupExpr),
   )
   if (groupIndex !== -1)
-    return new PropRef([`$selected`, groupKeyRefs[groupIndex]!], `$selected`)
+    return new PropRef(
+      [fields.groupValuesNamespace, fields.groupValues[groupIndex]!],
+      SELECTED_RESULT_SCOPE,
+    )
 
   if (expr.type === `func`) {
     return new Func(
       expr.name,
       expr.args.map((arg) =>
-        replaceGroupByRefsInExpression(arg, groupByClause, groupKeyRefs),
+        replaceGroupByRefsInExpression(arg, groupByClause, fields),
       ),
     )
   }
@@ -1011,7 +869,7 @@ function compileGroupedConditionalSelect(
       }
     }
 
-    return defaultValue !== undefined ? defaultValue(row) : null
+    return defaultValue?.(row)
   }
 }
 
@@ -1041,6 +899,6 @@ function aggregatesEqual(agg1: Aggregate, agg2: Aggregate): boolean {
   return (
     agg1.name === agg2.name &&
     agg1.args.length === agg2.args.length &&
-    agg1.args.every((arg, i) => expressionsEqual(arg, agg2.args[i]))
+    agg1.args.every((arg, i) => expressionsEqual(arg, agg2.args[i]!))
   )
 }

@@ -1,5 +1,5 @@
 import { fc } from '@fast-check/vitest'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { createDeferred } from '../src/deferred.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
@@ -11,22 +11,23 @@ import {
   expectedDeferralBatches,
   greenLifecycleHistories,
   greenLifecycleHistoryArbitrary,
+  lifecycleCommandArbitrary,
   reduceLifecycle,
 } from './collection-subscription-lifecycle-grammar-oracle.js'
 import {
   isGeneratedOracleCampaign,
   oracleFixedSeed,
   oracleReplayRequested,
-  oracleRoute,
   readOracleRunConfig,
 } from './oracle-config.js'
-import { oracleProperty } from './oracle-property.js'
+import { oracleProperty, pass, violation } from './oracle-property.js'
 import { subscriptionComparison } from './collection-subscription-property-registration.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
 } from './oracle-assertion-adapter.js'
 import { flushPromises } from './utils.js'
+import { evaluateReferenceExpression } from './reference-expression-oracle.js'
 import {
   assertTerminalPublication,
   clonePublicationBatches,
@@ -63,6 +64,11 @@ import type {
   LifecycleEffect,
   LifecycleModel,
 } from './collection-subscription-lifecycle-grammar-oracle.js'
+import type { Observation } from './oracle-property.js'
+import type {
+  CurrentStateAsChangesOptions,
+  LoadSubsetOptions,
+} from '../src/types.js'
 
 /**
  * # Which lifecycle work may become public rows?
@@ -131,9 +137,6 @@ function withFlippedZero(
     : command
 }
 
-// Reach: source writes that change a public row only by the sign of a zero.
-let zeroSignWrites = 0
-
 type RuntimeAttempt = {
   id: number
   ownerId: number
@@ -190,6 +193,7 @@ type PublicationObservation = {
   visibleBefore: Array<Row>
   writtenRows: Array<Row>
   currentAttempts: number
+  zeroSignWrite: boolean
 }
 
 type PublicationMismatch = {
@@ -219,9 +223,6 @@ function recordSourceWrite(publication: PublicationModel, row: Row): void {
   // Retained public rows take precedence when reconciling a stale snapshot.
   const previous =
     publication.visible.get(row.id) ?? publication.source.get(row.id)
-  if (previous?.value === row.value && !Object.is(previous.value, row.value)) {
-    zeroSignWrites++
-  }
   publication.source.set(row.id, cloneRow(row))
   publication.retainedKeys.delete(row.id)
   // The same value publishes nothing; -0 and 0 are distinct row values
@@ -606,6 +607,31 @@ const publicationCommandHistoryArbitrary: fc.Arbitrary<
         commands.splice(position, 0, command)
       }
       return commands
+    }),
+)
+
+// The insertion grammar uses `chain`, which cannot shrink a history without
+// its generation context. The direct form accepts the same bounded command
+// language structurally, so fixed histories and fresh constructed prefixes
+// can shrink too. Keep the insertion grammar for the original sampled census.
+const shrinkablePublicationHistoryArbitrary = fc.oneof(
+  publicationCommandHistoryArbitrary,
+  fc
+    .array(fc.oneof(lifecycleCommandArbitrary, sourceMutationArbitrary), {
+      minLength: 2,
+      maxLength: 25,
+    })
+    .filter((history) => {
+      const sourceWrites = history.filter(
+        ({ type }) => type === `source`,
+      ).length
+      const lifecycleCommands = history.length - sourceWrites
+      return (
+        sourceWrites >= 1 &&
+        sourceWrites <= 5 &&
+        lifecycleCommands >= 1 &&
+        lifecycleCommands <= 20
+      )
     }),
 )
 
@@ -1419,6 +1445,33 @@ async function runPublicationHistory(
         collectionStatus: collection.status,
         visibleBefore,
         writtenRows,
+        // Reach is a delivered update and the subscriber's resulting public
+        // row, not merely a sign-flip command or the model's intended write.
+        zeroSignWrite:
+          executed &&
+          command.type === `source` &&
+          command.action === `upsert` &&
+          visibleBefore.some(
+            (before) =>
+              before.id === command.key &&
+              before.value === 0 &&
+              visible.get(before.id)?.value === 0 &&
+              !Object.is(before.value, visible.get(before.id)!.value) &&
+              observedBatches
+                .slice(observedPublicationCount)
+                .some((batch) =>
+                  batch.some(
+                    (change) =>
+                      change.type === `update` &&
+                      change.key === before.id &&
+                      Object.is(change.previousValue?.value, before.value) &&
+                      Object.is(
+                        change.value.value,
+                        visible.get(before.id)!.value,
+                      ),
+                  ),
+                ),
+          ),
         currentAttempts: [...attempts.values()].filter(
           ({ current, signal }) => current && !signal?.aborted,
         ).length,
@@ -3044,28 +3097,57 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     // had a 120-second deadline; preserve their total allowance when grouped.
     timeout: 720_000,
   })
-  const runs = 60 * multiplier
-  // Preserve the original fixed campaign's zero-sign minimum and sample order.
-  it(`reaches a zero-sign source write in the fixed campaign`, async () => {
-    oracleRoute(`fixed seed`)
-    let reached = 0
-    for (const history of fc.sample(
+  const zeroSignState = `zero-sign source write`
+  const zeroSignReachLaw = `Each constructed sign-flip prefix delivers an update and changes the subscriber's public zero sign.`
+  const requiredZeroSign = new WeakSet<Array<PublicationCommand>>()
+  const observedZeroSign = new WeakSet<Array<PublicationCommand>>()
+  // Preserve the standalone census's seed, budget, history order and signed
+  // zeros as fixed histories of the same independent publication judgment.
+  const fixedPublicationHistories = fc
+    .sample(
       publicationCommandHistoryArbitrary,
-      oracleFixedSeed(1_657_005, { numRuns: runs }),
-    )) {
-      const before = zeroSignWrites
-      await runPublicationHistory(history)
-      if (zeroSignWrites > before) reached++
-    }
-    if (!oracleReplayRequested()) {
-      oracleAssertion(`lifecycle publication comparison at 3018`, () =>
-        expect(reached).toBeGreaterThanOrEqual(5),
+      oracleFixedSeed(1_657_005, { numRuns: 60 * multiplier }),
+    )
+    .map((history, index) => ({
+      name: `fixed zero-sign census/${index}`,
+      history,
+    }))
+  // Fresh prefixes vary their key and zero direction with the sampled source
+  // mutation, retaining every lifecycle command and up to three suffix writes.
+  // The total stays within the grammar's five source writes. Both prefix
+  // writes happen before a suffix can retire the initially active source.
+  const zeroSignConstructions = Array.from({ length: 5 }, (_, index) => ({
+    name: `${zeroSignState}/${index}`,
+    enters: [zeroSignState],
+    build(sample: Array<PublicationCommand>): Array<PublicationCommand> {
+      const source = sample.find((command) => command.type === `source`)!
+      const value = source.value % 2 === 0 ? 0 : -0
+      let retainedWrites = 0
+      const suffix = sample.filter(
+        ({ type }) => type !== `source` || ++retainedWrites <= 3,
       )
-      process.stdout.write(
-        `lifecycle-publication.zero-sign census ${reached} (minimum 5)\n`,
-      )
-    }
-  }, 120_000)
+      const history: Array<PublicationCommand> = [
+        { type: `source`, action: `upsert`, key: source.key, value },
+        {
+          type: `source`,
+          action: `upsert`,
+          key: source.key,
+          value: Object.is(value, -0) ? 0 : -0,
+        },
+        ...suffix,
+      ]
+      requiredZeroSign.add(history)
+      return history
+    },
+  }))
+  const publicationHistoryComparison = subscriptionComparison<
+    Array<PublicationCommand>
+  >(`subscription-lifecycle.publication-history`, async (history) => {
+    observedZeroSign.delete(history)
+    const observations = await runPublicationHistory(history)
+    if (observations.some(({ zeroSignWrite }) => zeroSignWrite))
+      observedZeroSign.add(history)
+  })
   oracleProperty({
     id: `subscription-lifecycle.publication-history`,
     law: {
@@ -3075,17 +3157,3780 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     },
     owns: [`src/collection/subscription.ts`, `src/collection/state.ts`],
     histories: {
-      arbitrary: publicationCommandHistoryArbitrary,
+      arbitrary: shrinkablePublicationHistoryArbitrary,
       runs: 60,
       fixedSeeds: [1_657_005],
+      fixed: fixedPublicationHistories,
+      states: [zeroSignState],
+      constructed: zeroSignConstructions,
     },
-    ...subscriptionComparison<Array<PublicationCommand>>(
-      `subscription-lifecycle.publication-history`,
-      async (history) => {
-        await runPublicationHistory(history)
-      },
-    ),
-    check: forwardAssertionJudgment,
+    ...publicationHistoryComparison,
+    async driver(plan, observe) {
+      await publicationHistoryComparison.driver(plan, observe)
+      if (observedZeroSign.has(plan.history)) observe(`reach`, zeroSignState)
+    },
+    check(plan, trace, judgment) {
+      if (judgment.kind === `violation`) return judgment
+      if (
+        requiredZeroSign.has(plan.history) &&
+        !trace.some(
+          ({ checkpoint, value }) =>
+            checkpoint === `reach` && value === zeroSignState,
+        )
+      )
+        return violation(
+          `zero-sign publication reach`,
+          `The constructed history did not deliver its public sign-only update.`,
+          zeroSignReachLaw,
+        )
+      return judgment
+    },
+    calibrations: zeroSignConstructions.map(({ name }) => ({
+      name: `${name}: rejects missing zero-sign reach`,
+      law: zeroSignReachLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
     timeout: 120_000,
   })
+})
+
+/**
+ * An ordered local snapshot uses an eligible single-field index without a
+ * source scan. `optimizedOnly` returns no snapshot when no eligible index
+ * exists; an ordinary read instead filters, sorts, and limits the local rows.
+ * Automatic indexing must make the same eligible field read available as an
+ * explicit index. Two order terms and computed expressions keep their full
+ * ordering semantics rather than borrowing the first field's index order.
+ *
+ * This is the local ordered-selection boundary owned by this publication
+ * oracle. It does not establish provider pagination, ties in later callback
+ * batches, or work inside index construction. The model sorts authored rows
+ * independently. The driver observes the public snapshot twice: first with
+ * optimizedOnly, then with fallback allowed, counting source enumeration only
+ * for the second read, after any automatic index has been built.
+ * A custom index also consumes the documented boolean filter strictly. The
+ * built-in index accepts an undefined filter result as true, which alone
+ * cannot establish that core supplies the promised boolean callback.
+ */
+const localOrderShapes = [
+  `automatic field index`,
+  `explicit field index`,
+  `explicit boolean-filter index`,
+  `missing field index`,
+  `two order terms`,
+  `computed order`,
+  `named empty field`,
+] as const
+type LocalOrderHistory = {
+  shape: (typeof localOrderShapes)[number]
+  base: number
+  descending: boolean
+  filtered: boolean
+  limit: number | undefined
+}
+type LocalOrderRow = {
+  id: string
+  rank: number
+  secondary: number
+  enabled: boolean
+  '': number
+}
+const localOrderRows = ({ base }: LocalOrderHistory): Array<LocalOrderRow> =>
+  [4, 1, 5, 0, 3, 2].map((rank) => ({
+    id: `row-${rank}`,
+    rank: base + rank,
+    secondary: rank % 2,
+    enabled: rank !== 1 && rank !== 4,
+    '': base + rank,
+  }))
+const localOrderLaw = `Local ordered snapshots preserve filtering, complete order and limit, use an eligible field index without enumerating the source, and return no optimized-only snapshot when no eligible index exists.`
+const localOrderReachLaw = `Each generated local-order construction reaches its selected snapshot path.`
+const requiredLocalOrderShape = new WeakMap<
+  LocalOrderHistory,
+  LocalOrderHistory[`shape`]
+>()
+const localOrderConstructions = localOrderShapes.map((shape) => ({
+  name: shape,
+  enters: [shape],
+  build(sample: LocalOrderHistory) {
+    const history = {
+      ...sample,
+      shape,
+      // Two selected rows with tied primary values distinguish complete
+      // ordering from a reader that uses only its first index.
+      ...(shape === `two order terms` ? { limit: 2 } : {}),
+      ...(shape === `explicit boolean-filter index`
+        ? { descending: false, filtered: false, limit: 2 }
+        : {}),
+    }
+    requiredLocalOrderShape.set(history, shape)
+    return history
+  },
+}))
+
+oracleProperty({
+  id: `subscription-lifecycle.local-ordered-index`,
+  law: {
+    statement: localOrderLaw,
+    authority: `Collection.currentStateAsChanges, CurrentStateAsChangesOptions.optimizedOnly, and IndexReader.takeFromStart's boolean filter callback; ARCHITECTURE.md, Ordered requests, continuation, and recovery and law 12.`,
+    limits: `Six static finite numeric rows, one optional boolean filter, ascending or descending order, and a local limit. Scan counts exclude source startup and automatic index construction. Provider and framework behavior remain outside this owner.`,
+  },
+  owns: [`src/collection/change-events.ts#getOrderedKeys`],
+  histories: {
+    arbitrary: fc.record({
+      shape: fc.constantFrom(...localOrderShapes),
+      base: fc.integer({ min: -100, max: 100 }),
+      descending: fc.boolean(),
+      filtered: fc.boolean(),
+      limit: fc.option(fc.integer({ min: 0, max: 7 }), { nil: undefined }),
+    }),
+    runs: 24,
+    fixedSeeds: [20261201],
+    states: localOrderShapes,
+    constructed: localOrderConstructions,
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredShape: requiredLocalOrderShape.get(history) ?? history.shape,
+  }),
+  model(history) {
+    const indexed =
+      history.shape === `automatic field index` ||
+      history.shape === `explicit field index` ||
+      history.shape === `explicit boolean-filter index` ||
+      history.shape === `named empty field`
+    const sign = history.descending ? -1 : 1
+    const ordered = localOrderRows(history)
+      .filter((row) => !history.filtered || row.enabled)
+      .sort((left, right) => {
+        if (history.shape === `two order terms`)
+          return (
+            sign * (left.secondary - right.secondary) || right.rank - left.rank
+          )
+        const rank = sign * (left.rank - right.rank)
+        return history.shape === `computed order` ? -rank : rank
+      })
+    const rows = ordered
+      .slice(0, history.limit)
+      .map(({ id, rank, secondary, enabled, '': empty }) => ({
+        id,
+        rank,
+        secondary,
+        enabled,
+        '': empty,
+      }))
+    return {
+      optimized: indexed ? rows : `unavailable`,
+      fallback: rows,
+      sourceScans: indexed ? 0 : 1,
+    }
+  },
+  async driver(history, observe) {
+    const automatic =
+      history.shape === `automatic field index` ||
+      history.shape === `named empty field`
+    const source = createCollection<LocalOrderRow>({
+      getKey: ({ id }) => id,
+      autoIndex: automatic ? `eager` : `off`,
+      defaultIndexType: BTreeIndex,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          begin()
+          for (const row of localOrderRows(history))
+            write({ type: `insert`, value: { ...row } })
+          commit()
+          markReady()
+        },
+      },
+    })
+    source.startSyncImmediate()
+    // A valid custom index may require the boolean its callback type promises.
+    class BooleanFilterIndex extends BTreeIndex {
+      override takeFromStart(
+        count: number,
+        predicate?: (key: string | number) => boolean,
+      ): Array<string | number> {
+        return super.takeFromStart(
+          count,
+          predicate ? (key) => predicate(key) === true : undefined,
+        )
+      }
+    }
+    if (history.shape === `explicit field index`)
+      source.createIndex((row) => row.rank)
+    if (history.shape === `explicit boolean-filter index`)
+      source.createIndex((row) => row.rank, { indexType: BooleanFilterIndex })
+    if (history.shape === `two order terms`)
+      source.createIndex((row) => row.secondary)
+    const direction = history.descending ? `desc` : `asc`
+    const options: CurrentStateAsChangesOptions = {
+      orderBy:
+        history.shape === `two order terms`
+          ? [
+              {
+                expression: new PropRef([`secondary`]),
+                compareOptions: { direction, nulls: `first` },
+              },
+              {
+                expression: new PropRef([`rank`]),
+                compareOptions: { direction: `desc`, nulls: `first` },
+              },
+            ]
+          : [
+              {
+                expression:
+                  history.shape === `computed order`
+                    ? new Func(`multiply`, [
+                        new PropRef([`rank`]),
+                        new Value(-1),
+                      ])
+                    : new PropRef([
+                        history.shape === `named empty field` ? `` : `rank`,
+                      ]),
+                compareOptions: { direction, nulls: `first` },
+              },
+            ],
+      ...(history.filtered
+        ? { where: new Func(`eq`, [new PropRef([`enabled`]), new Value(true)]) }
+        : {}),
+      limit: history.limit,
+    }
+    const read = (optimizedOnly: boolean) => {
+      try {
+        const changes = source.currentStateAsChanges({
+          ...options,
+          optimizedOnly,
+        })
+        return changes === undefined
+          ? `unavailable`
+          : changes.map(({ value }) => ({
+              id: value.id,
+              rank: value.rank,
+              secondary: value.secondary,
+              enabled: value.enabled,
+              '': value[``],
+            }))
+      } catch (error) {
+        return {
+          failure: error instanceof Error ? error.message : String(error),
+        }
+      }
+    }
+    const entries = vi.spyOn(source, `entries`)
+    try {
+      const optimized = read(true)
+      entries.mockClear()
+      const fallback = read(false)
+      observe(`local order`, {
+        optimized,
+        fallback,
+        sourceScans: entries.mock.calls.length,
+      })
+      if (source.size === 6) observe(`reach`, history.shape)
+    } finally {
+      entries.mockRestore()
+      await source.cleanup()
+    }
+  },
+  check({ requiredShape }, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === requiredShape,
+      )
+    )
+      return violation(
+        `ordered snapshot admission`,
+        `The constructed local snapshot path was not observed.`,
+        localOrderReachLaw,
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `local order`,
+    )?.value
+    return JSON.stringify(actual) === JSON.stringify(expected)
+      ? pass
+      : violation(
+          `local order`,
+          `The local snapshot or its source scan disagreed with the independent order.`,
+          localOrderLaw,
+          { expected, actual },
+        )
+  },
+  calibrations: localOrderConstructions.map(({ name }) => ({
+    name: `${name}: rejects missing local-order reach`,
+    law: localOrderReachLaw,
+    history: { constructed: name },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/**
+ * An ordered local snapshot selects unseen matching rows at or after its
+ * leading cursor, including the complete boundary tie. An absent or empty
+ * cursor starts at the beginning. Null and undefined share the index's nullish
+ * comparator group (ARCHITECTURE, Identity and Ordered requests). Local rows
+ * establish no provider cursor: request predicates, cursor expressions,
+ * subscription identity and refetch control must survive the handoff intact.
+ * A call after unsubscription is inert, including when its arguments would
+ * fail validation on a live subscription. The absent model case precedes
+ * invalid-input judgment; constructions exercise their intersection.
+ *
+ * This extension uses a sorted-array selection model, independently evaluated
+ * provider predicates, and public subscription status and promise outcomes.
+ * Generated histories vary ties, filters, cursor form, previous local delivery,
+ * callback retirement and loading-status tracking. The comparison runs on
+ * request return and again after transport settlement. It establishes the
+ * controlled Collection boundary, not any remote provider's cursor semantics.
+ */
+const limitedSnapshotPaths = [
+  `ordinary`,
+  `empty cursor`,
+  `numeric cursor`,
+  `null cursor`,
+  `undefined cursor`,
+  `before unsubscribe`,
+  `before unsubscribe with zero limit`,
+  `before unsubscribe with missing index`,
+  `before unsubscribe with composite cursor`,
+  `snapshot unsubscribe`,
+  `loader unsubscribe`,
+  `result release`,
+  `parked`,
+  `private replay`,
+  `zero limit`,
+  `missing index`,
+  `composite cursor`,
+  `short local prefix`,
+] as const
+
+type LimitedSnapshotHistory = {
+  path: (typeof limitedSnapshotPaths)[number]
+  base: number
+  limit: number
+  filtered: boolean
+  prior: boolean
+  refetch: boolean
+  offset: number | undefined
+  tracking: `default` | `enabled` | `disabled`
+  outcome: `resolve` | `reject`
+  mode: `development` | `production` | `browser`
+}
+type LimitedSnapshotRow = {
+  id: string
+  value: number | null | undefined
+  enabled: boolean
+}
+const limitedSnapshotRows = ({
+  base,
+}: LimitedSnapshotHistory): Array<LimitedSnapshotRow> => [
+  { id: `a-null`, value: null, enabled: true },
+  { id: `b-undefined`, value: undefined, enabled: true },
+  { id: `c-tie`, value: base, enabled: true },
+  { id: `d-tie`, value: base, enabled: true },
+  { id: `e-filtered`, value: base + 1, enabled: false },
+  { id: `f-next`, value: base + 2, enabled: true },
+  { id: `g-last`, value: base + 3, enabled: true },
+]
+type OrderedModelCursor =
+  { kind: `numeric`; value: number } | { kind: `nullish` }
+
+// The array reference partitions already-unseen ascending rows into the whole
+// inclusive boundary group and the following prefix. It shares no index,
+// expression builder, or production predicate with either receiving driver.
+function selectUnseenOrderedRows(
+  unseen: ReadonlyArray<LimitedSnapshotRow>,
+  limit: number,
+  cursor?: OrderedModelCursor,
+): Array<LimitedSnapshotRow> {
+  const boundary = cursor
+    ? unseen.filter((row) =>
+        cursor.kind === `numeric`
+          ? row.value === cursor.value
+          : row.value == null,
+      )
+    : []
+  const following = unseen.filter(
+    (row) =>
+      !cursor ||
+      (row.value != null &&
+        (cursor.kind !== `numeric` || row.value > cursor.value)),
+  )
+  return [
+    ...boundary,
+    ...following.slice(0, Math.max(limit - boundary.length, 0)),
+  ]
+}
+const limitedSnapshotLaw = `An ordered snapshot preserves unseen filtered rows, its complete leading boundary tie, provider request data, cancellation, and the selected ordinary loading-status behavior.`
+const limitedSnapshotReachLaw = `Each ordered snapshot construction reaches its named request boundary.`
+const requiredLimitedSnapshotPath = new WeakMap<
+  LimitedSnapshotHistory,
+  LimitedSnapshotHistory[`path`]
+>()
+// Keep the recorder able to represent a missing payload, even though the
+// production type promises a row. A malformed publication is oracle evidence.
+const copyLimitedSnapshotRow = (value: LimitedSnapshotRow | undefined) =>
+  value === undefined
+    ? undefined
+    : { id: value.id, value: value.value, enabled: value.enabled }
+const limitedSnapshotConstructions = limitedSnapshotPaths.flatMap((path) =>
+  (path === `zero limit` ||
+  path === `missing index` ||
+  path.startsWith(`before unsubscribe with`)
+    ? ([`development`, `production`, `browser`] as const)
+    : [undefined]
+  ).map((mode) => ({
+    name: mode ? `${path}: ${mode}` : path,
+    enters: [path],
+    build(sample: LimitedSnapshotHistory): LimitedSnapshotHistory {
+      const history = { ...sample, path, ...(mode ? { mode } : {}) }
+      requiredLimitedSnapshotPath.set(history, path)
+      return history
+    },
+  })),
+)
+
+oracleProperty({
+  id: `subscription-lifecycle.limited-snapshot`,
+  law: {
+    statement: limitedSnapshotLaw,
+    authority: `CollectionSubscription.requestLimitedSnapshot's documented inclusive leading cursor and no-resend contract; RequestLimitedSnapshotOptions; ARCHITECTURE.md, Identity, Ordered requests and Replay participants; the frozen error-site messages for codes 96, 97 and 169.`,
+    limits: `One ascending numeric index, seven installed rows including a nullish group and a two-row numeric tie, and one optional boolean predicate. An ordered request follows optional local delivery; a successful reload replay instead holds two sequential ordered requests privately. Transport completion is controlled; remote providers and compiled query windows have separate owners.`,
+  },
+  owns: [
+    `src/collection/subscription.ts#CollectionSubscription.requestLimitedSnapshot`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      path: fc.constantFrom(...limitedSnapshotPaths),
+      base: fc.integer({ min: -50, max: 50 }),
+      limit: fc.integer({ min: 1, max: 5 }),
+      filtered: fc.boolean(),
+      prior: fc.boolean(),
+      refetch: fc.boolean(),
+      offset: fc.option(fc.integer({ min: 0, max: 3 }), { nil: undefined }),
+      tracking: fc.constantFrom(
+        `default` as const,
+        `enabled` as const,
+        `disabled` as const,
+      ),
+      outcome: fc.constantFrom(`resolve` as const, `reject` as const),
+      mode: fc.constantFrom(
+        `development` as const,
+        `production` as const,
+        `browser` as const,
+      ),
+    }),
+    runs: 36,
+    fixedSeeds: [20261201],
+    states: limitedSnapshotPaths,
+    constructed: limitedSnapshotConstructions,
+    fixed: ([`null cursor`, `undefined cursor`] as const).map((path) => ({
+      name: `${path} retains the complete nullish tie`,
+      history: {
+        path,
+        base: 0,
+        limit: 1,
+        filtered: false,
+        prior: false,
+        refetch: false,
+        offset: undefined,
+        tracking: `default` as const,
+        outcome: `resolve` as const,
+        mode: `development` as const,
+      },
+    })),
+  },
+  resolve: (history) => ({
+    ...history,
+    ...(history.path === `private replay`
+      ? { prior: false, outcome: `resolve` as const }
+      : {}),
+    // This grammar form requests the seven installed rows plus a generated
+    // positive capacity. It reaches source exhaustion without a full prefix.
+    ...(history.path === `short local prefix`
+      ? { limit: 7 + history.limit }
+      : {}),
+    requiredPath: requiredLimitedSnapshotPath.get(history) ?? history.path,
+  }),
+  model(history) {
+    const absent = history.path.startsWith(`before unsubscribe`)
+    const invalid =
+      history.path.endsWith(`zero limit`) ||
+      history.path.endsWith(`missing index`) ||
+      history.path.endsWith(`composite cursor`)
+    const rows = limitedSnapshotRows(history)
+    const eligible = rows.filter((row) => !history.filtered || row.enabled)
+    const unseen = eligible.filter(
+      (row) => !history.prior || row.id !== `c-tie`,
+    )
+    const hasCursor =
+      history.path === `numeric cursor` ||
+      history.path === `null cursor` ||
+      history.path === `undefined cursor`
+    const numericCursor = history.path === `numeric cursor`
+    const parked = history.path === `parked`
+    const privateReplay = history.path === `private replay`
+    const selected =
+      absent || invalid || parked
+        ? []
+        : selectUnseenOrderedRows(
+            unseen,
+            history.limit,
+            hasCursor
+              ? numericCursor
+                ? { kind: `numeric`, value: history.base }
+                : { kind: `nullish` }
+              : undefined,
+          )
+    const hasLoad =
+      !absent && !invalid && !parked && history.path !== `snapshot unsubscribe`
+    const result = parked || (hasLoad && history.path !== `loader unsubscribe`)
+    const canceled =
+      history.path === `loader unsubscribe` || history.path === `result release`
+    const tracked =
+      result && !parked && !canceled && history.tracking !== `disabled`
+    const code = history.path.endsWith(`zero limit`)
+      ? 96
+      : history.path.endsWith(`missing index`)
+        ? 97
+        : 169
+    const development =
+      code === 96
+        ? `limit is required`
+        : code === 97
+          ? `Ordered snapshot was requested but no index was found. You have to call setOrderByIndex before requesting an ordered snapshot.`
+          : `Only leading-column cursors are supported`
+    const message =
+      absent || !invalid
+        ? undefined
+        : history.mode !== `development`
+          ? `TanStack DB error ${code}: https://tanstack.com/db/latest/docs/errors#error-${code}`
+          : development
+    const visible = (selectedRows: ReadonlyArray<LimitedSnapshotRow>) =>
+      selectedRows
+        .map((row) => ({ type: `insert`, key: row.id, value: row }))
+        .sort((left, right) => left.key.localeCompare(right.key))
+    return {
+      returned: {
+        rows: privateReplay ? [] : visible(selected),
+        calls: privateReplay ? 2 : Number(hasLoad),
+        results: Number(result),
+        status: tracked || privateReplay ? `loadingSubset` : `ready`,
+        error: message,
+        request: hasLoad
+          ? {
+              sameSubscription: true,
+              hasCursor,
+              ordered: true,
+              validProviderLimit: true,
+              refetch: history.refetch,
+              where: rows.map((row) => !history.filtered || row.enabled),
+              from: hasCursor
+                ? rows.map(
+                    (row) =>
+                      row.value != null &&
+                      (!numericCursor || row.value > history.base),
+                  )
+                : undefined,
+              current: hasCursor
+                ? rows.map((row) =>
+                    numericCursor
+                      ? row.value === history.base
+                      : row.value == null,
+                  )
+                : undefined,
+              offset: history.offset ?? 0,
+            }
+          : undefined,
+      },
+      settled: {
+        rows: visible(
+          privateReplay ? unseen.slice(0, history.limit * 2) : selected,
+        ),
+        status: `ready`,
+        errors: hasLoad && !canceled && history.outcome === `reject` ? 1 : 0,
+        originalError: true,
+        caller: !result
+          ? `absent`
+          : parked
+            ? `pending`
+            : canceled
+              ? `aborted`
+              : history.outcome === `resolve`
+                ? `fulfilled`
+                : `source failure`,
+      },
+    }
+  },
+  async driver(history, observe) {
+    const rows = limitedSnapshotRows(history)
+    const deferred = createDeferred<void>()
+    void deferred.promise.catch(() => {})
+    const failure = new Error(`ordered source ${history.base}`)
+    const loads: Array<LoadSubsetOptions> = []
+    const batches: Array<{
+      type: string
+      key: string
+      value?: LimitedSnapshotRow
+    }> = []
+    let resultCount = 0
+    let caller = `absent`
+    let errors = 0
+    let originalError = true
+    let active = false
+    let sourceStarts = 0
+    let thrown: string | undefined
+    const collection = createCollection<LimitedSnapshotRow>({
+      getKey: ({ id }) => id,
+      autoIndex: `off`,
+      syncMode: `on-demand`,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          if (sourceStarts++ === 0) {
+            begin()
+            for (const row of rows) write({ type: `insert`, value: { ...row } })
+            commit()
+          }
+          markReady()
+          return {
+            loadSubset(options) {
+              if (!active) return true
+              loads.push(options)
+              options.signal?.addEventListener(
+                `abort`,
+                () => {
+                  const error = new Error(`ordered request aborted`)
+                  error.name = `AbortError`
+                  deferred.reject(error)
+                },
+                { once: true },
+              )
+              if (history.path === `loader unsubscribe`)
+                subscription.unsubscribe()
+              return deferred.promise
+            },
+            unloadSubset() {},
+          }
+        },
+      },
+    })
+    collection.startSyncImmediate()
+    const index = collection.createIndex((row) => row.value, {
+      indexType: BTreeIndex,
+    })
+    const where = history.filtered
+      ? new Func<boolean>(`eq`, [new PropRef([`enabled`]), new Value(true)])
+      : undefined
+    const subscription = collection.subscribeChanges(
+      (changes) => {
+        if (!active) return
+        batches.push(
+          ...changes.map(({ type, key, value }) => ({
+            type,
+            key: String(key),
+            value: copyLimitedSnapshotRow(value),
+          })),
+        )
+        if (history.path === `snapshot unsubscribe`) subscription.unsubscribe()
+      },
+      { includeInitialState: false, whereExpression: where },
+    )
+    subscription.on(`loadSubset:error`, ({ error }) => {
+      errors++
+      originalError &&= error === failure
+    })
+    if (!history.path.endsWith(`missing index`))
+      subscription.setOrderByIndex(index)
+    try {
+      if (history.prior)
+        subscription.requestSnapshot({
+          where: new Func(`eq`, [new PropRef([`id`]), new Value(`c-tie`)]),
+          trackLoadSubsetPromise: false,
+        })
+      // Prior acquisition is separate from the ordered request being judged.
+      loads.length = 0
+      if (history.path.startsWith(`before unsubscribe`))
+        subscription.unsubscribe()
+      if (history.path === `parked`) await collection.cleanup()
+      if (history.path === `private replay`) {
+        subscription.requestSnapshot({
+          where: new Func(`eq`, [new PropRef([`id`]), new Value(`missing`)]),
+        })
+        active = true
+        void collection.reload().catch(() => {})
+        await flushPromises()
+        loads.length = 0
+      }
+      active = true
+      vi.stubEnv(
+        `NODE_ENV`,
+        history.mode === `production` ? `production` : `development`,
+      )
+      const browserError =
+        history.mode === `browser` &&
+        (history.path.endsWith(`zero limit`) ||
+          history.path.endsWith(`missing index`) ||
+          history.path.endsWith(`composite cursor`))
+      if (browserError) vi.stubGlobal(`process`, undefined)
+      try {
+        subscription.requestLimitedSnapshot({
+          orderBy: valueOrderBy(),
+          limit: history.path.endsWith(`zero limit`) ? 0 : history.limit,
+          minValues:
+            history.path === `empty cursor`
+              ? []
+              : history.path === `numeric cursor`
+                ? [history.base]
+                : history.path === `null cursor`
+                  ? [null]
+                  : history.path === `undefined cursor`
+                    ? [undefined]
+                    : history.path.endsWith(`composite cursor`)
+                      ? [history.base, history.base + 1]
+                      : undefined,
+          refetch: history.refetch,
+          offset: history.offset,
+          ...(history.tracking === `default`
+            ? {}
+            : { trackLoadSubsetPromise: history.tracking === `enabled` }),
+          onLoadSubsetResult(result, _options, release) {
+            resultCount++
+            caller = `pending`
+            if (result instanceof Promise)
+              void result.then(
+                () => {
+                  caller = `fulfilled`
+                },
+                (error: unknown) => {
+                  caller =
+                    error === failure
+                      ? `source failure`
+                      : error instanceof Error && error.name === `AbortError`
+                        ? `aborted`
+                        : `other failure`
+                },
+              )
+            else caller = `fulfilled`
+            if (history.path === `result release`) release()
+          },
+        })
+        if (history.path === `private replay`)
+          subscription.requestLimitedSnapshot({
+            orderBy: valueOrderBy(),
+            limit: history.limit,
+            refetch: history.refetch,
+            offset: history.offset,
+            trackLoadSubsetPromise: history.tracking !== `disabled`,
+          })
+      } catch (error) {
+        thrown = error instanceof Error ? error.message : String(error)
+      } finally {
+        if (browserError) vi.unstubAllGlobals()
+        vi.unstubAllEnvs()
+      }
+      const load = loads.at(-1)
+      const mask = (expression: LoadSubsetOptions[`where`]) =>
+        expression === undefined
+          ? undefined
+          : rows.map(
+              (row) => evaluateReferenceExpression(expression, row) === true,
+            )
+      observe(`returned`, {
+        rows: [...batches].sort((left, right) =>
+          left.key.localeCompare(right.key),
+        ),
+        calls: loads.length,
+        results: resultCount,
+        status: subscription.status,
+        error: thrown,
+        request: load
+          ? {
+              sameSubscription: load.subscription === subscription,
+              hasCursor: load.cursor !== undefined,
+              ordered:
+                load.orderBy?.length === 1 &&
+                load.orderBy[0]?.expression.type === `ref` &&
+                load.orderBy[0].expression.path.join(`.`) === `value` &&
+                load.orderBy[0].compareOptions.direction === `asc` &&
+                load.orderBy[0].compareOptions.nulls === `first`,
+              // A cursor supplies no provider offset. An offset-only adapter
+              // needs an unbounded request there; other reads retain a finite
+              // bound covering this request and the locally selected keys.
+              validProviderLimit:
+                (history.path === `numeric cursor` ||
+                  history.path === `null cursor` ||
+                  history.path === `undefined cursor`) &&
+                history.offset === undefined
+                  ? load.limit === undefined
+                  : typeof load.limit === `number` &&
+                    Number.isFinite(load.limit) &&
+                    load.limit >= history.limit &&
+                    load.limit <= history.limit + rows.length,
+              refetch: load.refetch === true,
+              where: load.where ? mask(load.where) : rows.map(() => true),
+              from: mask(load.cursor?.whereFrom),
+              current: mask(load.cursor?.whereCurrent),
+              offset: load.offset,
+            }
+          : undefined,
+      })
+      if (history.outcome === `resolve`) deferred.resolve()
+      else deferred.reject(failure)
+      await flushPromises()
+      observe(`settled`, {
+        rows: [...batches].sort((left, right) =>
+          left.key.localeCompare(right.key),
+        ),
+        status: subscription.status,
+        errors,
+        originalError,
+        caller,
+      })
+      observe(`reach`, history.path)
+    } finally {
+      vi.unstubAllEnvs()
+      subscription.unsubscribe()
+      await collection.cleanup()
+    }
+  },
+  check(history, trace, expected) {
+    const reached = trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `reach` && value === history.requiredPath,
+    )
+    if (!reached)
+      return violation(
+        `ordered snapshot admission`,
+        `The named snapshot boundary was not observed.`,
+        limitedSnapshotReachLaw,
+      )
+    for (const checkpoint of [`returned`, `settled`] as const) {
+      const actual = trace.find((item) => item.checkpoint === checkpoint)?.value
+      if (JSON.stringify(actual) !== JSON.stringify(expected[checkpoint]))
+        return violation(
+          checkpoint,
+          `The ordered snapshot disagreed with the independent selection and lifecycle laws.`,
+          limitedSnapshotLaw,
+          { expected: expected[checkpoint], actual },
+        )
+    }
+    return pass
+  },
+  calibrations: limitedSnapshotConstructions.map(({ name }) => ({
+    name: `${name}: rejects missing ordered boundary`,
+    law: limitedSnapshotReachLaw,
+    history: { constructed: name },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/**
+ * An indexed local selection can evaluate an authored predicate before an
+ * ordered request owns any provider demand. Unsubscribe ends the subscription;
+ * cleanup ends its sync run. Neither permits that interrupted selection to
+ * reserve rows, publish them, or acquire provider work afterward. A restart
+ * from the final cleaned-up event cannot revive the old operation either.
+ * These are the existing one-shot teardown and cleanup-start invalidation laws,
+ * received directly by requestLimitedSnapshot rather than through a graph's
+ * additional callback fence.
+ *
+ * The model needs only an authored array and whether the selection retires.
+ * Prefix and inclusive-cursor histories use a real BTree index and a stable
+ * nested getter that returns true. Its one effect occurs only while the real
+ * ordered request evaluates that predicate. A neighboring variant retires
+ * from the snapshot callback instead: that first batch is already public,
+ * but its request still cannot acquire provider work afterward. Controls publish the entire
+ * authored prefix and invoke the literal-true loader once. Predicate-retired
+ * histories publish nothing; callback-retired histories retain their first
+ * batch. Both invoke no later loader or result callback. After cleanup, a
+ * new-run source insertion must reach the surviving direct subscription once;
+ * this also exposes leaked sent-key reservations or detached old demand.
+ * Empty readiness batches have a separate owner and are not judged here.
+ */
+type OrderedReadHistory = {
+  base: number
+  count: number
+  cursor: boolean
+  phase: `predicate` | `snapshot callback`
+  retire: `none` | `unsubscribe` | `cleanup` | `cleanup restart`
+}
+const orderedReadCases = [false, true].flatMap((cursor) =>
+  ([`predicate`, `snapshot callback`] as const).flatMap((phase) =>
+    ([`none`, `unsubscribe`, `cleanup`, `cleanup restart`] as const).map(
+      (retire) => ({ cursor, phase, retire }),
+    ),
+  ),
+)
+const orderedReadState = ({
+  cursor,
+  phase,
+  retire,
+}: Pick<OrderedReadHistory, `cursor` | `phase` | `retire`>) =>
+  `${cursor ? `cursor` : `prefix`}: ${phase}: ${retire}`
+const orderedReadLaw = `Retirement during an indexed local selection or its snapshot callback permits no later publication, reservation or acquisition by that ordered request; a surviving direct subscription receives the next sync run's source insertion once.`
+const orderedReadReachLaw = `The constructed indexed selection evaluates its stable predicate and performs its selected retirement, including a successful restart when required.`
+const requiredOrderedRead = new WeakMap<OrderedReadHistory, string>()
+oracleProperty({
+  id: `subscription-lifecycle.ordered-read-retirement`,
+  law: {
+    statement: orderedReadLaw,
+    authority: `ARCHITECTURE.md, Cleanup, restart, and detached waiters, normative Cleanup law 14, and Replay participants' one-shot subscription teardown; the glossary's cleanup-start invalidation and direct-subscription restart contract.`,
+    limits: `One real ascending BTree index over two through five finite numeric rows. Retirement occurs once in the stable nested predicate or the snapshot callback during prefix or inclusive-cursor selection. The adapter returns literal true; post-cleanup insertion is in a new sync run. Empty readiness callbacks, graph holders, frameworks and remote providers retain their own owners.`,
+  },
+  owns: [
+    `src/collection/subscription.ts#CollectionSubscription.requestLimitedSnapshot`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      base: fc.integer({ min: -50, max: 50 }),
+      count: fc.integer({ min: 2, max: 5 }),
+      cursor: fc.boolean(),
+      phase: fc.constantFrom(
+        `predicate` as const,
+        `snapshot callback` as const,
+      ),
+      retire: fc.constantFrom(
+        `none` as const,
+        `unsubscribe` as const,
+        `cleanup` as const,
+        `cleanup restart` as const,
+      ),
+    }),
+    runs: 24,
+    fixedSeeds: [20261201],
+    states: orderedReadCases.map(orderedReadState),
+    constructed: orderedReadCases.map((shape) => ({
+      name: orderedReadState(shape),
+      enters: [orderedReadState(shape)],
+      build(sample: OrderedReadHistory) {
+        const history = { ...sample, ...shape }
+        requiredOrderedRead.set(history, orderedReadState(shape))
+        return history
+      },
+    })),
+    fixed: orderedReadCases.map((shape) => ({
+      name: `${orderedReadState(shape)} preserves the selection's lifetime`,
+      history: { base: 0, count: 2, ...shape },
+    })),
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredState:
+      requiredOrderedRead.get(history) ?? orderedReadState(history),
+  }),
+  model: ({ base, count, phase, retire }) => ({
+    returned: {
+      rows:
+        retire === `none` || phase === `snapshot callback`
+          ? Array.from({ length: count }, (_, n) => ({
+              type: `insert`,
+              key: `read-${n}`,
+              value: { id: `read-${n}`, value: base + n, enabled: true },
+            }))
+          : [],
+      batches: retire === `none` || phase === `snapshot callback` ? 1 : 0,
+      loads: retire === `none` ? 1 : 0,
+      results: retire === `none` ? 1 : 0,
+      status: retire === `cleanup` ? `cleaned-up` : `ready`,
+      error: undefined,
+    },
+    renewed:
+      retire === `cleanup` || retire === `cleanup restart`
+        ? {
+            rows: [
+              {
+                type: phase === `snapshot callback` ? `update` : `insert`,
+                key: `read-0`,
+                value: { id: `read-0`, value: base + 1000, enabled: true },
+                ...(phase === `snapshot callback`
+                  ? {
+                      previousValue: {
+                        id: `read-0`,
+                        value: base,
+                        enabled: true,
+                      },
+                    }
+                  : {}),
+              },
+            ],
+            batches: 1,
+            loads: 0,
+            results: 0,
+          }
+        : undefined,
+  }),
+  async driver(history, observe) {
+    const { base, count, cursor, phase, retire } = history
+    type IndexedRow = LimitedSnapshotRow & {
+      gate: { readonly accept: boolean }
+    }
+    const receiving = {
+      armed: false,
+      read: false,
+      acted: false,
+      restarts: 0,
+    }
+    let retireSelection = () => {}
+    let applyLaterRow = () => {}
+    let loads = 0
+    let results = 0
+    let starts = 0
+    let batches = 0
+    let error: string | undefined
+    const cleanupWait: { promise?: Promise<void> } = {}
+    const rows: Array<{
+      type: string
+      key: string
+      value: ReturnType<typeof copyLimitedSnapshotRow>
+      previousValue?: ReturnType<typeof copyLimitedSnapshotRow>
+    }> = []
+    const failure = (reason: unknown) => {
+      error =
+        reason instanceof Error
+          ? `${reason.name}: ${reason.message}`
+          : String(reason)
+    }
+    const collection = createCollection<IndexedRow>({
+      getKey: ({ id }) => id,
+      autoIndex: `off`,
+      syncMode: `on-demand`,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          if (starts++ === 0) {
+            begin()
+            for (let n = 0; n < count; n++)
+              write({
+                type: `insert`,
+                value: {
+                  id: `read-${n}`,
+                  value: base + n,
+                  enabled: true,
+                  gate: {
+                    get accept() {
+                      if (receiving.armed) {
+                        receiving.read = true
+                        if (phase === `predicate` && !receiving.acted) {
+                          receiving.acted = true
+                          retireSelection()
+                        }
+                      }
+                      return true
+                    },
+                  },
+                },
+              })
+            commit()
+          }
+          markReady()
+          applyLaterRow = () => {
+            begin()
+            write({
+              type: `insert`,
+              value: {
+                id: `read-0`,
+                value: base + 1000,
+                enabled: true,
+                gate: { accept: true },
+              },
+            })
+            commit()
+          }
+          return {
+            loadSubset() {
+              loads++
+              return true
+            },
+            unloadSubset() {},
+          }
+        },
+      },
+    })
+    collection.startSyncImmediate()
+    const index = collection.createIndex((row) => row.value, {
+      indexType: BTreeIndex,
+    })
+    const subscription = collection.subscribeChanges(
+      (changes) => {
+        if (changes.length === 0) return
+        batches++
+        for (const change of changes)
+          rows.push({
+            type: change.type,
+            key: String(change.key),
+            value: copyLimitedSnapshotRow(change.value),
+            ...(change.type === `update`
+              ? { previousValue: copyLimitedSnapshotRow(change.previousValue) }
+              : {}),
+          })
+        if (
+          receiving.armed &&
+          phase === `snapshot callback` &&
+          !receiving.acted
+        ) {
+          receiving.acted = true
+          retireSelection()
+        }
+      },
+      {
+        includeInitialState: false,
+        whereExpression: new Func(`eq`, [
+          new PropRef([`gate`, `accept`]),
+          new Value(true),
+        ]),
+      },
+    )
+    subscription.setOrderByIndex(index)
+    retireSelection = () => {
+      if (retire === `unsubscribe`) subscription.unsubscribe()
+      else if (retire === `cleanup` || retire === `cleanup restart`) {
+        cleanupWait.promise = collection.cleanup()
+        void cleanupWait.promise.catch(failure)
+      }
+    }
+    const stopRestart = collection.on(`status:change`, ({ status }) => {
+      if (retire === `cleanup restart` && status === `cleaned-up`) {
+        collection.startSyncImmediate()
+        receiving.restarts++
+      }
+    })
+    try {
+      receiving.armed = true
+      try {
+        subscription.requestLimitedSnapshot({
+          orderBy: valueOrderBy(),
+          limit: count,
+          minValues: cursor ? [base] : undefined,
+          onLoadSubsetResult(result) {
+            results++
+            if (result instanceof Promise) void result.catch(() => {})
+          },
+        })
+      } catch (reason) {
+        failure(reason)
+      } finally {
+        receiving.armed = false
+      }
+      if (cleanupWait.promise) await cleanupWait.promise.catch(failure)
+      observe(`returned`, {
+        rows: [...rows],
+        batches,
+        loads,
+        results,
+        status: collection.status,
+        error,
+      })
+      let renewed:
+        | { rows: typeof rows; batches: number; loads: number; results: number }
+        | undefined
+      if (retire === `cleanup` || retire === `cleanup restart`) {
+        rows.length = 0
+        batches = 0
+        if (retire === `cleanup`) collection.startSyncImmediate()
+        applyLaterRow()
+        await flushPromises()
+        renewed = { rows: [...rows], batches, loads, results }
+      }
+      observe(`renewed`, renewed)
+      if (
+        receiving.read &&
+        receiving.acted &&
+        (retire !== `cleanup restart` || receiving.restarts === 1)
+      )
+        observe(`reach`, orderedReadState(history))
+    } finally {
+      receiving.armed = false
+      stopRestart()
+      subscription.unsubscribe()
+      await collection.cleanup()
+    }
+  },
+  check(history, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === history.requiredState,
+      )
+    )
+      return violation(
+        `indexed selection`,
+        `The constructed indexed read did not perform its selected retirement.`,
+        orderedReadReachLaw,
+      )
+    for (const checkpoint of [`returned`, `renewed`] as const) {
+      const actual = trace.find((item) => item.checkpoint === checkpoint)?.value
+      if (JSON.stringify(actual) !== JSON.stringify(expected[checkpoint]))
+        return violation(
+          checkpoint,
+          `The indexed selection continued after retirement or left ownership in the next sync run.`,
+          orderedReadLaw,
+          { expected: expected[checkpoint], actual },
+        )
+    }
+    return pass
+  },
+  calibrations: orderedReadCases.map((shape) => ({
+    name: `${orderedReadState(shape)} rejects missing indexed reach`,
+    law: orderedReadReachLaw,
+    history: { constructed: orderedReadState(shape) },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/**
+ * A stable predicate can reenter an ordinary or ordered local snapshot. Keys
+ * that the inner request publishes become seen before the outer selection
+ * resumes. The outer request must not resend those keys. This is
+ * requestLimitedSnapshot's documented no-resend law, received while its index
+ * evaluates the authored predicate.
+ *
+ * Both requests use the existing sorted-array reference above. The inner
+ * ordinary snapshot selects an authored subset; an inner ordered snapshot
+ * selects the same subset by its prefix/cursor. The contract does not choose
+ * whether inner-published members count toward an overlapping outer prefix.
+ * The model therefore permits that prefix with duplicates subtracted or a
+ * fresh unseen prefix. Sequential selection retains its existing exact owner.
+ * Reentry occurs on the first or second candidate, so it can also publish
+ * keys already selected by the outer read. Last/empty selections preserve the
+ * unaffected continuation. Callback boundaries and occurrences stay observable.
+ */
+type OrderedReentryHistory = {
+  base: number
+  count: number
+  cursor: boolean
+  nested: `ordinary` | `ordered`
+  selection: `all` | `first` | `last` | `empty`
+  trigger: `first` | `later`
+}
+const orderedReentryCases = [false, true].flatMap((cursor) =>
+  ([`ordinary`, `ordered`] as const).flatMap((nested) =>
+    ([`all`, `first`, `last`, `empty`] as const).flatMap((selection) =>
+      ([`first`, `later`] as const).map((trigger) => ({
+        cursor,
+        nested,
+        selection,
+        trigger,
+      })),
+    ),
+  ),
+)
+const orderedReentryState = ({
+  cursor,
+  nested,
+  selection,
+  trigger,
+}: Pick<
+  OrderedReentryHistory,
+  `cursor` | `nested` | `selection` | `trigger`
+>) =>
+  `${cursor ? `cursor` : `prefix`}: nested ${nested}: ${selection}: ${trigger} candidate`
+const orderedReentryRows = ({ base, count }: OrderedReentryHistory) =>
+  Array.from({ length: count }, (_, n) => ({
+    id: `reentry-${n}`,
+    value: base + n,
+    enabled: true,
+  }))
+const orderedReentryLaw = `An ordered local selection never resends reentrantly published keys and preserves its unaffected prefix.`
+const orderedReentryReachLaw = `The constructed outer indexed request invokes and returns from its selected nested snapshot during its stable predicate evaluation.`
+const requiredOrderedReentry = new WeakMap<OrderedReentryHistory, string>()
+oracleProperty({
+  id: `subscription-lifecycle.ordered-read-reentry`,
+  law: {
+    statement: orderedReentryLaw,
+    authority: `CollectionSubscription.requestLimitedSnapshot's documented no-resend contract (Note 2), requestSnapshot's no-resend contract and Collection.subscribeChanges' per-key causal batches. The existing publication-selection owner governs sequential unseen-prefix selection.`,
+    limits: `One ascending BTree index over three through five finite numeric rows. One stable nested predicate reenters one ordinary or ordered snapshot selecting all, first, last or no rows, during the first or second outer candidate; the outer limit is one less than the source count. Both adapter results are literal true. Inner-published members may count toward the overlapping outer prefix or it may refill; no new concurrency-fill promise is made. Empty callback batches, source writes, replay, cleanup and external providers retain their separate owners.`,
+  },
+  owns: [
+    `src/collection/subscription.ts#CollectionSubscription.requestLimitedSnapshot`,
+    `src/collection/subscription.ts#CollectionSubscription.requestSnapshot`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      base: fc.integer({ min: -50, max: 50 }),
+      count: fc.integer({ min: 3, max: 5 }),
+      cursor: fc.boolean(),
+      nested: fc.constantFrom(`ordinary` as const, `ordered` as const),
+      selection: fc.constantFrom(
+        `all` as const,
+        `first` as const,
+        `last` as const,
+        `empty` as const,
+      ),
+      trigger: fc.constantFrom(`first` as const, `later` as const),
+    }),
+    runs: 24,
+    fixedSeeds: [20261201],
+    states: orderedReentryCases.map(orderedReentryState),
+    constructed: orderedReentryCases.map((shape) => ({
+      name: orderedReentryState(shape),
+      enters: [orderedReentryState(shape)],
+      build(sample: OrderedReentryHistory) {
+        const history = { ...sample, ...shape }
+        requiredOrderedReentry.set(history, orderedReentryState(shape))
+        return history
+      },
+    })),
+    fixed: orderedReentryCases.map((shape) => ({
+      name: `${orderedReentryState(shape)} retains one occurrence per selected key`,
+      history: { base: 0, count: 3, ...shape },
+    })),
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredState:
+      requiredOrderedReentry.get(history) ?? orderedReentryState(history),
+  }),
+  model(history) {
+    const rows = orderedReentryRows(history)
+    const inner =
+      history.nested === `ordinary`
+        ? rows.filter(
+            (_row, n) =>
+              history.selection === `all` ||
+              (history.selection === `first` && n === 0) ||
+              (history.selection === `last` && n === rows.length - 1),
+          )
+        : selectUnseenOrderedRows(
+            rows,
+            history.selection === `all` ? history.count : 1,
+            history.selection === `last` || history.selection === `empty`
+              ? {
+                  kind: `numeric`,
+                  value:
+                    history.base +
+                    history.count -
+                    Number(history.selection === `last`),
+                }
+              : undefined,
+          )
+    const published = new Set(inner.map(({ id }) => id))
+    const outer = selectUnseenOrderedRows(
+      rows.filter(({ id }) => !published.has(id)),
+      history.count - 1,
+      history.cursor ? { kind: `numeric`, value: history.base } : undefined,
+    )
+    const concurrentOuter = selectUnseenOrderedRows(
+      rows,
+      history.count - 1,
+      history.cursor ? { kind: `numeric`, value: history.base } : undefined,
+    ).filter(({ id }) => !published.has(id))
+    return {
+      snapshots: [concurrentOuter, outer].map((selected) =>
+        [inner, selected]
+          .filter((batch) => batch.length > 0)
+          .map((batch) =>
+            batch
+              .map((row) => ({ type: `insert`, key: row.id, value: row }))
+              .sort((left, right) => left.key.localeCompare(right.key)),
+          ),
+      ),
+      loads: 2,
+      results: 1,
+      error: undefined,
+    }
+  },
+  async driver(history, observe) {
+    const { base, count, cursor, nested, selection, trigger } = history
+    type ReentryRow = LimitedSnapshotRow & {
+      gate: { readonly accept: boolean }
+    }
+    const frame = { armed: false, entered: false, finished: false }
+    let runNested = () => {}
+    let loads = 0
+    let results = 0
+    let error: string | undefined
+    const snapshots: Array<
+      Array<{
+        type: string
+        key: string
+        value: ReturnType<typeof copyLimitedSnapshotRow>
+      }>
+    > = []
+    const collection = createCollection<ReentryRow>({
+      getKey: ({ id }) => id,
+      autoIndex: `off`,
+      syncMode: `on-demand`,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          begin()
+          for (const row of orderedReentryRows(history))
+            write({
+              type: `insert`,
+              value: {
+                ...row,
+                gate: {
+                  get accept() {
+                    if (
+                      frame.armed &&
+                      !frame.entered &&
+                      row.id === `reentry-${trigger === `first` ? 0 : 1}`
+                    ) {
+                      frame.entered = true
+                      runNested()
+                      frame.finished = true
+                    }
+                    return true
+                  },
+                },
+              },
+            })
+          commit()
+          markReady()
+          return {
+            loadSubset() {
+              loads++
+              return true
+            },
+            unloadSubset() {},
+          }
+        },
+      },
+    })
+    collection.startSyncImmediate()
+    const index = collection.createIndex((row) => row.value, {
+      indexType: BTreeIndex,
+    })
+    const subscription = collection.subscribeChanges(
+      (changes) => {
+        if (changes.length === 0) return
+        snapshots.push(
+          changes
+            .map(({ type, key, value }) => ({
+              type,
+              key: String(key),
+              value: copyLimitedSnapshotRow(value),
+            }))
+            .sort((left, right) => left.key.localeCompare(right.key)),
+        )
+      },
+      {
+        includeInitialState: false,
+        whereExpression: new Func(`eq`, [
+          new PropRef([`gate`, `accept`]),
+          new Value(true),
+        ]),
+      },
+    )
+    subscription.setOrderByIndex(index)
+    runNested = () => {
+      if (nested === `ordinary`) {
+        const id =
+          selection === `first`
+            ? `reentry-0`
+            : selection === `last`
+              ? `reentry-${count - 1}`
+              : `absent`
+        subscription.requestSnapshot(
+          selection === `all`
+            ? {}
+            : {
+                where: new Func(`eq`, [new PropRef([`id`]), new Value(id)]),
+              },
+        )
+      } else
+        subscription.requestLimitedSnapshot({
+          orderBy: valueOrderBy(),
+          limit: selection === `all` ? count : 1,
+          minValues:
+            selection === `last` || selection === `empty`
+              ? [base + count - Number(selection === `last`)]
+              : undefined,
+        })
+    }
+    try {
+      frame.armed = true
+      try {
+        subscription.requestLimitedSnapshot({
+          orderBy: valueOrderBy(),
+          limit: count - 1,
+          minValues: cursor ? [base] : undefined,
+          onLoadSubsetResult() {
+            results++
+          },
+        })
+      } catch (reason) {
+        error =
+          reason instanceof Error
+            ? `${reason.name}: ${reason.message}`
+            : String(reason)
+      } finally {
+        frame.armed = false
+      }
+      observe(`returned`, { snapshots, loads, results, error })
+      if (frame.finished) observe(`reach`, orderedReentryState(history))
+    } finally {
+      frame.armed = false
+      subscription.unsubscribe()
+      await collection.cleanup()
+    }
+  },
+  check(history, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === history.requiredState,
+      )
+    )
+      return violation(
+        `ordered predicate reentry`,
+        `The constructed indexed request did not finish its nested snapshot.`,
+        orderedReentryReachLaw,
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `returned`,
+    )?.value
+    return expected.snapshots.some(
+      (snapshots) =>
+        JSON.stringify(actual) === JSON.stringify({ ...expected, snapshots }),
+    )
+      ? pass
+      : violation(
+          `returned`,
+          `The outer selection resent a published key or lost its unaffected prefix.`,
+          orderedReentryLaw,
+          { expected, actual },
+        )
+  },
+  calibrations: orderedReentryCases.map((shape) => ({
+    name: `${orderedReentryState(shape)} rejects missing nested snapshot`,
+    law: orderedReentryReachLaw,
+    history: { constructed: orderedReentryState(shape) },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/**
+ * A source edit during indexed selection can remove an already-selected row
+ * or replace its value. An earlier candidate may have passed the predicate or
+ * even been read for the outgoing snapshot. When the edit makes that row leave
+ * the predicate, the old value must stay out of the snapshot.
+ *
+ * The model applies the authored edit to a source array and computes source
+ * delivery from predicate membership. A matching replacement is already
+ * delivered before the snapshot unless source publication is deferred.
+ * Deferred publication installs the edit before local selection finishes and
+ * delivers its change after the snapshot. An all-future subscription receives an
+ * unseen delete when a row leaves or disappears. The snapshot can count the
+ * affected candidate in the original prefix or refill from remaining matching
+ * rows. The driver records each nonempty batch before method return, along
+ * with its payloads and the source's final rows. It also compares the complete
+ * batch trace after deferred source delivery. Rank changes can move an earlier
+ * candidate below the cursor or within the prefix; both use installed values.
+ */
+type OrderedSourceEdit =
+  | `delete`
+  | `retain match`
+  | `leave match`
+  | `equal`
+  | `move below cursor`
+  | `move within prefix`
+type OrderedSourceEditAction = {
+  at: `predicate` | `value`
+  rank: number
+  target?: {
+    rank: number | `outside prefix`
+    edit: OrderedSourceEdit
+    reuse?: boolean
+  }
+}
+const orderedSourceEditActions = {
+  'control first': { at: `predicate`, rank: 0 },
+  'control later': { at: `predicate`, rank: 1 },
+  'delete first': {
+    at: `predicate`,
+    rank: 0,
+    target: { rank: 0, edit: `delete` },
+  },
+  'delete current later': {
+    at: `predicate`,
+    rank: 1,
+    target: { rank: 1, edit: `delete` },
+  },
+  'delete earlier later': {
+    at: `predicate`,
+    rank: 1,
+    target: { rank: 0, edit: `delete` },
+  },
+  'control later value read': { at: `value`, rank: 1 },
+  'delete current during value read': {
+    at: `value`,
+    rank: 0,
+    target: { rank: 0, edit: `delete` },
+  },
+  'delete earlier during later value read': {
+    at: `value`,
+    rank: 1,
+    target: { rank: 0, edit: `delete` },
+  },
+  'earlier row retains match during predicate': {
+    at: `predicate`,
+    rank: 1,
+    target: { rank: 0, edit: `retain match` },
+  },
+  'earlier row leaves match during predicate': {
+    at: `predicate`,
+    rank: 1,
+    target: { rank: 0, edit: `leave match` },
+  },
+  'earlier row retains match during value read': {
+    at: `value`,
+    rank: 1,
+    target: { rank: 0, edit: `retain match` },
+  },
+  'earlier row leaves match during value read': {
+    at: `value`,
+    rank: 1,
+    target: { rank: 0, edit: `leave match` },
+  },
+  'reused earlier row remains matching during value read': {
+    at: `value`,
+    rank: 1,
+    target: { rank: 0, edit: `retain match`, reuse: true },
+  },
+  'reused earlier row leaves match during predicate': {
+    at: `predicate`,
+    rank: 1,
+    target: { rank: 0, edit: `leave match`, reuse: true },
+  },
+  'reused earlier row leaves match during value read': {
+    at: `value`,
+    rank: 1,
+    target: { rank: 0, edit: `leave match`, reuse: true },
+  },
+  'equal update during value read': {
+    at: `value`,
+    rank: 1,
+    target: { rank: 0, edit: `equal` },
+  },
+  'unrelated update during value read': {
+    at: `value`,
+    rank: 1,
+    target: { rank: `outside prefix`, edit: `retain match` },
+  },
+  'earlier row move below cursor during predicate': {
+    at: `predicate`,
+    rank: 1,
+    target: { rank: 0, edit: `move below cursor` },
+  },
+  'reused earlier row move below cursor during predicate': {
+    at: `predicate`,
+    rank: 1,
+    target: { rank: 0, edit: `move below cursor`, reuse: true },
+  },
+  'earlier row move within prefix during predicate': {
+    at: `predicate`,
+    rank: 1,
+    target: { rank: 0, edit: `move within prefix` },
+  },
+  'reused earlier row move within prefix during predicate': {
+    at: `predicate`,
+    rank: 1,
+    target: { rank: 0, edit: `move within prefix`, reuse: true },
+  },
+  'earlier row move below cursor during value': {
+    at: `value`,
+    rank: 1,
+    target: { rank: 0, edit: `move below cursor` },
+  },
+  'reused earlier row move below cursor during value': {
+    at: `value`,
+    rank: 1,
+    target: { rank: 0, edit: `move below cursor`, reuse: true },
+  },
+  'earlier row move within prefix during value': {
+    at: `value`,
+    rank: 1,
+    target: { rank: 0, edit: `move within prefix` },
+  },
+  'reused earlier row move within prefix during value': {
+    at: `value`,
+    rank: 1,
+    target: { rank: 0, edit: `move within prefix`, reuse: true },
+  },
+} satisfies Record<string, OrderedSourceEditAction>
+type OrderedSourceEditName = keyof typeof orderedSourceEditActions
+const orderedSourceEditNames = Object.keys(
+  orderedSourceEditActions,
+) as Array<OrderedSourceEditName>
+type OrderedSourceEditHistory = {
+  base: number
+  count: number
+  cursor: boolean
+  allFuture: boolean
+  deferred: boolean
+  action: OrderedSourceEditName
+}
+const orderedSourceEditCases = [false, true].flatMap((cursor) =>
+  [false, true].flatMap((allFuture) =>
+    [false, true].flatMap((deferred) =>
+      orderedSourceEditNames.map((action) => ({
+        cursor,
+        allFuture,
+        deferred,
+        action,
+      })),
+    ),
+  ),
+)
+const orderedSourceEditState = ({
+  cursor,
+  allFuture,
+  deferred,
+  action,
+}: Pick<
+  OrderedSourceEditHistory,
+  `cursor` | `allFuture` | `deferred` | `action`
+>) =>
+  `${cursor ? `cursor` : `prefix`}: ${allFuture ? `all future` : `tracked`}: ${deferred ? `deferred` : `immediate`}: ${action}`
+type OrderedSourceEditValue = LimitedSnapshotRow & { payload: string }
+const copyOrderedSourceEditValue = (row: OrderedSourceEditValue | undefined) =>
+  row && {
+    id: row.id,
+    value: row.value,
+    enabled: row.enabled,
+    payload: row.payload,
+  }
+const orderedSourceEditLaw = `An indexed local snapshot publishes only installed matching row values after a synchronous source edit during selection, while preserving source-edit delivery and its unaffected prefix.`
+const orderedSourceEditReachLaw = `The constructed indexed request reaches its selected predicate or value read and completes its source action.`
+const requiredOrderedSourceEdit = new WeakMap<
+  OrderedSourceEditHistory,
+  string
+>()
+oracleProperty({
+  id: `subscription-lifecycle.ordered-read-source-deletion`,
+  law: {
+    statement: orderedSourceEditLaw,
+    authority: `CollectionSubscription.requestLimitedSnapshot promises matching source rows and no resends. Collection.subscribeChanges and the source-filter-membership law govern per-key delivery when an edit remains inside or leaves the predicate.`,
+    limits: `One ascending BTree index over three through five distinct finite numeric rows. A stable nested predicate getter or virtual field getter commits at most one source deletion or update. Matching, leaving, equal, unrelated and rank-changing updates cover fresh and reused row values, prefix/cursor and tracked/all-future subscription modes, and immediate/deferred source publication. No optimistic hold, replay, cleanup or external-provider claim. Concurrent prefix refill remains free.`,
+  },
+  owns: [
+    `src/collection/subscription.ts#CollectionSubscription.requestLimitedSnapshot`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      base: fc.integer({ min: -50, max: 50 }),
+      count: fc.integer({ min: 3, max: 5 }),
+      cursor: fc.boolean(),
+      allFuture: fc.boolean(),
+      deferred: fc.boolean(),
+      action: fc.constantFrom(...orderedSourceEditNames),
+    }),
+    runs: 24,
+    fixedSeeds: [20261201],
+    states: orderedSourceEditCases.map(orderedSourceEditState),
+    constructed: orderedSourceEditCases.map((shape) => ({
+      name: orderedSourceEditState(shape),
+      enters: [orderedSourceEditState(shape)],
+      build(sample: OrderedSourceEditHistory) {
+        const history = { ...sample, ...shape }
+        requiredOrderedSourceEdit.set(history, orderedSourceEditState(shape))
+        return history
+      },
+    })),
+    fixed: orderedSourceEditCases.map((shape) => ({
+      name: `${orderedSourceEditState(shape)} preserves installed snapshot rows`,
+      history: { base: 0, count: 3, ...shape },
+    })),
+  },
+  resolve(history) {
+    const { at, rank, target }: OrderedSourceEditAction =
+      orderedSourceEditActions[history.action]
+    return {
+      ...history,
+      trigger: { at, rank },
+      edit: target && {
+        ...target,
+        rank:
+          target.rank === `outside prefix` ? history.count - 1 : target.rank,
+      },
+      requiredState:
+        requiredOrderedSourceEdit.get(history) ??
+        orderedSourceEditState(history),
+    }
+  },
+  model(history) {
+    const rows: Array<OrderedSourceEditValue> = Array.from(
+      { length: history.count },
+      (_, n) => ({
+        id: `source-edit-${n}`,
+        value: history.base + n,
+        enabled: true,
+        payload: `original`,
+      }),
+    )
+    const target = history.edit?.edit === `equal` ? undefined : history.edit
+    const before = target && rows[target.rank]
+    const kind = target?.edit
+    const after =
+      before && kind !== `delete`
+        ? {
+            ...before,
+            value:
+              kind === `move below cursor`
+                ? history.base - 1
+                : kind === `move within prefix`
+                  ? history.base + 1.5
+                  : before.value,
+            enabled: kind !== `leave match`,
+            payload: `replacement`,
+          }
+        : undefined
+    const source = [...rows]
+    if (target) source.splice(target.rank, 1, ...(after ? [after] : []))
+    const cursor = history.cursor
+      ? { kind: `numeric` as const, value: history.base }
+      : undefined
+    const limit = history.count - 1
+    // Source delivery may reserve a matching edit before selection finishes.
+    // With deferred delivery, the local snapshot instead sees that installed
+    // row. Original-prefix survivors and a fresh prefix are both permitted;
+    // either must use current values and obey the cursor and predicate.
+    const eligible = (row: OrderedSourceEditValue) =>
+      row.enabled &&
+      (!history.cursor || row.value! >= history.base) &&
+      (history.deferred || row !== after)
+    const initial = selectUnseenOrderedRows(rows, limit, cursor)
+      .flatMap((row) => source.filter((current) => current.id === row.id))
+      .filter(eligible)
+    const fresh = selectUnseenOrderedRows(
+      source.filter(eligible).sort((left, right) => left.value! - right.value!),
+      limit,
+      cursor,
+    )
+    const sourceBatch = (selected: ReadonlyArray<LimitedSnapshotRow>) =>
+      after?.enabled
+        ? [
+            {
+              type:
+                history.allFuture || selected.some((row) => row.id === after.id)
+                  ? `update`
+                  : `insert`,
+              key: after.id,
+              value: after,
+            },
+          ]
+        : before && history.allFuture
+          ? [{ type: `delete`, key: before.id, value: before }]
+          : []
+    const nonempty = <T>(batches: Array<Array<T>>) =>
+      batches.filter((batch) => batch.length > 0)
+    return {
+      publications: [initial, fresh].map((selected) => {
+        const snapshot = selected
+          .map((row) => ({ type: `insert`, key: row.id, value: row }))
+          .sort((left, right) => left.key.localeCompare(right.key))
+        const editBatch = sourceBatch(history.deferred ? selected : [])
+        const returned = nonempty(
+          history.deferred ? [snapshot] : [editBatch, snapshot],
+        )
+        return {
+          returned,
+          delivered: history.deferred
+            ? nonempty([...returned, editBatch])
+            : returned,
+        }
+      }),
+      source,
+      loads: 1,
+      results: 1,
+      error: undefined,
+    }
+  },
+  async driver(history, observe) {
+    type SourceEditRow = OrderedSourceEditValue & {
+      gate: { readonly accept: boolean }
+    }
+    const { base, count, cursor, allFuture, deferred, trigger, edit } = history
+    const limit = count - 1
+    const frame = { armed: false, entered: false, finished: false }
+    const predicates = new Set<number>()
+    const valueReads = new Set<number>()
+    const initialRows: Array<SourceEditRow> = []
+    let writtenRow: SourceEditRow | undefined
+    let applyEdit = (_target: NonNullable<typeof edit>) => {}
+    function performEdit() {
+      frame.entered = true
+      if (edit) applyEdit(edit)
+      frame.finished = true
+    }
+    let loads = 0
+    let results = 0
+    let error: string | undefined
+    const batches: Array<
+      Array<{
+        type: string
+        key: string
+        value: ReturnType<typeof copyOrderedSourceEditValue>
+      }>
+    > = []
+    const collection = createCollection<SourceEditRow>({
+      getKey: ({ id }) => id,
+      autoIndex: `off`,
+      syncMode: `on-demand`,
+      sync: {
+        rowUpdateMode: `full`,
+        sync({ begin, write, commit, markReady }) {
+          applyEdit = ({ rank, edit: mutation, reuse }) => {
+            const id = `source-edit-${rank}`
+            begin()
+            if (mutation === `delete`) write({ type: `delete`, key: id })
+            else {
+              const enabled = mutation !== `leave match`
+              const stored = initialRows[rank]!
+              const replacement: SourceEditRow = {
+                id,
+                value:
+                  mutation === `move below cursor`
+                    ? base - 1
+                    : mutation === `move within prefix`
+                      ? base + 1.5
+                      : base + rank,
+                enabled,
+                payload: mutation === `equal` ? `original` : `replacement`,
+                gate: { accept: enabled },
+              }
+              if (reuse) {
+                const previousValue = { ...stored }
+                Object.assign(stored, replacement)
+                write({ type: `update`, value: stored, previousValue })
+                writtenRow = stored
+              } else {
+                write({ type: `update`, value: replacement })
+                writtenRow = replacement
+              }
+            }
+            commit()
+          }
+          begin()
+          for (let n = 0; n < count; n++) {
+            const row: SourceEditRow = {
+              id: `source-edit-${n}`,
+              value: base + n,
+              enabled: true,
+              payload: `original`,
+              gate: {
+                get accept() {
+                  if (frame.armed) {
+                    predicates.add(n)
+                    if (
+                      !frame.entered &&
+                      trigger.at === `predicate` &&
+                      n === trigger.rank
+                    )
+                      performEdit()
+                  }
+                  return true
+                },
+              },
+            }
+            // The authored getter returns a stable absent virtual value. All
+            // selected predicates must have run before a subsequent value
+            // read can start this action. The later cut also requires the
+            // earlier row's getter to have returned on its value read.
+            Object.defineProperty(row, `$collectionId`, {
+              get() {
+                if (frame.armed && predicates.size >= limit) {
+                  if (
+                    !frame.entered &&
+                    trigger.at === `value` &&
+                    n === trigger.rank &&
+                    (n === 0 || valueReads.has(0))
+                  )
+                    performEdit()
+                  valueReads.add(n)
+                }
+                return undefined
+              },
+            })
+            initialRows.push(row)
+            write({ type: `insert`, value: row })
+          }
+          commit()
+          markReady()
+          return {
+            loadSubset() {
+              loads++
+              return true
+            },
+            unloadSubset() {},
+          }
+        },
+      },
+    })
+    collection.startSyncImmediate()
+    const index = collection.createIndex((row) => row.value, {
+      indexType: BTreeIndex,
+    })
+    const subscription = collection.subscribeChanges(
+      (changes) => {
+        if (changes.length > 0)
+          batches.push(
+            changes
+              .map(({ type, key, value }) => ({
+                type,
+                key: String(key),
+                value: copyOrderedSourceEditValue(value),
+              }))
+              .sort((left, right) => left.key.localeCompare(right.key)),
+          )
+      },
+      {
+        ...(allFuture ? { includeInitialState: false } : {}),
+        whereExpression: new Func(`eq`, [
+          new PropRef([`gate`, `accept`]),
+          new Value(true),
+        ]),
+      },
+    )
+    subscription.setOrderByIndex(index)
+    const publication = deferred ? collection._deferPublication() : undefined
+    try {
+      frame.armed = true
+      try {
+        subscription.requestLimitedSnapshot({
+          orderBy: valueOrderBy(),
+          limit,
+          minValues: cursor ? [base] : undefined,
+          onLoadSubsetResult() {
+            results++
+          },
+        })
+      } catch (reason) {
+        error =
+          reason instanceof Error
+            ? `${reason.name}: ${reason.message}`
+            : String(reason)
+      } finally {
+        frame.armed = false
+      }
+      const source = [...collection.values()].map(copyOrderedSourceEditValue)
+      observe(`returned`, {
+        batches: batches.map((batch) => [...batch]),
+        source,
+        loads,
+        results,
+        error,
+      })
+      publication?.publish()
+      observe(`delivered`, batches)
+      if (
+        frame.finished &&
+        (!edit ||
+          collection.base.get(`source-edit-${edit.rank}`) === writtenRow)
+      )
+        observe(`reach`, orderedSourceEditState(history))
+    } finally {
+      frame.armed = false
+      publication?.discard()
+      subscription.unsubscribe()
+      await collection.cleanup()
+    }
+  },
+  check(history, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === history.requiredState,
+      )
+    )
+      return violation(
+        `indexed source deletion`,
+        `The constructed indexed selection did not complete its source action.`,
+        orderedSourceEditReachLaw,
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `returned`,
+    )?.value
+    const delivered = trace.find(
+      ({ checkpoint }) => checkpoint === `delivered`,
+    )?.value
+    const { publications, ...result } = expected
+    return publications.some(
+      (publication) =>
+        JSON.stringify(actual) ===
+          JSON.stringify({ batches: publication.returned, ...result }) &&
+        JSON.stringify(delivered) === JSON.stringify(publication.delivered),
+    )
+      ? pass
+      : violation(
+          `returned`,
+          `The indexed snapshot published a missing or stale source row, or changed its unaffected publication.`,
+          orderedSourceEditLaw,
+          { expected, actual },
+        )
+  },
+  calibrations: orderedSourceEditCases.map((shape) => ({
+    name: `${orderedSourceEditState(shape)} rejects missing source-action reach`,
+    law: orderedSourceEditReachLaw,
+    history: { constructed: orderedSourceEditState(shape) },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/**
+ * A snapshot composes the subscription predicate with its requested predicate.
+ * Its local result is predicate-only unless boundedPrefix explicitly requests
+ * ordered local selection. Provider order/limit hints do not silently narrow a
+ * local snapshot. optimizedOnly reports unavailable instead of scanning;
+ * onUnoptimized deliberately probes the index and then permits the fallback.
+ *
+ * This is the existing local-selection and callback-retirement contract, now
+ * crossed with request options. The array model computes matching rows without
+ * production classifiers. The receiving driver records callback payloads,
+ * return values, exact adapter predicate masks and original-predicate release.
+ * It compares at method return and after release, including throws as data so
+ * a mutation cannot be credited merely for crashing the test runner.
+ * A bounded failed-replay prelude retains older callback rows. The next
+ * snapshot must update those rows from the installed source, including their
+ * previous values, rather than suppressing them as already delivered.
+ */
+const snapshotBoundaryPaths = [
+  `full`,
+  `explicit`,
+  `subscription predicate`,
+  `request predicate`,
+  `composed predicates`,
+  `provider prefix only`,
+  `bounded local prefix`,
+  `optimized unavailable`,
+  `optimized available`,
+  `fallback`,
+  `fallback after optimized-only`,
+  `release exact predicate`,
+  `release during load`,
+  `release in result`,
+  `release before fallback`,
+  `optimized probe succeeds`,
+  `repeat explicit`,
+  `retained row`,
+] as const
+
+type SnapshotBoundaryHistory = {
+  path: (typeof snapshotBoundaryPaths)[number]
+  base: number
+  limit: number
+}
+const snapshotBoundaryLaw = `Snapshots preserve composed predicates, local selection, provider request data, optimized-only admission and original-predicate release.`
+const snapshotBoundaryReachLaw = `Every constructed snapshot reaches its named options boundary.`
+const requiredSnapshotBoundaryPath = new WeakMap<
+  SnapshotBoundaryHistory,
+  SnapshotBoundaryHistory[`path`]
+>()
+const snapshotBoundaryConstructions = snapshotBoundaryPaths.map((path) => ({
+  name: path,
+  enters: [path],
+  build(sample: SnapshotBoundaryHistory): SnapshotBoundaryHistory {
+    const history = { ...sample, path }
+    requiredSnapshotBoundaryPath.set(history, path)
+    return history
+  },
+}))
+const snapshotBoundaryRows = (
+  { base }: SnapshotBoundaryHistory,
+  replacement = false,
+) =>
+  [0, 1, 2, 3, 4].map((n) => ({
+    id: `row-${n}`,
+    value: base + n + (replacement ? 10 : 0),
+    enabled: n !== 2,
+  }))
+
+oracleProperty({
+  id: `subscription-lifecycle.snapshot-boundary`,
+  law: {
+    statement: snapshotBoundaryLaw,
+    authority: `CollectionSubscription.requestSnapshot and RequestSnapshotOptions; ARCHITECTURE.md, Ordered requests, continuation and recovery (predicate-only local snapshots and boundedPrefix), Demand grouping and ownership (original request identity), and Replay participants (callback retirement).`,
+    limits: `Five ascending numeric rows, one boolean subscription predicate, one numeric request predicate, a finite optional prefix, literal-true request results and one original-predicate release. One held failed-replay prelude supplies retained rows; broader replay and source lifetimes stay with the adjacent lifecycle publication properties.`,
+  },
+  owns: [
+    `src/collection/subscription.ts#CollectionSubscription.requestSnapshot`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      path: fc.constantFrom(...snapshotBoundaryPaths),
+      base: fc.integer({ min: -50, max: 50 }),
+      limit: fc.integer({ min: 1, max: 3 }),
+    }),
+    runs: 32,
+    fixedSeeds: [20261201],
+    states: snapshotBoundaryPaths,
+    constructed: snapshotBoundaryConstructions,
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredPath: requiredSnapshotBoundaryPath.get(history) ?? history.path,
+  }),
+  model(history) {
+    const subscriptionPredicate =
+      history.path === `subscription predicate` ||
+      history.path === `composed predicates` ||
+      history.path === `release exact predicate` ||
+      history.path === `release during load`
+    const requestPredicate = ![
+      `full`,
+      `explicit`,
+      `subscription predicate`,
+      `provider prefix only`,
+      `bounded local prefix`,
+      `repeat explicit`,
+    ].includes(history.path)
+    const bounded = history.path === `bounded local prefix`
+    const unavailable = history.path === `optimized unavailable`
+    const retired =
+      history.path === `release during load` ||
+      history.path === `release in result` ||
+      history.path === `release before fallback`
+    const retained = history.path === `retained row`
+    const filtered = snapshotBoundaryRows(history, retained).filter(
+      (row) =>
+        (!subscriptionPredicate || row.enabled) &&
+        (!requestPredicate || row.value >= history.base + 1),
+    )
+    const selected =
+      unavailable || retired
+        ? []
+        : bounded
+          ? filtered.slice(0, history.limit)
+          : filtered
+    const provider = !bounded
+    return {
+      returned: retired || unavailable ? false : true,
+      nextFull: history.path === `full` ? false : undefined,
+      rows: selected.map((row) => ({
+        type: retained && row.id !== `row-0` ? `update` : `insert`,
+        key: row.id,
+        value: row,
+        ...(retained && row.id !== `row-0`
+          ? { previousValue: { ...row, value: row.value - 10 } }
+          : {}),
+      })),
+      loads: history.path === `repeat explicit` ? 2 : Number(provider),
+      results:
+        history.path === `full` || history.path === `release during load`
+          ? 0
+          : 1,
+      fallbacks:
+        history.path === `fallback` ||
+        history.path === `fallback after optimized-only`
+          ? 1
+          : 0,
+      unloads: history.path === `release exact predicate` || retired ? 1 : 0,
+      request: provider
+        ? {
+            where: snapshotBoundaryRows(history, retained).map(
+              (row) =>
+                (!subscriptionPredicate || row.enabled) &&
+                (!requestPredicate || row.value >= history.base + 1),
+            ),
+            ordered: history.path === `provider prefix only`,
+            finite: history.path === `provider prefix only`,
+            sameSubscription: true,
+          }
+        : undefined,
+    }
+  },
+  async driver(history, observe) {
+    const loads: Array<LoadSubsetOptions> = []
+    let unloads = 0
+    let results = 0
+    let fallbacks = 0
+    let sourceStarts = 0
+    let holdLoads = false
+    let writeReplacement = () => {}
+    const replay = createDeferred<void>()
+    void replay.promise.catch(() => {})
+    const batches: Array<unknown> = []
+    const subWhere = [
+      `subscription predicate`,
+      `composed predicates`,
+      `release exact predicate`,
+      `release during load`,
+    ].includes(history.path)
+      ? new Func<boolean>(`eq`, [new PropRef([`enabled`]), new Value(true)])
+      : undefined
+    const requestWhere = ![
+      `full`,
+      `explicit`,
+      `subscription predicate`,
+      `provider prefix only`,
+      `bounded local prefix`,
+      `repeat explicit`,
+    ].includes(history.path)
+      ? new Func<boolean>(`gte`, [
+          new PropRef([`value`]),
+          new Value(history.base + 1),
+        ])
+      : undefined
+    const bounded = history.path === `bounded local prefix`
+    const source = createCollection<LimitedSnapshotRow>({
+      getKey: ({ id }) => id,
+      autoIndex: `off`,
+      syncMode: bounded ? `eager` : `on-demand`,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          if (sourceStarts++ === 0) {
+            begin()
+            for (const row of snapshotBoundaryRows(history))
+              write({ type: `insert`, value: { ...row } })
+            commit()
+          }
+          writeReplacement = () => {
+            begin()
+            for (const row of snapshotBoundaryRows(history, true))
+              write({ type: `update`, value: { ...row } })
+            commit()
+          }
+          markReady()
+          return {
+            loadSubset(options) {
+              loads.push(options)
+              if (holdLoads) return replay.promise
+              if (history.path === `release during load`)
+                subscription.releaseSnapshot(requestWhere!)
+              return true
+            },
+            unloadSubset() {
+              unloads++
+            },
+          }
+        },
+      },
+    })
+    source.startSyncImmediate()
+    if (
+      bounded ||
+      history.path === `optimized available` ||
+      history.path === `optimized probe succeeds` ||
+      history.path === `provider prefix only`
+    )
+      source.createIndex((row) => row.value, { indexType: BTreeIndex })
+    const subscription = source.subscribeChanges(
+      (changes) =>
+        batches.push(
+          ...changes.map(({ type, key, value, previousValue }) => ({
+            type,
+            key,
+            value: copyLimitedSnapshotRow(value),
+            ...(previousValue === undefined
+              ? {}
+              : { previousValue: copyLimitedSnapshotRow(previousValue) }),
+          })),
+        ),
+      { includeInitialState: false, whereExpression: subWhere },
+    )
+    let returned: boolean | undefined
+    let nextFull: boolean | undefined
+    let error: string | undefined
+    try {
+      if (history.path === `retained row`) {
+        subscription.requestSnapshot({ where: requestWhere })
+        batches.length = 0
+        holdLoads = true
+        void source.reload().catch(() => {})
+        await flushPromises()
+        writeReplacement()
+        replay.reject(new Error(`retained replacement failed`))
+        await flushPromises()
+        subscription.releaseSnapshot(requestWhere!)
+        holdLoads = false
+        loads.length = 0
+        unloads = 0
+      }
+      try {
+        if (history.path === `full`) returned = subscription.requestSnapshot()
+        else
+          returned = subscription.requestSnapshot({
+            ...(requestWhere ? { where: requestWhere } : {}),
+            ...(history.path === `provider prefix only` || bounded
+              ? { orderBy: valueOrderBy(), limit: history.limit }
+              : {}),
+            ...(bounded ? { boundedPrefix: true } : {}),
+            optimizedOnly:
+              history.path === `optimized unavailable` ||
+              history.path === `optimized available` ||
+              history.path === `fallback after optimized-only`,
+            onLoadSubsetResult(_result, _options, release) {
+              results++
+              if (
+                history.path === `release in result` ||
+                history.path === `release before fallback`
+              )
+                release()
+            },
+            ...(history.path === `fallback` ||
+            history.path === `fallback after optimized-only` ||
+            history.path === `optimized probe succeeds` ||
+            history.path === `release before fallback`
+              ? {
+                  onUnoptimized() {
+                    fallbacks++
+                  },
+                }
+              : {}),
+          })
+        if (history.path === `full`) nextFull = subscription.requestSnapshot({})
+        if (history.path === `repeat explicit`) subscription.requestSnapshot({})
+        if (history.path === `release exact predicate`)
+          subscription.releaseSnapshot(requestWhere!)
+      } catch (failure) {
+        error = failure instanceof Error ? failure.message : String(failure)
+      }
+      const load = loads[0]
+      observe(`snapshot returned`, {
+        returned,
+        nextFull,
+        rows: batches,
+        loads: loads.length,
+        results,
+        fallbacks,
+        unloads,
+        request: load
+          ? {
+              where: snapshotBoundaryRows(
+                history,
+                history.path === `retained row`,
+              ).map(
+                (row) =>
+                  load.where === undefined ||
+                  evaluateReferenceExpression(load.where, row) === true,
+              ),
+              ordered:
+                load.orderBy?.length === 1 &&
+                load.orderBy[0]?.expression.type === `ref` &&
+                load.orderBy[0].expression.path.join(`.`) === `value`,
+              finite:
+                typeof load.limit === `number` &&
+                Number.isFinite(load.limit) &&
+                load.limit >= history.limit &&
+                load.limit <= history.limit + 5,
+              sameSubscription: load.subscription === subscription,
+            }
+          : undefined,
+        ...(error === undefined ? {} : { error }),
+      })
+      observe(`reach`, history.path)
+    } finally {
+      subscription.unsubscribe()
+      await source.cleanup()
+    }
+  },
+  check(history, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === history.requiredPath,
+      )
+    )
+      return violation(
+        `snapshot admission`,
+        `The generated snapshot options path was not observed.`,
+        snapshotBoundaryReachLaw,
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `snapshot returned`,
+    )?.value
+    return JSON.stringify(actual) === JSON.stringify(expected)
+      ? pass
+      : violation(
+          `snapshot returned`,
+          `The local snapshot or provider handoff disagreed with the independent predicate and admission laws.`,
+          snapshotBoundaryLaw,
+          { expected, actual },
+        )
+  },
+  calibrations: snapshotBoundaryConstructions.map(({ name }) => ({
+    name: `${name}: rejects missing snapshot reach`,
+    law: snapshotBoundaryReachLaw,
+    history: { constructed: name },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/**
+ * Source publication may execute a user getter or an earlier subscriber before
+ * it calls the target subscriber. Reentered local snapshot delivery must not
+ * cause the source batch to publish each key twice. Active predicate getters
+ * return stable values. Reentry is one snapshot or retirement action.
+ * This is the no-resend law at the source-to-snapshot receiving boundary.
+ *
+ * The model is the authored inserted array: one insert per source key. The
+ * recorder retains every nonempty callback and every occurrence; it never
+ * folds duplicate observations into a Map. The nested gate is premise control,
+ * not part of the compared payload. Broader getter behavior is outside this
+ * bounded source-filter history.
+ * The selected callback can instead unsubscribe or clean up the source. Neither
+ * retiring action permits the interrupted batch to call the target afterward.
+ * A root getter in a partial update runs while its new row is copied, before
+ * that write applies. Cleanup there abandons the transaction with AbortError.
+ * Insertion enrichment and receiving subscribers run after rows, metadata and
+ * indexes apply; retirement there preserves the literal-true applied receipt.
+ * The driver records those independent reads before retirement, the raw receipt
+ * carrier and its settlement, and the empty source after cleanup. Subscriber
+ * delivery withheld by retirement is separate from source application.
+ * Rows, index keys and metadata establish each probe's application cut. That
+ * is a receiving-path premise, not a promise about all getter evaluation times.
+ * The receiving variants are predicate evaluation, a stable root getter in
+ * production mode, and an earlier direct subscriber's change callback. The
+ * insertion root-getter stack probe reached event enrichment; partial updates
+ * read it while copying the new row before installation. Root getters arm only
+ * after the adapter has submitted its writes, so an admission-time read cannot
+ * silently substitute for a publication path. The earlier subscriber variant
+ * requires exactly one earlier callback before judging the target's delivery.
+ * That callback can retire a target whose nested predicate would then clean
+ * up the source. The stopped target cannot change the source's public rows
+ * or status. This observes source state, not a getter-read count.
+ * Cleanup can restart from its final public status event. That variant keeps
+ * the source ready again before the interrupted sender resumes, distinguishing
+ * sync-run ownership from a check of the current Collection status alone.
+ */
+const snapshotReentryLaw = `A local snapshot reentered during source publication does not duplicate the source batch's reserved keys.`
+const snapshotReentryReachLaw = `The source batch enters its selected receiving callback after write admission, at the constructed source-application cut, and performs the selected snapshot or retirement action.`
+type SnapshotReentryHistory = {
+  base: number
+  count: number
+  allFuture: boolean
+  update: boolean
+  retire: `none` | `unsubscribe` | `cleanup` | `cleanup restart`
+  stage: `predicate` | `root getter` | `prior subscriber`
+  predicateAfterRetirement: boolean
+}
+const snapshotReentryState = (
+  allFuture: boolean,
+  update: boolean,
+  retire: SnapshotReentryHistory[`retire`] = `none`,
+  stage: SnapshotReentryHistory[`stage`] = `predicate`,
+  predicateAfterRetirement = false,
+) =>
+  `${allFuture ? `all-future` : `tracked`} source ${update ? `update` : `insert`} reentry${retire === `none` ? `` : ` ${retire}`}${stage === `predicate` ? `` : ` ${stage}`}${predicateAfterRetirement && stage === `prior subscriber` && retire === `unsubscribe` ? ` retired predicate` : ``}`
+const snapshotReentryCases = [false, true]
+  .flatMap((allFuture) =>
+    [false, true].flatMap((update) =>
+      ([`none`, `unsubscribe`, `cleanup`, `cleanup restart`] as const).flatMap(
+        (retire) =>
+          ([`predicate`, `root getter`, `prior subscriber`] as const).map(
+            (stage) => ({ allFuture, update, retire, stage }),
+          ),
+      ),
+    ),
+  )
+  .flatMap((shape) =>
+    (shape.stage === `prior subscriber` && shape.retire === `unsubscribe`
+      ? [false, true]
+      : [false]
+    ).map((predicateAfterRetirement) => ({
+      ...shape,
+      predicateAfterRetirement,
+    })),
+  )
+const snapshotReentryRetirementLaw = `A receiving callback that retires the target subscription or sync run permits no later target callback for that source batch; a stopped target's predicate cannot change the source's public rows or status.`
+const snapshotReentryApplicationLaw = `Cleanup abandons a source transaction before its writes apply, while retirement after source application preserves its synchronous applied receipt; no abandoned continuation repopulates the cleaned source.`
+const requiredSnapshotReentryState = new WeakMap<
+  SnapshotReentryHistory,
+  string
+>()
+oracleProperty({
+  id: `subscription-lifecycle.snapshot-source-reentry`,
+  law: {
+    statement: snapshotReentryLaw,
+    authority: `CollectionSubscription.requestSnapshot's no-resend contract, Collection.subscribeChanges' per-key causal batches and SyncAppliedReceipt's visibility/abandonment contract; ARCHITECTURE.md, Coherent publication, Cleanup law 14, Replay participants' one-shot subscription teardown, and the existing snapshot-selection law above.`,
+    limits: `One on-demand source batch with one to three freshly matching keys (inserts or partial updates of nonmatching rows); receiving callbacks are a stable nested predicate getter in development, a production root value getter armed after write admission (at insertion enrichment or pre-installation partial-update copying), or one earlier direct subscriber. That earlier subscriber can unsubscribe a target whose nested predicate would then clean up the source. The callback makes one synchronous snapshot, unsubscribe, or cleanup, optionally restarting at the final cleaned-up status event. Controlled adapter results are literal true. Source-application observations include one explicit boolean index and row metadata. Compared row data are id, value and enabled.`,
+  },
+  owns: [
+    `src/collection/subscription.ts#CollectionSubscription.requestSnapshot`,
+    `src/collection/subscription.ts#CollectionSubscription.emitEvents`,
+    `src/collection/changes.ts#CollectionChangesManager.publishEvents`,
+    `src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`,
+    `src/collection/subscription.ts#CollectionSubscription.filterAndFlipChanges`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      base: fc.integer({ min: -100, max: 100 }),
+      count: fc.integer({ min: 1, max: 3 }),
+      allFuture: fc.boolean(),
+      update: fc.boolean(),
+      predicateAfterRetirement: fc.boolean(),
+      stage: fc.constantFrom(
+        `predicate` as const,
+        `root getter` as const,
+        `prior subscriber` as const,
+      ),
+      retire: fc.constantFrom(
+        `none` as const,
+        `unsubscribe` as const,
+        `cleanup` as const,
+        `cleanup restart` as const,
+      ),
+    }),
+    runs: 16,
+    fixedSeeds: [20261201],
+    states: snapshotReentryCases.map(
+      ({ allFuture, update, retire, stage, predicateAfterRetirement }) =>
+        snapshotReentryState(
+          allFuture,
+          update,
+          retire,
+          stage,
+          predicateAfterRetirement,
+        ),
+    ),
+    constructed: snapshotReentryCases.flatMap((shape) => {
+      const state = snapshotReentryState(
+        shape.allFuture,
+        shape.update,
+        shape.retire,
+        shape.stage,
+        shape.predicateAfterRetirement,
+      )
+      return Array.from(
+        { length: shape.predicateAfterRetirement ? 5 : 1 },
+        (_, index) => ({
+          name: shape.predicateAfterRetirement ? `${state}/${index}` : state,
+          enters: [state],
+          build: (sample: SnapshotReentryHistory) => {
+            const history = { ...sample, ...shape }
+            requiredSnapshotReentryState.set(history, state)
+            return history
+          },
+        }),
+      )
+    }),
+    fixed: snapshotReentryCases.map((shape) => ({
+      name: `${snapshotReentryState(shape.allFuture, shape.update, shape.retire, shape.stage, shape.predicateAfterRetirement)} ${shape.retire === `none` ? `publishes one insert` : `stops publication`}`,
+      history: { base: 0, count: 1, ...shape },
+    })),
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredState:
+      requiredSnapshotReentryState.get(history) ??
+      snapshotReentryState(
+        history.allFuture,
+        history.update,
+        history.retire,
+        history.stage,
+        history.predicateAfterRetirement,
+      ),
+  }),
+  model: ({
+    base,
+    count,
+    retire,
+    stage,
+    update,
+    predicateAfterRetirement,
+  }) => ({
+    beforeAction: {
+      rows: Array.from({ length: count }, (_, n) => ({
+        id: `nested-${n}`,
+        value: base + n - (stage === `root getter` && update ? 10 : 0),
+        enabled: !(stage === `root getter` && update),
+      })),
+      indexed:
+        stage === `root getter` && update
+          ? []
+          : Array.from({ length: count }, (_, n) => `nested-${n}`),
+      metadata: Array.from(
+        { length: count },
+        () => !(stage === `root getter` && update),
+      ),
+    },
+    rows:
+      retire === `none`
+        ? Array.from({ length: count }, (_, n) => ({
+            type: `insert`,
+            key: `nested-${n}`,
+            value: { id: `nested-${n}`, value: base + n, enabled: true },
+          }))
+        : [],
+    nonemptyBatches: retire === `none` ? 1 : 0,
+    afterRetiredTarget:
+      predicateAfterRetirement &&
+      stage === `prior subscriber` &&
+      retire === `unsubscribe`
+        ? {
+            status: `ready`,
+            rows: Array.from({ length: count }, (_, n) => ({
+              id: `nested-${n}`,
+              value: base + n,
+              enabled: true,
+            })),
+          }
+        : undefined,
+    loads: retire === `none` ? 1 : 0,
+    returned: retire === `none` ? true : undefined,
+    cleanupStatus:
+      retire === `cleanup restart`
+        ? `ready`
+        : retire === `cleanup`
+          ? `cleaned-up`
+          : undefined,
+    receipt:
+      (retire === `cleanup` || retire === `cleanup restart`) &&
+      stage === `root getter` &&
+      update
+        ? { kind: `promise`, outcome: `aborted` }
+        : { kind: `true`, outcome: `applied` },
+    afterCleanup:
+      retire === `cleanup` || retire === `cleanup restart`
+        ? {
+            rows: [],
+            indexes: 0,
+            metadata: Array.from({ length: count }, () => null),
+          }
+        : undefined,
+  }),
+  async driver(
+    { base, count, allFuture, update, retire, stage, predicateAfterRetirement },
+    observe,
+  ) {
+    type ReentryRow = LimitedSnapshotRow & {
+      gate: { readonly accept: boolean }
+    }
+    let sourceWrite = (
+      _rows: Array<ReentryRow>,
+      _type?: `insert` | `update`,
+    ) => {}
+    let loads = 0
+    const nested = {
+      entered: false,
+      afterAdmission: false,
+      writesSubmitted: false,
+      retired: false,
+    }
+    let returned: boolean | undefined
+    const cleanupWait: { promise?: Promise<void> } = {}
+    let unexpectedError: string | undefined
+    const sourceFailure = (error: unknown) => {
+      if (
+        (retire === `cleanup` || retire === `cleanup restart`) &&
+        error instanceof Error &&
+        error.name === `AbortError`
+      )
+        return
+      unexpectedError =
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error)
+    }
+    const rows: Array<{
+      type: string
+      key: string | number
+      value?: LimitedSnapshotRow
+    }> = []
+    let nonemptyBatches = 0
+    const receiving = { earlierCallbacks: 0, restarts: 0 }
+    const receipt = {
+      kind: `absent` as `absent` | `true` | `promise` | `invalid`,
+      outcome: `absent` as
+        `absent` | `pending` | `applied` | `aborted` | `failed`,
+    }
+    let readMetadata = (_key: string): unknown => undefined
+    const source = createCollection<ReentryRow>({
+      getKey: ({ id }) => id,
+      autoIndex: `off`,
+      syncMode: `on-demand`,
+      sync: {
+        sync({ begin, write, commit, markReady, metadata }) {
+          readMetadata = (key) => metadata!.row.get(key)
+          sourceWrite = (inserted, type = `insert`) => {
+            nested.writesSubmitted = false
+            begin()
+            for (const value of inserted) {
+              write({ type, value })
+              metadata!.row.set(value.id, value.enabled)
+            }
+            nested.writesSubmitted = true
+            receipt.kind = `absent`
+            receipt.outcome = `pending`
+            const result = commit()
+            receipt.kind =
+              result === true
+                ? `true`
+                : result instanceof Promise
+                  ? `promise`
+                  : `invalid`
+            if (result === true) receipt.outcome = `applied`
+            else if (result instanceof Promise)
+              void result.then(
+                () => {
+                  receipt.outcome = `applied`
+                },
+                (error: unknown) => {
+                  receipt.outcome =
+                    error instanceof Error && error.name === `AbortError`
+                      ? `aborted`
+                      : `failed`
+                  sourceFailure(error)
+                },
+              )
+          }
+          markReady()
+          return {
+            loadSubset() {
+              loads++
+              return true
+            },
+            unloadSubset() {},
+          }
+        },
+      },
+    })
+    source.startSyncImmediate()
+    const enabledIndex = source.createIndex((row) => row.enabled, {
+      indexType: BTreeIndex,
+    })
+    const sourceView = () => ({
+      rows: [...source.values()].map(copyLimitedSnapshotRow),
+      indexed: [...enabledIndex.lookup(`eq`, true)].sort(),
+      metadata: Array.from(
+        { length: count },
+        (_, n) => readMetadata(`nested-${n}`) ?? null,
+      ),
+    })
+    let beforeAction: ReturnType<typeof sourceView> | undefined
+    if (update)
+      sourceWrite(
+        Array.from({ length: count }, (_, n) => ({
+          id: `nested-${n}`,
+          value: base + n - 10,
+          enabled: false,
+          gate: { accept: false },
+        })),
+      )
+    const earlier =
+      stage === `prior subscriber`
+        ? source.subscribeChanges(
+            (changes) => {
+              if (changes.length === 0) return
+              receiving.earlierCallbacks++
+              reenter()
+            },
+            { includeInitialState: false },
+          )
+        : undefined
+    const subscription = source.subscribeChanges(
+      (changes) => {
+        if (changes.length > 0) nonemptyBatches++
+        rows.push(
+          ...changes.map(({ type, key, value }) => ({
+            type,
+            key,
+            value: copyLimitedSnapshotRow(value),
+          })),
+        )
+      },
+      {
+        includeInitialState: allFuture ? false : undefined,
+        whereExpression: new Func(`eq`, [
+          new PropRef([`gate`, `accept`]),
+          new Value(true),
+        ]),
+      },
+    )
+    const reenter = () => {
+      if (nested.entered) return
+      nested.entered = true
+      nested.afterAdmission = nested.writesSubmitted
+      beforeAction = sourceView()
+      if (retire === `unsubscribe`) {
+        subscription.unsubscribe()
+        nested.retired = true
+      } else if (retire === `cleanup` || retire === `cleanup restart`) {
+        cleanupWait.promise = source.cleanup()
+        void cleanupWait.promise.catch(sourceFailure)
+      } else returned = subscription.requestSnapshot({})
+    }
+    const stopRestart = source.on(`status:change`, ({ status }) => {
+      if (status === `cleaned-up` && retire === `cleanup restart`) {
+        source.startSyncImmediate()
+        receiving.restarts++
+      }
+    })
+    try {
+      // Production mode removes the dev-only checkReusedRow read. The root
+      // insertion getter then runs at event enrichment, as the stack probe
+      // established. Reads during write admission keep the action disarmed.
+      // A partial update copies its new row before installing that write.
+      if (stage === `root getter`) vi.stubEnv(`NODE_ENV`, `production`)
+      try {
+        sourceWrite(
+          Array.from({ length: count }, (_, n) => {
+            const value: ReentryRow = {
+              id: `nested-${n}`,
+              value: base + n,
+              enabled: true,
+              gate:
+                stage === `predicate` ||
+                (stage === `prior subscriber` && predicateAfterRetirement)
+                  ? {
+                      get accept() {
+                        if (stage === `predicate`) reenter()
+                        else if (nested.retired && !cleanupWait.promise) {
+                          cleanupWait.promise = source.cleanup()
+                          void cleanupWait.promise.catch(sourceFailure)
+                        }
+                        return true
+                      },
+                    }
+                  : { accept: true },
+            }
+            if (stage === `root getter`)
+              Object.defineProperty(value, `value`, {
+                enumerable: true,
+                get() {
+                  if (nested.writesSubmitted) reenter()
+                  return base + n
+                },
+              })
+            return value
+          }),
+          update ? `update` : `insert`,
+        )
+      } catch (error) {
+        sourceFailure(error)
+      } finally {
+        if (stage === `root getter`) vi.unstubAllEnvs()
+      }
+      if (cleanupWait.promise) await cleanupWait.promise.catch(sourceFailure)
+      await flushPromises()
+      observe(`source publication`, {
+        beforeAction,
+        // This law preserves multiplicity, not order between different keys.
+        rows: [...rows].sort((left, right) =>
+          String(left.key).localeCompare(String(right.key)),
+        ),
+        nonemptyBatches,
+        afterRetiredTarget:
+          predicateAfterRetirement &&
+          stage === `prior subscriber` &&
+          retire === `unsubscribe`
+            ? {
+                status: source.status,
+                rows: [...source.values()].map(copyLimitedSnapshotRow),
+              }
+            : undefined,
+        loads,
+        returned,
+        cleanupStatus:
+          retire === `cleanup` || retire === `cleanup restart`
+            ? source.status
+            : undefined,
+        receipt: { ...receipt },
+        // A retired index reference may retain its old snapshot. Cleanup owns
+        // the source's active index registry, not that external reference.
+        afterCleanup:
+          retire === `cleanup` || retire === `cleanup restart`
+            ? {
+                rows: [...source.values()].map(copyLimitedSnapshotRow),
+                indexes: source.getIndexMetadata().length,
+                metadata: Array.from(
+                  { length: count },
+                  (_, n) => readMetadata(`nested-${n}`) ?? null,
+                ),
+              }
+            : undefined,
+        ...(unexpectedError === undefined ? {} : { error: unexpectedError }),
+      })
+      if (
+        nested.entered &&
+        nested.afterAdmission &&
+        (stage !== `prior subscriber` || receiving.earlierCallbacks === 1) &&
+        (retire !== `cleanup restart` || receiving.restarts === 1) &&
+        loads === (retire === `none` ? 1 : 0)
+      )
+        observe(
+          `reach`,
+          snapshotReentryState(
+            allFuture,
+            update,
+            retire,
+            stage,
+            predicateAfterRetirement,
+          ),
+        )
+    } finally {
+      stopRestart()
+      subscription.unsubscribe()
+      earlier?.unsubscribe()
+      await source.cleanup()
+    }
+  },
+  check(history, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === history.requiredState,
+      )
+    )
+      return violation(
+        `source receiving callback`,
+        `The selected receiving callback did not perform its action after write admission.`,
+        snapshotReentryReachLaw,
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `source publication`,
+    )?.value
+    const application = (value: unknown) => {
+      const observed = value as typeof expected | undefined
+      return (
+        observed && {
+          receipt: observed.receipt,
+          afterCleanup: observed.afterCleanup,
+        }
+      )
+    }
+    if (
+      JSON.stringify((actual as typeof expected | undefined)?.beforeAction) !==
+      JSON.stringify(expected.beforeAction)
+    )
+      return violation(
+        `source receiving callback`,
+        `The receiving probe did not enter its constructed source-application cut.`,
+        snapshotReentryReachLaw,
+      )
+    if (
+      JSON.stringify(application(actual)) !==
+      JSON.stringify(application(expected))
+    )
+      return violation(
+        `source application`,
+        `Source rows, index, metadata, receipt or cleanup state disagreed with application before retirement.`,
+        snapshotReentryApplicationLaw,
+        { expected: application(expected), actual: application(actual) },
+      )
+    return JSON.stringify(actual) === JSON.stringify(expected)
+      ? pass
+      : violation(
+          `source publication`,
+          `Source publication and its receiving callback disagreed with key multiplicity or retirement.`,
+          history.retire === `none`
+            ? snapshotReentryLaw
+            : snapshotReentryRetirementLaw,
+          { expected, actual },
+        )
+  },
+  calibrations: snapshotReentryCases.flatMap((shape) => {
+    const state = snapshotReentryState(
+      shape.allFuture,
+      shape.update,
+      shape.retire,
+      shape.stage,
+      shape.predicateAfterRetirement,
+    )
+    return Array.from(
+      { length: shape.predicateAfterRetirement ? 5 : 1 },
+      (_, index) => ({
+        name: `${state}${shape.predicateAfterRetirement ? `/${index}` : ``}: rejects absent receiving callback`,
+        law: snapshotReentryReachLaw,
+        history: {
+          constructed: shape.predicateAfterRetirement
+            ? `${state}/${index}`
+            : state,
+        },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+      }),
+    )
+  }),
+})
+
+/**
+ * A source predicate describes membership, independently of which keys a
+ * snapshot selected. Entering the predicate inserts; leaving it deletes;
+ * staying inside updates. A tracked subscriber that never selected the old
+ * row receives an insert instead of an update and receives no unseen delete.
+ * An all-future subscriber treats existing rows as seen without emitting an
+ * initial snapshot. A full or explicit snapshot actually selects those rows.
+ * These rules come from subscribeChanges' initial-state semantics and this
+ * owner's no-resend/key-selection contract, not the production classifiers.
+ *
+ * The finite transition grammar crosses all four predicate-membership pairs
+ * with insertion/deletion and four selection modes. Compound histories repeat
+ * a key across commits before one deferral publishes them. A later insertion
+ * after a net deletion also checks the next publication's key ownership.
+ * Row count and payloads
+ * stay generated. The reference computes expected source membership and event
+ * kinds from the before/after rows. The driver submits real sync writes and
+ * records every callback occurrence, including previousValue. Observations
+ * ignore virtual properties and order between different keys only. This
+ * judges one published source batch, without replay, callback reentry, optimistic
+ * writes, framework scheduling or network-provider claims.
+ */
+const sourceMembershipTransitions = [
+  { name: `insert matching`, before: undefined, after: true },
+  { name: `insert excluded`, before: undefined, after: false },
+  { name: `update remains matching`, before: true, after: true },
+  { name: `update enters`, before: false, after: true },
+  { name: `update exits`, before: true, after: false },
+  { name: `update remains excluded`, before: false, after: false },
+  { name: `delete matching`, before: true, after: undefined },
+  { name: `delete excluded`, before: false, after: undefined },
+  {
+    name: `insert then update`,
+    before: undefined,
+    between: [true],
+    after: true,
+  },
+  {
+    name: `insert delete reinsert`,
+    before: undefined,
+    between: [true, undefined],
+    after: true,
+  },
+  {
+    name: `update delete reinsert`,
+    before: true,
+    between: [true, undefined],
+    after: true,
+  },
+  {
+    name: `insert then delete`,
+    before: undefined,
+    between: [true],
+    after: undefined,
+  },
+  {
+    name: `insert delete then published reinsert`,
+    before: undefined,
+    between: [true],
+    after: undefined,
+    reinsertAfterPublication: true,
+  },
+] as const
+const sourceMembershipModes = [
+  `tracked`,
+  `selected`,
+  `all-future`,
+  `full`,
+] as const
+type SourceMembershipHistory = {
+  transition: (typeof sourceMembershipTransitions)[number]
+  mode: (typeof sourceMembershipModes)[number]
+  count: number
+  base: number
+}
+const sourceMembershipState = ({ mode, transition }: SourceMembershipHistory) =>
+  `${mode}: ${transition.name}`
+const sourceMembershipCases = sourceMembershipModes.flatMap((mode) =>
+  sourceMembershipTransitions.map((transition) => ({ mode, transition })),
+)
+const sourceMembershipLaw = `Source predicate membership and prior selection determine each delivered event's kind, value and previous value, with no duplicate or excluded occurrence.`
+const sourceMembershipReachLaw = `Each constructed source-membership history applies its declared transition after the selected initial-state mode is established.`
+const requiredSourceMembership = new WeakMap<SourceMembershipHistory, string>()
+const sourceMembershipConstructions = sourceMembershipCases.flatMap(
+  ({ mode, transition }) =>
+    Array.from({ length: 5 }, (_, index) => ({
+      name: `${mode}: ${transition.name}/${index}`,
+      enters: [`${mode}: ${transition.name}`],
+      build(sample: SourceMembershipHistory) {
+        const history = { ...sample, mode, transition }
+        requiredSourceMembership.set(history, sourceMembershipState(history))
+        return history
+      },
+    })),
+)
+oracleProperty({
+  id: `subscription-lifecycle.source-filter-membership`,
+  law: {
+    statement: sourceMembershipLaw,
+    authority: `Collection.subscribeChanges and SubscribeChangesOptions.includeInitialState; this owner's snapshot-selection and per-key causal publication contract.`,
+    limits: `One literal-true on-demand adapter and one through three source commits over one through three string keys with a boolean predicate and finite numeric payloads. Publication deferral combines their initial sequence; a net deletion can be followed by another publication that reinserts the same keys. Modes are unselected tracked, explicitly selected, all-future and full-state selection. Repeated keys keep their per-key causal order. No replay, callback reentry, optimistic mutation or real-provider claim.`,
+  },
+  owns: [
+    `src/collection/subscription.ts#CollectionSubscription.emitEvents`,
+    `src/collection/subscription.ts#CollectionSubscription.filterAndFlipChanges`,
+    `src/collection/change-events.ts#createChangeFilter`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      transition: fc.constantFrom(...sourceMembershipTransitions),
+      mode: fc.constantFrom(...sourceMembershipModes),
+      count: fc.integer({ min: 1, max: 3 }),
+      base: fc.integer({ min: -100, max: 100 }),
+    }),
+    runs: 16,
+    fixedSeeds: [20261201],
+    states: sourceMembershipCases.map(
+      ({ mode, transition }) => `${mode}: ${transition.name}`,
+    ),
+    constructed: sourceMembershipConstructions,
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredState:
+      requiredSourceMembership.get(history) ?? sourceMembershipState(history),
+  }),
+  model({ mode, transition, count, base }) {
+    const phases = [
+      ...(`between` in transition ? transition.between : []),
+      transition.after,
+    ]
+    const sourceRows = Array.from({ length: count }, (_, index) => ({
+      id: `membership-${index}`,
+      value: base + index + 10 * phases.length,
+      enabled: transition.after,
+    })).filter(() => transition.after !== undefined)
+    // Each key has one independent membership history. A delivered insert
+    // establishes selection for later updates; a delivered delete releases it.
+    const events = Array.from({ length: count }, (_, index) => {
+      let selected = mode !== `tracked`
+      let before: boolean | undefined = transition.before
+      const changes: Array<{
+        type: string
+        key: string
+        value: { id: string; value: number; enabled: boolean | undefined }
+        previousValue?: {
+          id: string
+          value: number
+          enabled: boolean | undefined
+        }
+      }> = []
+      for (const [step, after] of phases.entries()) {
+        const previous = {
+          id: `membership-${index}`,
+          value: base + index + 10 * step,
+          enabled: before,
+        }
+        const value = {
+          id: previous.id,
+          value: base + index + 10 * (step + 1),
+          enabled: after,
+        }
+        if (after === true) {
+          changes.push(
+            before === true && selected
+              ? {
+                  type: `update`,
+                  key: value.id,
+                  value,
+                  previousValue: previous,
+                }
+              : { type: `insert`, key: value.id, value },
+          )
+          selected = true
+        } else if (before === true) {
+          if (selected)
+            changes.push({ type: `delete`, key: previous.id, value: previous })
+          selected = false
+        }
+        before = after
+      }
+      return changes
+    }).flat()
+    const publication = {
+      sourceRows,
+      events,
+      heldCallbacks: 0,
+      nonemptyBatches: events.length > 0 ? 1 : 0,
+      publicationError: false,
+    }
+    if (`reinsertAfterPublication` in transition) {
+      const nextRows = Array.from({ length: count }, (_, index) => ({
+        id: `membership-${index}`,
+        value: base + index + 10 * (phases.length + 1),
+        enabled: true,
+      }))
+      return {
+        ...publication,
+        next: {
+          sourceRows: nextRows,
+          events: nextRows.map((value) => ({
+            type: `insert`,
+            key: value.id,
+            value,
+          })),
+          heldCallbacks: 0,
+          nonemptyBatches: 1,
+          publicationError: false,
+        },
+      }
+    }
+    return publication
+  },
+  async driver({ transition, mode, count, base }, observe) {
+    type MembershipRow = { id: string; value: number; enabled: boolean }
+    let operations!: {
+      begin: () => void
+      write: (
+        message:
+          | { type: `insert` | `update`; value: MembershipRow }
+          | { type: `delete`; key: string },
+      ) => void
+      commit: () => true | Promise<void>
+    }
+    let loads = 0
+    const source = createCollection<MembershipRow>({
+      getKey: (row) => row.id,
+      autoIndex: `off`,
+      syncMode: `on-demand`,
+      gcTime: Infinity,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          operations = { begin, write, commit }
+          if (transition.before !== undefined) {
+            begin()
+            for (let index = 0; index < count; index++)
+              write({
+                type: `insert`,
+                value: {
+                  id: `membership-${index}`,
+                  value: base + index,
+                  enabled: transition.before,
+                },
+              })
+            commit()
+          }
+          markReady()
+          return {
+            loadSubset: () => {
+              loads++
+              return true
+            },
+          }
+        },
+      },
+    })
+    source.startSyncImmediate()
+    const events: Array<{
+      type: string
+      key: string | number
+      value: ReturnType<typeof copyLimitedSnapshotRow>
+      previousValue?: ReturnType<typeof copyLimitedSnapshotRow>
+    }> = []
+    let nonemptyBatches = 0
+    const subscription = source.subscribeChanges(
+      (changes) => {
+        if (changes.length > 0) nonemptyBatches++
+        for (const change of changes)
+          events.push({
+            type: change.type,
+            key: change.key,
+            value: copyLimitedSnapshotRow(change.value),
+            ...(change.type === `update`
+              ? { previousValue: copyLimitedSnapshotRow(change.previousValue) }
+              : {}),
+          })
+      },
+      {
+        whereExpression: new Func(`eq`, [
+          new PropRef([`enabled`]),
+          new Value(true),
+        ]),
+        ...(mode === `all-future` ? { includeInitialState: false } : {}),
+      },
+    )
+    try {
+      const selected =
+        mode === `full`
+          ? subscription.requestSnapshot()
+          : mode === `selected`
+            ? subscription.requestSnapshot({})
+            : undefined
+      events.length = 0
+      nonemptyBatches = 0
+      let heldCallbacks = 0
+      let publicationError = false
+      const held = source._deferPublication()
+      try {
+        const phases = [
+          ...(`between` in transition ? transition.between : []),
+          transition.after,
+        ]
+        let before: boolean | undefined = transition.before
+        for (const [step, after] of phases.entries()) {
+          operations.begin()
+          for (let index = 0; index < count; index++) {
+            if (after === undefined)
+              operations.write({ type: `delete`, key: `membership-${index}` })
+            else
+              operations.write({
+                type: before === undefined ? `insert` : `update`,
+                value: {
+                  id: `membership-${index}`,
+                  value: base + index + 10 * (step + 1),
+                  enabled: after,
+                },
+              })
+          }
+          await operations.commit()
+          before = after
+        }
+        heldCallbacks = events.length
+        held.publish()
+      } catch {
+        // Legal source transactions must publish without a filter failure.
+        // Record an unexpected failure so the same membership comparison
+        // judges partial/missing delivery instead of losing it as a driver error.
+        publicationError = true
+      } finally {
+        held.discard()
+      }
+      const capture = () => ({
+        sourceRows: [...source.values()]
+          .map(copyLimitedSnapshotRow)
+          .sort((left, right) => left!.id.localeCompare(right!.id)),
+        events: [...events].sort((left, right) =>
+          String(left.key).localeCompare(String(right.key)),
+        ),
+        heldCallbacks,
+        nonemptyBatches,
+        publicationError,
+      })
+      const publication = capture()
+      let next: ReturnType<typeof capture> | undefined
+      if (`reinsertAfterPublication` in transition) {
+        events.length = 0
+        nonemptyBatches = 0
+        publicationError = false
+        try {
+          operations.begin()
+          for (let index = 0; index < count; index++)
+            operations.write({
+              type: `insert`,
+              value: {
+                id: `membership-${index}`,
+                value: base + index + 30,
+                enabled: true,
+              },
+            })
+          await operations.commit()
+        } catch {
+          publicationError = true
+        }
+        next = capture()
+      }
+      observe(`source batch`, { ...publication, ...(next ? { next } : {}) })
+      if (
+        mode === `selected` || mode === `full`
+          ? selected === true && loads === 1
+          : selected === undefined && loads === 0
+      )
+        observe(
+          `reach`,
+          sourceMembershipState({ transition, mode, count, base }),
+        )
+    } finally {
+      subscription.unsubscribe()
+      await source.cleanup()
+    }
+  },
+  check({ requiredState }, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === requiredState,
+      )
+    )
+      return violation(
+        `source membership reach`,
+        `The declared source transition or initial-state mode was not established.`,
+        sourceMembershipReachLaw,
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `source batch`,
+    )?.value
+    return JSON.stringify(actual) === JSON.stringify(expected)
+      ? pass
+      : violation(
+          `source membership`,
+          `The source batch differs from the independent membership and selection projection.`,
+          sourceMembershipLaw,
+          { expected, actual },
+        )
+  },
+  calibrations: sourceMembershipConstructions.map(({ name }) => ({
+    name: `${name}: rejects missing membership reach`,
+    law: sourceMembershipReachLaw,
+    history: { constructed: name },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/**
+ * A settled source transaction notifies only its receiving channels. An empty
+ * commit announces nothing. Reordering equal rows announces layout and the
+ * direct subscribers' empty batch. A changed row uses the ordinary change
+ * channel, including when that same commit changes key order. Layout listeners
+ * are the internal observer channel documented by _subscribeLayoutChanges;
+ * the public subscription contract owns its ordinary batch. The publication
+ * scheduler and runAllCallbacks contract require every recipient to run before
+ * the first exact listener failure is rethrown.
+ *
+ * The reference derives those channel names from the authored transaction kind.
+ * It does not inspect production revisions or queues. Histories vary numeric
+ * payloads, two through four rows, data/layout combinations and listener errors.
+ * The driver performs real sync transactions, records every callback (including
+ * empty batches), and records the first executed failure's identity at commit
+ * return. Comparison preserves occurrence counts without promising an order
+ * between the layout and change channels. Its layout
+ * premise gives a new row instance its authored position, then deletes/reinserts
+ * that unchanged public row, as a materializer repositions equal output. Old
+ * instances keep their old order metadata. No network,
+ * framework scheduling, replay, optimistic writes or reentrant retirement is
+ * claimed by this focused receiving boundary.
+ */
+type SenderSurfaceHistory = {
+  base: number
+  count: number
+  kind: `empty` | `layout` | `data` | `data and layout`
+  throws: boolean
+}
+const senderSurfaceCases = (
+  [`empty`, `layout`, `data`, `data and layout`] as const
+).flatMap((kind) =>
+  (kind === `empty` ? [false] : [false, true]).map((throws) => ({
+    kind,
+    throws,
+  })),
+)
+const senderSurfaceState = ({
+  kind,
+  throws,
+}: Pick<SenderSurfaceHistory, `kind` | `throws`>) =>
+  `${kind}: ${throws ? `throwing recipient` : `successful recipients`}`
+const senderSurfaceLaw = `A source transaction publishes only its data or layout receiving channels, suppresses an empty commit, and reports the first exact recipient failure after every recipient runs.`
+const senderSurfaceReachLaw = `Each generated sender history commits its constructed transaction kind after both receiving channels have attached.`
+const requiredSenderSurface = new WeakMap<SenderSurfaceHistory, string>()
+oracleProperty({
+  id: `subscription-lifecycle.source-sender-channels`,
+  law: {
+    statement: senderSurfaceLaw,
+    authority: `Collection.subscribeChanges; Collection._subscribeLayoutChanges' layout-only contract; ARCHITECTURE.md Coherent publication; scheduler.withPublicationContext and runAllCallbacks' first-exact-failure contract.`,
+    limits: `One ready eager Collection, two through four string keys and finite numeric payloads. Empty, layout-only, data-only, and combined data/layout commits; zero or all receiving callbacks throw, with two exact error identities. The layout listener is the internal observer receiving channel, not an external framework or provider witness.`,
+  },
+  owns: [`src/collection/changes.ts#CollectionChangesManager.publishEvents`],
+  histories: {
+    arbitrary: fc
+      .record({
+        base: fc.integer({ min: -100, max: 100 }),
+        count: fc.integer({ min: 2, max: 4 }),
+        kind: fc.constantFrom(
+          `empty` as const,
+          `layout` as const,
+          `data` as const,
+          `data and layout` as const,
+        ),
+        throws: fc.boolean(),
+      })
+      .filter((history) => history.kind !== `empty` || !history.throws),
+    runs: 20,
+    fixedSeeds: [20261201],
+    states: senderSurfaceCases.map(senderSurfaceState),
+    constructed: senderSurfaceCases.map((shape) => ({
+      name: senderSurfaceState(shape),
+      enters: [senderSurfaceState(shape)],
+      build(sample: SenderSurfaceHistory) {
+        const history = { ...sample, ...shape }
+        requiredSenderSurface.set(history, senderSurfaceState(shape))
+        return history
+      },
+    })),
+    fixed: senderSurfaceCases.map((shape) => ({
+      name: `${senderSurfaceState(shape)} preserves receiving channels`,
+      history: { base: 0, count: 2, ...shape },
+    })),
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredState:
+      requiredSenderSurface.get(history) ?? senderSurfaceState(history),
+  }),
+  model: ({ base, count, kind, throws }) => ({
+    calls: (kind === `empty`
+      ? []
+      : kind === `layout`
+        ? [`layout first`, `layout second`, `changes first`, `changes second`]
+        : [`changes first`, `changes second`]
+    ).sort(),
+    batches:
+      kind === `empty`
+        ? []
+        : kind === `layout`
+          ? [[], []]
+          : Array.from({ length: 2 }, () => [
+              {
+                type: `update`,
+                key: `sender-0`,
+                value: { id: `sender-0`, value: base + 1000 },
+                previousValue: { id: `sender-0`, value: base },
+                virtual: {
+                  key: `sender-0`,
+                  collectionId: `sender-surface`,
+                  pending: false,
+                  origin: `remote`,
+                },
+              },
+            ]),
+    keys:
+      kind === `layout` || kind === `data and layout`
+        ? [
+            ...Array.from({ length: count - 1 }, (_, n) => `sender-${n + 1}`),
+            `sender-0`,
+          ]
+        : Array.from({ length: count }, (_, n) => `sender-${n}`),
+    failure: throws ? `first exact failure` : `none`,
+  }),
+  async driver(history, observe) {
+    const { base, count, kind, throws } = history
+    type SenderRow = { id: string; value: number }
+    let apply = () => {}
+    const calls: Array<string> = []
+    const batches: Array<Array<unknown>> = []
+    const firstFailure = { listener: `first` }
+    const secondFailure = { listener: `second` }
+    let firstThrown: unknown
+    let armed = false
+    const positions = new WeakMap<SenderRow, number>()
+    const row = (n: number, value: number, position = n): SenderRow => {
+      const result = { id: `sender-${n}`, value }
+      positions.set(result, position)
+      return result
+    }
+    const source = createCollection<SenderRow>({
+      id: `sender-surface`,
+      getKey: ({ id }) => id,
+      compare: (left, right) => positions.get(left)! - positions.get(right)!,
+      sync: {
+        rowUpdateMode: `full`,
+        sync({ begin, write, commit, markReady }) {
+          begin()
+          for (let n = 0; n < count; n++)
+            write({
+              type: `insert`,
+              value: row(n, base + n),
+            })
+          commit()
+          markReady()
+          apply = () => {
+            begin()
+            if (kind === `layout` || kind === `data and layout`) {
+              source._markLayoutChange()
+              write({ type: `delete`, value: { id: `sender-0`, value: base } })
+              write({
+                type: `insert`,
+                value: row(0, kind === `layout` ? base : base + 1000, count),
+              })
+            } else if (kind === `data`)
+              write({
+                type: `update`,
+                value: row(0, base + 1000),
+              })
+            commit()
+          }
+        },
+      },
+    })
+    source.startSyncImmediate()
+    const layoutStops = [false, true].map((second) =>
+      source._subscribeLayoutChanges(() => {
+        if (!armed) return
+        calls.push(second ? `layout second` : `layout first`)
+        if (throws) {
+          const failure = second ? secondFailure : firstFailure
+          firstThrown ??= failure
+          throw failure
+        }
+      }),
+    )
+    const subscriptions = [false, true].map((second) =>
+      source.subscribeChanges(
+        (changes) => {
+          if (!armed) return
+          calls.push(second ? `changes second` : `changes first`)
+          batches.push(
+            changes.map(({ type, key, value, previousValue }) => ({
+              type,
+              key,
+              value: { id: value.id, value: value.value },
+              ...(previousValue === undefined
+                ? {}
+                : {
+                    previousValue: {
+                      id: previousValue.id,
+                      value: previousValue.value,
+                    },
+                  }),
+              virtual: {
+                key: value.$key,
+                collectionId: value.$collectionId,
+                pending: value.$hasPendingWrites,
+                origin: value.$origin,
+              },
+            })),
+          )
+          if (throws) {
+            const failure = second ? secondFailure : firstFailure
+            firstThrown ??= failure
+            throw failure
+          }
+        },
+        { includeInitialState: false },
+      ),
+    )
+    let failure = `none`
+    try {
+      armed = true
+      try {
+        apply()
+      } catch (error) {
+        failure =
+          error === firstThrown
+            ? `first exact failure`
+            : error === secondFailure
+              ? `second failure`
+              : `other failure`
+      }
+      observe(`commit returned`, {
+        calls: [...calls].sort(),
+        batches,
+        keys: [...source.keys()],
+        failure,
+      })
+      observe(`reach`, senderSurfaceState(history))
+    } finally {
+      armed = false
+      for (const stop of layoutStops) stop()
+      for (const subscription of subscriptions) subscription.unsubscribe()
+      await source.cleanup()
+    }
+  },
+  check(history, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === history.requiredState,
+      )
+    )
+      return violation(
+        `sender receiving path`,
+        `The generated transaction did not reach its constructed receiving channels.`,
+        senderSurfaceReachLaw,
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `commit returned`,
+    )?.value
+    return JSON.stringify(actual) === JSON.stringify(expected)
+      ? pass
+      : violation(
+          `commit returned`,
+          `The source publication changed channel occurrences, payloads, key order or exact failure identity.`,
+          senderSurfaceLaw,
+          { expected, actual },
+        )
+  },
+  calibrations: senderSurfaceCases.map((shape) => ({
+    name: `${senderSurfaceState(shape)} rejects missing sender reach`,
+    law: senderSurfaceReachLaw,
+    history: { constructed: senderSurfaceState(shape) },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
 })

@@ -66,7 +66,8 @@ export const routeContextGrammar = {
     correlationAttachments: [`main`, `joined`] as const,
   },
   unionIdentity: {
-    forms: [`union-from`, `union-all`] as const,
+    forms: [`union-from`, `union-all`, `union-from-query-refs`] as const,
+    keyDomains: [`distinct`, `overlapping`] as const,
   },
   derivedResult: {
     boundaries: [`from-query-ref`, `joined-query-ref`, `union-all`] as const,
@@ -135,6 +136,7 @@ export type JoinCell = {
 export type UnionIdentityCell = {
   family: `union-identity`
   form: (typeof routeContextGrammar.unionIdentity.forms)[number]
+  keyDomain: (typeof routeContextGrammar.unionIdentity.keyDomains)[number]
 }
 
 export type DerivedResultCell = {
@@ -216,10 +218,15 @@ export const grammarCells: Array<GrammarCell> = [
       }),
     ),
   ),
-  ...routeContextGrammar.unionIdentity.forms.map((form): UnionIdentityCell => ({
-    family: `union-identity`,
-    form,
-  })),
+  ...routeContextGrammar.unionIdentity.forms.flatMap((form) =>
+    routeContextGrammar.unionIdentity.keyDomains.map(
+      (keyDomain): UnionIdentityCell => ({
+        family: `union-identity`,
+        form,
+        keyDomain,
+      }),
+    ),
+  ),
   ...routeContextGrammar.derivedResult.boundaries.flatMap((boundary) =>
     routeContextGrammar.derivedResult.selections.flatMap((selection) =>
       routeContextGrammar.derivedResult.domains.map(
@@ -267,7 +274,9 @@ export function grammarCellName(cell: GrammarCell): string {
     case `join`:
       return `${cell.family} / ${cell.keySide}-side key / ${cell.correlationAttachment}-side correlation`
     case `union-identity`:
-      return `${cell.family} / ${cell.form}`
+      return cell.keyDomain === `distinct`
+        ? `${cell.family} / ${cell.form}`
+        : `${cell.family} / ${cell.form} / overlapping source keys`
     case `derived-result`:
       return `${cell.family} / ${cell.boundary} / ${cell.selection} / ${cell.domain}`
     case `namespace-collision`:

@@ -70,12 +70,21 @@ export function createCampaignRecorder<T>(
     }
   }
   const property = fc.asyncProperty(arbitrary, record)
-  function replayOnce(seed: number | undefined, path: string) {
+  function replayOnce(
+    seed: number | undefined,
+    path: string,
+    unitExamples?: Array<[T]>,
+  ) {
     if (seed === undefined) throw new Error('Replay requires an explicit seed')
     // check() can visit the remaining shrink siblings after a repaired input
     // passes. sample() selects exactly one value at the requested coordinates;
     // the one-example check invokes the same recorder and refinement check.
-    const examples = fc.sample(fc.tuple(arbitrary), { seed, path, numRuns: 1 })
+    const examples = fc.sample(fc.tuple(arbitrary), {
+      seed,
+      path,
+      numRuns: 1,
+      examples: unitExamples,
+    })
     if (examples.length !== 1) throw new Error('Replay selected no history')
     return fc.check(property, {
       seed,
@@ -88,6 +97,7 @@ export function createCampaignRecorder<T>(
     run: record,
     async complete(result: fc.RunDetails<[T]>, options: CampaignOptions) {
       const selectedPath = options.path ?? result.counterexamplePath
+      const executedRuns = options.executedRuns ?? result.numRuns
       let reproduction:
         | {
             inputReconstructed: boolean
@@ -97,7 +107,13 @@ export function createCampaignRecorder<T>(
         | undefined
       if (result.failed) {
         const replayOffset = failures.length
-        const replay = await replayOnce(result.seed, selectedPath!)
+        // A native constructed unit supplies its authored bases as examples.
+        // Its path indexes that same stream before it reaches generated draws.
+        const replay = await replayOnce(
+          result.seed,
+          selectedPath!,
+          result.runConfiguration.examples,
+        )
         const replayFailure = failures[replayOffset]
         reproduction = {
           inputReconstructed: equal(
@@ -134,7 +150,10 @@ export function createCampaignRecorder<T>(
           options.environment ?? 'fake-indexeddb + controlled Channel',
         seed: result.seed,
         path: selectedPath,
-        runs: result.numRuns,
+        runs: executedRuns,
+        ...(options.executedRuns === undefined
+          ? {}
+          : { predicateRuns: result.numRuns }),
         failed: result.failed,
         original,
         reduced: result.counterexample,
@@ -150,7 +169,7 @@ export function createCampaignRecorder<T>(
         throw new Error(
           `${name} failed: seed=${result.seed} path=${selectedPath}; replay=${JSON.stringify(reproduction)}\n${String(result.errorInstance)}`,
         )
-      if (result.numRuns !== (options.path === undefined ? options.runs : 1))
+      if (executedRuns !== (options.path === undefined ? options.runs : 1))
         throw new Error('Campaign did not execute its declared budget')
     },
     replayOnce,
@@ -162,6 +181,9 @@ type CampaignOptions = {
   seed?: number
   path?: string
   environment?: string
+  // Native path replay admits one driver execution even when fast-check
+  // visits more candidates after the selected history passes.
+  executedRuns?: number
 }
 
 export async function runCampaign<T>(

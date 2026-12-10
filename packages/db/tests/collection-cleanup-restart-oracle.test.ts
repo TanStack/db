@@ -10,6 +10,10 @@ import { createDeferred } from '../src/deferred'
 import { Query } from '../src/query/builder/index.js'
 import { createPooledLiveQuery } from '../src/query/pooled-live-query.js'
 import { oracleProperty } from './oracle-config.js'
+import { registerEffectStartupRetirement } from './effect-startup-retirement-oracle.js'
+import { orderedReadRetirement } from './collection-cleanup-ordered-read-oracle.js'
+import { effectStartupUnwind } from './effect-startup-unwind-oracle.js'
+import { effectReadyRetirement } from './effect-ready-retirement-oracle.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -30,6 +34,11 @@ import type {
 } from './collection-cleanup-restart-grammar-oracle.js'
 import type { CollectionDependent } from '../src/types'
 import type { Row } from './collection-cleanup-restart-support.js'
+
+registerEffectStartupRetirement({
+  id: `collection-cleanup.effect-startup-retirement`,
+  owns: [`src/query/effect.ts#EffectPipelineRunner.start`],
+})
 
 /**
  * # When does cleanup become observable?
@@ -1297,4 +1306,55 @@ describe(`Collection cleanup admission oracle`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+// Receive cleanup during a real indexed local read through the existing
+// cleanup owner, including its interrupted public window operation.
+oracleProperty({
+  id: `collection-cleanup.ordered-read-retirement`,
+  law: orderedReadRetirement.law,
+  owns: [
+    `src/collection/index.ts#CollectionImpl.cleanup`,
+    `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToOrderedChanges`,
+  ],
+  histories: orderedReadRetirement.histories,
+  resolve: orderedReadRetirement.resolve,
+  model: orderedReadRetirement.model,
+  driver: orderedReadRetirement.driver,
+  check: orderedReadRetirement.check,
+  calibrations: orderedReadRetirement.calibrations,
+})
+
+// Failed construction can unwind an earlier acquisition while the later
+// source's cleanup observer still belongs to that same teardown attempt.
+oracleProperty({
+  id: `collection-cleanup.effect-startup-unwind`,
+  law: effectStartupUnwind.law,
+  owns: [
+    `src/query/effect.ts#createEffect`,
+    `src/query/effect.ts#EffectPipelineRunner.start`,
+  ],
+  histories: effectStartupUnwind.histories,
+  resolve: effectStartupUnwind.resolve,
+  model: effectStartupUnwind.model,
+  driver: effectStartupUnwind.driver,
+  check: effectStartupUnwind.check,
+  calibrations: effectStartupUnwind.calibrations,
+})
+
+// Source release can announce another subscription's ready transition while
+// this Effect is already disposed and a live-query dependency has closed.
+oracleProperty({
+  id: `collection-cleanup.effect-ready-retirement`,
+  law: effectReadyRetirement.law,
+  owns: [
+    `src/query/effect.ts#EffectPipelineRunner.start`,
+    `src/query/effect.ts#EffectPipelineRunner.scheduleGraphRun`,
+  ],
+  histories: effectReadyRetirement.histories,
+  resolve: effectReadyRetirement.resolve,
+  model: effectReadyRetirement.model,
+  driver: effectReadyRetirement.driver,
+  check: effectReadyRetirement.check,
+  calibrations: effectReadyRetirement.calibrations,
 })

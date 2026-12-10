@@ -1577,7 +1577,9 @@ describe(`live query scheduler`, () => {
         graph: {
           pendingWork: () => pendingWork,
           run: () => {
-            events.push(`graph`)
+            // This event denotes operator work. A real D2.run() on an empty
+            // graph invokes no operator, even when its drain method is called.
+            if (pendingWork) events.push(`graph`)
             pendingWork = false
           },
         },

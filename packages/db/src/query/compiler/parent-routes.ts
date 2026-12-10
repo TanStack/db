@@ -1,5 +1,35 @@
 import { filter, join as joinOperator, map } from '@tanstack/db-ivm'
+import { getParentContextIdentity } from '../equality-value-identity.js'
+import {
+  compilerIdentity,
+  opaqueCompilerValue,
+  readCompilerValue,
+} from './compiler-provenance.js'
+import { sourceMetadataIdentity } from './route-metadata.js'
+import type { ValueIdentity } from '../equality-value-identity.js'
+import type { OpaqueCompilerValue } from './compiler-provenance.js'
+import type { RowMetadata } from './route-metadata.js'
 import type { KeyedStream } from '../../types.js'
+
+/** Hide source payloads before the unchanged route-crossing boundary. */
+export function opaqueParentRouteInput(
+  input: KeyedStream,
+  identity: ValueIdentity,
+  parentContexts = false,
+): KeyedStream {
+  return input.pipe(map(([key, value, metadata]: [unknown, unknown, unknown?]) => [
+    identity.exact(key),
+    opaqueCompilerValue([key, value, metadata], identity, [
+      identity.exact(key),
+      parentContexts ? getParentContextIdentity(value) : compilerIdentity(value, identity),
+      sourceMetadataIdentity(metadata as RowMetadata | undefined, identity),
+    ]),
+  ])) as KeyedStream
+}
+
+export function readParentRouteInput(value: unknown): [unknown, unknown, unknown?] {
+  return readCompilerValue(value as OpaqueCompilerValue<[unknown, unknown, unknown?]>)
+}
 
 const PARENT_ROUTE_CROSS_KEY = `__tanstack_parent_route_cross__`
 

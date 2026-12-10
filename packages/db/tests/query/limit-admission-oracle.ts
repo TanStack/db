@@ -475,6 +475,11 @@ export function registerLimitAdmissionOracle(): void {
         >()
         oracleProperty({
           id: property,
+          owns: [
+            `src/query/builder/index.ts#BaseQueryBuilder.limit`,
+            `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow`,
+            `src/query/validate-limit.ts#validateLimit`,
+          ],
           law: {
             statement: `Negative limits reject synchronously without changing query construction, public windows, demand, rows or an admitted operation's outcome. Valid neighboring limits remain usable.`,
             authority: `The 2026-11-02 maintainer decision and ARCHITECTURE.md, Atomic window publication, stated above.`,
@@ -529,6 +534,11 @@ export function registerLimitAdmissionOracle(): void {
     )
     oracleProperty({
       id: `pagination.limit-admission-fixed`,
+      owns: [
+        `src/query/builder/index.ts#BaseQueryBuilder.limit`,
+        `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow`,
+        `src/query/validate-limit.ts#validateLimit`,
+      ],
       law: {
         statement: `Negative limits reject synchronously without changing query construction, public windows, demand, rows or an admitted operation's outcome. Valid neighboring limits remain usable.`,
         authority: `The 2026-11-02 maintainer decision and ARCHITECTURE.md, Atomic window publication, stated above.`,

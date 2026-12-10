@@ -1042,6 +1042,61 @@ Evidence:
   witnesses to
   `packages/db-sqlite-persistence-core/tests/persisted-sync-metadata-session.test.ts`.
 
+## Eleventh round (a named notice after a full reload, December 9)
+
+The `persisted-peers-full` random campaign found
+`begin upsert(1) commit peer(2,reload) seed(1,bare) peer(2,row,keeps)`
+(seed `-1003865903`). It also fails on `main` at `d3aec600e`. Row 1 starts
+cached with `{cached:true}`. The update keeps that metadata (D9/D18), and
+the full reload reads row 1 unchanged. The bare seed then replaces the
+metadata in this tab. Storage cannot follow a seed (decision 17), so storage
+still holds `{cached:true}`. The notice that names row 2 makes the wrapper
+reread its active subsets, because row 2 is public. That reread found row 1's
+stored metadata different, and the key was still unknown after the unnamed
+notice, so the wrapper applied `{cached:true}` as a source write (D15). The
+model expects the seed's absence: decision 18, as scoped by B′, governs a
+reload after a notice that names its keys. The unknown writes before that
+notice were already observed by the full reload's read.
+
+Fix: a storage read now makes the keys it read known
+(`noteKeysRead`, after the read applies its rows). A key the read never read
+stays unknown, so it still beats a later seed. The eighth round had removed
+"knowledge from a read's rows" because no case needed it; this history needs
+it. The survey row of the eighth round says a key is known again once this
+tab's source writes it. This round adds the storage read that read it, which
+is the model's account: D15 judges unknown authors only where storage is
+observed after an unnamed notice.
+
+Evidence:
+
+- **Reach.** `persisted-peers-full` declares
+  `named notice beside a seed's unstored metadata`, built from the found
+  prefix, and the fixed history is also a full-row replay.
+- **RED.** On unchanged production, 3 units fail with the same mismatch
+  (`1: {cached:true}` against `1: <absent>` at step 5): the fixed replay, and
+  the constructed state under the fixed seed and the random seed.
+- **GREEN.** The persisted session oracle file, and the whole
+  `db-sqlite-persistence-core` package except the 46 environmental
+  failures in `persisted-real-adapter-lifecycle.test.ts` and
+  `sqlite-core-adapter-cli-runtime.test.ts`, which `main` shares (the VM's
+  `sqlite3` lacks `-json`). The `packages/db` sync-metadata, core persistence
+  receiving and hydration oracles pass 332 of 332.
+- **Mutants.** Marking the keys known before the read applies its rows fails
+  57 units of the persisted session oracle and its witnesses. Ending the
+  unknown state at a read fails two fixed witnesses in
+  `persisted-sync-metadata-session.test.ts` (`keeps a row another tab wrote
+  this run when a later seed arrives (a full reload)` and `treats a peer's
+  write in this run as a source write (write whose notice was missed)`), and
+  no generated history. Removing the fix restores the 3 RED failures.
+- **Limits.** The campaigns do not generate the end-unknown mutant's
+  distinguishing histories; only the two fixed witnesses do. The read paths
+  covered are the active-subset reread and the unknown-write reload, both
+  in eager peer lanes.
+- **Gap tool.** `sync-metadata-missing-row-oracle.test.ts` chose its `owns`
+  list with a ternary, so `oracle-gaps` refused the package. Each receiver
+  now registers with a literal `owns` list and an inline check; its 20 units
+  pass unchanged.
+
 ## Open
 
 - **Held-cleanup retention witnesses race on CI.** `does not publish a

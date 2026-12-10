@@ -255,30 +255,23 @@ export function createFilterFunctionFromExpression<T extends object>(
 }
 
 /**
- * Creates a filtered callback that only calls the original callback with changes that match the where clause
- * @param originalCallback - The original callback to filter
+ * Creates a filter for changes that match the where clause.
  * @param options - The subscription options containing the where clause
- * @returns A filtered callback function
+ * @returns A function that selects and converts matching changes
  */
-export function createFilteredCallback<
+export function createChangeFilter<
   T extends object,
   TKey extends string | number = string | number,
 >(
-  originalCallback: (changes: Array<ChangeMessage<T>>) => void,
   options: SubscribeChangesOptions<T, TKey>,
-): (changes: Array<ChangeMessage<T>>) => boolean {
+): (changes: Array<ChangeMessage<T>>) => Array<ChangeMessage<T>> {
   const filterFn = createFilterFunctionFromExpression(options.whereExpression!)
 
   return (changes: Array<ChangeMessage<T>>) => {
     const filteredChanges: Array<ChangeMessage<T>> = []
 
     for (const change of changes) {
-      if (change.type === `insert`) {
-        // For inserts, check if the new value matches the filter
-        if (filterFn(change.value)) {
-          filteredChanges.push(change)
-        }
-      } else if (change.type === `update`) {
+      if (change.type === `update`) {
         // For updates, we need to check both old and new values
         const newValueMatches = filterFn(change.value)
         const oldValueMatches = change.previousValue
@@ -304,21 +297,15 @@ export function createFilteredCallback<
         }
         // If neither matches, don't emit anything
       } else {
-        // For deletes, include if the previous value would have matched
-        // (so subscribers know something they were tracking was deleted)
+        // Inserts carry the new row; deletes carry the removed row.
+        // Both pass exactly when that row matches the predicate.
         if (filterFn(change.value)) {
           filteredChanges.push(change)
         }
       }
     }
 
-    // Always call the original callback if we have filtered changes OR
-    // if the original changes array was empty (which indicates a ready signal)
-    if (filteredChanges.length > 0 || changes.length === 0) {
-      originalCallback(filteredChanges)
-      return true
-    }
-    return false
+    return filteredChanges
   }
 }
 
@@ -349,7 +336,6 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
 
       // Ensure index exists for this field
       ensureIndexForField(
-        fieldPath[0]!,
         fieldPath,
         collection as CollectionImpl<T, TKey>,
         compareOpts,
@@ -368,10 +354,7 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
         // Use index optimization
         const filterFn = (key: TKey): boolean => {
           const value = collection.get(key)
-          if (value === undefined) {
-            return false
-          }
-          return whereFilter?.(value) ?? true
+          return value !== undefined && (whereFilter?.(value) ?? true)
         }
 
         // Take the keys that match the filter and limit
@@ -398,30 +381,21 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
     expression: clause.expression,
     compare: makeComparator(buildCompareOptions(clause, collection)),
   }))
-  const compare = (a: { key: TKey; value: T }, b: { key: TKey; value: T }) => {
-    for (const clause of clauses) {
-      // Extract values for comparison
-      const aValue = extractValueFromItem(a.value, clause.expression)
-      const bValue = extractValueFromItem(b.value, clause.expression)
-
-      const result = clause.compare(aValue, bValue)
-      if (result !== 0) {
-        return result
-      }
-    }
-    return 0
-  }
-
-  allItems.sort(compare)
-  const sortedKeys = allItems.map((item) => item.key)
-
-  // Apply limit if provided
-  if (limit !== undefined) {
-    return sortedKeys.slice(0, limit)
-  }
-
-  // if no limit is provided, we will return all keys
-  return sortedKeys
+  allItems.sort((a, b) =>
+    clauses.reduce(
+      // Only the first differing order term decides the pair.
+      (result, clause) =>
+        result !== 0
+          ? result
+          : clause.compare(
+              extractValueFromItem(a.value, clause.expression),
+              extractValueFromItem(b.value, clause.expression),
+            ),
+      0,
+    ),
+  )
+  // An absent slice end retains every row; map only the selected prefix.
+  return allItems.slice(0, limit).map((item) => item.key)
 }
 
 /**

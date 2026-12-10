@@ -263,14 +263,14 @@ function tieValue(options: RequestOptions): unknown {
  * retry replaces it or a held successful full-source lease covers it. The
  * stronger retention check tracks finite leases acquired inside active replay.
  * Full-source transport success does not permit their retirement. After
- * the history, a drain finishes joined work, settles each truncate replay,
- * including one a release starts during the drain, settles every in-flight
- * request that is not hung, and runs ordinary passes until the loader issues
- * nothing new. No strand is checked at that point. Then, if an own
- * failure still blocks the loader, one explicit window move retries it and
- * the drain runs again. No leak is checked next only if replay completed,
- * then progress. Leases observed held during a blocked replay must retire after
- * a later successful replay, including when a newer truncate supersedes it.
+ * the history, a drain finishes joined work, answers open acquisitions the
+ * provider still serves, and settles replay once its current acquisitions
+ * settle. Ordinary passes continue to a fixed point outside replay. No strand
+ * is checked after the drain. Outside replay, an explicit window move retries
+ * any remaining own failure and the drain runs again. The final leak and
+ * progress checks require replay to have completed. Leases observed held
+ * during a blocked replay must retire after a later successful replay,
+ * including when a newer truncate supersedes it.
  *
  * ## Limits
  *
@@ -279,9 +279,11 @@ function tieValue(options: RequestOptions): unknown {
  * cursor, and a limit as the subscription's reads do. Publication holds are outside this
  * property; other tests here own them. The laws do not judge requests issued
  * before a truncate, which the replay owns. The loader has no request
- * timeout, so a hung authoritative request may hold its work slot: progress
- * is not required then, the leak law does not judge the unfinished chain,
- * and the strand law accepts recovery that is owed behind it. A failed replay stays pending until the drain
+ * timeout, so a hung authoritative request may hold its work slot. A hung
+ * finite acquisition also holds publication while it participates in the
+ * current replay. A newer truncate can replace that acquisition without
+ * waiting for its historical transport. The progress check then applies
+ * again after replay settles. A failed replay stays pending until the drain
  * settles it. The fake releases an acquisition when the loader calls its
  * release; it does not model an adapter that removes rows later. The
  * no-stale-step law sees an obsolete step only when it succeeds and its
@@ -395,6 +397,8 @@ type AuthorityCase = {
   history: Array<AuthorityCommand>
 }
 
+const truncateCommand = { type: `truncate` } as const
+const hangCommand = { type: `hang` } as const
 const authorityCommand: fc.Arbitrary<AuthorityCommand> = fc.oneof(
   {
     weight: 6,
@@ -457,7 +461,7 @@ const authorityCommand: fc.Arbitrary<AuthorityCommand> = fc.oneof(
   },
   { weight: 1, arbitrary: fc.constant({ type: `joinedBusy` as const }) },
   { weight: 1, arbitrary: fc.constant({ type: `joinedIdle` as const }) },
-  { weight: 1, arbitrary: fc.constant({ type: `truncate` as const }) },
+  { weight: 1, arbitrary: fc.constant(truncateCommand) },
   { weight: 1, arbitrary: fc.constant({ type: `replaySucceeds` as const }) },
   { weight: 1, arbitrary: fc.constant({ type: `replayFails` as const }) },
   {
@@ -473,7 +477,7 @@ const authorityCommand: fc.Arbitrary<AuthorityCommand> = fc.oneof(
   },
   // The backoff retry needs a failed repair first, so it runs more often.
   { weight: 4, arbitrary: fc.constant({ type: `timer` as const }) },
-  { weight: 1, arbitrary: fc.constant({ type: `hang` as const }) },
+  { weight: 1, arbitrary: fc.constant(hangCommand) },
   { weight: 1, arbitrary: fc.constant({ type: `dispose` as const }) },
   { weight: 1, arbitrary: fc.constant({ type: `startThrows` as const }) },
   {
@@ -531,7 +535,12 @@ const authorityCaseFields = fc.record({
   history: fc.array(authorityCommand, { minLength: 1, maxLength: 16 }),
 })
 const authorityCaseArbitrary: fc.Arbitrary<AuthorityCase> =
-  authorityCaseFields.map(legalReleaseInvalidation)
+  authorityCaseFields.map(legalReleaseInvalidation, (value) => {
+    const history = value as AuthorityCase & { releaseInvalidates: boolean }
+    if (history.syncRepair && history.releaseInvalidates)
+      throw new Error(`An eager source cannot deliver a release invalidation`)
+    return history
+  })
 
 type AuthorityObservation = {
   supersededFailures: number
@@ -641,6 +650,12 @@ type RetirementReceiverCase = {
 // supersedes a held answer. The next acquisition starts its own prefix
 // before any tie or refill. If the held answer rejects after applying writes,
 // the raw source can advance and the preceding complete window stays public.
+// A truncate inside retirement transfers every unreached demand to replay
+// (ARCHITECTURE.md, Ordered requests, continuation, and recovery). The adapter
+// ledger distinguishes releasing an old physical acquisition during handoff
+// from dropping its logical demand: each demand still owned at the truncate
+// must have a fresh, held acquisition before replay can finish. A successful
+// replay is followed by another source-order change, judged by the same sort.
 async function checkRetirementReceiver(
   scenario: RetirementReceiverCase,
   reached: (
@@ -656,7 +671,9 @@ async function checkRetirementReceiver(
       | `delete-tie-release`
       | `evict-release`
       | `evict-tie-release`
-      | `held-replay`,
+      | `held-replay`
+      | `held-replay-demand`
+      | `replay-next-use`,
   ) => void,
 ): Promise<void> {
   type Row = { id: number; rank: number }
@@ -692,7 +709,31 @@ async function checkRetirementReceiver(
   let clock = 0
   let unloaded: number | undefined
   let invalidation: number | undefined
-  const replay = { started: false }
+  // Physical options identify a provider acquisition, while request data
+  // identifies the demand replay must preserve. Signals belong to physical
+  // work and refetch controls an attempt, so neither changes demand identity.
+  const requestData = ({
+    where,
+    orderBy,
+    limit,
+    cursor,
+    offset,
+  }: LoadSubsetOptions) => ({
+    where,
+    orderBy,
+    limit,
+    cursor,
+    offset,
+  })
+  const acquisitions: Array<{
+    options: LoadSubsetOptions
+    replay: boolean
+    released: boolean
+  }> = []
+  const replay = {
+    started: false,
+    retained: [] as Array<LoadSubsetOptions>,
+  }
   let supersedingInvalidation: number | undefined
   let firstSuccessorStartsRepair: boolean | undefined
   let armed = false
@@ -709,6 +750,11 @@ async function checkRetirementReceiver(
         return {
           loadSubset: (options) => {
             const at = ++clock
+            acquisitions.push({
+              options,
+              replay: replay.started,
+              released: false,
+            })
             // A repair reissues the window's whole prefix. A larger refetch
             // prefix is a step of a running chain, such as unindexed growth,
             // so it cannot start the replacement.
@@ -776,7 +822,11 @@ async function checkRetirementReceiver(
                   await deliver()
                 })
           },
-          unloadSubset: () => {
+          unloadSubset: (options) => {
+            const acquisition = acquisitions.find(
+              (request) => request.options === options,
+            )
+            if (acquisition) acquisition.released = true
             if (!armed || unloaded !== undefined) return
             unloaded = ++clock
             reached(`release`)
@@ -785,6 +835,9 @@ async function checkRetirementReceiver(
               // retires superseded acquisitions. The held replay answers
               // serve a different provider snapshot.
               replay.started = true
+              replay.retained = acquisitions
+                .filter((request) => !request.released)
+                .map((request) => request.options)
               const replacementRows = [...truth.values()].map(
                 ({ id, rank }) => ({
                   id: id + 20,
@@ -999,6 +1052,28 @@ async function checkRetirementReceiver(
           expect(rawRows()).toEqual([]),
         )
         reached(`held-replay`)
+        // Replay may release every old physical acquisition. It must replace
+        // the still-owned demand, rather than letting the interrupted loader
+        // retirement pass remove demand before its queued replay can begin.
+        const held = acquisitions.filter(
+          (request) => request.replay && !request.released,
+        )
+        compareAt(`retirement receiver: replay retains unreached demand`, () => {
+          for (const options of replay.retained) {
+            const replacementIndex = held.findIndex((request) =>
+              isDeepStrictEqual(
+                requestData(request.options),
+                requestData(options),
+              ),
+            )
+            expect(
+              replacementIndex,
+              `replay reacquires each demand transferred by retirement`,
+            ).toBeGreaterThanOrEqual(0)
+            held.splice(replacementIndex, 1)
+          }
+        })
+        if (replay.retained.length > 0) reached(`held-replay-demand`)
       }
       // Every delete unload owes the replacement this held answer delays.
       if (scenario.unloadChange.startsWith(`delete`)) {
@@ -1136,6 +1211,34 @@ async function checkRetirementReceiver(
     compareAt(`ordered-source-loader-state-oracle.test.ts:899`, () =>
       expect(effect?.disposed ?? false, `Effect remains active`).toBe(false),
     )
+    if (replay.started) {
+      // Settlement must leave the consumer able to repair its next ordering
+      // change. Move a visible provider row behind the remaining rows, so a
+      // stale cursor cannot pass merely by retaining the replay's window.
+      const beforeNextUse = visible()
+      const first = beforeNextUse[0]!
+      const updated = { id: first.id, rank: 40 + first.id }
+      truth.set(updated.id, updated)
+      installed.set(updated.id, updated)
+      publications.length = 0
+      effectEvents.length = 0
+      sync.begin()
+      sync.write({ type: `update`, value: updated })
+      await sync.commit()
+      await flushPromises()
+      compareAt(`retirement receiver: next use after replay settlement`, () => {
+        expect(visible()).toEqual(expected())
+        expect(effect?.disposed ?? false).toBe(false)
+        expect(effectErrors).toEqual([])
+        // Every observable publication is a complete answer to this one
+        // ordering change, including a receiver whose final rows do not move.
+        const nextUseChanged = !isDeepStrictEqual(beforeNextUse, expected())
+        expect(publications.map(({ rows }) => rows)).toEqual(
+          nextUseChanged ? [expected()] : [],
+        )
+      })
+      reached(`replay-next-use`)
+    }
   } finally {
     armed = false
     replacement.resolve()
@@ -1160,6 +1263,8 @@ async function checkAuthorityCase(
       | `release-pass-refill-resumed`
       | `release-pass-refill-revalidation`
       | `current-acquisition-before-replay-success`
+      | `hung-finite-replay-participant`
+      | `replacement-after-hung-finite-participant`
       | `successful-finite-held-during-replay`
       | `failed-finite-held-during-replay`
       | `finite-retired-after-replay`,
@@ -2275,10 +2380,16 @@ async function checkAuthorityCase(
         continue
       }
       if (truncatePending) {
-        if (!settleReplay()) return
+        const blocked = currentReplayRequest()
+        if (!settleReplay()) {
+          if (blocked?.hung && !blocked.authoritative)
+            reached?.(`hung-finite-replay-participant`)
+          return
+        }
         // Replay retirement can release leases that a later read in this
         // drain covers, so the held law is checked at each drain event.
         checkHeld(`after the drain's replay settles`)
+        if (replayPending()) continue
       }
       const next = inflight()[0]
       if (next) {
@@ -2288,7 +2399,7 @@ async function checkAuthorityCase(
       }
       const before = ledger.length
       const inputBefore = revision
-      run(() => loader.loadMore())
+      graphPass()
       await flush()
       if (
         ledger.length === before &&
@@ -2765,7 +2876,7 @@ async function checkAuthorityCase(
           )
         }
       }
-      if (ownFailureSince(lastFull)) {
+      if (!replayPending() && ownFailureSince(lastFull)) {
         // A retry whose release callback throws reports that error; the next
         // explicit retry recovers (the failed-release contract above).
         // A retry whose request throws while it starts is the loader's own
@@ -2861,6 +2972,7 @@ async function checkAuthorityCase(
         retirementInvalidation.truncates === truncates &&
         !coveredByFullSource &&
         !hungAuthority &&
+        !replayPending() &&
         !isDisposed()
       ) {
         checkRetirementProgress(
@@ -2868,10 +2980,26 @@ async function checkAuthorityCase(
           ledger.filter(startsAuthority).map(({ issuedAt }) => issuedAt),
         )
       }
-      if (!coveredByFullSource && !hungAuthority && !isDisposed()) {
+      if (
+        !coveredByFullSource &&
+        !hungAuthority &&
+        !replayPending() &&
+        !isDisposed()
+      ) {
+        if (
+          ledger.some(
+            (request) =>
+              request.hung &&
+              !request.authoritative &&
+              request.replayed &&
+              request.issuedTruncates > 0 &&
+              request.issuedTruncates < truncates,
+          )
+        )
+          reached?.(`replacement-after-hung-finite-participant`)
         const before = ledger.length
         loader.invalidateSourceOrdering()
-        run(() => loader.loadMore())
+        graphPass()
         await flush()
         if (ledger.length === before) {
           rejectAt(
@@ -4135,10 +4263,8 @@ describe(`Ordered source request authority`, () => {
     },
   }
 
-  // The fixed regressions above use the authority helper directly. The
-  // generated authority grammar maps its values without an unmapper, so it
-  // cannot take them back; each replays through `checkAuthorityCase` under its
-  // old test name.
+  // The fixed regressions above share the request ledger and comparison.
+  // Each replays through `checkAuthorityCase` under its old test name.
   oracleProperty({
     id: `ordered-loader.request-authority-fixed`,
     law: {
@@ -4660,6 +4786,12 @@ describe(`Ordered source request authority`, () => {
       `collection-held-replay`,
       `collection-window-held-replay`,
       `effect-held-replay`,
+      `collection-held-replay-demand`,
+      `collection-window-held-replay-demand`,
+      `effect-held-replay-demand`,
+      `collection-replay-next-use`,
+      `collection-window-replay-next-use`,
+      `effect-replay-next-use`,
       `delete-release`,
       `delete-held-answer`,
       `delete-boundary-release`,
@@ -4746,7 +4878,30 @@ describe(`Ordered source request authority`, () => {
           }),
         })),
     )
-    const required = new Set<State>(constructed.flatMap(({ enters }) => enters))
+    // Keep the original constructions intact. A separate splice makes the
+    // transfer non-vacuous: the larger window and its tied prefix establish
+    // multiple old demands before one retirement callback starts replay.
+    const replayDemandConstructions = kinds.map((kind) => ({
+      name: `retirement hands remaining demand to replay and next use for ${kind}`,
+      enters: [
+        `${kind}-held-replay-demand`,
+        `${kind}-replay-next-use`,
+      ] as const,
+      build: (scenario: RetirementReceiverCase): RetirementReceiverCase => ({
+        ...scenario,
+        kind,
+        limit: 2,
+        offset: 1,
+        holdReplacement: true,
+        replacementOutcome: `success`,
+        unloadChange: `truncate`,
+        boundaryTie: kind === `collection-window` ? `none` : `before`,
+      }),
+    }))
+    const allConstructions = [...constructed, ...replayDemandConstructions]
+    const required = new Set<State>(
+      allConstructions.flatMap(({ enters }) => enters),
+    )
     oracleProperty({
       id: retirementReceiverProperty,
       law: {
@@ -4767,7 +4922,7 @@ describe(`Ordered source request authority`, () => {
         fixedSeeds: [20261029],
         states: [...required],
         measured: states.filter((state) => !required.has(state)),
-        constructed,
+        constructed: allConstructions,
         bases: 20,
       },
       model: (history, observations) =>
@@ -4782,7 +4937,9 @@ describe(`Ordered source request authority`, () => {
               cut === `held-answer` ||
               cut === `failed-after-writes` ||
               cut === `superseded-answer` ||
-              cut === `held-replay`
+              cut === `held-replay` ||
+              cut === `held-replay-demand` ||
+              cut === `replay-next-use`
                 ? `${scenario.kind}-${cut}`
                 : cut
             if (!entered.has(state)) {
@@ -5038,6 +5195,29 @@ describe(`Ordered source request authority`, () => {
       `continuation-before-epoch-move`,
       `superseded failure followed by repair settlement`,
     ] as const
+    const hungReplayState = `hung-finite-replay-participant`
+    const replacedReplayState = `replacement-after-hung-finite-participant`
+    // Answer the old tie, then hang a finite prefix begun inside replay. A
+    // second truncate changes which attempt holds the barrier. The end check
+    // still requires an invalidation to start repair after replacement.
+    const hungReplayHistory: Array<AuthorityCommand> = [
+      truncateCommand,
+      { type: `settle`, pick: 0, ok: true },
+      { type: `move`, delta: 0 },
+      hangCommand,
+    ]
+    const withHungReplay = (base: AuthorityCase): AuthorityCase => ({
+      ...ordinaryScenario,
+      indexed: false,
+      limit: base.limit,
+      settledFirst: true,
+      releaseFault: false,
+      syncRepair: false,
+      releaseInvalidates: false,
+      snapshotRows: base.snapshotRows,
+      offset: base.offset,
+      history: hungReplayHistory,
+    })
     type State = (typeof states)[number]
     let counts = new Map<State, number>()
     let executed = 0
@@ -5167,12 +5347,31 @@ describe(`Ordered source request authority`, () => {
         runs: 10000,
         fixedSeeds: [20261016],
         measured: [`superseded failure followed by repair settlement`],
+        states: [hungReplayState, replacedReplayState],
+        constructed: [
+          {
+            name: `a hung finite acquisition holds its replay`,
+            enters: [hungReplayState],
+            build: withHungReplay,
+          },
+          {
+            name: `a newer truncate replaces a hung finite replay acquisition`,
+            enters: [replacedReplayState],
+            build: (base) => ({
+              ...withHungReplay(base),
+              history: [...hungReplayHistory, truncateCommand],
+            }),
+          },
+        ],
       },
       model: (history, observations) =>
         recordedComparison(history, observations),
       driver: async (history, observe) => {
         const coveringReadState = `superseded failure followed by repair settlement`
         const entered = new Set<State>()
+        const replayStates = new Set<
+          typeof hungReplayState | typeof replacedReplayState
+        >()
         await observeComparison(history, observe, async () => {
           executed++
           const enter = (state: State) => {
@@ -5185,7 +5384,10 @@ describe(`Ordered source request authority`, () => {
           }
           const testCase = history
 
-          const observation = await checkAuthorityCase(testCase)
+          const observation = await checkAuthorityCase(testCase, (state) => {
+            if (state === hungReplayState || state === replacedReplayState)
+              replayStates.add(state)
+          })
           if (observation.releaseInvalidations > 0) {
             enter(`retirement-invalidation`)
             if (observation.releaseFaults > 0)
@@ -5225,6 +5427,7 @@ describe(`Ordered source request authority`, () => {
           }
         })
         if (entered.has(coveringReadState)) observe(`reach`, coveringReadState)
+        for (const state of replayStates) observe(`reach`, state)
       },
       check: (_history, _observations, verdict) => verdict,
       timeout: 120_000,

@@ -86,8 +86,9 @@ interface PendingSyncedTransaction<
   /** Builds the error for an open transaction whose insert a replay invalidates. */
   duplicateKeyError?: (key: TKey) => DuplicateKeySyncError
   /**
-   * Set when a replay invalidates an open transaction, which happens when a
-   * later transaction begun inside it commits first. Its commit rejects.
+   * Why this transaction cannot publish: a replay invalidated its open writes,
+   * or cleanup abandoned its accepted batch before publication. Its receipt
+   * rejects, including when invalidation happens synchronously inside commit.
    */
   invalidationError?: Error
 }
@@ -167,12 +168,17 @@ export class CollectionStateManager<
   public hydrationSeedKeys = new Set<TKey>()
   public hydratedKeys = new Set<TKey>()
   // DbClient may receive a stale hydration chunk after adapter work. Each key
-  // whose row metadata an applied adapter write fixed maps to whether that
-  // write deleted the row: row metadata is a separate object, closed to later
-  // seeds even when the adapter never wrote the row, and a delete also closes
-  // the row. Only DbClient collections retain these until cleanup because
-  // hydration has no completion boundary.
-  public appliedAdapterKeys?: Map<TKey, boolean>
+  // that an applied adapter write fixed maps to the objects it fixed. Row data
+  // and row metadata are separate objects, closed to later seeds independently:
+  // a row write does not fix its metadata, and a metadata write does not fix
+  // its row. A delete fixes both. Only DbClient collections retain these until
+  // cleanup because hydration has no completion boundary.
+  public appliedAdapterKeys?: Map<TKey, 'row' | 'metadata' | 'both'>
+  // Committed transactions whose application has begun. A truncate callback can
+  // deliver a seed before their writes reach the adapter authority record.
+  public applyingSyncedTransactions: Array<
+    PendingSyncedTransaction<TOutput, TKey>
+  > = []
   public hasAppliedAdapterTruncate = false
   /** Held seeds that the applied adapter truncate kept (decision 20). */
   public adapterTruncateKeptKeys = new Set<TKey>()
@@ -834,7 +840,24 @@ export class CollectionStateManager<
   }
 
   enableHydrationAuthorityTracking(): void {
-    this.appliedAdapterKeys ??= new Map<TKey, boolean>()
+    this.appliedAdapterKeys ??= new Map<TKey, 'row' | 'metadata' | 'both'>()
+  }
+
+  /** Whether an applied adapter write fixed the key's row data or its metadata. */
+  hasAppliedAdapterWrite(key: TKey, object: 'row' | 'metadata'): boolean {
+    const fixed = this.appliedAdapterKeys?.get(key)
+    return fixed === 'both' || fixed === object
+  }
+
+  private fixAppliedAdapterObjects(
+    key: TKey,
+    objects: 'row' | 'metadata' | 'both',
+  ): void {
+    const fixed = this.appliedAdapterKeys?.get(key)
+    this.appliedAdapterKeys?.set(
+      key,
+      fixed === undefined || fixed === objects ? objects : 'both',
+    )
   }
 
   private getProjectedSyncedKeyState(
@@ -1171,6 +1194,7 @@ export class CollectionStateManager<
     if (!hasPersistingTransaction || hasTruncateSync) {
       const previousLayout = layoutChanged ? [...this.keys()] : undefined
       this.pendingSyncedTransactions = uncommittedSyncedTransactions
+      this.applyingSyncedTransactions = committedSyncedTransactions
 
       // Application is now the point of no return. Event listeners run before
       // the receipts resolve, so a signal aborted from one of those listeners
@@ -1182,6 +1206,15 @@ export class CollectionStateManager<
         ) >= 512
       for (const transaction of committedSyncedTransactions) {
         transaction.applicationStarted = true
+      }
+      const abandon = () => {
+        this.isCommittingSyncTransactions = false
+        this.applyingSyncedTransactions = []
+        for (const transaction of committedSyncedTransactions) {
+          transaction.invalidationError = new SyncTransactionAbortedError()
+          transaction.applied.reject(transaction.invalidationError)
+        }
+        return { processed: true }
       }
 
       // Set flag to prevent redundant optimistic state recalculations
@@ -1239,6 +1272,8 @@ export class CollectionStateManager<
             ),
           })
         }
+        // A stored row's getter can retire the run while the prefix is copied.
+        if (this.syncRunGeneration !== syncRunGeneration) return abandon()
       }
       for (const transaction of committedSyncedTransactions) {
         // Handle truncate operations first
@@ -1263,7 +1298,6 @@ export class CollectionStateManager<
               this.syncedMetadata,
               this.hydrationSeedKeys,
               this.hydratedKeys,
-              this.appliedAdapterKeys ?? new Set<TKey>(),
             ])
               for (const key of keys.keys())
                 if (!kept?.has(key)) keys.delete(key)
@@ -1289,6 +1323,10 @@ export class CollectionStateManager<
             type: `truncate`,
             collection: this.collection,
           })
+          // Cleanup from a replay callback discards this run synchronously.
+          // Its removed batch cannot write into a restarted run or publish
+          // readiness. Let the outer drain process any successor's queue.
+          if (this.syncRunGeneration !== syncRunGeneration) return abandon()
         }
 
         // Attribution belongs to the whole atomic batch. A repeated write must
@@ -1316,13 +1354,12 @@ export class CollectionStateManager<
             this.syncedMetadata.delete(key)
             this.rowOrigins.delete(key)
           } else {
-            this.syncedData.set(
-              key,
-              this.mergesOverRow(operation)
-                ? { ...this.syncedData.get(key), ...operation.value }
-                : operation.value,
-              deferOrder,
-            )
+            const value = this.mergesOverRow(operation)
+              ? { ...this.syncedData.get(key), ...operation.value }
+              : operation.value
+            // Copying an authored row can clean up before this write applies.
+            if (this.syncRunGeneration !== syncRunGeneration) return abandon()
+            this.syncedData.set(key, value, deferOrder)
             this.rowOrigins.set(key, origin)
           }
           // Sync has confirmed the key, so local tracking for it ends. A
@@ -1333,21 +1370,19 @@ export class CollectionStateManager<
           if (!transaction.preserveHydrationSeedKeys?.has(key)) {
             this.hydrationSeedKeys.delete(key)
             this.hydratedKeys.delete(key)
-            // A write that brings a deleted row back keeps the metadata the
-            // delete cleared.
-            if (operation.type === `delete`)
-              this.appliedAdapterKeys?.set(key, true)
-            else if (this.appliedAdapterKeys?.get(key))
-              this.appliedAdapterKeys.set(key, false)
+            // A delete also fixes the row's metadata. A later write keeps what
+            // earlier writes fixed, so a write that brings the row back keeps
+            // the metadata the delete cleared.
+            this.fixAppliedAdapterObjects(
+              key,
+              operation.type === `delete` ? `both` : `row`,
+            )
           }
         }
 
         for (const [key, metadataWrite] of transaction.rowMetadataWrites) {
-          if (
-            !transaction.preserveHydrationSeedKeys?.has(key) &&
-            !this.appliedAdapterKeys?.has(key)
-          )
-            this.appliedAdapterKeys?.set(key, false)
+          if (!transaction.preserveHydrationSeedKeys?.has(key))
+            this.fixAppliedAdapterObjects(key, `metadata`)
           if (metadataWrite.type === `delete`) {
             this.syncedMetadata.delete(key)
             continue
@@ -1380,6 +1415,7 @@ export class CollectionStateManager<
 
       // Reset flag and recompute optimistic state for any remaining active transactions
       this.isCommittingSyncTransactions = false
+      this.applyingSyncedTransactions = []
 
       // A settled row that a deferred transaction still holds stays over the
       // new base. Truncate clears attribution with the old base, not the

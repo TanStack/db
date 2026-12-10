@@ -130,6 +130,11 @@ export const sessionCollectionKeys = [
 export const sessionPrefix = `gc:`
 export type SessionRowKey = (typeof sessionRowKeys)[number]
 export type SessionCollectionKey = (typeof sessionCollectionKeys)[number]
+export type SessionSeed = {
+  key: SessionRowKey
+  narrow?: boolean
+  bare?: boolean
+}
 
 export type SessionAction =
   | { type: `begin` }
@@ -156,7 +161,7 @@ export type SessionAction =
   | { type: `collectionDelete`; key: SessionCollectionKey }
   | { type: `hold`; store?: boolean; read?: boolean }
   | { type: `release` }
-  | { type: `seed`; key: SessionRowKey; narrow?: boolean; bare?: boolean }
+  | ({ type: `seed` } & SessionSeed)
   | { type: `insertOverSeed`; key: SessionRowKey; metadata: boolean }
   | { type: `conflictingInsert`; key: SessionRowKey; metadata: boolean }
   | {
@@ -175,6 +180,8 @@ export type SessionAction =
        * holds.
        */
       rewrites?: boolean
+      /** A hydration seed delivered by this reload's public truncate callback. */
+      seedDuringReload?: SessionSeed
     }
 
 /**
@@ -1023,6 +1030,9 @@ export function historyRegimes(
   // settled storage check then reads what storage kept of that row. The drop
   // counts once an outermost commit accepts it.
   let pendingDrop = false
+  // After a notice that names no keys, this tab cannot tell who wrote a row
+  // until it reads or writes it (decisions 13 and 15).
+  let afterUnknownReload = false
   for (const [step, action] of history.entries()) {
     if (!isLegal(grammar, model, action)) continue
     if (action.type === `hold` && action.read === true) reading = true
@@ -1052,6 +1062,19 @@ export function historyRegimes(
       heldSeed: action.type === `peer` && model.holdsDbClientSeed(action.key),
       anyHeldSeed: sessionRowKeys.some((key) => model.holdsDbClientSeed(key)),
       openInsert: action.type === `peer` && model.hasOpenInsert(action.key),
+      // A seed changed another row's metadata without storing it (D18), so
+      // storage differs from this tab for a row the earlier reload read.
+      namedBesideUnstoredSeed:
+        action.type === `peer` &&
+        action.notice !== `reload` &&
+        action.notice !== `reset` &&
+        afterUnknownReload &&
+        sessionRowKeys.some((key) => {
+          if (key === action.key) return false
+          const held = model.observe().rowMetadata[key]
+          const stored = model.storedRowMetadata()[key]
+          return JSON.stringify(held) !== JSON.stringify(stored)
+        }),
       writesEnclosingRow:
         model.depth >= 2 &&
         (action.type === `upsert` ||
@@ -1136,6 +1159,9 @@ export function historyRegimes(
         regimes.add(`reset over a held seed`)
       if (action.rewrites === true) regimes.add(`reset that rewrites its rows`)
       if (model.isHolding) regimes.add(`peer write during a hold`)
+      if (before.namedBesideUnstoredSeed)
+        regimes.add(`named notice beside a seed's unstored metadata`)
+      if (action.notice === `reload`) afterUnknownReload = true
     }
     if (action.type === `reinsert`) regimes.add(`equal re-insert`)
     if (action.type === `collectionSet` && action.undefinedValue === true)
@@ -1286,6 +1312,20 @@ export const regimeConstructions = {
   'peer reset notice': () => [peerOf(1, `reset`)],
   'named peer write over a held seed': () => [seedOf(2), peerOf(2, `row`)],
   'full reload over a held seed': () => [seedOf(2), peerOf(2, `reload`)],
+  // Row 1 starts cached with metadata. The source updates it without
+  // metadata, which keeps that metadata (D9/D18); a full reload reads it
+  // unchanged. A bare seed then replaces the metadata this tab holds, which
+  // storage does not receive (D18), and a notice names only row 2. Only
+  // after a notice that names its keys does a reload keep a seed's metadata
+  // (decision 18), so row 1 keeps the bare seed's absence.
+  "named notice beside a seed's unstored metadata": () => [
+    begin,
+    upsert(1, false),
+    commit,
+    peerOf(2, `reload`),
+    { type: `seed`, key: 1, narrow: false, bare: true },
+    peerOf(2, `row`),
+  ],
   'peer write during an open insert': () => [
     begin,
     upsert(2, false),
@@ -2408,6 +2448,10 @@ export type SessionDriver = {
   hold: (store: boolean, read?: boolean) => void
   release: () => Promise<void>
   seed?: (key: SessionRowKey, row: unknown, metadata: unknown) => void
+  /** Subscribe to the real Collection's public truncate event, for reentry. */
+  onTruncate?: (callback: () => void) => () => void
+  /** Observe public change callbacks without changing their row judgment. */
+  onChange?: (callback: (changes: ReadonlyArray<unknown>) => void) => () => void
   /**
    * Another tab's source writes `row` and `metadata` (or deletes the row)
    * in storage and sends its notice; resolves once this tab has handled it.
@@ -2962,6 +3006,8 @@ function isLegal(
       return (
         grammar.peers === true &&
         !model.blocksPeerNotices &&
+        (!action.seedDuringReload ||
+          (grammar.seeds && action.notice === `reload`)) &&
         (action.notice === `row` ||
           action.notice === `reload` ||
           action.notice === `reset` ||
@@ -3142,14 +3188,47 @@ export function planAction(
         rowValue,
         action.rewrites === true,
       )
-      return (driver) =>
-        driver.peer!(
-          action.key,
-          action.notice,
-          { id: action.key, v: rowValue },
-          { peer: value },
-          action.rewrites === true,
-        )
+      // The source write precedes its public truncate callback. Compose the
+      // existing seed rule after that write; no production queue or authority
+      // classifier contributes to the expected result. This one authored
+      // action groups the peer write and the callback's seed at its return cut.
+      const seed = action.seedDuringReload
+        ? planAction(
+            model,
+            { type: `seed`, ...action.seedDuringReload },
+            { hydration: value },
+          )
+        : undefined
+      return async (driver) => {
+        if (driver === modelOnly) return
+        let entered = false as boolean
+        const stop = seed
+          ? driver.onTruncate?.(() => {
+              if (entered) return
+              entered = true
+              seed(driver)
+            })
+          : undefined
+        if (seed && !stop)
+          throw new Error(
+            `The receiving driver has no public truncate callback`,
+          )
+        try {
+          await driver.peer!(
+            action.key,
+            action.notice,
+            { id: action.key, v: rowValue },
+            { peer: value },
+            action.rewrites === true,
+          )
+          if (seed && !entered)
+            throw new Error(
+              `The receiving reload never entered its public truncate callback`,
+            )
+        } finally {
+          stop?.()
+        }
+      }
     }
     case `insertOverSeed`: {
       // A fresh source insert over a row only a seed supplied replaces it.
@@ -3257,7 +3336,7 @@ export function describeMismatch(
       action.type === `seed`
         ? `seed(${[action.key, action.narrow === true ? `narrow` : ``, action.bare === true ? `bare` : ``].filter(Boolean).join(`,`)})`
         : action.type === `peer`
-          ? `peer(${action.key},${action.notice}${action.keepsValue === true ? `,keeps` : ``})`
+          ? `peer(${action.key},${action.notice}${action.keepsValue === true ? `,keeps` : ``}${action.seedDuringReload ? `,seed@truncate(${action.seedDuringReload.key})` : ``})`
           : `key` in action
             ? `${action.type}(${action.key})`
             : action.type === `hold` && action.store === true

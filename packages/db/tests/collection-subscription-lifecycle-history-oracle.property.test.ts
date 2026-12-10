@@ -15,6 +15,7 @@ import {
   expectedParkedReloadDemand,
   greenLifecycleHistories,
   greenLifecycleHistoryArbitrary,
+  hasCurrentAppliedCoverage,
   lifecycleCommandArbitrary,
   lifecycleRowLabels,
   mixedAbortedRestartHistory,
@@ -26,7 +27,7 @@ import {
   syncLifecycleHistoryArbitrary,
 } from './collection-subscription-lifecycle-grammar-oracle.js'
 import { flushPromises, withOracleCleanup } from './utils.js'
-import { oracleProperty } from './oracle-property.js'
+import { oracleProperty, violation } from './oracle-property.js'
 import { subscriptionComparison } from './collection-subscription-property-registration.js'
 import {
   forwardAssertionJudgment,
@@ -42,6 +43,7 @@ import {
   readOracleRunConfig,
 } from './oracle-config.js'
 import type { LoadSubsetOptions, SyncConfig } from '../src/types.js'
+import type { Observation } from './oracle-property.js'
 import type {
   DemandName,
   LifecycleCommand,
@@ -400,13 +402,19 @@ type RuntimeOwner = {
 }
 type ReturnedResult = {
   attemptId: number | `unacquired`
+  signalPresent: boolean
   result: unknown
   outcome:
     | { status: `synchronous` | `pending` }
     | { status: `fulfilled`; value: unknown }
     | { status: `rejected`; error: unknown }
 }
-type CallerFault = `early` | `pending` | `wrong-value` | `wrong-error`
+type CallerFault =
+  | `early`
+  | `pending`
+  | `wrong-value`
+  | `wrong-error`
+  | `missing-signal`
 type ExpectedCaller = {
   ownerId: number
   attemptId: number | `unacquired`
@@ -461,10 +469,6 @@ function updateCallerOutcomes(
     // A failed owner that a held replacement covers does not fail the
     // replay (law 10): the replacement loaded the whole key union. One that
     // an abort ended before it settled loaded nothing.
-    const loaded = ({ attemptId }: (typeof model.owners)[number]) =>
-      attemptId === undefined ||
-      (!failedAttempts.has(attemptId) &&
-        !model.attempts[attemptId]!.endedByAbort)
     const current = new Set(
       model.owners
         .filter(
@@ -472,7 +476,7 @@ function updateCallerOutcomes(
             !model.owners.some(
               (replacement) =>
                 replacement.replaces?.includes(failed.id) &&
-                loaded(replacement),
+                hasCurrentAppliedCoverage(model, replacement),
             ),
         )
         .map(({ attemptId }) => attemptId),
@@ -507,6 +511,8 @@ async function runHistory(
     retiredDelivery?: `resolve` | `reject`
     callerFault?: CallerFault
     cleanupFault?: () => void
+    coveringDemand?: { demand: DemandName; replaced: DemandName }
+    onReplayLoads?: (loads: ReadonlyArray<LifecycleLoadEvent>) => void
     onResultCheckpoint?: (
       command: LifecycleCommand,
       results: ReadonlyArray<ReturnedResult>,
@@ -552,6 +558,10 @@ async function runHistory(
     a: new Func(`eq`, [new PropRef([`id`]), new Value(`a`)]),
     b: new Func(`eq`, [new PropRef([`id`]), new Value(`b`)]),
     c: new Func(`eq`, [new PropRef([`id`]), new Value(`c`)]),
+  }
+  if (runOptions.coveringDemand) {
+    const { demand, replaced } = runOptions.coveringDemand
+    where[demand] = new Func(`or`, [where[demand], where[replaced]])
   }
   const demandForWhere = new Map<unknown, DemandName>([
     [where.a, `a`],
@@ -771,7 +781,14 @@ async function runHistory(
         check(error, context).toBe(model.errors[index]?.error),
       )
     }
-    for (const { result } of returnedResults) {
+    // Every modeled request supplies its owner's cancellation signal. The
+    // caller-result boundary reports the acquisition options: a physical
+    // attempt may compose a new signal, while detached demand retains the
+    // caller's, but neither may discard cancellation entirely.
+    for (const { result, signalPresent } of returnedResults) {
+      oracleAssertion(`caller acquisition signal`, () =>
+        check(signalPresent, `caller outcome signal: ${context}`).toBe(true),
+      )
       oracleAssertion(`lifecycle history comparison at 725`, () =>
         check(result === true || result instanceof Promise, context).toBe(true),
       )
@@ -962,7 +979,9 @@ async function runHistory(
             // Challenge the caller-result observer without altering source work,
             // subscription status, or ownership: all are distinct observations.
             const callerResult =
-              loadResult instanceof Promise && runOptions.callerFault
+              loadResult instanceof Promise &&
+              runOptions.callerFault &&
+              runOptions.callerFault !== `missing-signal`
                 ? runOptions.callerFault === `early`
                   ? Promise.resolve()
                   : runOptions.callerFault === `pending`
@@ -983,6 +1002,9 @@ async function runHistory(
               attemptByOptions.get(requestOptions) ?? `unacquired`
             const returned: ReturnedResult = {
               attemptId,
+              signalPresent:
+                runOptions.callerFault !== `missing-signal` &&
+                requestOptions.signal !== undefined,
               result: callerResult,
               outcome: {
                 status: callerResult === true ? `synchronous` : `pending`,
@@ -1116,6 +1138,21 @@ async function runHistory(
         runtimeOwners.length = 0
       }
       await flushPromises()
+      if (runOptions.onReplayLoads) {
+        if (command.type === `truncate` || command.type === `restart`)
+          runOptions.onReplayLoads(
+            observedLoads.filter(
+              ({ replayGeneration, syncRunGeneration }) =>
+                replayGeneration === observedReplayGeneration &&
+                syncRunGeneration === observedSyncRunGeneration,
+            ),
+          )
+        oracleAssertion(`replay coverage after ${command.type}`, () =>
+          check(subscription.truncateReplacementCompletion !== undefined).toBe(
+            model.publicationBarrierOpen,
+          ),
+        )
+      }
       assertState(command)
       runOptions.onResultCheckpoint?.(command, returnedResults, failures)
     }
@@ -1666,7 +1703,7 @@ const callerOutcomeHistoryName = (
 // caller outcome counts as the check rejecting the wrong answer.
 const corruptedCallerOutcomeCalibrations = ([`initial`, `detached`] as const)
   .flatMap((origin) =>
-    ([`early`, `pending`, `wrong-value`, `wrong-error`] as const).map(
+    ([`early`, `pending`, `wrong-value`, `wrong-error`, `missing-signal`] as const).map(
       (fault) => ({ origin, fault }),
     ),
   )
@@ -2339,6 +2376,137 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
     check: forwardAssertionJudgment,
     timeout: 120_000 * multiplier,
   })
+
+  // Law 10 requires a covering owner to apply its current acquisition. The
+  // command history settles both initial loads, then skips or applies the
+  // covering owner's reacquisition. Only the latter can decide the peer.
+  const replayCoverageStates = [
+    `covering reacquisition skipped`,
+    `covering reacquisition applied`,
+    `covering reacquisition skipped during restart`,
+    `covering reacquisition applied during restart`,
+  ] as const
+  type ReplayCoverageHistory = {
+    state: (typeof replayCoverageStates)[number]
+    covering: DemandName
+    peerFirst: boolean
+    cancellation: `manual` | `reject`
+  }
+  const replayCoverageLaw = `A covering owner must apply in the current replay before it can cover a failed peer.`
+  const replayCoverageReachLaw = `The generated lifecycle history reaches the selected covering acquisition boundary.`
+  const requiredReplayCoverage = new WeakMap<
+    ReplayCoverageHistory,
+    ReplayCoverageHistory[`state`]
+  >()
+  const replayCoverageConstructions = replayCoverageStates.flatMap((state) =>
+    Array.from({ length: 5 }, (_, index) => ({
+      name: `${state}/${index}`,
+      enters: [state],
+      build(sample: ReplayCoverageHistory) {
+        const history = { ...sample, state }
+        requiredReplayCoverage.set(history, state)
+        return history
+      },
+    })),
+  )
+  oracleProperty({
+    id: `subscription-lifecycle.replay-coverage`,
+    law: {
+      statement: replayCoverageLaw,
+      authority: `ARCHITECTURE laws 9 and 10, and Replay participants and failure.`,
+      limits: `Two direct subscription owners with a declared covering relation. Both initially load. An abort before truncate or while cleaned up skips the covering owner's reacquisition, or its current load fulfills before the peer rejects.`,
+    },
+    owns: [
+      `src/collection/subscription.ts#CollectionSubscription.startTruncateReplayDemand`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        state: fc.constantFrom(...replayCoverageStates),
+        covering: fc.constantFrom<DemandName>(`a`, `b`, `c`),
+        peerFirst: fc.boolean(),
+        cancellation: cancellationArbitrary,
+      }),
+      runs: 12,
+      fixedSeeds: [20261130],
+      states: replayCoverageStates,
+      constructed: replayCoverageConstructions,
+    },
+    resolve(history) {
+      const { state, covering, peerFirst } = history
+      const peer = ({ a: `b`, b: `c`, c: `a` } as const)[covering]
+      const admissionOrder = peerFirst ? [peer, covering] : [covering, peer]
+      const applied = state.includes(`applied`)
+      const restarts = state.endsWith(`during restart`)
+      const commands: Array<LifecycleCommand> = admissionOrder.map(
+        (demand) => ({
+          type: `request`,
+          demand,
+        }),
+      )
+      commands.push(
+        settle(covering, `current`, `oldest`, `resolve`),
+        settle(peer, `current`, `oldest`, `resolve`),
+        { type: `replace`, demand: covering, replaced: peer },
+      )
+      if (restarts) commands.push({ type: `cleanup` })
+      if (!applied) commands.push({ type: `abort`, demand: covering })
+      commands.push({ type: restarts ? `restart` : `truncate` })
+      if (applied)
+        commands.push(settle(covering, `current`, `oldest`, `resolve`))
+      commands.push(settle(peer, `current`, `oldest`, `reject`))
+      return {
+        ...history,
+        commands,
+        peer,
+        replayDemands: applied ? admissionOrder : [peer],
+        requiredState: requiredReplayCoverage.get(history) ?? state,
+      }
+    },
+    model: recordedAssertionJudgment,
+    driver(plan, observe) {
+      return recordAssertionJudgment(
+        replayCoverageLaw,
+        plan,
+        observe,
+        async () => {
+          await runHistory(plan.commands, {
+            cancellation: plan.cancellation,
+            coveringDemand: { demand: plan.covering, replaced: plan.peer },
+            onReplayLoads(loads) {
+              if (
+                loads.map(({ demand }) => demand).join() ===
+                plan.replayDemands.join()
+              )
+                observe(`reach`, plan.state)
+            },
+          })
+        },
+      )
+    },
+    check(plan, trace, judgment) {
+      if (judgment.kind === `violation`) return judgment
+      if (
+        !trace.some(
+          ({ checkpoint, value }) =>
+            checkpoint === `reach` && value === plan.requiredState,
+        )
+      )
+        return violation(
+          `covering acquisition`,
+          `The replay did not acquire the planned demands.`,
+          replayCoverageReachLaw,
+        )
+      return judgment
+    },
+    calibrations: replayCoverageConstructions.map(({ name }) => ({
+      name: `${name}: rejects missing coverage reach`,
+      law: replayCoverageReachLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+  })
+
   oracleProperty({
     id: `subscription-lifecycle.sync-history`,
     law: {

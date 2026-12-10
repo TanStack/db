@@ -611,8 +611,10 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
     ) as RefsForContext<TContext>
     let selectObject = callback(refProxy)
 
-    // Returning a top-level alias directly is equivalent to spreading it.
-    // Leaf refs like `row.name` must remain scalar selections.
+    // A returned top-level alias selects that source row. The alias's spread
+    // with ID 0 keeps it an object selection with source attribution, and the
+    // compiler passes the row itself through (compiler/select.ts). Leaf refs
+    // like `row.name` must remain scalar selections.
     if (isRefProxy(selectObject) && selectObject.__path.length === 1) {
       const sentinelKey = `__SPREAD_SENTINEL__${selectObject.__path[0]}__0`
       selectObject = { [sentinelKey]: toExpression(selectObject) }
@@ -1163,9 +1165,10 @@ function buildNestedSelect(
     if (typeof k === `string` && k.startsWith(`__SPREAD_SENTINEL__`)) {
       // The proxy's process-wide key prevents JavaScript object spread from
       // dropping a captured ref before we get here. Re-key by local order so
-      // equivalent query plans still have the same stable identity.
+      // equivalent query plans still have the same stable identity. ID 0
+      // marks a returned source alias (see select()), which is not a spread.
       const base = k.slice(0, k.lastIndexOf(`__`))
-      out[`${base}__${++spreadIndex}`] = v
+      out[k.endsWith(`__0`) ? k : `${base}__${++spreadIndex}`] = v
       continue
     }
     if (v instanceof BaseQueryBuilder) throw new IncludeOperatorRequiredError(k)
@@ -1337,7 +1340,7 @@ export function collectExternalRefsFromQuery(query: QueryIR): Array<PropRef> {
   for (const expression of query.groupBy ?? []) addExpression(expression)
   for (const having of query.having ?? []) addWhere(having)
   for (const { expression } of query.orderBy ?? []) addExpression(expression)
-  if (query.select) refs.push(...collectRefsFromSelectValue(query.select))
+  refs.push(...collectRefsFromSelectValue(query.select))
 
   if (query.from.type === `queryRef`) {
     refs.push(...collectExternalRefsFromQuery(query.from.query))
@@ -1354,7 +1357,8 @@ export function collectExternalRefsFromQuery(query: QueryIR): Array<PropRef> {
   }
 
   const seen = new Set<string>()
-  return refs.filter((ref) => {
+  const external: Array<PropRef> = []
+  for (const ref of refs) {
     // A single-segment ref with a binding ID is a whole source, including a
     // captured ancestor spread. An unbound single segment is ambiguous here.
     const alias =
@@ -1364,17 +1368,18 @@ export function collectExternalRefsFromQuery(query: QueryIR): Array<PropRef> {
     const path = JSON.stringify([ref.bindingId, ref.path])
     if (
       alias == null ||
-      alias === `$selected` ||
+      (alias === `$selected` && ref.bindingId === undefined) ||
       (ref.bindingId !== undefined
         ? localBindings.has(ref.bindingId)
         : localAliases.has(alias)) ||
       seen.has(path)
     ) {
-      return false
+      continue
     }
     seen.add(path)
-    return true
-  })
+    external.push(ref)
+  }
+  return external
 }
 
 function collectParentRefsFromQuery(

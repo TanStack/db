@@ -6,7 +6,9 @@ import {
   isExpressionLike,
 } from '../ir.js'
 import { UnsafeAliasPathError } from '../../errors.js'
+import { compilerIdentity, deriveCompilerValue } from './compiler-provenance.js'
 import { compileExpression, isCaseWhenConditionTrue } from './evaluators.js'
+import type { ValueIdentity } from '../equality-value-identity.js'
 import type { BasicExpression, Select, SelectValueExpression } from '../ir.js'
 import type {
   KeyedStream,
@@ -26,14 +28,6 @@ type SelectOp =
   | { kind: `field`; alias: string; compiled: (row: NamespacedRow) => any }
   | { kind: `object`; targetPath: Array<string> }
 
-/**
- * Unwraps any Value expressions
- */
-function unwrapVal(input: any): any {
-  if (input instanceof ValClass) return input.value
-  return input
-}
-
 const UNSAFE_ALIAS_SEGMENTS = new Set([`__proto__`, `prototype`, `constructor`])
 
 function assertSafeAliasSegments(segments: ReadonlyArray<string>): void {
@@ -49,7 +43,7 @@ function assertSafeAliasSegments(segments: ReadonlyArray<string>): void {
 function mergeSourceFields(target: object, source: object): void {
   for (const key of Reflect.ownKeys(source)) {
     if (!Object.prototype.propertyIsEnumerable.call(source, key)) continue
-    defineSelectField(target, key, unwrapVal(Reflect.get(source, key)))
+    defineSelectField(target, key, Reflect.get(source, key))
   }
 }
 
@@ -131,13 +125,8 @@ function processNonMergeOp(
 ): void {
   // Support nested alias paths like "meta.author.name"
   const path = op.alias.split(`.`)
-  assertSafeAliasSegments(path)
   const target = ownedDestination(selectResults, path.slice(0, -1), owned)
-  defineSelectField(
-    target,
-    path[path.length - 1]!,
-    unwrapVal(op.compiled(namespacedRow)),
-  )
+  defineSelectField(target, path[path.length - 1]!, op.compiled(namespacedRow))
 }
 
 function evaluateSelectObject(
@@ -171,25 +160,6 @@ function evaluateSelectObject(
 }
 
 /**
- * Processes a single row to generate select results
- */
-function processRow(
-  [key, namespacedRow]: [unknown, NamespacedRow],
-  ops: Array<SelectOp>,
-): [unknown, typeof namespacedRow & { $selected: any }] {
-  const selectResults = evaluateSelectObject(namespacedRow, ops)
-
-  // Return the namespaced row with $selected added
-  return [
-    key,
-    {
-      ...namespacedRow,
-      $selected: selectResults,
-    },
-  ] as [unknown, typeof namespacedRow & { $selected: typeof selectResults }]
-}
-
-/**
  * Processes the SELECT clause and places results in $selected
  * while preserving the original namespaced row for ORDER BY access
  */
@@ -197,23 +167,49 @@ export function processSelect(
   pipeline: NamespacedAndKeyedStream,
   select: Select,
   _allInputs: Record<string, KeyedStream>,
+  identity: ValueIdentity,
 ): NamespacedAndKeyedStream {
-  if (!isNestedSelectObject(select)) {
-    const compiled = compileSelectValue(select as SelectValueExpression)
-    return pipeline.pipe(
-      map(([key, namespacedRow]) => [
+  const compiled = isNestedSelectObject(select)
+    ? (compileReturnedSourceRow(select) ?? compileSelectObject(select))
+    : compileSelectValue(select as SelectValueExpression)
+  return pipeline.pipe(
+    map(([key, namespacedRow]) => {
+      const result = { ...namespacedRow, $selected: compiled(namespacedRow) }
+      return [
         key,
-        { ...namespacedRow, $selected: compiled(namespacedRow) },
-      ]),
-    ) as NamespacedAndKeyedStream
+        deriveCompilerValue(
+          result,
+          compilerIdentity(namespacedRow, identity),
+          identity,
+        ),
+      ]
+    }),
+  ) as NamespacedAndKeyedStream
+}
+
+// The builder spells a returned source alias, `select(({ c }) => c)`, as that
+// alias's spread with ID 0; authored spreads count from 1 (ref-proxy.ts). The
+// returned row passes through, as it does for `.fn.select(({ c }) => c)`, so a
+// downstream callback receives that exact row (maintainer decision,
+// 2026-12-09). The reference resolves through its lexical binding, so a
+// captured parent row stays the parent's when a child alias shadows it. An
+// absent row, such as an unmatched outer-join side, still selects an empty
+// object, as its spread does.
+function compileReturnedSourceRow(
+  select: Record<string, unknown>,
+): ((row: NamespacedRow) => unknown) | undefined {
+  const [returned, ...others] = Object.keys(select)
+  if (
+    others.length > 0 ||
+    !returned?.startsWith(`__SPREAD_SENTINEL__`) ||
+    !returned.endsWith(`__0`)
+  )
+    return undefined
+  const source = compileExpression(select[returned] as PropRef)
+  return (row) => {
+    const value = source(row)
+    return value !== null && typeof value === `object` ? value : {}
   }
-
-  // Build ordered operations to preserve authoring order (spreads and fields)
-  const ops: Array<SelectOp> = []
-
-  addFromObject([], select, ops)
-
-  return pipeline.pipe(map((row) => processRow(row, ops)))
 }
 
 function compileSelectObject(

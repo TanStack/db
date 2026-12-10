@@ -1,4 +1,4 @@
-import { oracleProperty } from '../../db/tests/oracle-property'
+import { oracleProperty, violation } from '../../db/tests/oracle-property'
 import {
   completedSeedReinsertReloadRegime,
   keptMetadataDurabilityBatch,
@@ -16,6 +16,7 @@ import {
   sessionRunCalibrations,
   sessionRuns,
 } from './sync-metadata-session-runs'
+import type { Observation } from '../../db/tests/oracle-property'
 import type {
   SeedReinsertReloadInput,
   SessionAction,
@@ -73,10 +74,12 @@ export function registerSeedReinsertReloadProperty({
   runHistory: RunHistory
   owns: ReadonlyArray<string>
 }): void {
-  const state = (productionPath: string, name: string) =>
+  const stateName = (productionPath: string, name: string) =>
     `${productionPath}: ${name}`
   const forAllPaths = (name: string) =>
-    productionPaths.map((productionPath) => state(productionPath.name, name))
+    productionPaths.map((productionPath) =>
+      stateName(productionPath.name, name),
+    )
   const states = productionPaths.flatMap((productionPath) =>
     [
       `inner commit`,
@@ -84,7 +87,7 @@ export function registerSeedReinsertReloadProperty({
       `reload`,
       `completed kept bare seed reload`,
       `completed kept non-bare seed reload`,
-    ].map((name) => state(productionPath.name, name)),
+    ].map((name) => stateName(productionPath.name, name)),
   )
   const keptSeedReload = (
     input: SeedReinsertReloadInput,
@@ -97,6 +100,60 @@ export function registerSeedReinsertReloadProperty({
     bare,
     ...(bare ? { key: 1 as const } : {}),
   })
+  // Keep each builder's obligations through resolution, including its draws in
+  // the generated unit. Only completed real receiving runs produce reach facts;
+  // the shared session comparison remains the first judge of their results.
+  const requiredInputs = new WeakMap<
+    SeedReinsertReloadInput,
+    ReadonlyArray<string>
+  >()
+  const requiredHistories = new WeakMap<
+    Array<SessionAction>,
+    ReadonlyArray<string>
+  >()
+  const requiring = (
+    input: SeedReinsertReloadInput,
+    requiredStates: ReadonlyArray<string>,
+  ) => {
+    requiredInputs.set(input, requiredStates)
+    return input
+  }
+  const reachLaw = `Every constructed seed/re-insert/reload history completes its named receiving comparisons.`
+  const observedStates = (trace: ReadonlyArray<Observation>) =>
+    trace
+      .filter(({ checkpoint }) => checkpoint === `reach`)
+      .map(({ value }) => value as string)
+  const completedStates = (
+    history: Array<SessionAction>,
+    trace: ReadonlyArray<Observation>,
+  ) => {
+    const innerCommit = history.findIndex((action) => action.type === `commit`)
+    const last = history.at(-1)!
+    return sessionRuns(trace).flatMap((run) => {
+      const completed = completedSeedReinsertReloadRegime(history, {
+        mismatch:
+          run.mismatch === null
+            ? undefined
+            : {
+                step: 0,
+                action: `settle`,
+                law: run.mismatch.law,
+                expected: null,
+                actual: null,
+              },
+        steps: run.steps,
+      })
+      return [
+        ...(run.steps > innerCommit
+          ? [stateName(run.path, `inner commit`)]
+          : []),
+        ...(last.type === `peer` && run.steps === history.length
+          ? [stateName(run.path, last.notice)]
+          : []),
+        ...(completed === undefined ? [] : [stateName(run.path, completed)]),
+      ]
+    })
+  }
   oracleProperty<
     SeedReinsertReloadInput,
     Array<OwedSessionRun>,
@@ -118,26 +175,47 @@ export function registerSeedReinsertReloadProperty({
         {
           name: `named notice`,
           enters: [...forAllPaths(`inner commit`), ...forAllPaths(`row`)],
-          build: (input) => ({ ...input, notice: `row` }),
+          build: (input) =>
+            requiring({ ...input, notice: `row` }, [
+              ...forAllPaths(`inner commit`),
+              ...forAllPaths(`row`),
+            ]),
         },
         {
           name: `full-reload notice`,
           enters: [...forAllPaths(`inner commit`), ...forAllPaths(`reload`)],
-          build: (input) => ({ ...input, notice: `reload` }),
+          build: (input) =>
+            requiring({ ...input, notice: `reload` }, [
+              ...forAllPaths(`inner commit`),
+              ...forAllPaths(`reload`),
+            ]),
         },
         {
           name: `completed kept bare seed reload`,
           enters: forAllPaths(`completed kept bare seed reload`),
-          build: (input) => keptSeedReload(input, true),
+          build: (input) =>
+            requiring(
+              keptSeedReload(input, true),
+              forAllPaths(`completed kept bare seed reload`),
+            ),
         },
         {
           name: `completed kept non-bare seed reload`,
           enters: forAllPaths(`completed kept non-bare seed reload`),
-          build: (input) => keptSeedReload(input, false),
+          build: (input) =>
+            requiring(
+              keptSeedReload(input, false),
+              forAllPaths(`completed kept non-bare seed reload`),
+            ),
         },
       ],
     },
-    resolve: seedReinsertReloadHistory,
+    resolve: (input) => {
+      const history = seedReinsertReloadHistory(input)
+      const obligations = requiredInputs.get(input)
+      if (obligations) requiredHistories.set(history, obligations)
+      return history
+    },
     model: (history) =>
       productionPaths.map((productionPath) => ({
         path: productionPath.name,
@@ -145,9 +223,14 @@ export function registerSeedReinsertReloadProperty({
         actions: history.length,
       })),
     driver: async (history, observe) => {
+      const trace: Array<Observation> = []
+      const record: typeof observe = (checkpoint, value) => {
+        trace.push({ checkpoint, value })
+        observe(checkpoint, value)
+      }
       for (const productionPath of productionPaths)
         await observeSessionRun(
-          observe,
+          record,
           {
             path: productionPath.name,
             name: `seed/re-insert/reload`,
@@ -156,38 +239,44 @@ export function registerSeedReinsertReloadProperty({
           history,
           () => runHistory(history, productionPath),
         )
+      for (const state of completedStates(history, trace))
+        observe(`reach`, state)
     },
-    check: (_history, observations, owed) =>
-      checkSessionRuns(observations, owed),
-    reached: (history, trace) => {
-      const innerCommit = history.findIndex(
-        (action) => action.type === `commit`,
-      )
-      const last = history.at(-1)!
-      return sessionRuns(trace).flatMap((run) => {
-        const completed = completedSeedReinsertReloadRegime(history, {
-          mismatch:
-            run.mismatch === null
-              ? undefined
-              : {
-                  step: 0,
-                  action: `settle`,
-                  law: run.mismatch.law,
-                  expected: null,
-                  actual: null,
-                },
-          steps: run.steps,
-        })
-        return [
-          ...(run.steps > innerCommit ? [state(run.path, `inner commit`)] : []),
-          ...(last.type === `peer` && run.steps === history.length
-            ? [state(run.path, last.notice)]
-            : []),
-          ...(completed === undefined ? [] : [state(run.path, completed)]),
-        ]
-      })
+    check: (history, observations, owed) => {
+      const result = checkSessionRuns(observations, owed)
+      if (result.kind === `violation`) return result
+      const reached = observedStates(observations)
+      const missing =
+        requiredHistories
+          .get(history)
+          ?.filter((state) => !reached.includes(state)) ?? []
+      return missing.length
+        ? violation(
+            `receiving reach`,
+            `Missing ${missing.join(`, `)}`,
+            reachLaw,
+          )
+        : result
     },
-    calibrations: sessionRunCalibrations(),
+    reached: (_history, trace) => observedStates(trace),
+    calibrations: [
+      ...sessionRunCalibrations().map((calibration) => ({
+        ...calibration,
+        history: { constructed: `named notice` },
+      })),
+      ...[
+        `named notice`,
+        `full-reload notice`,
+        `completed kept bare seed reload`,
+        `completed kept non-bare seed reload`,
+      ].map((name) => ({
+        name: `${name}: rejects missing receiving reach`,
+        law: reachLaw,
+        history: { constructed: name },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+      })),
+    ],
     timeout: 120_000,
   })
 }
@@ -224,7 +313,7 @@ export function registerKeptMetadataDurabilityProperty({
   type Case = Batch[number]
   const caseName = ({ write, bare, metadata, notice }: Case) =>
     `${write}: ${bare ? `bare` : `metadata`} seed: ${metadata ? `explicit` : `implicit`}: ${notice}`
-  const state = (productionPath: string, name: string) =>
+  const stateName = (productionPath: string, name: string) =>
     `${productionPath}: ${name}`
   const caseNames = ([`update`, `reinsert`, `inner-reinsert`] as const).flatMap(
     (write) =>
@@ -238,7 +327,7 @@ export function registerKeptMetadataDurabilityProperty({
   )
   const states = [
     ...productionPaths.flatMap((productionPath) =>
-      caseNames.map((name) => state(productionPath.name, name)),
+      caseNames.map((name) => stateName(productionPath.name, name)),
     ),
     ...extraStates,
   ]
@@ -304,7 +393,7 @@ export function registerKeptMetadataDurabilityProperty({
     check: (_batch, observations, owed) => checkSessionRuns(observations, owed),
     reached: (_batch, trace) =>
       completedSessionRuns(trace).flatMap((run) => [
-        state(run.path, run.name),
+        stateName(run.path, run.name),
         ...(run.facts ?? []),
       ]),
     calibrations: sessionRunCalibrations(),

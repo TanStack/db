@@ -1,8 +1,6 @@
 import { ensureIndexForExpression } from '../indexes/auto-index.js'
-import { and, eq } from '../query/builder/functions.js'
-import { PropRef, Value, getPropRefPropertyPath } from '../query/ir.js'
+import { and } from '../query/builder/functions.js'
 import { EventEmitter } from '../event-emitter.js'
-import { compileExpression } from '../query/compiler/evaluators.js'
 import { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
 import { sameRowValue } from '../utils.js'
 import { normalizeError } from '../utils/error.js'
@@ -12,8 +10,8 @@ import { LoadSubsetOperationAbortedError } from '../errors.js'
 import { isFailedStatus } from '../live-query-primitives.js'
 import { codedMessage, devBuild } from '../error-message.js'
 import {
+  createChangeFilter,
   createFilterFunctionFromExpression,
-  createFilteredCallback,
 } from './change-events.js'
 import type { BasicExpression, OrderBy } from '../query/ir.js'
 import type { IndexReader } from '../indexes/base-index.js'
@@ -77,7 +75,7 @@ type CollectionSubscriptionOptions = {
   /** Pre-compiled expression for filtering changes */
   whereExpression?: BasicExpression<boolean>
   /** Callback to call when the subscription is unsubscribed */
-  onUnsubscribe?: (event: SubscriptionUnsubscribedEvent) => void
+  onUnsubscribe: (event: SubscriptionUnsubscribedEvent) => void
   /** Callback for subset-load failures scoped to this subscription. */
   onLoadSubsetError?: (event: SubscriptionLoadSubsetErrorEvent) => void
   onTruncateReplayStart?: SubscribeChangesOptions[`onTruncateReplayStart`]
@@ -101,11 +99,6 @@ type TruncateReplayPublicationControl = NonNullable<
   SubscribeChangesOptions[`truncateReplayPublication`]
 >
 
-type TruncatePublicationState = {
-  loadedInitialState: boolean
-  snapshotSent: boolean
-}
-
 /** Internal record spanning a tentative attempt and any accepted acquisition. */
 type SubsetAcquisitionRecord = {
   options: LoadSubsetOptions
@@ -115,6 +108,8 @@ type SubsetAcquisitionRecord = {
   releaseAttempted?: true
   // The replay attempt that started this acquisition.
   attempt?: TruncateReplayAttempt
+  /** A pre-settlement abort loaded nothing and supplies no coverage (law 10). */
+  unloaded?: true
 }
 
 type SubsetDemand = {
@@ -122,41 +117,27 @@ type SubsetDemand = {
   acquisition: SubsetAcquisitionRecord
   acquisitionState: `starting` | `active` | `detached`
   initialResult?: Deferred<void>
-  // A parked demand's wait in an open replay. An acquisition that replays
-  // it replaces the wait, which settles only with that replay.
-  parkedParticipant?: TruncateReplayParticipant
   // The demands this one replaces for its owner: their replay failures no
   // longer count once it loads (law 10: the latest load decides).
   replaces?: Array<SubsetDemand>
 }
 
-type TruncateReplayAttempt = {
-  pendingCount: number
-  setupComplete: boolean
-}
-
-type TruncateReplayParticipant = {
-  demand: SubsetDemand
-  attempt: TruncateReplayAttempt
-}
+// Attempt identity fences returning startup work. Pending ownership belongs
+// solely to the replay's participant set and setup count.
+type TruncateReplayAttempt = symbol
 
 type TruncateReplayState = {
   syncRunGeneration: number
-  publicationState: TruncatePublicationState
+  loadedInitialState: boolean
   /** Direct subscribers buffer the replacement here; delegated publication has no buffer. */
   privateRows: Map<string | number, object> | undefined
-  pending: Set<TruncateReplayParticipant>
+  // Each logical demand has at most one current acquisition per attempt.
+  pending: Set<SubsetDemand>
   pendingSetups: number
   currentAttempt: TruncateReplayAttempt
   failures: Map<SubsetDemand, Error>
-  /**
-   * Demands whose load of the current attempt was aborted before it settled:
-   * the abort ended it, so it loaded nothing and covers no demand it
-   * replaces (law 10).
-   */
-  unloaded: Set<SubsetDemand>
-  /** The current attempt failed, even if its failed demand was released since. */
-  failed: boolean
+  /** Present once this attempt failed, even if its failed demand retired. */
+  failed?: true
   completion: Deferred<void>
 }
 
@@ -195,10 +176,6 @@ export class CollectionSubscription
   // requestSnapshot to still work even when filtering is skipped.
   private skipFiltering = false
 
-  // Flag to indicate that we have sent at least 1 snapshot.
-  // While `snapshotSent` is false we filter out all changes from subscription to the collection.
-  private snapshotSent = false
-
   /**
    * Track all loadSubset calls made by this subscription so we can unload them on cleanup.
    * We store the exact LoadSubsetOptions we passed to loadSubset to ensure symmetric unload.
@@ -215,7 +192,9 @@ export class CollectionSubscription
   private publishedRows = new Map<string | number, object>()
   private stalePublishedRows = new Map<string | number, object>()
 
-  private filteredCallback: (changes: Array<ChangeMessage<any, any>>) => boolean
+  private filterChanges: (
+    changes: Array<ChangeMessage<any, any>>,
+  ) => Array<ChangeMessage<any, any>>
 
   private orderByIndex: IndexReader<string | number> | undefined
 
@@ -223,10 +202,7 @@ export class CollectionSubscription
   private _status: SubscriptionStatus = `ready`
   private statusRevision = 0
   private _lastError: unknown | undefined
-  private pendingLoadSubsetParticipants = new Set<{
-    demand: SubsetDemand
-    promise: Promise<unknown>
-  }>()
+  private pendingLoadSubsetParticipants = new Set<{ demand: SubsetDemand }>()
 
   // Source listeners retire together on unsubscription.
   private sourceListenerCleanups: Array<() => void>
@@ -262,9 +238,7 @@ export class CollectionSubscription
   ) {
     super()
     this.defersAcquisition = options.deferAcquisition === true
-    if (options.onUnsubscribe) {
-      this.on(`unsubscribed`, options.onUnsubscribe)
-    }
+    this.on(`unsubscribed`, options.onUnsubscribe)
     if (options.onLoadSubsetError) {
       this.on(`loadSubset:error`, options.onLoadSubsetError)
     }
@@ -288,13 +262,9 @@ export class CollectionSubscription
       callback(changes)
     }
 
-    // Create a filtered callback if where clause is provided
-    this.filteredCallback = options.whereExpression
-      ? createFilteredCallback(this.callback, options)
-      : (changes) => {
-          this.callback(changes)
-          return true
-        }
+    this.filterChanges = options.whereExpression
+      ? createChangeFilter(options)
+      : (changes) => changes
 
     // A truncate or a snapshot (for example a 409 must-refetch) clears every
     // row, so every one re-requests the loaded subsets, also one that a
@@ -356,10 +326,11 @@ export class CollectionSubscription
    */
   public retireSyncRun(): void {
     const replays = this.replaysDemand() && this.subsetDemands.length > 0
+    const privateRows = this.truncateReplayState?.privateRows
     // The replacement stays pending from the old replay to the new one, so
     // nothing that runs during the detach sees a settled source.
     this.handleCollectionCleanup(true, replays)
-    if (replays) this.handleTruncate(true)
+    if (replays) this.handleTruncate(true, privateRows)
   }
 
   /** Whether a truncate acquires this subscription's demand again. */
@@ -397,11 +368,11 @@ export class CollectionSubscription
     this.pendingLoadSubsetParticipants.clear()
 
     for (const demand of [...this.subsetDemands]) {
-      if (!reload || demand.acquisitionState === `starting`) {
+      if (!reload) {
         demand.initialResult?.reject(new LoadSubsetOperationAbortedError())
       }
       cancelAcquisition(demand.acquisition)
-      if (demand.acquisitionState === `starting`) {
+      if (!reload && demand.acquisitionState === `starting`) {
         const index = this.subsetDemands.indexOf(demand)
         if (index !== -1) this.subsetDemands.splice(index, 1)
       } else {
@@ -460,9 +431,7 @@ export class CollectionSubscription
     const replayState = joins
       ? open
       : this.createTruncateReplayState(() => {
-          const currentRows = this.collection.currentStateAsChanges({
-            optimizedOnly: false,
-          })
+          const currentRows = this.collection.currentStateAsChanges()
           return new Map(
             // The API returns void for unavailable snapshots, not just undefined.
             // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
@@ -471,18 +440,12 @@ export class CollectionSubscription
               .map((change) => [change.key, change.value]),
           )
         })
-    if (joins) {
-      open.pendingSetups++
-      if (open.failed) {
-        if (!open.completion.isPending())
-          open.completion = createReplayCompletion()
-        open.currentAttempt = { pendingCount: 0, setupComplete: false }
-      }
-    }
+    if (joins) open.pendingSetups++
     const attempt = replayState.currentAttempt
     this.truncateReplayState = replayState
     this.setStatus(`loadingSubset`)
-    if (this.truncateReplayState !== replayState) return
+    // Each demand rechecks current ownership before acquiring; a status
+    // callback may have retired this setup.
     this.startTruncateReplayAttempt(replayState, attempt, demands)
   }
 
@@ -495,7 +458,7 @@ export class CollectionSubscription
    * A failed replay keeps the last published snapshot private until a later
    * authoritative replay succeeds.
    */
-  private handleTruncate(retired = false) {
+  private handleTruncate(retired = false, baselineRows = this.publishedRows) {
     // A reload's replay, or a snapshot, can start inside the new run's
     // `sync()`, before it returns its loader; the requests below start after
     // it has.
@@ -516,14 +479,15 @@ export class CollectionSubscription
       // before a request returns its promise and joins the pending set.
       replayState.pendingSetups++
       replayState.failures.clear()
-      replayState.unloaded.clear()
-      replayState.failed = false
-      replayState.currentAttempt = { pendingCount: 0, setupComplete: false }
+      delete replayState.failed
+      replayState.currentAttempt = Symbol()
+      // Deferred direct demand may have parked in the superseded attempt
+      // without belonging to its reacquisition list.
+      replayState.pending.clear()
     } else {
-      // Every overlapping attempt shares one publication baseline and buffer.
-      replayState = this.createTruncateReplayState(
-        () => new Map(this.publishedRows),
-      )
+      // Reload keeps source rows an unfinished truncate already installed or
+      // removed. Carry that private replacement across the retired sync run.
+      replayState = this.createTruncateReplayState(() => new Map(baselineRows))
       this.truncateReplayState = replayState
     }
     const attempt = replayState.currentAttempt
@@ -531,8 +495,9 @@ export class CollectionSubscription
 
     if (this.truncateReplayState !== replayState) return
 
-    if (replayState.currentAttempt === attempt)
-      this.options.onTruncateReplayStart?.(replayState.completion.promise)
+    // Overlapping attempts share this completion. Consumers follow its
+    // identity; notification multiplicity carries no acquisition ownership.
+    this.options.onTruncateReplayStart?.(replayState.completion.promise)
 
     if (this.options.truncateReplayPublication) {
       this.truncateReplacementPending = true
@@ -553,11 +518,8 @@ export class CollectionSubscription
     // Defer the requests so the truncate commit's deletes enter the replay state
     // buffer before a synchronous adapter can publish replacement rows.
     queueMicrotask(() => {
+      // Cleanup and reload retire the replay before queued work can run.
       if (this.truncateReplayState !== replayState) return
-      if (!this.isSyncRunGenerationCurrent(replayState.syncRunGeneration)) {
-        this.retireStaleTruncateReplay(replayState)
-        return
-      }
       // A newer truncate that arrived before this attempt began source work
       // already captured the active demands. Starting them now would place the
       // obsolete acquisition outside the newer abort sweep.
@@ -581,10 +543,9 @@ export class CollectionSubscription
       this.isSyncRunGenerationCurrent(replayState.syncRunGeneration) &&
       this.isDemandActive(demand)
     const waiting = demand.initialResult
-    const parked = demand.parkedParticipant
-    demand.parkedParticipant = undefined
-    if (parked && replayState.pending.delete(parked))
-      parked.attempt.pendingCount--
+    // The physical acquisition replaces any parked wait. Handoff releases the
+    // old lease before checking whether its callbacks retired this attempt.
+    replayState.pending.delete(demand)
     if (waiting) {
       // A replay discarded by a later reload leaves the caller waiting for
       // that reload's replay; cleanup rejects waiting callers itself.
@@ -605,11 +566,12 @@ export class CollectionSubscription
     const next = this.createSubsetAcquisitionRecord(demand.requestOptions)
     next.attempt = attempt
     demand.acquisition = next
-    demand.acquisitionState = `starting`
+    // This demand already owns its place across cleanup. Keep it detached
+    // until the new acquisition returns; `starting` is tentative admission.
     const result = this.collection._sync.loadSubset(next.options)
 
     if (!isCurrent()) {
-      if (demand.acquisition === next) demand.acquisitionState = `detached`
+      demand.acquisitionState = `detached`
       this.releaseAcquisition(next)
       return
     }
@@ -617,13 +579,12 @@ export class CollectionSubscription
     demand.acquisitionState = `active`
     // Observe first: a failure reports before its settlement can publish the
     // replay, also when a held replacement covers it and it settles last.
-    this.observeLoadSubsetResult(
-      result,
-      demand,
-      next.options,
-      true,
-      () => isCurrent() && !next.options.signal?.aborted,
-    )
+    // Replay already owns loading status. Observe its error before settlement
+    // without adding a second status participant for the same acquisition.
+    if (result instanceof Promise)
+      void result.catch((error: unknown) =>
+        this.reportSubsetAcquisitionError(result, error, next, isCurrent),
+      )
     this.trackTruncateReplayParticipant(
       replayState,
       attempt,
@@ -633,17 +594,19 @@ export class CollectionSubscription
     )
   }
 
+  /** Cleanup and reload retire replay identity before Promise settlement. */
   private settleTruncateReplay(
     replayState: TruncateReplayState,
-    pending: { demand: SubsetDemand; attempt: TruncateReplayAttempt },
+    attempt: TruncateReplayAttempt,
+    demand: SubsetDemand,
   ): void {
     try {
-      if (this.truncateReplayState !== replayState) return
-      if (!this.isSyncRunGenerationCurrent(replayState.syncRunGeneration)) {
-        this.retireStaleTruncateReplay(replayState)
+      if (
+        this.truncateReplayState !== replayState ||
+        replayState.currentAttempt !== attempt
+      )
         return
-      }
-      if (replayState.pending.delete(pending)) pending.attempt.pendingCount--
+      replayState.pending.delete(demand)
       this.checkTruncateReplayComplete(replayState)
     } catch (error) {
       // Replay settlement runs from a Promise callback, so throwing here would
@@ -664,45 +627,48 @@ export class CollectionSubscription
     demand: SubsetDemand,
     result: LoadSubsetRequestResult,
     signal: AbortSignal | undefined,
-  ): TruncateReplayParticipant | undefined {
+  ): void {
     if (
       this.truncateReplayState !== replayState ||
-      (replayState.currentAttempt !== attempt &&
-        attempt.setupComplete &&
-        attempt.pendingCount === 0) ||
-      !(result instanceof Promise)
+      replayState.currentAttempt !== attempt
     ) {
       return undefined
     }
+    const acquisition = demand.acquisition
+    // Adapter startup can synchronously abort before returning its result.
+    // That load supplies neither a participant nor replacement coverage.
+    if (signal?.aborted) {
+      acquisition.unloaded = true
+      return undefined
+    }
+    if (!(result instanceof Promise)) return undefined
 
-    // An older attempt can still accept returning startup work while setup or
-    // another participant retains it. Once drained, it cannot reopen. Shared
-    // promises still get one participant per logical acquisition.
-    const pending = { demand, attempt }
-    attempt.pendingCount++
-    replayState.pending.add(pending)
-    const settle = () => this.settleTruncateReplay(replayState, pending)
+    // An obsolete attempt cannot reopen participation. Shared promises still
+    // get one participant per current logical acquisition.
+    replayState.pending.add(demand)
+    const settle = () => this.settleTruncateReplay(replayState, attempt, demand)
     // After the step that aborted it, as a settlement would be.
     onAbortBeforeSettled(signal, result, () => {
-      if (replayState.currentAttempt === attempt)
-        replayState.unloaded.add(demand)
+      acquisition.unloaded = true
       queueMicrotask(settle)
     })
+    const ownsFailure = () =>
+      !signal?.aborted &&
+      this.truncateReplayState === replayState &&
+      replayState.currentAttempt === attempt &&
+      this.isSyncRunGenerationCurrent(replayState.syncRunGeneration) &&
+      this.subsetDemands.includes(demand)
     void result.then(settle, (error: unknown) => {
-      if (
-        !signal?.aborted &&
-        this.truncateReplayState === replayState &&
-        replayState.currentAttempt === attempt &&
-        this.isSyncRunGenerationCurrent(replayState.syncRunGeneration) &&
-        this.subsetDemands.includes(demand)
-      ) {
+      if (ownsFailure()) {
         const normalized = this.normalizeLoadSubsetPromiseError(result, error)
-        replayState.failures.set(demand, normalized)
-        replayState.failed = true
+        // Describing a provider rejection can start a successor replay.
+        if (ownsFailure()) {
+          replayState.failures.set(demand, normalized)
+          replayState.failed = true
+        }
       }
       settle()
     })
-    return pending
   }
 
   /** Stop obsolete logical demand from pinning a replay barrier. */
@@ -710,12 +676,7 @@ export class CollectionSubscription
     const replayState = this.truncateReplayState
     if (!replayState) return
     replayState.failures.delete(demand)
-    for (const pending of replayState.pending) {
-      if (pending.demand === demand) {
-        replayState.pending.delete(pending)
-        pending.attempt.pendingCount--
-      }
-    }
+    replayState.pending.delete(demand)
   }
 
   /** Publish only after every overlapping replay attempt has settled. */
@@ -731,8 +692,9 @@ export class CollectionSubscription
         !this.subsetDemands.some(
           (replacement) =>
             replacement.replaces?.includes(demand) &&
+            replacement.acquisitionState === `active` &&
             !replayState.failures.has(replacement) &&
-            !replayState.unloaded.has(replacement),
+            !replacement.acquisition.unloaded,
         )
       )
         activeFailures.push(error)
@@ -762,7 +724,6 @@ export class CollectionSubscription
     replayState: TruncateReplayState,
     failures: Array<Error>,
   ): void {
-    if (this.truncateReplayState !== replayState) return
     // A later check of the same failed attempt reports nothing new. The
     // replay's own error is its earliest failure.
     const first = replayState.completion.isPending()
@@ -772,9 +733,7 @@ export class CollectionSubscription
     // returns the caller's pagination position to the public snapshot; the
     // private rows and their sent-key tracking stay together for a retry.
     if (!replayState.privateRows) return
-    const publicationState = replayState.publicationState
-    this.loadedInitialState = publicationState.loadedInitialState
-    this.snapshotSent = publicationState.snapshotSent
+    this.loadedInitialState = replayState.loadedInitialState
   }
 
   /** Publish the buffered replacement as one batch, or release the delegate. */
@@ -797,18 +756,13 @@ export class CollectionSubscription
     // Retained rows the source never re-delivered leave the replacement.
     for (const key of this.stalePublishedRows.keys()) privateRows?.delete(key)
     this.stalePublishedRows.clear()
-    try {
-      if (privateRows) {
-        // Diff the retained public snapshot against the applied source replacement.
-        const replacement = this.createStateDiff(
-          this.publishedRows,
-          privateRows,
-        )
-        if (replacement.length > 0) this.filteredCallback(replacement)
-      }
-    } finally {
-      // Restore tracking even when a subscriber rejects the replacement.
-      this.restorePublishedSnapshotTracking()
+    // Private selections reserved keys without publishing them. Start this
+    // diff from public ownership; callbacks then reserve every delivered key
+    // before user code can reenter or begin another replay.
+    this.restorePublishedSnapshotTracking()
+    if (privateRows) {
+      const replacement = this.createStateDiff(this.publishedRows, privateRows)
+      if (replacement.length > 0) this.emitEvents(replacement)
     }
   }
 
@@ -874,12 +828,6 @@ export class CollectionSubscription
     return syncRunGeneration === this.collection._sync.getSyncRunGeneration()
   }
 
-  private retireStaleTruncateReplay(replayState: TruncateReplayState): void {
-    if (this.truncateReplayState !== replayState) return
-    this.discardTruncateReplay()
-    this.stalePublishedRows.clear()
-  }
-
   /**
    * A lazy demand that failed outside this subscription's replay, while a
    * replay of another of the graph's subscriptions to this collection still
@@ -935,7 +883,6 @@ export class CollectionSubscription
   }
 
   private resetSnapshotTracking(): void {
-    this.snapshotSent = false
     this.loadedInitialState = false
   }
 
@@ -945,10 +892,7 @@ export class CollectionSubscription
   ): TruncateReplayState {
     return {
       syncRunGeneration: this.collection._sync.getSyncRunGeneration(),
-      publicationState: {
-        loadedInitialState: this.loadedInitialState,
-        snapshotSent: this.snapshotSent,
-      },
+      loadedInitialState: this.loadedInitialState,
       privateRows: this.options.truncateReplayPublication
         ? undefined
         : privateRows(),
@@ -956,10 +900,8 @@ export class CollectionSubscription
       // Setup itself holds publication: adapter/status callbacks may reenter
       // before a request returns its promise and joins the pending set.
       pendingSetups: 1,
-      currentAttempt: { pendingCount: 0, setupComplete: false },
+      currentAttempt: Symbol(),
       failures: new Map(),
-      unloaded: new Set(),
-      failed: false,
       completion: createReplayCompletion(),
     }
   }
@@ -980,14 +922,12 @@ export class CollectionSubscription
       )
         continue
       this.startTruncateReplayDemand(replayState, attempt, demand)
-      if (
-        this.truncateReplayState !== replayState ||
-        replayState.currentAttempt !== attempt
-      ) {
-        break
-      }
+      // Truncate wins: a newer replay started during this setup supersedes
+      // this attempt at once, and the newer replay hands off every remaining
+      // lease. A callback that discards this replay (cleanup, reload,
+      // unsubscribe) detaches the remaining demands, so they release nothing.
+      if (replayState.currentAttempt !== attempt) break
     }
-    attempt.setupComplete = true
     replayState.pendingSetups--
     this.checkTruncateReplayComplete(replayState)
   }
@@ -1006,13 +946,9 @@ export class CollectionSubscription
     return completion?.isPending() ? completion.promise : undefined
   }
 
-  public get hasFailedTruncateReplacement(): boolean {
-    const completion = this.truncateReplayState?.completion
-    return (
-      this.truncateReplacementPending &&
-      completion !== undefined &&
-      !completion.isPending()
-    )
+  /** Completion of the replay still holding publication, pending or failed. */
+  public get truncateReplacementCompletion(): Promise<void> | undefined {
+    return this.truncateReplayState?.completion.promise
   }
 
   setOrderByIndex(index: IndexReader<any>) {
@@ -1066,47 +1002,63 @@ export class CollectionSubscription
   private observeLoadSubsetResult(
     syncResult: LoadSubsetRequestResult,
     demand: SubsetDemand,
-    options: LoadSubsetOptions,
+    acquisition: SubsetAcquisitionRecord,
     trackStatus: boolean,
     shouldReportError: () => boolean = () => true,
   ): void {
     if (!(syncResult instanceof Promise)) return
 
-    const syncRunGeneration = this.collection._sync.getSyncRunGeneration()
-    const participant = { demand, promise: syncResult }
-
-    if (trackStatus) {
-      this.pendingLoadSubsetParticipants.add(participant)
-      this.setStatus(`loadingSubset`)
-    }
+    const { options, syncRunGeneration } = acquisition
+    const { signal } = options
+    // Parked requests bypass this observer, and eager requests return true.
+    // Every asynchronous acquisition observed here owns core's signal.
+    const isCurrent = () =>
+      this.isSyncRunGenerationCurrent(syncRunGeneration) && !signal!.aborted
+    const participant = { demand }
 
     const finish = () => {
-      if (trackStatus) {
-        this.pendingLoadSubsetParticipants.delete(participant)
-        if (this.isSyncRunGenerationCurrent(syncRunGeneration)) {
-          this.setReadyIfIdle()
-        }
-      }
+      // Cleanup clears the old run's participants before it can settle them.
+      this.pendingLoadSubsetParticipants.delete(participant)
+      if (this.isSyncRunGenerationCurrent(syncRunGeneration))
+        this.setReadyIfIdle()
     }
-    // An abort ends the load: after the step that aborted it, it holds
-    // readiness no more.
-    if (trackStatus)
-      onAbortBeforeSettled(options.signal, syncResult, () =>
-        queueMicrotask(finish),
-      )
+    if (trackStatus && isCurrent()) {
+      this.pendingLoadSubsetParticipants.add(participant)
+      // Status listeners can synchronously replace this acquisition.
+      onAbortBeforeSettled(signal, syncResult, () => queueMicrotask(finish))
+      this.setStatus(`loadingSubset`)
+      // An abort from a loadingSubset listener ends the load at once, so its
+      // readiness is gone before this request returns.
+      if (signal!.aborted) finish()
+    }
 
     void syncResult.then(finish, (error: unknown) => {
-      if (
-        this.isSyncRunGenerationCurrent(syncRunGeneration) &&
-        shouldReportError()
-      ) {
-        this.recordLoadSubsetError(
-          options,
-          this.normalizeLoadSubsetPromiseError(syncResult, error),
-        )
-      }
+      this.reportSubsetAcquisitionError(
+        syncResult,
+        error,
+        acquisition,
+        shouldReportError,
+      )
       finish()
     })
+  }
+
+  /** Error observation is shared; only ordinary loads need an extra status token. */
+  private reportSubsetAcquisitionError(
+    promise: Promise<unknown>,
+    error: unknown,
+    acquisition: SubsetAcquisitionRecord,
+    shouldReportError: () => boolean,
+  ): void {
+    if (
+      this.isSyncRunGenerationCurrent(acquisition.syncRunGeneration) &&
+      !acquisition.options.signal!.aborted &&
+      shouldReportError()
+    )
+      this.recordLoadSubsetError(
+        acquisition.options,
+        this.normalizeLoadSubsetPromiseError(promise, error),
+      )
   }
 
   /** Give every logical observer of one transport rejection the same Error. */
@@ -1190,22 +1142,25 @@ export class CollectionSubscription
   /** Start and retain the first acquisition for one logical subset demand. */
   private startSubsetDemand(requestOptions: LoadSubsetOptions): {
     demand: SubsetDemand
+    acquisition: SubsetAcquisitionRecord
     result: LoadSubsetRequestResult
-    started: boolean
+    started?: true
   } {
     // Law 9: a first demand joins the shared publication barrier when it
     // starts, even if this subscription held no demand at truncate. Waiting
     // until failure loses the hold when the sibling settles first.
-    let joinedReplay: TruncateReplayState | undefined
     if (
       !this.truncateReplayState &&
       this.options.truncateReplayPublication?.siblingReplays()
     ) {
-      joinedReplay = this.createTruncateReplayState(() => new Map())
-      this.truncateReplayState = joinedReplay
+      this.truncateReplayState = this.createTruncateReplayState(() => new Map())
       this.truncateReplacementPending = true
+    } else if (this.truncateReplayState) {
+      this.truncateReplayState.pendingSetups++
     }
     const replayState = this.truncateReplayState
+    // Capture the attempt before callbacks; every replay state has one, but
+    // reentry may replace its current attempt before this startup returns.
     const replayAttempt = replayState?.currentAttempt
     try {
       const detached =
@@ -1238,49 +1193,56 @@ export class CollectionSubscription
         demand.initialResult = initialResult
         const abort = () =>
           initialResult.reject(new LoadSubsetOperationAbortedError())
-        requestOptions.signal?.addEventListener(`abort`, abort, { once: true })
+        // Abort settles this wait; finish removes its listener on either outcome.
+        requestOptions.signal?.addEventListener(`abort`, abort)
         const finish = () => {
           requestOptions.signal?.removeEventListener(`abort`, abort)
           demand.initialResult = undefined
         }
         void initialResult.promise.then(finish, finish)
-        if (replayState && replayAttempt)
-          demand.parkedParticipant = this.trackTruncateReplayParticipant(
+        if (replayState)
+          this.trackTruncateReplayParticipant(
             replayState,
-            replayAttempt,
+            replayAttempt!,
             demand,
             initialResult.promise,
             requestOptions.signal,
           )
-        return { demand, result: initialResult.promise, started: false }
-      }
-      const syncRunGeneration = acquisition.syncRunGeneration
-      const result = this.collection._sync.loadSubset(acquisition.options)
-
-      if (!this.isSyncRunGenerationCurrent(syncRunGeneration)) {
-        const demandIndex = this.subsetDemands.indexOf(demand)
-        if (demandIndex !== -1) this.subsetDemands.splice(demandIndex, 1)
-        cancelAcquisition(acquisition)
-      } else {
-        demand.acquisitionState = `active`
-        if (!this.subsetDemands.includes(demand)) {
-          this.releaseAcquisition(acquisition)
-        } else if (replayState && replayAttempt) {
-          this.trackTruncateReplayParticipant(
-            replayState,
-            replayAttempt,
-            demand,
-            result,
-            acquisition.options.signal,
-          )
+        // A ready-to-ready reload can return its loader without emitting a
+        // status change that resumes demands requested inside sync().
+        queueMicrotask(() =>
+          this.restartDetachedDemands(acquisition.syncRunGeneration),
+        )
+        return {
+          demand,
+          acquisition,
+          result: initialResult.promise,
         }
       }
-      return { demand, result, started: true }
+      const result = this.collection._sync.loadSubset(acquisition.options)
+      // A loading notification can reload after adapter return. Its replay
+      // retains this logical demand with a fresh acquisition record.
+      if (demand.acquisition === acquisition) demand.acquisitionState = `active`
+      // Cleanup or unsubscription already retires tentative admission. The
+      // physical release fences its captured run before calling the adapter.
+      if (!this.subsetDemands.includes(demand)) {
+        this.releaseAcquisition(acquisition)
+      } else if (replayState) {
+        this.trackTruncateReplayParticipant(
+          replayState,
+          replayAttempt!,
+          demand,
+          result,
+          acquisition.options.signal,
+        )
+      }
+      return { demand, acquisition, result, started: true }
     } finally {
       // Adapter and status callbacks can reenter before returning a promise.
       // Setup holds the replacement until that tentative work is registered.
-      if (joinedReplay && replayAttempt) {
-        this.startTruncateReplayAttempt(joinedReplay, replayAttempt, [])
+      if (replayState) {
+        replayState.pendingSetups--
+        this.checkTruncateReplayComplete(replayState)
       }
     }
   }
@@ -1312,7 +1274,18 @@ export class CollectionSubscription
 
   emitEvents(changes: Array<ChangeMessage<any, any>>): boolean {
     if (this.unsubscribed) return false
-    const newChanges = this.filterAndFlipChanges(changes)
+    const syncRunGeneration = this.collection._sync.getSyncRunGeneration()
+    // A predicate may reenter a snapshot or retire this source run. Observe
+    // its completed publications before testing key ownership and publishing.
+    const matchingChanges = this.filterChanges(
+      this.reconcileStalePublishedChanges(changes),
+    )
+    if (
+      (this.unsubscribed as boolean) ||
+      !this.isSyncRunGenerationCurrent(syncRunGeneration)
+    )
+      return false
+    const newChanges = this.filterAndFlipChanges(matchingChanges)
 
     // Reconciliation can reduce a source delta to no visible change. Do not
     // wake subscribers for an empty semantic batch.
@@ -1321,7 +1294,8 @@ export class CollectionSubscription
     // A direct subscriber sees the replacement as one batch, not a flash of
     // missing content. Delegated publication keeps its private D2 contributions.
     if (this.bufferPrivately(newChanges)) return false
-    return this.filteredCallback(newChanges)
+    this.callback(newChanges)
+    return true
   }
 
   /** Keep direct snapshot reads private while an authoritative replay is open. */
@@ -1346,7 +1320,7 @@ export class CollectionSubscription
 
     const stateOpts: RequestSnapshotOptions = {
       where: this.options.whereExpression,
-      optimizedOnly: opts?.optimizedOnly ?? false,
+      optimizedOnly: opts?.optimizedOnly,
     }
 
     if (opts) {
@@ -1393,6 +1367,7 @@ export class CollectionSubscription
 
     const {
       demand,
+      acquisition,
       result: syncResult,
       started,
     } = this.startSubsetDemand(loadOptions)
@@ -1401,16 +1376,15 @@ export class CollectionSubscription
     // Report the result synchronously, including a wait for an unavailable loader.
     opts?.onLoadSubsetResult?.(
       syncResult,
-      demand.acquisition.options,
+      acquisition.options,
       (primaryFailure) => this.releaseDemand(demand, primaryFailure),
     )
-    if (!this.isDemandActive(demand)) return false
 
     if (started) {
       this.observeLoadSubsetResult(
         syncResult,
         demand,
-        demand.acquisition.options,
+        acquisition,
         opts?.trackLoadSubsetPromise ?? true,
       )
     }
@@ -1443,15 +1417,14 @@ export class CollectionSubscription
       return false
     }
 
-    // Skip known rows, except retained rows from an abandoned replay: a new
-    // snapshot must reconcile those with the source, not suppress their update.
-    const knownRows =
-      this.truncateReplayState?.privateRows ?? this.publishedRows
+    // The sent-key ledger includes local selections held privately as well as
+    // delivered callback rows. Retained rows still reconcile with the source
+    // after an abandoned replay instead of being suppressed as already sent.
     const filteredSnapshot = snapshot.filter(
       (change) =>
         (!this.isBufferingForTruncate &&
           this.stalePublishedRows.has(change.key)) ||
-        (!this.sentKeys.has(change.key) && !knownRows.has(change.key)),
+        !this.sentKeys.has(change.key),
     )
 
     // Reserve the selected keys before publication. A truncate replay can keep
@@ -1460,7 +1433,6 @@ export class CollectionSubscription
       this.sentKeys.add(change.key)
     }
 
-    this.snapshotSent = true
     this.publishSnapshot(
       this.isBufferingForTruncate
         ? filteredSnapshot
@@ -1629,6 +1601,7 @@ export class CollectionSubscription
     onLoadSubsetResult,
   }: RequestLimitedSnapshotOptions) {
     if (this.unsubscribed) return
+    const syncRunGeneration = this.collection._sync.getSyncRunGeneration()
     if (!limit)
       throw new Error(
         devBuild() && process.env.NODE_ENV !== `production`
@@ -1648,10 +1621,13 @@ export class CollectionSubscription
     const whereFromCursor = minValues
       ? buildCursor(orderBy, minValues)
       : undefined
+    const whereCurrentCursor = whereFromCursor
+      ? buildCursorCurrent(orderBy, minValues!)
+      : undefined
 
-    // Check if minValues has a first element (regardless of its value)
-    // This distinguishes between "no min value provided" vs "min value is undefined"
-    const hasMinValue = minValues !== undefined && minValues.length > 0
+    // An empty cursor starts at the index's beginning; an explicit undefined
+    // value identifies its nullish comparator group.
+    const hasMinValue = whereFromCursor !== undefined
     // Derive first column value from minValues (used for local index operations)
     const minValue = minValues?.[0]
     // Cast for index operations (index expects string | number)
@@ -1663,88 +1639,48 @@ export class CollectionSubscription
       ? createFilterFunctionFromExpression(where)
       : undefined
 
-    const filterFn = (key: string | number | undefined): boolean => {
-      if (key !== undefined && this.sentKeys.has(key)) {
-        return false
-      }
-
+    const filterFn = (key: string | number): boolean => {
+      if (this.sentKeys.has(key)) return false
+      // A caller can retain its ordered index across Collection cleanup.
+      // Its old keys are no longer evidence that a local row exists.
       const value = this.collection.get(key)
-      if (value === undefined) {
-        return false
-      }
-
+      if (value === undefined) return false
       return whereFilterFn?.(value) ?? true
     }
 
-    let biggestObservedValue = minValueForIndex
-    const changes: Array<ChangeMessage<any, string | number>> = []
-
-    // If we have a minValue we need to handle the case
-    // where there might be duplicate values equal to minValue that we need to include
-    // because we can have data like this: [1, 2, 3, 3, 3, 4, 5]
-    // so if minValue is 3 then the previous snapshot may not have included all 3s
-    // e.g. if it was offset 0 and limit 3 it would only have loaded the first 3
-    //      so we load all rows equal to minValue first, to be sure we don't skip any duplicate values
-    let keys: Array<string | number> = []
-    if (hasMinValue) {
-      // First, get all items with the same FIRST COLUMN value as minValue
-      // This provides wide bounds for the local index
-      const { expression } = orderBy[0]!
-      const allRowsWithMinValue = this.collection.currentStateAsChanges({
-        where: eq(expression, new Value(minValueForIndex)),
-      })
-
-      if (allRowsWithMinValue) {
-        const keysWithMinValue = allRowsWithMinValue
-          .map((change) => change.key)
-          .filter(filterFn)
-
-        // Add items with the minValue first
-        keys.push(...keysWithMinValue)
-
-        // Then get items greater than minValue
-        const keysGreaterThanMin = index.take(
-          limit - keys.length,
-          minValueForIndex!,
-          filterFn,
-        )
-        keys.push(...keysGreaterThanMin)
-      } else {
-        keys = index.take(limit, minValueForIndex!, filterFn)
-      }
-    } else {
-      // No min value provided, start from the beginning
-      keys = index.takeFromStart(limit, filterFn)
-    }
-
-    const valuesNeeded = () => Math.max(limit - changes.length, 0)
-    const collectionExhausted = () => keys.length === 0
-
-    // Create a value extractor for the orderBy field to properly track the biggest indexed value
-    const orderByExpression = orderBy[0]!.expression
-    const valueExtractor =
-      orderByExpression.type === `ref`
-        ? compileExpression(
-            new PropRef(getPropRefPropertyPath(orderByExpression)),
-            true,
+    let changes: Array<ChangeMessage<Record<string, unknown>, string | number>>
+    let revision: number
+    do {
+      revision = this.collection._stateRevision
+      // Include the complete leading comparator group before continuation.
+      // A boundary tie may be larger than the requested limit.
+      const keys = hasMinValue
+        ? [...index.rangeQuery({ from: minValue, to: minValue })].filter(
+            filterFn,
           )
-        : null
+        : index.takeFromStart(limit, filterFn)
+      if (hasMinValue)
+        keys.push(
+          ...index.take(limit - keys.length, minValueForIndex!, filterFn),
+        )
 
-    while (valuesNeeded() > 0 && !collectionExhausted()) {
-      for (const key of keys) {
-        const value = this.collection.get(key)!
-        changes.push({
-          type: `insert`,
-          key,
-          value,
-        })
-        // Extract the indexed value (e.g., salary) from the row, not the full row
-        // This is needed for index.take() to work correctly with the BTree comparator
-        biggestObservedValue = valueExtractor ? valueExtractor(value) : value
-      }
-
-      keys = index.take(valuesNeeded(), biggestObservedValue!, filterFn)
-    }
+      changes = keys.map((key) => ({
+        type: `insert` as const,
+        key,
+        value: this.collection.get(key)!,
+      }))
+      // Predicates and value getters can edit rows already selected, even
+      // while source delivery is deferred. Repeat the whole local read after
+      // an edit; rechecking only a row's identity misses in-place updates.
+      if (
+        (this.unsubscribed as boolean) ||
+        !this.isSyncRunGenerationCurrent(syncRunGeneration)
+      )
+        return
+    } while (revision !== this.collection._stateRevision)
+    // Nested snapshots can reserve keys without changing Collection state.
+    // Subtract them only after all authored reads in the stable pass finish.
+    changes = changes.filter(({ key }) => !this.sentKeys.has(key))
 
     // Reserve rows before publication. A direct truncate replay keeps them in
     // the private replacement, but repeated ordered snapshots must continue.
@@ -1753,9 +1689,13 @@ export class CollectionSubscription
     }
 
     this.publishSnapshot(changes)
-    // A subscriber callback can synchronously tear down this subscription.
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    if (this.unsubscribed) return
+    // Snapshot delivery is another user-code boundary, including a cleanup
+    // whose final status listener synchronously starts a new source run.
+    if (
+      (this.unsubscribed as boolean) ||
+      !this.isSyncRunGenerationCurrent(syncRunGeneration)
+    )
+      return
 
     // Build cursor expressions for sync layer loadSubset
     // The cursor expressions are separate from the main where clause
@@ -1769,15 +1709,11 @@ export class CollectionSubscription
         }
       | undefined
 
-    if (whereFromCursor && minValues) {
-      const whereCurrentCursor = buildCursorCurrent(orderBy, minValues)
-      if (whereCurrentCursor) {
-        cursorExpressions = {
-          whereFrom: whereFromCursor,
-          whereCurrent: whereCurrentCursor,
-        }
+    if (whereCurrentCursor)
+      cursorExpressions = {
+        whereFrom: whereFromCursor!,
+        whereCurrent: whereCurrentCursor,
       }
-    }
 
     // A cursor value does not bound how many provider rows precede it. When an
     // adapter ignores cursor expressions and no offset was supplied, only a
@@ -1809,27 +1745,24 @@ export class CollectionSubscription
 
     const {
       demand,
+      acquisition,
       result: syncResult,
       started,
     } = this.startSubsetDemand(loadOptions)
     if (!this.isDemandActive(demand)) return
 
     // Report the result synchronously, including a wait for an unavailable loader.
-    onLoadSubsetResult?.(
-      syncResult,
-      demand.acquisition.options,
-      (primaryFailure) => this.releaseDemand(demand, primaryFailure),
+    onLoadSubsetResult?.(syncResult, acquisition.options, (primaryFailure) =>
+      this.releaseDemand(demand, primaryFailure),
     )
-    if (!this.isDemandActive(demand)) return
     if (started) {
       this.observeLoadSubsetResult(
         syncResult,
         demand,
-        demand.acquisition.options,
+        acquisition,
         shouldTrackLoadSubsetPromise,
       )
     }
-    if (!this.isDemandActive(demand)) return
   }
 
   // TODO: also add similar test but that checks that it can also load it from the collection's loadSubset function
@@ -1842,13 +1775,9 @@ export class CollectionSubscription
    * Duplicate inserts are filtered out to prevent D2 multiplicity > 1.
    */
   private filterAndFlipChanges(changes: Array<ChangeMessage<any, any>>) {
-    changes = this.reconcileStalePublishedChanges(changes)
-
-    if (this.loadedInitialState || this.skipFiltering) {
-      // We loaded the entire initial state or filtering is explicitly skipped
-      // so no need to filter or flip changes
-      return changes
-    }
+    // Full-state and all-future consumers retain unseen updates and deletes,
+    // while inserts still respect snapshots delivered during predicate reentry.
+    const preserveUnseenChanges = this.loadedInitialState || this.skipFiltering
 
     // A former full-state subscription is reset before truncate deletes arrive.
     // Pass even unreserved deletes into its private replacement so stale
@@ -1867,12 +1796,13 @@ export class CollectionSubscription
 
       if (!keyInSentKeys) {
         if (change.type === `update`) {
-          newChange = { ...change, type: `insert`, previousValue: undefined }
+          if (!preserveUnseenChanges)
+            newChange = { ...change, type: `insert`, previousValue: undefined }
           insertedInBatch.add(change.key)
         } else if (change.type === `delete`) {
           // Filter out deletes for keys that have not been sent,
           // UNLESS we're buffering for truncate (where all deletes should pass through)
-          if (!skipDeleteFilter) {
+          if (!skipDeleteFilter && !preserveUnseenChanges) {
             continue
           }
         } else {

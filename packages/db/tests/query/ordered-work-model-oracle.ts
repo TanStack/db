@@ -12,6 +12,48 @@ import { expect } from 'vitest'
 import { compareAt } from './ordered-comparison-oracle.js'
 import type { Row, Scenario } from './ordered-work-support.js'
 
+type ReplayRankScopeObservation = {
+  rankProbes: ReadonlyArray<{ boundary: boolean; matches: boolean }>
+}
+
+// ARCHITECTURE.md permits a leading-rank tie during bounded repair. Judge its
+// candidate scope by this rank-only grammar's predicate truth at authored
+// boundaries and neighboring/exterior probes. Exactly one authored rank must
+// pass; redundant order or cursor metadata does not change that scope. These
+// finite probes distinguish the grammar's equality and range requests, not
+// arbitrary real predicates. This work judgment proves no provider exhaustion
+// or complete tie coverage: a finite equality request may still truncate a tie,
+// and the independent public-window model judges completeness separately.
+export function isReplayRankTieScope(
+  request: ReplayRankScopeObservation,
+): boolean {
+  const accepted = request.rankProbes.filter(({ matches }) => matches)
+  return accepted.length === 1 && accepted[0]!.boundary
+}
+
+// Once this fixture's unfiltered root already supplies a complete window,
+// permitted extra work is one current finite prefix and one equality tie.
+// The prefix carries order, starts without a cursor, has the expected width,
+// and admits every rank probe. Operation-control freshness is a separate law:
+// complete replay may already have revalidated an ordinary refinement's demand.
+export function isCompleteReplayWindowWorkScope(
+  request: ReplayRankScopeObservation & {
+    ordered: boolean
+    cursor: boolean
+    limit: number | undefined
+  },
+  width: number,
+): boolean {
+  return (
+    isReplayRankTieScope(request) ||
+    (request.ordered &&
+      !request.cursor &&
+      request.limit === width &&
+      request.rankProbes.length > 0 &&
+      request.rankProbes.every(({ matches }) => matches))
+  )
+}
+
 // The fixed seed of the full-join campaign, which both the campaign and its
 // reconstruction census sample.
 export const FULL_JOIN_SEED = 2073
@@ -116,6 +158,9 @@ export type EagerCase = {
   // every root row and adds a rootless row for each marker no root row
   // matches; deleting a matched root row leaves its marker behind.
   filter: `source` | `function` | `joined` | `anti-joined` | `full-joined`
+  // Eager move histories give each marker its root's integer id. Adding zero
+  // to the marker join key and reading both sources in WHERE keep this model.
+  joinedPredicate?: `joined-only` | `cross-alias`
   // How a joined plan changes a row's eligibility: by inserting or deleting
   // its marker, or by pointing the row's join key at a marker or at none.
   // A join-key change leaves the row's order value as it was.

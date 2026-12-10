@@ -1,5 +1,8 @@
 import { expect } from 'vitest'
-import { metadataCollisionCases } from './virtual-row-fields-grammar-oracle.js'
+import {
+  metadataCollisionCases,
+  returnsSourceRow,
+} from './virtual-row-fields-grammar-oracle.js'
 import { virtualFieldNames } from './virtual-row-fields-support.js'
 import { expectedSourceMetadata } from './virtual-row-fields-source-oracle.js'
 
@@ -10,8 +13,10 @@ import { expectedSourceMetadata } from './virtual-row-fields-source-oracle.js'
 // virtual-row-fields.test.ts feed them hostile observations. This module
 // registers no tests.
 
+// A whole-row selection and a structured spread retain source attribution; a
+// functional spread is a new object (maintainer decision).
 export function sourceOwnsMetadata(shape: string): boolean {
-  return shape === `structured-spread` || shape === `functional-direct`
+  return shape === `structured-spread` || returnsSourceRow(shape)
 }
 
 export function checkRootMetadata(
@@ -302,11 +307,9 @@ export function expectedJoinedMetadata(
     const matches = rightRows.filter((b) => b.parentId === a.id)
     return (matches.length ? matches : [undefined]).map((b) => {
       const spread = reverse ? { ...b, ...a } : { ...a, ...b }
-      const owner = shape === `functional-direct` || reverse || !b ? a : b
+      const owner = returnsSourceRow(shape) || reverse || !b ? a : b
       const selected =
-        shape.endsWith(`projection`) || shape === `functional-direct`
-          ? a
-          : spread
+        shape.endsWith(`projection`) || returnsSourceRow(shape) ? a : spread
       const expected = expectedAttributedRows(
         [selected],
         shape,
@@ -431,9 +434,7 @@ export function expectedInlineMetadataValues(
           (id) => id,
         )[0]!.ordinary
       : { ...source.ordinary, ...source.metadata }
-    return shape === `functional-direct`
-      ? selected
-      : { ...selected, ...overrides }
+    return returnsSourceRow(shape) ? selected : { ...selected, ...overrides }
   })
 }
 export function checkInlineMetadataValues(

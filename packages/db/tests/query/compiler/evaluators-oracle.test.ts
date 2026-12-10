@@ -1,6 +1,6 @@
 import fc from 'fast-check'
 import { compileExpression } from '../../../src/query/compiler/evaluators.js'
-import { Func, Value } from '../../../src/query/ir.js'
+import { Func, PropRef, Value } from '../../../src/query/ir.js'
 import {
   differs,
   oracleProperty,
@@ -12,6 +12,214 @@ import type {
   Observation,
   Verdict,
 } from '../../oracle-config.js'
+import type { NamespacedRow } from '../../../src/types.js'
+
+/**
+ * Reference paths read their named source and preserve a nullish value reached
+ * during deep navigation. The established ref-compilation contracts in
+ * evaluators.test.ts distinguish whole sources, single fields, absent sources,
+ * and deep null values. The unbound `$selected` namespace reads projected data
+ * by the same path rules (live-queries.md, Ordering by SELECT Fields).
+ *
+ * The grammar constructs a nested record around a generated terminal value.
+ * Its model already knows that terminal; it performs no path traversal. An
+ * absent namespace instead predicts undefined. Null/undefined terminals before
+ * the final field are legal only for deep paths. Empty, dotted, and inherited
+ * property spellings remain literal segments. This synchronous receiver judges
+ * expression denotation, not binding transport through a live query.
+ */
+type ReferencePathHistory = {
+  namespace: `source` | `` | `$selected`
+  shape: `whole` | `field` | `deep`
+  terminal: `value` | `absent source` | `null source` | `null` | `undefined`
+  value: number
+  segments: Array<string>
+  explicit: boolean
+}
+const referencePathCells = ([`source`, ``, `$selected`] as const).flatMap(
+  (namespace) =>
+    ([`whole`, `field`, `deep`] as const).flatMap((shape) =>
+      (shape === `deep`
+        ? ([
+            `value`,
+            `absent source`,
+            `null source`,
+            `null`,
+            `undefined`,
+          ] as const)
+        : ([`value`, `absent source`, `null source`] as const)
+      ).map((terminal) => ({ namespace, shape, terminal })),
+    ),
+)
+const referencePathState = ({
+  namespace,
+  shape,
+  terminal,
+}: Pick<ReferencePathHistory, `namespace` | `shape` | `terminal`>) =>
+  `${namespace === `` ? `empty source` : namespace}, ${shape}, ${terminal}`
+const requiredReferencePath = new WeakMap<ReferencePathHistory, string>()
+const referencePathLaw = `Namespaced reference evaluation returns the authored whole source or field value, preserves a deep nullish terminal, and returns undefined for an absent source.`
+
+oracleProperty({
+  id: `evaluators.reference-paths`,
+  law: {
+    statement: referencePathLaw,
+    authority: `The established ref-compilation contracts in tests/query/compiler/evaluators.test.ts and docs/guides/live-queries.md, Ordering by SELECT Fields.`,
+    limits: `Unbound source and result namespaces, whole/single/three-segment paths, finite numeric leaves, absent namespaces, and deep null/undefined terminals. Binding transport and source alias admission have separate live-query owners.`,
+  },
+  owns: [`src/query/compiler/evaluators.ts#compileRef`],
+  histories: {
+    arbitrary: fc
+      .record({
+        namespace: fc.constantFrom(
+          `source` as const,
+          `` as const,
+          `$selected` as const,
+        ),
+        shape: fc.constantFrom(
+          `whole` as const,
+          `field` as const,
+          `deep` as const,
+        ),
+        terminal: fc.constantFrom(
+          `value` as const,
+          `absent source` as const,
+          `null source` as const,
+          `null` as const,
+          `undefined` as const,
+        ),
+        value: fc.integer(),
+        segments: fc.array(
+          fc.constantFrom<string>(
+            `value`,
+            ``,
+            `a.b`,
+            `constructor`,
+            `__proto__`,
+          ),
+          { minLength: 3, maxLength: 3 },
+        ),
+        explicit: fc.boolean(),
+      })
+      .map(
+        (history) => ({
+          ...history,
+          shape:
+            history.terminal === `null` || history.terminal === `undefined`
+              ? (`deep` as const)
+              : history.shape,
+        }),
+        (history) => history as ReferencePathHistory,
+      ),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: referencePathCells.map(referencePathState),
+    constructed: referencePathCells.flatMap((cell) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        name: `${referencePathState(cell)}/${index}`,
+        enters: [referencePathState(cell)],
+        build(sample: ReferencePathHistory) {
+          const history = { ...sample, ...cell }
+          requiredReferencePath.set(history, referencePathState(cell))
+          return history
+        },
+      })),
+    ),
+  },
+  resolve(history) {
+    const path =
+      history.shape === `whole`
+        ? []
+        : history.segments.slice(0, history.shape === `field` ? 1 : 3)
+    const terminal =
+      history.terminal === `null`
+        ? null
+        : history.terminal === `undefined`
+          ? undefined
+          : history.value
+    const authored =
+      history.shape === `whole` ? { value: history.value } : terminal
+    // A deep nullish value ends one segment early, so one remaining access
+    // distinguishes propagation from either throwing or coercing null away.
+    const populated = (
+      history.terminal === `null` || history.terminal === `undefined`
+        ? path.slice(0, -1)
+        : path
+    ).reduceRight<unknown>(
+      (value, segment) => Object.fromEntries([[segment, value]]),
+      authored,
+    )
+    return {
+      ...history,
+      path: [history.namespace, ...path],
+      row:
+        history.terminal === `absent source`
+          ? {}
+          : Object.fromEntries([
+              [
+                history.namespace,
+                history.terminal === `null source` ? null : populated,
+              ],
+            ]),
+      expected:
+        history.terminal === `absent source`
+          ? undefined
+          : history.terminal === `null source`
+            ? history.shape === `field`
+              ? undefined
+              : null
+            : authored,
+      requiredState: requiredReferencePath.get(history),
+    }
+  },
+  model: ({ expected }) => expected,
+  driver(history, observe) {
+    try {
+      const evaluator = compileExpression(
+        new PropRef(
+          history.path,
+          history.explicit ? history.namespace : undefined,
+        ),
+      )
+      observe(`evaluation returned`, {
+        value: evaluator(history.row as NamespacedRow),
+      })
+    } catch (error) {
+      observe(`evaluation returned`, {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+    observe(`reach`, referencePathState(history))
+  },
+  check(history, trace, expected) {
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `evaluation returned`,
+    )?.value
+    const mismatch = differs(`evaluation returned`, referencePathLaw, actual, {
+      value: expected,
+    })
+    if (mismatch) return mismatch
+    const state = history.requiredState ?? referencePathState(history)
+    return trace.some(
+      ({ checkpoint, value }) => checkpoint === `reach` && value === state,
+    )
+      ? pass
+      : violation(
+          `reach`,
+          `The constructed path did not reach its required state.`,
+          referencePathLaw,
+        )
+  },
+  calibrations: referencePathCells.flatMap((cell) =>
+    Array.from({ length: 5 }, (_, index) => ({
+      name: `${referencePathState(cell)}/${index} rejects missing constructed reach`,
+      law: referencePathLaw,
+      history: { constructed: `${referencePathState(cell)}/${index}` },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+  ),
+})
 
 /**
  * # Does the LIKE evaluator preserve wildcard meaning without regex work?

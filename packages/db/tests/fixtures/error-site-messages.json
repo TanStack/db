@@ -276,7 +276,8 @@
   "130": {
     "file": "query/compiler/index.ts",
     "template": "Query row has no positive contributor",
-    "literals": ["Query row has no positive contributor"]
+    "literals": ["Query row has no positive contributor"],
+    "retired": "The nonzero nonnegative total guarantees a positive object contributor; the unreachable fallback was removed."
   },
   "131": {
     "file": "query/compiler/index.ts",
@@ -391,7 +392,8 @@
   "147": {
     "file": "query/live/collection-config-builder.ts",
     "template": "Source recovery failed",
-    "literals": ["Source recovery failed"]
+    "literals": ["Source recovery failed"],
+    "retired": "Replay recovery now exposes the subscription completion directly; its generic fallback path was removed."
   },
   "148": {
     "file": "query/live/collection-config-builder.ts",

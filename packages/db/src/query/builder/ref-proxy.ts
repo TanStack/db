@@ -1,6 +1,10 @@
 import { PropRef, Value, isBasicOrAggregateExpression } from '../ir.js'
 import { codedMessage, devBuild } from '../../error-message.js'
-import { REF_PROXY_BRAND, readRefProxyBrand } from './ref-proxy-identity.js'
+import {
+  REF_PROXY_BRAND,
+  SELECTED_RESULT_SCOPE,
+  readRefProxyBrand,
+} from './ref-proxy-identity.js'
 import { getWrapperExpressionName } from './wrapper-identity.js'
 import type { BasicExpression } from '../ir.js'
 import type { IsPlainObject, RefLeaf } from './types.js'
@@ -308,60 +312,54 @@ export function createRefProxyWithSelected<T extends Record<string, any>>(
   T & { $selected: SingleRowRefProxy<any, string | number, true> } {
   const baseProxy = createRefProxy(aliases, bindings)
 
-  // Create a proxy for $selected that prefixes all paths with '$selected'
-  const cache = new Map<string, any>()
+  const metadata = new Set<PropertyKey>([
+    `__refProxy`,
+    `__path`,
+    `__sourceAlias`,
+    `__bindingId`,
+    `__type`,
+  ])
 
-  function createSelectedProxy(path: Array<string>): any {
-    const pathKey = JSON.stringify(path)
-    if (cache.has(pathKey)) {
-      return cache.get(pathKey)
-    }
+  function createSelectedProxy(path: Array<string>): object {
+    let children: Map<string, object> | undefined
+    return new Proxy(
+      {},
+      {
+        get(target, prop, receiver) {
+          switch (prop) {
+            case `__refProxy`:
+            case REF_PROXY_BRAND:
+              return true
+            case `__path`:
+              return [`$selected`, ...path]
+            case `__sourceAlias`:
+              return SELECTED_RESULT_SCOPE
+            case `__bindingId`:
+            case `__type`:
+              return undefined
+          }
+          if (typeof prop === `symbol`)
+            return Reflect.get(target, prop, receiver)
+          children ??= new Map()
+          let child = children.get(prop)
+          if (child === undefined) {
+            child = createSelectedProxy([...path, prop])
+            children.set(prop, child)
+          }
+          return child
+        },
 
-    const proxy = new Proxy({} as any, {
-      get(target, prop, receiver) {
-        if (prop === `__refProxy`) return true
-        if (prop === `__path`) return [`$selected`, ...path]
-        if (prop === `__sourceAlias`) return `$selected`
-        if (prop === `__bindingId`) return undefined
-        if (prop === `__type`) return undefined
-        if (prop === REF_PROXY_BRAND) return true
-        if (typeof prop === `symbol`) return Reflect.get(target, prop, receiver)
+        has(target, prop) {
+          return metadata.has(prop) || prop in target
+        },
 
-        const newPath = [...path, String(prop)]
-        return createSelectedProxy(newPath)
+        getOwnPropertyDescriptor(target, prop) {
+          return metadata.has(prop)
+            ? { configurable: true }
+            : Reflect.getOwnPropertyDescriptor(target, prop)
+        },
       },
-
-      has(target, prop) {
-        if (
-          prop === `__refProxy` ||
-          prop === `__path` ||
-          prop === `__sourceAlias` ||
-          prop === `__bindingId` ||
-          prop === `__type`
-        )
-          return true
-        return Reflect.has(target, prop)
-      },
-
-      ownKeys(target) {
-        return Reflect.ownKeys(target)
-      },
-
-      getOwnPropertyDescriptor(target, prop) {
-        if (
-          prop === `__refProxy` ||
-          prop === `__path` ||
-          prop === `__sourceAlias` ||
-          prop === `__bindingId` ||
-          prop === `__type`
-        ) {
-          return { enumerable: false, configurable: true }
-        }
-        return Reflect.getOwnPropertyDescriptor(target, prop)
-      },
-    })
-    cache.set(pathKey, proxy)
-    return proxy
+    )
   }
 
   const wrappedSelectedProxy = createSelectedProxy([])
@@ -381,7 +379,7 @@ export function createRefProxyWithSelected<T extends Record<string, any>>(
     },
 
     ownKeys(target) {
-      return [...Reflect.ownKeys(target), `$selected`]
+      return [...new Set([...Reflect.ownKeys(target), `$selected`])]
     },
 
     getOwnPropertyDescriptor(target, prop) {

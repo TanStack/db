@@ -10,13 +10,17 @@ import {
   isUnorderable,
   normalizeValue,
 } from '../../utils/comparison.js'
-import { getPropRefPropertyPath, getPropRefSourceAlias } from '../ir.js'
+import { readsAuthoredSelected } from '../builder/ref-proxy-identity.js'
+import { getPropRefPropertyPath } from '../ir.js'
 import { codedMessage, devBuild } from '../../error-message.js'
 import {
   PARENT_PROJECTION_NOT_FOUND,
   getParentContextProjectedValue,
 } from '../equality-value-identity.js'
-import { getNamespacedRouteMetadata } from './route-metadata.js'
+import {
+  SELECTED_SOURCE_VALUE,
+  getNamespacedRouteMetadata,
+} from './route-metadata.js'
 import type { BasicExpression, Func, PropRef } from '../ir.js'
 import type { NamespacedRow } from '../../types.js'
 
@@ -151,14 +155,8 @@ function compileExpressionInternal(
  * Compiles a reference expression into an optimized evaluator
  */
 function compileRef(ref: PropRef): CompiledExpression {
-  const explicitAlias = getPropRefSourceAlias(ref)
-  const [legacyNamespace, ...legacyPropertyPath] = ref.path
-  const namespace = explicitAlias ?? legacyNamespace
-  const propertyPath =
-    explicitAlias === undefined
-      ? legacyPropertyPath
-      : getPropRefPropertyPath(ref)
-  if (!namespace) {
+  const [namespace, ...propertyPath] = ref.path
+  if (namespace === undefined) {
     throw new EmptyReferencePathError()
   }
 
@@ -173,60 +171,24 @@ function compileRef(ref: PropRef): CompiledExpression {
         )
     : undefined
 
-  // Handle $selected namespace - references SELECT result fields
-  if (namespace === `$selected`) {
-    // Access $selected directly
-    if (propertyPath.length === 0) {
-      // Just $selected - return entire $selected object
-      return (namespacedRow) => (namespacedRow as any).$selected
-    } else if (propertyPath.length === 1) {
-      // Single property access - most common case
-      const prop = propertyPath[0]!
-      return (namespacedRow) => {
-        const selectResults = (namespacedRow as any).$selected
-        return selectResults?.[prop]
-      }
-    } else {
-      // Multiple property navigation (nested SELECT fields)
-      return (namespacedRow) => {
-        const selectResults = (namespacedRow as any).$selected
-        if (selectResults === undefined) {
-          return undefined
-        }
-
-        let value: any = selectResults
-        for (const prop of propertyPath) {
-          if (value == null) {
-            return value
-          }
-          value = value[prop]
-        }
-        return value
-      }
-    }
-  }
-
-  // Handle table alias namespace (existing logic)
-  const tableAlias = namespace
+  // An authored source may be named $selected. SELECT keeps that source beside
+  // its result so captured bound refs and unbound result refs stay distinct.
+  const selectedSource = readsAuthoredSelected(ref)
+  const sourceValue = (row: NamespacedRow) =>
+    selectedSource && SELECTED_SOURCE_VALUE in row
+      ? (row as Record<PropertyKey, unknown>)[SELECTED_SOURCE_VALUE]
+      : row[namespace]
 
   // Pre-compile the property path navigation
-  if (propertyPath.length === 0) {
-    // Simple table reference
-    return (namespacedRow) => {
-      const projected = projectedParentValue?.(namespacedRow)
-      return projectedParentValue && projected !== PARENT_PROJECTION_NOT_FOUND
-        ? projected
-        : namespacedRow[tableAlias]
-    }
-  } else if (propertyPath.length === 1) {
+  if (propertyPath.length === 1) {
     // Single property access - most common case
     const prop = propertyPath[0]!
     return (namespacedRow) => {
       const projected = projectedParentValue?.(namespacedRow)
       if (projectedParentValue && projected !== PARENT_PROJECTION_NOT_FOUND)
         return projected
-      const tableData = namespacedRow[tableAlias]
-      return tableData?.[prop]
+      const tableData = sourceValue(namespacedRow)
+      return (tableData as Record<string, unknown> | null | undefined)?.[prop]
     }
   } else {
     // Multiple property navigation
@@ -234,17 +196,13 @@ function compileRef(ref: PropRef): CompiledExpression {
       const projected = projectedParentValue?.(namespacedRow)
       if (projectedParentValue && projected !== PARENT_PROJECTION_NOT_FOUND)
         return projected
-      const tableData = namespacedRow[tableAlias]
-      if (tableData === undefined) {
-        return undefined
-      }
-
-      let value: any = tableData
+      // The empty path returns the whole source without another branch.
+      let value: unknown = sourceValue(namespacedRow)
       for (const prop of propertyPath) {
         if (value == null) {
           return value
         }
-        value = value[prop]
+        value = (value as Record<string, unknown>)[prop]
       }
       return value
     }

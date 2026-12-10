@@ -11,7 +11,13 @@ export const metadataProjectionShapes = [
   `functional-projection`,
   `functional-spread`,
   `functional-direct`,
+  `structured-direct`,
 ] as const
+// A direct return names one source alias, as in `select(({ c }) => c)`. It
+// authors no other field, so it cannot carry a reserved-field collision.
+export function returnsSourceRow(shape: string): boolean {
+  return shape.endsWith(`-direct`)
+}
 export const metadataCompositions = [
   `direct`,
   `query-ref`,

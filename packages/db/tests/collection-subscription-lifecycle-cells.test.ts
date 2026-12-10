@@ -270,8 +270,14 @@ describe(`CollectionSubscription demand lifecycle oracle`, () => {
           ? [failure]
           : [],
       )
+      // An abort during the adapter's own call ends the load before it can
+      // hold readiness, so no loadingSubset status follows it (glossary
+      // "abort"; lifecycle grammar maintainer decision).
       expect(statuses).toEqual(
-        reentry === `truncate` || (outcome !== `return` && !targetWasReleased)
+        reentry === `truncate` ||
+          (outcome !== `return` &&
+            !targetWasReleased &&
+            reentry !== `abort-self`)
           ? [`loadingSubset`, `ready`]
           : [],
       )

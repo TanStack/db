@@ -2,8 +2,10 @@ import { describe, expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import {
   add,
+  and,
   caseWhen,
   coalesce,
+  concat,
   count,
   createLiveQueryCollection,
   eq,
@@ -13,6 +15,7 @@ import {
   include as includeWrap,
   materialize,
   max,
+  min,
   sum,
   toArray,
   upper,
@@ -25,6 +28,7 @@ import {
   ConditionalSelect,
   Func,
   IncludesSubquery,
+  PropRef,
   QueryRef,
   UnionAll,
   UnionFrom,
@@ -35,14 +39,22 @@ import {
   IncludeOperatorRequiredError,
   NonAggregateExpressionNotInGroupByError,
 } from '../../src/errors.js'
-import { mockSyncCollectionOptions, stripVirtualProps } from '../utils.js'
-import { oracleProperty } from '../oracle-config.js'
+import {
+  mockSyncCollectionOptions,
+  stripVirtualProps,
+  withOracleCleanup,
+} from '../utils.js'
+import { oracleProperty, pass, violation } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
+  rejectAt,
 } from '../oracle-assertion-adapter.js'
+import type { InitialQueryBuilder } from '../../src/query/index.js'
+import type { RefLeaf } from '../../src/query/builder/types.js'
+import type { Observation } from '../oracle-config.js'
 
 /**
  * # What does an aggregate query publish beside its aggregates?
@@ -659,7 +671,7 @@ const leaf = (include: boolean, grouped: boolean): fc.Arbitrary<Part> =>
   )
 // Function arguments and conditions are expressions; a nested object is a
 // select value, so it appears only as a field.
-const expression = (
+const expressionArbitrary = (
   include: boolean,
   grouped: boolean,
   depth: number,
@@ -670,16 +682,16 @@ const expression = (
         { weight: 3, arbitrary: leaf(include, grouped) },
         fc
           .record({
-            a: expression(include, grouped, depth - 1),
-            b: expression(include, grouped, depth - 1),
+            a: expressionArbitrary(include, grouped, depth - 1),
+            b: expressionArbitrary(include, grouped, depth - 1),
           })
           .map(({ a, b }): Part => ({ k: `add`, a, b })),
         fc
           .record({
-            cond: expression(include, grouped, depth - 1),
+            cond: expressionArbitrary(include, grouped, depth - 1),
             lit: conditionLiteral,
-            a: expression(include, grouped, depth - 1),
-            b: expression(include, grouped, depth - 1),
+            a: expressionArbitrary(include, grouped, depth - 1),
+            b: expressionArbitrary(include, grouped, depth - 1),
           })
           .map((c): Part => ({ k: `case`, ...c })),
       )
@@ -691,7 +703,7 @@ const nestedObject = (
   fc
     .dictionary(
       fc.constantFrom(`p`, `q`),
-      expression(include, grouped, depth),
+      expressionArbitrary(include, grouped, depth),
       {
         minKeys: 1,
         maxKeys: 2,
@@ -700,17 +712,17 @@ const nestedObject = (
     .map((fields): Part => ({ k: `nested`, fields }))
 // A conditional whose branches are select objects compiles to a conditional
 // select, not to a function call, so it reaches a separate validation path.
-const part = (
+const selectPart = (
   include: boolean,
   grouped: boolean,
   depth: number,
 ): fc.Arbitrary<Part> =>
   fc.oneof(
-    { weight: 4, arbitrary: expression(include, grouped, depth) },
+    { weight: 4, arbitrary: expressionArbitrary(include, grouped, depth) },
     nestedObject(include, grouped, depth - 1),
     fc
       .record({
-        cond: expression(include, grouped, depth - 1),
+        cond: expressionArbitrary(include, grouped, depth - 1),
         lit: conditionLiteral,
         a: nestedObject(include, grouped, depth - 1),
         b: nestedObject(include, grouped, depth - 1),
@@ -725,12 +737,15 @@ const orderSeed: fc.Arbitrary<OrderSeed> = fc.record({
   selected: fc.option(fc.nat(2), { nil: undefined, freq: 2 }),
 })
 
-const shape = (include: boolean, grouping: Grouping): fc.Arbitrary<Shape> =>
+const selectShape = (
+  include: boolean,
+  grouping: Grouping,
+): fc.Arbitrary<Shape> =>
   fc
     .record({
       fields: fc.dictionary(
         fc.constantFrom(`f0`, `f1`, `f2`),
-        part(include, grouping !== `none`, 2),
+        selectPart(include, grouping !== `none`, 2),
         { minKeys: 1, maxKeys: 3 },
       ),
       spread: fc.option(
@@ -767,7 +782,7 @@ const shape = (include: boolean, grouping: Grouping): fc.Arbitrary<Shape> =>
           // A condition may read aggregates, selected as fields or not. One
           // in two compares an aggregate directly.
           part: fc.oneof(
-            expression(include, grouping !== `none`, 1),
+            expressionArbitrary(include, grouping !== `none`, 1),
             fc
               .constantFrom(`count` as const, `sum` as const, `max` as const)
               .map((fn): Part => ({ k: `agg`, fn })),
@@ -948,7 +963,7 @@ let keyExpression: (c: any) => any = (c) => c.k
 /** What the history passes to `groupBy`: its key, or for `pair` two keys. */
 let groupExpressions: (c: any) => any = (c) => c.k
 
-function build(p: Part, c: any, issue: any): any {
+function buildPart(p: Part, c: any, issue: any): any {
   switch (p.k) {
     case `lit`:
       return p.n
@@ -967,18 +982,18 @@ function build(p: Part, c: any, issue: any): any {
           ? sum(c.v)
           : max(c.v)
     case `add`:
-      return add(build(p.a, c, issue), build(p.b, c, issue))
+      return add(buildPart(p.a, c, issue), buildPart(p.b, c, issue))
     case `case`:
       return caseWhen(
-        eq(build(p.cond, c, issue), p.lit),
-        build(p.a, c, issue),
-        build(p.b, c, issue),
+        eq(buildPart(p.cond, c, issue), p.lit),
+        buildPart(p.a, c, issue),
+        buildPart(p.b, c, issue),
       )
     case `nested`:
       return Object.fromEntries(
         Object.entries(p.fields).map(([key, child]) => [
           key,
-          build(child, c, issue),
+          buildPart(child, c, issue),
         ]),
       )
   }
@@ -992,7 +1007,7 @@ function buildSelect(
   issueSource: any,
 ): Record<string, any> {
   const fields: Record<string, any> = Object.fromEntries(
-    Object.entries(s.fields).map(([key, p]) => [key, build(p, c, issue)]),
+    Object.entries(s.fields).map(([key, p]) => [key, buildPart(p, c, issue)]),
   )
   if (s.include) {
     const { wrap, at } = s.include
@@ -1272,7 +1287,7 @@ async function runHistory({
       ? query.having((refs: any) =>
           eq(
             s.having!.selected === undefined
-              ? build(s.having!.part, rowOf(refs, alias), issue)
+              ? buildPart(s.having!.part, rowOf(refs, alias), issue)
               : refs.$selected[s.having!.selected],
             s.having!.lit,
           ),
@@ -1314,7 +1329,11 @@ async function runHistory({
         ordered.orderBy(
           (refs: any) =>
             term.by === `agg`
-              ? build({ k: `agg`, fn: term.fn }, rowOf(refs, alias), undefined)
+              ? buildPart(
+                  { k: `agg`, fn: term.fn },
+                  rowOf(refs, alias),
+                  undefined,
+                )
               : refs.$selected[term.field],
           term.by === `selected` && term.kind === `string`
             ? { direction: term.dir, stringSort: `locale`, locale: `en-US` }
@@ -1430,9 +1449,26 @@ async function runHistory({
       )
     }
   }
-  const live = [topQuery, includeQuery].flatMap((r) => (r.ok ? [r.value] : []))
+  const live = (
+    [
+      [`top`, topQuery],
+      [`include`, includeQuery],
+    ] as const
+  ).flatMap(([label, result]) =>
+    result.ok ? [{ label, query: result.value }] : [],
+  )
   try {
-    for (const query of live) await query.preload()
+    // The admitted query must reach its first grouped publication. Fixtures
+    // are installed and admission has already been compared at this cut.
+    for (const { label, query } of live) {
+      try {
+        await query.preload()
+      } catch (error) {
+        if (error instanceof Error)
+          rejectAt(`${label} grouped initial publication`, error)
+        throw error
+      }
+    }
     const check = (label: string) => {
       if (topQuery.ok) {
         // A published row keeps the select's field order.
@@ -1548,7 +1584,7 @@ async function runHistory({
       }
     }
   } finally {
-    for (const query of live) await query.cleanup()
+    for (const { query } of live) await query.cleanup()
     await issueSource.cleanup()
     await commentSource.cleanup()
   }
@@ -1569,7 +1605,7 @@ const historyFor = (
   grouping: Grouping,
   stripped: fc.Arbitrary<Stripped>,
   alone: fc.Arbitrary<boolean>,
-  shapes: typeof shape = shape,
+  shapes: typeof selectShape = selectShape,
 ) =>
   fc.record({
     top: shapes(false, grouping),
@@ -1591,7 +1627,7 @@ const historyFor = (
 // and in one of three strips the orderBy aggregates' compiler. These weights
 // explore the grammar. Structural histories guarantee initial premises only;
 // they never count toward the generated campaign's reach.
-const history = fc.oneof(
+const aggregateHistory = fc.oneof(
   {
     weight: 2,
     arbitrary: fc
@@ -1844,6 +1880,9 @@ describe(`aggregate select shapes`, () => {
     owns: [
       'src/collection/index.ts#createCollection',
       'src/query/live-query-collection.ts#createLiveQueryCollection',
+      'src/query/compiler/group-by.ts#processGroupBy',
+      'src/query/compiler/group-by.ts#expressionsEqual',
+      'src/query/compiler/group-by.ts#extractNestedAggregates',
     ],
     histories: [structuralHistories],
     resolve: (entries) => ({ entries, required: reachStates }),
@@ -1862,7 +1901,11 @@ describe(`aggregate select shapes`, () => {
     law: aggregateLaw,
     owns: [
       'src/collection/index.ts#createCollection',
+      'src/query/compiler/order-by.ts#processOrderBy',
       'src/query/live-query-collection.ts#createLiveQueryCollection',
+      'src/query/compiler/group-by.ts#processGroupBy',
+      'src/query/compiler/group-by.ts#expressionsEqual',
+      'src/query/compiler/group-by.ts#extractNestedAggregates',
     ],
     histories: {
       arbitrary: requiredInputs,
@@ -1891,9 +1934,12 @@ describe(`aggregate select shapes`, () => {
     owns: [
       'src/collection/index.ts#createCollection',
       'src/query/live-query-collection.ts#createLiveQueryCollection',
+      'src/query/compiler/group-by.ts#processGroupBy',
+      'src/query/compiler/group-by.ts#expressionsEqual',
+      'src/query/compiler/group-by.ts#extractNestedAggregates',
     ],
     histories: {
-      arbitrary: history,
+      arbitrary: aggregateHistory,
       runs: 160,
       fixedSeeds: [2094],
       states: [],
@@ -2004,4 +2050,2359 @@ describe(`aggregate select shapes`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+/**
+ * Grouping inside an include operates within each parent route. Equal group
+ * keys may occur in two routes that carry distinct captured values. The
+ * result of a query-branch union is a relation of projected branch rows and
+ * must remain partitioned when joined and grouped, just like a source union.
+ */
+const routedGroupingForms = [`result union`, `source union`] as const
+const routedGroupingFields = [
+  `ordinary alias`,
+  `captured route fallback alias`,
+  `direct routes fallback alias`,
+  `authored route slot`,
+] as const
+type RoutedGroupingHistory = {
+  form: (typeof routedGroupingForms)[number]
+  ordered: boolean
+  fields: (typeof routedGroupingFields)[number]
+  id: number
+  bonus: number
+}
+const routedGroupingState = ({
+  form,
+  ordered,
+  fields,
+}: Pick<RoutedGroupingHistory, `form` | `ordered` | `fields`>) => {
+  const receiver = ordered ? `${form} with unbounded order` : form
+  return fields === `ordinary alias` ? receiver : `${receiver}, ${fields}`
+}
+const routedGroupingShapes = routedGroupingForms.flatMap((form) => [
+  ...[false, true].map((ordered) => ({
+    form,
+    ordered,
+    fields: `ordinary alias` as const,
+  })),
+  ...routedGroupingFields.slice(1).map((fields) => ({
+    form,
+    ordered: true,
+    fields,
+  })),
+])
+const routedGroupingConstructions = routedGroupingShapes.flatMap(
+  (receivingShape) =>
+    Array.from({ length: 5 }, (_, index) => ({
+      receivingShape,
+      name: `${routedGroupingState(receivingShape)}/${index}`,
+    })),
+)
+const requiredRoutedGrouping = new WeakMap<RoutedGroupingHistory, string>()
+const routedGroupingLaw = `Grouping a routed union preserves each parent's groups, captured values, and authored order.`
+oracleProperty({
+  id: `aggregate.routed-union-grouping`,
+  law: {
+    statement: routedGroupingLaw,
+    authority: `Live-query ARCHITECTURE.md, Identity and normative laws 4 and 8, and docs/guides/live-queries.md (Query-Branch unionAll and groupBy and Aggregations).`,
+    limits: `Two eager union branches joined to an anchor in one inline include. Each of two correlation keys admits two groups. Routes can share group keys directly or through different captured parent values. An authored aggregate alias can spell a compiler slot or a missing field's name. Compares preload and deletion of a branch contribution, with no order or unbounded order by aggregate and then group key.`,
+  },
+  owns: [
+    `src/query/compiler/index.ts#compileQueryInternal`,
+    `src/query/compiler/group-by.ts#processGroupBy`,
+    `src/query/compiler/group-by.ts#createInternalGroupFields`,
+  ],
+  histories: {
+    arbitrary: fc
+      .record({
+        form: fc.constantFrom(...routedGroupingForms),
+        ordered: fc.boolean(),
+        fields: fc.constantFrom(...routedGroupingFields),
+        id: fc.integer({ min: 1, max: 100 }),
+        bonus: fc.integer({ min: -20, max: 20 }),
+      })
+      .filter(({ fields, ordered }) => fields === `ordinary alias` || ordered),
+    runs: 20,
+    fixedSeeds: [2326],
+    states: routedGroupingShapes.map(routedGroupingState),
+    constructed: routedGroupingConstructions.map(
+      ({ receivingShape, name }) => ({
+        name,
+        enters: [routedGroupingState(receivingShape)],
+        build(sample: RoutedGroupingHistory) {
+          const generated = { ...sample, ...receivingShape }
+          requiredRoutedGrouping.set(
+            generated,
+            routedGroupingState(receivingShape),
+          )
+          return generated
+        },
+      }),
+    ),
+  },
+  resolve(plan) {
+    const { id, bonus } = plan
+    const directRoutes = plan.fields === `direct routes fallback alias`
+    const membersAlias =
+      plan.fields === `ordinary alias`
+        ? `members`
+        : plan.fields === `authored route slot`
+          ? `__tanstack_group_route`
+          : `undefined`
+    return {
+      ...plan,
+      directRoutes,
+      membersAlias,
+      requiredState: requiredRoutedGrouping.get(plan),
+      parents: [
+        { id, group: 1, bonus },
+        { id: id + 1, group: 1, bonus: bonus + 10 },
+        { id: id + 2, group: 2, bonus: bonus - 5 },
+      ],
+      anchors: [
+        { id: id + 3, route: 1, group: 1 },
+        { id: id + 4, route: 2, group: directRoutes ? 1 : 2 },
+        { id: id + 5, route: 1, group: 3 },
+        { id: id + 6, route: 2, group: directRoutes ? 3 : 4 },
+      ],
+      left: [
+        { id: id + 7, group: 1 },
+        ...(directRoutes ? [] : [{ id: id + 8, group: 2 }]),
+        { id: id + 9, group: 3 },
+        ...(directRoutes ? [] : [{ id: id + 10, group: 4 }]),
+      ],
+      right: { id: id + 11, group: 1 },
+    }
+  },
+  model({ parents, anchors, left, right, ordered, directRoutes }) {
+    // Each anchor identifies one group admitted to its route. The union
+    // branches contribute independently. The deletion ties the two groups
+    // on the shared route, so the authored tie-breaker moves group 1 first.
+    const snapshot = (rows: typeof left) =>
+      parents.map((parent) => ({
+        id: parent.id,
+        groups: anchors
+          .filter(({ route }) => route === parent.group)
+          .map(({ group }) => {
+            const members = rows.filter((row) => row.group === group).length
+            return {
+              group,
+              count: members + (directRoutes ? 0 : parent.bonus),
+              members,
+            }
+          })
+          .sort(
+            (a, b) => (ordered ? a.count - b.count : 0) || a.group - b.group,
+          ),
+      }))
+    return { preload: snapshot([...left, right]), deletion: snapshot(left) }
+  },
+  async driver(plan, observe) {
+    const source = <T extends { id: number }>(
+      id: string,
+      initialData: Array<T>,
+    ) =>
+      createCollection(
+        mockSyncCollectionOptions({
+          id: `routed-grouping-${id}`,
+          getKey: (row: T) => row.id,
+          initialData,
+        }),
+      )
+    const parents = source(`parent`, plan.parents)
+    const left = source(`left`, plan.left)
+    const right = source(`right`, [plan.right])
+    const anchors = source(`anchor`, plan.anchors)
+    const project = (
+      anchor: { id: RefLeaf<number>; group: RefLeaf<number> },
+      parentBonus: RefLeaf<number>,
+    ) => ({
+      group: anchor.group,
+      count: plan.directRoutes
+        ? count(anchor.id)
+        : add(count(anchor.id), parentBonus),
+      [plan.membersAlias]: count(anchor.id),
+    })
+    const construct = () =>
+      createLiveQueryCollection((q) =>
+        q.from({ parent: parents }).select(({ parent }) => {
+          // The unbounded ordering shares one D2 ordering operator across
+          // routes. A group key common to two routes must still publish twice.
+          if (plan.form === `result union`) {
+            const grouped = q
+              .unionAll(
+                q.from({ left }).select(({ left: row }) => ({
+                  group: row.group,
+                })),
+                q.from({ right }).select(({ right: row }) => ({
+                  group: row.group,
+                })),
+              )
+              .innerJoin({ anchor: anchors }, ({ group, anchor }) =>
+                eq(group, anchor.group),
+              )
+              .where(({ anchor }) => eq(anchor.route, parent.group))
+              .groupBy(groupKeys(({ anchor }) => anchor.group))
+              .select(({ anchor }) => project(anchor, parent.bonus))
+            return {
+              id: parent.id,
+              groups: toArray(
+                plan.ordered
+                  ? grouped
+                      .orderBy(({ $selected }) => $selected.count)
+                      .orderBy(({ $selected }) => $selected.group)
+                  : grouped,
+              ),
+            }
+          }
+          const grouped = q
+            .unionAll({ left, right })
+            .innerJoin({ anchor: anchors }, ({ left: a, right: b, anchor }) =>
+              eq(coalesce(a.group, b.group), anchor.group),
+            )
+            .where(({ anchor }) => eq(anchor.route, parent.group))
+            .groupBy(groupKeys(({ anchor }) => anchor.group))
+            .select(({ anchor }) => project(anchor, parent.bonus))
+          return {
+            id: parent.id,
+            groups: toArray(
+              plan.ordered
+                ? grouped
+                    .orderBy(({ $selected }) => $selected.count)
+                    .orderBy(({ $selected }) => $selected.group)
+                : grouped,
+            ),
+          }
+        }),
+      )
+    let live: ReturnType<typeof construct> | undefined
+    await withOracleCleanup(async () => {
+      try {
+        live = construct()
+        await live.preload()
+      } catch (error) {
+        observe(
+          `preload outcome`,
+          error instanceof Error ? error.message : error,
+        )
+        return
+      }
+      observe(`preload outcome`, `ready`)
+      const read = () =>
+        live!.toArray
+          .map(({ id, groups }) => {
+            const rows = groups.map((row) => ({
+              group: row.group,
+              count: row.count,
+              members: Object.getOwnPropertyDescriptor(row, plan.membersAlias)
+                ?.value,
+            }))
+            if (!plan.ordered) rows.sort((a, b) => a.group - b.group)
+            return { id, groups: rows }
+          })
+          .sort((a, b) => a.id - b.id)
+      const initial = read()
+      if (
+        initial.length === plan.parents.length &&
+        initial.every(({ groups }) => groups.length === 2)
+      )
+        observe(`reach`, routedGroupingState(plan))
+      observe(`preload`, initial)
+      right.utils.begin()
+      right.utils.write({ type: `delete`, value: plan.right })
+      await right.utils.commit()
+      observe(`deletion`, read())
+    }, [
+      () => live?.cleanup(),
+      ...[parents, left, right, anchors].map(
+        (collection) => () => collection.cleanup(),
+      ),
+    ])
+  },
+  check(plan, trace, expected) {
+    for (const [checkpoint, wanted] of [
+      [`preload outcome`, `ready`],
+      ...Object.entries(expected),
+      [`reach`, plan.requiredState ?? routedGroupingState(plan)],
+    ] as const) {
+      const actual = trace.find(
+        (event) => event.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(wanted))
+        return violation(
+          checkpoint,
+          `Grouping changed a route's rows or its captured aggregate value.`,
+          routedGroupingLaw,
+          { expected: wanted, actual },
+        )
+    }
+    return pass
+  },
+  calibrations: [
+    ...routedGroupingConstructions.map(({ name }) => ({
+      name: `${name} rejects missing constructed reach`,
+      law: routedGroupingLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    ...routedGroupingForms.map((form) => ({
+      name: `${form} rejects the wrong order within a route`,
+      law: routedGroupingLaw,
+      history: { constructed: `${form} with unbounded order/0` },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `deletion` || !Array.isArray(entry.value))
+            return entry
+          return {
+            ...entry,
+            value: entry.value.map((parent) => ({
+              ...parent,
+              groups: [...parent.groups].reverse(),
+            })),
+          }
+        }),
+    })),
+  ],
+})
+
+// An empty list adds no grouping expressions. Ordinary SELECT and functional
+// HAVING still work row by row. With no projection, the explicit groupBy
+// keeps the authored source namespace observable even though it adds no keys.
+const emptyGroupingLaw = `An empty groupBy creates no groups or aggregate projection. Structured and functional selects and their functional HAVING remain row-wise, and an implicit select keeps the explicit groupBy's source namespace.`
+const emptyGroupingForms = [`omitted`, `explicit empty`] as const
+const emptyGroupingSelects = [`structured`, `functional`, `implicit`] as const
+type EmptyGroupingHistory = {
+  group: (typeof emptyGroupingForms)[number]
+  projection: (typeof emptyGroupingSelects)[number]
+  positive: number
+  negative: number
+}
+const emptyGroupingStates = emptyGroupingForms.flatMap((group) =>
+  emptyGroupingSelects.map((projection) => ({
+    group,
+    projection,
+    name: `${group} groupBy with ${projection} select`,
+  })),
+)
+
+oracleProperty({
+  id: `aggregate.empty-grouping`,
+  law: {
+    statement: emptyGroupingLaw,
+    authority: `Live-query ARCHITECTURE.md, Identity and grouping. The public groupBy callback admits an empty list, and the query identity owner preserves the observable source alias for an implicit empty groupBy.`,
+    limits: `Two eager source rows, structured, functional, or implicit selection, omitted or empty groupBy, and functional HAVING on explicit selections. Construction, preload, and one source update.`,
+  },
+  owns: [`src/query/compiler/index.ts#compileQueryInternal`],
+  histories: {
+    arbitrary: fc.record({
+      group: fc.constantFrom(...emptyGroupingForms),
+      projection: fc.constantFrom(...emptyGroupingSelects),
+      positive: fc.integer({ min: 1, max: 100 }),
+      negative: fc.integer({ min: -100, max: -1 }),
+    }),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: emptyGroupingStates.map(({ name }) => name),
+    constructed: emptyGroupingStates.map(({ group, projection, name }) => ({
+      name,
+      enters: [name],
+      build: (generated: EmptyGroupingHistory) => ({
+        ...generated,
+        group,
+        projection,
+      }),
+    })),
+  },
+  resolve({ group, projection, positive, negative }) {
+    return {
+      group,
+      projection,
+      state: `${group} groupBy with ${projection} select`,
+      rows: [
+        { id: 1, value: positive },
+        { id: 2, value: negative },
+      ],
+      updated: { id: 2, value: -negative },
+    }
+  },
+  model({ group, projection, rows, updated }) {
+    const select = (input: typeof rows) =>
+      projection !== `implicit`
+        ? input.filter(({ value }) => value > 0)
+        : group === `explicit empty`
+          ? input.map((row) => ({ row }))
+          : input
+    return { preload: select(rows), updated: select([rows[0]!, updated]) }
+  },
+  async driver({ group, projection, state, rows, updated }, observe) {
+    const source = createCollection(
+      mockSyncCollectionOptions({
+        id: `empty-grouping-source`,
+        getKey: ({ id }) => id,
+        initialData: rows,
+      }),
+    )
+    const base = (q: InitialQueryBuilder) => {
+      const input = q.from({ row: source })
+      return group === `explicit empty`
+        ? input.groupBy(groupKeys(() => []))
+        : input
+    }
+    const positive = ({ $selected }: { $selected?: { value: number } }) =>
+      ($selected?.value ?? 0) > 0
+    const construct = () => {
+      if (projection === `implicit`) return createLiveQueryCollection(base)
+      return createLiveQueryCollection((q) => {
+        const input = base(q)
+        const projected =
+          projection === `functional`
+            ? input.fn.select(({ row }) => ({ id: row.id, value: row.value }))
+            : input.select(({ row }) => ({ id: row.id, value: row.value }))
+        return projected.fn.having(positive)
+      })
+    }
+    let live: ReturnType<typeof construct> | undefined
+    await withOracleCleanup(async () => {
+      try {
+        live = construct()
+      } catch (error) {
+        observe(`construction`, {
+          kind: `rejected`,
+          error: error instanceof Error ? error.name : String(error),
+        })
+        return
+      }
+      observe(`construction`, { kind: `accepted` })
+      const query = live
+      const read = () =>
+        query.toArray
+          .map((result) => {
+            const row = stripVirtualProps(result) as typeof result & {
+              row?: (typeof rows)[number]
+            }
+            return row.row ? { ...row, row: stripVirtualProps(row.row) } : row
+          })
+          .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+      await query.preload()
+      observe(`preload`, read())
+      source.utils.begin()
+      source.utils.write({ type: `update`, value: updated })
+      await source.utils.commit()
+      observe(`updated`, read())
+      if (source.get(updated.id)?.value === updated.value)
+        observe(`reach`, state)
+    }, [() => live?.cleanup(), () => source.cleanup()])
+  },
+  check({ state }, trace, expected) {
+    const construction = trace.find(
+      ({ checkpoint }) => checkpoint === `construction`,
+    )?.value
+    if (JSON.stringify(construction) !== JSON.stringify({ kind: `accepted` }))
+      return violation(
+        `construction`,
+        `The public query rejected a legal empty-grouping shape.`,
+        emptyGroupingLaw,
+        { actual: construction, expected: { kind: `accepted` } },
+      )
+    for (const checkpoint of [`preload`, `updated`] as const) {
+      const actual = trace.find(
+        (event) => event.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(expected[checkpoint]))
+        return violation(
+          checkpoint,
+          `The row-wise projection or namespace changed.`,
+          emptyGroupingLaw,
+          { actual, expected: expected[checkpoint] },
+        )
+    }
+    return trace.some(
+      ({ checkpoint, value }) => checkpoint === `reach` && value === state,
+    )
+      ? pass
+      : violation(
+          `updated`,
+          `The source update did not reach the query.`,
+          emptyGroupingLaw,
+        )
+  },
+  calibrations: emptyGroupingStates.map(({ name }) => ({
+    name: `${name}: rejects missing source-update reach`,
+    law: emptyGroupingLaw,
+    history: { constructed: name },
+    corrupt: (trace) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/** Aggregate admission identifies an authored include or spread with no group value.
+ * Error 70 names that expression. A nested include is rejected earlier by
+ * the top-level-only include rule (error 133), which identifies its full path.
+ * The authored spread names its source, regardless of the compiler's sentinel.
+ * This grammar checks admission only. */
+const groupedIncludePlacements = [`direct`, `nested`, `spread`] as const
+const groupedIncludeConstructions = groupedIncludePlacements.flatMap(
+  (placement) =>
+    Array.from({ length: 5 }, (_, index) => ({
+      placement,
+      name: `${placement}/${index}`,
+    })),
+)
+type GroupedIncludeDiagnosticHistory = {
+  placement: (typeof groupedIncludePlacements)[number]
+  suffix: number
+}
+const requiredGroupedIncludePlacement = new WeakMap<
+  GroupedIncludeDiagnosticHistory,
+  string
+>()
+const groupedIncludeDiagnosticLaw = `An unsupported grouped include or spread is rejected by its admission rule and identified by its authored field or source path.`
+oracleProperty({
+  id: `aggregate.include-diagnostic`,
+  law: {
+    statement: groupedIncludeDiagnosticLaw,
+    authority: `Live-query ARCHITECTURE.md, aggregate SELECT admission, and docs/errors.md, NonAggregateExpressionNotInGroupByError (error 70) and nested-include admission (error 133).`,
+    limits: `A count aggregate beside one toArray include or source spread, directly or one object deep for includes, through construction and preload admission.`,
+  },
+  owns: [`src/query/compiler/index.ts#compileQueryInternal`],
+  histories: {
+    arbitrary: fc.record({
+      placement: fc.constantFrom(...groupedIncludePlacements),
+      suffix: fc.integer({ min: 0, max: 100 }),
+    }),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: groupedIncludePlacements,
+    constructed: groupedIncludeConstructions.map(({ placement, name }) => ({
+      name,
+      enters: [placement],
+      build: (sample: GroupedIncludeDiagnosticHistory) => {
+        const history = { ...sample, placement }
+        requiredGroupedIncludePlacement.set(history, placement)
+        return history
+      },
+    })),
+  },
+  resolve(history) {
+    const field = `kids${history.suffix}`
+    return {
+      ...history,
+      field,
+      path:
+        history.placement === `nested`
+          ? `container.${field}`
+          : history.placement === `spread`
+            ? `...parent`
+            : field,
+      requiredPlacement: requiredGroupedIncludePlacement.get(history),
+    }
+  },
+  model: ({ placement }) => ({
+    kind: placement === `nested` ? `nestedInclude` : `nonAggregate`,
+    namedField: true,
+  }),
+  async driver({ placement, field, path }, observe) {
+    const source = createCollection(
+      mockSyncCollectionOptions({
+        id: `grouped-include-diagnostic`,
+        getKey: (row: { id: number; parentId: number }) => row.id,
+        initialData: [{ id: 1, parentId: 1 }],
+      }),
+    )
+    const construct = () =>
+      createLiveQueryCollection((q) =>
+        q.from({ parent: source }).select(({ parent }) => {
+          if (placement === `spread`) {
+            return { ...parent, [field]: count(parent.id) }
+          }
+          const children = toArray(
+            q
+              .from({ child: source })
+              .where(({ child }) => eq(child.parentId, parent.id))
+              .select(({ child }) => ({ id: child.id })),
+          )
+          return placement === `nested`
+            ? { total: count(parent.id), container: { [field]: children } }
+            : { total: count(parent.id), [field]: children }
+        }),
+      )
+    let live: ReturnType<typeof construct> | undefined
+    await withOracleCleanup(async () => {
+      try {
+        live = construct()
+        await live.preload()
+        observe(`admission`, { kind: `accepted`, namedField: false })
+      } catch (error) {
+        observe(
+          `diagnostic`,
+          error instanceof Error ? error.message : String(error),
+        )
+        observe(`admission`, {
+          kind: errorName(error),
+          namedField: error instanceof Error && error.message.includes(path),
+        })
+      }
+      observe(`reach`, placement)
+    }, [() => live?.cleanup(), () => source.cleanup()])
+  },
+  check({ placement, requiredPlacement }, trace, expected) {
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `admission`,
+    )?.value
+    return JSON.stringify(actual) === JSON.stringify(expected) &&
+      trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === (requiredPlacement ?? placement),
+      )
+      ? pass
+      : violation(
+          `admission diagnostic`,
+          `The aggregate rejection lost the authored include field or spread source.`,
+          groupedIncludeDiagnosticLaw,
+          {
+            actual: {
+              admission: actual,
+              diagnostic: trace.find(
+                ({ checkpoint }) => checkpoint === `diagnostic`,
+              )?.value,
+            },
+            expected,
+          },
+        )
+  },
+  calibrations: groupedIncludeConstructions.map(({ name }) => ({
+    name: `${name} rejects missing admission reach`,
+    law: groupedIncludeDiagnosticLaw,
+    history: { constructed: name },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/** A min or max chooses an exact input from a currently contributing row.
+ * Equal Dates and signed zero can tie, so the model permits either live input
+ * before deletion. After each deletion it permits only the remaining member.
+ * The rebuilt receiver identifies which revision of a source row supplied
+ * each Date through its public functional projection. It accepts any callback
+ * result from the current revision. The fixture's revision changes on reentry.
+ */
+const extremaOperators = [`min`, `max`, `both`] as const
+const extremaInputs = [`signed zero`, `stored Dates`, `rebuilt Dates`] as const
+const extremaMinAliases = [
+  `low`,
+  `undefined`,
+  `__tanstack_group_exact_inputs`,
+] as const
+type ExactExtremaHistory = {
+  operator: (typeof extremaOperators)[number]
+  inputs: (typeof extremaInputs)[number]
+  minAlias: (typeof extremaMinAliases)[number]
+  timestamp: number
+  group: number
+  reverse: boolean
+}
+const exactExtremaLaw = `Each grouped minimum or maximum returns one of the current members' exact extremal values.`
+type ExtremaShape = Pick<
+  ExactExtremaHistory,
+  `operator` | `inputs` | `minAlias`
+>
+const exactExtremaState = ({ operator, inputs, minAlias }: ExtremaShape) =>
+  `${operator} with ${inputs}${minAlias === `low` ? `` : ` and alias ${minAlias}`}`
+const extremaShapes: Array<ExtremaShape> = [
+  ...extremaInputs.flatMap((inputs) =>
+    extremaOperators.map((operator) => ({
+      operator,
+      inputs,
+      minAlias: `low` as const,
+    })),
+  ),
+  ...extremaMinAliases.slice(1).map((minAlias) => ({
+    minAlias,
+    operator: `both` as const,
+    inputs: `rebuilt Dates` as const,
+  })),
+]
+const extremaConstructions = extremaShapes.flatMap((selectionShape) =>
+  Array.from({ length: 5 }, (_, index) => ({
+    selectionShape,
+    name: `${exactExtremaState(selectionShape)}/${index}`,
+  })),
+)
+const requiredExactExtrema = new WeakMap<ExactExtremaHistory, string>()
+const extremaCuts = [
+  { checkpoint: `after preload`, members: [0, 1], firstRevision: 0 },
+  { checkpoint: `after first deletion`, members: [1], firstRevision: 0 },
+  { checkpoint: `after reentry`, members: [0, 1], firstRevision: 1 },
+  { checkpoint: `after second deletion`, members: [0], firstRevision: 1 },
+] as const
+
+oracleProperty({
+  id: `aggregate.exact-extrema`,
+  law: {
+    statement: exactExtremaLaw,
+    authority: `Live-query ARCHITECTURE.md, Identity: a min or max returns one of its inputs, and a merged contribution supplies only a value that a positive contributor holds.`,
+    limits: `One numerical group over a controlled source with two tied members. Selects min, max or both on one argument. Checks stored Date identity, Dates rebuilt through a public functional QueryRef and the sign of zero after preload, deletions and reentry. Equal inputs may tie in either order. Authored minimum aliases can spell a compiler slot or a missing field's name.`,
+  },
+  owns: [
+    `src/query/compiler/group-by.ts#processGroupBy`,
+    `src/query/compiler/group-by.ts#createInternalGroupFields`,
+  ],
+  histories: {
+    arbitrary: fc
+      .record({
+        operator: fc.constantFrom(...extremaOperators),
+        inputs: fc.constantFrom(...extremaInputs),
+        minAlias: fc.constantFrom(...extremaMinAliases),
+        timestamp: fc.integer({ min: -1000, max: 1000 }),
+        group: fc.integer({ min: 1, max: 100 }),
+        reverse: fc.boolean(),
+      })
+      .filter(
+        ({ operator, inputs, minAlias }) =>
+          minAlias === `low` ||
+          (operator === `both` && inputs === `rebuilt Dates`),
+      ),
+    runs: 20,
+    fixedSeeds: [2326],
+    states: extremaShapes.map(exactExtremaState),
+    constructed: extremaConstructions.map(({ selectionShape, name }) => ({
+      name,
+      enters: [exactExtremaState(selectionShape)],
+      build(sample: ExactExtremaHistory) {
+        const plan = { ...sample, ...selectionShape }
+        requiredExactExtrema.set(plan, exactExtremaState(selectionShape))
+        return plan
+      },
+    })),
+  },
+  resolve(plan) {
+    return { ...plan, requiredState: requiredExactExtrema.get(plan) }
+  },
+  model(plan) {
+    const expectedMember = (index: number, firstRevision: number) =>
+      plan.inputs === `signed zero`
+        ? (index === 0) === plan.reverse
+          ? `-0`
+          : `+0`
+        : {
+            timestamp: plan.timestamp,
+            member: index,
+            revision:
+              plan.inputs === `rebuilt Dates` && index === 0
+                ? firstRevision
+                : 0,
+          }
+    return extremaCuts.map(({ checkpoint, members, firstRevision }) => ({
+      checkpoint,
+      allowed: members.map((member) => expectedMember(member, firstRevision)),
+    }))
+  },
+  async driver(plan, observe) {
+    type Row = {
+      id: number
+      group: number
+      revision: number
+      value: number | Date
+    }
+    const origin = new WeakMap<Date, { member: number; revision: number }>()
+    const makeDate = (member: number, revision: number) => {
+      const date = new Date(plan.timestamp)
+      origin.set(date, { member, revision })
+      return date
+    }
+    const rows: Array<Row> = [0, 1].map((id) => ({
+      id,
+      group: plan.group,
+      revision: 0,
+      value:
+        plan.inputs === `signed zero`
+          ? (id === 0) === plan.reverse
+            ? -0
+            : 0
+          : plan.inputs === `stored Dates`
+            ? makeDate(id, 0)
+            : plan.timestamp,
+    }))
+    const source = createCollection(
+      mockSyncCollectionOptions({
+        id: `group-extrema-source`,
+        getKey: (row: Row) => row.id,
+        initialData: rows,
+      }),
+    )
+    const buildSummary = () =>
+      createLiveQueryCollection((q) => {
+        const input = q.from({ row: source })
+        const query =
+          plan.inputs === `rebuilt Dates`
+            ? q.from({
+                row: input.fn.select(({ row }) => ({
+                  id: row.id,
+                  group: row.group,
+                  revision: row.revision,
+                  value: makeDate(row.id, row.revision) as number | Date,
+                })),
+              })
+            : input
+        return query
+          .groupBy(groupKeys(({ row }) => row.group))
+          .select(({ row }) => ({
+            group: row.group,
+            ...(plan.operator === `max`
+              ? {}
+              : { [plan.minAlias]: min(row.value) }),
+            ...(plan.operator === `min` ? {} : { high: max(row.value) }),
+          }))
+      })
+    let live: ReturnType<typeof buildSummary> | undefined
+    const recordValue = (value: unknown): unknown =>
+      value instanceof Date
+        ? { timestamp: value.getTime(), ...origin.get(value) }
+        : Object.is(value, -0)
+          ? `-0`
+          : Object.is(value, 0)
+            ? `+0`
+            : value
+    const record = (checkpoint: string) =>
+      observe(
+        checkpoint,
+        live!.toArray.map((row) => ({
+          group: row.group,
+          low: recordValue(
+            Object.getOwnPropertyDescriptor(row, plan.minAlias)?.value,
+          ),
+          high: recordValue(row.high),
+        })),
+      )
+    await withOracleCleanup(async () => {
+      let checkpoint: string = extremaCuts[0].checkpoint
+      try {
+        live = buildSummary()
+        await live.preload()
+        record(checkpoint)
+        const writes = [
+          [`delete`, rows[0]!],
+          [`insert`, { ...rows[0]!, revision: 1 }],
+          [`delete`, rows[1]!],
+        ] as const
+        for (const [index, [type, value]] of writes.entries()) {
+          checkpoint = extremaCuts[index + 1]!.checkpoint
+          source.utils.begin()
+          source.utils.write({ type, value })
+          await source.utils.commit()
+          record(checkpoint)
+        }
+        observe(`reach`, exactExtremaState(plan))
+      } catch (error) {
+        observe(checkpoint, { error: errorName(error) })
+      }
+    }, [() => live?.cleanup(), () => source.cleanup()])
+  },
+  check(plan, trace, expected) {
+    for (const { checkpoint, allowed } of expected) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      const includes = (value: unknown) =>
+        allowed.some(
+          (allowedValue) =>
+            JSON.stringify(allowedValue) === JSON.stringify(value),
+        )
+      const row =
+        Array.isArray(actual) && actual.length === 1 ? actual[0] : undefined
+      if (
+        row?.group !== plan.group ||
+        (plan.operator === `max`
+          ? row?.low !== undefined
+          : !includes(row?.low)) ||
+        (plan.operator === `min`
+          ? row?.high !== undefined
+          : !includes(row?.high))
+      ) {
+        return violation(
+          checkpoint,
+          `The aggregate lost a current exact extremum.`,
+          exactExtremaLaw,
+          {
+            expected: {
+              group: plan.group,
+              operator: plan.operator,
+              allowed,
+            },
+            actual,
+          },
+        )
+      }
+    }
+    return trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `reach` &&
+        value === (plan.requiredState ?? exactExtremaState(plan)),
+    )
+      ? pass
+      : violation(
+          `reach`,
+          `The generated deletion history did not complete.`,
+          exactExtremaLaw,
+        )
+  },
+  calibrations: [
+    ...extremaConstructions.map(({ name }) => ({
+      name: `${name} rejects missing constructed reach`,
+      law: exactExtremaLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    {
+      name: `rejects a deleted Date instance`,
+      law: exactExtremaLaw,
+      history: { constructed: `both with stored Dates/0` },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (
+            entry.checkpoint !== `after second deletion` ||
+            !Array.isArray(entry.value)
+          ) {
+            return entry
+          }
+          return {
+            ...entry,
+            value: entry.value.map((row) => ({
+              ...row,
+              low: { ...row.low, member: 1 },
+            })),
+          }
+        }),
+    },
+    {
+      name: `rejects a rebuilt Date from the deleted revision of the same row`,
+      law: exactExtremaLaw,
+      history: { constructed: `both with rebuilt Dates/0` },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (
+            entry.checkpoint !== `after second deletion` ||
+            !Array.isArray(entry.value)
+          ) {
+            return entry
+          }
+          return {
+            ...entry,
+            value: entry.value.map((row) => ({
+              ...row,
+              low: { ...row.low, revision: 0 },
+            })),
+          }
+        }),
+    },
+  ],
+})
+
+/** A result union has flat authored columns. Its column named $selected
+ * remains a source value when GROUP BY reads it, before grouping computes
+ * the query's own selected result. The ordinary-column control has different
+ * source values, so choosing the other column cannot satisfy either model.
+ * A wrapped aggregate also uses an authored group path with the same spelling
+ * as a synthetic aggregate slot. The group key and aggregate remain distinct.
+ */
+const unionGroupReceivers = [
+  `root`,
+  `inline include`,
+  `Collection include`,
+] as const
+const unionGroupSelections = [
+  `implicit`,
+  `explicit`,
+  `nongrouped field`,
+  `wrapped aggregate`,
+  `wrapped reduced slot`,
+] as const
+const unionGroupColumns = [`authored $selected`, `ordinary column`] as const
+const wrappedAggregateField = `__tanstack_group_aggregate_0`
+const reducedGroupFields = `__tanstack_group_values`
+type UnionGroupHistory = {
+  receiver: (typeof unionGroupReceivers)[number]
+  selection: (typeof unionGroupSelections)[number]
+  column: (typeof unionGroupColumns)[number]
+  seed: number
+}
+type UnionGroupShape = Pick<
+  UnionGroupHistory,
+  `receiver` | `selection` | `column`
+>
+const unionGroupState = ({ receiver, selection, column }: UnionGroupShape) =>
+  `${receiver}, ${selection} selection, ${
+    selection === `wrapped reduced slot` && column === `authored $selected`
+      ? `authored reduced-values column`
+      : column
+  }`
+const unionGroupShapes = unionGroupReceivers.flatMap((receiver) =>
+  unionGroupSelections.flatMap((selection) =>
+    unionGroupColumns.map((column) => ({ receiver, selection, column })),
+  ),
+)
+const unionGroupConstructions = unionGroupShapes.flatMap((receiverShape) =>
+  Array.from({ length: 2 }, (_, index) => ({
+    receiverShape,
+    name: `${unionGroupState(receiverShape)}/${index}`,
+  })),
+)
+const requiredUnionGroup = new WeakMap<UnionGroupHistory, string>()
+const flatUnionGroupLaw = `Grouping a result union partitions its authored columns and rejects a nonaggregate projection outside the group.`
+type UnionGroupRow = {
+  id: number
+  owner: number
+  group: string
+  control: string
+}
+
+oracleProperty({
+  id: `aggregate.result-union-group-fields`,
+  law: {
+    statement: flatUnionGroupLaw,
+    authority: `The live-query guide's Query-Branch unionAll and groupBy sections, and live-query ARCHITECTURE.md, Identity and route-context transport. GROUP BY reads the source values exposed by the query's input relation.`,
+    limits: `Two eager union branches with an authored nested $selected column and a different ordinary column. A joined source supplies a bound correlation field. Observes grouped admission, explicit group rows with direct or wrapped counts, implicit public Collection keys, and implicit inline cardinality.`,
+  },
+  owns: [
+    `src/query/compiler/index.ts#compileQueryInternal`,
+    `src/query/compiler/group-by.ts#processGroupBy`,
+    `src/query/compiler/group-by.ts#extractNestedAggregates`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      receiver: fc.noShrink(fc.constantFrom(...unionGroupReceivers)),
+      selection: fc.noShrink(fc.constantFrom(...unionGroupSelections)),
+      column: fc.noShrink(fc.constantFrom(...unionGroupColumns)),
+      seed: fc.integer({ min: 0, max: 100 }),
+    }),
+    runs: 16,
+    fixedSeeds: [2326],
+    states: unionGroupShapes.map(unionGroupState),
+    constructed: unionGroupConstructions.map(({ receiverShape, name }) => ({
+      name,
+      enters: [unionGroupState(receiverShape)],
+      build(sample: UnionGroupHistory) {
+        const input = { ...sample, ...receiverShape }
+        requiredUnionGroup.set(input, unionGroupState(receiverShape))
+        return input
+      },
+    })),
+  },
+  resolve(input) {
+    const row = (id: number, owner: number, group: string): UnionGroupRow => ({
+      id,
+      owner,
+      group: `projected-${group}-${input.seed}`,
+      control: `control-${group}-${input.seed}`,
+    })
+    return {
+      ...input,
+      requiredState: requiredUnionGroup.get(input),
+      wrapped:
+        input.selection === `wrapped aggregate` ||
+        input.selection === `wrapped reduced slot`,
+      parents: [{ id: 1 }, { id: 2 }],
+      left: [row(1, 1, `a`), row(2, 1, `b`), row(3, 2, `a`), row(4, 2, `b`)],
+      right: [row(5, 1, `b`), row(6, 2, `a`)],
+      moved: row(5, 1, `a`),
+    }
+  },
+  model(plan) {
+    if (plan.selection === `nongrouped field`) {
+      return { preload: { kind: `nonAggregate`, field: `group` } }
+    }
+    const expected = (rows: ReadonlyArray<UnionGroupRow>) => {
+      const owners =
+        plan.receiver === `root` ? [0] : plan.parents.map(({ id }) => id)
+      return owners.map((id) => {
+        const partition = new Map<string, number>()
+        for (const row of rows) {
+          if (id !== 0 && row.owner !== id) continue
+          const key =
+            plan.column === `authored $selected` ? row.group : row.control
+          partition.set(key, 1 + (partition.get(key) ?? 0))
+        }
+        const groups = [...partition.keys()].sort()
+        const value =
+          plan.selection !== `implicit`
+            ? groups.map((group) => ({
+                group,
+                members: partition.get(group)! + (plan.wrapped ? 1 : 0),
+              }))
+            : plan.receiver === `inline include`
+              ? groups.length
+              : groups
+        return { id, groups: value }
+      })
+    }
+    return {
+      preload: expected([...plan.left, ...plan.right]),
+      'group move': expected([...plan.left, plan.moved, plan.right[1]!]),
+    }
+  },
+  async driver(plan, observe) {
+    const createSource = (name: string, initialData: Array<UnionGroupRow>) =>
+      createCollection(
+        mockSyncCollectionOptions<UnionGroupRow>({
+          id: `union-group-${name}`,
+          getKey: (row) => row.id,
+          initialData,
+        }),
+      )
+    const left = createSource(`left`, plan.left)
+    const right = createSource(`right`, plan.right)
+    const parents = createCollection(
+      mockSyncCollectionOptions<{ id: number }>({
+        id: `union-group-parents`,
+        getKey: (row) => row.id,
+        initialData: plan.parents,
+      }),
+    )
+    const anchors = createCollection(
+      mockSyncCollectionOptions<{ id: number }>({
+        id: `union-group-anchors`,
+        getKey: (row) => row.id,
+        initialData: plan.parents,
+      }),
+    )
+    const selectedField = plan.wrapped ? wrappedAggregateField : `group`
+    const authoredNamespace =
+      plan.selection === `wrapped reduced slot`
+        ? reducedGroupFields
+        : `$selected`
+    const projectBranch = (row: {
+      id: RefLeaf<number>
+      owner: RefLeaf<number>
+      group: RefLeaf<string>
+      control: RefLeaf<string>
+    }) => ({
+      id: row.id,
+      owner: row.owner,
+      $selected: { group: row.group, [wrappedAggregateField]: row.group },
+      [reducedGroupFields]: {
+        group: row.group,
+        [wrappedAggregateField]: row.group,
+      },
+      ordinary: { group: row.control, [wrappedAggregateField]: row.control },
+    })
+    const groupedUnion = (
+      q: InitialQueryBuilder,
+      parentId?: RefLeaf<number>,
+    ) => {
+      const united = q
+        .unionAll(
+          q.from({ left }).select(({ left: row }) => projectBranch(row)),
+          q.from({ right }).select(({ right: row }) => projectBranch(row)),
+        )
+        .innerJoin({ anchor: anchors }, ({ owner, anchor }) =>
+          eq(owner, anchor.id),
+        )
+      return (
+        parentId === undefined
+          ? united
+          : united.where(({ anchor }) => eq(anchor.id, parentId))
+      ).groupBy(
+        groupKeys((refs) =>
+          plan.column === `authored $selected`
+            ? refs[authoredNamespace][selectedField]
+            : refs.ordinary[selectedField],
+        ),
+      )
+    }
+    const project = (grouped: ReturnType<typeof groupedUnion>) =>
+      grouped.select((refs) => ({
+        group:
+          (plan.column === `authored $selected`) !==
+          (plan.selection === `nongrouped field`)
+            ? refs[authoredNamespace][selectedField]
+            : refs.ordinary[selectedField],
+        members: plan.wrapped ? add(count(refs.id), 1) : count(refs.id),
+      }))
+    const readExplicit = (rows: ReadonlyArray<unknown>) =>
+      rows
+        .map((row) => {
+          const { group, members } = row as {
+            group?: unknown
+            members?: unknown
+          }
+          return { group, members }
+        })
+        .sort((leftRow, rightRow) =>
+          String(leftRow.group).localeCompare(String(rightRow.group)),
+        )
+    const readCollection = (collection: {
+      keys: () => Iterable<unknown>
+      toArray: ReadonlyArray<unknown>
+    }) =>
+      plan.selection !== `implicit`
+        ? readExplicit(collection.toArray)
+        : [...collection.keys()].sort()
+    let cleanup: (() => Promise<void>) | undefined
+    const receive = async () => {
+      if (plan.receiver === `root`) {
+        const collection =
+          plan.selection !== `implicit`
+            ? createLiveQueryCollection((q) => project(groupedUnion(q)))
+            : createLiveQueryCollection((q) => groupedUnion(q))
+        cleanup = () => collection.cleanup()
+        await collection.preload()
+        return () => [{ id: 0, groups: readCollection(collection) }]
+      }
+      const collection = createLiveQueryCollection((q) =>
+        q.from({ parent: parents }).select(({ parent }) => {
+          const grouped = groupedUnion(q, parent.id)
+          if (plan.receiver === `inline include`) {
+            return {
+              id: parent.id,
+              groups:
+                plan.selection !== `implicit`
+                  ? toArray(project(grouped))
+                  : toArray(grouped),
+            }
+          }
+          return {
+            id: parent.id,
+            groups:
+              plan.selection !== `implicit`
+                ? includeWrap(project(grouped))
+                : includeWrap(grouped),
+          }
+        }),
+      )
+      cleanup = () => collection.cleanup()
+      await collection.preload()
+      return () =>
+        collection.toArray
+          .map(({ id, groups }) => ({
+            id,
+            groups: Array.isArray(groups)
+              ? plan.selection !== `implicit`
+                ? readExplicit(groups)
+                : groups.length
+              : readCollection(groups),
+          }))
+          .sort((leftParent, rightParent) => leftParent.id - rightParent.id)
+    }
+    await withOracleCleanup(async () => {
+      let checkpoint = `preload`
+      try {
+        const read = await receive()
+        observe(checkpoint, read())
+        checkpoint = `group move`
+        right.utils.begin()
+        right.utils.write({ type: `update`, value: plan.moved })
+        await right.utils.commit()
+        observe(checkpoint, read())
+        observe(`reach`, unionGroupState(plan))
+      } catch (error) {
+        if (
+          checkpoint === `preload` &&
+          error instanceof NonAggregateExpressionNotInGroupByError
+        ) {
+          observe(checkpoint, {
+            kind: `nonAggregate`,
+            field: error.message.includes(`'group'`) ? `group` : undefined,
+          })
+          observe(`reach`, unionGroupState(plan))
+          return
+        }
+        observe(
+          checkpoint,
+          error instanceof Error
+            ? { name: error.name, message: error.message }
+            : error,
+        )
+      }
+    }, [
+      () => cleanup?.(),
+      () => parents.cleanup(),
+      () => anchors.cleanup(),
+      () => left.cleanup(),
+      () => right.cleanup(),
+    ])
+  },
+  check(plan, trace, expected) {
+    for (const [checkpoint, wanted] of Object.entries(expected)) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(wanted)) {
+        return violation(
+          checkpoint,
+          `Grouping lost an authored union field or its contributions.`,
+          flatUnionGroupLaw,
+          { expected: wanted, actual },
+        )
+      }
+    }
+    return trace.find(({ checkpoint }) => checkpoint === `reach`)?.value ===
+      (plan.requiredState ?? unionGroupState(plan))
+      ? pass
+      : violation(
+          `reach`,
+          `The constructed grouped union receiver was not observed.`,
+          flatUnionGroupLaw,
+        )
+  },
+  calibrations: unionGroupConstructions.map(({ name }) => ({
+    name: `${name} rejects missing constructed reach`,
+    law: flatUnionGroupLaw,
+    history: { constructed: name },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/** The grouped SELECT and HAVING evaluators keep a captured source's binding.
+ * The ancestor spelling $selected does not refer to the child's projection.
+ * Both parents read one child group; changing one parent's bonus changes only
+ * that group's projection or HAVING visibility.
+ */
+const groupedParentAliases = [
+  `parent`,
+  `$selected`,
+  `__tanstack_group_values`,
+] as const
+const groupedParentReceivers = [`inline include`, `Collection include`] as const
+const groupedParentExpressions = [
+  `SELECT`,
+  `HAVING`,
+  `functional HAVING`,
+] as const
+type GroupedParentHistory = {
+  alias: (typeof groupedParentAliases)[number]
+  receiver: (typeof groupedParentReceivers)[number]
+  expression: (typeof groupedParentExpressions)[number]
+  reference: `bound` | `unbound`
+  bonus: number
+}
+type GroupedParentShape = Pick<
+  GroupedParentHistory,
+  `alias` | `receiver` | `expression` | `reference`
+>
+const groupedParentState = ({
+  alias,
+  receiver,
+  expression,
+  reference,
+}: GroupedParentShape) =>
+  `${receiver}, ${expression}, ancestor ${alias}${reference === `unbound` ? ` (unbound qualified reference)` : ``}`
+const groupedParentShapes: Array<GroupedParentShape> = [
+  ...groupedParentAliases.flatMap((alias) =>
+    groupedParentReceivers.flatMap((receiver) =>
+      groupedParentExpressions
+        .filter(
+          (expression) =>
+            alias !== `$selected` || expression !== `functional HAVING`,
+        )
+        .map((expression) => ({
+          alias,
+          receiver,
+          expression,
+          reference: `bound` as const,
+        })),
+    ),
+  ),
+  ...groupedParentReceivers.map((receiver) => ({
+    alias: `parent` as const,
+    receiver,
+    expression: `SELECT` as const,
+    reference: `unbound` as const,
+  })),
+]
+const requiredGroupedParent = new WeakMap<GroupedParentHistory, string>()
+const groupedParentConstructions = groupedParentShapes.flatMap(
+  (receiverShape) =>
+    Array.from(
+      { length: receiverShape.reference === `unbound` ? 5 : 1 },
+      (_, index) => ({
+        name: `${groupedParentState(receiverShape)}${receiverShape.reference === `unbound` ? `/${index}` : ``}`,
+        enters: [groupedParentState(receiverShape)],
+        build(sample: GroupedParentHistory): GroupedParentHistory {
+          const input = { ...sample, ...receiverShape }
+          requiredGroupedParent.set(input, groupedParentState(receiverShape))
+          return input
+        },
+      }),
+    ),
+)
+const groupedParentBindingLaw = `Grouped SELECT and HAVING evaluate captured parent fields through their lexical binding.`
+
+oracleProperty({
+  id: `aggregate.grouped-parent-binding`,
+  law: {
+    statement: groupedParentBindingLaw,
+    authority: `Live-query ARCHITECTURE.md Identity, Route-context transport, and normative laws 1 and 8.`,
+    limits: `Two eager parents and one group each. A structured SELECT or HAVING reads the bound ancestor before and after a parent update. The ordinary unshadowed parent alias also receives a qualified PropRef whose optional bindingId is absent. A functional HAVING reads an ordinary or compiler-shaped alias from the projected parent context. Checks the same projection or visibility in inline and Collection-valued includes; unbound shadowed references are outside this grammar.`,
+  },
+  owns: [
+    `src/query/compiler/index.ts#isSourceRef`,
+    `src/query/compiler/group-by.ts#processGroupBy`,
+    `src/query/compiler/group-by.ts#getGroupEvaluationRow`,
+  ],
+  histories: {
+    arbitrary: fc.oneof(
+      fc
+        .record({
+          alias: fc.noShrink(fc.constantFrom(...groupedParentAliases)),
+          receiver: fc.noShrink(fc.constantFrom(...groupedParentReceivers)),
+          expression: fc.noShrink(fc.constantFrom(...groupedParentExpressions)),
+          bonus: fc.integer({ min: 5, max: 30 }),
+          reference: fc.constant(`bound` as const),
+        })
+        .filter(
+          ({ alias, expression }) =>
+            alias !== `$selected` || expression !== `functional HAVING`,
+        ),
+      fc.record({
+        alias: fc.constant(`parent` as const),
+        receiver: fc.constantFrom(...groupedParentReceivers),
+        expression: fc.constant(`SELECT` as const),
+        bonus: fc.integer({ min: 5, max: 30 }),
+        reference: fc.constant(`unbound` as const),
+      }),
+    ),
+    runs: 16,
+    fixedSeeds: [2326],
+    states: groupedParentShapes.map(groupedParentState),
+    constructed: groupedParentConstructions,
+  },
+  resolve(input) {
+    return {
+      ...input,
+      requiredState: requiredGroupedParent.get(input),
+      parents: [
+        { id: 1, bonus: input.bonus },
+        { id: 2, bonus: input.bonus + 4 },
+      ],
+      updated: { id: 1, bonus: input.bonus + 2 },
+    }
+  },
+  model({ parents, updated, expression, bonus }) {
+    const expected = (facts: typeof parents) =>
+      facts.map(({ id, bonus: captured }) => {
+        const score = 1 + captured
+        return {
+          id,
+          groups:
+            expression === `SELECT`
+              ? [{ kind: `a`, score }]
+              : score > bonus + 1
+                ? [{ kind: `a`, score: 1 }]
+                : [],
+        }
+      })
+    return {
+      preload: expected(parents),
+      'after parent update': expected([updated, parents[1]!]),
+    }
+  },
+  async driver(plan, observe) {
+    const parents = createCollection(
+      mockSyncCollectionOptions({
+        id: `grouped-binding-parents`,
+        getKey: (row: { id: number; bonus: number }) => row.id,
+        initialData: plan.parents,
+      }),
+    )
+    const children = createCollection(
+      mockSyncCollectionOptions({
+        id: `grouped-binding-children`,
+        getKey: (row: { id: number; parentId: number; kind: string }) => row.id,
+        initialData: [
+          { id: 1, parentId: 1, kind: `a` },
+          { id: 2, parentId: 2, kind: `a` },
+        ],
+      }),
+    )
+    const build = () =>
+      createLiveQueryCollection((q) =>
+        q.from({ [plan.alias]: parents }).select((refs) => {
+          const parent = refs[plan.alias]!
+          // PropRef's public IR constructor permits an absent bindingId.
+          // Without shadowing, its explicit parent alias still names the
+          // route's constant parent field rather than this group's source.
+          const parentBonus =
+            plan.reference === `unbound`
+              ? new PropRef([plan.alias, `bonus`], plan.alias)
+              : parent.bonus
+          const grouped = q
+            .from({ child: children })
+            .where(({ child }) => eq(child.parentId, parent.id))
+            .groupBy(groupKeys(({ child }) => child.kind))
+            .select(({ child }) => ({
+              kind: child.kind,
+              score:
+                plan.expression === `SELECT`
+                  ? add(count(child.id), parentBonus)
+                  : count(child.id),
+              ...(plan.expression === `functional HAVING`
+                ? { capturedBonus: parent.bonus }
+                : {}),
+            }))
+          const query =
+            plan.expression === `HAVING`
+              ? grouped.having(({ child, $selected }) =>
+                  and(
+                    eq(child.kind, `a`),
+                    gt(add($selected.score, parent.bonus), plan.bonus + 1),
+                  ),
+                )
+              : plan.expression === `functional HAVING`
+                ? grouped.fn.having((row) => {
+                    const ancestor = Object.getOwnPropertyDescriptor(
+                      row,
+                      plan.alias,
+                    )?.value as { bonus: number } | undefined
+                    return (
+                      ancestor !== undefined &&
+                      row.$selected.score + ancestor.bonus > plan.bonus + 1
+                    )
+                  })
+                : grouped
+          return {
+            id: parent.id,
+            groups:
+              plan.receiver === `inline include`
+                ? toArray(query)
+                : includeWrap(query),
+          }
+        }),
+      )
+    let live: ReturnType<typeof build> | undefined
+    await withOracleCleanup(async () => {
+      let checkpoint = `preload`
+      try {
+        live = build()
+        await live.preload()
+        const read = () =>
+          live!.toArray
+            .map(({ id, groups }) => {
+              const published: unknown = groups
+              const rows: ReadonlyArray<unknown> = Array.isArray(published)
+                ? published
+                : (published as { toArray: ReadonlyArray<unknown> }).toArray
+              return {
+                id,
+                groups: rows.map((row) => {
+                  const { kind, score } = row as {
+                    kind?: unknown
+                    score?: unknown
+                  }
+                  return { kind, score }
+                }),
+              }
+            })
+            .sort((left, right) => left.id - right.id)
+        observe(checkpoint, read())
+        checkpoint = `after parent update`
+        parents.utils.begin()
+        parents.utils.write({ type: `update`, value: plan.updated })
+        await parents.utils.commit()
+        observe(checkpoint, read())
+        observe(`reach`, groupedParentState(plan))
+      } catch (error) {
+        observe(
+          checkpoint,
+          error instanceof Error
+            ? { name: error.name, message: error.message }
+            : error,
+        )
+      }
+    }, [
+      () => live?.cleanup(),
+      () => parents.cleanup(),
+      () => children.cleanup(),
+    ])
+  },
+  check(plan, trace, expected) {
+    for (const [checkpoint, wanted] of Object.entries(expected)) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(wanted)) {
+        return violation(
+          checkpoint,
+          `The grouped expression read the wrong ancestor value.`,
+          groupedParentBindingLaw,
+          { expected: wanted, actual },
+        )
+      }
+    }
+    return trace.find(({ checkpoint }) => checkpoint === `reach`)?.value ===
+      (plan.requiredState ?? groupedParentState(plan))
+      ? pass
+      : violation(
+          `reach`,
+          `The constructed ancestor receiver was not observed.`,
+          groupedParentBindingLaw,
+        )
+  },
+  calibrations: groupedParentConstructions.map(({ name }) => ({
+    name: `${name} rejects missing constructed reach`,
+    law: groupedParentBindingLaw,
+    history: { constructed: name },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/** A selection supplies a group key only when the complete expression
+ * matches. Shared arguments, argument prefixes and path prefixes do not make
+ * an otherwise ungrouped source read a group value.
+ */
+const groupExpressionShapes = [
+  `equal function`,
+  `different function name`,
+  `different function arity`,
+  `different function literal`,
+  `shorter input path`,
+] as const
+type GroupExpressionHistory = {
+  shape: (typeof groupExpressionShapes)[number]
+  seed: number
+}
+const requiredGroupExpression = new WeakMap<GroupExpressionHistory, string>()
+const groupExpressionMatchLaw = `A grouped SELECT admits its complete group expression and rejects an ungrouped source read that merely shares part of the expression.`
+
+oracleProperty({
+  id: `aggregate.group-expression-match`,
+  law: {
+    statement: groupExpressionMatchLaw,
+    authority: `Live-query ARCHITECTURE.md, grouping and aggregation. A group value can use its grouping expression, whose source bindings, function and literal operands are part of the expression.`,
+    limits: `Two eager rows in one root group. Compares rebuilt equal function inputs, mismatched function name, arity and literal, and a shorter source path. Observes typed admission or exact grouped output at preload.`,
+  },
+  owns: [
+    `src/query/compiler/group-by.ts#processGroupBy`,
+    `src/query/compiler/group-by.ts#expressionsEqual`,
+    `src/query/compiler/group-by.ts#replaceGroupByRefsInSelectValue`,
+    `src/query/compiler/group-by.ts#replaceGroupByRefsInExpression`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      shape: fc.noShrink(fc.constantFrom(...groupExpressionShapes)),
+      seed: fc.integer({ min: 0, max: 50 }),
+    }),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: groupExpressionShapes,
+    constructed: groupExpressionShapes.map((shape) => ({
+      name: shape,
+      enters: [shape],
+      build(sample: GroupExpressionHistory) {
+        const input = { ...sample, shape }
+        requiredGroupExpression.set(input, shape)
+        return input
+      },
+    })),
+  },
+  resolve(input) {
+    const label = `label-${input.seed}`
+    return {
+      ...input,
+      requiredState: requiredGroupExpression.get(input),
+      label,
+      suffix: `-suffix-${input.seed}`,
+    }
+  },
+  model(plan) {
+    return plan.shape === `equal function`
+      ? [{ value: plan.label + plan.suffix, members: 2 }]
+      : `nonAggregate`
+  },
+  async driver(plan, observe) {
+    type Row = {
+      id: number
+      label: string
+      payload: { rank: number; note: string }
+    }
+    const source = createCollection(
+      mockSyncCollectionOptions({
+        id: `group-expression-match`,
+        getKey: (row: Row) => row.id,
+        initialData: [1, 2].map((id) => ({
+          id,
+          label: plan.label,
+          payload: { rank: plan.seed, note: `member-${id}` },
+        })),
+      }),
+    )
+    const build = () =>
+      createLiveQueryCollection((q) =>
+        q
+          .from({ row: source })
+          .groupBy(
+            groupKeys(({ row }) =>
+              plan.shape === `shorter input path`
+                ? row.payload.rank
+                : concat(row.label, plan.suffix),
+            ),
+          )
+          .select(({ row }) => {
+            let value
+            switch (plan.shape) {
+              case `equal function`:
+                value = concat(row.label, plan.suffix)
+                break
+              case `different function name`:
+                value = coalesce(row.label, plan.suffix)
+                break
+              case `different function arity`:
+                value = concat(row.label)
+                break
+              case `different function literal`:
+                value = concat(row.label, `${plan.suffix}!`)
+                break
+              case `shorter input path`:
+                value = row.payload
+                break
+            }
+            return { value, members: count(row.id) }
+          }),
+      )
+    let live: ReturnType<typeof build> | undefined
+    await withOracleCleanup(async () => {
+      try {
+        live = build()
+        await live.preload()
+        observe(
+          `preload`,
+          live.toArray.map(({ value, members }) => ({ value, members })),
+        )
+      } catch (error) {
+        observe(`preload`, errorName(error))
+      }
+      observe(`reach`, plan.shape)
+    }, [() => live?.cleanup(), () => source.cleanup()])
+  },
+  check(plan, trace, expected) {
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `preload`,
+    )?.value
+    if (JSON.stringify(actual) !== JSON.stringify(expected))
+      return violation(
+        `preload`,
+        `Group expression matching changed admission or the group value.`,
+        groupExpressionMatchLaw,
+        { expected, actual },
+      )
+    return trace.find(({ checkpoint }) => checkpoint === `reach`)?.value ===
+      (plan.requiredState ?? plan.shape)
+      ? pass
+      : violation(
+          `reach`,
+          `The constructed grouping expression was not observed.`,
+          groupExpressionMatchLaw,
+        )
+  },
+  calibrations: groupExpressionShapes.map((name) => ({
+    name: `${name} rejects missing constructed reach`,
+    law: groupExpressionMatchLaw,
+    history: { constructed: name },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/** A projection conditional evaluates its condition and selected branch
+ * over the same current group. A nonmatching projection with no default
+ * supplies undefined. Changing each group's membership selects a different
+ * branch without changing its key. A direct aggregate can have any authored
+ * alias, including a spelling that would collide with a nested aggregate's
+ * internal slot if that slot lost its namespace.
+ */
+const conditionalGroupAliases = [
+  `total`,
+  `__tanstack_group_aggregate_0`,
+  `undefined0`,
+] as const
+type ConditionalGroupHistory = {
+  fallback: boolean
+  directAlias: (typeof conditionalGroupAliases)[number]
+  target: number
+  firstValue: number
+}
+type ConditionalGroupShape = Pick<
+  ConditionalGroupHistory,
+  `fallback` | `directAlias`
+>
+const conditionalGroupState = ({
+  fallback,
+  directAlias,
+}: ConditionalGroupShape) =>
+  `${fallback ? `projection default` : `no projection default`}${
+    directAlias === `total` ? `` : ` with alias ${directAlias}`
+  }`
+const conditionalGroupShapes = [false, true].flatMap((fallback) =>
+  conditionalGroupAliases.map((directAlias) => ({ fallback, directAlias })),
+)
+const conditionalGroupObligations = new WeakMap<
+  ConditionalGroupHistory,
+  string
+>()
+const conditionalGroupLaw = `A grouped projection condition and the branch it chooses each use the group's current members.`
+
+oracleProperty({
+  id: `aggregate.conditional-group-projection`,
+  law: {
+    statement: conditionalGroupLaw,
+    authority: `Live-query ARCHITECTURE.md, Grouping and Aggregation. The caseWhen projection contract specifies undefined when no branch matches and no default is present.`,
+    limits: `Two eager groups in a root Collection. The condition reads count and the group key. The matching branch and optional default both return the group key, with sum and max respectively. The sum also appears as a direct field with an ordinary or compiler-shaped alias. Observes preload, adding a member to the first group and deleting one from the second group.`,
+  },
+  owns: [
+    `src/query/compiler/group-by.ts#processGroupBy`,
+    `src/query/compiler/group-by.ts#createInternalGroupFields`,
+    `src/query/compiler/group-by.ts#extractNestedAggregates`,
+    `src/query/compiler/group-by.ts#compileGroupedConditionalSelect`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      fallback: fc.boolean(),
+      directAlias: fc.noShrink(fc.constantFrom(...conditionalGroupAliases)),
+      target: fc.integer({ min: 2, max: 4 }),
+      firstValue: fc.integer({ min: 2, max: 100 }),
+    }),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: conditionalGroupShapes.map(conditionalGroupState),
+    constructed: conditionalGroupShapes.map((shape) => {
+      const state = conditionalGroupState(shape)
+      return {
+        name: state,
+        enters: [state],
+        build(sample: ConditionalGroupHistory) {
+          const input = { ...sample, ...shape }
+          conditionalGroupObligations.set(input, state)
+          return input
+        },
+      }
+    }),
+  },
+  resolve(input) {
+    const members = (group: string, start: number, length: number) =>
+      Array.from({ length }, (_, position) => ({
+        group,
+        id: start + position,
+        value: input.firstValue + start + position,
+      }))
+    const first = members(`first`, 1, input.target + 1)
+    const second = members(`second`, 10, input.target + 1)
+    return {
+      ...input,
+      requiredState: conditionalGroupObligations.get(input),
+      initial: [...first.slice(1), ...second],
+      added: first[0]!,
+      removed: second[0]!,
+    }
+  },
+  model(plan) {
+    const expected = (rows: typeof plan.initial) =>
+      [`first`, `second`].map((group) => {
+        const values = rows
+          .filter((row) => row.group === group)
+          .map((row) => row.value)
+        const direct = values.reduce((total, item) => total + item, 0)
+        const value =
+          values.length === plan.target
+            ? direct
+            : plan.fallback
+              ? Math.max(...values)
+              : undefined
+        return {
+          group,
+          choice: value === undefined ? undefined : { value, group },
+          direct,
+        }
+      })
+    const afterAdd = [...plan.initial, plan.added]
+    return {
+      preload: expected(plan.initial),
+      added: expected(afterAdd),
+      removed: expected(afterAdd.filter((row) => row.id !== plan.removed.id)),
+    }
+  },
+  async driver(plan, observe) {
+    const source = createCollection(
+      mockSyncCollectionOptions({
+        id: `conditional-group-projection`,
+        getKey: (row: (typeof plan.initial)[number]) => row.id,
+        initialData: plan.initial,
+      }),
+    )
+    const build = () =>
+      createLiveQueryCollection((q) =>
+        q
+          .from({ row: source })
+          .groupBy(groupKeys(({ row }) => row.group))
+          .select(({ row }) => {
+            const when = and(
+              eq(count(row.id), plan.target),
+              inArray(row.group, [`first`, `second`]),
+            )
+            const then = { value: sum(row.value), group: row.group }
+            return {
+              group: row.group,
+              choice: plan.fallback
+                ? caseWhen(when, then, {
+                    value: max(row.value),
+                    group: row.group,
+                  })
+                : caseWhen(when, then),
+              [plan.directAlias]: sum(row.value),
+            }
+          }),
+      )
+    let live: ReturnType<typeof build> | undefined
+    let checkpoint = `preload`
+    await withOracleCleanup(async () => {
+      try {
+        live = build()
+        await live.preload()
+        const read = () =>
+          live!.toArray
+            .map((row) => ({
+              group: row.group,
+              choice: row.choice,
+              direct: Object.getOwnPropertyDescriptor(row, plan.directAlias)
+                ?.value,
+            }))
+            .sort((left, right) =>
+              String(left.group).localeCompare(String(right.group)),
+            )
+        observe(checkpoint, read())
+        checkpoint = `added`
+        source.utils.begin()
+        source.utils.write({ type: `insert`, value: plan.added })
+        await source.utils.commit()
+        observe(checkpoint, read())
+        checkpoint = `removed`
+        source.utils.begin()
+        source.utils.write({ type: `delete`, value: plan.removed })
+        await source.utils.commit()
+        observe(checkpoint, read())
+        observe(`reach`, conditionalGroupState(plan))
+      } catch (error) {
+        observe(checkpoint, { error: errorName(error) })
+      }
+    }, [() => live?.cleanup(), () => source.cleanup()])
+  },
+  check(plan, trace, expected) {
+    for (const [checkpoint, wanted] of Object.entries({
+      ...expected,
+      reach: plan.requiredState ?? conditionalGroupState(plan),
+    })) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(wanted) !== JSON.stringify(actual))
+        return violation(
+          checkpoint,
+          `The grouped conditional chose the wrong branch or aggregate.`,
+          conditionalGroupLaw,
+          { expected: wanted, actual },
+        )
+    }
+    return pass
+  },
+  calibrations: conditionalGroupShapes
+    .map(conditionalGroupState)
+    .map((name) => ({
+      name: `${name} rejects missing constructed reach`,
+      law: conditionalGroupLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+})
+
+/** A HAVING callback sees the inputs in scope when it is declared. Before
+ * SELECT, a field can denote an input group key. After SELECT, $selected
+ * reads that query's projection, even when the input has the same path.
+ * A direct HAVING aggregate reads the selected aggregate with that path.
+ */
+const havingScopeInputs = [`flat result union`, `bound source`] as const
+const havingScopeColumns = [`$selected`, `ordinary`] as const
+const havingScopePlacements = [`root`, `query source`] as const
+const havingScopePredicates = [
+  `before SELECT`,
+  `after SELECT`,
+  `after SELECT by descriptor`,
+  `direct HAVING aggregate`,
+  `direct HAVING with different operator`,
+  `direct HAVING with different operand`,
+] as const
+function isUnselectedHavingAggregate(
+  predicate: (typeof havingScopePredicates)[number],
+) {
+  return (
+    predicate === `direct HAVING with different operator` ||
+    predicate === `direct HAVING with different operand`
+  )
+}
+type HavingScopeShape = {
+  input: (typeof havingScopeInputs)[number]
+  column: (typeof havingScopeColumns)[number]
+  placement: (typeof havingScopePlacements)[number]
+  predicate: (typeof havingScopePredicates)[number]
+}
+type HavingScopeHistory = HavingScopeShape & { seed: number }
+const havingScopeState = ({
+  input,
+  column,
+  placement,
+  predicate,
+}: HavingScopeShape) =>
+  `${placement === `root` ? `` : `${placement}, `}${input}, ${column}, ${predicate}`
+const havingScopeShapes = havingScopePlacements.flatMap((placement) =>
+  havingScopeInputs.flatMap((input) =>
+    havingScopeColumns.flatMap((column) =>
+      havingScopePredicates.map((predicate) => ({
+        input,
+        column,
+        placement,
+        predicate,
+      })),
+    ),
+  ),
+)
+const requiredHavingScope = new WeakMap<HavingScopeHistory, string>()
+const havingScopeLaw = `Structured HAVING reads references in their authored scope, including the owning SELECT result.`
+
+oracleProperty({
+  id: `aggregate.having-reference-scope`,
+  law: {
+    statement: havingScopeLaw,
+    authority: `Live-query guide, Having Clauses and Query-Branch unionAll. The callback receives input references and exposes the result through $selected once a SELECT is present.`,
+    limits: `An eager grouped plan reads a bound source or the flat rows of a result union, at the root or as another query's source. A projected value and its input group field disagree. The callback reads the projected alias directly or through its descriptor, exercises reference metadata reflection, and reads the same field twice. A direct aggregate can match the selection or differ by operator or operand. Observes typed admission, group values and counts at preload and after a source update.`,
+  },
+  owns: [
+    `src/query/builder/index.ts#BaseQueryBuilder.having`,
+    `src/query/builder/ref-proxy.ts#createRefProxyWithSelected`,
+    `src/query/compiler/group-by.ts#processGroupBy`,
+    `src/query/compiler/group-by.ts#expressionsEqual`,
+    `src/query/compiler/group-by.ts#replaceGroupByRefsInExpression`,
+    `src/query/compiler/group-by.ts#replaceAggregatesByRefs`,
+    `src/query/compiler/group-by.ts#aggregatesEqual`,
+    `src/query/compiler/index.ts#compileQueryInternal`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      input: fc.noShrink(fc.constantFrom(...havingScopeInputs)),
+      column: fc.noShrink(fc.constantFrom(...havingScopeColumns)),
+      placement: fc.noShrink(fc.constantFrom(...havingScopePlacements)),
+      predicate: fc.noShrink(fc.constantFrom(...havingScopePredicates)),
+      seed: fc.integer({ min: 0, max: 100 }),
+    }),
+    runs: 16,
+    fixedSeeds: [2326],
+    states: havingScopeShapes.map(havingScopeState),
+    constructed: havingScopeShapes.map((shape) => ({
+      name: havingScopeState(shape),
+      enters: [havingScopeState(shape)],
+      build(sample: HavingScopeHistory) {
+        const history = { ...sample, ...shape }
+        requiredHavingScope.set(history, havingScopeState(shape))
+        return history
+      },
+    })),
+  },
+  resolve(input) {
+    const first = `first-${input.seed}`
+    const second = `second-${input.seed}`
+    return {
+      ...input,
+      requiredState: requiredHavingScope.get(input),
+      first,
+      second,
+      left: [
+        { id: 1, group: first },
+        { id: 2, group: second },
+      ],
+      right: [
+        { id: 3, group: first },
+        { id: 4, group: second },
+      ],
+      moved: { id: 4, group: first },
+    }
+  },
+  model(plan) {
+    if (isUnselectedHavingAggregate(plan.predicate))
+      return { preload: { error: `aggregateNotInSelect` } }
+    const expected = (rows: typeof plan.left) =>
+      [plan.first, plan.second].flatMap<{
+        original: string
+        group: string | number
+        members: number
+      }>((original, index) => {
+        const members = rows.filter((row) => row.group === original).length
+        const group = index === 0 ? plan.second : plan.first
+        if (plan.predicate === `direct HAVING aggregate`) {
+          return members > 1 ? [{ original, group: members, members }] : []
+        }
+        const comparison = plan.predicate === `before SELECT` ? original : group
+        return comparison === plan.first ? [{ original, group, members }] : []
+      })
+    return {
+      preload: expected([...plan.left, ...plan.right]),
+      'after group move': expected([...plan.left, plan.right[0]!, plan.moved]),
+    }
+  },
+  async driver(plan, observe) {
+    type Row = { id: number; group: string }
+    const source = (name: string, initialData: Array<Row>) =>
+      createCollection(
+        mockSyncCollectionOptions({
+          id: `having-scope-${name}`,
+          getKey: (row: Row) => row.id,
+          initialData,
+        }),
+      )
+    const left = source(`left`, plan.left)
+    const right = source(`right`, plan.right)
+    const bound = source(`bound`, [...plan.left, ...plan.right])
+    const readsInput = plan.predicate === `before SELECT`
+    const directAggregate =
+      plan.predicate === `direct HAVING aggregate` ||
+      isUnselectedHavingAggregate(plan.predicate)
+    const directPredicate = (id: RefLeaf<number>, group: RefLeaf<string>) =>
+      gt(
+        plan.predicate === `direct HAVING with different operator`
+          ? sum(id)
+          : count(
+              plan.predicate === `direct HAVING with different operand`
+                ? group
+                : id,
+            ),
+        1,
+      )
+    const invert = (input: RefLeaf<string>) =>
+      caseWhen(eq(input, plan.first), plan.second, plan.first)
+    const projectedPredicate = (refs: {
+      $selected: { group: RefLeaf<string | number> }
+    }) => {
+      if (plan.predicate !== `after SELECT by descriptor`)
+        return eq(refs.$selected.group, plan.first)
+      const aliases = Object.keys(refs)
+      const projected = Object.getOwnPropertyDescriptor(refs, `$selected`)
+        ?.value as typeof refs.$selected | undefined
+      if (
+        aliases.filter((name) => name === `$selected`).length !== 1 ||
+        !Reflect.has(refs, `$selected`) ||
+        projected === undefined ||
+        projected !== refs.$selected ||
+        Reflect.has(refs, `missingScope`) ||
+        Object.getOwnPropertyDescriptor(refs, `missingScope`) !== undefined ||
+        (plan.input === `bound source` &&
+          plan.column !== `$selected` &&
+          (!aliases.includes(plan.column) ||
+            !Reflect.has(refs, plan.column) ||
+            Reflect.get(refs, plan.column) === undefined))
+      ) {
+        throw new Error(`HAVING did not expose its declared aliases.`)
+      }
+      const group = projected.group
+      const metadata = [
+        `__refProxy`,
+        `__path`,
+        `__sourceAlias`,
+        `__bindingId`,
+        `__type`,
+      ]
+      const exposed = metadata.every((name) => {
+        const descriptor = Object.getOwnPropertyDescriptor(group, name)
+        return (
+          Reflect.has(group, name) &&
+          descriptor?.enumerable === false &&
+          descriptor.configurable === true &&
+          descriptor.value === undefined
+        )
+      })
+      // A symbol attached through ordinary reflection is outside the string
+      // reference path grammar. The callback can still inspect that symbol.
+      const probe = Symbol(`selected reference observation`)
+      Object.defineProperty(group, probe, {
+        value: plan.seed,
+        configurable: true,
+      })
+      if (
+        group !== projected.group ||
+        !exposed ||
+        Reflect.has(group, `missingField`) ||
+        Reflect.get(group, `__refProxy`) !== true ||
+        Reflect.get(group, `__type`) !== undefined ||
+        Reflect.get(group, `__bindingId`) !== undefined ||
+        !Reflect.has(group, probe) ||
+        Reflect.get(group, probe) !== plan.seed ||
+        Object.getOwnPropertyDescriptor(group, probe)?.value !== plan.seed ||
+        Reflect.ownKeys(group).some((key) => key !== probe)
+      ) {
+        throw new Error(`HAVING changed reflection on its projected reference.`)
+      }
+      return eq(group, plan.first)
+    }
+    const buildBound = (q: InitialQueryBuilder) => {
+      const grouped = q
+        .from({ [plan.column]: bound })
+        .groupBy(groupKeys((refs) => refs[plan.column]!.group))
+      const filtered =
+        readsInput || directAggregate
+          ? grouped.having((refs) => {
+              const row = refs[plan.column]!
+              return directAggregate
+                ? directPredicate(row.id, row.group)
+                : eq(row.group, plan.first)
+            })
+          : grouped
+      const projected = filtered.select((refs) => {
+        const row = refs[plan.column]!
+        return {
+          original: row.group,
+          group: directAggregate ? count(row.id) : invert(row.group),
+          members: count(row.id),
+        }
+      })
+      return readsInput || directAggregate
+        ? projected
+        : projected.having(projectedPredicate)
+    }
+    const buildUnion = (q: InitialQueryBuilder) => {
+      const branch = ({
+        id,
+        group,
+      }: {
+        id: RefLeaf<number>
+        group: RefLeaf<string>
+      }) => ({
+        id,
+        $selected: { group },
+        ordinary: { group },
+      })
+      const grouped = q
+        .unionAll(
+          q.from({ left }).select(({ left: row }) => branch(row)),
+          q.from({ right }).select(({ right: row }) => branch(row)),
+        )
+        .groupBy(groupKeys((refs) => refs[plan.column].group))
+      const filtered =
+        readsInput || directAggregate
+          ? grouped.having((refs) =>
+              directAggregate
+                ? directPredicate(refs.id, refs[plan.column].group)
+                : eq(refs[plan.column].group, plan.first),
+            )
+          : grouped
+      const projected = filtered.select((refs) => ({
+        original: refs[plan.column].group,
+        group: directAggregate
+          ? count(refs.id)
+          : invert(refs[plan.column].group),
+        members: count(refs.id),
+      }))
+      return readsInput || directAggregate
+        ? projected
+        : projected.having(projectedPredicate)
+    }
+    const projectGroupedSource = ({
+      grouped,
+    }: {
+      grouped: {
+        original: RefLeaf<string>
+        group: RefLeaf<string | number>
+        members: RefLeaf<number>
+      }
+    }) => ({
+      original: grouped.original,
+      group: grouped.group,
+      members: grouped.members,
+    })
+    const build = () => {
+      if (plan.placement === `query source`) {
+        return plan.input === `bound source`
+          ? createLiveQueryCollection((q) =>
+              q.from({ grouped: buildBound(q) }).select(projectGroupedSource),
+            )
+          : createLiveQueryCollection((q) =>
+              q.from({ grouped: buildUnion(q) }).select(projectGroupedSource),
+            )
+      }
+      return plan.input === `bound source`
+        ? createLiveQueryCollection(buildBound)
+        : createLiveQueryCollection(buildUnion)
+    }
+    let live: ReturnType<typeof build> | undefined
+    await withOracleCleanup(async () => {
+      let checkpoint = `preload`
+      try {
+        live = build()
+        await live.preload()
+        const read = () =>
+          live!.toArray
+            .map(({ original, group, members }) => ({
+              original,
+              group,
+              members,
+            }))
+            .sort((a, b) => a.original.localeCompare(b.original))
+        observe(checkpoint, read())
+        checkpoint = `after group move`
+        const active = plan.input === `bound source` ? bound : right
+        active.utils.begin()
+        active.utils.write({ type: `update`, value: plan.moved })
+        await active.utils.commit()
+        observe(checkpoint, read())
+        observe(`reach`, havingScopeState(plan))
+      } catch (error) {
+        const admission = errorName(error)
+        if (checkpoint === `preload` && admission === `aggregateNotInSelect`) {
+          observe(checkpoint, { error: admission })
+          observe(`reach`, havingScopeState(plan))
+          return
+        }
+        observe(
+          checkpoint,
+          error instanceof Error
+            ? { error: error.name, message: error.message }
+            : { error },
+        )
+      }
+    }, [
+      () => live?.cleanup(),
+      () => bound.cleanup(),
+      () => left.cleanup(),
+      () => right.cleanup(),
+    ])
+  },
+  check(plan, trace, expected) {
+    for (const [checkpoint, wanted] of Object.entries(expected)) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(wanted)) {
+        return violation(
+          checkpoint,
+          `HAVING selected groups using the wrong reference scope.`,
+          havingScopeLaw,
+          { expected: wanted, actual },
+        )
+      }
+    }
+    return trace.find(({ checkpoint }) => checkpoint === `reach`)?.value ===
+      (plan.requiredState ?? havingScopeState(plan))
+      ? pass
+      : violation(
+          `reach`,
+          `The authored HAVING history did not complete.`,
+          havingScopeLaw,
+        )
+  },
+  calibrations: havingScopeShapes.map((shape) => ({
+    name: `${havingScopeState(shape)} rejects missing constructed reach`,
+    law: havingScopeLaw,
+    history: { constructed: havingScopeState(shape) },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
 })

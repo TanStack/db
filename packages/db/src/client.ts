@@ -381,6 +381,7 @@ function createAdapterAuthorityLookups<TKey extends string | number>(
       : undefined
   for (const transaction of [
     ...state.pendingSyncedTransactions.filter((pending) => pending.committed),
+    ...state.applyingSyncedTransactions,
     ...state.getStagedSyncTransactions(),
   ]) {
     if (
@@ -399,13 +400,12 @@ function createAdapterAuthorityLookups<TKey extends string | number>(
     rows: (key) =>
       (truncate !== undefined && truncatesSourceKey(truncate, key)) ||
       rowKeys.has(key) ||
-      state.appliedAdapterKeys?.get(key) === true ||
+      state.hasAppliedAdapterWrite(key, `row`) ||
       (state.syncedData.has(key) && !state.hydrationSeedKeys.has(key)),
-    // A key whose row an applied adapter write deleted is in the map too.
     metadata: (key) =>
       (truncate !== undefined && truncatesSourceKey(truncate, key)) ||
       metadataKeys.has(key) ||
-      state.appliedAdapterKeys?.has(key) === true,
+      state.hasAppliedAdapterWrite(key, `metadata`),
   }
 }
 

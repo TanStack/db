@@ -1,11 +1,20 @@
 import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { expect } from 'vitest'
-import { coalesce } from '../../../src/query/builder/functions.js'
+import {
+  AggregateFunctionNotInSelectError,
+  NonAggregateExpressionNotInGroupByError,
+} from '../../../src/errors.js'
+import { coalesce, gt } from '../../../src/query/builder/functions.js'
 import { processGroupBy } from '../../../src/query/compiler/group-by.js'
 import { grouping } from '../../../src/query/compiler/grouping.js'
 import { createValueIdentity } from '../../../src/query/equality-value-identity.js'
 import { Aggregate, Func, PropRef, Value } from '../../../src/query/ir.js'
 import { oracleProperty, pass, violation } from '../../oracle-config.js'
+import {
+  asProductionError,
+  errorViolation,
+  isErrorObservation,
+} from '../../oracle-error-observation.js'
 import type { Observation, Verdict } from '../../oracle-config.js'
 import type { Select } from '../../../src/query/ir.js'
 import type { KeyedNamespacedRow } from '../../../src/types.js'
@@ -20,15 +29,20 @@ import type { KeyedNamespacedRow } from '../../../src/types.js'
  * oracle; this component does not exercise a Collection or correlated routes.
  *
  * The finite grammar preserves all thirty prior combinations of explicit or
- * implicit grouping, no/plain/wrapped selection and five HAVING forms. Every
- * history starts empty, installs rows, moves a member while changing its value,
- * empties the relation and reenters. Pending source flags vary independently of
- * the partition/sum law. Ordering of groups is not promised here.
+ * implicit grouping, no/plain/wrapped selection and the original five HAVING
+ * forms. It also crosses grouped keys, nongrouped source fields, and direct
+ * aggregate references with the same selections. Admitted histories start
+ * empty, install rows, move a member, empty the relation and reenter. Pending
+ * source flags vary independently of the partition/sum law. A paired wrapped
+ * projection keeps its independent sum and count fields. The no-includes fast
+ * path does no route metadata presence probes on the input namespace.
  */
 type Row = { id: number; group: number; amount: number; local: boolean }
 type Result = { key: unknown; selected: unknown }
 
 const totalAlias = `__tanstack_group_synced`
+const countAlias = `memberCountWithOffset`
+const routeWorkLaw = `Uncorrelated grouping does not look for route metadata on source namespaces.`
 const initial: Array<Row> = [
   { id: 1, group: 1, amount: 2, local: false },
   { id: 2, group: 1, amount: 5, local: true },
@@ -45,11 +59,23 @@ const snapshots = [
   { checkpoint: `reentry`, rows: initial },
 ]
 
+const havingForms = [
+  `none`,
+  `expression`,
+  `function`,
+  `false`,
+  `null`,
+  `source field`,
+  `direct aggregate`,
+] as const
 const cases = [false, true].flatMap((grouped) =>
-  ([`none`, `plain`, `wrapped`] as const).flatMap((selection) =>
-    ([`none`, `expression`, `function`, `false`, `null`] as const).map(
-      (having) => ({ grouped, selection, having }),
-    ),
+  ([`none`, `plain`, `wrapped`, `wrapped pair`] as const).flatMap(
+    (selection) => {
+      const forms = grouped
+        ? [...havingForms, `group field` as const]
+        : havingForms
+      return forms.map((having) => ({ grouped, selection, having }))
+    },
   ),
 )
 type Case = (typeof cases)[number]
@@ -68,11 +94,16 @@ function expectedGroupRows(
   }
   return [...groups].flatMap(([key, members]) => {
     if (scenario.having === `false` || scenario.having === `null`) return []
+    if (scenario.having === `group field` && Number(key) <= 1) return []
     const amount =
       members.reduce((sum, row) => sum + row.amount, 0) +
-      (scenario.selection === `wrapped` && scenario.grouped ? Number(key) : 0)
+      (scenario.selection.startsWith(`wrapped`) && scenario.grouped
+        ? Number(key)
+        : 0)
     if (
-      scenario.having !== `none` &&
+      (scenario.having === `expression` ||
+        scenario.having === `function` ||
+        scenario.having === `direct aggregate`) &&
       scenario.selection !== `none` &&
       amount <= 5
     )
@@ -88,6 +119,9 @@ function expectedGroupRows(
             : {
                 ...(scenario.grouped ? { group: key } : {}),
                 [totalAlias]: amount,
+                ...(scenario.selection === `wrapped pair`
+                  ? { [countAlias]: members.length + 10 }
+                  : {}),
               },
       },
     ]
@@ -105,17 +139,32 @@ function compareGroupRows(
     return row
   })
   expect(observed).toHaveLength(expected.length)
-  expect(observed).toEqual(expect.arrayContaining(expected))
+  for (const row of expected) {
+    expect(observed.find(({ key }) => Object.is(key, row.key))).toStrictEqual(
+      row,
+    )
+  }
 }
 
 // The finite histories keep the original thirty combinations and all five
 // replacement checkpoints. The checker requires each checkpoint, so removing
 // one cannot silently remove its former reach obligation.
 function modelGroupHistory(scenario: Case) {
-  return snapshots.map(({ checkpoint, rows }) => ({
-    checkpoint,
-    rows: expectedGroupRows(rows, scenario),
-  }))
+  const rejection =
+    scenario.having === `source field`
+      ? `nongrouped source field`
+      : scenario.having === `direct aggregate` && scenario.selection !== `plain`
+        ? `no top-level selected aggregate`
+        : undefined
+  return {
+    rejection,
+    snapshots: rejection
+      ? []
+      : snapshots.map(({ checkpoint, rows }) => ({
+          checkpoint,
+          rows: expectedGroupRows(rows, scenario),
+        })),
+  }
 }
 
 function driveGroupHistory(
@@ -126,7 +175,8 @@ function driveGroupHistory(
   const graph = new D2()
   const input = graph.newInput<KeyedNamespacedRow>()
   const groupRef = new PropRef([`row`, `group`])
-  const total = new Aggregate(`sum`, [new PropRef([`row`, `amount`])], grouping)
+  const amountRef = new PropRef([`row`, `amount`])
+  const total = new Aggregate(`sum`, [amountRef], grouping)
   // The selected alias deliberately resembles a compiler-generated field.
   const select: Select | undefined =
     selection === `none`
@@ -140,73 +190,105 @@ function driveGroupHistory(
                   coalesce(total, 0),
                   grouped ? groupRef : new Value(0),
                 ]),
+          ...(selection === `wrapped pair`
+            ? {
+                [countAlias]: new Func(`add`, [
+                  coalesce(new Aggregate(`count`, [amountRef], grouping), 0),
+                  new Value(10),
+                ]),
+              }
+            : {}),
         }
   let actual = new MultiSet<Result>()
-  processGroupBy(
-    input,
-    grouped ? [groupRef] : [],
-    createValueIdentity(),
-    (ref: { path: Array<string> }) => ref.path[0] === `row`,
-    having === `expression`
-      ? [
-          selection === `none`
-            ? new Value(true)
-            : new Func(`gt`, [
-                new PropRef([`$selected`, totalAlias]),
-                new Value(5),
-              ]),
-        ]
-      : having === `false` || having === `null`
+  const havingExpression = {
+    expression:
+      selection === `none`
+        ? new Value(true)
+        : new Func<boolean>(`gt`, [
+            new PropRef([`$selected`, totalAlias]),
+            new Value(5),
+          ]),
+    false: new Value(false),
+    null: new Func<boolean>(`gt`, [new Value(null), new Value(5)]),
+    'group field': new Func<boolean>(`gt`, [groupRef, new Value(1)]),
+    'source field': new Func<boolean>(`gt`, [amountRef, new Value(5)]),
+    'direct aggregate': gt(total, 5),
+    none: undefined,
+    function: undefined,
+  }[having]
+  try {
+    processGroupBy(
+      input,
+      grouped ? [groupRef] : [],
+      createValueIdentity(),
+      (ref: { path: Array<string> }) => ref.path[0] === `row`,
+      havingExpression === undefined ? undefined : [havingExpression],
+      select,
+      having === `function`
         ? [
-            having === `false`
-              ? new Value(false)
-              : new Func<boolean>(`gt`, [new Value(null), new Value(5)]),
+            (row: { $selected: Record<string, number> }) =>
+              selection === `none` || row.$selected[totalAlias]! > 5,
           ]
         : undefined,
-    select,
-    having === `function`
-      ? [
-          (row: { $selected: Record<string, number> }) =>
-            selection === `none` || row.$selected[totalAlias]! > 5,
-        ]
-      : undefined,
-  ).pipe(
-    output((delta) => {
-      actual = actual
-        .concat(
-          delta.map(([key, row]) => {
-            observe(`group key`, { key, reportedKey: row.$key })
-            return { key, selected: row.$selected }
-          }),
-        )
-        .consolidate()
-    }),
-  )
-  graph.finalize()
+    ).pipe(
+      output((delta) => {
+        actual = actual
+          .concat(
+            delta.map(([key, row]) => {
+              observe(`group key`, { key, reportedKey: row.$key })
+              return { key, selected: row.$selected }
+            }),
+          )
+          .consolidate()
+      }),
+    )
+    graph.finalize()
+  } catch (error) {
+    observe(`compile group reduction`, asProductionError(error))
+    return
+  }
 
   let previous = new MultiSet<KeyedNamespacedRow>()
+  let routeProbes = 0
   // Each snapshot is delivered as a weighted replacement. Compare only after
   // the actual D2 graph drains; no public Collection is synthesized by the test.
   for (const { checkpoint, rows } of snapshots) {
+    routeProbes = 0
     const next = new MultiSet<KeyedNamespacedRow>(
       rows.map((row) => [
         [
           String(row.id),
-          {
-            row: {
-              ...row,
-              $hasPendingWrites: row.local,
-              $origin: row.local ? `local` : `remote`,
+          new Proxy(
+            {
+              row: {
+                ...row,
+                $hasPendingWrites: row.local,
+                $origin: row.local ? `local` : `remote`,
+              },
             },
-          },
+            {
+              // Route state uses private metadata. An ordinary input namespace
+              // has no need for a symbol-presence lookup during group reduction.
+              has(target, key) {
+                if (typeof key === `symbol`) routeProbes++
+                return Reflect.has(target, key)
+              },
+            },
+          ),
         ],
         1,
       ]),
     )
-    input.sendData(previous.negate().concat(next))
-    graph.run()
+    try {
+      input.sendData(previous.negate().concat(next))
+      graph.run()
+    } catch (error) {
+      observe(checkpoint, asProductionError(error))
+      return
+    }
     previous = next
     observe(checkpoint, actual.getInner())
+    observe(`${checkpoint} route probes`, routeProbes)
   }
 }
 
@@ -215,7 +297,35 @@ function checkGroupHistory(
   trace: ReadonlyArray<Observation>,
   expected: ReturnType<typeof modelGroupHistory>,
 ): Verdict {
+  if (expected.rejection) {
+    const failure = trace.find(
+      ({ checkpoint }) => checkpoint === `compile group reduction`,
+    )?.value
+    const rejected =
+      expected.rejection === `nongrouped source field`
+        ? failure instanceof NonAggregateExpressionNotInGroupByError
+        : failure instanceof AggregateFunctionNotInSelectError
+    return rejected
+      ? pass
+      : violation(
+          `compile group reduction`,
+          `HAVING did not report the expected admission error.`,
+          `group batch`,
+          {
+            expected: expected.rejection,
+            actual: isErrorObservation(failure) ? failure.name : `accepted`,
+          },
+        )
+  }
   for (const observation of trace) {
+    if (isErrorObservation(observation.value)) {
+      return errorViolation(
+        observation.checkpoint,
+        `group batch`,
+        observation.value,
+        `no error for a legal group history`,
+      )
+    }
     if (observation.checkpoint !== `group key`) continue
     const { key, reportedKey } = observation.value as {
       key: unknown
@@ -228,7 +338,7 @@ function checkGroupHistory(
         `group key`,
       )
   }
-  for (const snapshot of expected) {
+  for (const snapshot of expected.snapshots) {
     const observation = trace.find(
       ({ checkpoint }) => checkpoint === snapshot.checkpoint,
     )
@@ -252,6 +362,17 @@ function checkGroupHistory(
         cause: error,
       }
     }
+    const routeProbes = trace.find(
+      ({ checkpoint }) => checkpoint === `${snapshot.checkpoint} route probes`,
+    )?.value
+    if (routeProbes !== 0) {
+      return violation(
+        snapshot.checkpoint,
+        `The uncorrelated input namespace was searched for route metadata.`,
+        routeWorkLaw,
+        { expected: 0, actual: routeProbes },
+      )
+    }
   }
   return pass
 }
@@ -259,9 +380,9 @@ function checkGroupHistory(
 oracleProperty({
   id: `compiler.group-by.batch`,
   law: {
-    statement: `Group reduction agrees with batch partitioning and aggregation after every input replacement, with one keyed selection per retained nonempty group.`,
-    authority: `The aggregate and group laws in live/ARCHITECTURE.md and the boundary-only metadata decision of 2026-11-05, stated above.`,
-    limits: `The original thirty finite grouping, selection and HAVING combinations over five replacement snapshots; no Collection, correlated-route, metadata-attribution or group-ordering claim.`,
+    statement: `Group reduction accepts HAVING over group fields or named aggregates and agrees with batch aggregation after each legal input replacement.`,
+    authority: `The aggregate/group laws and no-includes fast path in live/ARCHITECTURE.md, and the boundary-only metadata decision of 2026-11-05.`,
+    limits: `Finite grouping, selection and HAVING combinations over five replacement snapshots. Compares coded admission errors at compilation. No Collection, correlated-route, metadata-attribution or group-ordering claim.`,
   },
   owns: [`src/query/compiler/group-by.ts#processGroupBy`],
   histories: cases,

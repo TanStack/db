@@ -56,7 +56,10 @@ import type {
 } from '../../types.js'
 import type { Context, GetResult } from '../builder/types.js'
 import type { BasicExpression, QueryIR } from '../ir.js'
-import type { LazyCollectionCallbacks } from '../compiler/joins.js'
+import type {
+  LazyCollectionCallbacks,
+  LazyDemandPlan,
+} from '../compiler/joins.js'
 import type { Deferred } from '../../deferred.js'
 import type {
   Changes,
@@ -208,7 +211,7 @@ export class CollectionConfigBuilder<
   private currentWindow: WindowOptions | undefined
   private settledWindow: WindowOptions | undefined
   private activeWindowOperation:
-    { generation: number; failed: boolean; error?: unknown } | undefined
+    { generation: number; error?: Error } | undefined
 
   private maybeRunGraphFn: (() => void) | undefined
   private loadMoreFn: (() => void) | undefined
@@ -238,7 +241,9 @@ export class CollectionConfigBuilder<
     {
       generation: number
       settled: boolean
+      followsWindow?: boolean
       participant?: Deferred<void>
+      retry?: () => void
     }
   >()
   private demandGeneration = 0
@@ -404,11 +409,12 @@ export class CollectionConfigBuilder<
 
     // Keep caller-owned objects out of the long-lived query state. A caller may
     // reuse and mutate its options object after this operation settles.
-    const baseWindow =
-      this.currentWindow ?? this.settledWindow ?? this.initialWindow
+    // The compiler admits a window function only for a query with an initial
+    // window. The settled bounds are always available for such a query.
+    const baseWindow = this.currentWindow ?? this.settledWindow!
     const requestedWindow: WindowOptions = {
-      offset: options.offset ?? baseWindow?.offset,
-      limit: options.limit ?? baseWindow?.limit,
+      offset: options.offset ?? baseWindow.offset,
+      limit: options.limit ?? baseWindow.limit,
     }
     const request = ++this.windowRequestGeneration
     const sourceRecovery = this.pendingSourceRecovery()
@@ -444,20 +450,15 @@ export class CollectionConfigBuilder<
         const settlement = this.setWindow(requestedWindow)
         // The resumed call settles on behalf of this one.
         this.latestWindowRequest = deferred
-        if (settlement !== true) await settlement
+        await settlement
       }
       const deferred = resume()
       return (this.latestWindowRequest = deferred)
     }
-    if (this.hasFailedSourceRecovery()) {
-      return (this.latestWindowRequest = Promise.reject(
-        this.lastSubsetError ??
-          new Error(
-            devBuild() && process.env.NODE_ENV !== `production`
-              ? `Source recovery failed`
-              : codedMessage(147),
-          ),
-      ))
+    // No replay is pending. A replay still holding publication has failed.
+    for (const subscription of Object.values(this.subscriptions)) {
+      const failure = subscription.truncateReplacementCompletion
+      if (failure) return (this.latestWindowRequest = failure)
     }
     const windowOperationGeneration = ++this.windowOperationGeneration
     const loadOperation =
@@ -472,14 +473,21 @@ export class CollectionConfigBuilder<
         }
       }
     }
+    for (const { participant, followsWindow } of this.activeDemands.values()) {
+      if (followsWindow && participant?.isPending()) {
+        this.trackSubsetLoadOperationPromise(participant.promise)
+        if (this.liveQueryCollection!.status === `ready`) {
+          this.trackOrderedLoadPromise(participant.promise, true)
+        }
+      }
+    }
     const operation: {
       generation: number
-      failed: boolean
-      error?: unknown
-    } = { generation: windowOperationGeneration, failed: false }
+      error?: Error
+    } = { generation: windowOperationGeneration }
     this.activeWindowOperation = operation
     this.windowFailed = false
-    if (this.pendingOrderedLoads.size === 0) this.orderedLoadFailed = false
+    this.orderedLoadFailed = false
     try {
       // The window and all source work it causes form one synchronous
       // publication. This makes operation tracking see requests scheduled by
@@ -489,7 +497,7 @@ export class CollectionConfigBuilder<
         windowFn(requestedWindow)
         this.maybeRunGraphFn?.()
       })
-      if (operation.failed) throw operation.error
+      if (operation.error) throw operation.error
     } catch (error) {
       if (windowOperationGeneration === this.windowOperationGeneration) {
         this.windowFailed = true
@@ -518,7 +526,8 @@ export class CollectionConfigBuilder<
       },
       (error) => {
         if (windowOperationGeneration === this.windowOperationGeneration) {
-          this.windowFailed = true
+          this.windowFailed =
+            this.orderedLoadFailed || this.currentWindow !== this.settledWindow
           this.currentWindow = this.settledWindow
         }
         throw error
@@ -543,17 +552,31 @@ export class CollectionConfigBuilder<
     return this.lazySources.has(sourceId)
   }
 
-  beginDemand(planId: string, pending = false): number {
+  beginDemand(plan: LazyDemandPlan, pending: boolean): number {
     const generation = ++this.demandGeneration
-    const previous = this.activeDemands.get(planId)
+    const previous = this.activeDemands.get(plan.id)
     const participant = pending ? createDeferred<void>() : undefined
     if (participant) {
       void participant.promise.catch(() => {})
-      this.trackSubsetLoadOperationPromise(participant.promise)
+      // Join demand keeps its existing operation tracking. An include
+      // routed before the window can be unrelated to the selected rows.
+      if (plan.followsWindow !== false)
+        this.trackSubsetLoadOperationPromise(participant.promise)
+      // Keep the settled window while its replacement acquires lazy demand,
+      // including demand discovered after setWindow's synchronous turn.
+      if (
+        plan.followsWindow &&
+        this.liveQueryCollection!.status === `ready` &&
+        this.currentWindow &&
+        this.currentWindow !== this.settledWindow
+      ) {
+        this.trackOrderedLoadPromise(participant.promise, true)
+      }
     }
-    this.activeDemands.set(planId, {
+    this.activeDemands.set(plan.id, {
       generation,
       settled: false,
+      followsWindow: plan.followsWindow,
       participant,
     })
     previous?.participant?.resolve()
@@ -594,30 +617,36 @@ export class CollectionConfigBuilder<
     )
   }
 
+  /** A current keyed route can supply rows for this lazy source during preload. */
+  hasActiveDemand(sourceId: string): boolean {
+    return this.lazySourcesCallbacks[sourceId]!.plans!.some(({ id }) =>
+      this.activeDemands.has(id),
+    )
+  }
+
   failDemand(
     subscription: CollectionSubscription,
-    collection: Collection,
+    collection: Pick<Collection, `id`>,
     planId: string,
     generation: number,
     error: unknown,
+    retry: () => void,
   ): void {
     const demand = this.activeDemands.get(planId)
     if (!demand || demand.generation !== generation) return
     const normalized = this.recordSubsetError(error)
-    demand.participant?.reject(normalized)
-    if (this.liveQueryCollection?._lifecycle.status === `ready`) {
-      // The failure settles the demand: the request errors of its keys show
-      // it, and ordered work must not wait for a load that already ended.
-      // Output held for this demand publishes now, unless a replay of this
-      // source still holds publication: the failure then holds this
-      // subscription's publication too. Neither sibling settlement nor
-      // retirement of its failed demand may publish without these rows.
+    // Only an asynchronous demand can fail and reach this continuation.
+    demand.participant!.reject(normalized)
+    if (this.liveQueryCollection!.status === `ready`) {
+      // A later explicit window can still need these keys even if the graph
+      // emits no new demand when asked for the same bounds.
       demand.settled = true
+      if (demand.followsWindow) demand.retry = retry
       if (
         this.collectionSources.some(
           (source) =>
             source.collection === collection &&
-            this.subscriptions[source.sourceId]?.hasPendingTruncateReplacement,
+            this.subscriptions[source.sourceId]!.hasPendingTruncateReplacement,
         )
       )
         subscription.failReplacement(normalized)
@@ -636,7 +665,6 @@ export class CollectionConfigBuilder<
     const normalized = normalizeError(error)
     this.lastSubsetError = normalized
     if (this.activeWindowOperation) {
-      this.activeWindowOperation.failed = true
       this.activeWindowOperation.error = normalized
       // A synchronous adapter failure can arrive before it returns a promise
       // for the ordered-load tracker. Keep any private graph changes hidden.
@@ -682,7 +710,8 @@ export class CollectionConfigBuilder<
 
   trackOrderedLoadPromise(
     promise: Promise<unknown>,
-    holdPublication = false,
+    holdPublication: boolean,
+    lazySourceId?: string,
   ): void {
     // Hold the last complete public snapshot during an initial load or an
     // imperative window move. Source changes that arrive during the move join
@@ -690,7 +719,7 @@ export class CollectionConfigBuilder<
     if (
       !holdPublication &&
       !this.activeWindowOperation &&
-      this.liveQueryCollection?._lifecycle.inFirstLoad !== true &&
+      !this.liveQueryCollection!._lifecycle.inFirstLoad &&
       this.pendingOrderedLoads.size === 0
     ) {
       return
@@ -706,7 +735,23 @@ export class CollectionConfigBuilder<
       ) {
         return
       }
-      if (!succeeded) this.orderedLoadFailed = true
+      if (!succeeded) {
+        if (
+          lazySourceId !== undefined &&
+          this.liveQueryCollection!._lifecycle.inFirstLoad &&
+          this.hasActiveDemand(lazySourceId)
+        ) {
+          // Keyed coverage can establish the initial window even if a move
+          // rejected. Restore its bounds before the graph publishes readiness.
+          if (this.currentWindow) {
+            const settled = this.settledWindow!
+            this.currentWindow = settled
+            this.windowFn!(settled)
+          }
+        } else {
+          this.orderedLoadFailed = true
+        }
+      }
       if (!this.orderedLoadFailed && this.pendingOrderedLoads.size === 0) {
         // The ordered chain already drove its source graph to quiescence.
         // Flush the retained result without invoking the source loaders again.
@@ -810,12 +855,6 @@ export class CollectionConfigBuilder<
       : undefined
   }
 
-  private hasFailedSourceRecovery(): boolean {
-    return Object.values(this.subscriptions).some(
-      (subscription) => subscription.hasFailedTruncateReplacement,
-    )
-  }
-
   getSyncRunGeneration(): number {
     return this.syncRunGeneration
   }
@@ -851,12 +890,9 @@ export class CollectionConfigBuilder<
     try {
       const syncRunGeneration = this.syncRunGeneration
       const config = this.currentSyncConfig
-      const { begin, commit } = config
       const syncState = this.currentSyncState
       const isCurrentSyncRun = () =>
-        syncRunGeneration === this.syncRunGeneration &&
-        this.currentSyncConfig === config &&
-        this.currentSyncState === syncState
+        syncRunGeneration === this.syncRunGeneration
 
       // Don't run if the live query is in an error state
       if (this.fatalQueryError) {
@@ -865,49 +901,53 @@ export class CollectionConfigBuilder<
 
       // Always run the graph if subscribed (eager execution)
       if (syncState.subscribedToAllCollections) {
-        let checkedLoaders = false
-        while (syncState.graph.pendingWork() || !checkedLoaders) {
-          if (syncState.graph.pendingWork()) {
-            try {
-              syncState.graph.run()
-            } catch (error) {
-              // A first load that already failed in this run reported its
-              // error.
-              if (
-                isCurrentSyncRun() &&
-                this.liveQueryCollection?._lifecycle.stoppedThisRun !== true
-              ) {
-                this.crashQuery(
-                  devBuild() && process.env.NODE_ENV !== `production`
-                    ? `Live query graph failed`
-                    : codedMessage(212),
-                  error,
-                )
-              }
-              throw error
+        const windowDemands =
+          this.activeWindowOperation && this.activeDemands.values()
+        do {
+          try {
+            syncState.graph.run()
+          } catch (error) {
+            // A first load that already failed in this run reported its
+            // error.
+            if (
+              isCurrentSyncRun() &&
+              this.liveQueryCollection!._lifecycle.stoppedThisRun !== true
+            ) {
+              this.crashQuery(
+                devBuild() && process.env.NODE_ENV !== `production`
+                  ? `Live query graph failed`
+                  : codedMessage(212),
+                error,
+              )
             }
-            if (!isCurrentSyncRun()) return
+            throw error
           }
+          // A callback can retire this graph. The successor must process its
+          // own input before this turn can check its ordered loaders.
+          if (!isCurrentSyncRun()) return
           // A synchronous loader can write while this graph run is active.
           // Process that input before publishing, even if this turn began empty.
           this.loadMoreFn?.()
-          if (!isCurrentSyncRun()) return
-          checkedLoaders = true
-        }
+          if (windowDemands && !syncState.graph.pendingWork()) {
+            // Consume the retry iterator at checkpoints where the graph has
+            // finished routing current demand.
+            for (const demand of windowDemands) {
+              const retry = demand.retry
+              if (!retry) continue
+              demand.retry = undefined
+              retry()
+              if (!isCurrentSyncRun()) return
+              // A retry can synchronously apply input that changes another
+              // demand. Route that input before retrying the next plan.
+              if (syncState.graph.pendingWork()) break
+            }
+          }
+        } while (syncState.graph.pendingWork())
 
         // Publish only after every operator has reached quiescence. A source
         // change can reach sibling materializations in different graph steps;
         // flushing between those steps would expose a mixed root snapshot.
         syncState.flushPendingChanges?.()
-        if (!isCurrentSyncRun()) return
-
-        // On the initial run, we may need to do an empty commit to ensure that
-        // the collection is initialized. A reload's run commits its snapshot
-        // instead.
-        if (syncState.messagesCount === 0 && !this.reloadSnapshotPending) {
-          begin()
-          commit()
-        }
 
         // After graph processing completes, check if we should mark ready.
         // This is the canonical place to transition to ready state because:

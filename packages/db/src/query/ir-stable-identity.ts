@@ -3,11 +3,12 @@ import { UnhashableQueryIRError } from '../errors.js'
 import { normalizeValue } from '../utils/comparison.js'
 import { isRefProxy, toExpression } from './builder/ref-proxy.js'
 import { getQueryIR } from './builder/query-ir.js'
+import { isSelectedResultRef } from './builder/ref-proxy-identity.js'
 import {
   getRuntimeReferenceIdentity,
   getStringCollationIdentity,
 } from './runtime-reference-identity.js'
-import { getPropRefPropertyPath, getPropRefSourceAlias } from './ir.js'
+import { getPropRefSourceAlias } from './ir.js'
 import type {
   Aggregate,
   BasicExpression,
@@ -591,67 +592,34 @@ function canonicalizeExpression(
   scope?: AliasScope,
 ): StableIdentityValue {
   if (expression.type === `ref`) {
-    const explicitAlias = getPropRefSourceAlias(expression)
-    if (explicitAlias !== undefined) {
-      const binding = resolveAliasBinding(
-        scope,
-        explicitAlias,
-        expression.bindingId,
-      )
-      if (binding !== undefined) {
-        return {
-          type: `ref`,
-          path: [
-            [`binding`, ...binding],
-            ...getPropRefPropertyPath(expression).map((segment, index) =>
-              canonicalizeRuntimeValue(
-                segment,
-                `${path}.path[${index + 1}]`,
-                seen,
-              ),
-            ),
-          ],
-        }
-      }
-
-      return {
-        type: `ref`,
-        path: expression.path.map((segment, index) =>
-          canonicalizeRuntimeValue(segment, `${path}.path[${index}]`, seen),
-        ),
-        sourceAlias: canonicalizeRuntimeValue(
-          explicitAlias,
-          `${path}.sourceAlias`,
-          seen,
-        ),
-      }
+    if (isSelectedResultRef(expression)) {
+      return { selectedPath: expression.path }
     }
-
     const binding = resolveAliasBinding(
       scope,
       expression.path[0] ?? ``,
       expression.bindingId,
     )
-    return {
+    const segments = expression.path.map((segment, index) =>
+      canonicalizeRuntimeValue(segment, `${path}.path[${index}]`, seen),
+    )
+    const reference: Record<string, StableIdentityValue> = {
       type: `ref`,
-      path:
-        binding === undefined
-          ? expression.path.map((segment, index) =>
-              canonicalizeRuntimeValue(segment, `${path}.path[${index}]`, seen),
-            )
-          : [
-              [`binding`, ...binding],
-              ...expression.path
-                .slice(1)
-                .map((segment, index) =>
-                  canonicalizeRuntimeValue(
-                    segment,
-                    `${path}.path[${index + 1}]`,
-                    seen,
-                  ),
-                ),
-            ],
+      path: segments,
     }
+    if (binding !== undefined) {
+      segments.splice(0, 1, [`binding`, ...binding])
+    } else {
+      const sourceAlias = getPropRefSourceAlias(expression)
+      if (sourceAlias !== undefined) {
+        reference.sourceAlias = canonicalizeRuntimeValue(
+          sourceAlias,
+          `${path}.sourceAlias`,
+          seen,
+        )
+      }
+    }
+    return reference
   }
 
   if (expression.type === `val`) {
@@ -680,13 +648,14 @@ function canonicalizeExpression(
   }
 
   if (expression.type === `func`) {
+    const list = expression.args[1]!
     if (
       expression.name === `in` &&
       expression.args.length === 2 &&
-      expression.args[1]?.type === `val` &&
-      Array.isArray(expression.args[1].value)
+      list.type === `val` &&
+      Array.isArray(list.value)
     ) {
-      const candidates = expression.args[1].value.map((value, index) =>
+      const candidates = list.value.map((value, index) =>
         canonicalizeEqualityRuntimeValue(
           value,
           `${path}.args[1].value[${index}]`,
@@ -734,9 +703,8 @@ function canonicalizeExpression(
 
   if (expression.type === `agg`) {
     return {
-      type: `agg`,
-      // The types require operator code; IR built by hand may lack it.
-      ...((expression.grouping as unknown) ? {} : { withoutOperator: true }),
+      // IR built by hand can lack operator code and fail admission.
+      type: (expression.grouping as unknown) ? `agg` : `aggWithoutOperator`,
       name: expression.name,
       args: expression.args.map((arg, index) =>
         canonicalizeExpression(
@@ -751,8 +719,7 @@ function canonicalizeExpression(
   }
 
   if (expression.type === `conditionalSelect`) {
-    const result: Record<string, StableIdentityValue> = {
-      type: `conditionalSelect`,
+    return {
       branches: expression.branches.map((branch, index) => ({
         condition: canonicalizeExpression(
           branch.condition,
@@ -768,24 +735,20 @@ function canonicalizeExpression(
           scope,
         ),
       })),
-    }
-
-    if (expression.defaultValue !== undefined) {
-      result.defaultValue = canonicalizeSelectValue(
+      defaultValue: canonicalizeSelectValue(
         expression.defaultValue,
         `${path}.defaultValue`,
         seen,
         scope,
-      )
+      ),
     }
-
-    return result
   }
 
   const childScope = createAliasScope(expression.query, scope)
   const result: Record<string, StableIdentityValue> = {
-    type: `includesSubquery`,
-    ...((expression.runtime as unknown) ? {} : { withoutOperator: true }),
+    type: (expression.runtime as unknown)
+      ? `includesSubquery`
+      : `includeWithoutOperator`,
     query: canonicalizeQueryInScope(
       expression.query,
       `${path}.query`,
@@ -806,8 +769,12 @@ function canonicalizeExpression(
       `equality-operand`,
       childScope,
     ),
-    fieldName: expression.fieldName,
     materialization: expression.materialization,
+    scalarField: canonicalizeRuntimeValue(
+      expression.scalarField,
+      `${path}.scalarField`,
+      seen,
+    ),
   }
 
   if (expression.parentFilters) {
@@ -827,10 +794,6 @@ function canonicalizeExpression(
           scope,
         ),
     )
-  }
-
-  if (expression.scalarField !== undefined) {
-    result.scalarField = expression.scalarField
   }
 
   return result

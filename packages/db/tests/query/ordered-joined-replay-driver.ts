@@ -27,7 +27,17 @@ export type JoinedReplayHistory = {
   initial: ReadonlyArray<Row>
   replacement: ReadonlyArray<Row>
   eligible: ReadonlyArray<number>
+  /** Authored rows whose order change starts the held bounded repair. */
+  repairKeys?: ReadonlyArray<number>
+  /** Generator dimension: which source prefix first reaches an eligible row. */
+  initialEligibility?: `early` | `late`
   literalRoot?: boolean
+  /** Replace a still-held replay attempt or retire its complete sync run. */
+  replaceHeldReplayVia?: `truncate` | `reload`
+  /** Start the successor from the predecessor's actual ready notification. */
+  successorAt?: `held predecessor` | `predecessor ready`
+  /** A later valid order mutation checks that successor coverage stays usable. */
+  nextUse?: { type: `update`; value: Row }
   retirementWrite?: { backgroundKey: number; deleteKey?: number }
   move?: { offset: number; limit: number }
   laterReplay?: {
@@ -49,24 +59,66 @@ type Cut = {
   moveOutcome?: MoveOutcome
 }
 
+type SourceRequestShape = {
+  ordered: boolean
+  cursor: boolean
+  filtered: boolean
+  limit: number | undefined
+}
+
+export type ReplayRepairRequest = {
+  refetch: boolean
+  ordered: boolean
+  cursor: boolean
+  limit: number | undefined
+  /** Plain-data denotation of the effective where and cursor predicates. */
+  rankProbes: Array<{ rank: number; boundary: boolean; matches: boolean }>
+}
+
 export type JoinedReplayTrace = {
   initial: Array<Row>
+  initialInstalled: Array<Row>
+  initialRequestShapes: Array<SourceRequestShape>
   waitingForReplay: Cut
   afterReplayAnswers: Cut
   waitingForRefill: Cut
   settled: Cut
   repairStarted: boolean
   replayRequests: number
+  replayRequestShapes: Array<SourceRequestShape>
+  appliedReplayRequests: Array<
+    SourceRequestShape & { installed: Array<Row>; readySuccessor?: boolean }
+  >
   joinedDemandHeld: boolean
   rootReadyWhileJoined: boolean
   heldRefill: boolean
-  postReplayRequests: Array<{
-    refetch: boolean
-    cursor: boolean
-    tie: boolean
-    limit: number | undefined
-  }>
+  postReplayRequests: Array<ReplayRepairRequest>
   firstRefillReturnedTrue: boolean
+  repeatedReplay?: {
+    obsoleteAborted: boolean
+    successorStarted: boolean
+    sharedCompletion: boolean
+    previousCompletion: `pending` | `fulfilled` | `aborted` | `different error`
+    currentCompletionPending: boolean
+    held: Cut
+    error: `none` | `originating error` | `different error`
+  }
+  readyReplay?: {
+    listenerRan: boolean
+    predecessorReady: boolean
+    predecessorInstalled: Array<Row>
+    predecessorPublic?: Pick<Cut, `rows` | `publications`>
+    predecessorPostReplayRequests: number
+    staleCallbackOpportunity: boolean
+    successorSettled: boolean
+    predecessorDemands: Array<ReplayRepairRequest>
+    heldSuccessorDemands: Array<ReplayRepairRequest>
+    nextRepair?: {
+      rows: Array<Row>
+      requests: Array<ReplayRepairRequest>
+      publications: Array<Array<Row>>
+    }
+  }
   retirementDelete?: {
     before: Array<Row>
     applied: boolean
@@ -84,8 +136,7 @@ export type JoinedReplayTrace = {
     afterObsoleteSettlement: Cut
     nextRepair?: {
       rows: Array<Row>
-      bounded: boolean
-      unbounded: boolean
+      requests: Array<ReplayRepairRequest>
     }
   }
 }
@@ -122,6 +173,7 @@ export async function receiveJoinedReplay(
   const markers = history.eligible.map((id) => ({ id, rowId: id }))
   const repair = createDeferred<void>()
   const replay = createDeferred<void>()
+  const readySuccessor = createDeferred<void>()
   const laterReplay = createDeferred<void>()
   const joined = createDeferred<void>()
   const refill = createDeferred<void>()
@@ -136,13 +188,84 @@ export async function receiveJoinedReplay(
     pendingJoined: 0,
     pendingRefill: 0,
     firstRefillReturnedTrue: false,
-    nextRepairBounded: false,
-    nextRepairUnbounded: false,
   }
   const postReplayRequests: JoinedReplayTrace[`postReplayRequests`] = []
+  const nextRepairRequests: Array<ReplayRepairRequest> = []
+  // This rank-only fixture authors every possible request boundary. Probe its
+  // immediate neighbors and exterior too: an unlimited >= request must not
+  // masquerade as an exact-rank tie merely because it has a predicate. The
+  // trace retains denotation, not production IR instances or classifications.
+  // These finite probes distinguish this grammar's rank boundaries; they do
+  // not prove arbitrary predicates over the real numbers equivalent.
+  const boundaryRanks = new Set([
+    ...history.initial.map(({ rank }) => rank),
+    ...history.replacement.map(({ rank }) => rank),
+    ...(history.repairKeys ?? [history.initial[0]!.id]).map(
+      (_, index) =>
+        Math.max(...history.initial.map(({ rank }) => rank)) + 1 + index,
+    ),
+    ...(history.laterReplay?.rows.map(({ rank }) => rank) ?? []),
+    ...(history.laterReplay?.subsequentWrite?.type === `update`
+      ? [history.laterReplay.subsequentWrite.value.rank]
+      : []),
+    ...(history.nextUse ? [history.nextUse.value.rank] : []),
+  ])
+  const rankProbes = Array.from(
+    new Set([
+      ...Array.from(boundaryRanks).flatMap((rank) => [
+        rank - 0.5,
+        rank,
+        rank + 0.5,
+      ]),
+      Math.min(...boundaryRanks) - 1,
+      Math.max(...boundaryRanks) + 1,
+    ]),
+  ).sort((left, right) => left - right)
+  const describeRepairRequest = (
+    options: LoadSubsetOptions,
+  ): ReplayRepairRequest => ({
+    refetch: options.refetch === true,
+    ordered: options.orderBy !== undefined,
+    cursor: options.cursor !== undefined,
+    limit: options.limit,
+    rankProbes: rankProbes.map((rank) => ({
+      rank,
+      boundary: boundaryRanks.has(rank),
+      matches: queryMatches(options, { id: history.initial[0]!.id, rank }),
+    })),
+  })
+  const initialRequestShapes: Array<SourceRequestShape> = []
+  const replayRequestShapes: JoinedReplayTrace[`replayRequestShapes`] = []
+  const appliedReplayRequests: JoinedReplayTrace[`appliedReplayRequests`] = []
   let refillSignal: AbortSignal | undefined
+  const pendingRefillSignals = new Set<AbortSignal | undefined>()
   let replacedReloadRows = false
+  const replaySignals: Array<AbortSignal> = []
+  const sourceAcquisitions: Array<LoadSubsetOptions> = []
+  const replayCompletions: Array<Promise<void>> = []
+  const completionVerdicts = new Map<
+    Promise<void>,
+    NonNullable<JoinedReplayTrace[`repeatedReplay`]>[`previousCompletion`]
+  >()
   let retirementDelete: JoinedReplayTrace[`retirementDelete`]
+  const readyReplay: JoinedReplayTrace[`readyReplay`] =
+    history.successorAt === `predecessor ready`
+      ? {
+          listenerRan: false,
+          predecessorReady: false,
+          predecessorInstalled: [],
+          predecessorPostReplayRequests: 0,
+          staleCallbackOpportunity: false,
+          successorSettled: false,
+          predecessorDemands: [],
+          heldSuccessorDemands: [],
+        }
+      : undefined
+  let readyReentryArmed = false
+  let readySuccessorStarted = false
+  let readyPredecessor: Promise<void> | undefined
+  let readyCurrent: Promise<void> | undefined
+  const readyUnsubscribers: Array<() => void> = []
 
   const truncateTo = (rows: ReadonlyArray<Row>) => {
     providerRows = rows
@@ -204,16 +327,10 @@ export async function receiveJoinedReplay(
           options: LoadSubsetOptions,
           phase: typeof requests.phase,
           isReplayDemand: boolean,
+          replayGate: typeof replay,
         ) => {
-          if (phase === `after replay`) {
-            requests.nextRepairUnbounded ||=
-              options.orderBy === undefined && options.where === undefined
-            requests.nextRepairBounded ||=
-              options.refetch === true &&
-              options.orderBy !== undefined &&
-              options.limit !== undefined &&
-              options.cursor === undefined
-          }
+          if (phase === `after replay`)
+            nextRepairRequests.push(describeRepairRequest(options))
           if (phase === `later replay`) {
             requests.laterReplay++
             await laterReplay.promise
@@ -228,22 +345,42 @@ export async function receiveJoinedReplay(
           }
           if (isReplayDemand) {
             requests.replay++
-            await replay.promise
+            if (options.signal) replaySignals.push(options.signal)
+            await replayGate.promise
           } else if (
             phase === `replay` &&
             (history.answer !== `complete` || retirementDelete?.applied)
           ) {
             refillSignal ??= options.signal
             requests.pendingRefill++
-            await refill.promise
-            requests.pendingRefill--
+            pendingRefillSignals.add(options.signal)
+            try {
+              await refill.promise
+            } finally {
+              requests.pendingRefill--
+              pendingRefillSignals.delete(options.signal)
+            }
             if (
               history.answer === `refill-rejection` ||
               history.laterReplay?.obsoleteRefill === `rejects`
             )
               throw failure
           }
+          // A superseded held response is already aborted before provider
+          // entry. A current response can release its own lease when
+          // commit publishes, so judge admission before awaiting that receipt.
+          const currentReplayResponse =
+            isReplayDemand && !options.signal?.aborted
           await deliver(options)
+          if (currentReplayResponse)
+            appliedReplayRequests.push({
+              ordered: options.orderBy !== undefined,
+              cursor: options.cursor !== undefined,
+              filtered: options.where !== undefined,
+              limit: options.limit,
+              installed: snapshot(source.values()),
+              readySuccessor: replayGate === readySuccessor,
+            })
           if (
             phase === `later replay` &&
             history.laterReplay?.outcome === `rejects` &&
@@ -253,24 +390,34 @@ export async function receiveJoinedReplay(
         }
         return {
           loadSubset: (options) => {
+            sourceAcquisitions.push(options)
             rootSubscription = options.subscription
             const phase = requests.phase
-            const isReplayDemand = phase === `replay` && replay.isPending()
-            if (phase === `replay` && !isReplayDemand) {
-              postReplayRequests.push({
-                refetch: options.refetch === true,
+            const replayGate = readySuccessorStarted ? readySuccessor : replay
+            const isReplayDemand = phase === `replay` && replayGate.isPending()
+            if (isReplayDemand && readyReplay && readySuccessorStarted)
+              readyReplay.heldSuccessorDemands.push(
+                describeRepairRequest(options),
+              )
+            if (phase === `initial` || isReplayDemand) {
+              const shape = {
+                ordered: options.orderBy !== undefined,
                 cursor: options.cursor !== undefined,
-                tie:
-                  options.orderBy === undefined && options.where !== undefined,
+                filtered: options.where !== undefined,
                 limit: options.limit,
-              })
+              }
+              if (phase === `initial`) initialRequestShapes.push(shape)
+              else replayRequestShapes.push(shape)
+            }
+            if (phase === `replay` && !isReplayDemand) {
+              postReplayRequests.push(describeRepairRequest(options))
               if (history.literalRoot && postReplayRequests.length === 1) {
                 const result = deliver(options)
                 requests.firstRefillReturnedTrue = result === true
                 return result
               }
             }
-            return acquire(options, phase, isReplayDemand)
+            return acquire(options, phase, isReplayDemand, replayGate)
           },
           unloadSubset: () => {
             const key = history.retirementWrite?.deleteKey
@@ -301,6 +448,86 @@ export async function receiveJoinedReplay(
       },
     },
   })
+  if (history.replaceHeldReplayVia) {
+    const subscribe = source.subscribeChanges.bind(source)
+    source.subscribeChanges = (callback, options) => {
+      const subscription = subscribe(callback, {
+        ...options,
+        onTruncateReplayStart: (completion) => {
+          replayCompletions.push(completion)
+          if (!completionVerdicts.has(completion)) {
+            completionVerdicts.set(completion, `pending`)
+            void completion.then(
+              () => {
+                completionVerdicts.set(completion, `fulfilled`)
+              },
+              (error: unknown) => {
+                completionVerdicts.set(
+                  completion,
+                  error instanceof Error && error.name === `AbortError`
+                    ? `aborted`
+                    : `different error`,
+                )
+              },
+            )
+          }
+          options?.onTruncateReplayStart?.(completion)
+          // This observer is installed AFTER the real consumer's follower.
+          // When A settles, it supplies a positive native microtask cut after
+          // A's production success callback had its opportunity to run. B's
+          // own native completion and adapter gate still remain held there.
+          if (readyReplay)
+            void completion.then(
+              () => {
+                if (
+                  completion === readyPredecessor &&
+                  readySuccessorStarted &&
+                  readyCurrent !== undefined &&
+                  readyCurrent !== completion &&
+                  readySuccessor.isPending() &&
+                  rootSubscription?.status === `loadingSubset`
+                )
+                  readyReplay.staleCallbackOpportunity = true
+              },
+              () => {},
+            )
+        },
+      })
+      if (readyReplay)
+        readyUnsubscribers.push(
+          subscription.on(`status:ready`, () => {
+            if (!readyReentryArmed) return
+            readyReentryArmed = false
+            readyReplay.listenerRan = true
+            readyReplay.predecessorReady = subscription.status === `ready`
+            readyReplay.predecessorInstalled = snapshot(source.values())
+            const preceding = cut()
+            readyReplay.predecessorPublic = {
+              rows: preceding.rows,
+              publications: preceding.publications,
+            }
+            readyReplay.predecessorPostReplayRequests =
+              postReplayRequests.length
+            // A Collection's replay publication can start its owed refill
+            // before its ready event. That is already retained demand when
+            // B begins, even though A's adapter gate has stopped being held.
+            // Snapshot every actual live lease at this exact handoff.
+            readyReplay.predecessorDemands = sourceAcquisitions
+              .filter((acquisition) => acquisition.signal?.aborted === false)
+              .map(describeRepairRequest)
+            readyPredecessor = replayCompletions.at(-1)
+            readySuccessorStarted = true
+            // The real ready event runs synchronously after A resolves its
+            // completion and before its queued Promise reactions. B starts
+            // in that interval, through the public source operation.
+            if (history.replaceHeldReplayVia === `reload`) void source.reload()
+            else void startReplay()
+            readyCurrent = replayCompletions.at(-1)
+          }),
+        )
+      return subscription
+    }
+  }
   const markerSource = createCollection<Marker, number>({
     getKey: (marker) => marker.id,
     syncMode: `on-demand`,
@@ -352,31 +579,15 @@ export async function receiveJoinedReplay(
   const effectRows = new Map<number, Row>()
   const errors: Array<unknown> = []
   const publications: Array<Array<Row>> = []
-  const live =
-    history.receiver === `collection`
-      ? createLiveQueryCollection(query)
-      : undefined
+  const makeLive = () => createLiveQueryCollection(query)
+  let live: ReturnType<typeof makeLive> | undefined
+  let subscription:
+    ReturnType<ReturnType<typeof makeLive>[`subscribeChanges`]> | undefined
+  let effect: ReturnType<typeof createEffect> | undefined
   const visible = () =>
     live
       ? live.toArray.map(({ id, rank }) => ({ id, rank }))
       : snapshot(effectRows.values())
-  const subscription = live?.subscribeChanges(() =>
-    publications.push(visible()),
-  )
-  const effect =
-    history.receiver === `effect`
-      ? createEffect<Row, number>({
-          query,
-          onBatch: (events) => {
-            for (const event of events) {
-              if (event.type === `exit`) effectRows.delete(event.key)
-              else effectRows.set(event.key, event.value)
-            }
-            publications.push(visible())
-          },
-          onSourceError: (error) => errors.push(error),
-        })
-      : undefined
   const move: {
     outcome?: MoveOutcome
     rowsAtFulfillment?: Array<Row>
@@ -399,17 +610,52 @@ export async function receiveJoinedReplay(
 
   return withHistoryCleanup(
     async () => {
+      if (history.receiver === `collection`) {
+        live = makeLive()
+        subscription = live.subscribeChanges(() => publications.push(visible()))
+      } else {
+        effect = createEffect<Row, number>({
+          query,
+          onBatch: (events) => {
+            for (const event of events) {
+              if (event.type === `exit`) effectRows.delete(event.key)
+              else effectRows.set(event.key, event.value)
+            }
+            publications.push(visible())
+          },
+          onSourceError: (error) => errors.push(error),
+        })
+      }
       await live?.preload()
       await flushPromises()
       const initial = visible()
+      const initialInstalled = snapshot(source.values())
       publications.length = 0
 
       requests.phase = `repair`
-      const moved = { ...history.initial[0]!, rank: history.initial.length + 1 }
-      providerRows = [moved, ...history.initial.slice(1)]
-      installed.set(moved.id, moved)
+      const moved = new Map(
+        (history.repairKeys ?? [history.initial[0]!.id]).map((key, index) => {
+          const row = history.initial.find(({ id }) => id === key)
+          if (row === undefined)
+            throw new Error(`The authored repair row is absent`)
+          return [
+            key,
+            {
+              ...row,
+              rank:
+                Math.max(...history.initial.map(({ rank }) => rank)) +
+                1 +
+                index,
+            },
+          ] as const
+        }),
+      )
+      providerRows = history.initial.map((row) => moved.get(row.id) ?? row)
       rootSync.begin()
-      rootSync.write({ type: `update`, value: moved })
+      for (const row of moved.values()) {
+        installed.set(row.id, row)
+        rootSync.write({ type: `update`, value: row })
+      }
       await rootSync.commit()
       await flushPromises()
       if (history.trigger !== `retirement`) {
@@ -424,13 +670,49 @@ export async function receiveJoinedReplay(
       }
       await flushPromises()
       const waitingForReplay = cut()
+      let repeatedReplay: JoinedReplayTrace[`repeatedReplay`]
+      if (
+        history.replaceHeldReplayVia &&
+        history.successorAt !== `predecessor ready`
+      ) {
+        const obsoleteSignals = [...replaySignals]
+        const previousRequests = requests.replay
+        const previousCompletion = replayCompletions.at(-1)
+        // A truncate replaces its attempt under the same completion. Reload
+        // retires that sync run and aborts its completion before starting a
+        // new one. Flush those real Promise callbacks while rows stay held.
+        if (history.replaceHeldReplayVia === `reload`) void source.reload()
+        else await startReplay()
+        await flushPromises()
+        const currentCompletion = replayCompletions.at(-1)
+        repeatedReplay = {
+          obsoleteAborted:
+            obsoleteSignals.length > 0 &&
+            obsoleteSignals.every((signal) => signal.aborted),
+          successorStarted: requests.replay > previousRequests,
+          sharedCompletion:
+            previousCompletion !== undefined &&
+            previousCompletion === currentCompletion,
+          previousCompletion:
+            previousCompletion === undefined
+              ? `different error`
+              : (completionVerdicts.get(previousCompletion) ??
+                `different error`),
+          currentCompletionPending:
+            currentCompletion !== undefined &&
+            completionVerdicts.get(currentCompletion) === `pending`,
+          held: cut(),
+          error: reportedError(),
+        }
+      }
 
       if (history.move && live) {
+        const movingLive = live
         move.outcome = `pending`
         const fulfilled = () => {
           move.outcome = `fulfilled`
           move.rowsAtFulfillment = visible()
-          move.windowAtFulfillment = live.utils.getWindow()
+          move.windowAtFulfillment = movingLive.utils.getWindow()
         }
         const result = live.utils.setWindow(history.move)
         if (result === true) fulfilled()
@@ -450,20 +732,50 @@ export async function receiveJoinedReplay(
         rootSync.write({ type: `insert`, value: { ...row } })
         await rootSync.commit()
       }
+      const readyPreviousSignals = readyReplay ? [...replaySignals] : []
+      const readyPreviousRequests = requests.replay
+      if (readyReplay) readyReentryArmed = true
       replay.resolve()
       await flushPromises()
+      if (readyReplay) {
+        repeatedReplay = {
+          obsoleteAborted:
+            readyPreviousSignals.length > 0 &&
+            readyPreviousSignals.every((signal) => signal.aborted),
+          successorStarted: requests.replay > readyPreviousRequests,
+          sharedCompletion:
+            readyPredecessor !== undefined && readyPredecessor === readyCurrent,
+          previousCompletion:
+            readyPredecessor === undefined
+              ? `different error`
+              : (completionVerdicts.get(readyPredecessor) ?? `different error`),
+          currentCompletionPending:
+            readyCurrent !== undefined &&
+            completionVerdicts.get(readyCurrent) === `pending`,
+          held: cut(),
+          error: reportedError(),
+        }
+        readySuccessor.resolve()
+        await flushPromises()
+      }
       const afterReplayAnswers = cut()
       const joinedDemandHeld = requests.pendingJoined > 0
       const rootReadyWhileJoined =
         requests.replay > 0 &&
         joinedDemandHeld &&
         rootSubscription?.status === `ready` &&
-        requests.pendingRefill === 0
+        !Array.from(pendingRefillSignals).some(
+          (signal) => signal?.aborted === false,
+        )
 
       joined.resolve()
       await flushPromises()
       const waitingForRefill = cut()
-      const heldRefill = requests.pendingRefill > 0
+      // An aborted provider transport may stay pending. It owes neither
+      // publication nor readiness; only current requests establish this hold.
+      const heldRefill = Array.from(pendingRefillSignals).some(
+        (signal) => signal?.aborted === false,
+      )
 
       let settled: Cut
       let laterReplayTrace: JoinedReplayTrace[`laterReplay`]
@@ -509,8 +821,7 @@ export async function receiveJoinedReplay(
           await flushPromises()
           laterReplayTrace.nextRepair = {
             rows: visible(),
-            bounded: requests.nextRepairBounded,
-            unbounded: requests.nextRepairUnbounded,
+            requests: nextRepairRequests,
           }
         }
       } else {
@@ -518,19 +829,45 @@ export async function receiveJoinedReplay(
         await flushPromises()
         settled = cut()
       }
+      if (readyReplay)
+        readyReplay.successorSettled =
+          readyCurrent !== undefined &&
+          completionVerdicts.get(readyCurrent) === `fulfilled`
+      if (history.nextUse && readyReplay) {
+        requests.phase = `after replay`
+        providerRows = providerRows.map((row) =>
+          row.id === history.nextUse!.value.id ? history.nextUse!.value : row,
+        )
+        installed.set(history.nextUse.value.id, history.nextUse.value)
+        rootSync.begin()
+        rootSync.write(history.nextUse)
+        await rootSync.commit()
+        await flushPromises()
+        readyReplay.nextRepair = {
+          rows: visible(),
+          requests: nextRepairRequests,
+          publications: [...publications],
+        }
+      }
       return {
         initial,
+        initialInstalled,
+        initialRequestShapes,
         waitingForReplay,
         afterReplayAnswers,
         waitingForRefill,
         settled,
         repairStarted: requests.repairStarted,
         replayRequests: requests.replay,
+        replayRequestShapes,
+        appliedReplayRequests,
         joinedDemandHeld,
         rootReadyWhileJoined,
         heldRefill,
         postReplayRequests,
         firstRefillReturnedTrue: requests.firstRefillReturnedTrue,
+        repeatedReplay,
+        readyReplay,
         retirementDelete,
         rowsAtMoveFulfillment: move.rowsAtFulfillment,
         windowAtMoveFulfillment: move.windowAtFulfillment,
@@ -541,10 +878,12 @@ export async function receiveJoinedReplay(
     () => {
       repair.resolve()
       replay.resolve()
+      readySuccessor.resolve()
       laterReplay.resolve()
       joined.resolve()
       refill.resolve()
       return [
+        ...readyUnsubscribers,
         () => subscription?.unsubscribe(),
         () => effect?.dispose(),
         () => live?.cleanup(),

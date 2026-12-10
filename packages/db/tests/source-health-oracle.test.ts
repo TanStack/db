@@ -82,8 +82,8 @@
  * failed first load before the gate, ends it. It builds the expected tree
  * and rows from those facts. It does not read production state.
  *
- * The model has three layers, and every grammar in this file uses the same
- * first two. The source layer (`applySourceStep`) is one Collection, as
+ * The source and demand histories use a three-layer model and share its
+ * first two layers. The source layer (`applySourceStep`) is one Collection, as
  * above. The demand layer (see "Demand on an on-demand Collection") is the
  * data a live query asked an on-demand Collection to load, with its loads,
  * replays, and request errors. The projections derive what each grammar
@@ -221,11 +221,12 @@
  * started after the failure.
  */
 import { fc } from '@fast-check/vitest'
-import { afterAll, afterEach, beforeEach, describe, expect } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, vi } from 'vitest'
 import { createCollection, findProblems } from '../src/collection/index.js'
 import { createLiveQueryCollection } from '../src/query/live-query-collection.js'
 import { createEffect } from '../src/query/effect.js'
 import { createPooledLiveQuery } from '../src/query/pooled-live-query.js'
+import { getCollectionBuilder } from '../src/query/live/collection-registry.js'
 import { Query } from '../src/query/builder/index.js'
 import { eq } from '../src/query/builder/functions.js'
 import { include } from '../src/query/builder/include-functions.js'
@@ -239,7 +240,7 @@ import {
   isGeneratedOracleCampaign,
   oracleReplayRequested,
 } from './oracle-config.js'
-import { oracleProperty } from './oracle-property.js'
+import { oracleProperty, pass, violation } from './oracle-property.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -248,7 +249,14 @@ import {
 } from './oracle-assertion-adapter.js'
 import { flushPromises } from './utils.js'
 import { createSource } from './source-health-support.js'
-import type { Verdict } from './oracle-property.js'
+import { captureHostRejections } from './source-health-host-support.js'
+import { initialRootSettlement } from './source-health-initial-root-oracle.js'
+import { rootReplayProgress } from './source-health-root-progress-oracle.js'
+import { rootHealthListenerRetry } from './source-health-root-retry-oracle.js'
+import { effectReloadGate } from './source-health-effect-reload-gate-oracle.js'
+import graphAdmissionErrorCatalog from './fixtures/error-site-messages.json'
+import type { EffectReloadGateHistory } from './source-health-effect-reload-gate-oracle.js'
+import type { Observation, Verdict } from './oracle-property.js'
 import type {
   PooledView,
   Row,
@@ -257,6 +265,7 @@ import type {
   SyncParams,
 } from './source-health-support.js'
 import type { Collection } from '../src/collection/index.js'
+import type { CollectionSubscription } from '../src/collection/subscription.js'
 import type {
   CollectionStatus,
   HealthNode,
@@ -1925,6 +1934,14 @@ async function runHistory(
   }
   const consoleError = console.error
   console.error = () => {}
+  const host = captureHostRejections()
+  const expectHostSettlement = () =>
+    oracleAssertion(`source lifecycle host settlement`, () =>
+      expect(
+        host.errors,
+        `root loads settle through receipts and health`,
+      ).toEqual([]),
+    )
   try {
     oracleAssertion(`runHistory:1931`, () =>
       expect(
@@ -1934,6 +1951,7 @@ async function runHistory(
     )
     begin()
     await flushPromises()
+    expectHostSettlement()
     let previous = query.health
     for (const [index, step] of steps.entries()) {
       const label = `step ${index} ${JSON.stringify(step)} on ${shape}`
@@ -2087,7 +2105,6 @@ async function runHistory(
         // the same publication and becomes ready, so the outer query learns
         // of its last input's readiness while that batch still waits in its
         // own graph.
-        const { query } = model
         if (
           shape === `nested` &&
           step.kind === `commit` &&
@@ -2097,9 +2114,9 @@ async function runHistory(
           source.open.marksReady &&
           model.sources.B.gate === `ready`
         ) {
-          if (query.gate === `loading`)
+          if (model.query.gate === `loading`)
             reach.reach(`an inner query's ready batch makes the query ready`)
-          if (query.gate === `error` && query.reloading)
+          if (model.query.gate === `error` && model.query.reloading)
             reach.reach(
               `an inner query's ready batch completes the query's own reload`,
             )
@@ -2377,6 +2394,7 @@ async function runHistory(
         thrown = error
       }
       await flushPromises()
+      expectHostSettlement()
       globalThis.queueMicrotask = queueMicrotask
       stopReadyCallback()
 
@@ -2583,6 +2601,7 @@ async function runHistory(
       }
     }
   } finally {
+    host.restore()
     console.error = consoleError
     stop()
     for (const subscription of Object.values(mirrorSubscriptions))
@@ -3217,14 +3236,15 @@ describe(`source failure and health oracle`, () => {
   oracleProperty<(typeof namedShapeHistories)[number], Verdict>({
     id: `source-health.history-fixed`,
     law: {
-      statement: `Every generated source step preserves the independently derived status, rows, health tree and event identities.`,
+      statement: `Every generated source step preserves the independently derived status, rows, health tree and event identities. Root-load outcomes settle through receipts and health without orphaned host rejections.`,
       authority: `The source-health laws and independent source and query models stated above.`,
-      limits: `The named histories in each of the six shapes, which the generated arbitrary cannot take back; each is replayed through the same driver and models.`,
+      limits: `The named histories in each of the six shapes, which the generated arbitrary cannot take back; each is replayed through the same driver and models, with Node unhandled rejections observed only during production operations.`,
     },
     owns: [
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToChanges`,
     ],
     histories: namedShapeHistories,
     label: ({ shape, name }) => `${shape}: ${name}`,
@@ -3491,14 +3511,15 @@ describe(`source failure and health oracle`, () => {
   oracleProperty<StructuralHistory, Verdict>({
     id: `source-health.history`,
     law: {
-      statement: `Every generated source step preserves the independently derived status, rows, health tree and event identities.`,
+      statement: `Every generated source step preserves the independently derived status, rows, health tree and event identities. Root-load outcomes settle through receipts and health without orphaned host rejections.`,
       authority: `The source-health laws and independent source and query models stated above.`,
-      limits: `The unchanged six shapes, optional reach prefixes, twelve-step suffix and direct-subscriber choices.`,
+      limits: `The unchanged six shapes, optional reach prefixes, twelve-step suffix and direct-subscriber choices, with Node unhandled rejections observed only during production operations.`,
     },
     owns: [
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToChanges`,
     ],
     histories: {
       arbitrary: historyArbitrary,
@@ -3544,14 +3565,15 @@ describe(`source failure and health oracle`, () => {
     oracleProperty<Array<Step>, Verdict>({
       id: requiredProperty,
       law: {
-        statement: `Every existing reach prefix obeys the shared source-health model at each step before and through a generated suffix.`,
+        statement: `Every existing reach prefix obeys the shared source-health model at each step before and through a generated suffix, including receipt and health settlement without orphaned host rejections.`,
         authority: `The source-health model and existing structural reach prefixes above.`,
-        limits: `The unchanged join contexts, nested inner-ready prefix, direct subscribers and twelve-step suffix.`,
+        limits: `The unchanged join contexts, nested inner-ready prefix, direct subscribers and twelve-step suffix, with Node unhandled rejections observed only during production operations.`,
       },
       owns: [
         `src/collection/health-tree.ts`,
         `src/collection/lifecycle.ts`,
         `src/collection/subscription.ts`,
+        `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToChanges`,
       ],
       histories: {
         arbitrary: fc.array(stepArb, { maxLength: 12 }),
@@ -3603,7 +3625,8 @@ describe(`source failure and health oracle`, () => {
 // started after the failure succeeds, or the demand is released: a load
 // already in flight cannot cover the data whose request failed. Both loads
 // here start before either settles, so once one fails the error stays, and
-// it shows the latest failure.
+// it shows the latest failure. These operations report their failures through
+// receipts and health; no tracking continuation may orphan a host rejection.
 type OverlapHistory = {
   outcomes: readonly [`ok` | `fail`, `ok` | `fail`]
   // Which load settles first: the earlier-started (0) or the later one (1).
@@ -3612,13 +3635,17 @@ type OverlapHistory = {
 function expectedOverlap({ outcomes, first }: OverlapHistory) {
   const order = first === 0 ? ([0, 1] as const) : ([1, 0] as const)
   let shown: string | null = null
-  return order.map((load) => {
-    if (outcomes[load] === `fail`) shown = `load ${load} failed`
-    return shown
-  })
+  return {
+    failures: order.map((load) => {
+      if (outcomes[load] === `fail`) shown = `load ${load} failed`
+      return shown
+    }),
+    hostRejections: [] as ReadonlyArray<unknown>,
+  }
 }
 
 async function runOverlapHistory(history: OverlapHistory): Promise<void> {
+  const model = expectedOverlap(history)
   const loads: Array<ReturnType<typeof createDeferred<void>>> = []
   let deferLoads = false
   let params!: SyncParams
@@ -3650,6 +3677,14 @@ async function runOverlapHistory(history: OverlapHistory): Promise<void> {
   )
   const consoleError = console.error
   console.error = () => {}
+  const host = captureHostRejections()
+  const expectNoOrphanedLoad = () =>
+    oracleAssertion(`root-load host settlement`, () =>
+      expect(
+        host.errors,
+        `root loads settle through receipts and health`,
+      ).toEqual(model.hostRejections),
+    )
   try {
     await query.preload()
     params.begin()
@@ -3657,6 +3692,7 @@ async function runOverlapHistory(history: OverlapHistory): Promise<void> {
       params.write({ type: `insert`, value: { id, parentId: id } })
     params.commit()
     await flushPromises()
+    expectNoOrphanedLoad()
     deferLoads = true
     void Promise.resolve(query.utils.setWindow({ offset: 2, limit: 2 })).catch(
       () => undefined,
@@ -3668,20 +3704,24 @@ async function runOverlapHistory(history: OverlapHistory): Promise<void> {
     await flushPromises()
     // Premise: both loads are in flight at once.
     expect(loads).toHaveLength(2)
-    const model = expectedOverlap(history)
     const order = history.first === 0 ? [0, 1] : [1, 0]
     for (const [step, load] of order.entries()) {
       if (history.outcomes[load] === `ok`) loads[load]!.resolve()
       else loads[load]!.reject(new Error(`load ${load} failed`))
       await flushPromises()
-      expect(
-        query.health.error?.message ?? null,
-        `after load ${load} settles`,
-      ).toBe(model[step])
-      expect(query.status).toBe(`ready`)
+      expectNoOrphanedLoad()
+      oracleAssertion(`overlapping root settlement ${step}`, () =>
+        expect(
+          query.health.error?.message ?? null,
+          `after load ${load} settles`,
+        ).toBe(model.failures[step]),
+      )
+      oracleAssertion(`overlapping root status ${step}`, () =>
+        expect(query.status).toBe(`ready`),
+      )
     }
     // A load started after the failure clears it when it succeeds.
-    if (model.at(-1) !== null) {
+    if (model.failures.at(-1) !== null) {
       void Promise.resolve(
         query.utils.setWindow({ offset: 6, limit: 2 }),
       ).catch(() => undefined)
@@ -3694,14 +3734,22 @@ async function runOverlapHistory(history: OverlapHistory): Promise<void> {
         loads[index]!.resolve()
         await flushPromises()
       }
-      expect(loads.length, `the window move started a load`).toBeGreaterThan(2)
-      expect(started).toBeGreaterThan(2)
-      expect(
-        query.health.error?.message ?? null,
-        `after a later load succeeds`,
-      ).toBeNull()
+      oracleAssertion(`later root load admission`, () => {
+        expect(loads.length, `the window move started a load`).toBeGreaterThan(
+          2,
+        )
+        expect(started).toBeGreaterThan(2)
+      })
+      oracleAssertion(`later root success clears request error`, () =>
+        expect(
+          query.health.error?.message ?? null,
+          `after a later load succeeds`,
+        ).toBeNull(),
+      )
     }
+    expectNoOrphanedLoad()
   } finally {
+    host.restore()
     console.error = consoleError
     await query.cleanup()
     await source.cleanup()
@@ -3718,14 +3766,15 @@ describe(`overlapping root loads`, () => {
   oracleProperty<OverlapHistory, Verdict>({
     id: `source-health.overlap`,
     law: {
-      statement: `A request error clears only when a load started after the failure succeeds; overlapping loads that started before it keep the latest failure.`,
+      statement: `A request error clears only when a load started after the failure succeeds; overlapping loads that started before it keep the latest failure. Root-load outcomes settle through their receipts and health, with no orphaned host rejection.`,
       authority: `The overlapping root loads law stated above and its independent expectedOverlap model.`,
-      limits: `The eight outcome and settlement orders of two overlapping root loads of one ordered, limited query.`,
+      limits: `The eight outcome and settlement orders of two overlapping root loads of one ordered, limited query, including Node unhandled rejections during the production operations. Fixture creation and cleanup errors remain outside that observation.`,
     },
     owns: [
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToChanges`,
     ],
     histories,
     label: ({ outcomes, first }) =>
@@ -4552,6 +4601,8 @@ function expectRequestErrors(
 //
 // The driver makes `Date.now()` strictly increasing for the history, so a
 // failure described anew always gets a new `at`.
+// Compare identity and timestamp relations as booleans. Their truth is the
+// promised observation; the wall-clock values differ between oracle runs.
 function watchRequestErrorAnnouncements(query: Collection<any, any>) {
   const realNow = Date.now
   let last = 0
@@ -4582,9 +4633,9 @@ function watchRequestErrorAnnouncements(query: Collection<any, any>) {
         if (tree.status === `ready`)
           oracleAssertion(`watchRequestErrorAnnouncements:4416`, () =>
             expect(
-              facts,
+              facts !== previous,
               `${label}: announcement ${index} is a change`,
-            ).not.toBe(previous),
+            ).toBe(true),
           )
         previous = facts
       })
@@ -4595,9 +4646,10 @@ function watchRequestErrorAnnouncements(query: Collection<any, any>) {
         const prior = seen.get(serial)
         if (prior && prior.shownAt === shownAt.get(serial))
           oracleAssertion(`watchRequestErrorAnnouncements:4427`, () =>
-            expect(at, `${label}: request error ${index} keeps its at`).toBe(
-              prior.at,
-            ),
+            expect(
+              Object.is(at, prior.at),
+              `${label}: request error ${index} keeps its at`,
+            ).toBe(true),
           )
         seen.set(serial, { at, shownAt: shownAt.get(serial) })
       })
@@ -5232,11 +5284,11 @@ async function runDemandHistory(
         query.health.error !== null,
         label,
       )
-      const sourceNode = query.health.sources[0]!
+      const sourceHealthNode = query.health.sources[0]!
       if (model.source.gate !== `crashed`) {
         oracleAssertion(`runDemandHistory:5049`, () =>
           expect(
-            sourceNode.failureReason?.message ?? null,
+            sourceHealthNode.failureReason?.message ?? null,
             `${label}: source failureReason`,
           ).toBe(
             model.source.stopped
@@ -5246,7 +5298,7 @@ async function runDemandHistory(
         )
         oracleAssertion(`runDemandHistory:5057`, () =>
           expect(
-            sourceNode.error?.message ?? null,
+            sourceHealthNode.error?.message ?? null,
             `${label}: source error`,
           ).toBe(model.source.stopped?.message ?? null),
         )
@@ -5776,6 +5828,7 @@ function applyLazyStep(
 
 // The states the lazy grammar's later laws depend on (ORC-015). Only the
 // generated property records them.
+const lazyHostState = `ordered lazy query after load settlement`
 const lazyReachStates = [
   `reload during the first load`,
   `truncate while a reload is in flight`,
@@ -5798,6 +5851,7 @@ const lazyReachStates = [
   `failed replay lists several failed loads`,
   `reload keeps a row the provider deleted`,
   `replay verdict lists an open failure again`,
+  lazyHostState,
 ] as const
 type LazyReach = { reach: (state: (typeof lazyReachStates)[number]) => void }
 
@@ -6033,11 +6087,13 @@ async function runLazyHistory(
   }
   // Settle loads at the adapter and report each outcome to the model. A
   // load of the current sync run that succeeds commits its rows first.
+  let settledLoads = 0
   const settle = (
     picked: Array<(typeof loads)[number]>,
     succeeded: boolean,
   ) => {
     for (const { serial, deferred } of picked) {
+      settledLoads++
       loads.splice(
         loads.findIndex((load) => load.serial === serial),
         1,
@@ -6154,6 +6210,14 @@ async function runLazyHistory(
       ).toEqual([99]),
     )
   }
+  const host = captureHostRejections()
+  const expectLazyHostSettlement = () =>
+    oracleAssertion(`lazy root host settlement`, () =>
+      expect(
+        host.errors,
+        `lazy root loads settle through receipts and health`,
+      ).toEqual([]),
+    )
   try {
     if (deferredStart) {
       oracleAssertion(`runLazyHistory:5892`, () =>
@@ -6163,6 +6227,7 @@ async function runLazyHistory(
     }
     void query.preload().catch(() => undefined)
     await flushPromises()
+    expectLazyHostSettlement()
     if (deferredStart) {
       // The query's preload is independent demand, which releases a deferred
       // sync start (the deferred-acquisition oracle owns that law), so its
@@ -6215,6 +6280,7 @@ async function runLazyHistory(
     watch = watchRequestErrorAnnouncements(query)
     for (const [index, step] of steps.entries()) {
       const label = `step ${index} ${JSON.stringify(step)}`
+      const settlementsBefore = settledLoads
       watch.begin()
       // A demand change that leaves the projected tree as it was keeps the
       // tree's identity and announces nothing.
@@ -6296,6 +6362,7 @@ async function runLazyHistory(
         }
       }
       await flushPromises()
+      expectLazyHostSettlement()
       const stepRequests = [...requests]
       if (expectedRequests?.[index])
         oracleAssertion(`runLazyHistory:6026`, () =>
@@ -6346,6 +6413,12 @@ async function runLazyHistory(
       oracleAssertion(`runLazyHistory:6063`, () =>
         expect(query.status, `${label}: query status`).toBe(model.gate),
       )
+      if (
+        window !== undefined &&
+        settledLoads > settlementsBefore &&
+        query.status === `ready`
+      )
+        reach?.reach(lazyHostState)
       watcher?.check(label)
       const { demand } = model
       if (watcher && demand.replayActive)
@@ -6364,7 +6437,10 @@ async function runLazyHistory(
         reach?.reach(`several request errors open`)
       for (const rule of demand.applied) reach?.reach(rule)
       oracleAssertion(`runLazyHistory:6081`, () =>
-        expect(query.health, `${label}: stable read`).toBe(query.health),
+        expect(
+          Object.is(query.health, query.health),
+          `${label}: stable read`,
+        ).toBe(true),
       )
       if (
         demandOnly &&
@@ -6372,9 +6448,10 @@ async function runLazyHistory(
         JSON.stringify(project(query.health)) === factsBefore
       ) {
         oracleAssertion(`runLazyHistory:6087`, () =>
-          expect(query.health, `${label}: unchanged tree keeps identity`).toBe(
-            treeBefore,
-          ),
+          expect(
+            Object.is(query.health, treeBefore),
+            `${label}: unchanged tree keeps identity`,
+          ).toBe(true),
         )
         oracleAssertion(`runLazyHistory:6090`, () =>
           expect(
@@ -6388,9 +6465,10 @@ async function runLazyHistory(
       // announces it.
       if (JSON.stringify(project(query.health)) !== factsBefore) {
         oracleAssertion(`runLazyHistory:6099`, () =>
-          expect(query.health, `${label}: changed tree is new`).not.toBe(
-            treeBefore,
-          ),
+          expect(
+            Object.is(query.health, treeBefore),
+            `${label}: changed tree is new`,
+          ).toBe(false),
         )
         oracleAssertion(`runLazyHistory:6102`, () =>
           expect(
@@ -6471,7 +6549,10 @@ async function runLazyHistory(
     // checks; restore the clock first.
     watch.stop()
     if (ending) await endWithCleanupDuringReload(ending)
+    await flushPromises()
+    expectLazyHostSettlement()
   } finally {
+    host.restore()
     console.error = consoleError
     watch?.stop()
     watcher?.stop()
@@ -6485,10 +6566,25 @@ async function runLazyHistory(
 
 describe(`lazy join demand grammar`, () => {
   const key = fc.constantFrom<RowKey>(1, 2, 3)
+  const keyedStep = (kind: `parent` | `unparent` | `remote-delete`) =>
+    key.map(
+      (value): LazyStep => ({ kind, key: value }),
+      (value) => {
+        if (
+          value === null ||
+          typeof value !== `object` ||
+          !(`kind` in value) ||
+          value.kind !== kind ||
+          !(`key` in value)
+        )
+          throw new Error(`not a ${kind} step`)
+        return value.key as RowKey
+      },
+    )
   const step: fc.Arbitrary<LazyStep> = fc.oneof(
-    key.map((k): LazyStep => ({ kind: `parent`, key: k })),
-    key.map((k): LazyStep => ({ kind: `unparent`, key: k })),
-    key.map((k): LazyStep => ({ kind: `remote-delete`, key: k })),
+    keyedStep(`parent`),
+    keyedStep(`unparent`),
+    keyedStep(`remote-delete`),
     fc
       .constantFrom(
         `settle-ok` as const,
@@ -6506,7 +6602,14 @@ describe(`lazy join demand grammar`, () => {
         `fail` as const,
         `crash` as const,
       )
-      .map((kind): LazyStep => ({ kind })),
+      .map(
+        (kind): LazyStep => ({ kind }),
+        (value) => {
+          if (value === null || typeof value !== `object` || !(`kind` in value))
+            throw new Error(`not a source or settlement step`)
+          return value.kind as Exclude<LazyStep, { key: RowKey }>[`kind`]
+        },
+      ),
   )
   const named: Record<string, ReadonlyArray<LazyStep>> = {
     'a failed first load fails the query': [{ kind: `settle-fail` }],
@@ -7435,7 +7538,7 @@ describe(`lazy join demand grammar`, () => {
   oracleProperty<LazyFixedHistory, Verdict>({
     id: `source-health.lazy-demand-fixed`,
     law: {
-      statement: `Lazy parent demand, request failures, replay and health observations refine the shared demand and source models.`,
+      statement: `Lazy parent demand, request failures, replay and health observations refine the shared demand and source models. Root-load outcomes settle through receipts and health without orphaned host rejections.`,
       authority: `The source-health and lazy-demand laws and independent models stated above.`,
       limits: `Named histories and fixed regressions that the generated arbitrary cannot take back; each is replayed through the same lazy driver and model.`,
     },
@@ -7443,6 +7546,8 @@ describe(`lazy join demand grammar`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToChanges`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.failDemand`,
     ],
     histories: lazyFixedHistories,
     label: ({ name }) => name,
@@ -7469,6 +7574,19 @@ describe(`lazy join demand grammar`, () => {
   // Prefixes that enter a declared reach state that random steps alone rarely
   // reach at the base run count, with the driver options the state needs.
   // Random steps follow each one.
+  const orderedLazyTrackingPrefix: {
+    steps: ReadonlyArray<LazyStep>
+    holdChildReady?: boolean
+  } = {
+    steps: [
+      { kind: `settle-ok` },
+      { kind: `parent`, key: 2 },
+      { kind: `settle-fail` },
+      { kind: `parent`, key: 3 },
+      { kind: `settle-ok` },
+    ],
+    holdChildReady: false,
+  }
   const lazyReachPrefixes: ReadonlyArray<{
     steps: ReadonlyArray<LazyStep>
     holdChildReady?: boolean
@@ -7566,6 +7684,7 @@ describe(`lazy join demand grammar`, () => {
       ],
       holdChildReady: false,
     },
+    orderedLazyTrackingPrefix,
   ]
   // The driver options a lazy history runs under, by name.
   type LazyOptions = {
@@ -7642,6 +7761,7 @@ describe(`lazy join demand grammar`, () => {
         },
       ),
     ),
+    lazyExample(orderedLazyTrackingPrefix, [], { windowed: true }),
   ]
   const lazyArbitrary = fc.tuple(
     fc
@@ -7649,10 +7769,28 @@ describe(`lazy join demand grammar`, () => {
         fc.option(fc.constantFrom(...lazyReachPrefixes), { freq: 4 }),
         fc.array(step, { maxLength: 10 }),
       )
-      .map(([prefix, rest]): LazySteps => ({ prefix, rest })),
+      .map(
+        ([prefix, rest]): LazySteps => ({ prefix, rest }),
+        (value) => {
+          if (
+            value === null ||
+            typeof value !== `object` ||
+            !(`prefix` in value) ||
+            !(`rest` in value) ||
+            !Array.isArray(value.rest)
+          )
+            throw new Error(`not a lazy history`)
+          return [
+            value.prefix as LazySteps[`prefix`],
+            value.rest as Array<LazyStep>,
+          ] as [LazySteps[`prefix`], Array<LazyStep>]
+        },
+      ),
     lazyOptions,
   )
   type LazyHistory = [LazySteps, LazyOptions]
+  const requiredLazyHost = new WeakSet<LazyHistory>()
+  const lazyHostReachLaw = `An ordered lazy construction reaches a ready query after load settlement.`
   let counts = new Map(lazyReachStates.map((state) => [state, 0]))
   let fixed = new Set<(typeof lazyReachStates)[number]>()
   let campaign = false
@@ -7703,7 +7841,7 @@ describe(`lazy join demand grammar`, () => {
   oracleProperty<LazyHistory, Verdict>({
     id: `source-health.lazy-demand`,
     law: {
-      statement: `Lazy parent demand, request failures, replay and health observations refine the shared demand and source models.`,
+      statement: `Lazy parent demand, request failures, replay and health observations refine the shared demand and source models. Root-load outcomes settle through receipts and health without orphaned host rejections.`,
       authority: `The source-health and lazy-demand laws and independent models stated above.`,
       limits: `The unchanged prefixes, ten-step suffix, controlled driver options and final cleanup observation cuts.`,
     },
@@ -7711,12 +7849,34 @@ describe(`lazy join demand grammar`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToChanges`,
     ],
     histories: {
       arbitrary: lazyArbitrary,
       runs: 100,
-      fixedSeeds: [],
-      measured: lazyReachStates,
+      fixedSeeds: [2326],
+      measured: lazyReachStates.filter((state) => state !== lazyHostState),
+      states: [lazyHostState],
+      constructed: [
+        {
+          name: lazyHostState,
+          enters: [lazyHostState],
+          build([history, options]): LazyHistory {
+            const constructed: LazyHistory = [
+              { prefix: orderedLazyTrackingPrefix, rest: [...history.rest] },
+              {
+                ...options,
+                generatedHoldChildReady: false,
+                windowed: true,
+                deferredStart: undefined,
+                ending: undefined,
+              },
+            ]
+            requiredLazyHost.add(constructed)
+            return constructed
+          },
+        },
+      ],
     },
     model: recordedAssertionJudgment,
     driver: (history, observe) =>
@@ -7726,7 +7886,32 @@ describe(`lazy join demand grammar`, () => {
         observe,
         () => run(history, healthHistoryReach(counts, observe)),
       ),
-    check: forwardAssertionJudgment,
+    check(history, trace, verdict) {
+      if (verdict.kind === `violation`) return verdict
+      return !requiredLazyHost.has(history) ||
+        trace.some(
+          ({ checkpoint, value }) =>
+            checkpoint === `reach` && value === lazyHostState,
+        )
+        ? verdict
+        : violation(
+            `ordered lazy receiving reach`,
+            `The constructed ordered query did not settle a load before observation.`,
+            lazyHostReachLaw,
+          )
+    },
+    calibrations: [
+      {
+        name: `rejects missing ordered lazy receiving reach`,
+        law: lazyHostReachLaw,
+        history: { constructed: lazyHostState },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.filter(
+            ({ checkpoint, value }) =>
+              checkpoint !== `reach` || value !== lazyHostState,
+          ),
+      },
+    ],
     timeout: 120_000,
   })
 })
@@ -7872,4 +8057,1129 @@ describe(`request error bookkeeping`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+/**
+ * A graph turn requires both collaborators of its active sync run. This
+ * component boundary rejects a missing collaborator synchronously and keeps
+ * the published rows. The fault follows a real Collection preload;
+ * source construction and cleanup remain outside the captured call.
+ *
+ * These missing-collaborator labels describe injected test faults, not new
+ * Collection lifecycle states. A healthy fixture is a separate control. The
+ * test restores references only to release its resources; it promises no
+ * recovery after an invariant failure. Error 148's frozen catalog supplies
+ * the diagnostic policy independently of the graph implementation.
+ */
+const graphAdmissionFaults = [
+  `none`,
+  `configuration`,
+  `state`,
+  `configuration and state`,
+] as const
+const graphAdmissionEnvironments = [
+  `development`,
+  `production`,
+  `without process`,
+] as const
+type GraphAdmissionHistory = {
+  missing: (typeof graphAdmissionFaults)[number]
+  environment: (typeof graphAdmissionEnvironments)[number]
+  id: number
+  tag: number
+}
+const graphAdmissionState = ({
+  missing,
+  environment,
+}: Pick<GraphAdmissionHistory, `missing` | `environment`>) =>
+  `${missing === `none` ? `complete sync run` : `missing ${missing}`} in ${environment}`
+const graphAdmissionCells = graphAdmissionFaults.flatMap((missing) =>
+  graphAdmissionEnvironments.map((environment) => ({ missing, environment })),
+)
+const requiredGraphAdmission = new WeakMap<GraphAdmissionHistory, string>()
+const graphAdmissionLaw = `A graph turn rejects a missing sync-run collaborator at admission, before changing published rows.`
+const graphAdmissionReachLaw = `Each graph admission construction reaches its declared collaborator and environment boundary.`
+const graphAdmissionConstructions = graphAdmissionCells.flatMap((cell) =>
+  Array.from({ length: 5 }, (_, index) => ({
+    name: `${graphAdmissionState(cell)}/${index}`,
+    enters: [graphAdmissionState(cell)],
+    build(sample: GraphAdmissionHistory) {
+      const history = { ...sample, ...cell }
+      requiredGraphAdmission.set(history, graphAdmissionState(cell))
+      return history
+    },
+  })),
+)
+
+oracleProperty({
+  id: `source-health.graph-admission`,
+  law: {
+    statement: graphAdmissionLaw,
+    authority: `AGENTS.md, Separate Valid Edge Cases from Contract Contradictions; Live-query ARCHITECTURE.md, One relational graph, Mutation boundaries and initial readiness, and Coherent publication; the frozen error 148 entry in fixtures/error-site-messages.json and the production-message maintainer decision described by production-error-messages-oracle.test.ts.`,
+    limits: `The internal graph-turn boundary with one or both active sync collaborators removed after a one-row public preload. Development, production and an unbundled runtime without process are controlled environments. It judges synchronous rejection and preservation of public rows, not lifecycle recovery or arbitrary graph corruption.`,
+  },
+  owns: [
+    `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.maybeRunGraph`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      missing: fc.constantFrom(...graphAdmissionFaults),
+      environment: fc.constantFrom(...graphAdmissionEnvironments),
+      id: fc.integer({ min: 1, max: 100 }),
+      tag: fc.integer({ min: -100, max: 100 }),
+    }),
+    runs: 20,
+    fixedSeeds: [2326],
+    states: graphAdmissionCells.map(graphAdmissionState),
+    constructed: graphAdmissionConstructions,
+  },
+  resolve(history) {
+    return { ...history, requiredState: requiredGraphAdmission.get(history) }
+  },
+  model({ missing, environment, id, tag }) {
+    // Both supplied collaborators permit a turn. Any missing collaborator
+    // violates admission, irrespective of the row's authored values.
+    const failure =
+      missing === `none`
+        ? null
+        : {
+            name: `Error`,
+            message:
+              environment === `development`
+                ? graphAdmissionErrorCatalog[`148`].template
+                : `TanStack DB error 148: https://tanstack.com/db/latest/docs/errors#error-148`,
+          }
+    return {
+      preload: { ready: true },
+      turn: { failure, rows: [{ id, tag }], publications: [] },
+    }
+  },
+  async driver({ missing, environment, id, tag }, observe) {
+    const source = createSource(`A`)
+    source.collection.startSyncImmediate()
+    source.params.begin()
+    source.params.write({ type: `insert`, value: { id, parentId: id, tag } })
+    source.params.commit()
+    source.params.markReady()
+    const live = createLiveQueryCollection((q) =>
+      q.from({ row: source.collection }).select(({ row }) => ({
+        id: row.id,
+        tag: row.tag,
+      })),
+    )
+    let unsubscribe: (() => void) | undefined
+    try {
+      // Public preload is a promised admission boundary for this valid query.
+      // A production failure there is distinct from fixture construction.
+      try {
+        await live.preload()
+      } catch (error) {
+        observe(`preload`, {
+          ready: false,
+          failure: error instanceof Error ? error.message : String(error),
+        })
+        return
+      }
+      observe(`preload`, { ready: true })
+      const builder = getCollectionBuilder(live)
+      if (!builder?.currentSyncConfig || !builder.currentSyncState)
+        throw new Error(`The graph admission fixture has no active sync run`)
+      const configuration = builder.currentSyncConfig
+      const state = builder.currentSyncState
+      const read = () =>
+        live.toArray.map((row) => ({ id: row.id, tag: row.tag }))
+      const publications: Array<ReturnType<typeof read>> = []
+      const subscription = live.subscribeChanges(() =>
+        publications.push(read()),
+      )
+      unsubscribe = () => subscription.unsubscribe()
+      publications.length = 0
+      if (missing === `configuration` || missing === `configuration and state`)
+        builder.currentSyncConfig = undefined
+      if (missing === `state` || missing === `configuration and state`)
+        builder.currentSyncState = undefined
+      let failure: { name: string; message: string } | null = null
+      let reached = false
+      try {
+        if (environment === `without process`)
+          vi.stubGlobal(`process`, undefined)
+        else vi.stubEnv(`NODE_ENV`, environment)
+        reached =
+          (builder.currentSyncConfig === undefined) ===
+            (missing === `configuration` ||
+              missing === `configuration and state`) &&
+          (builder.currentSyncState === undefined) ===
+            (missing === `state` || missing === `configuration and state`) &&
+          (environment === `without process`
+            ? typeof process === `undefined`
+            : process.env.NODE_ENV === environment)
+        try {
+          builder.maybeRunGraph()
+        } catch (error) {
+          failure =
+            error instanceof Error
+              ? { name: error.name, message: error.message }
+              : { name: typeof error, message: String(error) }
+        }
+      } finally {
+        vi.unstubAllGlobals()
+        vi.unstubAllEnvs()
+        builder.currentSyncConfig = configuration
+        builder.currentSyncState = state
+      }
+      if (reached)
+        observe(`reach`, graphAdmissionState({ missing, environment }))
+      observe(`turn`, { failure, rows: read(), publications })
+    } finally {
+      unsubscribe?.()
+      await live.cleanup()
+      await source.collection.cleanup()
+    }
+  },
+  check(plan, trace, expected) {
+    for (const [checkpoint, prediction] of Object.entries(expected)) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(prediction))
+        return violation(
+          checkpoint === `preload` ? `preload admission` : `graph admission`,
+          `Graph admission did not preserve its diagnostic or public rows.`,
+          graphAdmissionLaw,
+          { actual, expected: prediction },
+        )
+    }
+    const required = plan.requiredState ?? graphAdmissionState(plan)
+    if (
+      !trace.some(
+        ({ checkpoint, value }) => checkpoint === `reach` && value === required,
+      )
+    )
+      return violation(
+        `graph admission reach`,
+        `The required fault or healthy control did not enter the graph boundary.`,
+        graphAdmissionReachLaw,
+      )
+    return pass
+  },
+  calibrations: graphAdmissionConstructions.map(({ name }) => ({
+    name: `${name}: rejects missing graph admission reach`,
+    law: graphAdmissionReachLaw,
+    history: { constructed: name },
+    corrupt: (trace) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/**
+ * An initial lazy failure keeps the provider Error as the preload rejection.
+ * Its developer diagnostic identifies the plan and cause in each build mode.
+ * Compile and start an actual pending keyed request. Invoke its captured
+ * failure continuation at the builder boundary so the host without `process`
+ * can be scoped to the synchronous diagnostic call.
+ */
+const initialDemandEnvironments = [
+  `development`,
+  `production`,
+  `without process`,
+] as const
+type InitialDemandFailureHistory = {
+  environment: (typeof initialDemandEnvironments)[number]
+  key: number
+  salt: number
+}
+const initialDemandFailureLaw = `An initial lazy demand failure rejects preload with its own Error and reports the demand plan and cause under the active diagnostic policy.`
+const requiredInitialDemandFailure = new WeakMap<
+  InitialDemandFailureHistory,
+  string
+>()
+const initialDemandFailureConstructions = initialDemandEnvironments.map(
+  (environment) => ({
+    name: environment,
+    enters: [environment],
+    build(sample: InitialDemandFailureHistory) {
+      const history = { ...sample, environment }
+      requiredInitialDemandFailure.set(history, environment)
+      return history
+    },
+  }),
+)
+
+oracleProperty({
+  id: `source-health.initial-demand-failure-diagnostic`,
+  law: {
+    statement: initialDemandFailureLaw,
+    authority: `Live-query ARCHITECTURE.md's readiness and request-failure laws; frozen error 228 in fixtures/error-site-messages.json and the production error-message contract.`,
+    limits: `One actual held keyed LEFT join during its first preload. A captured builder continuation receives the known Error under controlled development, production, or an unbundled host without process. The transport itself supplies no observation after this injected completion.`,
+  },
+  owns: [
+    `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.failDemand`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      environment: fc.constantFrom(...initialDemandEnvironments),
+      key: fc.integer({ min: 1, max: 100 }),
+      salt: fc.integer({ min: -100, max: 100 }),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: initialDemandEnvironments,
+    constructed: initialDemandFailureConstructions,
+  },
+  resolve(history) {
+    return {
+      ...history,
+      required:
+        requiredInitialDemandFailure.get(history) ?? history.environment,
+      cause: `child ${history.key} failed (${history.salt})`,
+    }
+  },
+  model({ environment, cause }) {
+    const plan = `<plan>`
+    const warning =
+      environment === `development`
+        ? `[Live Query Error] ${graphAdmissionErrorCatalog[`228`].template.replace(`\${planId}`, plan).replace(`\${normalized.message}`, cause)}`
+        : `TanStack DB error 228 (planId=${JSON.stringify(plan)}, cause=${JSON.stringify(cause)}): https://tanstack.com/db/latest/docs/errors#error-228`
+    return {
+      errors: [warning],
+      status: `error`,
+      preload: `same error`,
+      threw: false,
+    }
+  },
+  async driver({ key, cause, environment }, observe) {
+    const parent = createSource(`A`)
+    parent.collection.startSyncImmediate()
+    parent.params.begin()
+    parent.params.write({
+      type: `insert`,
+      value: { id: key, parentId: key, tag: 0 },
+    })
+    parent.params.commit()
+    parent.params.markReady()
+    const held = createDeferred<void>()
+    let providerSubscription: CollectionSubscription | undefined
+    const child = createCollection<Row, number>({
+      getKey: ({ id }) => id,
+      syncMode: `on-demand`,
+      sync: {
+        sync({ markReady }) {
+          markReady()
+          return {
+            loadSubset(options) {
+              providerSubscription = options.subscription as
+                CollectionSubscription | undefined
+              return held.promise
+            },
+          }
+        },
+      },
+    })
+    const query = createLiveQueryCollection((q) =>
+      q
+        .from({ parent: parent.collection })
+        .leftJoin({ child }, (rows) => eq(rows.parent.id, rows.child.parentId)),
+    )
+    const builder = getCollectionBuilder(query)
+    if (!builder)
+      throw new Error(
+        `The lazy demand fixture did not create a live-query builder`,
+      )
+    const begin = builder.beginDemand.bind(builder)
+    let started: { id: string; generation: number } | undefined
+    const admission = vi
+      .spyOn(builder, `beginDemand`)
+      .mockImplementation((plan, pending) => {
+        const generation = begin(plan, pending)
+        if (pending) started = { id: plan.id, generation }
+        return generation
+      })
+    try {
+      const error = new Error(cause)
+      const preload = query.preload().then(
+        () => `fulfilled`,
+        (failure: unknown) =>
+          failure === error ? `same error` : `different error`,
+      )
+      await flushPromises()
+      if (!started || !providerSubscription || query.isReady()) return
+      observe(`reach`, environment)
+      const log = vi.spyOn(console, `error`).mockImplementation(() => {})
+      let threw = false
+      try {
+        if (environment === `without process`)
+          vi.stubGlobal(`process`, undefined)
+        else vi.stubEnv(`NODE_ENV`, environment)
+        try {
+          builder.failDemand(
+            providerSubscription,
+            child,
+            started.id,
+            started.generation,
+            error,
+            () => {},
+          )
+        } catch {
+          threw = true
+        }
+      } finally {
+        vi.unstubAllGlobals()
+        vi.unstubAllEnvs()
+      }
+      try {
+        const planId = started.id
+        observe(`initial lazy failure`, {
+          errors: log.mock.calls.map(([message]) =>
+            typeof message === `string`
+              ? message.replace(planId, `<plan>`)
+              : message,
+          ),
+          status: query.status,
+          preload: await Promise.race([
+            preload,
+            flushPromises().then(() => `pending`),
+          ]),
+          threw,
+        })
+      } finally {
+        log.mockRestore()
+      }
+    } finally {
+      admission.mockRestore()
+      held.resolve()
+      await query.cleanup()
+      await child.cleanup()
+      await parent.collection.cleanup()
+    }
+  },
+  check({ required }, trace, expected) {
+    if (
+      !trace.some(
+        (entry) => entry.checkpoint === `reach` && entry.value === required,
+      )
+    )
+      return violation(
+        `initial lazy failure reach`,
+        `The required build-mode continuation was not invoked.`,
+        initialDemandFailureLaw,
+      )
+    const actual = trace.find(
+      (entry) => entry.checkpoint === `initial lazy failure`,
+    )?.value
+    return JSON.stringify(actual) === JSON.stringify(expected)
+      ? pass
+      : violation(
+          `initial lazy failure`,
+          `The developer diagnostic or preload rejection differs.`,
+          initialDemandFailureLaw,
+          { actual, expected },
+        )
+  },
+  calibrations: initialDemandFailureConstructions.map(({ name }) => ({
+    name: `${name}: rejects missing continuation reach`,
+    law: initialDemandFailureLaw,
+    history: { constructed: name },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+// The unordered root receiver above judges actual adapter rejection. This
+// companion scopes the host policy to its report on a real held root. A
+// processless substitution covers that synchronous call only.
+const initialRootDiagnosticLaw = `An initial root subset failure rejects preload with its own Error and reports that cause under the active diagnostic policy.`
+
+oracleProperty({
+  id: `source-health.initial-root-failure-diagnostic`,
+  law: {
+    statement: initialRootDiagnosticLaw,
+    authority: `Live-query ARCHITECTURE.md, initial readiness and normative laws 10 and 16. Frozen error 229 in fixtures/error-site-messages.json.`,
+    limits: `A real held unordered on-demand root during its first preload, with a controlled failure report. Development, production, and an unbundled host without process. Provider promise settlement belongs to the unordered root settlement receiver.`,
+  },
+  owns: [
+    `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.recordSubsetError`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      environment: fc.constantFrom(...initialDemandEnvironments),
+      key: fc.integer({ min: 1, max: 100 }),
+      salt: fc.integer({ min: -100, max: 100 }),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: initialDemandEnvironments,
+    constructed: initialDemandFailureConstructions,
+  },
+  resolve(history) {
+    return {
+      ...history,
+      required:
+        requiredInitialDemandFailure.get(history) ?? history.environment,
+      cause: `root ${history.key} failed (${history.salt})`,
+    }
+  },
+  model({ environment, cause }) {
+    const message =
+      environment === `development`
+        ? `[Live Query Error] ${graphAdmissionErrorCatalog[`229`].template.replace(`\${normalized.message}`, cause)}`
+        : `TanStack DB error 229 (cause=${JSON.stringify(cause)}): https://tanstack.com/db/latest/docs/errors#error-229`
+    return {
+      messages: [message],
+      status: `error`,
+      preload: `same error`,
+      lastError: true,
+      returned: true,
+      threw: false,
+    }
+  },
+  async driver({ cause, environment }, observe) {
+    const held = createDeferred<void>()
+    let request: AbortSignal | undefined
+    const root = createCollection<Row, number>({
+      getKey: ({ id }) => id,
+      syncMode: `on-demand`,
+      sync: {
+        sync({ markReady }) {
+          markReady()
+          return {
+            loadSubset({ signal }) {
+              request = signal
+              return held.promise
+            },
+          }
+        },
+      },
+    })
+    const query = createLiveQueryCollection((q) => q.from({ root }))
+    const builder = getCollectionBuilder(query)
+    if (!builder)
+      throw new Error(`The root fixture did not create a live-query builder`)
+    try {
+      const error = new Error(cause)
+      const result = query.preload().then(
+        () => `fulfilled`,
+        (reason: unknown) =>
+          reason === error ? `same error` : `different error`,
+      )
+      await flushPromises()
+      if (request?.aborted !== false || query.status !== `loading`) return
+      observe(`reach`, environment)
+      const log = vi.spyOn(console, `error`).mockImplementation(() => {})
+      try {
+        let returned: Error | undefined
+        let threw = false
+        if (environment === `without process`)
+          vi.stubGlobal(`process`, undefined)
+        else vi.stubEnv(`NODE_ENV`, environment)
+        try {
+          returned = builder.recordSubsetError(error, true)
+        } catch {
+          threw = true
+        } finally {
+          vi.unstubAllGlobals()
+          vi.unstubAllEnvs()
+        }
+        observe(`initial root failure`, {
+          messages: log.mock.calls.map(([message]) => message),
+          status: query.status,
+          preload: await Promise.race([
+            result,
+            flushPromises().then(() => `pending`),
+          ]),
+          lastError: query.utils.lastSubsetError === error,
+          returned: returned === error,
+          threw,
+        })
+      } finally {
+        log.mockRestore()
+      }
+    } finally {
+      held.resolve()
+      await query.cleanup()
+      await root.cleanup()
+    }
+  },
+  check({ required }, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) => checkpoint === `reach` && value === required,
+      )
+    )
+      return violation(
+        `root failure reach`,
+        `The actual root did not hold its first subset.`,
+        initialRootDiagnosticLaw,
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `initial root failure`,
+    )?.value
+    return JSON.stringify(actual) === JSON.stringify(expected)
+      ? pass
+      : violation(
+          `initial root failure`,
+          `The reported diagnostic or root preload rejection differs.`,
+          initialRootDiagnosticLaw,
+          { actual, expected },
+        )
+  },
+  calibrations: initialDemandFailureConstructions.map(({ name }) => ({
+    name: `${name}: rejects missing root reach`,
+    law: initialRootDiagnosticLaw,
+    history: { constructed: name },
+    corrupt: (trace) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/**
+ * The Effect gate depends on settled initial demand, not on an on-demand
+ * source's Collection status (ARCHITECTURE laws 10 and 16). A source's failed
+ * first load before that gate ends the Effect. The same failure after it is
+ * health detail, and subsequent accepted source writes still reach callbacks.
+ * A crash ends the Effect on either side. skipInitial suppresses the initial
+ * row and changes no gate rule or later callback.
+ *
+ * This projection separates three completion schedules: an adapter returns
+ * literal true; its Promise is still held; or that Promise has fulfilled.
+ * An eager source instead opens its gate by marking Collection readiness.
+ * Its ready callback can report and clear a transient sync problem, then
+ * update a row, before the source's empty-ready change runs the graph.
+ * Every health change after that gate must reach onHealthChange, including a
+ * cleared problem. That row update is post-gate work even with skipInitial.
+ * The first schedule faults in an unordered createEffect caller's stack,
+ * before an await. An adapter's true result does not itself observe the
+ * ordered chain's completion. The documented synchronous ordered cut names
+ * live-query Collections. This receiver faults ordered Effects after a quiet
+ * host task, as it does for the Promise schedules. Ordered and
+ * unordered public Effect receivers use this same judgment. This controlled
+ * core receiver makes no claim about framework mount timing or a real provider.
+ * The companion adds legal reload from the Collection's first loading notice,
+ * after adapter return but before demand activation. Its replacement keeps
+ * partial rows private under law 9; settled current demand still opens the same
+ * initial gate under laws 10 and 16. Reload inside adapter entry rejects instead.
+ */
+type EffectGateHistory = {
+  completion:
+    `literal true` | `held` | `fulfilled` | `eager ready` | `eager pulse`
+  fault: `source fail` | `crash`
+  ordered: boolean
+  skipInitial: boolean
+  tag: number
+  lifecycle?: EffectReloadGateHistory
+}
+const withEffectReloadGate = (
+  lifecycle: EffectReloadGateHistory,
+): EffectGateHistory => ({
+  completion: lifecycle.coverage === `held` ? `held` : `fulfilled`,
+  fault: `source fail`,
+  ordered: true,
+  skipInitial: lifecycle.skipInitial,
+  tag: lifecycle.tag,
+  lifecycle,
+})
+const effectGateCells = (
+  [`literal true`, `held`, `fulfilled`, `eager ready`, `eager pulse`] as const
+).flatMap((completion) =>
+  ([`source fail`, `crash`] as const).flatMap((fault) =>
+    [false, true].flatMap((ordered) =>
+      [false, true].map((skipInitial) => ({
+        completion,
+        fault,
+        ordered,
+        skipInitial,
+      })),
+    ),
+  ),
+)
+const effectGateState = (history: Omit<EffectGateHistory, `tag`>) =>
+  history.lifecycle
+    ? effectReloadGate.state(history.lifecycle)
+    : `${history.ordered ? `ordered` : `unordered`} Effect with skipInitial=${history.skipInitial}: ${history.completion}, ${history.fault}`
+const requiredEffectGate = new WeakMap<EffectGateHistory, string>()
+const effectGateLaw = `Initial-query readiness from settled demand or eager Collection readiness decides whether a source failure ends an Effect or becomes health detail; skipInitial suppresses initial rows but changes no gate or later writes, and a crash always ends it. Reload retains current initial demand, while cleanup with dependents ends the Effect and retires its demand.`
+const effectGateReachLaw = `Each Effect construction enters its actual initial-load completion schedule and source-fault boundary.`
+const effectGateConstructions = effectGateCells.flatMap((cell) =>
+  Array.from({ length: 5 }, (_, index) => ({
+    name: `${effectGateState(cell)}/${index}`,
+    enters: [effectGateState(cell)],
+    build(sample: EffectGateHistory) {
+      const history = { ...sample, ...cell, lifecycle: undefined }
+      requiredEffectGate.set(history, effectGateState(cell))
+      return history
+    },
+  })),
+)
+// Public health slots distinguish a retry, a cleared problem, and a stopped
+// source. A matching cause in the wrong slot does not satisfy that promise.
+function expectedEffectGateHealth(
+  source: `ready` | `error`,
+  problem: `failureReason` | `error` | null,
+) {
+  return {
+    root: `ready`,
+    source,
+    hasErrors: problem !== null,
+    sourceHasErrors: problem !== null,
+    rootHasError: false,
+    rootHasFailureReason: false,
+    error: problem === `error` ? `fault` : null,
+    failureReason: problem === `failureReason` ? `fault` : null,
+  }
+}
+oracleProperty({
+  id: `source-health.effect-initial-gate`,
+  law: {
+    statement: effectGateLaw,
+    authority: `Live-query ARCHITECTURE.md, Mutation boundaries and initial readiness, and normative laws 9, 10, 14 and 16; EffectConfig.onSourceError and EffectConfig.onHealthChange.`,
+    limits: `One on-demand source whose Collection first load stays loading while its exact initial request returns true, stays held, or fulfills, and one eager source that marks Collection readiness with or without a transient ready-callback health problem. Ordered and unordered Effect paths, both skipInitial values, a source fail or crash, and one later source write. Additional finite/full-source ordered histories reload inside adapter entry or from its public loading notification, or make no reload, then hold or fulfill current coverage and compare initial suppression and later health/callback delivery. No framework or provider timing claim.`,
+  },
+  owns: [
+    `src/query/effect.ts#EffectPipelineRunner.start`,
+    `src/collection/subscription.ts#CollectionSubscription.handleCollectionCleanup`,
+    `src/collection/subscription.ts#CollectionSubscription.startSubsetDemand`,
+  ],
+  histories: {
+    arbitrary: fc.oneof(
+      fc.record({
+        completion: fc.constantFrom(
+          `literal true` as const,
+          `held` as const,
+          `fulfilled` as const,
+          `eager ready` as const,
+          `eager pulse` as const,
+        ),
+        fault: fc.constantFrom(`source fail` as const, `crash` as const),
+        ordered: fc.boolean(),
+        skipInitial: fc.boolean(),
+        tag: fc.integer({ min: -100, max: 100 }),
+        lifecycle: fc.constant(undefined),
+      }),
+      effectReloadGate.histories.arbitrary.map(
+        withEffectReloadGate,
+        (value) => {
+          if (
+            typeof value !== `object` ||
+            value === null ||
+            !(`lifecycle` in value)
+          )
+            throw new Error(`Expected an Effect reload history`)
+          return value.lifecycle as EffectReloadGateHistory
+        },
+      ),
+    ),
+    runs: 40,
+    fixedSeeds: [2326],
+    states: [
+      ...effectGateCells.map(effectGateState),
+      ...effectReloadGate.histories.states,
+    ],
+    fixed: effectReloadGate.histories.fixed.map(({ name, history }) => ({
+      name,
+      history: withEffectReloadGate(history),
+    })),
+    constructed: [
+      ...effectGateConstructions,
+      ...effectReloadGate.histories.constructed.map((construction) => ({
+        name: construction.name,
+        enters: construction.enters,
+        build(sample: EffectGateHistory): EffectGateHistory {
+          const magnitude = Math.abs(sample.tag)
+          const lifecycle = construction.build(
+            sample.lifecycle ?? {
+              acquisition: `finite`,
+              reloadAt: `ordinary`,
+              coverage: `held`,
+              skipInitial: sample.skipInitial,
+              width: ([1, 2, 3] as const)[magnitude % 3]!,
+              first: (magnitude % 100) + 1,
+              tag: sample.tag,
+            },
+          )
+          return withEffectReloadGate(lifecycle)
+        },
+      })),
+    ],
+  },
+  resolve(history) {
+    return {
+      ...history,
+      lifecycle: history.lifecycle
+        ? effectReloadGate.resolve(history.lifecycle)
+        : undefined,
+      requiredState: requiredEffectGate.get(history),
+    }
+  },
+  model(history) {
+    if (history.lifecycle) return effectReloadGate.model(history.lifecycle)
+    // A fulfilled initial request is the evidence of this query's readiness.
+    // The source's loading status says nothing about that exact request.
+    const survives = history.completion !== `held` && history.fault !== `crash`
+    const eager =
+      history.completion === `eager ready` ||
+      history.completion === `eager pulse`
+    return {
+      admitted: true,
+      sourceStarted: true,
+      disposed: !survives,
+      sourceErrors: survives ? [] : [true],
+      skippedInitialTags: history.skipInitial ? [] : null,
+      readyTags: history.completion === `eager pulse` ? [history.tag + 1] : [],
+      health: [
+        ...(history.completion === `eager pulse`
+          ? [
+              expectedEffectGateHealth(`ready`, `failureReason`),
+              expectedEffectGateHealth(`ready`, null),
+            ]
+          : []),
+        ...(survives
+          ? [expectedEffectGateHealth(eager ? `ready` : `error`, `error`)]
+          : []),
+      ],
+      nextTags: survives
+        ? [history.tag + (history.completion === `eager pulse` ? 2 : 1)]
+        : [],
+    }
+  },
+  async driver(history, observe) {
+    if (history.lifecycle)
+      return effectReloadGate.driver(history.lifecycle, observe)
+    const completion = createDeferred<void>()
+    const sourceRun: { params?: SyncParams } = {}
+    const receipt = { requested: false, settled: false, pulsed: false }
+    const eager =
+      history.completion === `eager ready` ||
+      history.completion === `eager pulse`
+    const fault = new Error(`Effect source ${history.fault}`)
+    const source = createCollection<Row, number>({
+      getKey: (row) => row.id,
+      startSync: false,
+      syncMode: eager ? `eager` : `on-demand`,
+      sync: {
+        sync(next) {
+          sourceRun.params = next
+          if (eager) {
+            next.begin()
+            next.write({
+              type: `insert`,
+              value: { id: 1, parentId: 1, tag: history.tag },
+            })
+            next.commit()
+          }
+          return {
+            loadSubset() {
+              receipt.requested = true
+              next.begin()
+              next.write({
+                // Repeated legal acquisition must not make this fixture
+                // manufacture a duplicate-key admission failure.
+                type: next.collection.base.has(1) ? `update` : `insert`,
+                value: { id: 1, parentId: 1, tag: history.tag },
+              })
+              next.commit()
+              if (history.completion === `literal true`) {
+                receipt.settled = true
+                return true
+              }
+              return completion.promise.then(() => {
+                receipt.settled = true
+              })
+            },
+          }
+        },
+      },
+    })
+    const health: Array<Record<string, unknown>> = []
+    const nextTags: Array<number | undefined> = []
+    const initialTags: Array<number> = []
+    const readyTags: Array<number> = []
+    const sourceErrors: Array<boolean> = []
+    let effect: ReturnType<typeof createEffect> | undefined
+    let stopPulse: (() => void) | undefined
+    try {
+      // Only the valid public operation is captured. Source construction
+      // and resource cleanup remain driver failures.
+      try {
+        effect = createEffect({
+          query: (q) => {
+            const query = q.from({ row: source })
+            return history.ordered
+              ? query.orderBy(({ row }) => row.id).limit(1)
+              : query
+          },
+          skipInitial: history.skipInitial,
+          onBatch: (events) => {
+            for (const event of events) {
+              const tag = (event.value as Row).tag
+              nextTags.push(tag)
+              if (tag === history.tag) initialTags.push(tag)
+              if (tag === history.tag + 1) readyTags.push(tag)
+            }
+          },
+          onSourceError: (error) => {
+            sourceErrors.push(error instanceof Error)
+          },
+          onHealthChange: (tree) => {
+            const node = tree.sources[0]!
+            const problemCause = (problem: HealthNode[`error`]) =>
+              problem === null
+                ? null
+                : problem.cause === fault
+                  ? `fault`
+                  : `other`
+            health.push({
+              root: tree.status,
+              source: node.status,
+              hasErrors: tree.hasErrors,
+              sourceHasErrors: node.hasErrors,
+              rootHasError: tree.error !== null,
+              rootHasFailureReason: tree.failureReason !== null,
+              error: problemCause(node.error),
+              failureReason: problemCause(node.failureReason),
+            })
+          },
+        })
+      } catch (error) {
+        observe(`admission`, {
+          admitted: false,
+          failure:
+            error instanceof Error
+              ? { name: error.name, message: error.message }
+              : { name: typeof error, message: String(error) },
+        })
+        return
+      }
+      const params = sourceRun.params
+      observe(`admission`, {
+        admitted: true,
+        sourceStarted: params !== undefined,
+      })
+      // The source was idle before the Effect. Failure to start it is an
+      // observable admission omission, so the shared model rejects it.
+      if (!params) return
+      if (history.completion === `eager pulse`) {
+        // Drain the initial ordered participant while the eager source is
+        // still loading. Readiness itself is the remaining gate evidence.
+        await flushPromises()
+        stopPulse = source.on(`status:change`, ({ status }) => {
+          if (status !== `ready`) return
+          params.reportError(fault)
+          params.reportHealthy()
+          params.begin()
+          params.write({
+            type: `update`,
+            value: { id: 1, parentId: 1, tag: history.tag + 1 },
+          })
+          params.commit()
+          receipt.pulsed = true
+        })
+      }
+      if (eager) params.markReady()
+      if (history.completion !== `literal true` || history.ordered)
+        await flushPromises()
+      if (history.completion === `fulfilled`) {
+        completion.resolve()
+        await flushPromises()
+      }
+      // Reach is adapter evidence, not the input schedule's spelling. The
+      // unordered literal-true branch has crossed no await since creation.
+      const reached = eager
+        ? !receipt.requested &&
+          source.status === `ready` &&
+          (history.completion !== `eager pulse` || receipt.pulsed)
+        : receipt.requested &&
+          receipt.settled === (history.completion !== `held`) &&
+          source.status === `loading`
+      if (history.fault === `crash`) source._lifecycle.crash(fault)
+      else params.fail(fault)
+      if (reached) observe(`reach`, effectGateState(history))
+      observe(`fault`, {
+        disposed: effect.disposed,
+        sourceErrors: [...sourceErrors],
+        skippedInitialTags: history.skipInitial ? [...initialTags] : null,
+        readyTags: [...readyTags],
+        health: [...health],
+      })
+      nextTags.length = 0
+      params.begin()
+      params.write({
+        type: `update`,
+        value: {
+          id: 1,
+          parentId: 1,
+          tag: history.tag + (history.completion === `eager pulse` ? 2 : 1),
+        },
+      })
+      params.commit()
+      await flushPromises()
+      observe(`next source write`, { nextTags: [...nextTags] })
+    } finally {
+      stopPulse?.()
+      completion.resolve()
+      await effect?.dispose()
+      await source.cleanup()
+    }
+  },
+  check(history, trace, expected) {
+    if (history.lifecycle) {
+      if (!(`lifecycle` in expected))
+        throw new Error(`The Effect reload profile received another model`)
+      return effectReloadGate.check(
+        history.lifecycle,
+        trace,
+        expected,
+        effectGateLaw,
+        effectGateReachLaw,
+      )
+    }
+    const actual = {
+      ...(trace.find(({ checkpoint }) => checkpoint === `admission`)
+        ?.value as object),
+      ...(trace.find(({ checkpoint }) => checkpoint === `fault`)
+        ?.value as object),
+      ...(trace.find(({ checkpoint }) => checkpoint === `next source write`)
+        ?.value as object),
+    }
+    if (JSON.stringify(actual) !== JSON.stringify(expected))
+      return violation(
+        `Effect source fault`,
+        `The Effect's gate, health delivery, or next callback disagrees with settled initial demand.`,
+        effectGateLaw,
+        { actual, expected },
+      )
+    if (
+      !trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` &&
+          value === (history.requiredState ?? effectGateState(history)),
+      )
+    )
+      return violation(
+        `Effect gate reach`,
+        `The adapter did not reach the required completion schedule before the source fault.`,
+        effectGateReachLaw,
+      )
+    return pass
+  },
+  calibrations: [
+    ...effectReloadGate.calibrations(effectGateLaw, effectGateReachLaw),
+    ...effectGateConstructions.map(({ name }) => ({
+      name: `${name}: missing actual gate reach`,
+      law: effectGateReachLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    ...effectGateCells.map((cell) => ({
+      name: `${effectGateState(cell)}: wrong disposal`,
+      law: effectGateLaw,
+      history: { constructed: `${effectGateState(cell)}/0` },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((entry) =>
+          entry.checkpoint === `fault`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as { disposed: boolean }),
+                  disposed: !(entry.value as { disposed: boolean }).disposed,
+                },
+              }
+            : entry,
+        ),
+    })),
+    ...effectGateCells
+      .filter(({ completion }) => completion === `eager pulse`)
+      .flatMap((cell) =>
+        (
+          [
+            `wrong problem slot`,
+            `problem survived clear`,
+            `lost ready callback update`,
+          ] as const
+        ).map((fault) => ({
+          name: `${effectGateState(cell)}: ${fault}`,
+          law: effectGateLaw,
+          history: { constructed: `${effectGateState(cell)}/0` },
+          corrupt: (trace: ReadonlyArray<Observation>) =>
+            trace.map((entry) => {
+              if (entry.checkpoint !== `fault`) return entry
+              const value = entry.value as {
+                health: Array<Record<string, unknown>>
+              }
+              return {
+                ...entry,
+                value: {
+                  ...value,
+                  ...(fault === `lost ready callback update`
+                    ? { readyTags: [] }
+                    : {}),
+                  health: value.health.map((node, index) => {
+                    if (fault === `wrong problem slot` && index === 0)
+                      return { ...node, error: `fault`, failureReason: null }
+                    if (fault === `problem survived clear` && index === 1)
+                      return {
+                        ...node,
+                        hasErrors: true,
+                        sourceHasErrors: true,
+                        error: `other`,
+                      }
+                    return node
+                  }),
+                },
+              }
+            }),
+        })),
+      ),
+  ],
+})
+
+// The companion definition supplies the same source-health judgment at the
+// unordered root boundary; the ordered demand driver above cannot judge it.
+oracleProperty({
+  id: `source-health.initial-root-settlement`,
+  law: initialRootSettlement.law,
+  owns: [
+    `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToChanges`,
+    `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToMatchingChanges`,
+  ],
+  histories: initialRootSettlement.histories,
+  resolve: initialRootSettlement.resolve,
+  model: initialRootSettlement.model,
+  driver: initialRootSettlement.driver,
+  check: initialRootSettlement.check,
+  calibrations: initialRootSettlement.calibrations,
+})
+
+// Replay can keep the last rows and ready status while its root demand loads.
+// The companion receiver independently checks that public loading progress.
+oracleProperty({
+  id: `source-health.root-replay-progress`,
+  law: rootReplayProgress.law,
+  owns: [
+    `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToChanges`,
+    `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToMatchingChanges`,
+    `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToOrderedChanges`,
+  ],
+  histories: rootReplayProgress.histories,
+  resolve: rootReplayProgress.resolve,
+  model: rootReplayProgress.model,
+  driver: rootReplayProgress.driver,
+  check: rootReplayProgress.check,
+  calibrations: rootReplayProgress.calibrations,
+})
+
+// A retry can start from the public health notice before older failure
+// continuations finish. This receiver keeps that legal interval in the owner.
+oracleProperty({
+  id: `source-health.root-health-listener-retry`,
+  law: rootHealthListenerRetry.law,
+  owns: [
+    `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToChanges`,
+    `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToOrderedChanges`,
+  ],
+  histories: rootHealthListenerRetry.histories,
+  resolve: rootHealthListenerRetry.resolve,
+  model: rootHealthListenerRetry.model,
+  driver: rootHealthListenerRetry.driver,
+  check: rootHealthListenerRetry.check,
+  calibrations: rootHealthListenerRetry.calibrations,
 })

@@ -4,6 +4,7 @@ import { type } from 'arktype'
 import { createLiveQueryCollection, eq, gt } from '../../src/query/index.js'
 import { createCollection } from '../../src/collection/index.js'
 import { mockSyncCollectionOptions } from '../utils.js'
+import type { IR } from '../../src/index.js'
 import type { OutputWithVirtual } from '../utils.js'
 
 // Sample user type for tests
@@ -38,6 +39,15 @@ function createUsersCollection() {
 
 describe(`Query Basic Types`, () => {
   const usersCollection = createUsersCollection()
+
+  test(`public property references expose an optional string source alias`, () => {
+    expectTypeOf<IR.PropRef[`sourceAlias`]>().toEqualTypeOf<
+      string | undefined
+    >()
+    expectTypeOf<ConstructorParameters<typeof IR.PropRef>[1]>().toEqualTypeOf<
+      string | undefined
+    >()
+  })
 
   test(`basic select query return type`, () => {
     const liveCollection = createLiveQueryCollection({

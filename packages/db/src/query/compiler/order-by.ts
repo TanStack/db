@@ -5,7 +5,6 @@ import {
 import { defaultComparator, makeComparator } from '../../utils/comparison.js'
 import {
   PropRef,
-  collectCollectionSources,
   followRef,
   getWhereExpression,
   isResidualWhere,
@@ -16,7 +15,8 @@ import {
   supportsOrderedIndexStructure,
   supportsOrderedRange,
 } from '../../utils/index-optimization.js'
-import { hasVirtualPropPath } from '../../virtual-props.js'
+import { hasVirtualPropPath, isVirtualPropName } from '../../virtual-props.js'
+import { formatIndexSelector } from '../../utils/index-advice.js'
 import { deepEquals } from '../../utils.js'
 import { devBuild } from '../../error-message.js'
 import { compileExpression } from './evaluators.js'
@@ -77,6 +77,7 @@ function warnOrderIndexFallback(
   options: CompareOptions,
   index?: IndexReader<string | number>,
 ): void {
+  if (path.length === 0) return
   if (devBuild() && process.env.NODE_ENV !== `production`) {
     const field = path.join(`.`)
     const prefix = `[TanStack DB]${collection.id ? ` [${collection.id}]` : ``} orderBy with limit`
@@ -93,19 +94,20 @@ function warnOrderIndexFallback(
       return
     }
     if (index) return
+    const selector = formatIndexSelector(path)
 
     const fieldIndexes = [...collection.indexes.values()].filter((candidate) =>
       candidate.matchesField(path),
     )
     let detail: string
     if (fieldIndexes.length === 0) {
-      detail = `requires an index on "${field}" for efficient lazy loading. Consider collection.createIndex((row) => row.${field}) or autoIndex: 'eager' with a defaultIndexType.`
+      detail = `requires an index on "${field}" for efficient lazy loading. Consider collection.createIndex((row) => ${selector}) or autoIndex: 'eager' with a defaultIndexType.`
     } else if (
       fieldIndexes.every(
         (candidate) => !candidate.matchesCompareOptions(options),
       )
     ) {
-      detail = `found an index on "${field}", but none uses the query's compareOptions (nulls: "${options.nulls}", stringSort: "${options.stringSort ?? `locale`}"${options.stringSort === `locale` ? `, including the same locale and localeOptions` : ``}). After importing BasicIndex from '@tanstack/db', use collection.createIndex((row) => row.${field}, { indexType: BasicIndex, options: { compareOptions: { direction: "asc", nulls: "${options.nulls}", stringSort: "${options.stringSort ?? `locale`}" } } }). Match the query's nulls and string collation, including any locale and localeOptions. The index direction may differ.`
+      detail = `found an index on "${field}", but none uses the query's compareOptions (nulls: "${options.nulls}", stringSort: "${options.stringSort ?? `locale`}"${options.stringSort === `locale` ? `, including the same locale and localeOptions` : ``}). After importing BasicIndex from '@tanstack/db', use collection.createIndex((row) => ${selector}, { indexType: BasicIndex, options: { compareOptions: { direction: "asc", nulls: "${options.nulls}", stringSort: "${options.stringSort ?? `locale`}" } } }). Match the query's nulls and string collation, including any locale and localeOptions. The index direction may differ.`
     } else {
       detail = `found an index on "${field}" with matching compareOptions, but none supports ordered lazy loading. Use an index with ordered range reads, one comparable value domain, and no custom comparator.`
     }
@@ -193,11 +195,6 @@ export function processOrderBy(
     rawQuery.from.type !== `unionFrom` &&
     rawQuery.from.type !== `unionAll`
   ) {
-    let index: IndexReader<string | number> | undefined
-    let followRefCollection: Collection | undefined
-    let orderByAlias: string = rawQuery.from.alias
-    let orderBySourceId: string | undefined
-
     // Try to create/find an index on the FIRST orderBy column for lazy loading
     const firstClause = orderByClause[0]!
     const firstOrderByExpression = firstClause.expression
@@ -207,25 +204,21 @@ export function processOrderBy(
         ? followRef(rawQuery, firstOrderByExpression, collection)
         : undefined
     if (firstOrderByExpression.type === `ref` && followRefResult) {
-      followRefCollection = followRefResult.collection
-      orderBySourceId = followRefResult.sourceId
-      const fieldName = followRefResult.path[0]
+      const { collection: followRefCollection, sourceId: orderBySourceId } =
+        followRefResult
       // The query's first source defines implicit string collation for the
       // whole order. Build the source index with that same resolved term so
       // provider admission cannot disagree with emitted query order.
       const compareOpts = buildCompareOptions(firstClause, collection)
 
-      if (fieldName) {
-        ensureIndexForField(
-          fieldName,
-          followRefResult.path,
-          followRefCollection,
-          compareOpts,
-          supportsOrderedIndexStructure,
-        )
-      }
+      ensureIndexForField(
+        followRefResult.path,
+        followRefCollection,
+        compareOpts,
+        supportsOrderedIndexStructure,
+      )
 
-      index = findIndexForField(
+      const index = findIndexForField(
         followRefCollection,
         followRefResult.path,
         compareOpts,
@@ -239,28 +232,30 @@ export function processOrderBy(
         index,
       )
 
-      orderByAlias =
-        firstOrderByExpression.path.length > 1
-          ? String(firstOrderByExpression.path[0])
-          : rawQuery.from.alias
-      orderBySourceId ??= collectCollectionSources(rawQuery).find(
-        (source) =>
-          source.alias === orderByAlias &&
-          source.collection === followRefCollection,
-      )?.sourceId
-    }
-
-    if (orderBySourceId && followRefResult) {
+      // The first segment is the evaluator's namespace for both a property
+      // and a whole-row reference. followRef resolved a nonempty reference.
+      const orderByAlias = firstOrderByExpression.path[0]!
       const sourceOrderBy = resolveOrderBy(
         orderByClause,
         collection.compareOptions,
       )
-      const sourceOrderIsDirect = orderByClause.every(({ expression }) => {
-        if (expression.type !== `ref`) return false
-        return (
-          followRef(rawQuery, expression, collection)?.sourceId ===
-          orderBySourceId
-        )
+      const sourceOrderIsDirect = sourceOrderBy.every((clause) => {
+        const { expression } = clause
+        const field =
+          expression.type === `ref`
+            ? followRef(rawQuery, expression, collection)
+            : undefined
+        const direct =
+          field?.sourceId === orderBySourceId && isProviderOrderPath(field.path)
+        if (direct) {
+          // The loader orders stored rows, using the same resolved field for
+          // authored and projected references.
+          clause.expression = new PropRef(
+            [field.alias!, ...field.path],
+            field.alias,
+          )
+        }
+        return direct
       })
       const extract = compileExpression(
         new PropRef(followRefResult.path),
@@ -277,12 +272,13 @@ export function processOrderBy(
             (alias) => alias !== orderByAlias,
           ),
         ) ?? false
+      const joins = rawQuery.join ?? []
       const joinedFilterSourceId =
         hasCrossAliasWhere &&
-        rawQuery.join?.length === 1 &&
-        rawQuery.join[0]!.type === `left` &&
-        rawQuery.join[0]!.from.type === `collectionRef`
-          ? rawQuery.join[0]!.from.sourceId
+        joins.length === 1 &&
+        joins[0]!.type === `left` &&
+        joins[0]!.from.type === `collectionRef`
+          ? joins[0]!.from.sourceId
           : undefined
 
       const info: OrderByOptimizationInfo = {
@@ -310,7 +306,7 @@ export function processOrderBy(
           // adds no row the prefix cannot place: inner and cross joins drop
           // root rows, and right, full and outer joins add joined rows whose
           // root match may sit past the prefix.
-          (rawQuery.join?.some(({ type }) => type !== `left`) ?? false) ||
+          joins.some(({ type }) => type !== `left`) ||
           (rawQuery.where?.some(isResidualWhere) ?? false) ||
           (hasCrossAliasWhere && joinedFilterSourceId === undefined) ||
           (rawQuery.fnWhere?.length ?? 0) > 0 ||
@@ -438,7 +434,12 @@ function resolveOrderBy(
   }))
 }
 
-function resolveCompareOptions(
+export function isProviderOrderPath(path: ReadonlyArray<string>): boolean {
+  const root = path[0]
+  return root !== undefined && !isVirtualPropName(root)
+}
+
+export function resolveCompareOptions(
   clause: OrderByClause,
   defaults: CollectionLike[`compareOptions`],
 ): CompareOptions {

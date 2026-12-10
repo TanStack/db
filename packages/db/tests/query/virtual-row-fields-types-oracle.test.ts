@@ -305,6 +305,8 @@ function rootQuery(shape: (typeof projections)[number], alias: string) {
   const base = `new Query().from({ ${alias}: rows })`
   if (shape === `functional-direct`)
     return `${base}.fn.select(({ ${alias} }) => ${alias})`
+  if (shape === `structured-direct`)
+    return `${base}.select(({ ${alias} }) => ${alias})`
   const select = shape.startsWith(`functional`) ? `fn.select` : `select`
   const result = shape.endsWith(`spread`)
     ? `{ ...${alias} }`

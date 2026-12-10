@@ -35,6 +35,14 @@ export async function awaitRestore(page: Page) {
 export const observe = (page: Page) =>
   page.evaluate(() => window.crossTab!.observe())
 
+export type NativeEvidenceOwner = {
+  engine: string
+  attach: (
+    name: string,
+    attachment: { body: string; contentType: string },
+  ) => Promise<void>
+}
+
 export async function closePages(context: BrowserContext) {
   const failures: Array<unknown> = []
   for (const page of context.pages()) {
@@ -57,6 +65,7 @@ export async function closePages(context: BrowserContext) {
 export async function withPages(
   context: BrowserContext,
   run: (events: Array<BrowserEvidence>, database: string) => Promise<void>,
+  owner?: NativeEvidenceOwner,
 ) {
   const events: Array<BrowserEvidence> = []
   const errors: Array<string> = []
@@ -76,9 +85,13 @@ export async function withPages(
     primary = error
   }
   const cleanup = await closePages(context)
-  await test.info().attach('native-evidence', {
+  const evidence = owner ?? {
+    engine: test.info().project.name,
+    attach: test.info().attach.bind(test.info()),
+  }
+  await evidence.attach('native-evidence', {
     body: JSON.stringify({
-      engine: test.info().project.name,
+      engine: evidence.engine,
       browserVersion: context.browser()!.version(),
       events,
       errors,

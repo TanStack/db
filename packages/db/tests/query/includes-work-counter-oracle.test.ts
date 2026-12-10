@@ -7,17 +7,36 @@ import {
   recordedAssertionJudgment,
   rejectAt,
 } from '../oracle-assertion-adapter.js'
-import { oracleProperty, oracleRuns } from '../oracle-config.js'
+import {
+  oracleProperty,
+  oracleRuns,
+  pass,
+  violation,
+} from '../oracle-config.js'
 import { createCollection } from '../../src/collection/index.js'
+import { withOracleCleanup } from '../utils.js'
+import { describeOracleCleanupError } from '../oracle-cleanup.js'
+import { selectWithSuggestedIndex } from '../index-advice-example-support.js'
+import { createDeferred } from '../../src/deferred.js'
+import {
+  SetWindowFindOneLimitError,
+  SetWindowRequiresOrderByError,
+} from '../../src/errors.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
+import { PropRef } from '../../src/query/ir.js'
 import {
   Query,
+  and,
+  coalesce,
   createLiveQueryCollection,
   eq,
   groupKeys,
+  gte,
   inArray,
   include,
+  lte,
   materialize,
+  subtract,
   toArray,
 } from '../../src/query/index.js'
 import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
@@ -43,6 +62,8 @@ import {
   payloadExamples,
   windowCase,
 } from './includes-work-counter-model-oracle.js'
+import type { Observation } from '../oracle-config.js'
+import type { IndexAdviceSelection } from '../index-advice-example-support.js'
 import type {
   ChildForm,
   WindowCase,
@@ -51,12 +72,298 @@ import type {
   WindowParent,
 } from './includes-work-counter-model-oracle.js'
 import type { Collection } from '../../src/collection/index.js'
+import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
 import type { LoadSubsetOptions } from '../../src/types.js'
 import type { Context, QueryBuilder } from '../../src/query/index.js'
 import type {
   SourceWork,
   WorkObservation,
 } from './includes-work-counter-support.js'
+
+/**
+ * Whole-row equality compares the references exposed by the Collection.
+ * Index creation proves no applicability: an index built from stored rows
+ * can hold different identities from the exposed rows. All index modes owe
+ * the same include and snapshot. The eager BTree advisor also owes useful
+ * acquisition work. A whole-row BTree over stored rows cannot serve this
+ * predicate, so creating it would charge setup and space for no usable lookup.
+ * A scan may report its work, but recommending that BTree gives the caller
+ * no way to improve the lookup.
+ */
+const wholeRowIndexModes = [`automatic`, `explicit`, `no index`] as const
+type WholeRowIndexHistory = {
+  indexing: (typeof wholeRowIndexModes)[number]
+  matching: boolean
+  key: number
+}
+const wholeRowIndexState = ({
+  indexing,
+  matching,
+}: Pick<WholeRowIndexHistory, `indexing` | `matching`>) =>
+  `${indexing}, ${matching ? `same reference` : `distinct reference`}`
+const wholeRowIndexCases = wholeRowIndexModes.flatMap((indexing) =>
+  [false, true].map((matching) => ({ indexing, matching })),
+)
+const requiredWholeRowIndex = new WeakMap<WholeRowIndexHistory, string>()
+const wholeRowIndexLaw = `Whole-row equality preserves reference identity in a correlated include and a Collection snapshot under every index choice. The planner neither builds an index that misses the published row nor recommends indexing when that cannot help.`
+oracleProperty({
+  id: `includes-work.whole-row-index`,
+  law: {
+    statement: wholeRowIndexLaw,
+    authority: `Live-query ARCHITECTURE.md, Identity and Physical planning and work. Objects compare by reference. Collection autoIndex applies to simple indexable expressions, and the lazy-demand fallback advises how to obtain an applicable index.`,
+    limits: `One eager parent and one on-demand child with a stable published row reference. Observe preload, a direct Collection snapshot, BTree registrations, and index advice across automatic, explicit, and absent indexes.`,
+  },
+  owns: [
+    `src/query/compiler/index.ts#compileQueryInternal`,
+    `src/indexes/auto-index.ts#ensureIndexForField`,
+    `src/utils/index-optimization.ts#findIndexForField`,
+    `src/query/live/subset-demand-controller.ts#SubsetDemandController.warnUnoptimized`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      indexing: fc.constantFrom(...wholeRowIndexModes),
+      matching: fc.boolean(),
+      key: fc.integer({ min: 0, max: 100 }),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: wholeRowIndexCases.map(wholeRowIndexState),
+    constructed: wholeRowIndexCases.flatMap((scenario) =>
+      Array.from({ length: 5 }, (_, i) => ({
+        name: `${wholeRowIndexState(scenario)}/${i}`,
+        enters: [wholeRowIndexState(scenario)],
+        build(sample: WholeRowIndexHistory) {
+          const history = { ...sample, ...scenario }
+          requiredWholeRowIndex.set(history, wholeRowIndexState(scenario))
+          return history
+        },
+      })),
+    ),
+  },
+  resolve(history) {
+    return { ...history, required: requiredWholeRowIndex.get(history) }
+  },
+  model({ matching, key }) {
+    const keys = matching ? [`child-${key}`] : []
+    return {
+      preload: [{ id: `parent`, keys }],
+      snapshot: keys,
+      unusableIndexes: 0,
+      indexAdvice: [],
+    }
+  },
+  async driver({ indexing, matching, key }, observe) {
+    const id = `child-${key}`
+    let chosen: { id: string } | undefined
+    let requestedExactIdentity = false
+    let phase = `preload`
+    const lookups: Array<{
+      phase: string
+      operation: string
+      choseReference: boolean
+      keys: Array<string>
+    }> = []
+    class ObservedIndex extends BTreeIndex<string> {
+      override lookup(
+        operation: Parameters<BTreeIndex<string>[`lookup`]>[0],
+        value: unknown,
+      ): Set<string> {
+        const result = super.lookup(operation, value)
+        lookups.push({
+          phase,
+          operation,
+          choseReference:
+            value === chosen ||
+            (Array.isArray(value) && value.includes(chosen)),
+          keys: [...result].sort(),
+        })
+        return result
+      }
+    }
+    const children = createCollection<{ id: string }, string>({
+      id: `whole-row-index-child`,
+      getKey: (row) => row.id,
+      autoIndex: indexing === `automatic` ? `eager` : `off`,
+      defaultIndexType: ObservedIndex,
+      syncMode: `on-demand`,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          begin()
+          write({ type: `insert`, value: { id } })
+          commit()
+          markReady()
+          return {
+            loadSubset({ where }) {
+              if (where && chosen) {
+                requestedExactIdentity ||=
+                  evaluateReferenceExpression(where, chosen) === true &&
+                  evaluateReferenceExpression(where, { ...chosen }) !== true
+              }
+              return true
+            },
+          }
+        },
+      },
+    })
+    const warnings = vi.spyOn(console, `warn`).mockImplementation(() => {})
+    const cleanup: Array<() => unknown> = [
+      () => children.cleanup(),
+      () => warnings.mockRestore(),
+    ]
+    await withOracleCleanup(async () => {
+      children.startSyncImmediate()
+      const exposed = children.get(id)
+      if (!exposed) throw new Error(`The fixture did not publish its child row`)
+      chosen = matching ? exposed : { ...exposed }
+      const parents = createSourceCollection(`whole-row-index-parent`, [
+        { id: `parent`, chosen },
+      ])
+      cleanup.unshift(() => parents.cleanup())
+      if (indexing === `explicit`) children.createIndex((row) => row)
+      const wholeRowIndexes = () =>
+        children
+          .getIndexMetadata()
+          .filter(
+            ({ expression }) =>
+              expression.type === `ref` && expression.path.length === 0,
+          )
+          .map(({ indexId }) => indexId)
+      const before = new Set(wholeRowIndexes())
+      const live = createLiveQueryCollection((q) =>
+        q.from({ parent: parents }).select(({ parent }) => ({
+          id: parent.id,
+          children: toArray(
+            q
+              .from({ child: children })
+              .where(({ child }) => eq(child, parent.chosen))
+              .select(({ child }) => ({ id: child.id })),
+          ),
+        })),
+      )
+      cleanup.unshift(() => live.cleanup())
+      await live.preload()
+      observe(
+        `preload`,
+        live.toArray.map((row) => ({
+          id: row.id,
+          keys: row.children.map((child) => child.id).sort(),
+        })),
+      )
+      phase = `snapshot`
+      const snapshot = children.currentStateAsChanges({
+        where: inArray(new PropRef([]), [chosen]),
+      })
+      observe(`snapshot`, snapshot?.map(({ key: rowKey }) => rowKey).sort())
+      observe(`lookup evidence`, [...lookups])
+      // A future index can serve this path if it preserves the public
+      // reference. Charge work only for a new index that misses that row.
+      const unusableIndexes = wholeRowIndexes().filter((indexId) => {
+        if (before.has(indexId)) return false
+        return !children.indexes.get(indexId)?.lookup(`in`, [exposed]).has(id)
+      })
+      observe(`whole-row index work`, unusableIndexes.length)
+      observe(
+        `whole-row index advice`,
+        warnings.mock.calls
+          .map(([message]) => String(message))
+          .filter(
+            (message) =>
+              message.includes(`[${children.id}]`) &&
+              /requires an index|createIndex|autoIndex/.test(message),
+          ),
+      )
+      if (
+        requestedExactIdentity &&
+        children.get(id) === exposed &&
+        before.size === (indexing === `explicit` ? 1 : 0)
+      )
+        observe(`reach`, wholeRowIndexState({ indexing, matching }))
+    }, cleanup)
+  },
+  check({ indexing, matching, required }, trace, expected) {
+    const reached = trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `reach` &&
+        value === (required ?? wholeRowIndexState({ indexing, matching })),
+    )
+    if (!reached)
+      return violation(
+        `whole-row demand`,
+        `The fixture did not request the stable reference promised by the history.`,
+        wholeRowIndexLaw,
+      )
+    const lookups = trace.find(
+      ({ checkpoint }) => checkpoint === `lookup evidence`,
+    )?.value
+    for (const checkpoint of [`preload`, `snapshot`] as const) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(expected[checkpoint]))
+        return violation(
+          `whole-row ${checkpoint}`,
+          `The index choice changed the reference-equality result.`,
+          wholeRowIndexLaw,
+          {
+            expected: expected[checkpoint],
+            actual: { rows: actual, lookups },
+          },
+        )
+    }
+    const indexWork = trace.find(
+      ({ checkpoint }) => checkpoint === `whole-row index work`,
+    )?.value
+    if (indexWork !== expected.unusableIndexes)
+      return violation(
+        `whole-row index work`,
+        `The query built a stored-row BTree that cannot serve published-reference equality.`,
+        wholeRowIndexLaw,
+        { actual: indexWork, expected: expected.unusableIndexes },
+      )
+    const advice = trace.find(
+      ({ checkpoint }) => checkpoint === `whole-row index advice`,
+    )?.value
+    if (JSON.stringify(advice) !== JSON.stringify(expected.indexAdvice))
+      return violation(
+        `whole-row index advice`,
+        `The fallback recommends an index that cannot serve the published row.`,
+        wholeRowIndexLaw,
+        { actual: advice, expected: expected.indexAdvice },
+      )
+    return pass
+  },
+  calibrations: [
+    ...wholeRowIndexCases.map((scenario) => ({
+      name: `${wholeRowIndexState(scenario)}: rejects missing whole-row reach`,
+      law: wholeRowIndexLaw,
+      history: { constructed: `${wholeRowIndexState(scenario)}/0` },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    {
+      name: `rejects an unusable eager index registration`,
+      law: wholeRowIndexLaw,
+      history: { constructed: `automatic, same reference/0` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `whole-row index work`
+            ? { ...entry, value: 1 }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects inapplicable index advice`,
+      law: wholeRowIndexLaw,
+      history: { constructed: `no index, same reference/0` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `whole-row index advice`
+            ? { ...entry, value: [`createIndex`] }
+            : entry,
+        ),
+    },
+  ],
+})
 
 /**
  * # Does unrelated source size increase correlated include work?
@@ -127,12 +434,13 @@ async function expectCorrelatedJoinWorkBound(
   oracleAssertion('includes work-counter-oracle comparison 113', () =>
     expect(scaled.result).toEqual(baseline.result),
   )
-  oracleAssertion('includes work-counter-oracle comparison 114', () =>
-    expect(baseline.sourceWork).toEqual(joinedBaselineWork),
-  )
-
   oracleAssertion('includes work-counter-oracle comparison 116', () =>
     expectSourceWorkBound(scaled.sourceWork, baseline.sourceWork),
+  )
+  // Exact baseline counts establish the receiving path. They remain a reach
+  // premise, separate from the scaled-work law comparison above.
+  expect(baseline.sourceWork, `correlated join baseline work reach`).toEqual(
+    joinedBaselineWork,
   )
 }
 
@@ -154,11 +462,11 @@ async function expectJoinTargetWorkBound(fillerCount: number): Promise<void> {
   oracleAssertion('includes work-counter-oracle comparison 132', () =>
     expect(scaled.result).toEqual(baseline.result),
   )
-  oracleAssertion('includes work-counter-oracle comparison 133', () =>
-    expect(baseline.sourceWork).toEqual(joinedBaselineWork),
-  )
   oracleAssertion('includes work-counter-oracle comparison 134', () =>
     expectSourceWorkBound(scaled.sourceWork, baseline.sourceWork),
+  )
+  expect(baseline.sourceWork, `join-target baseline work reach`).toEqual(
+    joinedBaselineWork,
   )
 }
 
@@ -180,11 +488,11 @@ async function expectJoinFreeWorkBound(fillerCount: number): Promise<void> {
   oracleAssertion('includes work-counter-oracle comparison 150', () =>
     expect(scaled.result).toEqual(baseline.result),
   )
-  oracleAssertion('includes work-counter-oracle comparison 151', () =>
-    expect(baseline.sourceWork).toEqual(joinFreeBaselineWork),
-  )
   oracleAssertion('includes work-counter-oracle comparison 152', () =>
     expectSourceWorkBound(scaled.sourceWork, baseline.sourceWork),
+  )
+  expect(baseline.sourceWork, `join-free baseline work reach`).toEqual(
+    joinFreeBaselineWork,
   )
 }
 
@@ -441,6 +749,202 @@ type WindowUnit = { key: string; rank: number; group: string }
 type ShownRow = { key: string; rank: number; group: string; kids: unknown }
 type ObservedKid = { id: string; grand?: Iterable<{ id: string }> }
 
+// Only the outer ordered query owns a movable window. A findOne admits its
+// compiled width, including zero. The driver checks the public receipt and
+// rows after an accepted move and the synchronous Error of a rejected one.
+const windowKinds = [
+  'many',
+  'ordered-many',
+  'computed-many',
+  'grouped-includes',
+  'ordered-one',
+  'unordered-one',
+  'zero-one',
+] as const
+type WindowAdmissionKind = (typeof windowKinds)[number]
+type WindowAdmission = {
+  kind: WindowAdmissionKind
+  offset: number | undefined
+  limit: number | undefined
+  size: number
+}
+const admissionWidth = (kind: WindowAdmissionKind) =>
+  kind === 'many'
+    ? undefined
+    : kind === 'ordered-many' || kind === 'computed-many' || kind === 'grouped-includes'
+      ? 2
+      : kind === 'zero-one'
+        ? 0
+        : 1
+const admissionRows = (size: number) =>
+  Array.from({ length: size }, (_, rank) => ({ id: `row-${rank}`, rank }))
+const admissionCase = fc.record({
+  kind: fc.constantFrom(...windowKinds),
+  offset: fc.option(fc.integer({ min: 0, max: 3 }), { nil: undefined }),
+  limit: fc.option(fc.integer({ min: 0, max: 3 }), { nil: undefined }),
+  size: fc.integer({ min: 2, max: 5 }),
+})
+
+oracleProperty({
+  id: 'includes-work.window-admission',
+  law: {
+    statement:
+      'The outer query admits only its own legal window, preserving its rows and bounds after a rejected request.',
+    authority:
+      'ARCHITECTURE.md, Atomic window publication and Physical planning and work.',
+    limits:
+      'Eager rows with distinct numeric ranks, plain and findOne queries, with omitted or small nonnegative bounds.',
+  },
+  owns: [
+    'src/query/compiler/order-by.ts#processOrderBy',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
+  ],
+  histories: {
+    arbitrary: admissionCase,
+    runs: 40,
+    fixedSeeds: [2137],
+    states: windowKinds,
+    constructed: windowKinds.map((kind) => ({
+      name: kind,
+      enters: [kind],
+      build: (history: WindowAdmission) => ({
+        ...history,
+        kind,
+        limit:
+          kind === 'ordered-many' || kind === 'computed-many' || kind === 'grouped-includes'
+            ? history.limit === 2 || history.limit === undefined
+              ? 1
+              : history.limit
+            : history.limit,
+      }),
+    })),
+  },
+  resolve: (history) => history,
+  model: (history) => {
+    const width = admissionWidth(history.kind)
+    const offset = history.offset ?? 0
+    const single = width === 0 || width === 1
+    const outcome =
+      width === undefined || (history.kind === 'unordered-one' && offset > 0)
+        ? 'requires-order'
+        : single && history.limit !== undefined && history.limit !== width
+          ? 'find-one-limit'
+          : 'accepted'
+    const impliedOffset = outcome === 'accepted' ? offset : 0
+    const impliedLimit =
+      outcome === 'accepted' ? (history.limit ?? width) : width
+    const originalSize = history.kind === 'unordered-one' ? 1 : history.size
+    return {
+      outcome,
+      window:
+        impliedLimit === undefined
+          ? undefined
+          : { offset: impliedOffset, limit: impliedLimit },
+      ids: admissionRows(originalSize)
+        .slice(
+          impliedOffset,
+          impliedLimit === undefined ? undefined : impliedOffset + impliedLimit,
+        )
+        .map(({ id }) => id),
+    }
+  },
+  driver: async (history, observe) => {
+    const rows = createSourceCollection(
+      'window admission rows',
+      admissionRows(history.kind === 'unordered-one' ? 1 : history.size),
+    )
+    const construct = () =>
+      createLiveQueryCollection((q) => {
+        const root = q.from({ row: rows })
+        if (history.kind === 'many') return root
+        if (history.kind === 'unordered-one') return root.findOne()
+        const ordered = root.orderBy(({ row }) =>
+          history.kind === 'computed-many' ? subtract(row.rank, 0) : row.rank,
+        )
+        if (history.kind === 'grouped-includes')
+          return ordered.limit(2).select(({ row }) => ({
+            id: row.id,
+            children: toArray(q.from({ child: rows }).where(({ child }) => eq(child.id, row.id))
+              .orderBy(({ child }) => child.rank).limit(1)),
+          }))
+        if (history.kind === 'ordered-many' || history.kind === 'computed-many')
+          return ordered.limit(2)
+        return history.kind === 'zero-one'
+          ? ordered.limit(0).findOne()
+          : ordered.findOne()
+      })
+    let result: ReturnType<typeof construct> | undefined
+    try {
+      try {
+        result = construct()
+        await result.preload()
+      } catch (error) {
+        observe('initial readiness failure', {
+          message: error instanceof Error ? error.message : String(error),
+        })
+        return
+      }
+      if (result.isReady()) observe('reach', history.kind)
+      let outcome = 'accepted'
+      let pending: true | Promise<void> | undefined
+      try {
+        pending = result.utils.setWindow({
+          offset: history.offset,
+          limit: history.limit,
+        })
+      } catch (error) {
+        outcome =
+          error instanceof SetWindowFindOneLimitError
+            ? 'find-one-limit'
+            : error instanceof SetWindowRequiresOrderByError
+              ? 'requires-order'
+              : 'other-error'
+      }
+      if (pending instanceof Promise) {
+        try {
+          await pending
+        } catch {
+          outcome = 'async rejection'
+        }
+      } else if (outcome === 'accepted' && pending !== true)
+        outcome = 'missing receipt'
+      observe('window receipt', {
+        outcome,
+        window: result.utils.getWindow(),
+        ids: result.toArray.map(({ id }) => id),
+      })
+    } finally {
+      await runCleanups([() => result?.cleanup(), () => rows.cleanup()])
+    }
+  },
+  check: (_history, trace, expected) => {
+    const failure = trace.find(
+      ({ checkpoint }) => checkpoint === 'initial readiness failure',
+    )
+    if (failure)
+      return violation(
+        'initial readiness',
+        'The authored query could not reach its initial window.',
+        'outer window admission',
+        { actual: failure.value, expected: `initial window readiness` },
+      )
+    const receipt = trace.find(
+      ({ checkpoint }) => checkpoint === 'window receipt',
+    )?.value
+    return JSON.stringify(receipt) === JSON.stringify(expected)
+      ? pass
+      : violation(
+          'window receipt',
+          'window admission or retained rows differ',
+          'outer window admission',
+          {
+            actual: receipt,
+            expected,
+          },
+        )
+  },
+})
+
 /** The rows the window may show: parents, or distinct (rank, group) pairs. */
 function windowUnits(
   parents: Iterable<WindowParent>,
@@ -518,7 +1022,10 @@ function observeKids(kids: unknown, form: ChildForm): unknown {
  * a later change only for a sent row or a row a served predicate matches.
  * `work` counts the rows its loads serve, not forwarded changes.
  */
-function createOnDemandChildren(initial: Array<WindowChild>) {
+function createOnDemandChildren<TChild extends WindowChild>(
+  initial: Array<TChild>,
+  automaticIndex = false,
+) {
   const truth = new Map(initial.map((child) => [child.id, child]))
   const sent = new Set<string>()
   const wheres: Array<LoadSubsetOptions[`where`]> = []
@@ -526,23 +1033,23 @@ function createOnDemandChildren(initial: Array<WindowChild>) {
   let controls:
     | {
         begin: () => void
-        write: (message: {
-          type: `insert` | `delete`
-          value: WindowChild
-        }) => void
+        write: (message: { type: `insert` | `delete`; value: TChild }) => void
         commit: () => unknown
       }
     | undefined
-  const matches = (where: LoadSubsetOptions[`where`], row: WindowChild) =>
+  const matches = (where: LoadSubsetOptions[`where`], row: TChild) =>
     where === undefined ||
     evaluateReferenceExpression(
       where as Parameters<typeof evaluateReferenceExpression>[0],
       row,
     ) === true
-  const collection = createCollection<WindowChild, string>({
+  const collection = createCollection<TChild, string>({
     id: `window-children-on-demand-${nextCollectionId++}`,
     getKey: (row) => row.id,
     syncMode: `on-demand`,
+    ...(automaticIndex
+      ? { autoIndex: `eager` as const, defaultIndexType: BTreeIndex }
+      : {}),
     startSync: true,
     sync: {
       sync: ({ begin, write, commit, markReady }) => {
@@ -572,7 +1079,14 @@ function createOnDemandChildren(initial: Array<WindowChild>) {
   return {
     collection,
     work: () => work,
-    change: (type: `insert` | `delete`, row: WindowChild) => {
+    servedKeys: () => [...sent].sort(),
+    requestedGroups: () =>
+      wheres.map((where) => [
+        ...new Set(
+          initial.filter((row) => matches(where, row)).map((row) => row.group),
+        ),
+      ]),
+    change: (type: `insert` | `delete`, row: TChild) => {
       if (type === `insert`) truth.set(row.id, row)
       else truth.delete(row.id)
       const forward =
@@ -587,6 +1101,1429 @@ function createOnDemandChildren(initial: Array<WindowChild>) {
     },
   }
 }
+
+// A named key can start static demand before the parent provider responds only
+// for a one-row findOne with one named group and no authored offset. The
+// explicit zero offset has the same final row but takes the ordinary route.
+// A zero limit shows no parent, so it must create no static child demand.
+const findOneDemandLaw = `A findOne starts static include demand for a sole named group with no authored offset. A zero limit creates no child demand. With multiple named groups or an authored offset it requests only the shown parent's group after the parent rows apply.`
+const findOneDemandModes = [
+  `one group without offset`,
+  `two groups without offset`,
+  `one group with explicit zero offset`,
+  `one group with zero limit`,
+] as const
+type FindOneDemandMode = (typeof findOneDemandModes)[number]
+type FindOneDemandHistory = {
+  mode: FindOneDemandMode
+  suffix: number
+  firstGroupWins: boolean
+}
+
+const requiredFindOneMode = new WeakMap<FindOneDemandHistory, string>()
+
+oracleProperty({
+  id: `includes-work.find-one-static-demand`,
+  law: {
+    statement: findOneDemandLaw,
+    authority: `Live-query ARCHITECTURE.md, Coherent publication, the findOne and static child demand rules.`,
+    limits: `A top-level findOne with limit zero or one, zero or omitted authored offset, one or two named groups, and one child per group. Controlled on-demand adapters expose request groups before the first parent response and after preload.`,
+  },
+  owns: [
+    `src/query/compiler/index.ts#compileQueryInternal`,
+    `src/query/compiler/joins.ts#registerLazyDemandPlan`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      mode: fc.constantFrom(...findOneDemandModes),
+      suffix: fc.integer({ min: 0, max: 100 }),
+      firstGroupWins: fc.boolean(),
+    }),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: findOneDemandModes,
+    constructed: findOneDemandModes.flatMap((mode) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        name: `${mode}/${index}`,
+        enters: [mode],
+        build: (sample: FindOneDemandHistory) => {
+          const history = { ...sample, mode }
+          requiredFindOneMode.set(history, mode)
+          return history
+        },
+      })),
+    ),
+  },
+  resolve(history) {
+    const { mode, suffix, firstGroupWins } = history
+    const groups = [`group-${suffix}`, `group-${suffix + 1}`]
+    const rankedGroups = firstGroupWins ? groups : [...groups].reverse()
+    return {
+      mode,
+      requiredMode: requiredFindOneMode.get(history),
+      parents: rankedGroups.map((group, rank) => ({
+        id: `parent-${suffix}-${rank}`,
+        rank,
+        group,
+      })),
+      children: groups.map((group, n) => ({ id: `child-${group}`, group, n })),
+      namedGroups:
+        mode === `two groups without offset` ? groups : groups.slice(0, 1),
+    }
+  },
+  model({ mode, parents, children, namedGroups }) {
+    // Public keys and ranks give the same order for this fixture. One parent
+    // survives the named-group filter and the one-row selection.
+    const winner = parents
+      .filter(({ group }) => namedGroups.includes(group))
+      .sort((a, b) => a.rank - b.rank)[0]!
+    const empty = mode === `one group with zero limit`
+    const requests = empty ? [] : [[winner.group]]
+    return {
+      held: {
+        parentPending: empty ? null : true,
+        requests: mode === `one group without offset` ? requests : [],
+      },
+      ready: {
+        requests,
+        rows: empty
+          ? []
+          : [
+              {
+                id: winner.id,
+                kids: children
+                  .filter(({ group }) => group === winner.group)
+                  .map(({ id }) => id),
+              },
+            ],
+      },
+    }
+  },
+  async driver({ mode, parents, children, namedGroups }, observe) {
+    const parentRequested = createDeferred<void>()
+    const releaseParent = createDeferred<void>()
+    const parentSource = createCollection<WindowParent, string>({
+      getKey: (row) => row.id,
+      syncMode: `on-demand`,
+      autoIndex: `eager`,
+      defaultIndexType: BTreeIndex,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          markReady()
+          return {
+            async loadSubset({ where, limit, offset = 0, signal }) {
+              parentRequested.resolve()
+              await releaseParent.promise
+              if (signal?.aborted) return
+              const page = parents
+                .filter(
+                  (row) =>
+                    !where || evaluateReferenceExpression(where, row) === true,
+                )
+                .slice(offset, limit === undefined ? undefined : offset + limit)
+              begin()
+              for (const value of page)
+                if (!parentSource.has(value.id))
+                  write({ type: `insert`, value })
+              await commit()
+            },
+          }
+        },
+      },
+    })
+    const childSource = createOnDemandChildren(children)
+    childSource.collection.createIndex((row) => row.group, {
+      indexType: BTreeIndex,
+    })
+    const buildLive = () =>
+      createLiveQueryCollection((q) => {
+        const named = q
+          .from({ parent: parentSource })
+          .where(({ parent }) =>
+            namedGroups.length === 1
+              ? eq(parent.group, namedGroups[0])
+              : inArray(parent.group, namedGroups),
+          )
+        const root =
+          mode === `one group with explicit zero offset`
+            ? named.orderBy(({ parent }) => parent.rank).offset(0)
+            : mode === `one group with zero limit`
+              ? named.limit(0)
+              : named
+        return root
+          .select(({ parent }) => ({
+            id: parent.id,
+            kids: toArray(
+              q
+                .from({ child: childSource.collection })
+                .where(({ child }) => eq(child.group, parent.group))
+                .select(({ child }) => ({ id: child.id })),
+            ),
+          }))
+          .findOne()
+      })
+    let live: ReturnType<typeof buildLive> | undefined
+    let preload: Promise<void> | undefined
+    try {
+      live = buildLive()
+      const preloadState = { settled: false }
+      preload = live.preload().finally(() => {
+        preloadState.settled = true
+      })
+      // Drain startup work with the provider reply still held. The gate and
+      // source snapshot establish the request stage without an elapsed-time bound.
+      await Promise.race([parentRequested.promise, preload])
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      const parentPending =
+        !parentRequested.isPending() &&
+        releaseParent.isPending() &&
+        parentSource.size === 0 &&
+        !preloadState.settled
+      observe(`held`, {
+        // Root acquisition timing for an empty window is not promised here.
+        parentPending:
+          mode === `one group with zero limit` ? null : parentPending,
+        requests: childSource.requestedGroups(),
+      })
+      if (
+        parentPending ||
+        (mode === `one group with zero limit` && preloadState.settled)
+      )
+        observe(`reach`, mode)
+      releaseParent.resolve()
+      await preload
+      observe(`ready`, {
+        requests: childSource.requestedGroups(),
+        rows: live.toArray.map(({ id, kids }) => ({
+          id,
+          kids: kids.map((row) => row.id),
+        })),
+      })
+    } catch (error) {
+      observe(
+        `query failure`,
+        error instanceof Error ? error.message : String(error),
+      )
+    } finally {
+      releaseParent.resolve()
+      await preload?.catch(() => undefined)
+      await runCleanups([
+        () => live?.cleanup(),
+        () => childSource.collection.cleanup(),
+        () => parentSource.cleanup(),
+      ])
+    }
+  },
+  check({ mode, requiredMode }, trace, expected) {
+    const failure = trace.find(
+      ({ checkpoint }) => checkpoint === `query failure`,
+    )
+    if (failure)
+      return violation(
+        `query failure`,
+        `A valid findOne with includes must reach readiness.`,
+        findOneDemandLaw,
+        { expected: `successful preload`, actual: failure.value },
+      )
+    for (const checkpoint of [`held`, `ready`] as const) {
+      const actual = trace.find(
+        (event) => event.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(expected[checkpoint]))
+        return violation(
+          checkpoint,
+          `The child provider received different findOne demand.`,
+          findOneDemandLaw,
+          { actual, expected: expected[checkpoint] },
+        )
+    }
+    return trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `reach` && value === (requiredMode ?? mode),
+    )
+      ? pass
+      : violation(
+          `held`,
+          `The parent acquisition must be held at the observation.`,
+          findOneDemandLaw,
+        )
+  },
+  calibrations: findOneDemandModes.map((mode) => ({
+    name: `${mode}: rejects missing held parent reach`,
+    law: findOneDemandLaw,
+    history: { constructed: `${mode}/0` },
+    corrupt: (trace) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/** A source predicate narrows acquisition as well as the resulting rows.
+ * Three provider rows share the requested correlation; only the middle value
+ * satisfies equality or both range bounds. A fourth row has that static value
+ * under another correlation. Losing a bound or correlation therefore increases
+ * served rows even if later graph filtering repairs the final result. Direct,
+ * QueryRef and result-union sources share this work judgment. These controlled
+ * sources promise the predicate semantics; no transport capability is inferred.
+ */
+const staticPredicateState = `filtered include loaded`
+const staticPredicateShapes = [
+  `direct`,
+  `direct bounded include`,
+  `same alias`,
+  `renamed alias`,
+  `result union`,
+  `populated result union`,
+  `projected result union`,
+  `result union with an opaque branch`,
+  `result union with a bounded branch`,
+  `result union with a bounded match`,
+] as const
+type StaticPredicateHistory = {
+  key: number
+  shape: (typeof staticPredicateShapes)[number]
+  predicate: `equality` | `range conjunction`
+}
+const staticPredicateReach = ({
+  shape,
+  predicate,
+}: Pick<StaticPredicateHistory, `shape` | `predicate`>) =>
+  shape === `direct` && predicate === `equality`
+    ? staticPredicateState
+    : `${shape}/${predicate}: ${staticPredicateState}`
+const staticPredicateCases = staticPredicateShapes.flatMap((shape) =>
+  ([`equality`, `range conjunction`] as const).map((predicate) => ({
+    shape,
+    predicate,
+  })),
+)
+const staticPredicateConstructions = staticPredicateCases.flatMap((scenario) =>
+  Array.from({ length: 5 }, (_, index) => ({
+    scenario,
+    name: `${staticPredicateReach(scenario)}/${index}`,
+  })),
+)
+const requiredStaticPredicate = new WeakMap<StaticPredicateHistory, string>()
+const staticPredicateLaw = `A directly loadable include preserves its static source predicate when acquiring its correlation keys.`
+oracleProperty({
+  id: `includes-work.static-predicate-acquisition`,
+  law: {
+    statement: staticPredicateLaw,
+    authority: `Live-query ARCHITECTURE.md, Demand grouping and ownership, Physical planning and work, and normative work law 12.`,
+    limits: `One eager parent and finite cold source rows. Equality and a two-sided numeric range reject neighboring values. Direct, same-alias and renamed QueryRef sources plus result unions preserve the static predicate. The union branches may be empty, export different stored fields, or project a computed field or a bounded relation before outer correlation. A downstream projection may rename the exposed union field. Observes served source keys and public children after preload.`,
+  },
+  owns: [
+    `src/query/compiler/index.ts#compileQueryInternal`,
+    `src/query/compiler/joins.ts#processSource`,
+    `src/query/compiler/lazy-targets.ts#getLazyLoadTargets`,
+    `src/query/ir.ts#followRef`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      key: fc.integer({ min: -20, max: 20 }),
+      shape: fc.constantFrom(...staticPredicateShapes),
+      predicate: fc.constantFrom(
+        `equality` as const,
+        `range conjunction` as const,
+      ),
+    }),
+    runs: 20,
+    fixedSeeds: [2326],
+    states: staticPredicateCases.map(staticPredicateReach),
+    constructed: staticPredicateConstructions.map(({ scenario, name }) => ({
+      name,
+      enters: [staticPredicateReach(scenario)],
+      build(sample: StaticPredicateHistory) {
+        const history = { ...sample, ...scenario }
+        requiredStaticPredicate.set(history, staticPredicateReach(scenario))
+        return history
+      },
+    })),
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredState: requiredStaticPredicate.get(history),
+  }),
+  model: ({ key, shape }) => {
+    const peerMatches =
+      shape === `populated result union` ||
+      shape === `projected result union` ||
+      shape === `result union with an opaque branch` ||
+      shape === `result union with a bounded match`
+    // A window needs its entire static domain. A computed value also needs
+    // that domain because a missing stored field can still produce a match.
+    const needsPeerDomain =
+      shape === `result union with a bounded branch` ||
+      shape === `result union with a bounded match` ||
+      shape === `result union with an opaque branch`
+    return {
+      rows: peerMatches ? [`child-${key}`, `peer-${key}`] : [`child-${key}`],
+      allowedServed: [
+        `child-${key}`,
+        ...(peerMatches || needsPeerDomain ? [`peer-${key}`] : []),
+        ...(needsPeerDomain ? [`other-peer-${key}`] : []),
+      ],
+    }
+  },
+  async driver({ key, shape, predicate }, observe) {
+    const parents = createSourceCollection(`static-filter-parent`, [
+      { id: `parent`, rank: 0, group: `shared` },
+    ])
+    const children = createOnDemandChildren(
+      [
+        ...[key - 1, key, key + 1].map((n) => ({
+          id: `child-${n}`,
+          group: `shared`,
+          peerGroup: `other`,
+          n,
+        })),
+        { id: `other-${key}`, group: `other`, peerGroup: `other`, n: key },
+        {
+          id: `peer-${key}`,
+          group: `other`,
+          peerGroup:
+            shape === `result union with an opaque branch` ? null : `shared`,
+          n: key + 10,
+        },
+        {
+          id: `other-peer-${key}`,
+          group: `other`,
+          peerGroup: `other`,
+          n: key + 10,
+        },
+      ],
+      true,
+    )
+    const construct = () =>
+      createLiveQueryCollection((q) =>
+        q.from({ parent: parents }).select(({ parent }) => {
+          if (shape === `direct` || shape === `direct bounded include`) {
+            const correlated = q
+              .from({ child: children.collection })
+              .where(({ child }) => eq(child.group, parent.group))
+              .where(({ child }) =>
+                predicate === `equality`
+                  ? eq(child.n, key)
+                  : and(gte(child.n, key), lte(child.n, key)),
+              )
+            // This window belongs to the include itself. The child must
+            // acquire its correlation before choosing its first result.
+            const childQuery =
+              shape === `direct bounded include`
+                ? correlated
+                    .orderBy(({ child }) => coalesce(child.id, ``), `desc`)
+                    .limit(1)
+                : correlated
+            return {
+              id: parent.id,
+              children: toArray(
+                childQuery.select(({ child }) => ({ id: child.id })),
+              ),
+            }
+          }
+          const filtered = q
+            .from({ child: children.collection })
+            .where(({ child }) =>
+              predicate === `equality`
+                ? eq(child.n, key)
+                : and(gte(child.n, key), lte(child.n, key)),
+            )
+            .select(({ child }) => ({
+              id: child.id,
+              group: child.group,
+              n: child.n,
+            }))
+          if (shape === `same alias`)
+            return {
+              id: parent.id,
+              children: toArray(
+                q
+                  .from({ child: filtered })
+                  .where(({ child }) => eq(child.group, parent.group))
+                  .select(({ child }) => ({ id: child.id })),
+              ),
+            }
+          if (shape === `renamed alias`)
+            return {
+              id: parent.id,
+              children: toArray(
+                q
+                  .from({ selected: filtered })
+                  .where(({ selected }) => eq(selected.group, parent.group))
+                  .select(({ selected }) => ({ id: selected.id })),
+              ),
+            }
+          const peerQuery = q
+            .from({ peer: children.collection })
+            .where(({ peer }) =>
+              eq(peer.n, shape === `result union` ? key - 100 : key + 10),
+            )
+            .select(({ peer }) => ({
+              id: peer.id,
+              group:
+                shape === `result union with an opaque branch`
+                  ? coalesce(peer.peerGroup, `shared`)
+                  : peer.peerGroup,
+              n: peer.n,
+            }))
+          // The computed order picks one peer row before outer correlation.
+          // Reversing it makes the bounded branch contribute a public child.
+          const peerBranch =
+            shape === `result union with a bounded branch` ||
+            shape === `result union with a bounded match`
+              ? peerQuery
+                  .orderBy(
+                    ({ peer: row }) => coalesce(row.id, ``),
+                    shape === `result union with a bounded match`
+                      ? `desc`
+                      : `asc`,
+                  )
+                  .limit(1)
+              : peerQuery
+          const combined = q.unionAll(filtered, peerBranch)
+          if (shape === `projected result union`) {
+            const projected = combined.select(({ id, group }) => ({
+              id,
+              division: group,
+            }))
+            return {
+              id: parent.id,
+              children: toArray(
+                q
+                  .from({ selected: projected })
+                  .where(({ selected }) => eq(selected.division, parent.group))
+                  .select(({ selected }) => ({ id: selected.id })),
+              ),
+            }
+          }
+          return {
+            id: parent.id,
+            children: toArray(
+              q
+                .from({ selected: combined })
+                .where(({ selected }) => eq(selected.group, parent.group))
+                .select(({ selected }) => ({ id: selected.id })),
+            ),
+          }
+        }),
+      )
+    let live: ReturnType<typeof construct> | undefined
+    await withOracleCleanup(async () => {
+      try {
+        live = construct()
+        await live.preload()
+        observe(`applied`, {
+          rows: live.toArray
+            .flatMap(({ children: rows }) => rows.map(({ id }) => id))
+            .sort(),
+          served: children.servedKeys(),
+        })
+        if (live.size === 1 && children.work() > 0)
+          observe(`reach`, staticPredicateReach({ shape, predicate }))
+      } catch (error) {
+        observe(
+          `query failure`,
+          error instanceof Error ? error.message : String(error),
+        )
+      }
+    }, [
+      () => live?.cleanup(),
+      () => children.collection.cleanup(),
+      () => parents.cleanup(),
+    ])
+  },
+  check({ shape, predicate, requiredState }, trace, expected) {
+    const actual = trace.find(({ checkpoint }) => checkpoint === `applied`)
+      ?.value as { rows: Array<string>; served: Array<string> } | undefined
+    const failure = trace.find(
+      ({ checkpoint }) => checkpoint === `query failure`,
+    )
+    return !failure &&
+      actual !== undefined &&
+      JSON.stringify(actual.rows) === JSON.stringify(expected.rows) &&
+      actual.served.every((key) => expected.allowedServed.includes(key)) &&
+      trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` &&
+          value ===
+            (requiredState ?? staticPredicateReach({ shape, predicate })),
+      )
+      ? pass
+      : violation(
+          `applied`,
+          `The include acquired rows outside its static source predicate.`,
+          staticPredicateLaw,
+          { actual: failure?.value ?? actual, expected },
+        )
+  },
+  calibrations: staticPredicateConstructions.map(({ name }) => ({
+    name: `${name}: rejects missing provider reach`,
+    law: staticPredicateLaw,
+    history: { constructed: name },
+    corrupt: (trace) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+// A missing correlation index can still produce complete rows. Its fallback
+// diagnostic identifies the child Collection where the caller can add one.
+// The suggested selector must read the authored correlation field. Opposite
+// decoys distinguish a literal dotted name from traversal of a nested path.
+// The real subscription's fallback callback is also a receiving boundary for
+// the diagnostic's host mode. Production and processless delivery stay silent;
+// they must still admit the same rows. The callback wrapper changes only the
+// host while that synchronous diagnostic runs, not provider or graph timing.
+const correlationIndexes = [
+  'present',
+  'absent',
+  'automatic',
+  'automatic empty field',
+  'present empty field',
+  'absent empty field',
+  'absent dotted field',
+  'absent nested field',
+  'absent escaped field',
+  'null correlation',
+  'undefined correlation',
+] as const
+type CorrelationIndex = (typeof correlationIndexes)[number]
+const correlationDiagnosticModes = [
+  `development`,
+  `production`,
+  `without process`,
+] as const
+type CorrelationDiagnosticHistory = {
+  index: CorrelationIndex
+  key: number
+  environment: (typeof correlationDiagnosticModes)[number]
+}
+const quietCorrelationDiagnosticModes = [
+  `production`,
+  `without process`,
+] as const
+const correlationDiagnosticState = (environment: string) =>
+  `${environment} correlation fallback`
+type DiagnosticChild = WindowChild & {
+  named: { group: string }
+  [field: string]: unknown
+}
+const requiredCorrelationIndex = new WeakMap<
+  CorrelationDiagnosticHistory,
+  string
+>()
+
+oracleProperty({
+  id: 'includes-work.correlation-index-diagnostic',
+  law: {
+    statement:
+      'In development a missing correlation index warns once for the fallback plan, identifies its source Collection, and suggests a selector that reads the authored child field. Production or processless diagnostic delivery stays silent and admits the same rows. An explicit or automatically created index serves the plan without that warning. A nullish correlation supplies an empty include without keyed provider work.',
+    authority:
+      'Live-query ARCHITECTURE.md, Physical planning and work. The existing join fallback diagnostic tells callers where to add the missing index. The 2026-10-08 development-only diagnostic decision and frozen catalog, described by production-error-messages-oracle.test.ts, require host suppression.',
+    limits:
+      'One ordered parent and one on-demand include with two successive keys. Child paths include ordinary, empty, literal dotted and escaped names and a two-segment nested path. Host mode is controlled at the real subscription fallback callback; this is not a bundled-browser witness.',
+  },
+  owns: [
+    'src/query/compiler/joins.ts#registerLazyDemandPlan',
+    'src/query/compiler/index.ts#compileQueryInternal',
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.warnUnoptimized',
+    'src/utils/index-advice.ts#formatIndexSelector',
+  ],
+  histories: {
+    arbitrary: fc.record({
+      index: fc.constantFrom(...correlationIndexes),
+      key: fc.integer({ min: 0, max: 100 }),
+      environment: fc.constantFrom(...correlationDiagnosticModes),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: [
+      ...correlationIndexes,
+      ...quietCorrelationDiagnosticModes.map(correlationDiagnosticState),
+    ],
+    constructed: [
+      ...correlationIndexes.flatMap((index) =>
+        Array.from({ length: 5 }, (_, builder) => ({
+          name: `${index}/${builder}`,
+          enters: [index],
+          build: (sample: CorrelationDiagnosticHistory) => {
+            const history: CorrelationDiagnosticHistory = {
+              ...sample,
+              index,
+              environment: `development`,
+            }
+            requiredCorrelationIndex.set(history, index)
+            return history
+          },
+        })),
+      ),
+      ...quietCorrelationDiagnosticModes.flatMap((environment) =>
+        Array.from({ length: 5 }, (_, builder) => ({
+          name: `${correlationDiagnosticState(environment)}/${builder}`,
+          enters: [correlationDiagnosticState(environment)],
+          build: (sample: CorrelationDiagnosticHistory) => {
+            const history: CorrelationDiagnosticHistory = {
+              ...sample,
+              index: `absent`,
+              environment,
+            }
+            requiredCorrelationIndex.set(
+              history,
+              correlationDiagnosticState(environment),
+            )
+            return history
+          },
+        })),
+      ),
+    ],
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredIndex: requiredCorrelationIndex.get(history),
+  }),
+  model: ({ index, key, environment }) => {
+    const nullish =
+      index === 'null correlation' || index === 'undefined correlation'
+    const warns = index.startsWith('absent') && environment === `development`
+    return {
+      rows: nullish ? [] : [`child-${key}`, `child-${key + 1}`],
+      warnings: warns ? [true] : [],
+      requests: nullish ? [] : [[`group-${key}`], [`group-${key + 1}`]],
+      manualSelection: warns
+        ? JSON.stringify([`group-${key}`, `group-${key + 1}`])
+        : null,
+    }
+  },
+  async driver({ index, key, environment }, observe) {
+    const nested = index === 'absent nested field'
+    const field = index.endsWith('empty field')
+      ? ''
+      : nested || index === 'absent dotted field'
+        ? 'named.group'
+        : index === 'absent escaped field'
+          ? `quote"route\\${key}`
+          : 'group'
+    const parentRows = [key, key + 1].map((rank) => ({
+      id: `parent-${rank}`,
+      rank,
+      group:
+        index === 'null correlation'
+          ? null
+          : index === 'undefined correlation'
+            ? undefined
+            : `group-${rank}`,
+    }))
+    const parents = createSourceCollection(
+      'correlation diagnostic parents',
+      parentRows,
+    )
+    const childRows = parentRows.map(({ rank }): DiagnosticChild => ({
+      id: `child-${rank}`,
+      group: `group-${rank}`,
+      [field]: nested ? `decoy-${rank}` : `group-${rank}`,
+      named: { group: nested ? `group-${rank}` : `decoy-${rank}` },
+      n: rank,
+    }))
+    const children = createOnDemandChildren(
+      childRows,
+      index.startsWith('automatic'),
+    )
+    if (index.startsWith('present'))
+      children.collection.createIndex((row) => row[field], {
+        indexType: BTreeIndex,
+      })
+    const controlledFallback = new Set<
+      CorrelationDiagnosticHistory['environment']
+    >()
+    const diagnosticMessages: Array<string> = []
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const subscribe = children.collection.subscribeChanges.bind(
+      children.collection,
+    )
+    children.collection.subscribeChanges = (callback, options) => {
+      const subscription = subscribe(callback, options)
+      const requestSnapshot = subscription.requestSnapshot.bind(subscription)
+      subscription.requestSnapshot = (request) => {
+        const onUnoptimized = request?.onUnoptimized
+        if (!onUnoptimized) return requestSnapshot(request)
+        return requestSnapshot({
+          ...request,
+          onUnoptimized() {
+            const nodeProcess = globalThis.process
+            const previousMode = nodeProcess.env.NODE_ENV
+            const warningsBefore = warn.mock.calls.length
+            try {
+              if (environment === `without process`)
+                Reflect.set(globalThis, `process`, undefined)
+              else Reflect.set(nodeProcess.env, `NODE_ENV`, environment)
+              const expectedEnvironment =
+                environment === `without process`
+                  ? typeof process === `undefined`
+                  : process.env.NODE_ENV === environment
+              if (expectedEnvironment) controlledFallback.add(environment)
+              return onUnoptimized()
+            } finally {
+              Reflect.set(globalThis, `process`, nodeProcess)
+              if (previousMode === undefined) delete nodeProcess.env.NODE_ENV
+              else nodeProcess.env.NODE_ENV = previousMode
+              diagnosticMessages.push(
+                ...warn.mock.calls
+                  .slice(warningsBefore)
+                  .map(([message]) => String(message)),
+              )
+            }
+          },
+        })
+      }
+      return subscription
+    }
+    const live = createLiveQueryCollection((q) =>
+      q
+        .from({ parent: parents })
+        .orderBy(({ parent }) => parent.rank)
+        .limit(1)
+        .select(({ parent }) => ({
+          id: parent.id,
+          children: toArray(
+            q
+              .from({ child: children.collection })
+              .where(({ child }) =>
+                eq(nested ? child.named.group : child[field], parent.group),
+              )
+              .select(({ child }) => ({ id: child.id })),
+          ),
+        })),
+    )
+    try {
+      await live.preload()
+      const rows = live.toArray.flatMap(({ children: items }) =>
+        items.map(({ id }) => id),
+      )
+      await live.utils.setWindow({ offset: 1 })
+      rows.push(
+        ...live.toArray.flatMap(({ children: items }) =>
+          items.map(({ id }) => id),
+        ),
+      )
+      const messages = diagnosticMessages
+      const warnings = messages.map(
+        (message) =>
+          message.includes(`[${children.collection.id}]`) &&
+          (message.includes(`"${field}"`) ||
+            message.includes(JSON.stringify(field))),
+      )
+      observe('keys settled', {
+        rows,
+        warnings,
+        requests: children.requestedGroups(),
+      })
+      observe('manual selector', {
+        messages: messages.map((message) =>
+          message.replace(`[${children.collection.id}]`, '[child Collection]'),
+        ),
+        selections: messages.map((message) =>
+          selectWithSuggestedIndex(message, childRows),
+        ),
+      })
+      const nullish =
+        index === 'null correlation' || index === 'undefined correlation'
+      if (children.work() === (nullish ? 0 : 2) && live.size === 1) {
+        observe('reach', index)
+        if (
+          environment !== `development` &&
+          controlledFallback.has(environment)
+        )
+          observe('reach', correlationDiagnosticState(environment))
+      }
+    } catch (error) {
+      observe(
+        'synchronous admission failed',
+        error instanceof Error ? error.name : String(error),
+      )
+    } finally {
+      warn.mockRestore()
+      await live.cleanup()
+      await parents.cleanup()
+      await children.collection.cleanup()
+    }
+  },
+  check({ index, requiredIndex }, trace, expected) {
+    const failure = trace.find(
+      ({ checkpoint }) => checkpoint === 'synchronous admission failed',
+    )
+    if (failure)
+      return violation(
+        failure.checkpoint,
+        'The indexed or fallback include did not admit its valid demand.',
+        'correlation index diagnostic',
+        { actual: failure.value, expected: 'admitted' },
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === 'keys settled',
+    )?.value
+    const { manualSelection, ...settled } = expected
+    if (!(
+      JSON.stringify(actual) === JSON.stringify(settled) &&
+      trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === 'reach' && value === (requiredIndex ?? index),
+      )
+    ))
+      return violation(
+        'keys settled',
+        'the correlation fallback did not identify the affected Collection and field',
+        'correlation index diagnostic',
+        { actual, expected: settled },
+      )
+    const example = trace.find(
+      ({ checkpoint }) => checkpoint === 'manual selector',
+    )?.value as { selections: ReadonlyArray<IndexAdviceSelection> } | undefined
+    if (
+      manualSelection !== null &&
+      !example?.selections.some(
+        ({ selection }) => selection === manualSelection,
+      )
+    )
+      return violation(
+        'manual selector',
+        'The suggested index does not select the authored child field.',
+        'correlation index diagnostic',
+        {
+          actual: example,
+          expected: manualSelection,
+        },
+      )
+    return pass
+  },
+  calibrations: [
+    ...[
+      ...correlationIndexes,
+      ...quietCorrelationDiagnosticModes.map(correlationDiagnosticState),
+    ].flatMap((state) =>
+      Array.from({ length: 5 }, (_, builder) => ({
+        name: `${state}/${builder}: rejects missing diagnostic reach`,
+        law: `correlation index diagnostic`,
+        history: { constructed: `${state}/${builder}` },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+      })),
+    ),
+    ...quietCorrelationDiagnosticModes.map((environment) => ({
+      name: `${environment}: rejects a leaked fallback warning`,
+      law: `correlation index diagnostic`,
+      history: {
+        constructed: `${correlationDiagnosticState(environment)}/0`,
+      },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((event) =>
+          event.checkpoint === `keys settled`
+            ? {
+                ...event,
+                value: {
+                  ...(event.value as Record<string, unknown>),
+                  warnings: [true],
+                },
+              }
+            : event,
+        ),
+    })),
+    {
+      name: `rejects a selector that reads the nested decoy`,
+      law: `correlation index diagnostic`,
+      history: { constructed: `absent dotted field/0` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `manual selector`
+            ? { ...entry, value: { selections: [{ selection: `[]` }] } }
+            : entry,
+        ),
+    },
+  ],
+})
+
+/**
+ * A named join field keeps its meaning even when its first path segment is
+ * empty. Eager auto-indexing owes the same applicable equality index as an
+ * explicit registration (ARCHITECTURE.md, Identity and Physical planning and
+ * work). Once that index exists, adding unrelated installed child rows cannot
+ * increase later keyed join work. Correct rows alone cannot establish this.
+ *
+ * Each history runs the same parent-key changes over a small child source and
+ * one with unrelated fillers. Both sources are already populated, so provider
+ * settlement cannot hide a local scan. The source-work observer counts rows
+ * examined and delivered. A deliberate entries() traversal calibrates its scan
+ * count before query construction. Setup and initial index construction are
+ * outside the subsequent-change work comparison. The absent-index control owes
+ * the same rows and requests but has no indexed-work bound.
+ *
+ * The independent model filters plain child records by numeric group. The
+ * grammar crosses field paths and index modes, randomizes row multiplicity,
+ * payloads and filler counts, then moves the parent to another group, a missing
+ * group, and back before a random suffix. It rejects no legal runtime action;
+ * all parent updates keep one existing key. Public rows, request predicates,
+ * advice and index enrollment are compared after preload and applied updates.
+ * Provider transport lifetime and elapsed time remain outside this law.
+ */
+const joinIndexPaths = [
+  `ordinary`,
+  `empty`,
+  `empty first segment`,
+  `literal dotted`,
+  `escaped`,
+] as const
+const joinIndexModes = [`automatic`, `explicit`, `absent`] as const
+type JoinIndexHistory = {
+  path: (typeof joinIndexPaths)[number]
+  indexing: (typeof joinIndexModes)[number]
+  first: number
+  gap: number
+  copies: number
+  payload: number
+  fillers: number
+  suffix: Array<number>
+}
+type JoinIndexChild = {
+  id: string
+  payload: number
+  group: number
+  [field: string]: unknown
+}
+type JoinIndexRows = Array<{
+  id: string
+  group: number
+  childId: string | undefined
+  payload: number | undefined
+}>
+type JoinIndexWork = { examined: number; delivered: number }
+type JoinIndexObservation = {
+  rows: Array<JoinIndexRows>
+  work: Array<JoinIndexWork>
+  requests: Array<Array<number>>
+  indexes: number
+  advice: number
+  meter: number
+  installed: number
+}
+const joinIndexState = ({
+  path,
+  indexing,
+}: Pick<JoinIndexHistory, `path` | `indexing`>) => `${path}, ${indexing}`
+const joinIndexCases = joinIndexPaths.flatMap((path) =>
+  joinIndexModes.map((indexing) => ({ path, indexing })),
+)
+const requiredJoinIndexState = new WeakMap<JoinIndexHistory, string>()
+const joinIndexLaw = `Every named LEFT join path admits an applicable eager automatic index, and unrelated installed rows do not increase later indexed equality-join work.`
+
+oracleProperty({
+  id: `includes-work.left-join-index-path`,
+  law: {
+    statement: joinIndexLaw,
+    authority: `Live-query ARCHITECTURE.md, Identity (an empty field name is a field path) and Physical planning and work (applicable indexes avoid unrelated scans); CollectionConfig.autoIndex in src/types.ts, and the join fallback's promise that eager auto-indexing supplies its missing equality index.`,
+    limits: `One eager parent and a prepopulated on-demand LEFT-joined child; numeric equality, ordinary/empty/dotted/escaped fields and a nested path with an empty first segment, BTree indexes, one to three child matches per group, and settled parent-key updates. Exact rows and provider keys are checked for automatic, explicit and absent indexes; only the first two owe the work bound. No provider transport or elapsed-time claim.`,
+  },
+  owns: [
+    `src/query/compiler/joins.ts#processJoins`,
+    `src/indexes/auto-index.ts#ensureIndexForField`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      path: fc.constantFrom(...joinIndexPaths),
+      indexing: fc.constantFrom(...joinIndexModes),
+      first: fc.integer({ min: -20, max: 20 }),
+      gap: fc.integer({ min: 1, max: 10 }),
+      copies: fc.integer({ min: 1, max: 3 }),
+      payload: fc.integer({ min: -100, max: 100 }),
+      fillers: fc.integer({ min: 8, max: 64 }),
+      suffix: fc.array(fc.integer({ min: 0, max: 3 }), {
+        minLength: 2,
+        maxLength: 5,
+      }),
+    }),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: joinIndexCases.map(joinIndexState),
+    constructed: joinIndexCases.flatMap((scenario) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        name: `${joinIndexState(scenario)}/${index}`,
+        enters: [joinIndexState(scenario)],
+        build(sample: JoinIndexHistory) {
+          const history = { ...sample, ...scenario, suffix: [...sample.suffix] }
+          requiredJoinIndexState.set(history, joinIndexState(scenario))
+          return history
+        },
+      })),
+    ),
+  },
+  resolve(history) {
+    const groups = Array.from(
+      { length: 4 },
+      (_, index) => history.first + index * history.gap,
+    )
+    const keys = [
+      groups[0]!,
+      groups[1]!,
+      groups[3]!,
+      groups[0]!,
+      ...history.suffix.map((index) => groups[index]!),
+    ]
+    const field =
+      history.path === `ordinary`
+        ? `group`
+        : history.path === `empty` || history.path === `empty first segment`
+          ? ``
+          : history.path === `literal dotted`
+            ? `named.group`
+            : `quote"route\\${history.payload}`
+    const fieldPath =
+      history.path === `empty first segment` ? [field, `group`] : [field]
+    const child = (
+      id: string,
+      group: number,
+      payload: number,
+    ): JoinIndexChild => ({
+      id,
+      group,
+      payload,
+      [field]: history.path === `empty first segment` ? { group } : group,
+    })
+    const children = groups
+      .slice(0, 3)
+      .flatMap((group, member) =>
+        Array.from({ length: history.copies }, (_, copy) =>
+          child(
+            `child-${member}-${copy}`,
+            group,
+            history.payload + member * 10 + copy,
+          ),
+        ),
+      )
+    const unrelated = Array.from({ length: history.fillers }, (_, index) =>
+      child(
+        `filler-${index}`,
+        history.first + 1000 + index,
+        history.payload - index,
+      ),
+    )
+    return {
+      ...history,
+      requiredState: requiredJoinIndexState.get(history),
+      groups,
+      keys,
+      field,
+      fieldPath,
+      children,
+      unrelated,
+    }
+  },
+  model({ keys, children, indexing }) {
+    // Group equality, rather than field spelling or an index implementation,
+    // determines the owed LEFT join. An absent match still leaves its parent.
+    const rows = keys.map((group): JoinIndexRows => {
+      const matching = children.filter((child) => child.group === group)
+      return (matching.length > 0 ? matching : [undefined])
+        .map((child) => ({
+          id: `parent`,
+          group,
+          childId: child?.id,
+          payload: child?.payload,
+        }))
+        .sort((left, right) =>
+          (left.childId ?? ``).localeCompare(right.childId ?? ``),
+        )
+    })
+    const requests = keys
+      .filter((key, index) => index === 0 || key !== keys[index - 1])
+      .map((key) => [key])
+    return {
+      rows,
+      requests,
+      indexes: indexing === `absent` ? 0 : 1,
+      advice: indexing === `absent` ? 1 : 0,
+    }
+  },
+  async driver(plan, observe) {
+    const {
+      keys,
+      children: relevant,
+      unrelated,
+      indexing,
+      field,
+      fieldPath,
+      path,
+      groups,
+    } = plan
+    const run = async (
+      filler: Array<JoinIndexChild>,
+    ): Promise<JoinIndexObservation> => {
+      const childRows = [...relevant, ...filler]
+      const requests: Array<Array<number>> = []
+      const children = createCollection<JoinIndexChild, string>({
+        id: `left-join-index-${filler.length}`,
+        getKey: (row) => row.id,
+        autoIndex: indexing === `automatic` ? `eager` : `off`,
+        defaultIndexType: BTreeIndex,
+        syncMode: `on-demand`,
+        sync: {
+          sync({ begin, write, commit, markReady }) {
+            begin()
+            for (const row of childRows)
+              write({ type: `insert`, value: { ...row } })
+            commit()
+            markReady()
+            return {
+              loadSubset({ where }) {
+                // Include the missing group's sentinel when interpreting the
+                // provider predicate: an empty response still owes a request.
+                requests.push(
+                  groups.filter((group) => {
+                    const sentinel = {
+                      [field]:
+                        path === `empty first segment` ? { group } : group,
+                    }
+                    return (
+                      where === undefined ||
+                      evaluateReferenceExpression(where, sentinel) === true
+                    )
+                  }),
+                )
+                return true
+              },
+            }
+          },
+        },
+      })
+      const parents = createSourceCollection(`left-join-index-parent`, [
+        { id: `parent`, group: keys[0]! },
+      ])
+      const warnings = vi.spyOn(console, `warn`).mockImplementation(() => {})
+      let live:
+        | {
+            preload: () => Promise<void>
+            cleanup: () => Promise<void>
+            readonly toArray: ReadonlyArray<JoinIndexRows[number]>
+          }
+        | undefined
+      return withOracleCleanup(async () => {
+        await children.preload()
+        const sourceWork = countSourceWork(children)
+        const beforeMeter = sourceWork()
+        for (const entry of children.entries()) void entry
+        const meter = sourceWork().examined - beforeMeter.examined
+        if (indexing === `explicit`)
+          children.createIndex((row) =>
+            path === `empty first segment`
+              ? (row[field] as unknown as { group: number }).group
+              : row[field],
+          )
+        live = createLiveQueryCollection((q) =>
+          q
+            .from({ parent: parents })
+            .leftJoin({ child: children }, ({ parent, child }) =>
+              eq(
+                parent.group,
+                path === `empty first segment`
+                  ? (child[field] as unknown as { group: number }).group
+                  : child[field],
+              ),
+            )
+            .select(({ parent, child }) => ({
+              id: parent.id,
+              group: parent.group,
+              childId: child.id,
+              payload: child.payload,
+            })),
+        )
+        await live.preload()
+        const read = (): JoinIndexRows =>
+          live!.toArray
+            .map((value) => {
+              return {
+                id: value.id,
+                group: value.group,
+                childId: value.childId,
+                payload: value.payload,
+              }
+            })
+            .sort((left, right) =>
+              (left.childId ?? ``).localeCompare(right.childId ?? ``),
+            )
+        const rows = [read()]
+        const work: Array<JoinIndexWork> = []
+        for (const group of keys.slice(1)) {
+          const before = sourceWork()
+          const mutation = parents.update(`parent`, (draft) => {
+            draft.group = group
+          })
+          await mutation.when(`settled`)
+          rows.push(read())
+          const after = sourceWork()
+          work.push({
+            examined: after.examined - before.examined,
+            delivered: after.delivered - before.delivered,
+          })
+        }
+        return {
+          rows,
+          work,
+          requests,
+          indexes: children
+            .getIndexMetadata()
+            .filter(
+              ({ expression }) =>
+                expression.type === `ref` &&
+                expression.path.length === fieldPath.length &&
+                expression.path.every(
+                  (part, index) => part === fieldPath[index],
+                ),
+            ).length,
+          advice: warnings.mock.calls.filter(
+            ([message]) =>
+              String(message).includes(`[${children.id}]`) &&
+              String(message).includes(`Join requires an index`),
+          ).length,
+          meter,
+          installed: childRows.length,
+        }
+      }, [
+        () => live?.cleanup(),
+        () => parents.cleanup(),
+        () => children.cleanup(),
+        () => warnings.mockRestore(),
+      ])
+    }
+    try {
+      const baseline = await run([])
+      observe(`baseline`, baseline)
+      const scaled = await run(unrelated)
+      observe(`scaled`, scaled)
+      if (
+        keys.length >= 6 &&
+        unrelated.length > 0 &&
+        baseline.rows.length === keys.length &&
+        scaled.rows.length === keys.length
+      )
+        observe(`reach`, joinIndexState(plan))
+    } catch (error) {
+      observe(`query failure`, describeOracleCleanupError(error))
+    }
+  },
+  check(plan, trace, expected) {
+    const failure = trace.find(
+      ({ checkpoint }) => checkpoint === `query failure`,
+    )
+    if (failure)
+      return violation(
+        failure.checkpoint,
+        `A legal indexed join failed.`,
+        joinIndexLaw,
+        { actual: failure.value, expected: `settled rows` },
+      )
+    const observations = [`baseline`, `scaled`].map(
+      (checkpoint) =>
+        trace.find((entry) => entry.checkpoint === checkpoint)?.value as
+          JoinIndexObservation | undefined,
+    )
+    for (const [index, actual] of observations.entries()) {
+      const checkpoint = index === 0 ? `baseline` : `scaled`
+      if (
+        !actual ||
+        JSON.stringify(actual.rows) !== JSON.stringify(expected.rows) ||
+        JSON.stringify(actual.requests) !== JSON.stringify(expected.requests) ||
+        actual.meter !== actual.installed
+      )
+        return violation(
+          checkpoint,
+          `Rows, provider demand or the local-work observer disagreed with the plain join model.`,
+          joinIndexLaw,
+          { actual, expected },
+        )
+    }
+    const [baseline, scaled] = observations as [
+      JoinIndexObservation,
+      JoinIndexObservation,
+    ]
+    if (
+      plan.indexing !== `absent` &&
+      JSON.stringify(scaled.work) !== JSON.stringify(baseline.work)
+    )
+      return violation(
+        `indexed source work`,
+        `Unrelated installed child rows increased settled keyed-join work.`,
+        joinIndexLaw,
+        { actual: scaled.work, expected: baseline.work },
+      )
+    for (const actual of [baseline, scaled])
+      if (
+        actual.indexes !== expected.indexes ||
+        actual.advice !== expected.advice
+      )
+        return violation(
+          `index enrollment and advice`,
+          `The named join field did not receive its applicable index.`,
+          joinIndexLaw,
+          {
+            actual: { indexes: actual.indexes, advice: actual.advice },
+            expected: { indexes: expected.indexes, advice: expected.advice },
+          },
+        )
+    return trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `reach` &&
+        value === (plan.requiredState ?? joinIndexState(plan)),
+    )
+      ? pass
+      : violation(
+          `reach`,
+          `The history omitted its field-path/index-mode receiving state.`,
+          joinIndexLaw,
+        )
+  },
+  calibrations: [
+    ...joinIndexCases.map((scenario) => ({
+      name: `${joinIndexState(scenario)} rejects missing generated state`,
+      law: joinIndexLaw,
+      history: { constructed: `${joinIndexState(scenario)}/0` },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    {
+      name: `rejects filler-dependent indexed scan work`,
+      law: joinIndexLaw,
+      history: { constructed: `ordinary, explicit/0` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `scaled`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as JoinIndexObservation),
+                  work: (entry.value as JoinIndexObservation).work.map(
+                    (work) => ({ ...work, examined: work.examined + 1 }),
+                  ),
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a lost unmatched parent`,
+      law: joinIndexLaw,
+      history: { constructed: `ordinary, explicit/0` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `scaled`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as JoinIndexObservation),
+                  rows: (entry.value as JoinIndexObservation).rows.map(
+                    (rows, index) => (index === 2 ? [] : rows),
+                  ),
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
 
 /**
  * Runs one case and returns how many forward window moves its work bound
@@ -1540,12 +3477,14 @@ async function expectPayloadWork(blockCount: number): Promise<void> {
       { id: 1, document },
     ])
     const joined = createControlledCollection(`payload-peer`, [{ id: 1 }])
-    const live = createLiveQueryCollection((q) => {
+    const query = (q: InitialQueryBuilder) => {
       const rows = q.from({ row: source.collection })
       const childValue = <TContext extends Context>(
-        query: QueryBuilder<TContext>,
+        childQuery: QueryBuilder<TContext>,
       ) =>
-        boundary === `correlated-collection` ? include(query) : toArray(query)
+        boundary === `correlated-collection`
+          ? include(childQuery)
+          : toArray(childQuery)
       switch (boundary) {
         case `source`:
           return rows.select(({ row }) => ({
@@ -1664,7 +3603,22 @@ async function expectPayloadWork(blockCount: number): Promise<void> {
             .fn.having(({ row }) => row.id === 1)
             .select(({ row }) => ({ id: row.id, document: row.document }))
       }
-    })
+    }
+    const build = () => createLiveQueryCollection(query)
+    let live: ReturnType<typeof build>
+    try {
+      live = build()
+    } catch (cause) {
+      const failure = new Error(
+        `${boundary}: valid query rejected construction`,
+        { cause },
+      )
+      await cleanupAfterOracle(failure, [
+        () => source.collection.cleanup(),
+        () => joined.collection.cleanup(),
+      ])
+      rejectAt(`query construction`, failure)
+    }
     let scans = 0
     const getDescriptor = Object.getOwnPropertyDescriptor
     const singularSpy = vi
@@ -1684,7 +3638,14 @@ async function expectPayloadWork(blockCount: number): Promise<void> {
       })
     let primaryFailure: unknown = noPrimaryFailure
     try {
-      await live.preload()
+      try {
+        await live.preload()
+      } catch (cause) {
+        rejectAt(
+          `preload`,
+          new Error(`${boundary}: valid query failed to preload`, { cause }),
+        )
+      }
       for (const tick of [0, 1, 2]) {
         if (tick > 0) {
           document = makeDocument(tick)
@@ -1728,12 +3689,12 @@ async function expectPayloadWork(blockCount: number): Promise<void> {
       ])
     }
   }
-  reach.assertReached()
   if (failures.length)
     throw new AggregateError(
       failures,
       `payload work: ${failures.map(String).join(`; `)}`,
     )
+  reach.assertReached()
 }
 
 const payloadProperty = `includes-work.projection-payload`

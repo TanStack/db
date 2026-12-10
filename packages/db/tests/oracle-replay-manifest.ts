@@ -19,6 +19,21 @@ const ownerGroups: ReadonlyArray<
   readonly [string, string, string] | readonly [string, string, string, string]
 > = [
   [
+    `db/tests/query/distinct-collision-oracle.test.ts`,
+    `query`,
+    `compiler-source-boundary compiler-external-references`,
+  ],
+  [
+    `db/tests/query/compiler/evaluators-oracle.test.ts`,
+    `evaluators`,
+    `reference-paths`,
+  ],
+  [
+    `db/tests/query/includes-context-transport-oracle.test.ts`,
+    `includes-context-transport`,
+    `selected-source-binding`,
+  ],
+  [
     `browser-db-sqlite-persistence/tests/host-quiescence-oracle.test.ts`,
     `browser`,
     `host-quiescence`,
@@ -830,6 +845,11 @@ const ownerGroups: ReadonlyArray<
   ],
 
   [
+    `query-db-collection/tests/ordered-include-publication-query-oracle.test.ts`,
+    `replay`,
+    `query-include-publication query-include-participants query-include-admission query-window-demand query-retry-after-include-input query-preload-held-window query-completed-demand-retry`,
+  ],
+  [
     `db/tests/query/pagination-oracle.property.test.ts`,
     `pagination`,
     `limit-admission-replay-pending-negative limit-admission-replay-pending-valid limit-admission-builder-negative limit-admission-builder-valid limit-admission-unstarted-negative limit-admission-unstarted-valid limit-admission-ready-negative limit-admission-ready-valid limit-admission-initial-pending-negative limit-admission-initial-pending-valid limit-admission-move-pending-negative limit-admission-move-pending-valid`,
@@ -1199,7 +1219,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/ir-stable-identity-oracle.test.ts`,
     `ir-identity`,
-    `canonical-expressions reference-expressions membership-set lexical-aliases projected-results output-denotation union-output-aliases reference-queries`,
+    `canonical-expressions reference-expressions membership-set lexical-aliases projected-results output-denotation union-output-aliases reference-queries selected-ordering-scope captured-parent-admission`,
   ],
   [
     `db/tests/query/identity-output-shape-oracle.test.ts`,
@@ -1411,7 +1431,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/includes-temporal-oracle.test.ts`,
     `includes-temporal`,
-    `demand-scheduling release-reentry partial-values`,
+    `demand-scheduling release-reentry partial-values key-outcome-reentry starting-demand-retirement retained-replacement completed-demand-retry retired-key-reentry keyed-replay-settlement`,
   ],
   [
     `db/tests/query/load-subset-joint-replay-oracle.property.test.ts`,
@@ -1434,9 +1454,34 @@ const ownerGroups: ReadonlyArray<
     `consumer-parity joined-replay-refill eager-indexed-window eager-joined-window eager-joined-gap eager-full-join eager-held-load eager-proven-report eager-unindexed-refetch`,
   ],
   [
+    `db/tests/query/ordered-repair-publication-oracle.test.ts`,
+    `ordered-work`,
+    `automatic-repair overlapping-repair failed-repair-sibling-work`,
+  ],
+  [
+    `db/tests/query/window-reentrancy-oracle.test.ts`,
+    `pagination`,
+    `window-reentrancy window-synchronous-failure`,
+  ],
+  [
     `db/tests/query/load-subset-replay-refinement-oracle.test.ts`,
     `replay`,
-    `ordered-window-faults ordered-failed-replay ordered-preload-recovery keyed-request-failures subscription-demand-origin new-sibling-demand sibling-settlement-order subscription-error-order subscription-success-scope`,
+    `ordered-window-faults ordered-failed-replay ordered-preload-recovery keyed-request-failures subscription-demand-origin new-sibling-demand sibling-settlement-order subscription-error-order subscription-success-scope deciding-subscription late-include-publication ordered-include-publication ordered-include-participants ordered-include-admission marker-first-initial-window root-first-initial-window-failure`,
+  ],
+  [
+    `db/tests/query/ordered-window-replay-calls-oracle.test.ts`,
+    `replay`,
+    `window-call-replay`,
+  ],
+  [
+    `db/tests/query/graph-turn-progress-oracle.test.ts`,
+    `graph-turn`,
+    `synchronous-progress failure-fidelity retirement effect-dependency-publication`,
+  ],
+  [
+    `db/tests/query/ordered-window-retry-routing-oracle.test.ts`,
+    `replay`,
+    `retry-after-loader-input retry-after-include-input joined-window-failure-retention refill-after-joined-request-failure ordered-source-failure-authority preload-held-window`,
   ],
   [
     `db/tests/query/pagination-oracle.property.test.ts`,
@@ -1604,12 +1649,12 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/public-container-copy-oracle.test.ts`,
     `query`,
-    `public-container-copy`,
+    `public-container-copy routed-result-copy`,
   ],
   [
     `db/tests/query/group-result-key-oracle.property.test.ts`,
     `group-result-key`,
-    `groups`,
+    `groups reused-key representative`,
   ],
   [
     `db/tests/query/pooled-live-query-oracle.property.test.ts`,
@@ -1656,7 +1701,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/includes-work-counter-oracle.test.ts`,
     `includes-work`,
-    `ordered-window`,
+    `ordered-window window-admission correlation-index-diagnostic whole-row-index left-join-index-path`,
   ],
   [
     `db/tests/reverse-index-oracle.property.test.ts`,
@@ -1701,9 +1746,9 @@ const ownerGroups: ReadonlyArray<
   ],
   [`db/tests/proxy-oracle.test.ts`, `proxy`, `callback-history`],
   [
-    `db/e2e/indexed-db/cross-tab-witness.spec.ts`,
+    `db/tests/indexed-db/cross-tab-native-oracle.browser.test.ts`,
     `indexeddb`,
-    `browser-native-history`,
+    `browser-native-history browser-native-settlement browser-native-admitted-write browser-native-publication`,
   ],
   [
     `db/tests/indexed-db/pending-history-oracle.test.ts`,
@@ -1915,6 +1960,16 @@ const ownerGroups: ReadonlyArray<
     `persisted-flat persisted-nested persisted-seeds persisted-conflicts persisted-cached persisted-nested-seeds persisted-reads persisted-reads-seeds persisted-peers persisted-peers-full persisted-peers-on-demand persisted-seed-reinsert-reload persisted-kept-metadata-durability persisted-queued-metadata-repair`,
   ],
   [
+    `db/tests/core-persistence-receiving-oracle.test.ts`,
+    `core-persistence`,
+    `optimistic-history metadata-persisted metadata-sqlite`,
+  ],
+  [
+    `db/tests/core-hydration-callback-oracle.test.ts`,
+    `core-persistence`,
+    `hydration-callback-authority`,
+  ],
+  [
     `db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-oracle.test.ts`,
     `sync-metadata-session`,
     `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability`,
@@ -2109,6 +2164,7 @@ const replayTestNames = new Map([
     `ir-identity.union-output-aliases`,
     `ir-identity.reference-queries`,
     `query.public-container-copy`,
+    `query.routed-result-copy`,
     `query-identity.compiled-output`,
     `query-identity.equality-partition`,
     `derived-publication.membership-work`,
@@ -2440,16 +2496,146 @@ const replayTestNames = new Map([
   [`ivm.murmur-stream`, `ivm\\.murmur-stream > random seed`],
   [`ivm.reduce-fast-path`, `ivm\\.reduce-fast-path > random seed`],
   [`group-result-key.groups`, `group-result-key\\.groups > random seed`],
+  [
+    `group-result-key.reused-key`,
+    `group-result-key\\.reused-key > random seed`,
+  ],
+  [
+    `group-result-key.representative`,
+    `group-result-key\\.representative > random seed`,
+  ],
 ])
 
 // Properties whose own seeded generator replaces fast-check, so they have no
 // shrink path.
 const reseededProperties = new Set<string>()
 
+// These owners gained generated histories after their enumerated conversion.
+// Registry membership records their owner; it must not freeze campaign kind.
+// The receiving-declaration check in oracle-replay.test.ts keeps this list
+// aligned with the actual histories.arbitrary declarations in those owners.
+const generatedConvertedProperties = new Set([
+  `includes-functional-projection.joined-union-input`,
+  `includes-functional-projection.effect-joined-union-input`,
+  `includes-functional-projection.ignored-source-payload`,
+  `includes-functional-projection.ignored-include-payload`,
+  `includes-functional-projection.shared-authored-union-input`,
+  `includes-functional-projection.grouped-interval`,
+  `includes-functional-projection.published-facade-retraction`,
+  `includes-functional-projection.published-facade-weighted`,
+  `includes-functional-projection.predicate-interval`,
+  `includes-functional-projection.effect-facade-weighted`,
+  `includes-functional-projection.effect-predicate-interval`,
+  `includes-functional-projection.effect-grouped-interval`,
+  `effect.replay-observation-idempotence`,
+  `includes-collection.inherited-facade-paths`,
+  `includes-collection.materializer-pass-through`,
+  `includes-collection.order-descriptor`,
+  `includes-functional-projection.rejection-diagnostics`,
+  `includes-functional-projection.grouped-admission`,
+  `includes-functional-projection.ancestor-input-identity`,
+  `ordered-work.effect-empty-joined-replay`,
+  `ordered-work.effect-post-ready-skip-refill`,
+  `indexeddb.browser-native-history`,
+  `ordered-work.failed-repair-sibling-work`,
+  `ir-identity.selected-ordering-scope`,
+  `ir-identity.captured-parent-admission`,
+  `cold-join.unequal-inner-input-work`,
+  `aggregate.group-expression-match`,
+  `aggregate.conditional-group-projection`,
+  `aggregate.having-reference-scope`,
+  `query.result-union-alias-diagnostics`,
+  `query.compiler-source-predicates`,
+  `includes-alias-shadowing.joined-subquery-ancestor`,
+  `source-health.effect-initial-gate`,
+  `source-health.initial-root-settlement`,
+  `source-health.root-replay-progress`,
+  `source-health.root-health-listener-retry`,
+  `collection-cleanup.ordered-read-retirement`,
+  `collection-cleanup.effect-startup-unwind`,
+  `collection-cleanup.effect-ready-retirement`,
+  `ordered-work.superseded-source-replay`,
+  `ordered-work.signalled-page-gap`,
+  `truncate-readiness.cleanup-reentry`,
+  `index-suggestion.bounded-order-shapes`,
+  `index-suggestion.ordered-advice-boundaries`,
+  `index-suggestion.ordered-source-binding`,
+  `index-suggestion.ordered-settled-boundary`,
+  `index-suggestion.ordered-path-eligibility`,
+  `index-suggestion.subscription-indexing`,
+  `subscription-lifecycle.local-ordered-index`,
+  `subscription-lifecycle.limited-snapshot`,
+  `subscription-lifecycle.ordered-read-retirement`,
+  `subscription-lifecycle.ordered-read-reentry`,
+  `subscription-lifecycle.ordered-read-source-deletion`,
+  `subscription-lifecycle.snapshot-boundary`,
+  `subscription-lifecycle.snapshot-source-reentry`,
+  `subscription-lifecycle.source-filter-membership`,
+  `subscription-lifecycle.source-sender-channels`,
+  `subscription-lifecycle.replay-coverage`,
+  `subscription-reentrancy.status-replay`,
+  `subscription-reentrancy.cleanup-on-load-result`,
+  `subscription-reentrancy.result-release`,
+  `subscription-reentrancy.restarted-setup`,
+  `subscription-reentrancy.replay-announcement`,
+  `subscription-reentrancy.replay-lease`,
+  `subscription-reentrancy.parked-admission`,
+  `subscription-reentrancy.retired-failure-space`,
+  `subscription-reentrancy.acquisition-error-option`,
+  `subscription-reentrancy.emit-result`,
+  `subscription-reentrancy.queued-replay`,
+  `subscription-reentrancy.abort-startup`,
+  `subscription-replay.rejection-ownership`,
+  `subscription-replay.reentrant-rejection`,
+  `subscription-replay.release-return`,
+  `subscription-replay.parked-during-reload`,
+  `subscription-replay.startup-release`,
+  `subscription-replay.startup-cancellation`,
+  `subscription-replay.deferred-successor`,
+  `subscription-replay.failed-full-selection`,
+  `subscription-replay.restarted-work-readiness`,
+  `subscription-replay.replacement-intent`,
+  `subscription-replay.reload-during-replacement`,
+  `aggregate.empty-grouping`,
+  `aggregate.routed-union-grouping`,
+  `aggregate.include-diagnostic`,
+  `aggregate.exact-extrema`,
+  `aggregate.result-union-group-fields`,
+  `aggregate.grouped-parent-binding`,
+  `group-work.count-scaling`,
+  `query.compiler-admission`,
+  `query.compiler-source-bindings`,
+  `query.compiler-source-union-join-namespace`,
+  `query.compiler-join-bindings`,
+  `query.distinct-projection-admission`,
+  `query.distinct-contribution-congruence`,
+  `includes-alias-shadowing.joined-subquery-sibling`,
+  `includes-alias-shadowing.source-union-outer-join-absence`,
+  `includes-context-transport.direct-ordered-routes`,
+  `includes-context-transport.routed-scalar-distinct`,
+  `includes-context-transport.mixed-route-fields`,
+  `includes-context-transport.union-branch-includes`,
+  `includes-context-transport.union-branch-descriptors`,
+  `includes-context-transport.union-first-source`,
+  `includes-context-transport.union-provider-predicates`,
+  `includes-temporal.route-demand-ownership`,
+  `includes-temporal.context-only-retry`,
+  `includes-temporal.snapshot-admission`,
+  `includes-temporal.release-callback-demand`,
+  `includes-temporal.replay-coverage`,
+  `includes-work.find-one-static-demand`,
+  `includes-work.static-predicate-acquisition`,
+  `virtual-row-fields.union-source-attribution`,
+  `virtual-row-fields.functional-alias-attribution`,
+])
+
 // Enumerated oracleProperty sources have no random campaign or shrink path.
 // Keep their literal registry names here; the owner groups still supply their
 // receiving files and any shared source module.
 const enumeratedProperties = new Set([
+  `indexeddb.browser-native-settlement`,
+  `indexeddb.browser-native-admitted-write`,
+  `indexeddb.browser-native-publication`,
   `adapter.convex.persisted-demand-peer.node-sqlite`,
   `adapter.convex.persisted-demand-peer.chromium-opfs`,
   ...[`query`, `electric`, `powersync`, `trailbase`, `convex`].flatMap(
@@ -2462,9 +2648,11 @@ const enumeratedProperties = new Set([
   `adapter.electric.mutation-confirmation.chromium`,
   `local-storage.write-order.chromium`,
   `adapter.powersync-direct.persisted-startup.chromium-opfs`,
-  // Every property that the declareOracle removal added is an enumerated
-  // source: one test per history, and no random campaign.
-  ...convertedProperties,
+  // The original conversions used finite histories. Later generated history
+  // extensions retain the registry entry but require ordinary assertion replay.
+  ...convertedProperties.filter(
+    (property) => !generatedConvertedProperties.has(property),
+  ),
   ...[`rxdb`, `powersync`].flatMap((adapter) =>
     [`controlled`, `node-sqlite`].map(
       (host) => `adapter.${adapter}.capability.${host}`,
@@ -2609,6 +2797,10 @@ const nativeSyncMetadataProperties = new Set(
 )
 
 function directReplayTestName(property: string): string | undefined {
+  if (property.startsWith(`core-persistence.`))
+    return `${property.replaceAll(`.`, `\\.`)} > random seed`
+  if (generatedConvertedProperties.has(property))
+    return `${property.replaceAll(`.`, `\\.`)} > random seed`
   // An enumerated source registers one test per history and no random
   // campaign, so its direct replay selects every test of the property, before
   // any prefix rule below can name a campaign it does not have.
@@ -2771,6 +2963,10 @@ const outsideReplayConfigs = new Map([
  * runs only under its own config.
  */
 const ownerReplayConfigs = new Map([
+  [
+    `packages/db/tests/indexed-db/cross-tab-native-oracle.browser.test.ts`,
+    `vitest.indexed-db.native.config.ts`,
+  ],
   [
     `packages/rxdb-db-collection/tests/mutation-source-batch-oracle.browser.test.ts`,
     `vitest.browser-oracles.config.ts`,
