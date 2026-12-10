@@ -1,9 +1,11 @@
 import type { CollectionSubscription } from '../../collection/subscription.js'
 import type { LazyCollectionCallbacks } from '../compiler/joins.js'
 import type { OrderedSourceLoader } from './ordered-source-loader.js'
+import type * as OrderedSnapshots from '../../collection/ordered-snapshots.js'
 
 export interface OnDemandRuntime {
   OrderedSourceLoader: typeof OrderedSourceLoader
+  orderedSnapshots: typeof OrderedSnapshots
 }
 
 let cached: OnDemandRuntime | undefined

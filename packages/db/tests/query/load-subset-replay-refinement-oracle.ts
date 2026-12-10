@@ -4833,6 +4833,7 @@ const registerOrderedWindowReplay = () => {
       owns: [
         'src/collection/index.ts#createCollection',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
         'src/indexes/btree-index.ts',
         'src/query/live-query-collection.ts#createLiveQueryCollection',
       ],
@@ -4946,6 +4947,7 @@ const registerOrderedWindowReplay = () => {
       owns: [
         'src/collection/index.ts#createCollection',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
         'src/indexes/btree-index.ts',
         'src/query/live-query-collection.ts#createLiveQueryCollection',
       ],
@@ -5005,6 +5007,7 @@ const registerOrderedWindowReplay = () => {
       owns: [
         'src/collection/index.ts#createCollection',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
         'src/indexes/btree-index.ts',
         'src/query/live-query-collection.ts#createLiveQueryCollection',
       ],
@@ -5030,6 +5033,7 @@ const registerOrderedWindowReplay = () => {
       owns: [
         'src/collection/index.ts#createCollection',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
         'src/indexes/btree-index.ts',
         'src/query/live-query-collection.ts#createLiveQueryCollection',
       ],
@@ -5057,6 +5061,7 @@ const registerOrderedWindowReplay = () => {
       owns: [
         'src/collection/index.ts#createCollection',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
         'src/indexes/btree-index.ts',
         'src/query/live-query-collection.ts#createLiveQueryCollection',
       ],
@@ -5082,6 +5087,7 @@ const registerOrderedWindowReplay = () => {
       owns: [
         'src/collection/index.ts#createCollection',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
         'src/indexes/btree-index.ts',
         'src/query/live-query-collection.ts#createLiveQueryCollection',
       ],
@@ -5192,6 +5198,7 @@ const registerOrderedWindowReplay = () => {
       owns: [
         'src/collection/index.ts#createCollection',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
         'src/indexes/btree-index.ts',
         'src/query/live-query-collection.ts#createLiveQueryCollection',
       ],
@@ -5605,6 +5612,7 @@ const registerOrderedWindowReplay = () => {
       owns: [
         'src/collection/index.ts#createCollection',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
         'src/indexes/btree-index.ts',
         'src/query/live-query-collection.ts#createLiveQueryCollection',
       ],
@@ -5630,6 +5638,7 @@ const registerOrderedWindowReplay = () => {
       owns: [
         'src/collection/index.ts#createCollection',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
         'src/indexes/btree-index.ts',
         'src/query/live-query-collection.ts#createLiveQueryCollection',
       ],
@@ -5683,6 +5692,7 @@ const registerReplayDemand = () => {
     owns: [
       'src/collection/index.ts#createCollection',
       'src/collection/subscription.ts',
+      'src/collection/ordered-snapshots.ts',
       'src/indexes/btree-index.ts',
       'src/query/live-query-collection.ts#createLiveQueryCollection',
     ],
@@ -5761,6 +5771,7 @@ const registerOrderedFailure = () => {
     owns: [
       'src/collection/index.ts#createCollection',
       'src/collection/subscription.ts',
+      'src/collection/ordered-snapshots.ts',
       'src/indexes/btree-index.ts',
       'src/query/live-query-collection.ts#createLiveQueryCollection',
     ],
@@ -6265,6 +6276,7 @@ const registerReplayContinuation = () => {
       'src/query/live/collection-subscriber.ts',
       'src/query/live/ordered-source-loader.ts',
       'src/collection/subscription.ts',
+      'src/collection/ordered-snapshots.ts',
     ],
     histories: {
       arbitrary: replayContinuationArbitrary,
@@ -6431,6 +6443,7 @@ const registerReleasePublication = () => {
     },
     owns: [
       'src/collection/subscription.ts',
+      'src/collection/ordered-snapshots.ts',
       'src/query/live/collection-config-builder.ts',
       'src/query/live/ordered-source-loader.ts',
     ],
@@ -6899,6 +6912,7 @@ const registerResetBoundary = () => {
       'src/query/live/collection-config-builder.ts',
       'src/query/live/collection-subscriber.ts',
       'src/collection/subscription.ts',
+      'src/collection/ordered-snapshots.ts',
     ],
     histories: {
       arbitrary: resetBoundaryArbitrary,

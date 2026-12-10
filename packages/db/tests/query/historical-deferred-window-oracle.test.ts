@@ -43,6 +43,7 @@ oracleProperty({
     'src/query/live/collection-subscriber.ts',
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
   ],
   histories: { enumerated: histories, states: requiredStates },
   label: ({ direction, offset, limit }) =>

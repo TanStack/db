@@ -9622,6 +9622,7 @@ describe(`Ordered source request authority`, () => {
         'src/query/live/collection-subscriber.ts',
         'src/query/live/ordered-source-loader.ts',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
         'src/collection/sync.ts',
       ],
       histories: {
@@ -9744,6 +9745,7 @@ describe(`Ordered source request authority`, () => {
         'src/query/live/ordered-source-loader.ts',
         'src/query/compiler/index.ts',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
         'src/collection/sync.ts',
       ],
       histories: {
@@ -9873,6 +9875,7 @@ describe(`Ordered source request authority`, () => {
         'src/query/live/ordered-source-loader.ts',
         'src/query/compiler/index.ts',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
         'src/collection/sync.ts',
       ],
       histories: {
@@ -10044,6 +10047,7 @@ describe(`Ordered source request authority`, () => {
         'src/query/live/collection-config-builder.ts',
         'src/query/live/collection-subscriber.ts',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
       ],
       histories: {
         arbitrary,
@@ -10178,6 +10182,7 @@ describe(`Ordered source request authority`, () => {
         'src/query/live/ordered-source-loader.ts',
         'src/query/live/collection-subscriber.ts',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
       ],
       histories: {
         arbitrary,
@@ -10319,6 +10324,7 @@ describe(`Ordered source request authority`, () => {
         'src/query/live/ordered-source-loader.ts',
         'src/query/live/collection-subscriber.ts',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
       ],
       histories: {
         arbitrary,
@@ -10489,6 +10495,7 @@ describe(`Ordered source request authority`, () => {
         'src/query/live/ordered-source-loader.ts',
         'src/query/live/collection-subscriber.ts',
         'src/collection/subscription.ts',
+        'src/collection/ordered-snapshots.ts',
       ],
       histories: {
         arbitrary,
@@ -11859,6 +11866,7 @@ oracleProperty({
     'src/query/live/collection-config-builder.ts',
     'src/query/live/collection-subscriber.ts',
     'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
   ],
   histories: {
     arbitrary: successorCoverageArbitrary,
@@ -12546,6 +12554,7 @@ oracleProperty({
   owns: [
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
     'src/collection/sync.ts',
   ],
   histories: {
@@ -12681,6 +12690,7 @@ oracleProperty({
   owns: [
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
     'src/collection/sync.ts',
   ],
   histories: {

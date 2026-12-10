@@ -995,7 +995,7 @@
     "literals": ["Missing index runtime"]
   },
   "264": {
-    "file": "collection/subscription.ts",
+    "file": "collection/ordered-snapshots.ts",
     "template": "Missing cursor runtime",
     "literals": ["Missing cursor runtime"]
   },

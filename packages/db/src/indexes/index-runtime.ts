@@ -28,6 +28,7 @@ import type {
 } from './auto-index.js'
 import type { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
 import type { OrderedSourceLoader } from '../query/live/ordered-source-loader.js'
+import type * as OrderedSnapshots from '../collection/ordered-snapshots.js'
 
 export const INDEX_RUNTIME = Symbol(`tanstack_db_index_runtime`)
 
@@ -63,6 +64,7 @@ export interface IndexRuntime {
   buildCursor: typeof buildCursor
   buildCursorCurrent: typeof buildCursorCurrent
   OrderedSourceLoader: typeof OrderedSourceLoader
+  orderedSnapshots: typeof OrderedSnapshots
 }
 
 export type IndexConstructorWithRuntime<

@@ -7398,6 +7398,7 @@ describe(`eager indexed ordered windows`, () => {
     owns: [
       'src/query/live/ordered-source-loader.ts',
       'src/collection/subscription.ts#CollectionSubscription.readOrderedSnapshot',
+      'src/collection/ordered-snapshots.ts#readOrderedSnapshot',
     ],
     histories: {
       arbitrary: readyFallbackScan,
@@ -7572,6 +7573,7 @@ describe(`eager indexed ordered windows`, () => {
       'src/query/live/ordered-source-loader.ts',
       'src/collection/subscription.ts#CollectionSubscription.requestSnapshot',
       'src/collection/subscription.ts#CollectionSubscription.readOrderedSnapshot',
+      'src/collection/ordered-snapshots.ts#readOrderedSnapshot',
       'src/collection/change-events.ts#currentStateAsChanges',
     ],
     histories: {
@@ -8459,6 +8461,7 @@ registerStaleCursorWindowHistories({
     'src/query/live/ordered-source-loader.ts',
     'src/query/live/collection-config-builder.ts',
     'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
   ],
 })
 
@@ -8495,6 +8498,7 @@ registerPrefixTransitionHistories({
   owns: [
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
+    'src/collection/ordered-snapshots.ts#countSourceRows',
     'src/utils/index-optimization.ts#readOrderedPrefixKeys',
     'src/utils/index-optimization.ts#countOrderedPrefixRows',
   ],
@@ -8504,6 +8508,7 @@ registerNullishStartupHistories({
   owns: [
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
+    'src/collection/ordered-snapshots.ts#countSourceRows',
     'src/utils/index-optimization.ts#readOrderedPrefixKeys',
     'src/utils/index-optimization.ts#countOrderedPrefixRows',
   ],
@@ -8515,6 +8520,7 @@ registerIndexedWindowMoveWorkHistories({
   owns: [
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
+    'src/collection/ordered-snapshots.ts#countSourceRows',
     'src/utils/index-optimization.ts#readOrderedPrefixKeys',
     'src/utils/index-optimization.ts#countOrderedPrefixRows',
     'src/indexes/reverse-index.ts#ReverseIndex.read',
@@ -8806,6 +8812,7 @@ oracleProperty({
     'src/query/live/collection-config-builder.ts',
     'src/query/live/collection-subscriber.ts',
     'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
   ],
   histories: {
     arbitrary: currentEndReportHistory,
@@ -9245,6 +9252,7 @@ oracleProperty({
   owns: [
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
     'src/query/effect.ts',
     'src/query/live-query-collection.ts',
   ],
@@ -9571,6 +9579,7 @@ oracleProperty({
   owns: [
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
     'src/query/effect.ts',
     'src/query/live-query-collection.ts',
   ],
@@ -10084,6 +10093,7 @@ oracleProperty({
   owns: [
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
     'src/query/effect.ts',
     'src/query/live-query-collection.ts',
   ],

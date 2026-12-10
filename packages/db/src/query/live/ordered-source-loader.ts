@@ -6,6 +6,7 @@ import { normalizeError } from '../../utils/error.js'
 import { reportUncaught, runAllCallbacks } from '../../utils/callbacks.js'
 import { createDeferred } from '../../deferred.js'
 import { normalizeOrderByPaths } from '../compiler/expressions.js'
+import * as orderedSnapshots from '../../collection/ordered-snapshots.js'
 import type {
   CollectionSubscription,
   ReleaseLoadSubset,
@@ -16,6 +17,10 @@ import type {
   LoadSubsetRequestResult,
 } from '../../types.js'
 import type { OrderByOptimizationInfo } from '../compiler/order-by.js'
+
+// A loader may read through an index without the index runtime, so its
+// runtime also supplies the subscription's ordered snapshots.
+export { orderedSnapshots }
 
 // Cursor markers compare standard Dates by value while keeping different
 // value kinds distinct: a Date tie uses a range, a numeric tie uses equality.

@@ -2642,7 +2642,7 @@ Missing index runtime
 
 <a id="error-264"></a>
 
-## Error 264: `collection/subscription.ts`
+## Error 264: `collection/ordered-snapshots.ts`
 
 Development builds show this message, with `${...}` replaced by values:
 

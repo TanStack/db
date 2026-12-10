@@ -655,5 +655,8 @@
   "leases": "hL",
   "hasSettledSourceRequest": "if",
   "onResult": "iR",
-  "lease": "jO"
+  "lease": "jO",
+  "orderedSnapshotHost": "jP",
+  "createFilter": "jQ",
+  "startDemand": "jR"
 }

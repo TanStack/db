@@ -232,6 +232,7 @@ oracleProperty({
   },
   owns: [
     'src/collection/subscription.ts#CollectionSubscription.requestLimitedSnapshot',
+    'src/collection/ordered-snapshots.ts#requestLimitedSnapshot',
   ],
   histories: {
     enumerated: [false, true].flatMap((bare) =>

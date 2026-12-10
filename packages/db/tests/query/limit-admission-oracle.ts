@@ -1573,6 +1573,7 @@ function registerWindowAdmissionAdjuncts(): void {
       'src/query/live/collection-config-builder.ts',
       'src/query/live-query-collection.ts',
       'src/collection/subscription.ts',
+      'src/collection/ordered-snapshots.ts',
       'src/collection/sync.ts',
     ],
     histories: {
@@ -2029,6 +2030,7 @@ function registerWindowReentrancyAdjunct(): void {
       'src/query/live/collection-subscriber.ts',
       'src/query/live/ordered-source-loader.ts',
       'src/collection/subscription.ts',
+      'src/collection/ordered-snapshots.ts',
     ],
     histories: {
       arbitrary: reentryArbitrary,
@@ -4081,6 +4083,7 @@ function registerDeferredReplayOwnershipAdjunct(): void {
       'src/query/live/collection-subscriber.ts',
       'src/query/live/ordered-source-loader.ts',
       'src/collection/subscription.ts',
+      'src/collection/ordered-snapshots.ts',
       'src/collection/sync.ts',
     ],
     histories: {

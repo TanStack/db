@@ -440,6 +440,7 @@ export function registerReversePrefixHistories(): void {
       'src/utils/index-optimization.ts#readOrderedPrefixKeys',
       'src/utils/index-optimization.ts#countOrderedPrefixRows',
       'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
+      'src/collection/ordered-snapshots.ts#countSourceRows',
     ],
     histories: {
       arbitrary,

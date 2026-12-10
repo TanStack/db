@@ -2815,6 +2815,7 @@ describe(`exhausted forward pagination fixed point`, () => {
     owns: [
       'src/query/live/ordered-source-loader.ts',
       'src/collection/subscription.ts',
+      'src/collection/ordered-snapshots.ts',
       'src/query/live-query-collection.ts#createLiveQueryCollection',
     ],
     histories: {
@@ -2929,12 +2930,14 @@ registerEagerBoundaryPreservationHistories({
   owns: [
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts#CollectionSubscription.readOrderedSnapshot',
+    'src/collection/ordered-snapshots.ts#readOrderedSnapshot',
   ],
 })
 registerEagerBoundaryOverlayHistories({
   owns: [
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts#CollectionSubscription.readOrderedSnapshot',
+    'src/collection/ordered-snapshots.ts#readOrderedSnapshot',
   ],
   window: (rows, direction, offset) =>
     referenceMultiOrder({
@@ -2956,6 +2959,7 @@ registerImplicitKeyHistories({
     `src/query/live/ordered-source-loader.ts`,
     `src/query/compiler/order-by.ts`,
     `src/collection/subscription.ts`,
+    `src/collection/ordered-snapshots.ts`,
     `src/utils/cursor.ts`,
   ],
 })
@@ -2976,6 +2980,7 @@ registerMixedLeadingHistories({
     `src/query/live/ordered-source-loader.ts`,
     `src/utils/cursor.ts`,
     `src/collection/subscription.ts`,
+    `src/collection/ordered-snapshots.ts`,
   ],
 })
 registerRejectedLeadingTieHistories({
@@ -2986,6 +2991,7 @@ registerRejectedLeadingTieHistories({
     `src/query/live/ordered-source-loader.ts`,
     `src/utils/cursor.ts`,
     `src/collection/subscription.ts`,
+    `src/collection/ordered-snapshots.ts`,
   ],
 })
 
@@ -5352,6 +5358,7 @@ describe(`pagination recomputation oracle`, () => {
       'src/query/live-query-collection.ts#createLiveQueryCollection',
       'src/utils/comparison.ts#makeComparator',
       'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
+      'src/collection/ordered-snapshots.ts#countSourceRows',
     ],
     histories: {
       enumerated: linearRowVolumeCases,

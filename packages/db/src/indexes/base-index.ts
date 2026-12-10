@@ -18,6 +18,7 @@ import {
 } from '../utils/index-optimization.js'
 import { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
 import { OrderedSourceLoader } from '../query/live/ordered-source-loader.js'
+import * as orderedSnapshots from '../collection/ordered-snapshots.js'
 import { ensureIndexForExpression, ensureIndexForField } from './auto-index.js'
 import {
   cloneCollectionIndexMetadata,
@@ -68,6 +69,7 @@ export { reversedRangeOperation } from './index-runtime.js'
 export type { RangeOperation } from './index-runtime.js'
 
 const baseIndexRuntime: IndexRuntime = {
+  orderedSnapshots,
   findIndexForField,
   countOrderedPrefixRows,
   optimizeExpressionWithIndexes,

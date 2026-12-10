@@ -3586,6 +3586,7 @@ oracleProperty({
   owns: [
     'src/collection/index.ts#createCollection',
     'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
     'src/query/live-query-collection.ts#createLiveQueryCollection',
     'src/query/live/ordered-source-loader.ts',
   ],

@@ -181,7 +181,10 @@ describe(`Collection subscription callback reentry oracle`, () => {
     // What this oracle owns: the gap report judges the snapshot request and its
     // release on a subscription, in subscription.ts, by this file's tests, when a
     // callback reenters with a demand-retiring action.
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: reentrantSnapshotHistories,
     label: ({ phase, action }) =>
       `stops a direct snapshot after ${phase} calls ${action}`,

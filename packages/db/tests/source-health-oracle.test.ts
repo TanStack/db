@@ -3238,6 +3238,7 @@ describe(`source failure and health oracle`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
     ],
     histories: namedShapeHistories,
     label: ({ shape, name }) => `${shape}: ${name}`,
@@ -3512,6 +3513,7 @@ describe(`source failure and health oracle`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
     ],
     histories: {
       arbitrary: historyArbitrary,
@@ -3565,6 +3567,7 @@ describe(`source failure and health oracle`, () => {
         `src/collection/health-tree.ts`,
         `src/collection/lifecycle.ts`,
         `src/collection/subscription.ts`,
+        `src/collection/ordered-snapshots.ts`,
       ],
       histories: {
         arbitrary: fc.array(stepArb, { maxLength: 12 }),
@@ -3739,6 +3742,7 @@ describe(`overlapping root loads`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
     ],
     histories,
     label: ({ outcomes, first }) =>
@@ -3932,6 +3936,7 @@ describe(`on-demand reload`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
     ],
     histories,
     label: ({ firstCommit, query }) =>
@@ -5543,6 +5548,7 @@ describe(`on-demand demand grammar`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
     ],
     histories: namedDemandHistories,
     label: ({ name }) => name,
@@ -5669,6 +5675,7 @@ describe(`on-demand demand grammar`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
     ],
     histories: {
       arbitrary: demandArbitrary,
@@ -7529,6 +7536,7 @@ describe(`lazy join demand grammar`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
       `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.recordSubsetError`,
     ],
     histories: lazyFixedHistories,
@@ -7798,6 +7806,7 @@ describe(`lazy join demand grammar`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
       `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.recordSubsetError`,
     ],
     histories: {
@@ -7958,6 +7967,7 @@ describe(`request error bookkeeping`, () => {
       `src/collection/health-tree.ts`,
       `src/collection/lifecycle.ts`,
       `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
     ],
     histories: {
       arbitrary: fc.array(step, { maxLength: 12 }),
