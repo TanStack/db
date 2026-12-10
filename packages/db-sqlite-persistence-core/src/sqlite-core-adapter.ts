@@ -1,7 +1,7 @@
 import {
   IR,
-  compareTemporalValues,
   compileSingleRowExpression,
+  makeComparator,
   safeRandomUUID,
   toBooleanPredicate,
 } from '@tanstack/db'
@@ -339,9 +339,6 @@ const persistedTaggedValueTypes = new Set<PersistedTaggedValueType>([
   `Temporal.PlainDate`,
 ])
 
-const orderByObjectIds = new WeakMap<object, number>()
-let nextOrderByObjectId = 1
-
 function isDuplicateColumnAddError(
   error: unknown,
   columnName: string,
@@ -584,94 +581,6 @@ function compileRowExpressionEvaluator(
     )
   }
   return baseEvaluator
-}
-
-function getOrderByObjectId(value: object): number {
-  const existing = orderByObjectIds.get(value)
-  if (existing !== undefined) {
-    return existing
-  }
-
-  const nextId = nextOrderByObjectId
-  nextOrderByObjectId++
-  orderByObjectIds.set(value, nextId)
-  return nextId
-}
-
-function compareOrderByValues(
-  left: unknown,
-  right: unknown,
-  compareOptions: IR.OrderByClause[`compareOptions`],
-): number {
-  if (left == null && right == null) {
-    return 0
-  }
-  if (left == null) {
-    return compareOptions.nulls === `first` ? -1 : 1
-  }
-  if (right == null) {
-    return compareOptions.nulls === `first` ? 1 : -1
-  }
-
-  if (typeof left === `string` && typeof right === `string`) {
-    if (compareOptions.stringSort === `custom`) {
-      return compareOptions.compare(left, right)
-    }
-    if (compareOptions.stringSort === `locale`) {
-      return left.localeCompare(
-        right,
-        compareOptions.locale,
-        compareOptions.localeOptions,
-      )
-    }
-    if (left < right) {
-      return -1
-    }
-    if (left > right) {
-      return 1
-    }
-    return 0
-  }
-
-  if (Array.isArray(left) && Array.isArray(right)) {
-    const maxIndex = Math.min(left.length, right.length)
-    for (let index = 0; index < maxIndex; index++) {
-      const comparison = compareOrderByValues(
-        left[index],
-        right[index],
-        compareOptions,
-      )
-      if (comparison !== 0) {
-        return comparison
-      }
-    }
-    return left.length - right.length
-  }
-
-  if (left instanceof Date && right instanceof Date) {
-    return left.getTime() - right.getTime()
-  }
-
-  if (sqliteTemporalKind(left) && sqliteTemporalKind(right)) {
-    return compareTemporalValues(left, right)
-  }
-
-  const leftIsObject = typeof left === `object`
-  const rightIsObject = typeof right === `object`
-  if (leftIsObject || rightIsObject) {
-    if (leftIsObject && rightIsObject) {
-      return getOrderByObjectId(left) - getOrderByObjectId(right)
-    }
-    return leftIsObject ? 1 : -1
-  }
-
-  if (left < right) {
-    return -1
-  }
-  if (left > right) {
-    return 1
-  }
-  return 0
 }
 
 function createJsonPath(path: Array<string>): string | null {
@@ -2269,7 +2178,6 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
           where: options.where
             ? new IR.Func(`and`, [options.where, options.cursor.whereCurrent])
             : options.cursor.whereCurrent,
-          orderBy: options.orderBy,
         }
         const whereFromOptions: LoadSubsetOptions = {
           where: options.where
@@ -3667,12 +3575,13 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
     const collectionTableSql = quoteIdentifier(tableMapping.tableName)
     // Compile even when SQL cannot safely prefilter: invalid bindings must
     // reject before the in-memory fallback reads rows.
-    const whereCompiled = options.where
-      ? compileSqlExpression(options.where)
-      : { supported: false, sql: ``, params: [] as Array<SqliteSupportedValue> }
-    const safePrefilter = options.where
-      ? compileSafeSqlPrefilter(options.where, whereCompiled)
-      : undefined
+    const safePrefilter =
+      options.where &&
+      compileSafeSqlPrefilter(
+        options.where,
+        compileSqlExpression(options.where),
+      )
+
     const orderByCompiled = compileOrderByClauses(options.orderBy)
 
     const queryParams: Array<SqliteSupportedValue> = []
@@ -3683,6 +3592,8 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
       queryParams.push(...safePrefilter.params)
     }
 
+    // SQLite orders through the persisted expression indexes; the in-memory
+    // order still decides the result (see applyInMemoryOrderBy).
     if (options.orderBy && orderByCompiled.supported) {
       sql = `${sql} ORDER BY ${orderByCompiled.sql}, key ASC`
       queryParams.push(...orderByCompiled.params)
@@ -3727,28 +3638,22 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
       return rows
     }
 
+    // The core comparator decides every place, so a stored column whose
+    // SQLite order differs (Dates as ISO text, non-finite numbers as NULL)
+    // still reads in the order a live query uses.
     const compiledClauses = orderBy.map((clause) => ({
       evaluator: compileRowExpressionEvaluator(clause.expression),
-      compareOptions: clause.compareOptions,
+      compare: makeComparator(clause.compareOptions),
     }))
 
     const ordered = [...rows]
     ordered.sort((left, right) => {
       for (const clause of compiledClauses) {
-        const leftValue = clause.evaluator(left.value)
-        const rightValue = clause.evaluator(right.value)
-
-        const comparison = compareOrderByValues(
-          leftValue,
-          rightValue,
-          clause.compareOptions,
+        const comparison = clause.compare(
+          clause.evaluator(left.value),
+          clause.evaluator(right.value),
         )
-
-        if (comparison !== 0) {
-          return clause.compareOptions.direction === `desc`
-            ? comparison * -1
-            : comparison
-        }
+        if (comparison !== 0) return comparison
       }
 
       const leftKey = encodePersistedStorageKey(left.key)
