@@ -1051,6 +1051,11 @@ const ownerGroups: ReadonlyArray<
   ],
   [`../scripts/lint-scope-oracle.property.test.js`, `scripts`, `lint-scope`],
   [
+    `../scripts/unit-test-ratchet-oracle.property.test.js`,
+    `scripts`,
+    `unit-test-ratchet`,
+  ],
+  [
     `../scripts/package-names-oracle.property.test.js`,
     `scripts`,
     `package-names`,

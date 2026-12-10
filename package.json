@@ -22,7 +22,7 @@
     "lint:check": "pnpm lint:package-names && pnpm --filter \"./packages/**\" lint --fix=false",
     "lint:package-names": "node scripts/check-package-names.mjs",
     "lint:changed": "node scripts/agent-lint-feedback.mjs",
-    "lint:oracles": "node scripts/agent-lint-feedback.mjs --all && node scripts/check-registration-exceptions.mjs",
+    "lint:oracles": "node scripts/agent-lint-feedback.mjs --all && node scripts/check-registration-exceptions.mjs && node scripts/check-new-unit-tests.mjs",
     "lint:run-budgets": "node scripts/check-oracle-run-counts.mjs",
     "gap-report": "oracle-gaps --env-prefix TANSTACK_DB_ORACLE",
     "test:lint-rules": "vitest run --config scripts/oracle-scripts.vitest.config.mjs",
