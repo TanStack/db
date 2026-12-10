@@ -1,0 +1,65 @@
+# Temporary workflow. It regenerates pnpm lockfiles on a runner with direct
+# npm registry access and uploads them as an artifact. It runs only on
+# tmp/regenerate-lockfile/** branches and never merges into main.
+name: Temporary lockfile regeneration
+
+on:
+  push:
+    branches: ['tmp/regenerate-lockfile/**']
+
+permissions:
+  contents: read
+
+jobs:
+  regenerate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          cache: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.13'
+
+      # pnpm rejects lockfile entries younger than minimumReleaseAge. Wait
+      # until the newest required release is old enough.
+      - name: Wait for minimum release age
+        run: |
+          source .github/tmp-regenerate-lockfile.env
+          now=$(date -u +%s)
+          target=$(date -u -d "$NOT_BEFORE" +%s)
+          if [ "$target" -gt "$now" ]; then
+            echo "Waiting $(( target - now )) seconds until $NOT_BEFORE"
+            sleep $(( target - now ))
+          fi
+
+      - name: Regenerate lockfiles
+        run: |
+          source .github/tmp-regenerate-lockfile.env
+          pnpm --version
+          if [ "$MODE" = maintenance ]; then rm pnpm-lock.yaml; fi
+          pnpm install --lockfile-only
+          for dir in examples/react/projects examples/react/todo examples/solid/todo; do
+            if [ "$MODE" = maintenance ]; then rm "$dir/pnpm-lock.yaml"; fi
+            (cd "$dir" && pnpm install --lockfile-only --ignore-workspace)
+          done
+          git status --short
+
+      - name: Upload lockfiles
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lockfiles
+          path: |
+            pnpm-lock.yaml
+            examples/react/projects/pnpm-lock.yaml
+            examples/react/todo/pnpm-lock.yaml
+            examples/solid/todo/pnpm-lock.yaml
