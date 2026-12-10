@@ -833,7 +833,9 @@ throw instead, that is a change to this early return.
 Both provisional baselines above come from two defects of the gap runner
 in `@tanstack/oracles` (the pin of `752bd4d40`, `b3dbde0`). Neither is in an
 owner, a driver, or a Vitest or gap config of this repository. The
-upstream issues are drafted below and not filed.
+upstream issues already existed: the optional-chain defect is
+TanStack/oracles#309 and the digest defect is TanStack/oracles#188. Both
+now carry a comment with the TanStack DB reproductions below.
 
 **A `value-undefined` site breaks an optional chain.** `addToBucket` adds a
 key to a group with `group.buckets?.get(exact)!.add(key)`. The runner does
