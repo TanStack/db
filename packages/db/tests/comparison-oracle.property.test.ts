@@ -998,6 +998,21 @@ function modelPlainDateSign(
   return 0
 }
 
+// Both orders owe the model's sign, reversed for the reversed pair, and a
+// model tie owes an exact zero in both directions.
+function expectOrderSigns(
+  actual: number,
+  reverse: number,
+  expected: -1 | 0 | 1,
+): void {
+  expect(sign(actual)).toBe(expected)
+  expect(sign(reverse)).toBe(expected === 0 ? 0 : -expected)
+  if (expected === 0) {
+    expect(actual).toBe(0)
+    expect(reverse).toBe(0)
+  }
+}
+
 function assertPlainDateOrder(input: PlainDateOrderInput): void {
   const left = new Temporal.PlainDate(
     input.left.year,
@@ -1012,14 +1027,9 @@ function assertPlainDateOrder(input: PlainDateOrderInput): void {
   const expected = modelPlainDateSign(input.left, input.right)
   const actual = ascComparator(left, right, DEFAULT_COMPARE_OPTIONS)
   const reverse = ascComparator(right, left, DEFAULT_COMPARE_OPTIONS)
-  expect(sign(actual)).toBe(expected)
-  expect(sign(reverse)).toBe(expected === 0 ? 0 : -expected)
-  if (expected === 0) {
-    // The old unit block asserted an exact zero for two distinct instances.
-    expect(left).not.toBe(right)
-    expect(actual).toBe(0)
-    expect(reverse).toBe(0)
-  }
+  expectOrderSigns(actual, reverse, expected)
+  // The old unit block asserted an exact zero for two distinct instances.
+  if (expected === 0) expect(left).not.toBe(right)
 }
 
 const arbitraryIsoDateFields: fc.Arbitrary<IsoDateFields> = fc.record({
@@ -1073,15 +1083,10 @@ function assertZonedDateTimeOrder(
   )
   const actual = compare(left, right)
   const reverse = compare(right, left)
-  expect(sign(actual)).toBe(expected)
-  expect(sign(reverse)).toBe(expected === 0 ? 0 : -expected)
-  if (expected === 0) {
-    expect(actual).toBe(0)
-    expect(reverse).toBe(0)
-    if (input.leftZone !== input.rightZone) {
-      // A text-order mutant sees different strings for one model instant.
-      expect(left.toString()).not.toBe(right.toString())
-    }
+  expectOrderSigns(actual, reverse, expected)
+  if (expected === 0 && input.leftZone !== input.rightZone) {
+    // A text-order mutant sees different strings for one model instant.
+    expect(left.toString()).not.toBe(right.toString())
   }
 }
 
