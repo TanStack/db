@@ -4684,7 +4684,10 @@ that lint-scope still judges. The maintainer confirmed this split on
 turn. Limits: only registrations are judged, not helpers or hooks that tests
 call; a module that is not a test file and takes `it` from a local fixture
 module or from Vitest globals is not judged; registrations through a helper's
-parameter are not generated.
+parameter are not generated. The oracle does not run on Windows: a focused run
+on a Windows 11 VM (2026-12-09) showed that the check before its conversion of
+path separators reported a comment-only edit as an added test, and that the
+check after it reports nothing.
 Allowance (maintainer decision, 2026-12-09), for two gaps in
 `scripts/check-new-unit-tests.mjs`, and for the gap report alone in this
 change's functions of `scripts/agent-lint-feedback.mjs` (`realSpelling`,

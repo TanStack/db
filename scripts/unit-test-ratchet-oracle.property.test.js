@@ -97,8 +97,9 @@
  * only its framework imports are visible to a syntactic check. Edits to
  * hooks and helpers that tests call are not judged, only registrations; a
  * named test function is read only from a declaration in the same module.
- * Windows path separators are converted to git's, but no Windows run checks
- * it. Reports from the oracle lint
+ * Windows path separators are converted to git's; the oracle does not run on
+ * Windows, and a focused run on a Windows 11 VM (2026-12-09) showed the check
+ * before that conversion reporting a comment-only edit as an added test. Reports from the oracle lint
  * rules on oracle files are set aside; the lint-scope oracle owns them.
  * The model does not predict a report's line or wording beyond the pointer.
  */
