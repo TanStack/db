@@ -5,11 +5,15 @@
  * driver and the hook those oracles judge.
  */
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
+import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
 import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
 import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
 import { solidDriver } from './conformance-driver'
 
 registerBindingRetentionOracle(solidDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerPoolingOracle(solidDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 registerResultShapeOracle(solidDriver, {

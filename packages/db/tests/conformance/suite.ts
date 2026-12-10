@@ -36,8 +36,8 @@
  * cardinality, disabled + transitions, deferred readiness / eager / ready-with-
  * no-data, initial readiness over a lagging on-demand source, Collection
  * sync errors after readiness, param recompilation, optimistic mutation, pre-created & config-object
- * inputs, opt-in pooling in each input form, error status, and order-only
- * moves.
+ * inputs, error status, and order-only moves. Opt-in pooling belongs to
+ * `pooling-oracle.ts`.
  *
  * The query-identity scenarios (see `contract.ts`) run each history through
  * both identity policies. A comparing binding rejects an unhashable query
@@ -61,7 +61,6 @@ import {
   createCollection,
   include,
   liveQueryCollectionOptions,
-  pooledLiveQueries,
 } from '@tanstack/db'
 import { ScenarioLifetime } from './scenario-lifetime'
 import { ScenarioSources } from './scenario-sources'
@@ -77,7 +76,7 @@ import {
   expectUnorderedRows,
   selectedRow,
 } from './result-laws'
-import type { Collection, PooledLiveQueries } from '@tanstack/db'
+import type { Collection } from '@tanstack/db'
 import type {
   ConformanceStatusSurface,
   LiveQueryDriver,
@@ -268,254 +267,6 @@ export function runSuite(rawDriver: LiveQueryDriver) {
 
         expectUnorderedRows(h.current().data, [{ id: `3`, name: `John Smith` }])
         h.unmount()
-      },
-    )
-
-    // Single-source eq filters may be served from a partition shared by every
-    // query of that shape; adapters must publish what the live query would.
-    scenario(
-      `eq-filter-rows`,
-      `an eq filter publishes matching rows in key order as rows move in and out`,
-      async () => {
-        const source = driver.makeSource(SEED)
-        const h = driver.mount((q) =>
-          q
-            .from({ items: source.collection })
-            .where(({ items }: any) => ops.eq(items.team, `a`)),
-        )
-        await h.flush()
-        const ids = () =>
-          (h.current().data as Array<{ id: string }>).map((row) => row.id)
-        expect(ids()).toEqual([`1`, `3`])
-
-        source.update({ id: `2`, name: `Jane Doe`, age: 25, team: `a` })
-        await h.flush()
-        expect(ids()).toEqual([`1`, `2`, `3`])
-
-        source.update({ id: `1`, name: `John Doe`, age: 30, team: `b` })
-        source.insert({ id: `4`, name: `Dave`, age: 40, team: `a` })
-        await h.flush()
-        expect(ids()).toEqual([`2`, `3`, `4`])
-
-        source.remove({ id: `3`, name: `John Smith`, age: 35, team: `a` })
-        await h.flush()
-        const remaining: Array<Row> = [
-          { id: `2`, name: `Jane Doe`, age: 25, team: `a` },
-          { id: `4`, name: `Dave`, age: 40, team: `a` },
-        ]
-        expectOrderedRows(h.current().data, remaining)
-        expectKeyedRows(h.current().state, remaining)
-        expect(h.current().status).toBe(`ready`)
-        h.unmount()
-      },
-    )
-
-    scenario(
-      `eq-filter-peers`,
-      `eq-filtered peers on one source each see only their rows`,
-      async () => {
-        const source = driver.makeSource(SEED)
-        const query = (team: string) => (q: any) =>
-          q
-            .from({ items: source.collection })
-            .where(({ items }: any) => ops.eq(items.team, team))
-        // The config opts into pooling; without it each query compiles.
-        const pool = { pool: pooledLiveQueries }
-        const teamA = driver.mountConfig(query(`a`), pool)
-        const teamB = driver.mountConfig(query(`b`), pool)
-        const olderA = driver.mountConfig(
-          (q) => query(`a`)(q).where(({ items }: any) => ops.eq(items.age, 35)),
-          pool,
-        )
-        for (const h of [teamA, teamB, olderA]) await h.flush()
-        // Pooling shares one subscription between the two team queries.
-        expect(source.collection.subscriberCount).toBe(
-          driver.features?.pooledEqFilters ? 2 : 3,
-        )
-        const ids = (h: typeof teamA) =>
-          (h.current().data as Array<{ id: string }>).map((row) => row.id)
-        expect([ids(teamA), ids(teamB), ids(olderA)]).toEqual([
-          [`1`, `3`],
-          [`2`],
-          [`3`],
-        ])
-
-        source.update({ id: `3`, name: `John Smith`, age: 35, team: `b` })
-        for (const h of [teamA, teamB, olderA]) await h.flush()
-        expect([ids(teamA), ids(teamB), ids(olderA)]).toEqual([
-          [`1`],
-          [`2`, `3`],
-          [],
-        ])
-        for (const h of [teamA, teamB, olderA]) h.unmount()
-        await expect
-          .poll(() => source.collection.subscriberCount, {
-            interval: 5,
-            timeout: 500,
-          })
-          .toBe(0)
-      },
-    )
-
-    // Pooling is opt-in per query. Queries that do not pass `pool` each
-    // subscribe to the source themselves, whatever input form they use.
-    scenario(
-      `pool-opt-in`,
-      `queries without pool keep a source subscription each`,
-      async () => {
-        const source = driver.makeSource(SEED)
-        const query = (team: string) => (q: any) =>
-          q
-            .from({ items: source.collection })
-            .where(({ items }: any) => ops.eq(items.team, team))
-        const handles = [
-          driver.mount(query(`a`)),
-          driver.mount(query(`b`)),
-          driver.mountConfig(query(`a`)),
-          driver.mountControllable((q, team: string) => query(team)(q), `b`),
-        ]
-        for (const h of handles) await h.flush()
-        expect(source.collection.subscriberCount).toBe(handles.length)
-        expect(
-          handles.map((h) =>
-            (h.current().data as Array<{ id: string }>).map((row) => row.id),
-          ),
-        ).toEqual([[`1`, `3`], [`2`], [`1`, `3`], [`2`]])
-        for (const h of handles) h.unmount()
-      },
-    )
-
-    // A pooled query whose parameter changes leaves its old pool group and
-    // joins the new one: its rows follow the parameter, and a peer that keeps
-    // its parameter is not disturbed.
-    scenario(
-      `pooled-param-change`,
-      `a pooled query follows its parameter between pool groups`,
-      async () => {
-        const source = driver.makeSource(SEED)
-        const pool = { pool: pooledLiveQueries }
-        const query = (q: any, team: string) =>
-          q
-            .from({ items: source.collection })
-            .where(({ items }: any) => ops.eq(items.team, team))
-        const moving = driver.mountControllable<string>(query, `a`, pool)
-        const peer = driver.mountConfig((q) => query(q, `a`), pool)
-        for (const h of [moving, peer]) await h.flush()
-        const ids = (h: LiveQueryHandle) =>
-          (h.current().data as Array<{ id: string }>).map((row) => row.id)
-        expect([ids(moving), ids(peer)]).toEqual([
-          [`1`, `3`],
-          [`1`, `3`],
-        ])
-        const shared = driver.features?.pooledEqFilters ? 1 : 2
-        expect(source.collection.subscriberCount).toBe(shared)
-
-        // The current result and the publication recorder are separate
-        // observations. A ready, nonempty accessor must reach the log before
-        // setParam's explicit first-turn read can supply another value.
-        const publicationStates = [
-          `initial data rows`,
-          `switched data rows`,
-          `switched state rows`,
-        ]
-        const observedPublications = new Set<string>()
-        expectPublishedRows(moving.publications(), [SEED[0]!, SEED[2]!])
-        observedPublications.add(`initial data rows`)
-
-        // Every value the binding publishes after a switch holds only rows of
-        // the new group, or none while it loads; the old group's rows never
-        // show again. The driver logs the first paint, so the law cannot
-        // pass on an empty log.
-        const switchTo = async (
-          team: string,
-          rows: ReadonlyArray<{ id: string }>,
-        ) => {
-          const before = moving.publications().length
-          await moving.setParam(team)
-          const published = moving.publications().slice(before)
-          // The keyed state map follows the same law as `data`.
-          const states = moving.statePublications().slice(before)
-          expectPublishedRows(published, rows)
-          observedPublications.add(`switched data rows`)
-          expectPublishedRows(states, rows)
-          observedPublications.add(`switched state rows`)
-        }
-
-        await switchTo(`b`, [SEED[1]!])
-        await peer.flush()
-        expect([ids(moving), ids(peer)]).toEqual([[`2`], [`1`, `3`]])
-        expectKeyedRows(moving.current().state, [SEED[1]!])
-        expect(source.collection.subscriberCount).toBe(shared)
-
-        source.insert({ id: `4`, name: `Dave`, age: 40, team: `b` })
-        for (const h of [moving, peer]) await h.flush()
-        expect([ids(moving), ids(peer)]).toEqual([
-          [`2`, `4`],
-          [`1`, `3`],
-        ])
-
-        await switchTo(`a`, [SEED[0]!, SEED[2]!])
-        await peer.flush()
-        expect([ids(moving), ids(peer)]).toEqual([
-          [`1`, `3`],
-          [`1`, `3`],
-        ])
-        expect(
-          publicationStates.filter((state) => !observedPublications.has(state)),
-        ).toEqual([])
-        for (const h of [moving, peer]) h.unmount()
-        await expect
-          .poll(() => source.collection.subscriberCount, {
-            interval: 5,
-            timeout: 500,
-          })
-          .toBe(0)
-      },
-    )
-
-    // `pool` takes `pooledLiveQueries`. Any other value, such as the removed
-    // boolean form, contradicts the hook contract, so the hook rejects it the
-    // same way whatever its other options: beside `gcTime`, which keeps the
-    // pooled path, beside `queryKey`, which compiles its own Collection, and
-    // on a parameterized query. Authority: AGENTS.md, which requires a
-    // contract contradiction to fail at the boundary, not to fall back.
-    scenario(
-      `invalid-pool`,
-      `a hook rejects a pool option that is not pooledLiveQueries`,
-      async () => {
-        const source = driver.makeSource(SEED)
-        const query = (q: any, team: string) =>
-          q
-            .from({ items: source.collection })
-            .where(({ items }: any) => ops.eq(items.team, team))
-        // `false` is a value an adapter passes to say a hook cannot pool; a
-        // config that passes it still breaks the contract. A disabled query
-        // has no query to pool, but its config holds the same option.
-        for (const invalid of [
-          true,
-          false,
-        ] as Array<unknown> as Array<PooledLiveQueries>)
-          for (const mount of [
-            () => driver.mountConfig((q) => query(q, `a`), { pool: invalid }),
-            () => driver.mountConfig(() => null as any, { pool: invalid }),
-            () => driver.mountControllable(() => null, `a`, { pool: invalid }),
-            () =>
-              driver.mountConfig((q) => query(q, `a`), {
-                pool: invalid,
-                gcTime: 5,
-              }),
-            () =>
-              driver.mountConfig((q) => query(q, `a`), {
-                pool: invalid,
-                queryKey: [`teams`, `a`],
-              }),
-            () => driver.mountControllable(query, `a`, { pool: invalid }),
-          ])
-            await expectRejection(`InvalidPoolOptionError`, async () => {
-              const h = mount()
-              await h.flush()
-              return h.current()
-            })
       },
     )
 

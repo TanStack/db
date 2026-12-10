@@ -11,6 +11,7 @@
 import { DbClient } from '@tanstack/db'
 import { afterAll } from 'vitest'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
+import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
 import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
 import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
 import {
@@ -23,6 +24,9 @@ import {
 // Binding retention has no historical dependency-list ids to keep, so it runs
 // once, through the hook's one production path.
 registerBindingRetentionOracle(reactDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerPoolingOracle(reactDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 for (const driver of [reactDriver, reactDependencyListDriver]) {
