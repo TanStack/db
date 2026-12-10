@@ -37,7 +37,7 @@ type Baseline = {
   stale: boolean
   applied: boolean
 }
-type RequiredRead = { key: string; lease?: number; reason: string }
+type RequiredRead = { key: string; leaseId?: number; reason: string }
 type AcquisitionLease = {
   exactDemand: string
   baseline: string
@@ -172,7 +172,7 @@ function answer(
 
 export class CacheAccount {
   readonly baselines = new Map<string, Baseline>()
-  readonly leases = new Map<number, AcquisitionLease>()
+  readonly acquisitions = new Map<number, AcquisitionLease>()
   readonly projected = new Map<number, Item>()
   readonly events: Array<unknown> = []
   private required: Array<RequiredRead> = []
@@ -181,7 +181,7 @@ export class CacheAccount {
   constructor(readonly scenario: Scenario) {}
 
   private activeBaselines(): Set<string> {
-    return new Set([...this.leases.values()].map((lease) => lease.baseline))
+    return new Set([...this.acquisitions.values()].map((lease) => lease.baseline))
   }
 
   private reconcile(): void {
@@ -200,7 +200,7 @@ export class CacheAccount {
     // A retained logical demand keeps its serving Query until final release,
     // including while a newer full-source response awaits application.
     const retained = !options.refetch
-      ? [...this.leases.values()].find((lease) => lease.exactDemand === exact)
+      ? [...this.acquisitions.values()].find((lease) => lease.exactDemand === exact)
       : undefined
     // ARCHITECTURE External boundaries/Query-db ownership: only a static
     // ordinary acquisition may use an active full baseline after application.
@@ -223,7 +223,7 @@ export class CacheAccount {
           })
         : undefined
     const k = retained?.baseline ?? full ?? exact
-    this.leases.set(id, {
+    this.acquisitions.set(id, {
       exactDemand: exact,
       baseline: k,
       provisionalFullChoice:
@@ -234,7 +234,7 @@ export class CacheAccount {
     if (options.refetch || !demand || demand.stale)
       this.required.push({
         key: k,
-        lease: id,
+        leaseId: id,
         reason: options.refetch
           ? 'refetch:true'
           : demand
@@ -263,8 +263,8 @@ export class CacheAccount {
     options.signal?.addEventListener(
       'abort',
       () => {
-        this.leases.delete(id)
-        this.required = this.required.filter((r) => r.lease !== id)
+        this.acquisitions.delete(id)
+        this.required = this.required.filter((r) => r.leaseId !== id)
         this.events.push({ type: 'release', lease: id, key: k })
         this.reconcile()
       },
@@ -285,7 +285,7 @@ export class CacheAccount {
     // Ordinary new demand may select its own exact Query even when a full
     // baseline could serve it. Provider invocation resolves that allowed
     // choice; it never rewrites a previously established full-serving pin.
-    for (const lease of this.leases.values()) {
+    for (const lease of this.acquisitions.values()) {
       if (lease.exactDemand === k && lease.provisionalFullChoice) {
         lease.baseline = k
         lease.provisionalFullChoice = false
@@ -313,7 +313,7 @@ export class CacheAccount {
   appliedSourceCheckpoint(held: boolean, checkpoint: string): void {
     if (held) return
     for (const d of this.baselines.values()) d.applied = true
-    for (const lease of this.leases.values())
+    for (const lease of this.acquisitions.values())
       lease.provisionalFullChoice = false
     this.events.push({ type: 'applied source checkpoint', checkpoint })
   }

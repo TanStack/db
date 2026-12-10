@@ -458,7 +458,7 @@ type AuthorityCase = {
   boundaryReadFailure?: `literal-true` | `promise`
   // The host's report callback throws on the first synchronous success of a
   // loader request, as a host publication step can. The callback is the
-  // loader's `onResult`, so its exact error must reach the initiating call.
+  // loader's result callback, so its exact error must reach the initiating call.
   hostReportFault?: true
   // The host attaches no handler to a held participant, so the loader's own
   // handling is the only guard against an unhandled rejection.
@@ -3994,7 +3994,7 @@ async function checkAuthorityCaseBody(
       if (explicitRetrying) startThrewDuringRetry = true
       // A recovery read that throws while the loader handles another failure.
       if (settlingFailure) startThrowsDuringFailure++
-      // Vocabulary mapping (ORC-009): production's `hasSettledSourceRequest`
+      // Vocabulary mapping (ORC-009): production's settled-source-request flag
       // latches when a current request settles successfully (loader complete()).
       // The driver approximates "a current success" as an earlier ledger request
       // that settled ok and was not superseded: a superseded request settles

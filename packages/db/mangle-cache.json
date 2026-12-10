@@ -648,5 +648,12 @@
   "activeDemands": "aO",
   "orderByIndex": "bZ",
   "trackSubsetLoadOperationPromise": "e0",
-  "loadMoreIfNeeded": "gD"
+  "loadMoreIfNeeded": "gD",
+  "settledSourceBoundary": "gE",
+  "stagedContinuation": "gG",
+  "loadPage": "g3",
+  "leases": "hL",
+  "hasSettledSourceRequest": "if",
+  "onResult": "iR",
+  "lease": "jO"
 }
