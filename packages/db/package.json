@@ -71,7 +71,7 @@
   "devDependencies": {
     "@playwright/test": "^1.65.0",
     "@tanstack/config": "^0.22.2",
-    "@tanstack/oracles": "0.0.4",
+    "@tanstack/oracles": "0.0.5",
     "@vitest/coverage-istanbul": "^5.1.0",
     "arktype": "^2.2.9",
     "fake-indexeddb": "^6.2.8",
