@@ -2,6 +2,7 @@
 '@tanstack/db': patch
 '@tanstack/db-sqlite-persistence-core': patch
 '@tanstack/browser-db-sqlite-persistence': patch
+'@tanstack/electron-db-sqlite-persistence': patch
 '@tanstack/electric-db-collection': patch
 ---
 
@@ -15,4 +16,4 @@ Persisted SQLite Collections also:
 - keep an abandoned guarded source delivery out of the Collection;
 - stop treating a partial write that merged a hydration seed as continuous source progress;
 - stop a disposed tab from reserving a writer term;
-- show an already-applied reconciliation without rereading its rows.
+- show an already-applied reconciliation without rereading its rows, including in an Electron renderer.

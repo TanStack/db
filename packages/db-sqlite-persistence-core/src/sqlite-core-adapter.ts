@@ -518,6 +518,15 @@ function serializePersistedRowValue(value: unknown): string {
   return JSON.stringify(encodePersistedJsonValue(value))
 }
 
+/**
+ * The shape storage gives a row: the codec round trip that a write and a later
+ * read apply. An adapter that reaches this storage through another process
+ * supplies it as its `durableRowShape`.
+ */
+export function persistedRowShape<TRow>(row: TRow): TRow {
+  return decodePersistedJsonValue(encodePersistedJsonValue(row)) as TRow
+}
+
 function deserializePersistedRowValue<T>(value: string): T {
   const parsedJson = JSON.parse(value) as unknown
   return decodePersistedJsonValue(parsedJson) as T
@@ -1702,8 +1711,7 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
   private readonly activeUnscheduledHydrations = new Set<Promise<unknown>>()
   private readonly hydrationAdapter: HydrationPersistenceAdapter
   readonly schemaVersion: number
-  readonly durableRowShape = <TRow>(row: TRow): TRow =>
-    decodePersistedJsonValue(encodePersistedJsonValue(row)) as TRow
+  readonly durableRowShape = persistedRowShape
   private readonly schemaMismatchPolicy: SQLiteCoreAdapterSchemaMismatchPolicy
   private readonly appliedTxPruneMaxRows: number | undefined
   private readonly appliedTxPruneMaxAgeSeconds: number | undefined
