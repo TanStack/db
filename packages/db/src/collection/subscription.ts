@@ -1587,7 +1587,9 @@ export class CollectionSubscription
     ].filter((where) => where !== undefined)
     const snapshot = this.collection.currentStateAsChanges({
       orderBy: options.orderBy,
-      limit: options.limit,
+      // The loader's prefix is offset + limit, and two valid window counts
+      // can sum past 2^63. Such a prefix holds every row.
+      limit: options.limit! < 2 ** 63 ? options.limit : undefined,
       where:
         predicates.length > 0
           ? predicates.reduce((left, right) => and(left, right))
