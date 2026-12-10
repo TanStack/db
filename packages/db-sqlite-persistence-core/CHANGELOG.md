@@ -1,5 +1,12 @@
 # @tanstack/db-sqlite-persistence-core
 
+## 1.0.0-rc.1.8
+
+### Patch Changes
+
+- Updated dependencies [[`191f411`](https://github.com/TanStack/db/commit/191f411cd194150fccaf32779989a2281fd02fe6)]:
+  - @tanstack/db@1.0.0-rc.1.8
+
 ## 1.0.0-rc.1.7
 
 ### Patch Changes

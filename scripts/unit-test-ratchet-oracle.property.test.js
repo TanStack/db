@@ -982,7 +982,7 @@ const ruleLine = / \(oracle\/[\w-]+\)$/
 // that names a plugin installed outside the checkout.
 const framing = [
   /^Oracle lint reports /,
-  /^See "How oracle work is scored" in AGENTS\.md\.$/,
+  /^See "Changing behavior in an oracle-owned area" in AGENTS\.md\.$/,
   /^oracle lint used the plugin installed at /,
 ]
 

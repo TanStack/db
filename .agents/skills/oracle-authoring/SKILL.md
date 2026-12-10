@@ -13,8 +13,8 @@ Use this skill whenever an oracle changes, or the production driver, history
 grammar, or comparison that it uses. This includes a change made while you fix
 a bug, fix a review finding, or evaluate review findings.
 
-Read [how oracle work is scored](../../../AGENTS.md#how-oracle-work-is-scored)
-first. Auditors check the order of your work and penalize shortcuts.
+Read [the requirements for oracle-owned changes](../../../AGENTS.md#changing-behavior-in-an-oracle-owned-area)
+first. Reviewers check the order of the work, not only the final result.
 
 Work in this order when a production change is part of the task:
 

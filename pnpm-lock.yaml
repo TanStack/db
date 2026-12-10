@@ -67,8 +67,8 @@ importers:
         specifier: 0.0.1
         version: 0.0.1(eslint@9.39.5(jiti@2.7.0))
       '@tanstack/oracles':
-        specifier: 0.0.4
-        version: 0.0.4(fast-check@4.10.2)(vitest@5.1.0)
+        specifier: 0.0.5
+        version: 0.0.5(fast-check@4.10.2)(vitest@5.1.0)
       '@tanstack/typedoc-config':
         specifier: 0.3.5
         version: 0.3.5(typescript@5.9.3)
@@ -181,10 +181,10 @@ importers:
         specifier: ^20.3.35
         version: 20.3.35(@angular/common@20.3.35(@angular/core@20.3.35(@angular/compiler@20.3.35)(rxjs@7.8.2)(zone.js@0.15.1))(rxjs@7.8.2))(@angular/core@20.3.35(@angular/compiler@20.3.35)(rxjs@7.8.2)(zone.js@0.15.1))(@angular/platform-browser@20.3.35(@angular/common@20.3.35(@angular/core@20.3.35(@angular/compiler@20.3.35)(rxjs@7.8.2)(zone.js@0.15.1))(rxjs@7.8.2))(@angular/core@20.3.35(@angular/compiler@20.3.35)(rxjs@7.8.2)(zone.js@0.15.1)))(rxjs@7.8.2)
       '@tanstack/angular-db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/angular-db
       '@tanstack/db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/db
       rxjs:
         specifier: ^7.8.2
@@ -221,10 +221,10 @@ importers:
   examples/electron/offline-first:
     dependencies:
       '@tanstack/electron-db-sqlite-persistence':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/electron-db-sqlite-persistence
       '@tanstack/node-db-sqlite-persistence':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/node-db-sqlite-persistence
       '@tanstack/offline-transactions':
         specifier: ^1.2.1
@@ -233,7 +233,7 @@ importers:
         specifier: ^1.5.4
         version: link:../../../packages/query-db-collection
       '@tanstack/react-db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/react-db
       '@tanstack/react-query':
         specifier: ^5.107.1
@@ -312,7 +312,7 @@ importers:
         specifier: 11.4.1
         version: 11.4.1(react-native@0.79.6(@babel/core@7.29.13)(@types/react@19.3.0)(react@19.0.0))
       '@tanstack/db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/db
       '@tanstack/offline-transactions':
         specifier: ^1.2.1
@@ -321,10 +321,10 @@ importers:
         specifier: ^1.5.4
         version: link:../../../packages/query-db-collection
       '@tanstack/react-db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/react-db
       '@tanstack/react-native-db-sqlite-persistence':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/react-native-db-sqlite-persistence
       '@tanstack/react-query':
         specifier: ^5.107.1
@@ -409,19 +409,19 @@ importers:
         specifier: 11.4.1
         version: 11.4.1(react-native@0.79.6(@babel/core@7.29.13)(@types/react@19.3.0)(react@19.0.0))
       '@tanstack/db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/db
       '@tanstack/electric-db-collection':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/electric-db-collection
       '@tanstack/offline-transactions':
         specifier: ^1.2.1
         version: link:../../../packages/offline-transactions
       '@tanstack/react-db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/react-db
       '@tanstack/react-native-db-sqlite-persistence':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/react-native-db-sqlite-persistence
       '@tanstack/react-query':
         specifier: ^5.107.1
@@ -500,7 +500,7 @@ importers:
         specifier: ^1.5.4
         version: link:../../../packages/query-db-collection
       '@tanstack/react-db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/react-db
       react:
         specifier: ^19.3.1
@@ -549,10 +549,10 @@ importers:
   examples/react/next-ssr-e2e:
     dependencies:
       '@tanstack/db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/db
       '@tanstack/react-db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/react-db
       next:
         specifier: ^16.4.5
@@ -583,10 +583,10 @@ importers:
   examples/react/offline-transactions:
     dependencies:
       '@tanstack/browser-db-sqlite-persistence':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/browser-db-sqlite-persistence
       '@tanstack/db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/db
       '@tanstack/offline-transactions':
         specifier: ^1.2.1
@@ -595,7 +595,7 @@ importers:
         specifier: ^1.5.4
         version: link:../../../packages/query-db-collection
       '@tanstack/react-db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/react-db
       '@tanstack/react-query':
         specifier: ^5.107.1
@@ -653,10 +653,10 @@ importers:
   examples/react/paced-mutations-demo:
     dependencies:
       '@tanstack/db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/db
       '@tanstack/react-db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/react-db
       mitt:
         specifier: ^3.0.1
@@ -696,7 +696,7 @@ importers:
         specifier: ^1.5.4
         version: link:../../../packages/query-db-collection
       '@tanstack/react-db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/react-db
       '@tanstack/react-router':
         specifier: ^1.170.46
@@ -826,7 +826,7 @@ importers:
   examples/react/start-ssr-e2e:
     dependencies:
       '@tanstack/react-db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/react-db
       '@tanstack/react-router':
         specifier: ^1.170.46
@@ -872,7 +872,7 @@ importers:
   examples/react/todo:
     dependencies:
       '@tanstack/electric-db-collection':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/electric-db-collection
       '@tanstack/query-core':
         specifier: ^5.107.1
@@ -881,7 +881,7 @@ importers:
         specifier: ^1.5.4
         version: link:../../../packages/query-db-collection
       '@tanstack/react-db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/react-db
       '@tanstack/react-router':
         specifier: ^1.170.46
@@ -890,7 +890,7 @@ importers:
         specifier: ^1.169.5
         version: 1.169.5(esbuild@0.28.2)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(rolldown@1.2.16)(rollup@4.64.12)(vite-plugin-solid@2.11.15(@testing-library/jest-dom@6.9.1)(solid-js@1.9.18)(vite@8.3.6(@types/node@25.2.2)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.90.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1)))(vite@8.3.6(@types/node@25.2.2)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.90.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1))(webpack@5.112.2(esbuild@0.28.2))
       '@tanstack/trailbase-db-collection':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/trailbase-db-collection
       cors:
         specifier: ^2.8.6
@@ -993,7 +993,7 @@ importers:
   examples/solid/todo:
     dependencies:
       '@tanstack/electric-db-collection':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/electric-db-collection
       '@tanstack/query-core':
         specifier: ^5.107.1
@@ -1002,7 +1002,7 @@ importers:
         specifier: ^1.5.4
         version: link:../../../packages/query-db-collection
       '@tanstack/solid-db':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/solid-db
       '@tanstack/solid-router':
         specifier: ^1.170.43
@@ -1011,7 +1011,7 @@ importers:
         specifier: ^1.169.5
         version: 1.169.5(@tanstack/react-router@1.170.46(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(esbuild@0.28.2)(rolldown@1.2.16)(rollup@4.64.12)(solid-js@1.9.18)(vite-plugin-solid@2.11.15(@testing-library/jest-dom@6.9.1)(solid-js@1.9.18)(vite@8.3.6(@types/node@25.2.2)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.90.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1)))(vite@8.3.6(@types/node@25.2.2)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.90.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1))(webpack@5.112.2(esbuild@0.28.2))
       '@tanstack/trailbase-db-collection':
-        specifier: ^1.0.0-rc.1.7
+        specifier: ^1.0.0-rc.1.8
         version: link:../../../packages/trailbase-db-collection
       cors:
         specifier: ^2.8.6
@@ -1319,8 +1319,8 @@ importers:
         specifier: ^0.22.2
         version: 0.22.2(@types/node@25.2.2)(@typescript-eslint/utils@8.72.1(eslint@9.39.5(jiti@2.7.0))(typescript@5.9.3))(eslint@9.39.5(jiti@2.7.0))(rollup@4.64.12)(typescript@5.9.3)(vite@8.3.6(@types/node@25.2.2)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.90.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1))
       '@tanstack/oracles':
-        specifier: 0.0.4
-        version: 0.0.4(fast-check@4.10.2)(vitest@5.1.0)
+        specifier: 0.0.5
+        version: 0.0.5(fast-check@4.10.2)(vitest@5.1.0)
       '@vitest/coverage-istanbul':
         specifier: ^5.1.0
         version: 5.1.0(vitest@5.1.0)
@@ -6448,8 +6448,8 @@ packages:
     resolution: {integrity: sha512-w1+YvwmTkwt5n8yUqEH3IWZ9DsmorCZW/EQ3KYHnqEgIkOZpH54NvW6/Epq3Dzb8H0ifIeYX8PExvrNLIH5FIA==}
     engines: {node: '>=20.19'}
 
-  '@tanstack/oracles@0.0.4':
-    resolution: {integrity: sha512-H7j2Fs2AVZ7ehMa1EfPm+HBTMh5ILPpHtUzm/bupvcADrEwPgY8LwO/IrDW5ujk03Xo03u0R3jmmPR4jBbk+8w==}
+  '@tanstack/oracles@0.0.5':
+    resolution: {integrity: sha512-5UOCYHquHLh7RK50K/FDneo7SAMIzyExfbaUD+b+YhWiBvHmrkPoBTKfGpQy5iW788Dr20PcT+XHzY5v4dX6Fw==}
     engines: {node: '>=20'}
     hasBin: true
     peerDependencies:
@@ -18885,10 +18885,9 @@ snapshots:
 
   '@tanstack/history@1.162.5': {}
 
-  '@tanstack/oracles@0.0.4(fast-check@4.10.2)(vitest@5.1.0)':
+  '@tanstack/oracles@0.0.5(fast-check@4.10.2)(vitest@5.1.0)':
     dependencies:
       fast-check: 4.10.2
-      typescript-for-tanstack-oracles: typescript@5.9.3
       vitest: 5.1.0(@types/node@25.2.2)(@vitest/coverage-istanbul@5.1.0)(@vitest/ui@5.1.0)(jsdom@27.4.0)(vite@8.3.6(@types/node@25.2.2)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.90.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1))
 
   '@tanstack/pacer-lite@0.3.0': {}
