@@ -2,7 +2,7 @@ import {
   ensureCollectionIndexForExpression,
   getIndexRuntimeFromReader,
 } from '../indexes/index-runtime.js'
-import { getLoadedOnDemandRuntime } from '../query/live/on-demand-runtime.js'
+import { getLoadedOrderedSnapshots } from '../query/live/on-demand-runtime.js'
 import { compileExpression } from '../query/compiler/evaluators.js'
 import { codedMessage, devBuild } from '../error-message.js'
 import { and } from '../query/builder/functions.js'
@@ -1639,7 +1639,7 @@ export class CollectionSubscription
   // neither does not ship them. Each caller has one of them loaded.
   private orderedSnapshots(): typeof OrderedSnapshots {
     return (getIndexRuntimeFromReader(this.orderByIndex)?.orderedSnapshots ??
-      getLoadedOnDemandRuntime()?.orderedSnapshots)!
+      getLoadedOrderedSnapshots())!
   }
 
   private orderedSnapshotHost(): OrderedSnapshotHost {
