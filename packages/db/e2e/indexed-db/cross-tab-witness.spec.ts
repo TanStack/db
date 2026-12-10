@@ -21,6 +21,7 @@ import {
   oracleFixedSeed,
   oraclePropertyOptions,
   oracleReplayTest,
+  oracleRoute,
   oracleRuns,
 } from '../../tests/oracle-config'
 import {
@@ -45,16 +46,24 @@ import {
 import { closePages, observe, open, withPages } from './cross-tab-support'
 import type { BrowserContext } from '@playwright/test'
 
+// Each routed test below receives one enumerated history of an owner in
+// tests/indexed-db/cross-tab-native-oracle.browser.test.ts. It runs that
+// owner's shared driver, whose authored rows and cross-tab-oracle.ts
+// comparisons judge the result, on this runner's own Playwright pages.
 test('native overlapping reads publish whole snapshots and retain evidence across page close', async ({
   context,
 }) => {
+  oracleRoute(`case`)
   await withPages(context, (events, database) =>
     nativeOverlap(context, events, database, false).then(() => {}),
   )
 })
+// The split mutant is the settlement owner's calibration, received here with
+// a second replay that must reproduce the same law and checkpoint.
 test('replays the same schedule-dependent publication violation after evidence survives page close', async ({
   context,
 }) => {
+  oracleRoute(`calibration`)
   await withPages(context, async (events, database) => {
     const first = await nativeOverlap(context, events, database, true)
     const replay = await nativeOverlap(
@@ -144,6 +153,7 @@ oracleReplayTest(test, nativeHistoryProperty)(
 test('native ordered delete and reinsert removes omitted fields through an ordinary update', async ({
   context,
 }) => {
+  oracleRoute(`case`)
   await withPages(context, (events, database) =>
     nativeWholeRowOmission(context, events, database),
   )
@@ -208,6 +218,7 @@ for (const obsolete of [false, true])
   test(`native receiver abort reports ${obsolete ? 'obsolete' : 'active'} Collection status`, async ({
     context,
   }) => {
+    oracleRoute(`case`)
     await withPages(context, (_events, database) =>
       nativeReceiverAbort(context, database, obsolete),
     )
@@ -216,6 +227,7 @@ for (const obsolete of [false, true])
 test('subscriptions acquired before and during native startup observe peer progress', async ({
   context,
 }) => {
+  oracleRoute(`case`)
   await withPages(context, (events, database) =>
     nativeStartupPublications(context, events, database),
   )
@@ -302,14 +314,17 @@ test('native write abort after request progress rejects without durable rows or 
 for (const accept of [false, true])
   test(`a held native insert ${accept ? 'confirms' : 'rolls back'} after ordered peer persistence`, async ({
     context,
-  }) =>
-    withPages(context, (_events, database) =>
+  }) => {
+    oracleRoute(`case`)
+    await withPages(context, (_events, database) =>
       nativeHeldInsert(context, database, accept),
-    ))
+    )
+  })
 
 test('native reload readiness waits for its establishing storage read', async ({
   context,
 }) => {
+  oracleRoute(`case`)
   await withPages(context, (events, database) =>
     nativeReloadReadiness(context, events, database),
   )
@@ -351,6 +366,7 @@ test('late administrative deletion receipt preserves a recreated database snapsh
 test('persists a later local update after a held insert in mutation order', async ({
   context,
 }) => {
+  oracleRoute(`case`)
   await withPages(context, (_events, database) =>
     nativeOrderedLocalUpdate(context, database),
   )
@@ -363,6 +379,7 @@ test('persists a later local update after a held insert in mutation order', asyn
 test('native invalidation reconciles rows without version metadata', async ({
   context,
 }) => {
+  oracleRoute(`case`)
   await withPages(context, (_events, database) =>
     nativeUnversionedUpdate(context, database),
   )
@@ -425,10 +442,12 @@ for (const reason of nativeRetirementReasons)
     for (const abort of [false, true])
       test(`native admitted ${kind} ${abort ? 'aborts' : 'commits'} after ${reason} closure`, async ({
         context,
-      }) =>
-        withPages(context, (_events, database) =>
+      }) => {
+        oracleRoute(`case`)
+        await withPages(context, (_events, database) =>
           nativeAdmittedWrite(context, database, { reason, kind, abort }),
-        ))
+        )
+      })
 
 // Chromium DevTools supplies actual abnormal closure, including native aborts;
 // no synthetic close event or test-triggered transaction.abort supplies it.
