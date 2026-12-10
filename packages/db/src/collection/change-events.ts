@@ -1,3 +1,4 @@
+import { normalizeWindowCount } from '@tanstack/db-ivm'
 import { compileSingleRowExpression } from '../query/compiler/public-evaluators.js'
 import { toBooleanPredicate } from '../query/compiler/evaluators.js'
 import {
@@ -166,11 +167,13 @@ export function currentStateAsChanges<
       ? createFilterFunctionFromExpression(options.where)
       : undefined
 
-    // Get ordered keys using index optimization when possible
+    // Get ordered keys using index optimization when possible. A limit is a
+    // PostgreSQL window count: it rounds, and an invalid one throws before
+    // any index or row is read.
     const orderedKeys = getOrderedKeys(
       collection,
       options.orderBy,
-      options.limit,
+      normalizeWindowCount(options.limit),
       whereFilter,
       options.optimizedOnly,
       scanRows,
@@ -334,8 +337,8 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
   if (optimizedOnly) {
     return
   }
-  // A limit of zero or less returns no row, so it reads none.
-  if (limit! <= 0) return []
+  // A limit of zero returns no row, so it reads none.
+  if (limit === 0) return []
 
   // Evaluate each ordering term only when a comparison needs it.
   const clauses = orderBy.map((clause) => {

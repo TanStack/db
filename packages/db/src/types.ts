@@ -1338,6 +1338,12 @@ export interface CurrentStateAsChangesOptions {
   /** Pre-compiled expression for filtering the current state */
   where?: BasicExpression<boolean>
   orderBy?: OrderBy
+  /**
+   * The number of rows to return, which needs `orderBy`. It is a PostgreSQL
+   * window count, as for `query.limit()`: a fraction rounds to the nearest
+   * integer with halves away from zero, and a count that rounds below zero,
+   * NaN, an infinity, or 2^63 or more throws `RangeError`.
+   */
   limit?: number
   optimizedOnly?: boolean
 }
