@@ -2659,3 +2659,13 @@ Development builds show this message, with `${...}` replaced by values:
 ```text
 Missing parent routing runtime
 ```
+
+<a id="warning-266"></a>
+
+## Warning 266: `collection/state.ts`
+
+Development builds show this message, with `${...}` replaced by values:
+
+```text
+Failed to compare the previous value of key ${key}; publishing it as changed:
+```

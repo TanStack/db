@@ -1002,5 +1002,14 @@
     "file": "query/compiler/index.ts",
     "template": "Missing parent routing runtime",
     "literals": ["Missing parent routing runtime"]
+  },
+  "266": {
+    "file": "collection/state.ts",
+    "template": "Failed to compare the previous value of key ${key}; publishing it as changed:",
+    "literals": [
+      "Failed to compare the previous value of key ",
+      "; publishing it as changed:"
+    ],
+    "kind": "warning"
   }
 }
