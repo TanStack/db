@@ -69,7 +69,7 @@
     "@typescript-eslint/eslint-plugin": "^8.75.0",
     "@typescript-eslint/parser": "^8.75.0",
     "@vitejs/plugin-react": "^6.3.1",
-    "cross-spawn": "7.0.6",
+    "cross-spawn": "7.1.1",
     "esbuild": "0.28.2",
     "eslint": "^9.39.5",
     "eslint-import-resolver-typescript": "^4.4.6",
