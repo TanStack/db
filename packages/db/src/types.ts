@@ -7,6 +7,7 @@ import type { EventEmitter } from './event-emitter.js'
 import type { IndexConstructor } from './indexes/base-index.js'
 import type { SingleRowRefProxy } from './query/builder/ref-proxy.js'
 import type { WithVirtualProps } from './virtual-props.js'
+import type { WatchedPaths } from './query/live/watched-paths.js'
 
 /**
  * Interface for a collection-like object that provides the necessary methods
@@ -1258,6 +1259,27 @@ export interface SubscribeChangesOptions<
   where?: (row: SingleRowRefProxy<WithVirtualProps<T, TKey>, TKey, true>) => any
   /** Pre-compiled expression for filtering changes */
   whereExpression?: BasicExpression<boolean>
+  /**
+   * Static field paths read by this subscription's query.
+   * @internal
+   */
+  watchedPaths?: WatchedPaths | null
+  /**
+   * Returns whether this subscription can skip unchanged batches at the
+   * collection dispatch layer.
+   * @internal
+   */
+  canSkipBatch?: () => boolean
+  /**
+   * Per-subscription predicate to drop unchanged updates before evaluating
+   * `whereExpression`.
+   * @internal
+   */
+  skipUpdate?: (
+    key: string | number,
+    previousValue: unknown,
+    nextValue: unknown,
+  ) => boolean
   /**
    * Whether this subscription defers provider work. It keeps the Collection
    * alive and reads its local rows, but starts no idle source sync run and no

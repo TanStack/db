@@ -236,15 +236,24 @@ export function createFilteredCallback<
   T extends object,
   TKey extends string | number = string | number,
 >(
-  originalCallback: (changes: Array<ChangeMessage<T>>) => void,
+  originalCallback: (changes: Array<ChangeMessage<T, TKey>>) => void,
   options: SubscribeChangesOptions<T, TKey>,
-): (changes: Array<ChangeMessage<T>>) => boolean {
+): (changes: Array<ChangeMessage<T, TKey>>) => boolean {
   const filterFn = createFilterFunctionFromExpression(options.whereExpression!)
+  const skipUpdate = options.skipUpdate
 
-  return (changes: Array<ChangeMessage<T>>) => {
-    const filteredChanges: Array<ChangeMessage<T>> = []
+  return (changes: Array<ChangeMessage<T, TKey>>) => {
+    const filteredChanges: Array<ChangeMessage<T, TKey>> = []
 
     for (const change of changes) {
+      if (
+        change.type === `update` &&
+        skipUpdate &&
+        change.previousValue !== undefined &&
+        skipUpdate(change.key, change.previousValue, change.value)
+      ) {
+        continue
+      }
       const matches = filterFn(change.value)
       if (change.type !== `update`) {
         if (matches) filteredChanges.push(change)
