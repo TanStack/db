@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { BTreeIndex } from '../src/index.js'
 import { createCollection } from '../src/collection/index.js'
 import { createLiveQueryCollection } from '../src/query/live-query-collection.js'
-import { LIVE_QUERY_INTERNAL } from '../src/query/live/internal.js'
+import { getBuilderFromConfig } from '../src/query/live/collection-registry.js'
 import { LiveQueryWindowControllerDisposedError } from '../src/errors.js'
 import {
   createLiveQueryWindowController,
@@ -399,7 +399,7 @@ describe(`createLiveQueryWindowController`, () => {
     const lq = makeOrderedLiveQuery(makeSource(), 2)
     await lq.preload()
     const settledRows = lq.toArray
-    const builder = lq.utils[LIVE_QUERY_INTERNAL].getBuilder()
+    const builder = getBuilderFromConfig(lq.config)!
     const originalWindowFn = Reflect.get(builder, `windowFn`) as (options: {
       offset?: number
       limit?: number

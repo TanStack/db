@@ -54,7 +54,14 @@
  * query follow the same split: rejected, or each read.
  */
 import { describe, expect, it } from 'vitest'
-import { include, pooledLiveQueries } from '@tanstack/db'
+import {
+  DbClient,
+  collectionOptions,
+  createCollection,
+  include,
+  liveQueryCollectionOptions,
+  pooledLiveQueries,
+} from '@tanstack/db'
 import { registerWindowHistoryOracle } from './window-history-oracle'
 import { registerResultShapeOracle } from './result-shape-oracle'
 import { ScenarioLifetime } from './scenario-lifetime'
@@ -71,7 +78,7 @@ import {
   expectUnorderedRows,
   selectedRow,
 } from './result-laws'
-import type { PooledLiveQueries } from '@tanstack/db'
+import type { Collection, PooledLiveQueries } from '@tanstack/db'
 import type {
   ConformanceStatusSurface,
   LiveQueryDriver,
@@ -2003,186 +2010,244 @@ export function runSuite(rawDriver: LiveQueryDriver) {
     // the tree must be a new object; a call that changes nothing keeps the
     // serial, so the tree must be the same object. Row writes do not touch
     // the model. Each step is observed after the driver's `flush` cut.
-    scenario(
-      `sync-errors-after-readiness`,
-      `sync problems after readiness appear only in the health tree`,
-      async () => {
-        type Problem = {
-          field: `failureReason` | `error`
-          causes: Array<Error>
-          serial: number
+    //
+    // The binding reads the same health tree however the live-query
+    // Collection was built: the adapter's own query input, or a Collection
+    // passed to the hook that `createCollection(liveQueryCollectionOptions())`
+    // built, with its own utils or with replaced ones, or that
+    // `DbClient.collection()` built.
+    const builtBy = {
+      options: `liveQueryCollectionOptions`,
+      'replaced-utils': `liveQueryCollectionOptions with replaced utils`,
+      client: `DbClient.collection()`,
+    } as const
+    // The built Collection and what releases it after the binding unmounts.
+    const buildLiveQuery = (
+      path: keyof typeof builtBy,
+      query: (q: any) => any,
+    ): {
+      collection: Collection<any, any, any>
+      release: () => Promise<void>
+    } => {
+      const id = `conformance-sync-errors-${path}`
+      if (path === `client`) {
+        const client = new DbClient()
+        return {
+          collection: client.collection(
+            collectionOptions(id, () =>
+              liveQueryCollectionOptions({ id, query }),
+            ),
+          ),
+          release: () => client.cleanup(),
         }
-        let problem: Problem | null = null
-        let serial = 0
-        const stopped = () => problem?.field === `error`
-
-        const source = driver.makeSyncSource(SEED)
-        const h = driver.mount((q) =>
-          q
-            .from({ items: source.collection })
-            .select(({ items }: any) => ({ id: items.id, name: items.name })),
-        )
-        await h.flush()
-        let rows = SEED.map(({ id, name }) => ({ id, name }))
-        let previous: { tree: unknown; serial: number | null } | undefined
-
-        const observe = (step: string) => {
-          const result = h.current()
-          const tree = result.health
-          expect(result.status, step).toBe(`ready`)
-          expect(
-            result.isLoadingError,
-            `${step}: isLoadingError is the first load`,
-          ).toBe(false)
-          expect(result.isSyncError, `${step}: isSyncError`).toBe(
-            problem !== null,
-          )
-          expectUnorderedRows(result.data, rows)
-          expect(tree, step).toBeDefined()
-          const node = tree!.sources.find(({ alias }) => alias === `items`)
-          const shown = (
-            info:
-              | { message: string; errors: ReadonlyArray<{ message: string }> }
-              | null
-              | undefined,
-          ) =>
-            info
-              ? {
-                  message: info.message,
-                  errors: info.errors.map(({ message }) => message),
-                }
-              : null
-          const expected = (field: Problem[`field`]) =>
-            problem?.field === field
-              ? {
-                  message: problem.causes.at(-1)!.message,
-                  errors: problem.causes.map(({ message }) => message),
-                }
-              : null
-          expect(
-            {
-              rootError: tree!.error,
-              hasErrors: tree!.hasErrors,
-              node: node && {
-                kind: node.kind,
-                status: node.status,
-                failureReason: shown(node.failureReason),
-                error: shown(node.error),
-              },
+      }
+      const collection = createCollection(
+        path === `options`
+          ? liveQueryCollectionOptions({ id, query })
+          : {
+              ...liveQueryCollectionOptions({ id, query }),
+              utils: { replaced: () => true },
             },
-            step,
-          ).toEqual({
-            rootError: null,
-            hasErrors: problem !== null,
-            node: {
-              kind: `source`,
-              status: `ready`,
-              failureReason: expected(`failureReason`),
-              error: expected(`error`),
-            },
-          })
-          // The binding exposes the exact values the sync adapter reported.
-          const info = node?.failureReason ?? node?.error
-          expect(info?.cause, `${step}: error cause`).toBe(
-            problem?.causes.at(-1),
-          )
-          expect(
-            info?.errors.every(
-              (failure, at) => failure.cause === problem?.causes[at],
-            ) ?? true,
-            `${step}: each listed failure is the reported value`,
-          ).toBe(true)
-          const current = { tree, serial: problem?.serial ?? null }
-          if (previous) {
-            if (previous.serial === current.serial)
-              expect(tree, `${step}: unchanged tree keeps identity`).toBe(
-                previous.tree,
-              )
-            else
-              expect(tree, `${step}: changed tree is a new object`).not.toBe(
-                previous.tree,
-              )
+      )
+      return { collection, release: () => collection.cleanup() }
+    }
+    for (const path of [`query`, ...Object.keys(builtBy)] as Array<
+      `query` | keyof typeof builtBy
+    >)
+      scenario(
+        path === `query`
+          ? `sync-errors-after-readiness`
+          : `sync-errors-after-readiness.${path}`,
+        path === `query`
+          ? `sync problems after readiness appear only in the health tree`
+          : `sync problems after readiness appear only in the health tree of a live-query Collection built by ${builtBy[path]}`,
+        async () => {
+          type Problem = {
+            field: `failureReason` | `error`
+            causes: Array<Error>
+            serial: number
           }
-          previous = current
-        }
+          let problem: Problem | null = null
+          let serial = 0
+          const stopped = () => problem?.field === `error`
 
-        observe(`ready`)
-        await h.flush()
-        observe(`a flush without changes`)
-
-        source.insert({ id: `4`, name: `Dave`, age: 40, team: `b` })
-        rows = [...rows, { id: `4`, name: `Dave` }]
-        await h.flush()
-        observe(`a row write`)
-
-        // Each step either applies to the model or, after fail(), throws.
-        const steps: Array<[string, () => void]> = [
-          [
-            `a failure reason`,
-            () => {
-              const stalled = new Error(`stream stalled`)
-              source.reportError(stalled)
-              problem = {
-                field: `failureReason`,
-                causes: [stalled],
-                serial: ++serial,
-              }
-            },
-          ],
-          [
-            `a second failure reason joins the list`,
-            () => {
-              const retried = new Error(`retry failed`)
-              source.reportError(retried)
-              problem = {
-                field: `failureReason`,
-                causes: [...problem!.causes, retried],
-                serial: ++serial,
-              }
-            },
-          ],
-          [
-            `reportHealthy clears it`,
-            () => {
-              source.reportHealthy()
-              problem = null
-            },
-          ],
-          [
-            `reportHealthy with nothing to clear changes nothing`,
-            () => source.reportHealthy(),
-          ],
-          [
-            `fail sets the error`,
-            () => {
-              const ended = new Error(`stream ended`)
-              source.fail(ended)
-              problem = { field: `error`, causes: [ended], serial: ++serial }
-            },
-          ],
-          [`reportHealthy after fail throws`, () => source.reportHealthy()],
-          [
-            `reportError after fail throws`,
-            () => source.reportError(new Error(`late`)),
-          ],
-        ]
-        for (const [step, act] of steps) {
-          const throws = stopped()
-          if (throws) expect(act, `${step}: throws`).toThrow()
-          else act()
+          const source = driver.makeSyncSource(SEED)
+          const query = (q: any) =>
+            q
+              .from({ items: source.collection })
+              .select(({ items }: any) => ({ id: items.id, name: items.name }))
+          let h: LiveQueryHandle
+          if (path === `query`) h = driver.mount(query)
+          else {
+            const built = buildLiveQuery(path, query)
+            h = driver.mountCollection(built.collection)
+            // After the unmount that mounting deferred, before the source.
+            lifetime!.defer(built.release)
+          }
           await h.flush()
-          observe(step)
-        }
+          let rows = SEED.map(({ id, name }) => ({ id, name }))
+          let previous: { tree: unknown; serial: number | null } | undefined
 
-        source.update({ id: `1`, name: `Johnny Doe`, age: 30, team: `a` })
-        rows = rows.map((row) =>
-          row.id === `1` ? { id: `1`, name: `Johnny Doe` } : row,
-        )
-        await h.flush()
-        observe(`rows still publish after fail`)
-        h.unmount()
-      },
-    )
+          const observe = (step: string) => {
+            const result = h.current()
+            const tree = result.health
+            expect(result.status, step).toBe(`ready`)
+            expect(
+              result.isLoadingError,
+              `${step}: isLoadingError is the first load`,
+            ).toBe(false)
+            expect(result.isSyncError, `${step}: isSyncError`).toBe(
+              problem !== null,
+            )
+            expectUnorderedRows(result.data, rows)
+            expect(tree, step).toBeDefined()
+            const node = tree!.sources.find(({ alias }) => alias === `items`)
+            const shown = (
+              info:
+                | {
+                    message: string
+                    errors: ReadonlyArray<{ message: string }>
+                  }
+                | null
+                | undefined,
+            ) =>
+              info
+                ? {
+                    message: info.message,
+                    errors: info.errors.map(({ message }) => message),
+                  }
+                : null
+            const expected = (field: Problem[`field`]) =>
+              problem?.field === field
+                ? {
+                    message: problem.causes.at(-1)!.message,
+                    errors: problem.causes.map(({ message }) => message),
+                  }
+                : null
+            expect(
+              {
+                rootError: tree!.error,
+                hasErrors: tree!.hasErrors,
+                node: node && {
+                  kind: node.kind,
+                  status: node.status,
+                  failureReason: shown(node.failureReason),
+                  error: shown(node.error),
+                },
+              },
+              step,
+            ).toEqual({
+              rootError: null,
+              hasErrors: problem !== null,
+              node: {
+                kind: `source`,
+                status: `ready`,
+                failureReason: expected(`failureReason`),
+                error: expected(`error`),
+              },
+            })
+            // The binding exposes the exact values the sync adapter reported.
+            const info = node?.failureReason ?? node?.error
+            expect(info?.cause, `${step}: error cause`).toBe(
+              problem?.causes.at(-1),
+            )
+            expect(
+              info?.errors.every(
+                (failure, at) => failure.cause === problem?.causes[at],
+              ) ?? true,
+              `${step}: each listed failure is the reported value`,
+            ).toBe(true)
+            const current = { tree, serial: problem?.serial ?? null }
+            if (previous) {
+              if (previous.serial === current.serial)
+                expect(tree, `${step}: unchanged tree keeps identity`).toBe(
+                  previous.tree,
+                )
+              else
+                expect(tree, `${step}: changed tree is a new object`).not.toBe(
+                  previous.tree,
+                )
+            }
+            previous = current
+          }
+
+          observe(`ready`)
+          await h.flush()
+          observe(`a flush without changes`)
+
+          source.insert({ id: `4`, name: `Dave`, age: 40, team: `b` })
+          rows = [...rows, { id: `4`, name: `Dave` }]
+          await h.flush()
+          observe(`a row write`)
+
+          // Each step either applies to the model or, after fail(), throws.
+          const steps: Array<[string, () => void]> = [
+            [
+              `a failure reason`,
+              () => {
+                const stalled = new Error(`stream stalled`)
+                source.reportError(stalled)
+                problem = {
+                  field: `failureReason`,
+                  causes: [stalled],
+                  serial: ++serial,
+                }
+              },
+            ],
+            [
+              `a second failure reason joins the list`,
+              () => {
+                const retried = new Error(`retry failed`)
+                source.reportError(retried)
+                problem = {
+                  field: `failureReason`,
+                  causes: [...problem!.causes, retried],
+                  serial: ++serial,
+                }
+              },
+            ],
+            [
+              `reportHealthy clears it`,
+              () => {
+                source.reportHealthy()
+                problem = null
+              },
+            ],
+            [
+              `reportHealthy with nothing to clear changes nothing`,
+              () => source.reportHealthy(),
+            ],
+            [
+              `fail sets the error`,
+              () => {
+                const ended = new Error(`stream ended`)
+                source.fail(ended)
+                problem = { field: `error`, causes: [ended], serial: ++serial }
+              },
+            ],
+            [`reportHealthy after fail throws`, () => source.reportHealthy()],
+            [
+              `reportError after fail throws`,
+              () => source.reportError(new Error(`late`)),
+            ],
+          ]
+          for (const [step, act] of steps) {
+            const throws = stopped()
+            if (throws) expect(act, `${step}: throws`).toThrow()
+            else act()
+            await h.flush()
+            observe(step)
+          }
+
+          source.update({ id: `1`, name: `Johnny Doe`, age: 30, team: `a` })
+          rows = rows.map((row) =>
+            row.id === `1` ? { id: `1`, name: `Johnny Doe` } : row,
+          )
+          await h.flush()
+          observe(`rows still publish after fail`)
+          h.unmount()
+        },
+      )
 
     // ---- tail: universal expected-fail ---------------------------
 
@@ -2221,7 +2286,7 @@ export function runSuite(rawDriver: LiveQueryDriver) {
     )
 
     it(`registers every distinct scenario without whole-test waivers`, () => {
-      expect(registry.size).toBe(66)
+      expect(registry.size).toBe(69)
     })
   })
 }

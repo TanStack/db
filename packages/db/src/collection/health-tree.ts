@@ -1,4 +1,4 @@
-import { getCollectionBuilder } from '../query/live/collection-registry.js'
+import { getBuilderFromConfig } from '../query/live/collection-registry.js'
 import type { HealthNode } from '../types'
 import type { CollectionImpl } from './index.js'
 
@@ -32,7 +32,7 @@ export function buildHealthTree(
   owner: object = collection,
 ): HealthNode {
   // A live query's tree shape comes from its query definition.
-  const builder = getCollectionBuilder(collection)
+  const builder = getBuilderFromConfig(collection.config)
   const sources = builder?.healthSources() ?? []
   const { failureReason, error } = collection._lifecycle.problems
   const children = sources.map((source) =>

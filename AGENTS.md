@@ -37,38 +37,93 @@ routine work does not require a full instrument sequence.
 
 <!-- BEGIN @tanstack/oracles (template 4) -->
 
-### Installed oracle skills and gap checks
+## Oracle tests
 
-The root workspace pins `@tanstack/oracles` and its ESLint plugin to the
-same commit. Use the skills shipped with that pin:
+This repository tests its design with `@tanstack/oracles`. An oracle
+captures the code's design as laws and enforces them against an independent
+model. Work oracle first, production second.
 
-- Before exploring an oracle or proposing laws, read
-  `node_modules/@tanstack/oracles/skills/oracles-explore/SKILL.md`.
-- Before changing an oracle or production code it owns, read
-  `node_modules/@tanstack/oracles/skills/oracles-design/SKILL.md`.
-- Before reviewing oracle work, read
-  `node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md`.
-- Before acting on review findings, read
-  `node_modules/@tanstack/oracles/skills/oracles-evaluate-review/SKILL.md`.
-- When setting up or upgrading the tools, read
-  `node_modules/@tanstack/oracles/skills/oracles-setup/SKILL.md`.
+**Who owns what.** The laws belong to the people who maintain this
+repository: what the code promises, the authority for each promise, and its
+limits. Propose a law, but do not adopt or change one without their
+approval. The production code that the oracles own is yours. Whenever you
+change it, do a good job, not a minimal or lazy one: the fast, small,
+elegant version, as an optimizing compiler for the oracle would write it.
+Anything that keeps every oracle passing is allowed, so a big refactor is
+fine when it makes the code better; the oracle is the review. Keep it in
+proportion to the task: improve the code the work touches, and when you see
+a larger win elsewhere, offer it instead of turning the task into a long
+optimization project.
 
-Read each applicable skill in full. The checked-in pointers under
-`.agents/skills/` and `.claude/skills/` resolve to the installed version.
-The package Vitest configs discover oracle tests in
-`packages/*/tests/**/*oracle*.test.ts`. Some owners share models and drivers
-in other `*oracle*` modules.
+**How the work goes.**
 
-Run `pnpm gap-report --package <package-dir> --source <package-relative-source-list> --seed <seed>`
-on the owned production files. Rebuild any changed workspace dependencies
-before the SQLite gap check, for example `pnpm --filter @tanstack/db build`
-after a core edit. The gap runner bundles the dependency's built export.
-Keep the seed fixed when comparing reports and retain the final report link
-or run identifier in the evidence. A passing Vitest run supplies RED/GREEN
-evidence. Run the gap check as well before claiming mutation coverage.
-Run `pnpm lint:changed` and typecheck the affected packages.
+- **Probe first.** Before you propose anything, call the real code with
+  small scripts and show what they print. Every law and every finding comes
+  with a probe that can be rerun.
+- **Propose the laws, then build only the approved ones.** Each law is a
+  "For every …" sentence with where its promise is written: the docs, a
+  test, or a maintainer's decision. A question nobody has decided is fine:
+  state it as a limit.
+- **Red first, like TDD, but the oracle goes red.** A bug becomes a law and
+  a history that fail on the unchanged code. Then fix production at once,
+  and show the run going green.
+- **Never weaken or quarantine an oracle:** no skip, no `test.fails`, no
+  loosened expectation, no switch that turns a check off.
+- **Build the strongest model the laws need.** Compare every observable
+  result they speak about. The model states the rule a user relies on,
+  never the code's algorithm, even when the docs describe that algorithm.
+  Give each law a calibration: a wrong answer the check must reject.
+- **Run the oracles only through the gap check, never Vitest alone.** It
+  prints each test file's result first, then each gap as it is judged, and
+  ends with one `oracle-gaps: done` line. A run
+  can take minutes: start it in the background with output to a log at a
+  path of its own (never a fixed path under `/tmp`), and read the new lines
+  every few seconds, acting on a failure first. Stop a
+  run only by the process ID you recorded, never by name.
+- **Green is not done.** A gap is a change to the owned code that no law
+  notices. There are no equivalent mutants: never call one equivalent.
+  Widen the histories or the check until the oracle sees it, and keep going
+  until a bug or a design question turns up.
+- **Report classes of bugs:** the rule broken, and the measured share of
+  generated inputs that break it. Never call one minor.
+
+**Skills.**
+
+- To explore an area of the code (or the whole repository), find where an
+  oracle would help, or propose a new one, read
+  `node_modules/@tanstack/oracles/skills/oracles-explore/SKILL.md` in full
+  and follow it.
+- Before you create or change an oracle, or change production code that an
+  oracle owns, read `node_modules/@tanstack/oracles/skills/oracles-design/SKILL.md`
+  in full and follow it.
+- Before you review oracle work, read
+  `node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md` in full.
+- Before you act on review findings, read
+  `node_modules/@tanstack/oracles/skills/oracles-evaluate-review/SKILL.md` in
+  full.
+- Lint each oracle file and each changed production file after you edit it.
+  Fix every report. Do not disable a rule.
+- Typecheck each oracle file after you edit it (Vitest strips types without
+  checking them).
+- Oracle files: `packages/*/tests/**/*oracle*.test.ts`. Gap check: `pnpm gap-report --package <package-dir> --source <package-relative-source-list> --seed <seed>`.
 
 <!-- END @tanstack/oracles -->
+
+### Repository notes for the oracle tools
+
+The root workspace pins `@tanstack/oracles` and its ESLint plugin. When
+setting up or upgrading the tools, read
+`node_modules/@tanstack/oracles/skills/oracles-setup/SKILL.md` in full. The
+checked-in pointers under `.agents/skills/` and `.claude/skills/` resolve to
+the installed version. Some owners share models and drivers in other
+`*oracle*` modules.
+
+Run the gap check on the owned production files. Rebuild any changed
+workspace dependencies before the SQLite gap check, for example
+`pnpm --filter @tanstack/db build` after a core edit: the gap runner bundles
+the dependency's built export. Keep the seed fixed when comparing reports
+and retain the final report link or run identifier in the evidence. Run
+`pnpm lint:changed` and typecheck the affected packages.
 
 ## Changing behavior in an oracle-owned area
 
@@ -204,6 +259,8 @@ budget that the branch lowered or removed, and CI prints it as a warning. A
 budget is removed when its key is in no oracle file, or in a module that an
 oracle file imports, any more. A lowered or removed budget can be deliberate.
 Restore it, or explain the reason in the pull request.
+
+The same paths enforce the [unit-test ratchet](#add-no-new-unit-tests).
 
 Fix a report. Do not turn the rule off. The hooks, `pnpm lint:changed`, the
 pre-commit hook, and CI ignore `eslint-disable` comments for these rules. A
@@ -341,10 +398,38 @@ comment and short explanations beside its code. A focused regression may remain
 short, but it does not waive this requirement for an oracle or replace
 applicable oracle coverage.
 
+### Add No New Unit Tests
+
+No branch adds a unit test, or changes one, anywhere in the repository: the
+unit-test ratchet (maintainer decision, 2026-12-08). An existing test may stay
+as it is, or be removed. Behavior that needs a new case gets it from an
+oracle: a fixed history, a generator dimension, a model rule, or an
+observation of the oracle that owns the behavior, or a new oracle.
+
+`scripts/check-new-unit-tests.mjs` enforces the ratchet, and every lint path
+runs it: the edit hook, the stop hook, `pnpm lint:changed`, the pre-commit
+hook, and CI (`pnpm lint:oracles`). It judges every call of `it` or `test`,
+with modifiers such as `.each` or `.skip`, in each file that the branch
+changed, against the merge-base. In a test file (`.test.`, `.spec.`, or
+`.test-d.`) the names count however they are bound; in any other module, the
+names imported from `vitest` or `@playwright/test` count. A test that moved
+unchanged to another file or `describe` block is not new; a copy of a test
+that stayed in its own file is. Three kinds of
+file have their own rules ([Name Oracle Files for Discovery](#name-oracle-files-for-discovery)).
+An oracle file is judged by `oracle/no-unit-test` as well, which reports every
+registration in it, new or not. In a `*-witness.*` file, a test whose body
+calls `oracleRoute` is exempt, because it compares production with its oracle
+owner's check. A `*-known-defects.*` file that imports a local oracle module,
+other than the oracle configuration, may gain `it.fails` witnesses
+(maintainer decision, 2026-12-09).
+
+Isolate a failure with a scratch test if that helps, and do not commit it.
+Keep the reproduction as a fixed history of the oracle.
+
 ### Always Add Tests for Bugs
 
-**Key Principle:** Reproduce a bug in a test before fixing it, then follow the
-[applicable oracle coverage requirements](#require-applicable-oracle-coverage).
+**Key Principle:** Reproduce a bug through its oracle before fixing it, and
+follow the [applicable oracle coverage requirements](#require-applicable-oracle-coverage).
 The evidence must show:
 
 - The bug is actually fixed
@@ -432,17 +517,12 @@ oracle owner only when the boundary requires a different independent judgment.
 Add a receiving witness when a claim crosses an adapter, framework, provider, or
 other integration boundary.
 
-For a bug fix, use a focused regression to isolate and shrink the failure, then
-keep it as a fixed regression for the broader oracle, and follow the
-oracle-first path with the expanded oracle. Keep valuable unit tests as
-supplemental coverage, but do not treat them as a substitute for applicable
-oracle coverage. If no existing oracle applies, create one when the behavior
-admits a practical independent model. For a change that is not a bug fix, a
-focused test alone is acceptable only when an oracle is not practical for the
-behavior. The pull request must identify the relevant coverage-map entry and
-explain why extending its oracle owner, creating a new independent oracle, or
-adding a receiving witness is not practical. Bug fixes cannot use this
-focused-test-only exception. They must provide evidence that closes the entire
+For a bug fix, keep the shrunk failure as a fixed regression for the broader
+oracle, and follow the oracle-first path with the expanded oracle. Existing
+unit tests stay as supplemental coverage; they are not a substitute for
+applicable oracle coverage, and a branch adds none
+([the unit-test ratchet](#add-no-new-unit-tests)). If no existing oracle
+applies, create one. Bug fixes must provide evidence that closes the entire
 declared bug class.
 
 ### Keep Unit Tests Out of Oracles
@@ -459,9 +539,9 @@ comparison that the generated campaign uses: a fixed history
 the same driver, model, and check when the grammar cannot produce it. It must
 not carry a separate expected answer or its own assertions. A checker
 calibration is a `calibrations` entry that supplies a wrong observation or a
-mutant driver to that same comparison. Put supplemental unit tests, and
-expectations that step only the model, in ordinary test files; they do not
-discharge an oracle-owned coverage obligation.
+mutant driver to that same comparison. Existing supplemental unit tests, and
+expectations that step only the model, stay in ordinary test files; they do
+not discharge an oracle-owned coverage obligation, and a branch adds none.
 
 For compile-time contracts, generate legal TypeScript inputs and check their
 public types against a reusable independent type law, with an `oracleProperty`
@@ -481,8 +561,9 @@ An oracle file holds only oracle tests, and it registers them only through
 `oracleProperty`, which takes the check, model, history grammar, and driver.
 Its fixed regressions and cases are its histories, its calibrations are its
 `calibrations`, and its reach checks are its declared states. Every other
-test belongs in an ordinary test file, including a test that compares
-production with a hand-written value and a test that steps only the model.
+existing test stays in an ordinary test file, including a test that compares
+production with a hand-written value and a test that steps only the model; a
+branch adds no new one ([the unit-test ratchet](#add-no-new-unit-tests)).
 The `oracle/no-unit-test` lint rule reports every other registration in a file
 whose name contains `oracle` (maintainer decision, 2026-11-11).
 

@@ -20,12 +20,15 @@ line prefixed by its entry.
 | `collections-1` to `collections-7` | Electric, Query, PowerSync, PowerSync Direct, RxDB, TrailBase, Convex, the adapter conformance package, and the shared E2E suite container |
 | `lint-rules` | The oracles of the repository scripts (`scripts/*.property.test.js`) except lint scope: run budgets and the release and publish scripts. The release workflow does not run this group. |
 | `lint-scope` | The lint hooks' scope oracle, whole: its file-wide reach ledger counts the histories of one process. The release workflow does not run this group. |
+| `unit-test-ratchet`, `unit-test-ratchet-calibrations`, `unit-test-ratchet-histories` | The unit-test ratchet's oracle: its fixed-seed and random-seed units, its calibrations, and its other histories. The release workflow does not run these groups. |
 
 `scripts/ci-tests.mjs` owns the package assignments. An entry runs a package's
 remaining test files, one named file, or one part of a named oracle file: its
-fixed-seed units, its random-seed units, or every other test. Each package
-with a test script has exactly one remaining-files entry, so a new test file
-runs without an edit, and a named file runs whole once or in all three parts.
+fixed-seed units, its random-seed units, or every other test. A file whose
+other tests alone outlast a job splits them in two: its calibrations, and its
+other histories. Each package with a test script has exactly one
+remaining-files entry, so a new test file runs without an edit, and a named
+file runs whole once, or once in each part of one of those two partitions.
 The script rejects an assignment that breaks these rules. When adding a
 package with tests, assign it to a group and keep the workflow matrices in
 `pr.yml` and `release.yml` in sync if adding a new group.
