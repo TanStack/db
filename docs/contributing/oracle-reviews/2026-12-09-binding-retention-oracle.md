@@ -46,7 +46,7 @@ Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-09:
 
 ## Reach
 
-Eighteen declared states. Five constructed histories enter them on every
+Nineteen declared states. Six constructed histories enter them on every
 production path. Five fixed histories keep the review and campaign
 regressions. Per-framework counts: see "Test runs".
 
@@ -219,6 +219,45 @@ Four findings, all confirmed:
   GREEN: production passes, and the mutant fails 6 tests with "never had a
   subscriber and retired before its startup retention ended".
 
+### Three oracle reviews of `23634261c`
+
+Three `oracles-review` subagents read the shared binding-retention oracle,
+the Angular adapter, and the conversion across the six adapters. They raised
+28 items: 22 fixed in `c9505f4ea`, 1 refuted, 1 duplicate, and 4 left open
+as follow-ups (a publish retracted within the write turn, a shared result
+surface for the drivers, duplicated ordinary scope tests that `main` already
+has, and the wall time of driving each history once per law).
+
+- A pooled Angular `params` view that drops the caller `gcTime` (`pool ?
+  undefined : opts.gcTime`) passed all 410 Angular tests. The grammar now
+  has a pooled controllable form: it passes `pooledLiveQueries` and filters
+  by an equal age, so a shared partition serves it. A sixth construction,
+  "pooled caller policies across a plan change", enters a new state, "pooled
+  binding with caller gcTime". The hand mutant fails 9 tests. A built-core
+  mutant that drops the caller `gcTime` from every pooled view fails 9
+  Svelte tests, so the history reaches the pooled branch.
+- The early-unmount construction named the multi-binding release state,
+  which a correct adapter that exposes nothing before its first flush cannot
+  enter. It no longer names it; the missing-state calibration now runs on a
+  settled construction.
+- New calibrations cover the step policy, the step label, the rows before
+  unmount, the pooled policy, and a settled survival sample without a
+  subscriber. That sample is now a retirement violation, because it proves
+  nothing.
+- The law statements now say what the histories cover. A settled binding's
+  last rows match its input. Retirement comes after the delay ends, and the
+  500 ms is a test bound. The horizon boundary is "300 ms or more". The
+  limits name the preload and transaction holds and their owner
+  (`collection-gc-retention-oracle.ts`), the sync-start premise, and whole
+  millisecond delays.
+- The input-boundary oracle's header said "rows" where the law says
+  "reads". Its builders now keep the generated input, and it adds disabled
+  query functions and disabled `params` configs.
+- The replay test now checks that each adapter's conformance oracle file
+  calls `registerBindingRetentionOracle`. With Vue's call removed, it fails.
+- The Svelte DbClient controllable driver throws if it is given options it
+  cannot pass.
+
 ## ORC requirement disposition
 
 | Requirement | Outcome |
@@ -237,7 +276,7 @@ Four findings, all confirmed:
 | ORC-012 review evidence | This record, tied to the branch head. |
 | ORC-013 distinguishing witness for a boundary law | Met for the 300 ms horizon and the retirement deadline. The 250 ms and 320 ms mutants are on opposite sides of the horizon, and the 700 ms late mutant breaks the deadline. Caller delays from 1 to 150 ms and the disabling values cover the `gcTime` boundary. |
 | ORC-014 controlled-premise handoff | Not applicable. No controlled provider supplies a premise. The source is a real local Collection, and the claim is limited to it. |
-| ORC-015 declared reach | Met. There are eighteen declared states and five constructed builders, and each builder returns a fresh object. Each builder's generated outputs are checked against its named states through the trace, and the missing-state controls above show that a construction that omits a named state fails, seeded or generated. A trace, not the model, credits the multi-binding release state. |
+| ORC-015 declared reach | Met. There are nineteen declared states and six constructed builders, and each builder returns a fresh object. Each builder's generated outputs are checked against its named states through the trace, and the missing-state controls above show that a construction that omits a named state fails, seeded or generated. A trace, not the model, credits the multi-binding release state. |
 | ORC-016 law-only oracle files | Met. The oracle files register only `oracleProperty`, and the fixed histories carry no expected answers. The `oracle/` lint rules pass. |
 
 ## Angular input boundary and the gap check
@@ -284,6 +323,16 @@ family conversions:
 An earlier run (`a29064432a1e`) also reported `index.ts:M5` (`pool` dropped)
 and `index.ts:M117` (`isCleanedUp`) as survivors. In the final runs both are
 setup errors under TanStack/oracles#430, so they stay in the same allowance.
+
+Third review round, at `c9505f4ea`, Classic Arca, seed 2541: the full
+Angular report `72e55ccc2f73` again has 24 killed, 93 setup errors and the
+survivors M57, M76 and M109. Each `resolveNext` mutant was also judged in its
+own run (`--contexts 1 --only index.ts:<M>`): M2, M3, M4, M6 and M7 are
+killed; M5 and M8 still fail setup with `ngDevMode is not defined`. With
+M5's edit applied by hand, the whole Angular suite fails only two ordinary
+tests (`pooled-param-change` and "pools a reactive params query only when it
+passes pooledLiveQueries"): no oracle observes pool sharing, so M5 belongs to
+the pooling family conversion under this allowance.
 
 ## Limits
 
@@ -343,6 +392,13 @@ unmount before the first flush.
 A 10× retirement campaign on Svelte (`TANSTACK_DB_ORACLE_RUNS_MULTIPLIER=10`)
 passed after the driver-race fix.
 
+After the third review round, on the laptop
+(`vitest run <conformance oracle file> -t binding-retention --coverage.enabled=false`):
+164 binding-retention tests pass in each of the six adapters. Angular's
+`inject-input-oracle.test.ts` passes 37 tests, and db's `oracle-replay.test.ts`
+with `tests/conformance` passes 532. The gap runs' baselines below pass every
+oracle file that passes on `main`.
+
 ## Gap reports
 
 Before: `origin/main` `37f544e32`. After: this branch at `1ad67d78e`, rerun
@@ -384,6 +440,14 @@ fires on wall-clock thresholds, once per call site. Run alone with
 1153 tests against it. The before-run kill was a timing accident on a busy
 host, not a kill that this branch lost. The mutant is an open gap on `main`
 in a function that this pull request does not change.
+
+Third review round, at `c9505f4ea` on Classic Arca, with the same command:
+no adapter lost a kill against the `1ad67d78e` runs. The pooled form changes
+the generated histories for every seed. Svelte, Solid, Vue and Preact match
+those runs mutant for mutant (Preact's one `blocked` mutant, M49, now
+survives). Angular's run `72e55ccc2f73` matches too. React run `77349ae8a626`
+gains `useLiveQuery.ts:M197` (102 killed), and M85 stays the timing gap
+described above.
 
 The provisional runs come from oracle files that already fail on `main`
 under the gap runner. `bound-schema-options-oracle` fails every test with

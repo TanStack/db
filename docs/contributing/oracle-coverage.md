@@ -8487,15 +8487,18 @@ Open gaps in `src/index.ts#injectLiveQuery`, under an allowance (decision by
 Kyle Mathews, GitHub KyleAMathews, 2026-12-09), with their stable keys in the
 [review record](oracle-reviews/2026-12-09-binding-retention-oracle.md):
 
-- 88 mutants the gap check cannot judge: after the first mutant in a reused
-  context, the runner deletes the globals Angular installed at load
-  (TanStack/oracles#430; tracked in #2553);
-- five survivors, owned by the status-flag and pooling family conversions:
-  - the dropped `pool` option;
-  - an idle supplied Collection that reads as `disabled`;
-  - a data read before the first effect;
-  - a disabled query's `isReady`;
-  - `isCleanedUp`.
+- 93 mutants the gap check cannot judge in a full run: after the first
+  mutant in a reused context, the runner deletes the globals Angular
+  installed at load (TanStack/oracles#430; tracked in #2553). Judged one at
+  a time, the `resolveNext` mutants M2, M3, M4, M6 and M7 are killed; M5
+  (the dropped `pool` option) and M8 (`onWindowChange` dropped) still fail
+  setup. Run directly with Vitest, M5 fails only two ordinary pooling tests,
+  so it waits for the pooling family conversion;
+- three survivors, owned by the status-flag family conversion and a
+  pre-effect read cut:
+  - `index.ts:M57`: an idle supplied Collection reads as `disabled`;
+  - `index.ts:M76`: a data read before the first effect;
+  - `index.ts:M109`: a disabled query's `isReady`.
 
 ### Projection and negative-window gaps from removal review (2026-11-02)
 
