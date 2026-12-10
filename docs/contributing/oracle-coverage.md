@@ -11086,13 +11086,16 @@ did not reach these shapes, and M174, M176, M179 and M182 survived there or were
 killed only by random units. Reruns on one reused remote tree were discarded: it
 reported GREEN for mutants that fresh trees kill.
 
-Removed (dead-code route): the `readExactBucket` borrow path for an AND equality
-on a BTree reader (survivor M254). The symbol, its exports, the `borrowBucket`
-parameter chain, and the B-tree method were removed; `lookup('eq')` now returns
-one copied Set per equality conjunct. A full `vite build` of `packages/db` (127
-JS files) measures 248,750 bytes gzip and 218,718 brotli after the removal, against
-248,909 and 218,874 before it: −159 and −156 bytes. This is an approximation, not
-`size:compare`, which needs a git merge-base that the scratch tree lacks.
+Kept under a maintainer allowance (delegated decision, 2026-12-10): the
+`readExactBucket` borrow path for an AND equality on a BTree reader (survivor
+M254). The oracles judge candidate sets, not allocation, so they cannot see it.
+An earlier draft of this branch removed it, and the CI regression gate in
+`scripts/bench/incremental-update.ts` then failed: `list: newest 50 open |
+visible issue delete` with 10,000 rows, manual indexes and synced writes went
+from a 0.250 ms to a 0.688 ms median write. Each ordered cursor request copied
+the whole `status = 'open'` bucket before intersecting it. With the path
+restored, local medians match the base (0.166 and 0.156 ms against 0.177 and
+0.161 ms). The benchmark gate is the witness for this allowance.
 
 Nullish range operands (M159 follow-up, decision by the coordinator). Premise
 checked: `compileComparison` (`packages/db/src/query/compiler/func-evaluators.ts`,

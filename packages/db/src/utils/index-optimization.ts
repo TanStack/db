@@ -19,6 +19,7 @@ import { DEFAULT_COMPARE_OPTIONS } from '../utils.js'
 import { ReverseIndex } from '../indexes/reverse-index.js'
 import { hasVirtualPropPath } from '../virtual-props.js'
 import {
+  readExactBucket,
   reversedRangeOperation,
   supportsOrderedIndexStructure,
   supportsOrderedRange,
@@ -249,6 +250,8 @@ export function optimizeExpressionWithIndexes<
   expression: BasicExpression,
   collection: CollectionLike<T, TKey>,
 ): OptimizationResult<TKey> {
+  // Only the AND combiner borrows exact buckets. It returns a new set
+  // before a result reaches this public API.
   const result = optimizeQueryRecursive(expression, collection)
   return result
     ? {
@@ -265,6 +268,7 @@ export function optimizeExpressionWithIndexes<
 function optimizeQueryRecursive<T extends object, TKey extends string | number>(
   expression: BasicExpression,
   collection: CollectionLike<T, TKey>,
+  borrowBucket = false,
 ): IndexedMatch<TKey> | undefined {
   if (expression.type !== `func`) return
   const { name } = expression
@@ -276,7 +280,7 @@ function optimizeQueryRecursive<T extends object, TKey extends string | number>(
     name === `in` ||
     Object.hasOwn(reversedRangeOperation, name)
   ) {
-    return optimizeIndexedComparison(expression, collection)
+    return optimizeIndexedComparison(expression, collection, borrowBucket)
   }
   return undefined
 }
@@ -420,6 +424,7 @@ function optimizeIndexedComparison<
 >(
   expression: Extract<BasicExpression, { type: `func` }>,
   collection: CollectionLike<T, TKey>,
+  borrowBucket: boolean,
 ): IndexedMatch<TKey> | undefined {
   const operands = comparisonOperands(expression)
   if (!operands) return
@@ -457,11 +462,17 @@ function optimizeIndexedComparison<
     }
     return
   }
+  // An AND intersection reads an equality bucket without copying it.
+  const borrowed =
+    borrowBucket && operation === `eq`
+      ? index[readExactBucket]?.(queryValue)
+      : undefined
   // A nullish range operand is UNKNOWN for every row, so no row can match.
   const matchingKeys =
-    operation === `eq` || isExactComparisonValue(queryValue)
+    borrowed ??
+    (operation === `eq` || isExactComparisonValue(queryValue)
       ? index.lookup(operation, queryValue)
-      : new Set<TKey>()
+      : new Set<TKey>())
 
   // Exact non-nullish equality buckets need no recheck. A range can include
   // nullish rows at either physical end or after direction reversal; WHERE
@@ -497,7 +508,7 @@ function optimizeLogicalExpression<
     }
     for (const [index, arg] of expression.args.entries()) {
       if (coveredArgIndices?.has(index)) continue
-      const result = optimizeQueryRecursive(arg, collection)
+      const result = optimizeQueryRecursive(arg, collection, conjunction)
       if (result) {
         matchingSets.push(result.matchingKeys)
         isExact &&= result.isExact
