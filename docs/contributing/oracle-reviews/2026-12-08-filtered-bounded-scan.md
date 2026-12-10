@@ -912,3 +912,31 @@ judged here).
   mutants of `visitEntriesPassing` are killed. The 13 gaps are in
   `createFilterFunctionFromExpression` (2) and `createFilteredCallback`
   (11), which these fixes and this slice did not change.
+- The whole files, without `--only`. `--source
+  src/collection/change-events.ts,src/collection/state.ts`: run
+  `77ddaec250f3` at `f55ec8da5` (1110 mutants, 983 killed, 1 crashed
+  production, 127 gaps) and run `13aebe8f6387` at `91a8c5f21` (1110
+  mutants, 984 killed, 126 gaps). All 1110 keys are shared with the old
+  method name mapped, and none that was killed before survives. The one
+  changed outcome is a `commitNextPendingTransactionBatch` mutant that
+  crashed production before and is killed after; no changed test owns that
+  function's law. `--source src/collection/subscription.ts`: run
+  `591cb028533c` at `f55ec8da5` (1159 mutants, 904 killed, 7 crashed, 255
+  gaps) and run `3b4a7e3476bd` at `91a8c5f21` (1159 mutants, 903 killed, 8
+  crashed, 256 gaps). All 1159 keys are shared. One key that was killed
+  before timed out after:
+  `handleCollectionCleanup:delete-call:this.setReadyIfIdle()`
+  (`collection/subscription.ts:M121`), killed before by
+  `indexeddb.pending-history` in 21 s and stopped after at 249 s on a host
+  with more jobs than cores. None of its 15 owners is a file these fixes
+  changed in a way that could matter: the cursor oracle does not own it,
+  and its killing owner does not import `tests/utils.ts`. Run alone at
+  `91a8c5f21` (`--only collection/subscription.ts:M121`, run
+  `6e26cb7f45d6`, on a host without other jobs), the same history of
+  `indexeddb.pending-history` kills it in 52 s, so no kill is lost.
+  Three `createTruncateReplayState` mutants timed out before and crashed
+  or survived after. A whole-file run spends over an hour after its
+  baseline in the runner's `baselineOf` (`classify.mjs`), whose
+  `reachedBy` lists are copied on each append; the first whole-file state
+  runs ran out of memory there, and the whole-file state runs above use a
+  24 GiB heap.
