@@ -1,7 +1,5 @@
 # Agent Coding Guidelines for TanStack DB
 
-This guide provides principles and patterns for AI agents contributing to the TanStack DB codebase. These guidelines are derived from PR review patterns and reflect the quality standards expected in this project.
-
 ## Think like a scientist
 
 Treat the code as an implementation of laws about observable behavior. Before
@@ -74,21 +72,13 @@ Run `pnpm lint:changed` and typecheck the affected packages.
 
 ## Changing behavior in an oracle-owned area
 
-A change in an area that an oracle owns is done when it meets the
-requirements below, and every pull request is reviewed against them. Take the
-oracle-first path because it is cheaper overall: a shortcut moves the same
-work into review rounds, where each fix tends to break a neighboring law.
-
-### Installed oracle skills
-
-For work with `@tanstack/oracles`, read the installed skill that matches the
-task. The repository-specific oracle guidance above also applies.
-
-- Explore an area and propose laws using [`oracles-explore`](node_modules/@tanstack/oracles/skills/oracles-explore/SKILL.md).
-- Design or change an oracle or its owned code using [`oracles-design`](node_modules/@tanstack/oracles/skills/oracles-design/SKILL.md).
-- Review oracle work using [`oracles-review`](node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md).
-- Evaluate review findings using [`oracles-evaluate-review`](node_modules/@tanstack/oracles/skills/oracles-evaluate-review/SKILL.md).
-- Set up or refresh the oracle tools using [`oracles-setup`](node_modules/@tanstack/oracles/skills/oracles-setup/SKILL.md).
+A change in an area that an oracle owns is ready when it follows the
+oracle-first path, avoids every item in
+[the not-ready list](#a-pull-request-is-not-ready-if-it-contains-any-of-these),
+and includes [the evidence block](#the-evidence-block). Every pull request is
+reviewed against these requirements. Take the oracle-first path because it is
+cheaper overall: a shortcut moves the same work into review rounds, where each
+fix tends to break a neighboring law.
 
 ### The oracle migration and gap ratchet
 
@@ -149,11 +139,11 @@ neighboring law that the oracle still cannot see.
 In one recorded case, a production-first rewrite of reload handling needed four
 more review rounds and about ten follow-up commits. Each round found a defect
 in the previous round's fix. A grammar-first pass then found the last defect on
-its first run, and the fix that followed made the rule smaller. The result is
-usually the same code, after much more work, rework, and maintainer
-frustration.
+its first run, and the fix that followed made the rule smaller.
 
-### Strong evidence includes
+### Reviewers also value
+
+These are not required, but they make a pull request stronger:
 
 - an oracle improvement that has proof: a declared reach, a RED result on the
   parent commit, a GREEN result, and a mutant that fails.
@@ -268,13 +258,18 @@ revises one of these contracts, update all three in the same pull request. Do no
 
 ## Project review preferences
 
-Reviewers here consistently ask for these:
+Reviewers here ask for these:
 
 - Use `unknown` and type guards, not `any`. Give the most precise return type.
 - Prefer positive predicates (`refs.every((r) => r.path[0] !== alias)` over
   `!refs.some(...)`).
-- Pass dependencies to scheduled or deferred work as explicit parameters, not
-  closures.
+- Pass dependencies as explicit parameters instead of closing over them, for
+  example in work handed to a scheduler. Use a closure when it makes the code
+  simpler, not to hide a dependency.
+- Algorithm efficiency: keep worst-case work polynomial in the input. Do not
+  re-queue blocked items in a way that makes queue processing quadratic, and
+  do not search permutations or assignments. Use a `Set` or `Map` for
+  membership checks on large collections.
 - Name values for their role, not their data structure (`viewKeys`, not
   `viewKeysMap`). Say `dependentBuilders` for things that depend on something.
 - Hide representation behind a method on the class that owns it.
@@ -290,10 +285,13 @@ Reviewers here consistently ask for these:
   their results (`age >= 18 LIMIT 1` intersected with `age >= 20 LIMIT 3` is not
   `age >= 20 LIMIT 1`). Check `IN` with 0 or 1 elements, `EQ` against `IN`, and
   ranges against equality.
+- Limit and offset: check a limit that is `undefined`, 0, 1, or very large, and
+  an offset past the end of the data.
 - Key encoding: string keys must not collide across types (numeric `1` and the
   string `"__number__1"` must stay distinct).
 - Async order: a snapshot can resolve after the up-to-date message; ignore the
-  stale snapshot.
+  stale snapshot. Test races between async operations and operations on
+  promises that have already resolved.
 
 ## Reject Multiple Copies of `@tanstack/db`
 
@@ -353,20 +351,6 @@ The evidence must show:
 - The bug doesn't regress in the future
 - The fix is validated
 
-**Example:**
-
-```typescript
-// Found a bug with fetchSnapshot resolving after up-to-date message
-// First isolate the failure in a focused regression:
-test('ignores snapshot that resolves after up-to-date message', async () => {
-  // Reproduce the corner case
-  // Verify it's handled correctly
-})
-
-// Then extend the applicable primary oracle so the law is exercised across
-// nearby legal histories.
-```
-
 ### Treat Every Review Bug as a Test Gap
 
 When a reviewer agent confirms a bug, it must also ask why the existing tests
@@ -386,24 +370,23 @@ at specific checkpoints.
 
 Extend the primary oracle so it reaches the reported trace and nearby legal
 histories that distinguish the repair from plausible wrong designs. Use a
-separate oracle owner when another boundary needs a different model. Run the
-extended check on the unchanged implementation and record its RED result
-before you change production; then show GREEN with the fix and a mutant that
-fails at the intended checkpoint.
+separate oracle owner when another boundary needs a different model. Follow
+[the oracle-first path](#the-oracle-first-path): record RED on the unchanged
+implementation, then GREEN with the fix and a mutant that fails at the
+intended checkpoint.
 
 At closeout, state what the evidence covers. Close gaps in changed functions
 with an oracle kill or an explicit maintainer allowance for the anchored gaps.
 A coverage-map entry supplies context but does not satisfy this obligation.
 A reachable in-scope counterexample without an allowance keeps the class open.
-Passing random runs is not a universal proof. A bug-fix pull request is not ready while a known
-in-scope part of the declared bug class remains open.
+Passing random runs is not a universal proof. A bug-fix pull request is not
+ready while a known in-scope part of the declared bug class remains open.
 
-Every bug-fix pull request must show how it evaluated and closed the declared
-bug class. State the violated law and its authority. Name the legal histories,
-production paths, and public observation checkpoints that the oracle exercises.
-Include the pre-change RED result, the repaired GREEN result, and the mutant.
-State any remaining limits. A passing reproduction for one trace does not
-satisfy this requirement.
+Every bug-fix pull request shows how it closed the declared bug class in
+[the evidence block](#the-evidence-block). Its Law entry states the violated
+law and its authority. Its Reach and Limits entries name the legal histories,
+production paths, and public observation checkpoints that the oracle
+exercises, and what remains outside them.
 
 ### Keep Oracles Independent
 
@@ -450,8 +433,8 @@ Add a receiving witness when a claim crosses an adapter, framework, provider, or
 other integration boundary.
 
 For a bug fix, use a focused regression to isolate and shrink the failure, then
-keep it as a fixed regression for the broader oracle. Run the expanded oracle
-on the unchanged code first (RED), then with the fix (GREEN). Keep valuable unit tests as
+keep it as a fixed regression for the broader oracle, and follow the
+oracle-first path with the expanded oracle. Keep valuable unit tests as
 supplemental coverage, but do not treat them as a substitute for applicable
 oracle coverage. If no existing oracle applies, create one when the behavior
 admits a practical independent model. For a change that is not a bug fix, a
@@ -534,53 +517,28 @@ request numbers in test names; those references become stale and make the test
 suite harder to read. When an external report contains essential context that
 the test cannot express, link it in a nearby comment instead.
 
-### Test Corner Cases
-
-Common corner cases to consider:
-
-- Empty arrays or sets
-- Single-element collections
-- `undefined` vs `null` values
-- Operations on already-resolved promises
-- Race conditions between async operations
-- Limit/offset edge cases (0, 1, very large numbers)
-- IN predicates with 0 or 1 elements
-
 ## Git and PR Hygiene
 
 ### Never Rewrite Published Branch History
 
-**Do not amend, rebase, squash, or force-push a branch after it has been pushed or has an open PR.** This includes `git push --force` and `git push --force-with-lease`.
+Do not amend, rebase, squash, or force-push a branch after it has been pushed
+or has an open PR, unless the user explicitly asks for it in that moment. This
+includes `git push --force` and `git push --force-with-lease`, which also
+rewrites shared history.
 
-Once a branch is visible to others, treat its history as shared. If CI fails or follow-up changes are needed, add a normal follow-up commit and push normally.
-
-**❌ Bad:**
-
-```bash
-git commit --amend --no-edit
-git push --force-with-lease
-```
-
-**✅ Good:**
-
-```bash
-git add <files>
-git commit -m "fix: address CI failure"
-git push
-```
-
-**Key Principles:**
-
-- Never force-push unless the user explicitly asks for it in that moment.
-- Do not assume `--force-with-lease` is acceptable; it still rewrites shared history.
-- Prefer small follow-up commits over rewritten history on PR branches.
-- If a clean history is desired, let the human maintainer squash or rebase during merge.
-- If you think history rewriting is necessary, stop and ask for explicit confirmation before running any command.
+Once a branch is visible to others, treat its history as shared. If CI fails or
+follow-up changes are needed, add a normal follow-up commit and push normally.
+If a clean history is wanted, the maintainer squashes or rebases during merge.
+If you think a history rewrite is necessary, stop and ask for explicit
+confirmation before you run any command.
 
 ## Dependency ranges
 
-Internal packages use `workspace:*`. For 0.x external dependencies, `^0.0.x`
-allows exactly one version; write the range you mean.
+A dependency or devDependency on a package in this workspace uses
+`workspace:*`. A peer dependency on one keeps a published range, such as
+`"@tanstack/db": "^1.0.0-rc.0"`, so consumers on other compatible releases do
+not get peer conflicts. For 0.x external dependencies, `^0.0.x` allows exactly
+one version; write the range you mean.
 
 ## Code Weight and Fail-Fast Design
 
