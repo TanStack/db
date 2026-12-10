@@ -962,9 +962,85 @@ the outcome, `cursor.failed-index-removal` can take an update dimension
 whose snapshot law holds under it. Until then, neither an oracle nor
 production changes for it.
 
+### A sync update whose old row throws: decided (2026-12-10)
+
+Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10 ("ok warn"):
+when a read fails on a value that is being thrown away, the code goes on
+with a warning; when a read fails on a value that must still be read, it
+throws. That is outcome 1 above. A sync update whose old value throws on a
+read applies the new value, publishes the update (the old value could not
+be compared, so the row counts as changed), keeps every index in agreement
+with the visible rows, returns its receipt, leaves the Collection `ready`,
+and warns once for each failed read.
+
+The oracle came first (`192b97af6`). `cursor.failed-index-removal` takes an
+update dimension: sync updates of other rows, to a new plain value, without
+an index or in a manual or eager `BTreeIndex` or `BasicIndex`, alone or in
+one sync transaction with another row's update. Its law statement now
+covers a row that a sync update replaces, and it owns `BTreeIndex.update`
+and `BasicIndex.update`. The new `cursor.failed-update-publication` shares
+its grammar, model and driver. It judges each write's return (`true` for a
+sync commit), the changes a subscriber of every change receives (a delete
+for each delete, an update with the new rank for each updated row whose old
+value throws or whose rank changes, nothing for a readable row whose rank
+stays), the status, and the warning count. It owns
+`CollectionStateManager.commitNextPendingTransactionBatch`. The warnings
+owed are one for each failed comparison (warning 266) and one more for each
+index that drops the old entry (warning 216).
+
+- **Reach.** Nine update states, each with a constructed history that both
+  campaigns run: an update whose old row throws without an index, in a
+  BTreeIndex, in a BasicIndex, in an eager index, in a manual index, in one
+  batch with another row's update, one that keeps its rank, one that changes
+  whether the row passes WHERE, and a readable row's update that keeps its
+  rank. Five constructions enter them. A state counts only when each read
+  that the model expects to throw did throw (the driver counts throws by
+  key).
+- **RED** on `192b97af6` with the parent's `state.ts`:
+  `TANSTACK_DB_ORACLE_SEED=24910003 vitest run
+  tests/cursor-oracle.property.test.ts` fails 38 of 427 units, all in the
+  two properties, and every other unit of the file passes. Under
+  `published as changed` the commit returns `threw Error: row 0 is gone` and
+  publishes nothing (shrunk: one fragile row 13 of rank 0, updated to rank
+  0); under `visible rows only` the index observation shows no warning where
+  two are owed. The calibrations of the publication property fail in the
+  clean run there, as they must when the clean history is red.
+- **Fix** (`7a43b3ad9`). `syncedRowChanged` in `src/collection/state.ts`
+  wraps the row comparison of `commitNextPendingTransactionBatch`: a throw
+  warns (coded warning 266, in `docs/errors.md`) and counts the row as
+  changed. The indexes already drop an entry by key when the old value's
+  read throws (`BTreeIndex.update` and `BasicIndex.update` fall back to
+  `remove`, which warns 216 since `c15ded3b6`), so no index code changes.
+  Warning 216's text names an index removal, so the comparison has its own
+  code.
+- **GREEN.** The same command passes 427 of 427 units.
+- **Mutants.** Each fails 36 to 38 units: the catch returning `false` (the
+  update of a throwing row that keeps its rank is not published, and the
+  index keeps the old entry), the catch without its warning (the warning
+  count, under both laws), the original unguarded `!sameRowValue(...)`
+  (the RED above), and a comparison that always reports a change (a
+  readable row that keeps its rank publishes, and no comparison warning).
+- **Calibrations.** Five for `published as changed` (a dropped update, an
+  extra update of the readable row, a commit that throws, a failed status,
+  a dropped warning) and one more for `visible rows only` (WHERE returns the
+  updated row under its old rank) fail their laws.
+
+Limits. A new value whose nested read throws is not generated, and the
+code does not yet keep the decision for it: the comparison cannot tell
+which value threw, so without an index such a commit returns `true`,
+publishes the update and warns (warning 266), where the decision owes a
+throw. With an index, the index's read of the new value crashes the
+Collection and the commit throws. A probe (not committed) showed both. A
+top-level field of either value is read by the sync merge, so a throwing
+one throws out of `write` or `commit`, and a single update leaves the
+visible row as it was. A filtered subscriber, a truncate, a reload and a
+persisting optimistic transaction are not generated.
+
 ### Open
 
 - The law question above: a sync update whose old row throws on a read.
+  Decided and fixed on 2026-12-10; see "A sync update whose old row throws:
+  decided". A new value whose nested read throws stays open there.
 - The `hasMinValue` → `true` survivor of `requestLimitedSnapshot` above.
   Closed on 2026-12-10; see "Second review fixes".
 - The six `BTreeIndex.remove` mutants that no gap report judges until the

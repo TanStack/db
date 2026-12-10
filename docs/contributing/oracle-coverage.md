@@ -11038,19 +11038,60 @@ the key and the snapshots returned it without a row. The
 [review record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#review-fixes-2026-12-09)
 holds the evidence.
 
-Limits: one manual ascending index on `meta.rank` with the Collection's
-default compare options, integer ranks, WHERE `eq`, `gt` or `in` on that
-field, at most 10 rows and 3 deletes. An update whose old row throws is not
-generated: the Collection's row comparison (`sameRowValue` in
-`commitNextPendingTransactionBatch`) reads the old row first and throws out
-of the sync commit, which leaves the index behind the visible rows while the
-Collection stays ready. That is an open law question for the state owners
-([the probe and the three candidate outcomes](oracle-reviews/2026-12-08-filtered-bounded-scan.md#a-sync-update-whose-old-row-throws-a-law-question-2026-12-09)),
-not judged here. The warning's text is not judged. The gap runner cannot
-judge the `BTreeIndex.remove` mutants yet: its instrumented `btree-index.ts`
-fails every BTreeIndex owner at baseline
+The property also generates sync updates whose old row throws on a read
+(2026-12-10): without an index, or in a manual or eager `BTreeIndex` or
+`BasicIndex`, alone or in one sync transaction with another row's update.
+Each index must then drop the old entry by key and hold the new value, so
+the snapshots after the update hold the row only under its new rank. A
+failed comparison of the update writes one warning (warning 266), and each
+index writes one more (warning 216) when it drops the entry. It owns
+`BTreeIndex.update` and `BasicIndex.update` too.
+
+Limits: one ascending index on `meta.rank` with the Collection's default
+compare options, manual or eager, or none; integer ranks, WHERE `eq`, `gt`
+or `in` on that field, at most 10 rows, 3 deletes and 3 updates of other
+rows. A new value that throws, an update over an optimistic row and a row
+whose top-level fields throw are not generated. The warnings' text is not
+judged. The gap runner cannot judge the `BTreeIndex.remove` mutants yet: its
+instrumented `btree-index.ts` fails every BTreeIndex owner at baseline
 ([cause and upstream reproduction](oracle-reviews/2026-12-08-filtered-bounded-scan.md#why-the-gap-runner-fails-these-owners-at-baseline-2026-12-09)),
 so those gaps stay open.
+
+### A sync update whose old row throws (2026-12-10)
+
+`cursor.failed-update-publication` owns what a sync commit returns and
+publishes when the old value of a row that it updates throws on a read. It
+shares the grammar and the driver of `cursor.failed-index-removal`, and it
+owns `CollectionStateManager.commitNextPendingTransactionBatch` beside the
+state owners. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10:
+when a read fails on a value that is being thrown away, the code goes on
+with a warning; when a read fails on a value that must still be read, it
+throws. So each sync commit returns `true`, a subscriber of every change
+receives a delete for each delete and an update with the new value for each
+updated row whose old value throws or whose rank changes, and nothing for a
+readable row whose rank stays, the Collection stays `ready`, and each failed
+read writes one warning. The commit cannot compare a row whose old value
+throws, so it counts the row as changed and warns (warning 266,
+`syncedRowChanged` in `src/collection/state.ts`). Before the fix the commit
+threw after the visible row changed and before the indexes, the events and
+the receipts. Nine states, among them an update without an index, in each
+index type and mode, in one batch, one that keeps its rank and a readable
+update that keeps its rank, have constructed histories in both campaigns.
+The
+[review record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#a-sync-update-whose-old-row-throws-decided-2026-12-10)
+holds the evidence.
+
+Limits: the grammar of `cursor.failed-index-removal`. A new value whose
+nested read throws is not generated, and the code does not yet keep the
+decision for it: the comparison cannot tell which value threw, so without
+an index such a commit returns `true`, publishes the update and warns
+(warning 266), while the decision owes a throw. With an index, the index's
+read of the new value crashes the Collection and the commit throws. A top-level field
+of either value is read by the sync merge (the spread in
+`applyPendingSyncOperation` and in `commitNextPendingTransactionBatch`), so
+a throwing one throws out of `write` or `commit`; a single update leaves
+the visible row as it was. A filtered subscriber, a truncate, a reload and a persisting
+optimistic transaction are not generated.
 
 ### A WHERE snapshot's failed read (2026-12-09)
 
