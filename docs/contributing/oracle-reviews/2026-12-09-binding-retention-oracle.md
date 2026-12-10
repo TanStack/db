@@ -60,7 +60,16 @@ Production defect (Angular, `packages/angular-db/src/index.ts`):
   gcTime ended"). The `params` branch called `resolveNext` with the fixed 1 ms
   default.
 - GREEN: forwarding `opts.gcTime` passes 127 of 127 binding-retention tests.
-  The full Angular suite passes, 321 tests.
+  At that commit the full Angular suite passed, 321 tests; "Test runs" gives
+  the final counts.
+- RED again, with the oracle after the third review round: restore `main`'s
+  Angular source and run the Angular registration, then restore the branch:
+  `git show origin/main:packages/angular-db/src/index.ts > packages/angular-db/src/index.ts`,
+  `cd packages/angular-db && pnpm vitest run tests/conformance-oracle.test.ts -t binding-retention --coverage.enabled=false`,
+  `git checkout -- src/index.ts`. Result: 22 of 164 fail, at `exposed`
+  ("exposes the wrong retention policy", 9), `survival` ("retired before its
+  gcTime ended", 2) and `retirement` ("retired within 300 ms of its release
+  although its policy keeps it", 6), including the pooled construction.
 - Mutant: `gcTime || DEFAULT_GC_TIME_MS` instead of `??` fails 7 tests
   (retention policy at `exposed`, retirement at `retirement`). The original
   defect is the RED above.
@@ -78,8 +87,9 @@ its law and checkpoint against unchanged production that passes:
 | raise `gcTime` to 1500 just before release | retention policy at `released` and step checkpoints (21) |
 | destroy only a superseded Collection after 3 ms | retirement at `survival` and `retirement` (5) |
 
-Every check branch also has a corrupted-trace calibration: 15 in all, bound
-to named constructed histories.
+Every check branch also has a corrupted-trace calibration, bound to a named
+constructed history: 24 named ones after the third review round, plus a
+production-throw and a missing-state calibration for each law.
 
 ## Review
 

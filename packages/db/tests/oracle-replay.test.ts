@@ -787,9 +787,10 @@ describe(`named oracle replay manifest`, () => {
         }
         if (family === `result-shape`)
           expect(source).toContain(`framework.\${id}.result-shape`)
-        else if (family === `binding-retention`)
+        else if (family === `binding-retention`) {
           expect(source).toContain(`framework.\${id}.binding-retention.`)
-        else
+          expect(driverSource).toContain(`registerBindingRetentionOracle(`)
+        } else
           expect(source).toContain(
             `windowHistoryProperty(driver, \`${family}\`)`,
           )

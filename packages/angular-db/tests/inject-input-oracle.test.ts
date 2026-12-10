@@ -5,7 +5,7 @@
  *
  * ```ts
  * injectLiveQuery(input)                        // → throws NG0203 naming injectLiveQuery(), outside an injection context
- * TestBed.runInInjectionContext(() => injectLiveQuery(input)).data() // → rows, for a Collection, query function or { query } config
+ * TestBed.runInInjectionContext(() => injectLiveQuery(input)).data() // → reads, for a Collection, query function or { query } config
  * TestBed.runInInjectionContext(() => injectLiveQuery(5)).data()     // → throws "Invalid options provided to injectLiveQuery"
  * ```
  *
@@ -19,9 +19,9 @@
  * Angular injection context. The input is a Collection, a query function, a
  * config whose `query` is a function (with or without `params`), or anything
  * else. The guard runs first, so outside a context every input throws NG0203
- * naming `injectLiveQuery()`. Inside one, a valid input exposes its rows, and an
- * invalid input throws "Invalid options provided to injectLiveQuery" at its
- * compile point, the first read of the result.
+ * naming `injectLiveQuery()`. Inside one, a valid input reads without throwing,
+ * enabled or disabled, and an invalid input throws "Invalid options provided to
+ * injectLiveQuery" at its compile point, the first read of the result.
  *
  * - Injection context: for every input, a call outside an injection context
  *   throws an NG0203 error whose message names `injectLiveQuery()`.
@@ -36,14 +36,17 @@
  * an input outside its typed forms for untyped callers, with that message.
  *
  * The model reads only the history: the context and the input kind. The
- * history grammar draws the context and an input from the valid forms and from
- * invalid values (numbers, strings, booleans, null, undefined, arrays, objects
+ * history grammar draws the context and an input from the valid forms (each
+ * also with a query that returns `null`, which disables it) and from invalid
+ * values (numbers, strings, booleans, null, undefined, arrays, objects
  * without a function `query`). The driver calls the real hook, outside or
  * inside `TestBed.runInInjectionContext`, reads `data()`, and records the
  * error's code and message or that it returned.
  *
  * Limits: one eager source Collection; no Suspense, DbClient or SSR; the
- * message is compared by the hook's own words, not its full text.
+ * message is compared by the hook's own words, not its full text. The read
+ * runs before any effect, so the rows are not compared here: the shared
+ * result-shape oracle owns them.
  */
 import { TestBed } from '@angular/core/testing'
 import { createCollection } from '@tanstack/db'
@@ -61,7 +64,13 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property'
 // untyped caller can pass instead; each is a plain value or a plain object, so
 // the history stays data.
 
-type ValidInput = `collection` | `query function` | `config` | `params config`
+type ValidInput =
+  | `collection`
+  | `query function`
+  | `config`
+  | `params config`
+  | `disabled query function`
+  | `disabled params config`
 type InvalidInput =
   | { kind: `number`; value: number }
   | { kind: `string`; value: string }
@@ -98,6 +107,8 @@ const inputHistory: fc.Arbitrary<InputHistory> = fc.record({
         `query function`,
         `config`,
         `params config`,
+        `disabled query function`,
+        `disabled params config`,
       ),
     }),
     fc.record({ invalid: invalidInput }),
@@ -159,7 +170,7 @@ let sourceSequence = 0
 // the history; an invalid input brings none.
 function inputOf(history: InputHistory): {
   input: unknown
-  source?: { cleanup: () => Promise<void> }
+  source?: { cleanup: (options: { dependents: boolean }) => Promise<void> }
 } {
   if (`invalid` in history.input) {
     const invalid = history.input.invalid
@@ -193,6 +204,8 @@ function inputOf(history: InputHistory): {
     'query function': query,
     config: { query },
     'params config': { params: () => ({}), query: ({ q }: any) => query(q) },
+    'disabled query function': () => null,
+    'disabled params config': { params: () => ({}), query: () => null },
   }
   return { input: inputs[history.input.valid], source }
 }
@@ -209,7 +222,7 @@ function describeError(at: `call` | `read`, error: unknown) {
 
 // The outcome is recorded before cleanup, so a cleanup failure cannot replace
 // it: resetting the module destroys the hook's injector, and the source is
-// then released.
+// then released with any live query that still reads it.
 async function inputDriver(
   history: InputHistory,
   observe: (checkpoint: string, value: unknown) => void,
@@ -220,7 +233,7 @@ async function inputDriver(
     observe(`outcome`, outcomeOf(history, input))
   } finally {
     TestBed.resetTestingModule()
-    await source?.cleanup()
+    await source?.cleanup({ dependents: true })
   }
 }
 
@@ -301,6 +314,15 @@ function checkInvalidInput(
 // Four constructed histories enter the four states in every campaign, each
 // keeping the generated input where the state allows it.
 
+const validIn = (generated: InputHistory): ValidInput =>
+  `valid` in generated.input ? generated.input.valid : `params config`
+const objectKinds = [`array`, `object without query`, `non-function query`]
+const invalidObjectIn = (generated: InputHistory): InvalidInput =>
+  `invalid` in generated.input &&
+  objectKinds.includes(generated.input.invalid.kind)
+    ? generated.input.invalid
+    : { kind: `object without query` }
+
 const inputHistories = {
   arbitrary: inputHistory,
   states,
@@ -318,11 +340,11 @@ const inputHistories = {
       }),
     },
     {
-      name: `a params config in context`,
+      name: `a generated valid input in context`,
       enters: [`valid input in context`] as Array<(typeof states)[number]>,
-      build: (): InputHistory => ({
+      build: (generated: InputHistory): InputHistory => ({
         inContext: true,
-        input: { valid: `params config` },
+        input: { valid: validIn(generated) },
       }),
     },
     {
@@ -345,11 +367,11 @@ const inputHistories = {
       }),
     },
     {
-      name: `an object without query in context`,
+      name: `a generated invalid object in context`,
       enters: [`invalid object in context`] as Array<(typeof states)[number]>,
-      build: (): InputHistory => ({
+      build: (generated: InputHistory): InputHistory => ({
         inContext: true,
-        input: { invalid: { kind: `object without query` } },
+        input: { invalid: invalidObjectIn(generated) },
       }),
     },
   ],
@@ -405,13 +427,13 @@ oracleProperty({
     {
       name: `an invalid object is compiled instead of rejected`,
       law: `invalid input`,
-      history: { constructed: `an object without query in context` },
+      history: { constructed: `a generated invalid object in context` },
       corrupt: corruptOutcome(() => ({ at: `none` })),
     },
     {
-      name: `a valid params config is rejected`,
+      name: `a valid input is rejected`,
       law: `invalid input`,
-      history: { constructed: `a params config in context` },
+      history: { constructed: `a generated valid input in context` },
       corrupt: corruptOutcome(() => ({
         at: `read`,
         message: `Invalid options provided to injectLiveQuery`,

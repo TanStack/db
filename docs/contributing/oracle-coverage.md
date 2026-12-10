@@ -3286,8 +3286,8 @@ and equal, changed, and deleted source ranks. On-demand NaN rank acquisition,
 joined queries, and null/NaN order combinations still need public witnesses in
 the pagination owner before they support a broader claim.
 
-The [Angular conformance driver](https://github.com/TanStack/db/blob/main/packages/angular-db/tests/conformance.test.ts)
-checks a required signal input on a real TestBed component. Angular assigns
+The [Angular conformance witnesses](https://github.com/TanStack/db/blob/main/packages/angular-db/tests/conformance.test.ts)
+check a required signal input on a real TestBed component. Angular assigns
 the input after field initialization, then the driver checks rendered data and
 exact selected IDs after initial change detection and one input change. The
 driver supplies the AOT-equivalent signal-input flag because this suite uses
@@ -8361,7 +8361,8 @@ conformance oracle file registers it with that framework's driver and hook
 laws are:
 
 - retention policy: an adapter-built live-query Collection has `gcTime` 1, a
-  caller's `gcTime` (config or reactive input) stays the caller's, and a
+  caller's `gcTime` (config or reactive input, pooled or not) stays the
+  caller's, and a
   supplied Collection is exposed as itself, both at exposure and when the
   binding releases it;
 - release: unmount (before or after the first flush), a changed plan and a
@@ -8369,14 +8370,15 @@ laws are:
   owns it, and still without one after later source writes; an unchanged
   controllable input keeps it;
 - retirement: a released Collection with a positive delay below 300 ms is
-  still live 1 ms before the delay ends and has retired 500 ms after it ends
-  (the removed scenario's poll bound); one whose `gcTime` disables collection
-  (`CollectionConfig.gcTime`: non-positive or non-finite) or exceeds 300 ms
-  has not retired 300 ms after its release. Each deadline is judged from the
-  step that released that Collection;
-- no publication after unmount: inserts, updates and deletes after unmount
-  leave the last rows and their values, the keyed state entries, and the
-  status unchanged.
+  still live 1 ms before the delay ends and retires after it ends, judged
+  500 ms later (the removed scenario's poll bound); one whose `gcTime`
+  disables collection (`CollectionConfig.gcTime`: non-positive or
+  non-finite) or is 300 ms or more has not retired 300 ms after its release.
+  Each deadline is judged from the step that released that Collection;
+- no publication after unmount: a settled binding's last result holds the
+  rows its input selects, and inserts, updates and deletes after unmount
+  leave its rows and their values, the keyed state entries, and the status
+  unchanged.
 
 Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: retirement order
 between Collections is not promised, so an adapter-owned Collection is judged
@@ -8387,11 +8389,14 @@ every other adapter's reactive input.
 A generated grammar mounts one to four bindings of any input form (callback,
 config without or with `undefined` `gcTime`, config with a caller `gcTime`,
 supplied Collection with or without `gcTime`, controllable inputs with or
-without a caller `gcTime`), with or without a select projection, and either
+without a caller `gcTime`, each pooled or not), with or without a select
+projection, and either
 walks controllable parameter sequences after a flush or unmounts before the
 first flush. Caller `gcTime` is 1 to 150 ms, 0, -1, `Infinity` or `NaN`; a
 supplied Collection may also use createLiveQueryCollection's documented 5 s
-default. Five constructed histories enter its eighteen declared states on
+default. A pooled controllable input passes `pooledLiveQueries` and filters
+by an equal age, a shape a shared partition serves, so its Collection is a
+pooled view. Six constructed histories enter its nineteen declared states on
 every production path, and five fixed histories keep the review and campaign
 histories (a 100 ms caller delay, a caller `gcTime` 0, caller-owned reactive
 inputs with a positive and a zero delay whose plan changes, and a 2 ms caller
@@ -8401,14 +8406,20 @@ Survival is observed by a timer armed before release, so timer order decides
 it rather than a wall-clock margin. The driver brackets each release between
 the start and end of its step and records, per Collection, whether it retired
 by its deadline. The multi-binding release state is credited only when the
-release checkpoint saw two Collections. Every check branch has a corrupted-trace calibration.
+release checkpoint saw two Collections, so the early-unmount construction
+does not name it. A settled binding whose survival sample saw no subscriber
+fails the retirement law, because the sample then proves nothing. Every
+check branch has a corrupted-trace calibration.
 
 Evidence (review record
 [2026-12-09-binding-retention-oracle.md](oracle-reviews/2026-12-09-binding-retention-oracle.md)):
 unchanged Angular failed the retention-policy law at `exposed` and the
 retirement law at `survival`, because its `params` form dropped a caller
 `gcTime`; forwarding it passes, and a `||` instead of `??` mutant fails
-again. Svelte hook mutants that destroy a released Collection after 3 ms,
+again. A pooled `params` view that drops the caller `gcTime` (`pool ?
+undefined : opts.gcTime`) passed the whole Angular suite until the pooled
+form joined the grammar; it now fails 9 tests, as does a built-core mutant
+that drops the caller `gcTime` from every pooled view. Svelte hook mutants that destroy a released Collection after 3 ms,
 20 ms, or 0.6 of its delay, destroy a disabling-policy Collection after
 250 ms, destroy only a superseded Collection, or raise `gcTime` just before
 release each fail the intended law. It replaces the suite's six example
@@ -8419,10 +8430,17 @@ suite's registry test names each one's new owner. The `disabled-transition`
 scenario keeps its own retention assertions until the enablement law
 converts.
 
-Limits: one source Collection of up to three rows; controllable bindings
-filter by a parameter without a window and are the only form re-rendered with
-an unchanged input (query identity owns the rest). A disabling policy is
-observed for 300 ms, not forever. React and Preact cannot re-render an
+Limits: one source Collection of up to three rows; caller delays are whole
+milliseconds; controllable bindings filter by a parameter without a window,
+pooled or not, and are the only form re-rendered with an unchanged input
+(query identity owns the rest). A disabling policy, or a delay of 300 ms or
+more, is observed for 300 ms, not forever. The 500 ms after a delay is a test
+bound for core's idle cleanup, which promises no latency. No history
+preloads a Collection or holds a transaction on it: the
+[Collection GC retention oracle](../../packages/db/tests/collection-gc-retention-oracle.ts)
+owns those holds. Every exposed Collection has started its sync, because core
+never collects one that has not. Each result is read once after the writes,
+so a publish retracted within the write turn is not seen. React and Preact cannot re-render an
 unmounted hook, so there the no-publication result is frozen and the release
 law carries the subscription evidence. Before its first flush a binding may or
 may not expose its Collection; both are allowed. Such a binding owes survival
@@ -8437,8 +8455,9 @@ within its step: the retirement deadline runs from the step's end and the
 that step's duration. React's dependency-list registration keeps its
 historical result-shape and window ids but does not register binding
 retention: it runs the same hook through the same production path. Query
-identity, windows, pooling, DbClient and Suspense stay with their existing
-owners.
+identity, windows, DbClient and Suspense stay with their existing owners, and
+pool sharing stays with the
+[pooled live query oracle](../../packages/db/tests/query/pooled-live-query-oracle.property.test.ts).
 
 ### Angular input boundary
 
@@ -8453,10 +8472,14 @@ KyleAMathews, 2026-12-09):
 - Invalid input: inside an injection context, an input that is neither a
   Collection, a query function, nor a config with a function `query` throws
   "Invalid options provided to injectLiveQuery" at the first read of its
-  result; a valid input reads without throwing.
+  result; a valid input reads without throwing, enabled or disabled.
 
-Its grammar crosses the context with the four valid forms and eight kinds of
-invalid value. Four constructed histories enter its four states. Removing
+Its grammar crosses the context with six valid forms (a Collection, a query
+function, a config, a `params` config, and the last two with a query that
+returns `null`) and eight kinds of invalid value. Four constructed histories,
+each built from the generated input, enter its four states. The read runs
+before any effect, so it compares no rows: the shared result-shape oracle
+owns them. Removing
 the guard fails the injection-context law; forcing the config check true, or
 changing its `&&` to `||`, fails the invalid-input law.
 

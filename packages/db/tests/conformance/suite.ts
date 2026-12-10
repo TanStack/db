@@ -2063,17 +2063,14 @@ export function runSuite(rawDriver: LiveQueryDriver) {
     )
 
     it(`registers every distinct scenario without whole-test waivers`, () => {
-      // Scenarios that moved into conformance oracles, by their oracle module.
-      // The suite registered 66 scenarios before the first family moved.
-      const movedToOracles = {
-        'no-updates-after-unmount': `binding-retention-oracle.ts`,
-        'owned-query-retirement': `binding-retention-oracle.ts`,
-        'replaced-query-retirement': `binding-retention-oracle.ts`,
-        'caller-owned-query-retention': `binding-retention-oracle.ts`,
-        'undefined-retention-is-omitted': `binding-retention-oracle.ts`,
-        'positive-caller-owned-retention': `binding-retention-oracle.ts`,
-      }
-      expect(registry.size + Object.keys(movedToOracles).length).toBe(66)
+      // The suite registered 66 scenarios before the first family moved. The
+      // six lifecycle scenarios (no-updates-after-unmount,
+      // owned-query-retirement, replaced-query-retirement,
+      // caller-owned-query-retention, undefined-retention-is-omitted,
+      // positive-caller-owned-retention) now belong to
+      // binding-retention-oracle.ts; oracle-replay.test.ts checks that each
+      // framework's conformance oracle file registers it.
+      expect(registry.size).toBe(60)
     })
   })
 }

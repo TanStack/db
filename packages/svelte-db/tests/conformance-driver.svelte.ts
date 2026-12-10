@@ -130,6 +130,9 @@ export const mountControllableWith = (withClient: boolean | DbClient = false) =>
         : withClient
           ? new DbClient()
           : undefined
+    // The DbClient form has no pool or gcTime option to pass them to.
+    if (client && opts)
+      throw new Error(`the DbClient controllable driver takes no options`)
     let param = $state(initial)
     let query: any
     const published = createPublicationLog()

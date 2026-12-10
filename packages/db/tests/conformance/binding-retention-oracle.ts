@@ -32,19 +32,21 @@
  *
  * - Retention policy: every exposed Collection carries its class's policy, at
  *   exposure and when it is released: `config.gcTime` 1 for an adapter-owned
- *   one, the caller's `gcTime` for a caller-owned one, and a supplied
- *   Collection is exposed as itself.
+ *   one, the caller's `gcTime` for a caller-owned one (a pooled view too),
+ *   and a supplied Collection is exposed as itself.
  * - Release: every released Collection has `subscriberCount` 0 at its release
  *   checkpoint and after later source writes; a controllable binding whose
  *   input did not change keeps its Collection with a subscriber.
  * - Retirement: a released Collection with a positive delay below 300 ms is
- *   still live 1 ms before the delay ends and has retired 500 ms after it
- *   ends (the removed scenario's poll bound); one whose `gcTime` disables
- *   collection, or exceeds 300 ms, has not retired 300 ms after its release.
- *   Each deadline is judged from the step that released that Collection.
- * - No publication after unmount: source inserts, updates and deletes after
- *   unmount do not change the binding's last rows (their values too), keyed
- *   state entries, or status.
+ *   still live 1 ms before the delay ends and retires after it ends, judged
+ *   500 ms later (the removed scenario's poll bound); one whose `gcTime`
+ *   disables collection, or is 300 ms or more, has not retired 300 ms after
+ *   its release. Each deadline is judged from the step that released that
+ *   Collection.
+ * - No publication after unmount: a settled binding's last result holds the
+ *   rows its input selects, and source inserts, updates and deletes after
+ *   unmount do not change its rows (their values too), keyed state entries,
+ *   or status.
  *
  * The authority is the lifecycle law in suite.ts and PR #2172 (decision by
  * Kyle Mathews, GitHub KyleAMathews, 2026-10-15): "an adapter-created
@@ -73,12 +75,18 @@
  * verdict does not depend on timings. It records public observations only: `collection()`, `config.gcTime`, `subscriberCount`, `current()`, and
  * `status:change` events.
  *
- * Limits: one source Collection of up to three rows; caller `gcTime` 1 to 150
- * ms or 0, -1, `Infinity`, `NaN`, and a supplied Collection may also use
- * createLiveQueryCollection's 5 s default; a controllable binding filters by a parameter, never with a window,
- * and is the only input form re-rendered with an unchanged input (query
- * identity owns the other forms). A disabling policy is observed for 300 ms,
- * not forever. React and Preact cannot re-render an unmounted hook, so there
+ * Limits: one source Collection of up to three rows; caller `gcTime` a whole
+ * 1 to 150 ms or 0, -1, `Infinity`, `NaN`, and a supplied Collection may also
+ * use createLiveQueryCollection's 5 s default; a controllable binding filters
+ * by a parameter, pooled or not, never with a window, and is the only input
+ * form re-rendered with an unchanged input (query identity owns the other
+ * forms). A disabling policy, or a delay of 300 ms or more, is observed for
+ * 300 ms, not forever. The 500 ms after a delay is a test bound for core's
+ * idle cleanup, which promises no latency. No history preloads a Collection
+ * or holds a transaction on it; `collection-gc-retention-oracle.ts` owns
+ * those holds. Every exposed Collection has started its sync: core never
+ * collects one that has not. Each result is read once after the writes, so a
+ * publish retracted within the write turn is not seen. React and Preact cannot re-render an unmounted hook, so there
  * the no-publication law reads a frozen result and the release law carries
  * the subscription evidence. Before its first flush a binding may or may not
  * have exposed its Collection yet; both are allowed, and such a history
@@ -91,10 +99,11 @@
  * the start of the mount, which no sync start precedes. A release time is known only between the
  * start and end of the step that releases it: the retirement deadline runs
  * from the end, the 300 ms horizon from the start, so a slow step can only
- * loosen the check by that step's duration. Query identity, windows,
- * pooling, DbClient, and Suspense stay with their own owners.
+ * loosen the check by that step's duration. Query identity, windows, pool
+ * sharing, DbClient, and Suspense stay with their own owners.
  */
 import fc from 'fast-check'
+import { pooledLiveQueries } from '@tanstack/db'
 import { oracleRuns } from '../oracle-config'
 import { differs, oracleProperty, pass, violation } from '../oracle-property'
 import { rethrowOracleFailure } from '../oracle-assertion-adapter'
@@ -120,7 +129,9 @@ type LiveQueryCollection = NonNullable<
 // walks a parameter sequence: each value is an age threshold or `null`
 // (disabled), so every sequence is legal, and consecutive values decide the
 // transition (same value, changed threshold, disable, enable). With `gcTime`
-// it uses the adapter's config form and is caller-owned. Caller `gcTime` is a
+// it uses the adapter's config form and is caller-owned. A `pooled` one passes
+// `pooledLiveQueries` and filters by an age equal to the parameter, a shape a
+// shared partition serves, so its Collection is a pooled view. Caller `gcTime` is a
 // positive delay or a value that disables collection; a supplied Collection
 // may also leave it to createLiveQueryCollection's default. A history either flushes, then walks
 // its parameters, or unmounts before the first flush. `projected` adds a
@@ -133,7 +144,12 @@ type BindingInput =
   | { form: `config undefined` }
   | { form: `config retained`; gcTime: number }
   | { form: `supplied`; gcTime?: number }
-  | { form: `controllable`; params: Array<number | null>; gcTime?: number }
+  | {
+      form: `controllable`
+      params: Array<number | null>
+      gcTime?: number
+      pooled?: boolean
+    }
 
 type SourceRow = { id: string; age: number }
 type RetentionHistory = {
@@ -185,6 +201,7 @@ const bindingInput: fc.Arbitrary<BindingInput> = fc.oneof(
         form: fc.constant(`controllable` as const),
         params: fc.array(param, { minLength: 1, maxLength: 4 }),
         gcTime: callerGcTime,
+        pooled: fc.boolean(),
       },
       { requiredKeys: [`form`, `params`] },
     ),
@@ -279,6 +296,7 @@ const states = [
   `negative caller gcTime`,
   `non-finite caller gcTime`,
   `positive caller gcTime`,
+  `pooled binding with caller gcTime`,
   `supplied Collection that disables collection`,
   `supplied Collection with positive gcTime`,
   `supplied Collection with the default gcTime`,
@@ -320,6 +338,8 @@ function policyStates(
   const kind = retires(policy.effective)
     ? (`positive caller gcTime` as const)
     : disablingState(policy.effective)
+  if (input.form === `controllable`)
+    return input.pooled ? [kind, `pooled binding with caller gcTime`] : [kind]
   if (input.form !== `supplied`) return [kind]
   return [
     kind,
@@ -422,8 +442,12 @@ function retentionModel(plan: RetentionPlan): RetentionExpected {
       threshold === null
         ? []
         : rows
-            .filter(
-              (row) => input.form !== `controllable` || row.age > threshold,
+            .filter((row) =>
+              input.form !== `controllable`
+                ? true
+                : input.pooled
+                  ? row.age === threshold
+                  : row.age > threshold,
             )
             .map((row) => row.id)
             .sort(),
@@ -681,11 +705,18 @@ function retentionDriver(driver: LiveQueryDriver) {
                       q
                         .from({ items: source.collection })
                         .where(({ items }: any) =>
-                          driver.ops.gt(items.age, threshold),
+                          input.pooled
+                            ? driver.ops.eq(items.age, threshold)
+                            : driver.ops.gt(items.age, threshold),
                         ),
                     ),
               input.params[0] ?? null,
-              input.gcTime === undefined ? undefined : { gcTime: input.gcTime },
+              input.pooled || input.gcTime !== undefined
+                ? {
+                    ...(input.pooled && { pool: pooledLiveQueries }),
+                    ...(input.gcTime !== undefined && { gcTime: input.gcTime }),
+                  }
+                : undefined,
             )
           handles.push(handle)
         }
@@ -1095,6 +1126,20 @@ function checkRetirement(
     `a caller-owned Collection retired before its gcTime ended`,
   )
   if (wrongSurvival) return wrongSurvival
+  // A settled binding has read its Collection, so it had a subscriber when
+  // the sample was armed; without one the survival sample proves nothing.
+  if (expected.settled) {
+    const unread = survival.find(
+      ({ label, subscribed }) => owed.has(label) && !subscribed,
+    )
+    if (unread)
+      return violation(
+        `survival`,
+        `settled Collection ${unread.label} had no subscriber before its release`,
+        law,
+        { actual: unread, expected: { label: unread.label, subscribed: true } },
+      )
+  }
   // A Collection that never had a subscriber is still owed its startup
   // retention: max(gcTime, 50 ms) from its sync start, which follows the mount.
   if (!expected.settled)
@@ -1170,12 +1215,13 @@ function checkNoPublicationAfterUnmount(
 // Reach, calibrations, and registration
 // ---------------------------------------------------------------------------
 //
-// Five constructed histories enter every declared state in every campaign:
+// Six constructed histories enter every declared state in every campaign:
 // caller policies with three controllable transitions; every adapter-owned
 // form beside a positive and a non-finite caller policy; an enable beside a
 // default supplied policy; negative and infinite policies beside caller-owned
-// plan changes and a reactive input with caller gcTime 0; and an unmount before the first flush over
-// projected rows. A sequence of at most four parameters cannot hold all four
+// plan changes and a reactive input with caller gcTime 0; pooled views with a
+// positive and a zero caller policy across a plan change; and an unmount
+// before the first flush over projected rows. A sequence of at most four parameters cannot hold all four
 // transitions, so the enable has its own history. Each keeps the generated
 // rows, and draws its caller delay from the generated history.
 
@@ -1384,11 +1430,37 @@ const retentionHistories = {
       }),
     },
     {
+      name: `pooled caller policies across a plan change`,
+      enters: [
+        `pooled binding with caller gcTime`,
+        `positive caller gcTime`,
+        `caller gcTime 0`,
+        `caller-owned changed plan release`,
+        `several bindings released in one turn`,
+      ] satisfies Array<RetentionState>,
+      // Unprojected, so the pooled shape stays one a partition serves.
+      build: (generated: RetentionHistory): RetentionHistory => ({
+        ...generated,
+        projected: false,
+        settled: true,
+        bindings: [
+          {
+            form: `controllable`,
+            params: [1, 2],
+            gcTime: Math.max(2, delayOf(generated)),
+            pooled: true,
+          },
+          { form: `controllable`, params: [2], gcTime: 0, pooled: true },
+        ],
+      }),
+    },
+    {
       name: `an unmount before the first flush over projected rows`,
+      // Such a binding may expose nothing yet, so no multi-binding release is
+      // owed here; the settled constructions enter it.
       enters: [
         `unmount before the first flush`,
         `projected rows`,
-        `several bindings released in one turn`,
       ] satisfies Array<RetentionState>,
       build: (generated: RetentionHistory): RetentionHistory => ({
         ...generated,
@@ -1422,14 +1494,15 @@ const TRANSITIONS = `caller policies and every controllable transition`
 const ADAPTER_FORMS = `adapter-owned forms beside positive and non-finite caller policies`
 const PLAN_CHANGES = `negative and infinite policies beside caller-owned plan changes`
 const EARLY = `an unmount before the first flush over projected rows`
+const POOLED = `pooled caller policies across a plan change`
 
-// A generated early-unmount construction whose release checkpoint saw fewer
-// than two Collections has not entered the multi-binding release state its
-// builder names, and every law must say so.
+// A generated construction whose release checkpoint saw fewer than two
+// Collections has not entered the multi-binding release state its builder
+// names, and every law must say so.
 const missingReachCalibration = (law: RetentionLaw) => ({
   name: `a constructed history misses a state its builder names`,
   law,
-  history: at(EARLY),
+  history: at(TRANSITIONS),
   corrupt: corruptAt(`released`, (released: Array<ReleasedSeen | null>) =>
     released.map(() => null),
   ),
@@ -1490,6 +1563,23 @@ const calibrationsFor: Record<
       })),
     },
     {
+      name: `a plan change exposes a Collection with the 1 ms default`,
+      law: `retention policy`,
+      history: at(PLAN_CHANGES),
+      corrupt: corruptAt(`step 2.1`, (seen: StepSeen) => ({
+        ...seen,
+        gcTime: ADAPTER_OWNED_GC_TIME_MS,
+      })),
+    },
+    {
+      name: `a pooled view takes the 1 ms default instead of the caller gcTime`,
+      law: `retention policy`,
+      history: at(POOLED),
+      corrupt: corruptAt(`exposed`, (exposed: Array<ExposedSeen>) =>
+        exposed.map((seen) => ({ ...seen, gcTime: ADAPTER_OWNED_GC_TIME_MS })),
+      ),
+    },
+    {
       name: `the adapter raises its gcTime just before release`,
       law: `retention policy`,
       history: at(ADAPTER_FORMS),
@@ -1509,6 +1599,15 @@ const calibrationsFor: Record<
       corrupt: corruptAt(`step 3.2`, (seen: StepSeen) => ({
         ...seen,
         previous: seen.previous && { ...seen.previous, subscribers: 1 },
+      })),
+    },
+    {
+      name: `a changed threshold keeps the old Collection`,
+      law: `release`,
+      history: at(TRANSITIONS),
+      corrupt: corruptAt(`step 3.2`, (seen: StepSeen) => ({
+        ...seen,
+        label: seen.previous?.label ?? seen.label,
       })),
     },
     {
@@ -1561,6 +1660,14 @@ const calibrationsFor: Record<
       history: at(PLAN_CHANGES),
       corrupt: corruptAt(`survival`, (seen: Array<SurvivalSeen>) =>
         seen.map((entry) => ({ ...entry, retired: true })),
+      ),
+    },
+    {
+      name: `a settled binding never subscribes to its Collection`,
+      law: `retirement`,
+      history: at(PLAN_CHANGES),
+      corrupt: corruptAt(`survival`, (seen: Array<SurvivalSeen>) =>
+        seen.map((entry) => ({ ...entry, subscribed: false })),
       ),
     },
     {
@@ -1620,6 +1727,29 @@ const calibrationsFor: Record<
                   after: {
                     ...entry.after,
                     ids: sorted([...entry.after.ids, `late`]),
+                  },
+                }
+              : entry,
+          ),
+      ),
+    },
+    {
+      name: `a binding's last result before unmount holds a row its input excludes`,
+      law: `no publication after unmount`,
+      history: at(ADAPTER_FORMS),
+      corrupt: corruptAt(
+        `after unmount writes`,
+        (seen: Array<{ before: ResultSeen; after: ResultSeen }>) =>
+          seen.map((entry, index) =>
+            index === 0
+              ? {
+                  before: {
+                    ...entry.before,
+                    ids: sorted([...entry.before.ids, `x`]),
+                  },
+                  after: {
+                    ...entry.after,
+                    ids: sorted([...entry.after.ids, `x`]),
                   },
                 }
               : entry,
@@ -1720,7 +1850,7 @@ const laws: Record<
   }
 > = {
   'retention policy': {
-    statement: `Every live-query Collection a binding exposes carries its ownership class's policy, at exposure and when the binding releases it: gcTime 1 when the adapter built it from a callback, or from a config or reactive input without gcTime; the caller's gcTime when the input sets one; and a supplied Collection is exposed as itself with its own policy.`,
+    statement: `Every live-query Collection a binding exposes carries its ownership class's policy, at exposure and when the binding releases it: gcTime 1 when the adapter built it from a callback, or from a config or reactive input without gcTime; the caller's gcTime when the input sets one, pooled or not; and a supplied Collection is exposed as itself with its own policy.`,
     authority: `; decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: an adapter-owned Collection still carries gcTime 1 when it is released, and Angular's reactive params form takes a caller gcTime`,
     check: checkRetentionPolicy,
   },
@@ -1730,12 +1860,12 @@ const laws: Record<
     check: checkRelease,
   },
   retirement: {
-    statement: `A released live-query Collection whose gcTime is positive and below 300 ms is still live 1 ms before its delay ends (for caller delays of at least 2 ms) and has retired 500 ms after its delay ends; one whose gcTime disables collection (non-positive or non-finite) or exceeds 300 ms has not retired 300 ms after its release. Each deadline is judged from the step that released that Collection.`,
+    statement: `A released live-query Collection whose gcTime is positive and below 300 ms is still live 1 ms before its delay ends (for caller delays of at least 2 ms) and retires after its delay ends; one whose gcTime disables collection (non-positive or non-finite) or is 300 ms or more has not retired 300 ms after its release. Each deadline is judged from the step that released that Collection.`,
     authority: `; decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: retirement order between Collections is not promised, and a disabling policy is judged at a 300 ms horizon`,
     check: checkRetirement,
   },
   'no publication after unmount': {
-    statement: `Source inserts, updates and deletes after a binding unmounts do not change its last result: its rows and their values, its keyed state entries, and its status.`,
+    statement: `A settled binding's last result before unmount holds the source rows its input selects, and source inserts, updates and deletes after it unmounts do not change that result: its rows and their values, its keyed state entries, and its status.`,
     authority: ``,
     check: checkNoPublicationAfterUnmount,
   },
@@ -1753,7 +1883,7 @@ export function registerBindingRetentionOracle(
       law: {
         statement: laws[law].statement,
         authority: `packages/db/tests/conformance/suite.ts lifecycle law; decision by Kyle Mathews (GitHub KyleAMathews), 2026-10-15, PR #2172 (closes #2164); CollectionConfig.gcTime documentation (packages/db/src/types.ts); docs/guides/live-queries.md gcTime option (5 s default)${laws[law].authority}`,
-        limits: `One source Collection of up to three rows; caller gcTime 1 to 150 ms or 0, -1, Infinity, NaN, and a supplied Collection may use createLiveQueryCollection's 5 s default; controllable bindings filter by a parameter without a window and are the only form re-rendered with an unchanged input (query identity owns the rest). A disabling policy is observed for 300 ms. React and Preact cannot re-render an unmounted hook, so their no-publication result is frozen and release carries the subscription evidence. Before its first flush a binding may or may not expose its Collection, and it owes survival only for a Collection that had a subscriber before release. Query identity, windows, pooling, DbClient and Suspense stay with their existing owners.`,
+        limits: `One source Collection of up to three rows; caller gcTime a whole 1 to 150 ms or 0, -1, Infinity, NaN, and a supplied Collection may use createLiveQueryCollection's 5 s default; controllable bindings filter by a parameter without a window, pooled or not, and are the only form re-rendered with an unchanged input (query identity owns the rest). A disabling policy, or a delay of 300 ms or more, is observed for 300 ms only. Retirement is judged 500 ms after the delay ends, the removed scenarios' bound for core's idle cleanup. No history preloads a Collection or holds a transaction on it: the Collection GC retention oracle owns those holds. Every exposed Collection has started its sync. React and Preact cannot re-render an unmounted hook, so their no-publication result is frozen and release carries the subscription evidence; each result is read once after the writes, so a publish retracted within the write turn is not seen. Before its first flush a binding may or may not expose its Collection, and it owes survival only for a Collection that had a subscriber before release. Query identity, windows, pool sharing, DbClient and Suspense stay with their existing owners.`,
       },
       histories: retentionHistories,
       resolve: (history: RetentionHistory): RetentionPlan => ({ history, law }),
