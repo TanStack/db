@@ -966,7 +966,104 @@ production changes for it.
 
 - The law question above: a sync update whose old row throws on a read.
 - The `hasMinValue` → `true` survivor of `requestLimitedSnapshot` above.
+  Closed on 2026-12-10; see "Second review fixes".
 - The six `BTreeIndex.remove` mutants that no gap report judges until the
   runner defects above are fixed upstream.
 - A5 (the SQLite persistence comparator) stays with #2550, as agreed.
 
+
+## Second review fixes (2026-12-10)
+
+A review of `f55ec8da5` confirmed one naming finding, five duplications in
+the scan oracles, and the open `requestLimitedSnapshot` gap above.
+
+- B7: `CollectionStateManager.entriesPassing` is now `visitEntriesPassing`
+  (`5ed73c183`). It visits rows through a callback and returns nothing. The
+  name is a method property, which the minifier keeps, so the shipped
+  bundles grow by the five added characters at each of the two sites:
+  `pnpm size:compare --packages db` against the same baseline gives the db
+  package 110627 gzip bytes with the rename and 110618 without it, and
+  `app` (eager) 82664 against 82660 gzip bytes (251205 against 251195 raw).
+  The record above keeps the old name where it describes the earlier runs.
+- B8 to B12 (`df8c55069`): the scan and indexed-snapshot properties of
+  `cursor-oracle.property.test.ts` share one reach helper (`requireReach`),
+  `carryRequirements` in their resolvers, `constructedReachVerdict` in their
+  checks, `scanWhere` and `scanOrderBy` in their drivers, and
+  `openScanCollection` for the public Collection. Laws, statements, states,
+  budgets and calibrations are unchanged. With `TANSTACK_DB_ORACLE_SEED=24910003`
+  the file runs the same 277 units before and after, with the same reach
+  counts line for line, and every calibration still fails its law.
+- The `hasMinValue` → `true` gap (`91a8c5f21`). `cursor.indexed-snapshot`
+  now also reads a subscription's first ordered page without a cursor: the
+  reader that `findIndexForField` gives for the rank field, set with
+  `setOrderByIndex` on a subscription with the plan's WHERE, then one
+  `requestLimitedSnapshot`. The page owes the indexed snapshot's answer,
+  and the property owns `requestLimitedSnapshot`. A new declared state,
+  "a first subscription page from an index with nulls last holds nullish
+  and ranked rows", has a constructed history (five of five bases enter it
+  in each campaign) and six generated histories enter it in each campaign.
+  Production passes (281 units). With the mutant applied, 18 units fail
+  under `index order`: the page starts from the nullish group, so under
+  `nulls: 'last'` it holds only the nullish rows, and under `nulls: 'first'`
+  it holds the whole nullish group past the limit (the shrunk random
+  counterexample is two nullish rows under limit one). A calibration that
+  returns only the nullish rows fails the same law. The earlier note was
+  too narrow: the mutant differs for any nulls-last first page that holds a
+  ranked row, and for a nulls-first page whose nullish group is larger than
+  the limit.
+
+The gap runs use the oracles pin of `752bd4d40`, seed 24910003, three or
+four contexts, on Arca. All are provisional: the same oracle files fail at
+baseline before and after (six of 123 for a whole file, outside the owners
+judged here).
+
+- `requestLimitedSnapshot`, `--source src/collection/subscription.ts --only`
+  its 122 mutants (its nested closures included): run `14c60f10a3aa` at
+  `f55ec8da5` and run `9e4feacd34f2` at `91a8c5f21`, each 85 killed and 37
+  gaps. All 122 keys are shared and none that was killed before survives.
+  At `f55ec8da5` the mutant was already killed, by
+  `ordered-work.eager-indexed-window` (fixed seed 2044, generated campaign,
+  law `initial rows`). Neither that oracle nor `subscription.ts` changed
+  between `93b27447a` and `f55ec8da5`, so this record does not establish
+  why run `0c3c8e40639f` reported a survivor; that run had two owner files
+  that failed outside their tests. At `91a8c5f21`, `cursor.indexed-snapshot`
+  rejects it first. The 37 gaps (24 survivors, 11 blocked by failing owner
+  laws, 2 timeouts) are older than these fixes and stay open in this
+  changed function.
+- `change-events.ts` and `CollectionStateManager.visitEntriesPassing`,
+  `--source src/collection/change-events.ts,src/collection/state.ts --only`
+  the 190 mutants of `change-events.ts` and of the renamed method: run
+  `37029b7610fb` at `f55ec8da5` and run `2660ec05a739` at `91a8c5f21`, each
+  177 killed and 13 gaps. With the old method name mapped to the new, all
+  190 keys are shared and none that was killed before survives. The ten
+  mutants of `visitEntriesPassing` are killed. The 13 gaps are in
+  `createFilterFunctionFromExpression` (2) and `createFilteredCallback`
+  (11), which these fixes and this slice did not change.
+- The whole files, without `--only`. `--source
+  src/collection/change-events.ts,src/collection/state.ts`: run
+  `77ddaec250f3` at `f55ec8da5` (1110 mutants, 983 killed, 1 crashed
+  production, 127 gaps) and run `13aebe8f6387` at `91a8c5f21` (1110
+  mutants, 984 killed, 126 gaps). All 1110 keys are shared with the old
+  method name mapped, and none that was killed before survives. The one
+  changed outcome is a `commitNextPendingTransactionBatch` mutant that
+  crashed production before and is killed after; no changed test owns that
+  function's law. `--source src/collection/subscription.ts`: run
+  `591cb028533c` at `f55ec8da5` (1159 mutants, 904 killed, 7 crashed, 255
+  gaps) and run `3b4a7e3476bd` at `91a8c5f21` (1159 mutants, 903 killed, 8
+  crashed, 256 gaps). All 1159 keys are shared. One key that was killed
+  before timed out after:
+  `handleCollectionCleanup:delete-call:this.setReadyIfIdle()`
+  (`collection/subscription.ts:M121`), killed before by
+  `indexeddb.pending-history` in 21 s and stopped after at 249 s on a host
+  with more jobs than cores. None of its 15 owners is a file these fixes
+  changed in a way that could matter: the cursor oracle does not own it,
+  and its killing owner does not import `tests/utils.ts`. Run alone at
+  `91a8c5f21` (`--only collection/subscription.ts:M121`, run
+  `6e26cb7f45d6`, on a host without other jobs), the same history of
+  `indexeddb.pending-history` kills it in 52 s, so no kill is lost.
+  Three `createTruncateReplayState` mutants timed out before and crashed
+  or survived after. A whole-file run spends over an hour after its
+  baseline in the runner's `baselineOf` (`classify.mjs`), whose
+  `reachedBy` lists are copied on each append; the first whole-file state
+  runs ran out of memory there, and the whole-file state runs above use a
+  24 GiB heap.

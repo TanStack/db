@@ -407,7 +407,7 @@ export class CollectionStateManager<
    * Visits the visible entries whose stored row passes `prefilter`, enriched
    * with virtual properties. Rows that fail are never enriched.
    */
-  public entriesPassing(
+  public visitEntriesPassing(
     prefilter: (row: object) => boolean,
     visit: (key: TKey, value: WithVirtualProps<TOutput, TKey>) => void,
   ): void {
