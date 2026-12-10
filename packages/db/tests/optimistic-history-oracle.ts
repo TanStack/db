@@ -8,6 +8,7 @@ import { createLiveQueryCollection } from '../src/query/index.js'
 import { whenSyncAccepted } from '../src/sync-receipt.js'
 import { createTransaction } from '../src/transactions.js'
 import { forwardCut, pass, violation, withinTurns } from './oracle-property.js'
+import { unmapping } from './unmapping.js'
 import type { CollectionConfig, SyncConfig } from '../src/types.js'
 
 /**
@@ -889,22 +890,10 @@ const acknowledgedDeleteStep = ([key, optimistic]: [number, boolean]) => ({
     copies: 1,
   },
 })
-// An unmapper rebuilds the step from its source and accepts only an exact match.
-function unmapping<Source>(
-  build: (source: Source) => OptimisticStep,
-  source: (step: OptimisticStep) => Source,
-) {
-  return (value: unknown): Source => {
-    const recovered = source(value as OptimisticStep)
-    if (!isDeepStrictEqual(build(recovered), value))
-      throw new Error(`not an acknowledged handler write`)
-    return recovered
-  }
-}
 const acknowledgedEdit: fc.Arbitrary<OptimisticStep> = fc.oneof(
   fc.tuple(historyRow, fc.boolean()).map(
     acknowledgedEditStep,
-    unmapping(acknowledgedEditStep, (step) => [
+    unmapping(acknowledgedEditStep, (step: OptimisticStep) => [
       (step.type === `edit` && step.inHandler?.type === `sync`
         ? step.inHandler.rows[0]
         : undefined) as HistoryRow,
@@ -913,7 +902,7 @@ const acknowledgedEdit: fc.Arbitrary<OptimisticStep> = fc.oneof(
   ),
   fc.tuple(fc.integer({ min: 1, max: 3 }), fc.boolean()).map(
     acknowledgedDeleteStep,
-    unmapping(acknowledgedDeleteStep, (step) => [
+    unmapping(acknowledgedDeleteStep, (step: OptimisticStep) => [
       step.type === `delete` ? step.key : 0,
       step.type === `delete` && step.optimistic,
     ]),

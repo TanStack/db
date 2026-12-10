@@ -257,7 +257,11 @@ Two rules make `status` predictable:
   `health`. `isLoadingError` therefore always means "nothing to show yet".
 - **A query takes the worst status of its sources until it is ready.** If any
   source fails its first load, the query's status is `error`, and `preload()`
-  rejects with the cause.
+  rejects with the cause. Once that source's `reload()` succeeds and no
+  source still shows an error (status `error`, or an `error` in its
+  `health`), the query reloads itself and becomes `ready`
+  when its data has loaded, as a query created then would. Every component that reads the source
+  recovers, whichever one called `reload()`.
 
 `isError` is removed. Use `isLoadingError` and `isCrashed`, which need
 different handling.
@@ -453,9 +457,12 @@ visible changes until the reload completes.
 On a live query, `reload()` reloads each of its sources that has an `error`,
 then the query itself if its own node has an `error`: its first load failed,
 or a request for more data failed. To reload one source instead, call
-`reload()` on that source's Collection; a query in `error` stays there until
-its own `reload()`. A source's reload also loads the query's data again, so it
-clears all of the query's failed requests when that replay succeeds.
+`reload()` on that source's Collection. A query whose first load failed
+because a source's did reloads itself once that source's reload succeeds and
+no source still shows an error. A query whose first load failed only through
+its own request for data stays in `error` until its own `reload()`. A source's reload also
+loads the query's data again, so it clears all of the query's failed requests
+when that replay succeeds.
 
 ```ts
 // Retry a failed first load every 30 seconds until the backend is back.

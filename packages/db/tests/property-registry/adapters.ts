@@ -19,6 +19,7 @@ export const properties: ReadonlyArray<string> = [
   `query-db.persisted-direct-write-window`,
   `query-db.persisted-direct-write-refetch-order`,
   `query-db.persisted-direct-duplicate-insert`,
+  `query-db.live-query-source-recovery`,
   // electric-db-collection
   `pg-serializer.array-controls`,
   `electric.persisted-tag-history-restart`,
@@ -95,6 +96,11 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
     `query-db-collection/tests/persisted-direct-write-window.oracle.test.ts`,
     `query-db`,
     `persisted-direct-write-window persisted-direct-write-refetch-order persisted-direct-duplicate-insert`,
+  ],
+  [
+    `query-db-collection/tests/live-query-source-recovery-oracle.test.ts`,
+    `query-db`,
+    `live-query-source-recovery`,
   ],
   // electric-db-collection
   [
