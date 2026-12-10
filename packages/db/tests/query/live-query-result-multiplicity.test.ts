@@ -8,7 +8,7 @@ import { MultiSet } from '@tanstack/db-ivm'
 import { expect, it } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { createLiveQueryCollection } from '../../src/query/index.js'
-import { getCollectionBuilder } from '../../src/query/live/collection-registry.js'
+import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
 import { mockSyncCollectionOptions } from '../utils.js'
 
 type Row = { id: string }
@@ -24,7 +24,7 @@ it(`rejects a flush that publishes two rows for one key before writing any row`,
   const live = createLiveQueryCollection((q) => q.from({ row: source }))
   try {
     await live.preload()
-    const syncState = getCollectionBuilder(live)?.currentSyncState
+    const syncState = getBuilderFromConfig(live.config)?.currentSyncState
     const input = syncState && Object.values(syncState.inputs)[0]
     if (!syncState?.graph || !syncState.flushPendingChanges || !input) {
       throw new Error(`Missing live query sync state`)

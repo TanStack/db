@@ -17,7 +17,7 @@ import {
   withPublicationContext,
 } from '../../src/scheduler.js'
 import { CollectionConfigBuilder } from '../../src/query/live/collection-config-builder.js'
-import { getCollectionBuilder } from '../../src/query/live/collection-registry.js'
+import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
 import { CollectionSubscriber } from '../../src/query/live/collection-subscriber.js'
 import { Query, createEffect } from '../../src/index.js'
 import {
@@ -1222,7 +1222,10 @@ describe(`live query scheduler`, () => {
       liveQueryB.preload(),
       liveQueryJoin.preload(),
     ])
-    const runs = vi.spyOn(getCollectionBuilder(liveQueryJoin)!, `maybeRunGraph`)
+    const runs = vi.spyOn(
+      getBuilderFromConfig(liveQueryJoin.config)!,
+      `maybeRunGraph`,
+    )
 
     const tx = createTransaction({
       mutationFn: async () => {},
@@ -1310,7 +1313,10 @@ describe(`live query scheduler`, () => {
     })
 
     await Promise.all([liveQueryA.preload(), hybridJoin.preload()])
-    const runs = vi.spyOn(getCollectionBuilder(hybridJoin)!, `maybeRunGraph`)
+    const runs = vi.spyOn(
+      getBuilderFromConfig(hybridJoin.config)!,
+      `maybeRunGraph`,
+    )
 
     const tx = createTransaction({
       mutationFn: async () => {},
@@ -1398,7 +1404,7 @@ describe(`live query scheduler`, () => {
     })
 
     await Promise.all([liveQueryA.preload(), join.preload()])
-    const runs = vi.spyOn(getCollectionBuilder(join)!, `maybeRunGraph`)
+    const runs = vi.spyOn(getBuilderFromConfig(join.config)!, `maybeRunGraph`)
 
     const tx = createTransaction({
       mutationFn: async () => {},
