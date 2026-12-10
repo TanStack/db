@@ -969,6 +969,12 @@ production changes for it.
   Closed on 2026-12-10; see "Second review fixes".
 - The six `BTreeIndex.remove` mutants that no gap report judges until the
   runner defects above are fixed upstream.
+- The 37 older gaps in `requestLimitedSnapshot` (24 surviving, 11 blocked
+  by owners that fail in the gap runner, 2 timeouts; runs `14c60f10a3aa` and
+  `9e4feacd34f2`). This branch changed the function, so the ratchet owes a
+  kill or an allowance for each. Maintainer decision (2026-12-10): they stay
+  open as a stated limit of this pull request, not closed and not allowed.
+  The 11 blocked gaps also wait on TanStack/oracles#188.
 - A5 (the SQLite persistence comparator) is closed by the work of #2550:
   subset reads sort with the core comparator, and
   `sqlite-persistence.mixed-kind-order` judges them.
