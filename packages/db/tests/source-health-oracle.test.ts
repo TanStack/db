@@ -173,9 +173,10 @@
  * as an app that owns its Collections in a client does. The model takes no
  * input from that choice: every path owes the same tree, status, and rows.
  * The builder travels on the options' `sync` object. A wrapper that builds a
- * new `sync` object from the options, such as
+ * new `sync` object without the options' symbol keys, such as
  * `createCollection({ ...options, sync: { sync: options.sync.sync } })`, gives
- * a Collection without it, which lists no sources; that wrapper is outside
+ * a Collection without it, which lists no sources (a spread of the options'
+ * `sync` keeps it); that wrapper is outside
  * the supported paths (decision by Kyle Mathews, GitHub KyleAMathews,
  * 2026-12-10).
  *
@@ -3774,7 +3775,7 @@ describe(`source failure and health oracle`, () => {
     law: {
       statement: `Every generated source step preserves the independently derived status, rows, health tree and event identities.`,
       authority: `The source-health laws and independent source and query models stated above.`,
-      limits: `The unchanged six shapes, each live-query Collection built on one of four public paths, optional reach prefixes, twelve-step suffix and direct-subscriber choices. A wrapper that builds a new sync object from the options is outside the supported paths (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-10).`,
+      limits: `The unchanged six shapes, each live-query Collection built on one of four public paths, optional reach prefixes, twelve-step suffix and direct-subscriber choices. A wrapper that builds a new sync object without the options' symbol keys is outside the supported paths (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-10).`,
     },
     owns: [
       `src/collection/health-tree.ts`,

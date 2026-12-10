@@ -53,11 +53,12 @@ replaces the options' utils, and `DbClient.collection(collectionOptions(id, ()
 => liveQueryCollectionOptions(...)))` all build the same live query. Decision
 by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: the spread that replaces
 utils is a supported path. The builder travels on the options' `sync` object,
-so a wrapper that builds a new `sync` object from the options, such as
-`createCollection({ ...options, sync: { sync: options.sync.sync } })`, gives a
-Collection whose readers schedule it as a plain source. Decision by Kyle
-Mathews (GitHub KyleAMathews), 2026-12-10: that wrapper is outside the
-supported paths.
+so a wrapper that builds a new `sync` object without the options' symbol
+keys, such as
+`createCollection({ ...options, sync: { sync: options.sync.sync } })`, gives
+a Collection whose readers schedule it as a plain source; a spread of the
+options' `sync` keeps the builder. Decision by Kyle Mathews (GitHub
+KyleAMathews), 2026-12-10: that wrapper is outside the supported paths.
 
 The lookup also finds a dependency that has not started.
 `DbClient.preloadLiveQuery()` and a framework render defer the sync start of
@@ -141,7 +142,7 @@ describe(`live-query dependency publication`, () => {
     law: {
       statement: `After each optimistic transaction, a live-query Collection or Effect that reads another live-query Collection has published at most one change batch, exactly one when its rows changed, and its rows equal the full join of its source Collections' rows, however each live-query Collection was built.`,
       authority: `The scheduler's single-batch promise (#628), graph turn step 7 of src/query/live/ARCHITECTURE.md, the glossary's atomic publication, and the source-health law that a live-query Collection's behavior does not depend on how it was built.`,
-      limits: `One optimistic transaction that never commits, checked after each transaction's mutate() call, over two ready local source Collections that may hold rows when readers start before the transactions, two keys, a full join through one level of live-query nesting (chain or diamond), the four public construction paths (a wrapper that builds a new sync object from the options is outside them, decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-10), and a reader started before the transactions or by the client's deferred start inside a transaction or a change publication; includes, pooled live queries, and sync transactions are outside it. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no transaction deletes one source's key beside a write that sets it on the other source, a separate join defect that the known-defects witness keeps open.`,
+      limits: `One optimistic transaction that never commits, checked after each transaction's mutate() call, over two ready local source Collections that may hold rows when readers start before the transactions, two keys, a full join through one level of live-query nesting (chain or diamond), the four public construction paths (a wrapper that builds a new sync object without the options' symbol keys is outside them, decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-10), and a reader started before the transactions or by the client's deferred start inside a transaction or a change publication; includes, pooled live queries, and sync transactions are outside it. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no transaction deletes one source's key beside a write that sets it on the other source, a separate join defect that the known-defects witness keeps open.`,
     },
     owns: [
       `src/query/live/collection-registry.ts`,
