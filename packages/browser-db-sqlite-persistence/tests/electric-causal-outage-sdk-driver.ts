@@ -101,8 +101,7 @@ export async function recordElectricCausalOutageSDK(
           } catch (error) {
             const signal = args[1]?.signal
             const outage = signal && failingSignals.get(signal)
-            if (outage && !signal.aborted)
-              observed.fetchFailure(outage, error)
+            if (outage && !signal.aborted) observed.fetchFailure(outage, error)
             throw error
           }
         },

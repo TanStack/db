@@ -35,7 +35,7 @@ import type {
   MetadataRecreationResult,
   RecreationFault,
 } from './sync-metadata-recreation-record'
-import type { Observation, Verdict  } from '../../db/tests/oracle-property'
+import type { Observation, Verdict } from '../../db/tests/oracle-property'
 
 export type MetadataRecreationObservation = Omit<
   MetadataRecreationResult,
