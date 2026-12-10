@@ -1396,6 +1396,17 @@ function compileSafeSqlPrefilter(
   return undefined
 }
 
+// Core orders two plain objects by runtime identity, which each read assigns
+// anew to the rows it decodes. One shared object stands for every plain
+// object, so two of them tie and the next clause or the storage key orders
+// them; a plain object keeps its place among the other classes.
+const PLAIN_OBJECT = {}
+function tieValue(value: unknown): unknown {
+  return value != null && Object.getPrototypeOf(value) === Object.prototype
+    ? PLAIN_OBJECT
+    : value
+}
+
 function compileOrderByClauses(
   orderBy: IR.OrderBy | undefined,
 ): CompiledSqlFragment {
@@ -3646,28 +3657,26 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
       compare: makeComparator(clause.compareOptions),
     }))
 
-    const ordered = [...rows]
-    ordered.sort((left, right) => {
-      for (const clause of compiledClauses) {
-        const comparison = clause.compare(
-          clause.evaluator(left.value),
-          clause.evaluator(right.value),
-        )
-        if (comparison !== 0) return comparison
-      }
-
-      const leftKey = encodePersistedStorageKey(left.key)
-      const rightKey = encodePersistedStorageKey(right.key)
-      if (leftKey < rightKey) {
-        return -1
-      }
-      if (leftKey > rightKey) {
-        return 1
-      }
-      return 0
-    })
-
-    return ordered
+    // Rows that every clause ties come back in storage-key order, so offset
+    // pages neither repeat nor skip a tied row: the rows enter the stable
+    // sort below in that order (a default sort compares UTF-16 code units).
+    const byKey = new Map(
+      rows.map((row) => [encodePersistedStorageKey(row.key), row]),
+    )
+    return [...byKey.keys()]
+      .sort()
+      .map((key) => byKey.get(key)!)
+      .sort((left, right) =>
+        compiledClauses.reduce(
+          (comparison, clause) =>
+            comparison ||
+            clause.compare(
+              tieValue(clause.evaluator(left.value)),
+              tieValue(clause.evaluator(right.value)),
+            ),
+          0,
+        ),
+      )
   }
 
   private applyInMemoryPagination(
