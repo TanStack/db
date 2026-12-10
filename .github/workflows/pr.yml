@@ -122,6 +122,8 @@ jobs:
             lint-rules,
             lint-scope,
             unit-test-ratchet,
+            unit-test-ratchet-calibrations,
+            unit-test-ratchet-histories,
           ]
     env:
       TEST_GROUP: ${{ matrix.group }}

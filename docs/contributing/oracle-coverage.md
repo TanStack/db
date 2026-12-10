@@ -213,10 +213,11 @@ that each CI job stays under 10 minutes:
   bases. Each base builds checkouts and runs ESLint in child processes; 5
   bases cost about 840 s of CI time on its file.
 - `scripts.unit-test-ratchet` (`scripts/unit-test-ratchet-oracle.property.test.js`):
-  1 base. Each history builds a repository and runs five lint paths in child
-  processes; the file takes about 385 s locally in one process, and about
-  215 s in the three parts that its own CI job (`unit-test-ratchet`) runs at
-  once.
+  1 base. Each history builds a repository and runs six lint paths in child
+  processes. On CI its three parts at once took 1,124 s for the other tests
+  and about 550 s each for the fixed-seed and random-seed units (TanStack/db
+  run 48444170802), so it runs in three jobs: `unit-test-ratchet` (both
+  seeds), `unit-test-ratchet-calibrations`, and `unit-test-ratchet-histories`.
 
 `scripts/ci-tests.mjs` splits the package jobs so that each stays under 10
 minutes; see [PR CI](ci.md).
@@ -4670,9 +4671,9 @@ pre-commit hook, under either spelling, judging the files as staged, with the
 existing test file's changes and the new file staged or not; CI's `lint:oracles` command from
 package.json; the check on its own; and the stop hook, on a turn that a stop
 hook has or has not continued. It compares each path's reports, coverage-map
-pointer, exit status, and a hook's JSON notice with the model. Each of its 62
+pointer, exit status, and a hook's JSON notice with the model. Each of its 63
 states has a constructed history, reached in both campaigns, and each of its
-63 source mutants (the `mutants` list in the file) fails it. Each history that the
+64 source mutants (the `mutants` list in the file) fails it. Each history that the
 review of 2026-12-09 reported stays as a fixed history. The lint-scope oracle
 (`scripts.lint-scope`) sets the ratchet's `(unit-test-ratchet)` lines aside,
 by the same decision: the ratchet oracle owns them, and judges the exit
@@ -4699,7 +4700,7 @@ repository's lint parse, so the throw only shows that this parser's options
 disagree with the repository's. Second, no gap report has run on the file.
 Each mutant costs a full campaign of about eleven minutes, and the oracle runs
 copies of the scripts in temporary repositories, which the gap tool's mutants
-cannot reach: it serves its mutants through Vite's module graph. The 63
+cannot reach: it serves its mutants through Vite's module graph. The 64
 source mutants in the oracle file stand in for it.
 
 The conversion also moved model-only reach censuses out of their oracle

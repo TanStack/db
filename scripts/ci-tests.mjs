@@ -34,6 +34,19 @@ const testParts = {
   random: `^(?!.*fixed seed ).*random seed`,
   other: `^(?!.*(?:fixed seed |random seed))`,
 }
+// A file whose `other` part alone outlasts a job runs that part in two
+// pieces: its calibrations, and its other histories (fixed, constructed, and
+// determinism).
+const otherParts = {
+  calibrations: `^(?!.*(?:fixed seed |random seed)).*calibration: `,
+  histories: `^(?!.*(?:fixed seed |random seed|calibration: ))`,
+}
+const partPatterns = { ...testParts, ...otherParts }
+// The ways to run a file in parts, each test in exactly one.
+const partitions = [
+  Object.keys(testParts),
+  [`fixed`, `random`, ...Object.keys(otherParts)],
+]
 const pkg = (name, file, part) => ({ package: name, file, part })
 const parts = (name, file) =>
   Object.keys(testParts).map((part) => pkg(name, file, part))
@@ -189,13 +202,12 @@ const packageJobs = {
   'lint-rules': [scripts(`publish-http-oracle.property.test.js`), scripts()],
   'lint-scope': [scripts(lintScope)],
   // The unit-test ratchet runs six lint paths in a fresh repository per
-  // history: about 385 s locally in one process, and 215 s in three parts at
-  // once, in a job of its own.
-  'unit-test-ratchet': [
-    scripts(ratchet, `other`),
-    scripts(ratchet, `random`),
-    scripts(ratchet, `fixed`),
-  ],
+  // history. Its three parts at once took 1,124 s for `other` (calibrations
+  // 657 s, determinism 420 s) and about 550 s each for `fixed` and `random`
+  // in TanStack/db run 48444170802, so it runs in three jobs.
+  'unit-test-ratchet': [scripts(ratchet, `random`), scripts(ratchet, `fixed`)],
+  'unit-test-ratchet-calibrations': [scripts(ratchet, `calibrations`)],
+  'unit-test-ratchet-histories': [scripts(ratchet, `histories`)],
   // The E2E workflow's adapter oracle browser receivers, one Chromium at a
   // time, from the same solver: about 1,700 seconds each (the worst time in
   // TanStack/db runs 46558374659, 46706089328 and 46719044453). The
@@ -348,14 +360,14 @@ for (const entry of entries.filter((candidate) => candidate.file)) {
     (other) => owner(other) === owner(entry) && other.file === entry.file,
   )
   const whole = same.length === 1 && same[0].part === undefined
-  const split =
-    same.length === 3 &&
-    Object.keys(testParts).every((part) =>
-      same.some((other) => other.part === part),
-    )
+  const split = partitions.some(
+    (partition) =>
+      same.length === partition.length &&
+      partition.every((part) => same.some((other) => other.part === part)),
+  )
   if (!whole && !split)
     throw new Error(
-      `CI entries for ${owner(entry)} ${entry.file} must run it whole once, or once in each part (${Object.keys(testParts).join(`, `)})`,
+      `CI entries for ${owner(entry)} ${entry.file} must run it whole once, or once in each part of one partition (${partitions.map((partition) => partition.join(`, `)).join(`; or `)})`,
     )
 }
 
@@ -402,7 +414,7 @@ function entryArgs(entry) {
           entry.file,
           ...(entry.part === undefined
             ? []
-            : [`--testNamePattern=${testParts[entry.part]}`]),
+            : [`--testNamePattern=${partPatterns[entry.part]}`]),
           // Vitest's typecheck writes one temporary tsconfig beside the
           // package's tsconfig, so two processes of one package that both
           // typecheck overwrite each other's. It checks the package's type

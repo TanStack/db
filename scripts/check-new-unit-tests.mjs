@@ -44,8 +44,9 @@
  * witnesses (maintainer decision, 2026-12-09).
  *
  * A file that does not parse is reported, and its tests are not judged.
- * Whether it still holds a merge-base test is unknown, so none of its
- * merge-base tests is evidence that a test moved from it.
+ * Whether it still holds a merge-base test is unknown, also under another
+ * name when it was renamed, so while a changed file does not parse no match
+ * across files is evidence that a test moved.
  *
  * scripts/agent-lint-feedback.mjs reports the edited, named, or changed files
  * through `unitTestReports`; the named files are the pre-commit hook's, judged
@@ -539,9 +540,7 @@ function loadFile(file, before, after) {
       })),
     }
   } catch (error) {
-    // Whether the file still holds a merge-base test is unknown, so none of
-    // them is evidence that a test moved from it.
-    return { file, base: [], head: [], error }
+    return { file, base: baseTests, head: [], error }
   }
 }
 
@@ -648,7 +647,12 @@ export function unitTestReports(root, options = {}) {
           ),
         ]
       : entries
-  for (const test of unmatched(pool)) {
+  // While a changed file does not parse, whether it still holds a test is
+  // unknown, so no match across files is evidence that a test moved.
+  const passes = pool.some(({ error }) => error !== undefined)
+    ? LOCAL_PASSES
+    : PASSES
+  for (const test of unmatched(pool, passes)) {
     if (!judged.has(test.file)) continue
     reports.push({
       file: test.file,

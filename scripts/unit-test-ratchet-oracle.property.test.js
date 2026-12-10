@@ -48,8 +48,9 @@
  * scope files exactly what CI reports for them. Every report points to
  * docs/contributing/oracle-coverage.md, where the author finds the oracle to
  * extend. A file in scope that does not parse is reported, and its tests are
- * not judged; whether it still holds a merge-base test is unknown, so none of
- * its merge-base tests is evidence that a test moved from it. A path with a report fails: the edit hook and the stop hook exit
+ * not judged; whether it still holds a merge-base test is unknown, also under
+ * a new name, so while a changed file does not parse no match across files is
+ * evidence that a test moved. A path with a report fails: the edit hook and the stop hook exit
  * 2, and the other paths exit 1; a stop hook that already continued the turn
  * lets it end. A registration is a call of `it` or `test`, with a modifier
  * such as `.each(table)`, a template table, or `.skip`, inside any `describe`
@@ -352,9 +353,11 @@ const EXTRA = `extra`
 // holds the only copy, which moved.
 //
 // A file that does not parse owes one report that says so, and none for its
-// tests. Whether it still holds a test is unknown, so its merge-base tests are
-// no evidence that a test moved: a test that the split file gains from it is
-// added.
+// tests. Whether it still holds a merge-base test is unknown, also when it was
+// renamed and its merge-base tests sit under the old name, so while it does
+// not parse no match across files counts: a test that the split file gains
+// from rows is unmatched, and rows' merge-base test of its identity, left
+// over, makes it changed.
 //
 // A test's text is its sequence of tokens and comments, so a change inside a
 // literal changes the test, and a change of layout does not.
@@ -469,11 +472,12 @@ function splitReports(history, asCopies = false) {
   // Without rows, a test in the split file moved there, whatever it was.
   if (!asCopies && rows.fate === `deleted`) return []
   const moved = asCopies || rows.broken
+  const verb = rows.broken && !asCopies ? `changes` : `adds`
   return rows.tests.flatMap((test, index) =>
     test.fate === `copy` || (moved && test.fate === `move`)
       ? [
           report(
-            `adds`,
+            verb,
             splitFile(rows.ext),
             keyOf(
               test.inDescribe,
@@ -1439,6 +1443,12 @@ function statesOf(history) {
       tests.some((test) => test.fate === `move`),
   )
   add(
+    `moved-out-of-renamed-unparsed-file`,
+    rows.fate === `renamed` &&
+      rows.broken &&
+      tests.some((test) => test.fate === `move`),
+  )
+  add(
     `respaced-literal`,
     live && !rows.groupRenamed && tests.some((test) => test.fate === `respace`),
   )
@@ -1829,8 +1839,25 @@ const constructions = [
   },
   {
     name: `moved-out-of-unparsed-file`,
+    // Rows keeps its path, so the file that does not parse holds its tests.
     build: (history) => ({
-      ...withFirstTest(history, { fate: `move` }, { broken: true }),
+      ...withFirstTest(
+        history,
+        { fate: `move` },
+        { broken: true, fate: `edited` },
+      ),
+      hookTarget: `split`,
+    }),
+  },
+  {
+    // Its merge-base tests stay under the old path, which reads as deleted.
+    name: `moved-out-of-renamed-unparsed-file`,
+    build: (history) => ({
+      ...withFirstTest(
+        history,
+        { fate: `move` },
+        { broken: true, fate: `renamed` },
+      ),
       hookTarget: `split`,
     }),
   },
@@ -2370,8 +2397,8 @@ const mutants = [
     id: `parse-failures-silent`,
     history: { constructed: `unparsed-file` },
     file: CHECK,
-    find: `return { file, base: [], head: [], error }`,
-    replace: `return { file, base: [], head: [] }`,
+    find: `return { file, base: baseTests, head: [], error }`,
+    replace: `return { file, base: baseTests, head: [] }`,
   },
   {
     id: `cli-crashes-without-install`,
@@ -2535,11 +2562,11 @@ const mutants = [
     replace: `            .map((part) => text.slice(...part.range))`,
   },
   {
-    id: `unparsed-files-as-move-sources`,
+    id: `unparsed-files-lose-their-tests`,
     history: { constructed: `moved-out-of-unparsed-file` },
     file: CHECK,
-    find: `return { file, base: [], head: [], error }`,
-    replace: `return { file, base: baseTests, head: [], error }`,
+    find: `return { file, base: baseTests, head: [], error }`,
+    replace: `return { file, base: [], head: [], error }`,
   },
   {
     id: `pre-commit-reads-working-tree`,
@@ -2556,6 +2583,15 @@ const mutants = [
           routes.has(unwrap(value.callee).name)) ||`,
     replace: `          value.callee.type === \`Identifier\` &&
           routes.has(value.callee.name)) ||`,
+  },
+  {
+    id: `cross-file-matches-beside-unparsed-files`,
+    history: { constructed: `moved-out-of-renamed-unparsed-file` },
+    file: CHECK,
+    find: `  const passes = pool.some(({ error }) => error !== undefined)
+    ? LOCAL_PASSES
+    : PASSES`,
+    replace: `  const passes = PASSES`,
   },
   {
     id: `command-line-always-fails`,
