@@ -83,7 +83,9 @@
  * the subscription evidence. Before its first flush a binding may or may not
  * have exposed its Collection yet; both are allowed, and such a history
  * counts toward the multi-binding release state only when the release
- * checkpoint saw two Collections. A release time is known only between the
+ * checkpoint saw two Collections. Such a binding owes survival only for a
+ * Collection that had a subscriber before its release: `CollectionConfig.gcTime`
+ * counts a Collection whose sync started without one from its sync start. A release time is known only between the
  * start and end of the step that releases it: the retirement deadline runs
  * from the end, the 300 ms horizon from the start, so a slow step can only
  * loosen the check by that step's duration. Query identity, windows,
@@ -463,6 +465,12 @@ type ReleasedSeen = { label: string; gcTime: unknown; subscribers: number }
  * records whether it retired in time, one that must stay whether it retired
  * within the horizon.
  */
+/**
+ * A caller-owned positive delay sampled 1 ms before it ends, and whether the
+ * Collection had a subscriber when the sample was armed, before its release.
+ */
+type SurvivalSeen = { label: string; retired: boolean; subscribed: boolean }
+
 type RetirementSeen =
   | { label: string; retiredInTime: boolean; retiredInHorizon?: never }
   | { label: string; retiredInHorizon: boolean; retiredInTime?: never }
@@ -579,7 +587,7 @@ function retentionDriver(driver: LiveQueryDriver) {
         }
         // Survival of caller-owned positive delays (retirement law only). Arm
         // before the release can happen; cancel when the Collection was kept.
-        const survival: Array<{ label: string; retired: boolean }> = []
+        const survival: Array<SurvivalSeen> = []
         const survivalTimers: Array<Promise<void>> = []
         const watchSurvival = (
           binding: number,
@@ -594,7 +602,13 @@ function retentionDriver(driver: LiveQueryDriver) {
           let cancel = () => {}
           survivalTimers.push(
             new Promise<void>((resolve) => {
-              const entry = { label: seen, retired: false }
+              // Core counts a caller delay from the last subscriber's leaving;
+              // a Collection that never had one counts from its sync start.
+              const entry = {
+                label: seen,
+                retired: false,
+                subscribed: collection.subscriberCount > 0,
+              }
               const timer = setTimeout(() => {
                 entry.retired = retiredOrder.includes(seen)
                 survival.push(entry)
@@ -1017,17 +1031,30 @@ function checkRetirement(
   if (thrown) return thrown
   const seen = seenLabels(trace)
   const survival = observed(trace, `survival`) as
-    Array<{ label: string; retired: boolean }> | undefined
+    Array<SurvivalSeen> | undefined
   if (!survival) return missing(`survival`, law)
+  // CollectionConfig.gcTime: the delay runs after the last subscriber leaves;
+  // a Collection whose sync started without one is collected after the delay
+  // from its sync start. Every settled binding has subscribed; before the
+  // first flush, only a Collection that had a subscriber is owed survival.
+  const subscribed = new Set(
+    survival.filter((entry) => entry.subscribed).map(({ label }) => label),
+  )
+  const owed = new Set(
+    expected.survive
+      .map(({ label }) => label)
+      .filter(
+        (label) =>
+          seen.has(label) && (expected.settled || subscribed.has(label)),
+      ),
+  )
   const wrongSurvival = differs(
     `survival`,
     law,
-    survival,
-    expected.survive
-      .filter(({ label }) => seen.has(label))
-      .map(({ label }) => label)
-      .sort()
-      .map((label) => ({ label, retired: false })),
+    survival
+      .filter(({ label }) => owed.has(label))
+      .map(({ label, retired }) => ({ label, retired })),
+    [...owed].sort().map((label) => ({ label, retired: false })),
     `a caller-owned Collection retired before its gcTime ended`,
   )
   if (wrongSurvival) return wrongSurvival
@@ -1275,7 +1302,8 @@ const retentionHistories = {
         settled: false,
         bindings: [
           { form: `callback` },
-          { form: `config retained`, gcTime: delayOf(generated) },
+          // At least 2 ms, so the model owes a survival sample.
+          { form: `config retained`, gcTime: Math.max(2, delayOf(generated)) },
           { form: `controllable`, params: [1] },
         ],
       }),
@@ -1425,10 +1453,16 @@ const calibrationsFor: Record<
       name: `the adapter destroys a superseded caller-owned Collection at once`,
       law: `retirement`,
       history: at(PLAN_CHANGES),
-      corrupt: corruptAt(
-        `survival`,
-        (seen: Array<{ label: string; retired: boolean }>) =>
-          seen.map((entry) => ({ ...entry, retired: true })),
+      corrupt: corruptAt(`survival`, (seen: Array<SurvivalSeen>) =>
+        seen.map((entry) => ({ ...entry, retired: true })),
+      ),
+    },
+    {
+      name: `the adapter destroys a subscribed Collection released before the first flush at once`,
+      law: `retirement`,
+      history: at(EARLY),
+      corrupt: corruptAt(`survival`, (seen: Array<SurvivalSeen>) =>
+        seen.map((entry) => ({ ...entry, retired: true, subscribed: true })),
       ),
     },
     {
@@ -1601,7 +1635,7 @@ export function registerBindingRetentionOracle(
       law: {
         statement: laws[law].statement,
         authority: `packages/db/tests/conformance/suite.ts lifecycle law; decision by Kyle Mathews (GitHub KyleAMathews), 2026-10-15, PR #2172 (closes #2164); CollectionConfig.gcTime documentation (packages/db/src/types.ts); docs/guides/live-queries.md gcTime option (5 s default)${laws[law].authority}`,
-        limits: `One source Collection of up to three rows; caller gcTime 1 to 150 ms or 0, -1, Infinity, NaN, and a supplied Collection may use createLiveQueryCollection's 5 s default; controllable bindings filter by a parameter without a window and are the only form re-rendered with an unchanged input (query identity owns the rest). A disabling policy is observed for 300 ms. React and Preact cannot re-render an unmounted hook, so their no-publication result is frozen and release carries the subscription evidence. Before its first flush a binding may or may not expose its Collection. Query identity, windows, pooling, DbClient and Suspense stay with their existing owners.`,
+        limits: `One source Collection of up to three rows; caller gcTime 1 to 150 ms or 0, -1, Infinity, NaN, and a supplied Collection may use createLiveQueryCollection's 5 s default; controllable bindings filter by a parameter without a window and are the only form re-rendered with an unchanged input (query identity owns the rest). A disabling policy is observed for 300 ms. React and Preact cannot re-render an unmounted hook, so their no-publication result is frozen and release carries the subscription evidence. Before its first flush a binding may or may not expose its Collection, and it owes survival only for a Collection that had a subscriber before release. Query identity, windows, pooling, DbClient and Suspense stay with their existing owners.`,
       },
       histories: retentionHistories,
       resolve: (history: RetentionHistory): RetentionPlan => ({ history, law }),

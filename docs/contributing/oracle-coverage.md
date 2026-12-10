@@ -8425,7 +8425,10 @@ an unchanged input (query identity owns the rest). A disabling policy is
 observed for 300 ms, not forever. React and Preact cannot re-render an
 unmounted hook, so there the no-publication result is frozen and the release
 law carries the subscription evidence. Before its first flush a binding may or
-may not expose its Collection; both are allowed. A release is known only to
+may not expose its Collection; both are allowed. Such a binding owes survival
+only for a Collection that had a subscriber before its release, because
+`CollectionConfig.gcTime` counts a Collection whose sync started without one
+from its sync start. A release is known only to
 within its step: the retirement deadline runs from the step's end and the
 300 ms horizon from its start, so a slow step loosens either check by at most
 that step's duration. React's dependency-list registration keeps its

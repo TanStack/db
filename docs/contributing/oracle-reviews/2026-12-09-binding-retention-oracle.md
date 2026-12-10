@@ -153,6 +153,32 @@ with "did not enter several bindings released in one turn". The control was
 on React, for all four laws. The guard-removal mutant `index.ts:M1` still
 fails 5 tests of the Angular input oracle after its driver change.
 
+### CI counterexample at `92c1541e8`
+
+Svelte's retirement law failed in CI at fixed seed 2172. The history was
+`{"ages":[1],"projected":true,"settled":false,"bindings":[{"form":"callback"},{"form":"config retained","gcTime":54},{"form":"controllable","params":[1]}]}`,
+and `b1.0` had retired at its survival sample. The bindings unmount before the
+first flush, so Svelte's binding had not subscribed yet.
+`CollectionConfig.gcTime` (packages/db/src/types.ts) states that a Collection
+whose sync started without a subscriber is collected after the delay, with a
+50 ms startup minimum, counted from its sync start. The delay runs from the
+last subscriber's leaving only after a subscriber attaches. So the model
+owed survival that the contract does not promise. Production was correct.
+
+- RED: a 5 ms synchronous wait before the survival timers are armed in
+  unsettled histories models the slower CI schedule. On the parent, Svelte's
+  retirement law then fails 4 tests with "a caller-owned Collection retired
+  before its gcTime ended". The wait was not committed.
+- Fix: the survival sample records whether the Collection had a subscriber
+  when it was armed. A settled history owes survival for every caller-owned
+  positive delay, as before. An unsettled one owes it only for a Collection
+  that had a subscriber. A new calibration on the early-unmount history
+  claims a subscribed Collection that retired, and the check rejects it. That
+  history's caller delay is now at least 2 ms, so the sample exists.
+- GREEN: Svelte's retirement law passes with and without the 5 ms wait.
+- Mutant: a core GC timer that fires at 0.6 of the delay still fails 14 of
+  Svelte's retirement tests.
+
 ## ORC requirement disposition
 
 | Requirement | Outcome |
