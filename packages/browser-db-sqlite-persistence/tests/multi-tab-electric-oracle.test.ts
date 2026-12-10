@@ -43,11 +43,13 @@
  * coordinator, adapter, or Collection.
  *
  * Driver: each tab is a better-sqlite3 connection to one shared file, a
- * `BrowserCollectionCoordinator` (BroadcastChannel and Web Locks in Node), and
+ * `BrowserCollectionCoordinator` (BroadcastChannel and Web Locks in Node,
+ * with test-only exclusive-lock polyfilling on Node 22), and
  * `createBrowserWASQLitePersistence`. A recording `ShapeStream` stands in for
  * the Electric SDK; the test plays the server and delivers each tab's
- * messages. Checkpoints wait for host quiescence: no SQL statement and no
- * coordinator message for several tasks. Observations are each tab's
+ * messages. Checkpoints wait for observed SQL and coordinator calls to settle,
+ * then require no SQL statement or coordinator message for several tasks.
+ * They never wait for the Collection status that the model judges. Observations are each tab's
  * Collection status and public rows, and the position from which a
  * recovered tab's new stream starts.
  *
@@ -98,22 +100,22 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { createCollection } from '@tanstack/db'
-import { createOracleReach } from '../../db/tests/oracle-reach.js'
-import { declareOracle } from '../../db/tests/oracle-declaration'
 import {
-  oracleFixedSeed,
-  oraclePropertyOptions,
-  oracleReplayRequested,
-  oracleReplayTest,
-  oracleRoute,
-  oracleRouteOf,
-  oracleRuns,
-} from '../../db/tests/oracle-config'
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import { oracleRoute } from '../../db/tests/oracle-config'
+import { oracleProperty } from '../../db/tests/oracle-property'
 import { persistedCollectionOptions } from '../../db-sqlite-persistence-core/src'
 import { electricCollectionOptions } from '../../electric-db-collection/src/electric'
 import { BrowserCollectionCoordinator } from '../src/browser-coordinator'
 import { createBrowserWASQLitePersistence } from '../src/browser-persistence'
+import { requiredBrowserObservations } from './browser-required-observations'
+import { registerBrowserProperty } from './browser-property-registration-oracle'
 import { createWASQLiteTestDatabase } from './helpers/wa-sqlite-test-db'
+import { createHostQuiescence } from './host-quiescence'
 import { sourceHeadViolation } from './electric-convergence-oracle'
 import type {
   Message,
@@ -276,13 +278,13 @@ function openHost() {
   let observer: ReturnType<typeof createWASQLiteTestDatabase> | undefined
   // Host activity for the quiescence checkpoint, and the number of commit
   // notices, read from the coordinator's own channel.
-  let activity = 0
+  const activity = createHostQuiescence()
   let commitNotices = 0
   let storageCollectionId: string | undefined
   let resetEpoch = 0
   const channel = new BroadcastChannel(`tsdb:coord:${dbName}`)
   channel.onmessage = (event: MessageEvent) => {
-    activity++
+    activity.note()
     const envelope = event.data as {
       senderId?: string
       collectionId?: string
@@ -305,10 +307,10 @@ function openHost() {
       sql: string,
       params: ReadonlyArray<unknown> = [],
     ) => {
-      activity++
+      activity.note()
       for (;;) {
         try {
-          return await execute<TRow>(sql, params)
+          return await activity.track(execute<TRow>(sql, params))
         } catch (error) {
           if ((error as { code?: string }).code !== `SQLITE_BUSY`) throw error
           await nextTask()
@@ -316,6 +318,22 @@ function openHost() {
       }
     }
     const coordinator = new BrowserCollectionCoordinator({ dbName })
+    const trackCall =
+      <TArgs extends Array<unknown>, TResult>(
+        call: (...args: TArgs) => Promise<TResult>,
+      ) =>
+      (...args: TArgs) =>
+        activity.track(call(...args))
+    coordinator.requestApplyCommittedTx = trackCall(
+      coordinator.requestApplyCommittedTx.bind(coordinator),
+    )
+    coordinator.reconcileCommittedTx = trackCall(
+      coordinator.reconcileCommittedTx.bind(coordinator),
+    )
+    coordinator.pullSince = trackCall(coordinator.pullSince.bind(coordinator))
+    coordinator.requestEnsurePersistedIndex = trackCall(
+      coordinator.requestEnsurePersistedIndex.bind(coordinator),
+    )
     // The application's signal, which can stop the stream from outside.
     let external = new AbortController()
     const shapeOptions = {
@@ -415,22 +433,12 @@ function openHost() {
     }
   }
 
-  // The hosts are quiet when five 2 ms tasks pass with no SQL statement and
-  // no coordinator message, within 400 tasks; the bound turns a livelock into
-  // a named failure. Quiet is evidence, not proof, that every notice and
-  // hydration finished, because the public API exposes no completion signal
-  // for peer notices. Its premises are calibrated instead: declared reach
-  // shows the peer commit arrived, and the abandon and readiness mutants fail
-  // only when a hydration ran after that commit.
-  const quiesce = async (label: string) => {
-    let quietTasks = 0
-    for (let task = 0; task < 400 && quietTasks < 5; task++) {
-      const before = activity
-      await new Promise((resolve) => setTimeout(resolve, 2))
-      quietTasks = activity === before ? quietTasks + 1 : 0
-    }
-    if (quietTasks < 5) throw new Error(`hosts did not quiesce: ${label}`)
-  }
+  // A coordinator can retry a retired route after ten otherwise silent seconds.
+  // Drain its observed calls before the existing five-task quiet check. Peer
+  // notices still have no completion API: declared reach and the abandon and
+  // readiness mutants calibrate their receiving premise. Collection status is
+  // always an observation, never a condition that releases this checkpoint.
+  const quiesce = activity.wait
 
   return {
     openTab,
@@ -538,14 +546,15 @@ async function openWarmTabs(host: Host, count: number, syncMode: SyncMode) {
     for (let task = 0; task < 400 && !tab.hasStream(); task++) {
       await new Promise((resolve) => setTimeout(resolve, 2))
     }
-    expect(tab.hasStream()).toBe(true)
+    oracleAssertion('openWarmTabs', () => expect(tab.hasStream()).toBe(true))
     tabs.push(tab)
   }
   return tabs
 }
 
 // Generated-history campaigns (ORC-007): a fixed seed and a random seed
-// with the same property and budget. TANSTACK_DB_ORACLE_SEED with
+// with the same property and budget. Copy the complete printed Replay:
+// coordinates, including TANSTACK_DB_ORACLE_UNIT. TANSTACK_DB_ORACLE_SEED with
 // TANSTACK_DB_ORACLE_PATH and TANSTACK_DB_ORACLE_PROPERTY=
 // browser.multi-tab-reserved-history replays one recorded counterexample;
 // TANSTACK_DB_ORACLE_RUNS_MULTIPLIER scales the budget.
@@ -557,7 +566,7 @@ async function waitForStream(tab: Tab, count: number) {
   for (let task = 0; task < 400 && tab.streamCount() < count; task++) {
     await new Promise((resolve) => setTimeout(resolve, 2))
   }
-  expect(tab.streamCount()).toBe(count)
+  oracleAssertion('waitForStream', () => expect(tab.streamCount()).toBe(count))
 }
 
 // The server after the deploy, answering a new stream from where it starts:
@@ -698,7 +707,6 @@ describe(`multi-tab Electric over one persisted database`, () => {
     stop,
     recovery,
   }: (typeof stormHistories)[number]) => {
-    oracleRoute(`case`)
     host = openHost()
     const tabs = await openWarmTabs(host, tabCount, syncMode)
     for (const tab of tabs) {
@@ -714,7 +722,7 @@ describe(`multi-tab Electric over one persisted database`, () => {
       | `peer commit announced during the stopped tab's open transaction`
       | `a source stopped while its transaction was open`
       | `restarted tab opened a new stream`
-    const reach = createOracleReach<RefetchReach>(
+    const reach = requiredBrowserObservations<RefetchReach>(
       `browser.multi-tab-reserved-refetch`,
       [
         ...(arrival === `storm`
@@ -831,13 +839,15 @@ describe(`multi-tab Electric over one persisted database`, () => {
           ? { sourceError: tab.collection.health.error !== null }
           : {}),
       }))
-    expect(observe(judgesRowsBeforeRestart)).toEqual(
-      tabs.map((tab) => ({
-        tab: tab.tab,
-        status: tab === stoppedTab ? stoppedStatus : `ready`,
-        ...(judgesRowsBeforeRestart(tab) ? { rows: afterDeploy } : {}),
-        ...(judgesSourceError(tab) ? { sourceError: true } : {}),
-      })),
+    oracleAssertion('runStormHistory', () =>
+      expect(observe(judgesRowsBeforeRestart)).toEqual(
+        tabs.map((tab) => ({
+          tab: tab.tab,
+          status: tab === stoppedTab ? stoppedStatus : `ready`,
+          ...(judgesRowsBeforeRestart(tab) ? { rows: afterDeploy } : {}),
+          ...(judgesSourceError(tab) ? { sourceError: true } : {}),
+        })),
+      ),
     )
 
     // Checkpoint 2, after the application recovers the stopped tab and the
@@ -860,25 +870,44 @@ describe(`multi-tab Electric over one persisted database`, () => {
       const restartedAt = recovered.startedAt()
       await serveHead(host, recovered, restartedAt)
       if (stop === `resume invalidated`) {
-        expect(restartedAt).toEqual({ handle: undefined, offset: `-1` })
+        oracleAssertion('runStormHistory', () =>
+          expect(restartedAt).toEqual({ handle: undefined, offset: `-1` }),
+        )
       }
       // The new sync run starts without the retired run's problems.
-      expect(observe(() => syncMode === `eager`)).toEqual(
-        tabs.map((tab) => ({
-          tab: tab.tab,
-          status: `ready`,
-          ...(syncMode === `eager` ? { rows: afterDeploy } : {}),
-          ...(judgesSourceError(tab) ? { sourceError: false } : {}),
-        })),
+      oracleAssertion('runStormHistory', () =>
+        expect(observe(() => syncMode === `eager`)).toEqual(
+          tabs.map((tab) => ({
+            tab: tab.tab,
+            status: `ready`,
+            ...(syncMode === `eager` ? { rows: afterDeploy } : {}),
+            ...(judgesSourceError(tab) ? { sourceError: false } : {}),
+          })),
+        ),
       )
     }
     reach.assertReached()
   }
-  it.each(stormHistories)(
-    `commits every reserved refetch across tabs ($tabCount tabs, $syncMode, $finisher finishes first, $arrival, open $open, stop: $stop, recovery: $recovery)`,
-    runStormHistory,
-    30_000,
-  )
+  oracleProperty({
+    id: `browser.multi-tab-refetch-storm`,
+    law: {
+      statement: `Every tab's reserved refetch commits across a refetch storm, no Collection enters error, and once every stream has delivered the new snapshot every tab shows it (Law 1); a stopped tab's recovery brings it to the head.`,
+      authority: `SyncPersistenceCapabilityV1 reserveCommitTurn (packages/db/src/types.ts), widened by maintainer decision on issue #2226 to every persisted hydration.`,
+      limits: `The enumerated storm cells: two or three tabs, eager or on-demand, each finisher, arrival, open, stop, and recovery; a controlled stream in one process.`,
+    },
+    owns: [`src/browser-coordinator.ts`, `src/browser-persistence.ts`],
+    histories: stormHistories,
+    label: ({ tabCount, syncMode, finisher, arrival, open, stop, recovery }) =>
+      `commits every reserved refetch across tabs (${tabCount} tabs, ${syncMode}, ${finisher} finishes first, ${arrival}, open ${open}, stop: ${stop}, recovery: ${recovery})`,
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(`multi-tab refetch storm`, plan, observe, () =>
+        runStormHistory(plan.history),
+      ),
+    check: forwardAssertionJudgment,
+    timeout: 30_000,
+  })
 
   // Law 1 and Law 3, generated histories. The enumerated grammar above fixes
   // one refetch storm and one stopped tab. These histories interleave, in any
@@ -1455,10 +1484,12 @@ describe(`multi-tab Electric over one persisted database`, () => {
             : undefined,
         ),
       )
-      expect(
-        actual,
-        `${label}\nactual   ${JSON.stringify(actual)}\nexpected ${JSON.stringify(expected)}\nerrors   ${JSON.stringify(errors.filter(Boolean))}`,
-      ).toEqual(expected)
+      oracleAssertion('runGeneratedHistory', () =>
+        expect(
+          actual,
+          `${label}\nactual   ${JSON.stringify(actual)}\nexpected ${JSON.stringify(expected)}\nerrors   ${JSON.stringify(errors.filter(Boolean))}`,
+        ).toEqual(expected),
+      )
     }
 
     // Warm start: every tab delivers the snapshot and commits it.
@@ -1662,15 +1693,16 @@ describe(`multi-tab Electric over one persisted database`, () => {
     }
     await check(`after every tab caught up`, rowsOf(log.rows))
     if (models.every((model) => !model.closed)) {
-      expect(
-        sourceHeadViolation(rowsOf(log.rows), {
-          durableRows: await activeHost.durableRows(),
-          tabs: tabs.map((tab) => ({
-            status: tab.collection.status,
-            rows: tab.publicRows(),
-          })),
-        }),
-      ).toBeUndefined()
+      const sourceHeadComparison = sourceHeadViolation(rowsOf(log.rows), {
+        durableRows: await activeHost.durableRows(),
+        tabs: tabs.map((tab) => ({
+          status: tab.collection.status,
+          rows: tab.publicRows(),
+        })),
+      })
+      oracleAssertion('runGeneratedHistory', () =>
+        expect(sourceHeadComparison).toBeUndefined(),
+      )
     }
   }
 
@@ -1708,134 +1740,140 @@ describe(`multi-tab Electric over one persisted database`, () => {
       `now`,
     ),
   })
-  const runSourcePrefixCampaign = async (
-    parameters: ReturnType<typeof oraclePropertyOptions>,
-  ) => {
-    const states = [
-      `present/empty`,
-      `present/disjoint`,
-      `absent/empty`,
-      `absent/disjoint`,
-      `drained before recovery`,
-      `missing progress at recovery`,
-      `foreign progress at recovery`,
-      `divergent source restart`,
-      `divergent source reload`,
-      `explicit resume at divergent recovery`,
-      `explicit now at divergent recovery`,
-      `explicit initial offset at recovery`,
-      `explicit handle at recovery`,
-      `interrupted reset before explicit resume recovery`,
-      `interrupted reset before explicit now recovery`,
-    ] as const
-    const reach = createOracleReach(`browser.electric-source-prefix`, states)
-    oracleRoute(oracleRouteOf(parameters))
-    await fc.assert(
-      fc.asyncProperty(sourcePrefixHistory, async (history) => {
-        const slowTab = 1 - history.fastTab
-        // Keep every original history, then repeat it with a recovery that
-        // stops before its first source delivery. The first start writes its
-        // reset marker through production; the second must still recover.
-        // Pairing both paths preserves the uninterrupted domain and gives
-        // every generated cursor form an interrupted neighbor.
-        for (const interrupted of [false, true]) {
-          reach.beginHistory()
-          const steps: Array<HistoryStep> = [
-            ...Array.from({ length: history.pairs * 2 }, (): HistoryStep => ({
-              kind: `server change`,
-              key: history.key,
-              pick: 0,
-            })),
-            { kind: `catch up`, tab: history.fastTab, pick: 0 },
-            { kind: `catch up`, tab: slowTab, pick: 1 },
-            ...(history.advancingBatch === `disjoint`
-              ? [{ kind: `server change` as const, key: 2, pick: 1 }]
-              : []),
-            { kind: `catch up`, tab: history.fastTab, pick: 0 },
-            ...(history.drain
-              ? [{ kind: `catch up` as const, tab: slowTab, pick: 0 }]
-              : []),
-            ...(history.recovery === 0
-              ? [{ kind: `stop` as const, tab: slowTab, pick: 0 }]
-              : []),
-            ...(interrupted
-              ? [
-                  {
-                    kind: `recover` as const,
-                    tab: slowTab,
-                    pick: history.recovery,
-                    callerCursor: `none` as const,
-                  },
-                  { kind: `stop` as const, tab: slowTab, pick: 0 },
-                ]
-              : []),
-            { kind: `recover`, tab: slowTab, pick: history.recovery },
-          ]
-          let primary: { error: unknown } | undefined
-          try {
-            await runGeneratedHistory(
-              { tabCount: 2, steps },
-              () => fc.pre(false),
-              (divergent, how, cursor, hadResetMarker) => {
-                if (history.drain && !divergent)
-                  reach.reach(`drained before recovery`)
-                if (!history.drain && divergent) {
-                  if (cursor === `resume`)
-                    reach.reach(`explicit resume at divergent recovery`)
-                  if (cursor === `now`)
-                    reach.reach(`explicit now at divergent recovery`)
-                  if (
-                    interrupted &&
-                    hadResetMarker &&
-                    (cursor === `resume` || cursor === `now`)
-                  )
-                    reach.reach(
-                      `interrupted reset before explicit ${cursor} recovery`,
-                    )
-                  reach.reach(`divergent source ${how}`)
-                  reach.reach(
-                    `${history.key === 1 ? `present` : `absent`}/${history.advancingBatch}`,
-                  )
-                }
-                if (history.progressFormat !== `current`) {
-                  reach.reach(`${history.progressFormat} progress at recovery`)
-                }
-                if (cursor === `initial-offset`)
-                  reach.reach(`explicit initial offset at recovery`)
-                if (cursor === `handle`)
-                  reach.reach(`explicit handle at recovery`)
-              },
-              history.progressFormat,
-              history.callerCursor,
-            )
-          } catch (error) {
-            primary = { error }
-          } finally {
-            await finishHistory(primary)
-          }
-        }
-      }),
-      parameters,
-    )
-    console.info(`source prefix reach`, Object.fromEntries(reach.counts()))
-    reach.assertReached()
-  }
-  it.skipIf(oracleReplayRequested())(
-    `converges after interleaved source prefixes (fixed seed)`,
-    () => {
-      return runSourcePrefixCampaign(
-        oracleFixedSeed(2281, { numRuns: oracleRuns(80) }),
-      )
-    },
-    600_000,
+  const states = [
+    `present/empty`,
+    `present/disjoint`,
+    `absent/empty`,
+    `absent/disjoint`,
+    `drained before recovery`,
+    `missing progress at recovery`,
+    `foreign progress at recovery`,
+    `divergent source restart`,
+    `divergent source reload`,
+    `explicit resume at divergent recovery`,
+    `explicit now at divergent recovery`,
+    `explicit initial offset at recovery`,
+    `explicit handle at recovery`,
+    `interrupted reset before explicit resume recovery`,
+    `interrupted reset before explicit now recovery`,
+  ] as const
+  let sourcePrefixReach = requiredBrowserObservations(
+    'browser.electric-source-prefix',
+    states,
   )
-  oracleReplayTest(it, `browser.electric-source-prefix`)(
-    `converges after interleaved source prefixes (random or replayed)`,
-    () => {
-      return runSourcePrefixCampaign(
-        oraclePropertyOptions(80, `browser.electric-source-prefix`),
-      )
+  const judgeSourcePrefix = async (
+    history: typeof sourcePrefixHistory extends fc.Arbitrary<infer T>
+      ? T
+      : never,
+  ) => {
+    const slowTab = 1 - history.fastTab
+    // Keep every original history, then repeat it with a recovery that
+    // stops before its first source delivery. The first start writes its
+    // reset marker through production; the second must still recover.
+    // Pairing both paths preserves the uninterrupted domain and gives
+    // every generated cursor form an interrupted neighbor.
+    for (const interrupted of [false, true]) {
+      sourcePrefixReach.beginHistory()
+      const steps: Array<HistoryStep> = [
+        ...Array.from({ length: history.pairs * 2 }, (): HistoryStep => ({
+          kind: `server change`,
+          key: history.key,
+          pick: 0,
+        })),
+        { kind: `catch up`, tab: history.fastTab, pick: 0 },
+        { kind: `catch up`, tab: slowTab, pick: 1 },
+        ...(history.advancingBatch === `disjoint`
+          ? [{ kind: `server change` as const, key: 2, pick: 1 }]
+          : []),
+        { kind: `catch up`, tab: history.fastTab, pick: 0 },
+        ...(history.drain
+          ? [{ kind: `catch up` as const, tab: slowTab, pick: 0 }]
+          : []),
+        ...(history.recovery === 0
+          ? [{ kind: `stop` as const, tab: slowTab, pick: 0 }]
+          : []),
+        ...(interrupted
+          ? [
+              {
+                kind: `recover` as const,
+                tab: slowTab,
+                pick: history.recovery,
+                callerCursor: `none` as const,
+              },
+              { kind: `stop` as const, tab: slowTab, pick: 0 },
+            ]
+          : []),
+        { kind: `recover`, tab: slowTab, pick: history.recovery },
+      ]
+      let primary: { error: unknown } | undefined
+      try {
+        await runGeneratedHistory(
+          { tabCount: 2, steps },
+          () => fc.pre(false),
+          (divergent, how, cursor, hadResetMarker) => {
+            if (history.drain && !divergent)
+              sourcePrefixReach.reach(`drained before recovery`)
+            if (!history.drain && divergent) {
+              if (cursor === `resume`)
+                sourcePrefixReach.reach(`explicit resume at divergent recovery`)
+              if (cursor === `now`)
+                sourcePrefixReach.reach(`explicit now at divergent recovery`)
+              if (
+                interrupted &&
+                hadResetMarker &&
+                (cursor === `resume` || cursor === `now`)
+              )
+                sourcePrefixReach.reach(
+                  `interrupted reset before explicit ${cursor} recovery`,
+                )
+              sourcePrefixReach.reach(`divergent source ${how}`)
+              sourcePrefixReach.reach(
+                `${history.key === 1 ? `present` : `absent`}/${history.advancingBatch}`,
+              )
+            }
+            if (history.progressFormat !== `current`) {
+              sourcePrefixReach.reach(
+                `${history.progressFormat} progress at recovery`,
+              )
+            }
+            if (cursor === `initial-offset`)
+              sourcePrefixReach.reach(`explicit initial offset at recovery`)
+            if (cursor === `handle`)
+              sourcePrefixReach.reach(`explicit handle at recovery`)
+          },
+          history.progressFormat,
+          history.callerCursor,
+        )
+      } catch (error) {
+        primary = { error }
+      } finally {
+        await finishHistory(primary)
+      }
+    }
+  }
+  registerBrowserProperty(
+    sourcePrefixHistory,
+    {
+      id: 'browser.electric-source-prefix',
+      owns: [`src/browser-coordinator.ts`, `src/browser-persistence.ts`],
+      runs: 80,
+      fixedSeed: 2281,
+      beforeCampaign: () => {
+        sourcePrefixReach = requiredBrowserObservations(
+          'browser.electric-source-prefix',
+          states,
+        )
+      },
+      afterCampaign: () => {
+        console.info(
+          'source prefix reach',
+          Object.fromEntries(sourcePrefixReach.counts()),
+        )
+        sourcePrefixReach.assertReached()
+      },
     },
+    'converges after interleaved source prefixes',
+    judgeSourcePrefix,
     600_000,
   )
 
@@ -1858,77 +1896,262 @@ describe(`multi-tab Electric over one persisted database`, () => {
   // The storm driver and the generated-history driver are the checks; the
   // generated driver folds committed batches into its own model of durable
   // rows. The storm cells and the generated-history arbitrary are the grammar.
-  declareOracle({
-    owns: [`src/browser-coordinator.ts`, `src/browser-persistence.ts`],
-    check: [runStormHistory, runGeneratedHistory],
-    grammar: [stormHistories, generatedHistory, sourcePrefixHistory],
-  })
 
   const createGeneratedReach = () =>
-    createOracleReach<GeneratedReach>(`browser.multi-tab-reserved-history`, [
-      `stopped source restarted during final catch-up`,
-      `durable divergence repaired during final catch-up`,
-      `lagging commit rewritten during final catch-up`,
-      `must-refetch delivered`,
-      `peer commit during an open reserved transaction`,
-      `source stopped with an open transaction`,
-      `tab recovered`,
-      `durable rows behind the server`,
-      `peer commit while a tab was not ready`,
-      `peer commit after error without retry mid-transaction`,
-      `peer commit after SDK gives up mid-transaction`,
-      `peer commit after signal aborted mid-transaction`,
-      `peer reset abandoned an open transaction`,
-      `reset-abandoned commit put the Collection in error`,
-      `reset-abandoned source recovered during final catch-up`,
-    ])
+    requiredBrowserObservations<GeneratedReach>(
+      `browser.multi-tab-reserved-history`,
+      [
+        `stopped source restarted during final catch-up`,
+        `durable divergence repaired during final catch-up`,
+        `lagging commit rewritten during final catch-up`,
+        `must-refetch delivered`,
+        `peer commit during an open reserved transaction`,
+        `source stopped with an open transaction`,
+        `tab recovered`,
+        `durable rows behind the server`,
+        `peer commit while a tab was not ready`,
+        `peer commit after error without retry mid-transaction`,
+        `peer commit after SDK gives up mid-transaction`,
+        `peer commit after signal aborted mid-transaction`,
+        `peer reset abandoned an open transaction`,
+        `reset-abandoned commit put the Collection in error`,
+        `reset-abandoned source recovered during final catch-up`,
+      ],
+    )
   let generatedReach = createGeneratedReach()
 
-  const runGeneratedCampaign = async (
-    parameters: ReturnType<typeof oraclePropertyOptions>,
-  ) => {
-    generatedReach = createGeneratedReach()
-    oracleRoute(oracleRouteOf(parameters))
-    await fc.assert(
-      fc.asyncProperty(generatedHistory, async (history) => {
-        let primary: { error: unknown } | undefined
-        try {
-          // fc.pre discards a history that reaches the known limit.
-          await runGeneratedHistory(history, () => fc.pre(false))
-        } catch (error) {
-          primary = { error }
-        } finally {
-          await finishHistory(primary)
-        }
-      }),
-      parameters,
-    )
-    console.info(
-      `multi-tab generated reach`,
-      Object.fromEntries(generatedReach.counts()),
-    )
-    generatedReach.assertReached()
-  }
-  it.skipIf(oracleReplayRequested())(
-    `keeps reserved commits lawful across generated multi-tab histories (fixed seed)`,
-    () => {
-      return runGeneratedCampaign(
-        oracleFixedSeed(GENERATED_FIXED_SEED, {
-          numRuns: oracleRuns(GENERATED_RUNS),
-        }),
-      )
+  registerBrowserProperty(
+    generatedHistory,
+    {
+      id: GENERATED_PROPERTY,
+      owns: [`src/browser-coordinator.ts`, `src/browser-persistence.ts`],
+      runs: GENERATED_RUNS,
+      fixedSeed: GENERATED_FIXED_SEED,
+      beforeCampaign: () => {
+        generatedReach = createGeneratedReach()
+      },
+      afterCampaign: () => {
+        console.info(
+          'multi-tab generated reach',
+          Object.fromEntries(generatedReach.counts()),
+        )
+        generatedReach.assertReached()
+      },
+    },
+    'keeps reserved commits lawful across generated multi-tab histories',
+    async (history) => {
+      let primary: { error: unknown } | undefined
+      try {
+        // fc.pre discards a history that reaches the known limit.
+        await runGeneratedHistory(history, () => fc.pre(false))
+      } catch (error) {
+        primary = { error }
+      } finally {
+        await finishHistory(primary)
+      }
     },
     600_000,
   )
-  oracleReplayTest(it, GENERATED_PROPERTY)(
-    `keeps reserved commits lawful across generated multi-tab histories (random or replayed)`,
-    () => {
-      return runGeneratedCampaign(
-        oraclePropertyOptions(GENERATED_RUNS, GENERATED_PROPERTY),
-      )
+
+  // Fixed histories replay through the same generated-history driver and
+  // checks, with the known-limit detector off. Each names the behavior it
+  // proves, and one enumerated property below runs them all.
+  const multiTabFixedHistories: Array<{
+    name: string
+    history: GeneratedHistory
+  }> = []
+
+  // CI reached a silent coordinator retry after both Collections cleaned up.
+  // Replay the complete shrunk history through the unchanged product model.
+  multiTabFixedHistories.push({
+    name: `waits for a restarted tab commit after its previous leader cleaned up`,
+    history: {
+      tabCount: 2,
+      steps: [
+        {
+          kind: 'server change',
+          key: 3,
+          pick: 0,
+        },
+        {
+          kind: 'advance',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'stop',
+          tab: 0,
+          pick: 3,
+        },
+        {
+          kind: 'catch up',
+          tab: 1,
+          pick: 0,
+        },
+        {
+          kind: 'recover',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'catch up',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'server change',
+          key: 3,
+          pick: 0,
+        },
+        {
+          kind: 'advance',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'stop',
+          tab: 0,
+          pick: 2,
+        },
+        {
+          kind: 'catch up',
+          tab: 1,
+          pick: 0,
+        },
+        {
+          kind: 'recover',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'catch up',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'server change',
+          key: 3,
+          pick: 0,
+        },
+        {
+          kind: 'advance',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'stop',
+          tab: 0,
+          pick: 1,
+        },
+        {
+          kind: 'catch up',
+          tab: 1,
+          pick: 0,
+        },
+        {
+          kind: 'recover',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'catch up',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'server change',
+          key: 3,
+          pick: 0,
+        },
+        {
+          kind: 'advance',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'stop',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'catch up',
+          tab: 1,
+          pick: 0,
+        },
+        {
+          kind: 'recover',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'catch up',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'server change',
+          key: 1,
+          pick: 0,
+        },
+        {
+          kind: 'catch up',
+          tab: 1,
+          pick: 0,
+        },
+        {
+          kind: 'server change',
+          key: 1,
+          pick: 0,
+        },
+        {
+          kind: 'advance',
+          tab: 1,
+          pick: 0,
+        },
+        {
+          kind: 'catch up',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'deploy',
+        },
+        {
+          kind: 'stop',
+          tab: 0,
+          pick: 3,
+        },
+        {
+          kind: 'stop',
+          tab: 0,
+          pick: 3,
+        },
+        {
+          kind: 'peer reset',
+        },
+        {
+          kind: 'catch up',
+          tab: 1,
+          pick: 0,
+        },
+        {
+          kind: 'catch up',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'stop',
+          tab: 0,
+          pick: 0,
+        },
+        {
+          kind: 'server change',
+          key: 1,
+          pick: 0,
+        },
+      ],
     },
-    600_000,
-  )
+  })
 
   // Known limit #2267, as a fixed history: the shrunk generated history in which a resumed tab
   // that lags behind its peer receives an update for a row the peer already
@@ -1960,78 +2183,69 @@ describe(`multi-tab Electric over one persisted database`, () => {
   // The final delivery can be the first attempt to commit a transaction
   // abandoned by the reset. The driver must observe its failure, recover,
   // and only then judge convergence. This replays the original issue trace.
-  it(`recovers a reset-abandoned source that fails during final catch-up`, () => {
-    oracleRoute(`fixed history`)
-    return runGeneratedHistory(
-      {
-        tabCount: 2,
-        steps: [
-          { kind: `server change`, key: 1, pick: 0 },
-          { kind: `advance`, tab: 1, pick: 0 },
-          { kind: `server change`, key: 1, pick: 0 },
-          { kind: `advance`, tab: 0, pick: 0 },
-          { kind: `peer reset` },
-          { kind: `server change`, key: 1, pick: 0 },
-          { kind: `deploy` },
-          { kind: `deploy` },
-          { kind: `server change`, key: 1, pick: 0 },
-          { kind: `server change`, key: 1, pick: 0 },
-        ],
-      },
-      () => undefined,
-    )
-  }, 60_000)
+  multiTabFixedHistories.push({
+    name: `recovers a reset-abandoned source that fails during final catch-up`,
+    history: {
+      tabCount: 2,
+      steps: [
+        { kind: `server change`, key: 1, pick: 0 },
+        { kind: `advance`, tab: 1, pick: 0 },
+        { kind: `server change`, key: 1, pick: 0 },
+        { kind: `advance`, tab: 0, pick: 0 },
+        { kind: `peer reset` },
+        { kind: `server change`, key: 1, pick: 0 },
+        { kind: `deploy` },
+        { kind: `deploy` },
+        { kind: `server change`, key: 1, pick: 0 },
+        { kind: `server change`, key: 1, pick: 0 },
+      ],
+    },
+  })
 
   // The later no-deploy reset trace reaches the same final-delivery failure
   // from a reloaded tab. Recovery must happen after that failed commit too.
   // Seed -1371495859, path 75:0:0:0:0:0:0:1:1:0:0.
-  it(`recovers a reloaded source whose final commit was abandoned by a peer reset`, () => {
-    oracleRoute(`fixed history`)
-    return runGeneratedHistory(
-      {
-        tabCount: 2,
-        steps: [
-          { kind: `recover`, tab: 0, pick: 0 },
-          { kind: `server change`, key: 1, pick: 0 },
-          { kind: `advance`, tab: 0, pick: 0 },
-          { kind: `advance`, tab: 1, pick: 0 },
-          { kind: `advance`, tab: 0, pick: 0 },
-          { kind: `peer reset` },
-          { kind: `advance`, tab: 0, pick: 0 },
-          { kind: `server change`, key: 1, pick: 0 },
-        ],
-      },
-      () => undefined,
-    )
-  }, 60_000)
+  multiTabFixedHistories.push({
+    name: `recovers a reloaded source whose final commit was abandoned by a peer reset`,
+    history: {
+      tabCount: 2,
+      steps: [
+        { kind: `recover`, tab: 0, pick: 0 },
+        { kind: `server change`, key: 1, pick: 0 },
+        { kind: `advance`, tab: 0, pick: 0 },
+        { kind: `advance`, tab: 1, pick: 0 },
+        { kind: `advance`, tab: 0, pick: 0 },
+        { kind: `peer reset` },
+        { kind: `advance`, tab: 0, pick: 0 },
+        { kind: `server change`, key: 1, pick: 0 },
+      ],
+    },
+  })
 
   // A discontinuous source prefix does not corrupt the cached key set. Keep
   // durable rows visible during reload while a fresh source snapshot repairs
   // continuation. This is a reduced random history, replayed by the same law.
-  it(`keeps cached rows visible while recovering a discontinuous source`, () => {
-    oracleRoute(`fixed history`)
-    return runGeneratedHistory(
-      {
-        tabCount: 2,
-        steps: [
-          { kind: `server change`, key: 1, pick: 0 },
-          { kind: `server change`, key: 1, pick: 0 },
-          { kind: `catch up`, tab: 1, pick: 1 },
-          { kind: `catch up`, tab: 0, pick: 0 },
-          { kind: `recover`, tab: 0, pick: 0 },
-          { kind: `recover`, tab: 0, pick: 0 },
-          { kind: `stop`, tab: 0, pick: 0 },
-          { kind: `peer reset` },
-          { kind: `server change`, key: 1, pick: 0 },
-          { kind: `server change`, key: 1, pick: 0 },
-          { kind: `catch up`, tab: 0, pick: 0 },
-          { kind: `server change`, key: 1, pick: 0 },
-          { kind: `advance`, tab: 0, pick: 0 },
-        ],
-      },
-      () => undefined,
-    )
-  }, 60_000)
+  multiTabFixedHistories.push({
+    name: `keeps cached rows visible while recovering a discontinuous source`,
+    history: {
+      tabCount: 2,
+      steps: [
+        { kind: `server change`, key: 1, pick: 0 },
+        { kind: `server change`, key: 1, pick: 0 },
+        { kind: `catch up`, tab: 1, pick: 1 },
+        { kind: `catch up`, tab: 0, pick: 0 },
+        { kind: `recover`, tab: 0, pick: 0 },
+        { kind: `recover`, tab: 0, pick: 0 },
+        { kind: `stop`, tab: 0, pick: 0 },
+        { kind: `peer reset` },
+        { kind: `server change`, key: 1, pick: 0 },
+        { kind: `server change`, key: 1, pick: 0 },
+        { kind: `catch up`, tab: 0, pick: 0 },
+        { kind: `server change`, key: 1, pick: 0 },
+        { kind: `advance`, tab: 0, pick: 0 },
+      ],
+    },
+  })
 
   // Known limit #2209, as a fixed history: tab A commits v1 and v2; tab B's lagging stream
   // then commits only v1, so the durable row falls back to v1, and B closes
@@ -2068,26 +2282,23 @@ describe(`multi-tab Electric over one persisted database`, () => {
   // rows to show the head. The source-progress repair forces a fresh snapshot.
   // It replays through the same driver and checks with the known-limit detector
   // off. The generated source-prefix campaign extends this same law.
-  it(`keeps a durable row after both tabs catch up to it and then stop`, () => {
-    oracleRoute(`fixed history`)
-    return runGeneratedHistory(
-      {
-        tabCount: 2,
-        steps: [
-          { kind: `server change`, key: 1, pick: 0 },
-          { kind: `catch up`, tab: 0, pick: 0 },
-          { kind: `server change`, key: 1, pick: 0 },
-          { kind: `catch up`, tab: 0, pick: 0 },
-          { kind: `catch up`, tab: 1, pick: 1 },
-          { kind: `catch up`, tab: 0, pick: 0 },
-          { kind: `stop`, tab: 1, pick: 0 },
-          { kind: `catch up`, tab: 0, pick: 0 },
-          { kind: `stop`, tab: 0, pick: 0 },
-        ],
-      },
-      () => undefined,
-    )
-  }, 60_000)
+  multiTabFixedHistories.push({
+    name: `keeps a durable row after both tabs catch up to it and then stop`,
+    history: {
+      tabCount: 2,
+      steps: [
+        { kind: `server change`, key: 1, pick: 0 },
+        { kind: `catch up`, tab: 0, pick: 0 },
+        { kind: `server change`, key: 1, pick: 0 },
+        { kind: `catch up`, tab: 0, pick: 0 },
+        { kind: `catch up`, tab: 1, pick: 1 },
+        { kind: `catch up`, tab: 0, pick: 0 },
+        { kind: `stop`, tab: 1, pick: 0 },
+        { kind: `catch up`, tab: 0, pick: 0 },
+        { kind: `stop`, tab: 0, pick: 0 },
+      ],
+    },
+  })
 
   // Issue #2281 reduces to the same six-step history for both membership
   // directions. A stores two server changes; B stores only the first. A's
@@ -2110,43 +2321,69 @@ describe(`multi-tab Electric over one persisted database`, () => {
     const reopenPeer: HistoryStep = { kind: `recover`, tab: 1, pick: 0 }
 
     // Keeping only the maximum cursor does not repair these rows.
-    it(`${behavior} after a cursor-only commit and a lagging tab reload`, () => {
-      oracleRoute(`fixed history`)
-      return runGeneratedHistory(
-        {
-          tabCount: 2,
-          steps: [...stalePrefix, publishCursor, reopenPeer],
-        },
-        () => undefined,
-      )
-    }, 60_000)
+    multiTabFixedHistories.push({
+      name: `${behavior} after a cursor-only commit and a lagging tab reload`,
+      history: {
+        tabCount: 2,
+        steps: [...stalePrefix, publishCursor, reopenPeer],
+      },
+    })
 
     // A peer that drains its backlog supplies the missing change itself.
-    it(`${behavior} when the lagging stream drains before reloading`, () => {
-      oracleRoute(`fixed history`)
-      return runGeneratedHistory(
-        {
-          tabCount: 2,
-          steps: [
-            ...stalePrefix,
-            publishCursor,
-            { kind: `catch up`, tab: 1, pick: 0 },
-            reopenPeer,
-          ],
-        },
-        () => undefined,
-      )
-    }, 60_000)
+    multiTabFixedHistories.push({
+      name: `${behavior} when the lagging stream drains before reloading`,
+      history: {
+        tabCount: 2,
+        steps: [
+          ...stalePrefix,
+          publishCursor,
+          { kind: `catch up`, tab: 1, pick: 0 },
+          reopenPeer,
+        ],
+      },
+    })
 
     // Without A's cursor-only commit, B resumes from its older position and
     // receives the missing change. This distinguishes cursor advancement
     // from reload or lag alone as the cause of the permanent mismatch.
-    it(`${behavior} when the lagging tab reloads before the cursor advances`, () => {
-      oracleRoute(`fixed history`)
-      return runGeneratedHistory(
-        { tabCount: 2, steps: [...stalePrefix, reopenPeer] },
-        () => undefined,
-      )
-    }, 60_000)
+    multiTabFixedHistories.push({
+      name: `${behavior} when the lagging tab reloads before the cursor advances`,
+      history: { tabCount: 2, steps: [...stalePrefix, reopenPeer] },
+    })
   }
+
+  oracleProperty({
+    id: `browser.multi-tab-reserved-history-fixed`,
+    law: {
+      statement: `Reserved commits stay lawful in each named multi-tab history: every open tab and the durable rows converge to the server head once the streams catch up (Law 2), and a source that a peer reset abandoned recovers before convergence is judged.`,
+      authority: `The coverage map's eventual-consistency note for persisted multi-tab Collections (issue #2209), and the reserved-commit capability of issue #2226.`,
+      limits: `The named regressions of the generated campaign, including issue #2281's six-step histories, each replayed through the same driver and checks with the known-limit detector off.`,
+    },
+    owns: [`src/browser-coordinator.ts`, `src/browser-persistence.ts`],
+    histories: multiTabFixedHistories,
+    label: ({ name }) => name,
+    resolve: ({ history }) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `multi-tab fixed history`,
+        plan,
+        observe,
+        async () => {
+          // Each history releases its host, as the afterEach hook did after
+          // each fixed test and as the generated campaign does, so a
+          // determinism rerun starts from a fresh host.
+          let primary: { error: unknown } | undefined
+          try {
+            await runGeneratedHistory(plan.history, () => undefined)
+          } catch (error) {
+            primary = { error }
+          } finally {
+            await finishHistory(primary)
+          }
+        },
+      ),
+    check: forwardAssertionJudgment,
+    timeout: 60_000,
+  })
 })

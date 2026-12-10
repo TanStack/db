@@ -85,6 +85,14 @@ generation fences jobs left over from an older run. The loaders' request
 latches, rather than per-job loader callbacks, stop repeated acquisitions.
 The turn processes synchronous loader writes through the graph before it
 publishes, including when the turn started without graph input.
+Indexed collections attach `OrderedSourceLoader` synchronously through
+`BaseIndex[INDEX_RUNTIME]`, and eager unindexed ordered queries do not require
+`OrderedSourceLoader`. Unindexed `on-demand` collections initiate a lazy dynamic
+import of `OrderedSourceLoader` when constructed (maintainer decision
+2026-11-28): on a cold first tick before that chunk finishes loading, an initial
+unindexed `on-demand` ordered query may remain `loading` at the synchronous
+checkpoint and settle on the following turn; once loaded, synchronous adapters
+returning literal `true` settle on the same call stack.
 The scheduler waits for a dependency only while that dependency has a queued
 job in the same context. Source demand and ordered loading use their own
 settlement barriers outside the scheduler.
@@ -114,6 +122,10 @@ and the Collection-facade adapter (`includes-runtime.ts`); aggregates and
 holds the value that carries it, so compilation stays synchronous. Joins are
 core: the join compiler and public-key reduction (`public-key-reduction.ts`)
 ship with every live query, without the include materializer.
+
+Scalar function IR uses one complete built-in compiler table. Public receivers
+can compile constructed or transported expressions before any builder runs.
+Evaluator availability does not depend on expression provenance or registration.
 
 Queries without includes keep the original compiled pipeline and do not pay
 for facade state. The one exception is a joined query with a custom public-key
@@ -1073,11 +1085,13 @@ replacement, and clears the loader's completion marker so an explicit retry
 of the window can issue the request again. That explicit retry retires and
 releases the earlier failed acquisition before installing its replacement, so
 a later truncate replays one logical demand rather than both attempts. The
-failed read stops being the loader's source demand before its lease is
-released. A replay that settles during or after a throwing release therefore
-cannot count the released read as complete source coverage. A
-successful authoritative replay clears its source-recovery gate, but it does
-not clear an unrelated failed window operation. A later explicit window move
+failed read stops being the loader's source demand when the retry reaches
+its own lease, before calling its unload. If an earlier unload starts replay,
+the failed read's retained demand participates in that replay and already
+supplies its covering read. A replay that starts from the full-source lease's
+own unload needs a fresh covering read. A successful authoritative replay
+clears its source-recovery gate, but it does not clear an unrelated failed
+window operation. A later explicit window move
 revalidates that physical window before publishing it.
 
 A finite page or tie-boundary request can remain in flight when full-source
@@ -1141,7 +1155,10 @@ new repair acquisitions remain. Every acquisition in this chain uses
 reusing completed or in-flight work. A source-order invalidation generation
 fences the chain. If another qualifying mutation arrives before it finishes,
 core starts a replacement repair before releasing the publication barrier and
-before the obsolete chain can issue another tie or refill. A qualifying change
+before the obsolete chain can issue another tie or refill. That holds for a
+step that a continuation the chain staged, or a window move that joined work
+blocked, would resume after the mutation: resuming it starts the replacement
+instead. A qualifying change
 that a retirement release delivers after the chain succeeds belongs to the
 same fence, including a delete of a row in its prefix, such as the boundary row or a tie the prefix holds: the repair keeps that newer debt, the next ordered pass starts its
 replacement before the barrier releases, and a window move waiting for the
@@ -1237,8 +1254,10 @@ timeout. A request the provider never answers keeps its work slot, so an
 authoritative read that never settles holds its repair or recovery until the
 subscription ends; recovery from a provider that stops answering belongs to the
 adapter or the subscription lifecycle.
-A request issued before a cursor reset that later fails still raises the repair
-debt, but it cannot drop work staged after the reset.
+An aborted acquisition ends its ordered participant. Its transport can settle
+later without affecting the loader or holding publication. A request issued
+before a cursor reset that fails without abort can still raise the repair debt,
+but cannot drop work staged after the reset.
 A failed or canceled request, an invalidation before any request has
 settled, or a boundary that cannot be expressed still requires the full-source
 recovery above. A bounded repair failure likewise upgrades its
@@ -1428,7 +1447,11 @@ publication; it does not report success until its own chosen window is visible.
 A joined demand already pending when the move begins is part of this operation
 if it blocks the ordered continuation. Retiring that demand releases its
 participant; a later failure from the obsolete request cannot fail the move.
-The resumed root page and refill still belong to the operation.
+The resumed root page and refill still belong to the operation. A root
+truncate replay can finish while an ordered repair still owes a joined-filter
+window. The next graph pass checks that window inside the same repair.
+Any root refill it needs inherits the publication hold even when joined
+demand has already settled.
 Window controllers treat `getWindow()` as settled state, not the current lease
 request. An overlapping preload joins its lease's pending window promise rather
 than replacing it with the smaller committed page count. Lease release may also
@@ -1444,7 +1467,9 @@ late rejection from an abandoned sync run cannot reset the replacement sync
 run's requested window.
 A window move started during an active source replay waits for that replay and
 applies only after its replacement is complete. A failed replay rejects the
-move without advancing the reported window. A replay that a newer truncate or
+move without advancing the reported window. A move that a failed replay rejects
+does not change the requested window either, so a later partial move inherits
+from the last settled window. A replay that a newer truncate or
 the retirement of its last demand discards did not fail, even though its
 completion rejects with `AbortError`: the move waits for any replay that still
 holds publication and then applies. If a replay it waits on fails, the move
@@ -1508,9 +1533,9 @@ that repair finishes inside the graph run that publishes its window, so no
 callback can observe a partial window and no participant is needed. At flush, equal insert/delete counts are classified against the
 last callback-visible membership and value: absent-to-absent produces no event,
 while present-to-present produces an update only when the value changed.
-If truncate replay aborts an obsolete repair participant, its replacement
-completion inherits the same callback hold; the abort alone does not freeze or
-dispose the still-live Effect. Any unhandled participant failure never exposes
+When a repair participant settles during truncate replay, the pending
+replacement inherits the callback hold. This includes an aborted participant
+and a successful repair whose acquisition release started the replay. Any unhandled participant failure never exposes
 the private intermediate state: source-error handling disposes the Effect and
 clears the retained delta and participants. With `skipInitial`, an asynchronous
 initial ordered chain also stays behind the gate until all initial participants
@@ -1534,6 +1559,11 @@ its logical owner, but an owner whose current acquisition was aborted owes
 the replay nothing. Releasing the owner removes its work from readiness. Work
 started inside the current replay attempt holds publication until it
 settles or aborts.
+
+A reload can replay a live subscription's demand without emitting a
+truncate. An ordered Effect resets its cursor when either replay starts.
+The current replay's completion resumes its ordered loader and schedules
+the graph pass that checks any remaining refill.
 Core installs each tentative acquisition and binds it to the current replay
 attempt before calling adapter code. A reentrant release or newer truncate can
 therefore see and retire the exact work it supersedes; work returned after that
@@ -1836,10 +1866,29 @@ custom-key query needs contributor reduction. Inline materialization must not
 create recursive Collection machinery.
 
 A windowed query has an `orderBy`; its window is the ordered view, by offset
-and limit, that `setWindow` moves. A negative limit throws synchronously at
-`.limit()` or `setWindow()` admission, before changing the authored query,
-window or demand (maintainer decision, 2026-11-02). Zero, including -0, stays
-valid. Negative offsets retain their absolute-rank selection semantics.
+and limit, that `setWindow` moves. LIMIT and OFFSET use PostgreSQL numeric-to-bigint
+conversion independently (maintainer decision, 2026-12-01, superseding the
+2026-11-02 sign-only and negative-offset rules). Each count rounds to the nearest
+integer, with halves away from zero. A negative rounded result, NaN, either
+infinity, or bigint overflow rejects synchronously before query, window or demand
+mutation. Small negative fractions that round to zero are valid; zero is stored
+as positive zero. Representable nonnegative JavaScript counts below `2 ** 63`
+remain valid, including counts above `Number.MAX_SAFE_INTEGER`.
+
+SQL NULL removes a limit or resets an offset to zero. Count conversion does not
+remove query-shape requirements: an ordinary authored OFFSET still needs
+`orderBy`, including null converted to zero, while an unordered `findOne` admits
+its compiled cap at offset zero. Omitted `setWindow` fields
+inherit the active requested window, or its last settled window. Explicit null
+therefore restores an unlimited window after a finite one. `getWindow()` reports
+canonical numeric bounds and uses `Infinity` to report unlimited; that reported
+sentinel is not an admitted numeric input. Internal replay and controller
+restoration use null when they forward an unlimited window through authored
+admission. Valid fractions are converted before findOne's fixed-limit comparison;
+its structural errors and the order/reentrancy error precedence remain intact.
+A derived provider prefix that cannot fit the bigint range uses the existing
+full-source acquisition capability, without changing the separately valid authored
+bounds or adding a recovery state.
 A `findOne` is bounded by a top-K too: it
 keeps its compiled limit (1, or 0 for `.limit(0).findOne()`), and `setWindow`
 throws `SetWindowFindOneLimitError` for any other limit. An ordered `findOne`

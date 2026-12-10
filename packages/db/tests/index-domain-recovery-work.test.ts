@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { BasicIndex } from '../src/indexes/basic-index.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
-import { Func, PropRef, Value } from '../src/query/ir.js'
+import { Func, PropRef, Value } from '../src/query/public-ir.js'
 import type { SyncConfig } from '../src/types.js'
 
 type Row = { id: number; value: number | Array<number> }

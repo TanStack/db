@@ -104,7 +104,6 @@
  */
 import fc from 'fast-check'
 import { createCollection, createLiveQueryCollection } from '@tanstack/db'
-import { declareOracle } from '../../db/tests/oracle-declaration.js'
 import {
   SQLiteCorePersistenceAdapter,
   createPersistedTableName,
@@ -209,10 +208,12 @@ export type ReloadHost = {
    */
   adapterPerTab: boolean
   openTab: (dbName: string) => Promise<ReloadTab>
-  /** Record every statement the database runs, in order, or stop. */
+  /** Record every statement in order; stop drains through its acknowledged cut. */
   record: (
     recorder: ((sql: string, params: ReadonlyArray<unknown>) => void) | null,
-  ) => void
+  ) => void | Promise<void>
+  /** Flush asynchronous host notifications into their original execution order. */
+  flushRecord?: () => Promise<void>
   setStatementLatency: (latency: 0 | 1) => void
   rawQuery: (
     sql: string,
@@ -585,7 +586,7 @@ export async function observeReload(
     let needSettled: boolean | undefined
     let followerLeadsAll: boolean | undefined
     let rotatedStorageId: string | undefined
-    host.record((sql, params) =>
+    await host.record((sql, params) =>
       log.push({ sql: sql.replace(/\s+/g, ` `).trim(), params }),
     )
     cleanups.push(() => host.record(null))
@@ -761,6 +762,7 @@ export async function observeReload(
         `rotated generation leader`,
       ).catch(() => undefined) // the comparison reports a missing term
     }
+    await host.flushRecord?.()
     const reloadLog = [...log]
 
     // A second tab opens after the first is ready, as a follower.
@@ -956,8 +958,9 @@ export async function observeReload(
     }
     return await finish(reloadLog)
 
-    async function finish(reloadLog: ReadonlyArray<Logged> = [...log]) {
-      host.record(null)
+    async function finish(reloadLog?: ReadonlyArray<Logged>) {
+      await host.record(null)
+      const firstReload = reloadLog ?? [...log]
       const factsPresent: Record<string, boolean> = {}
       const storedRow: Record<string, boolean> = {}
       for (const [index, id] of ids.entries()) {
@@ -989,7 +992,7 @@ export async function observeReload(
         adapterPerTab: host.adapterPerTab,
         ids,
         storageIds,
-        reloadLog,
+        reloadLog: firstReload,
         log: [...log],
         preloadsCalledAtEveryGrant,
         termDuringHold,
@@ -1132,6 +1135,12 @@ type ExpectedCollection = {
   terms: number
 }
 
+// Each eager tab reads its rows once, and each restart reads them once more.
+// Query startup receivers share this work judgment rather than restating it.
+export function expectedEagerRowScans(tabs: number, restarts: number): number {
+  return tabs + restarts
+}
+
 export function expectedReload(
   history: ReloadHistory,
   topology: { adapterPerTab: boolean } = { adapterPerTab: true },
@@ -1189,7 +1198,10 @@ export function expectedReload(
             ? tabsOnThisGeneration
             : 1,
         // Each tab reads an eager Collection's rows once; a restart rereads.
-        rowScans: eager && !disposed ? tabs + (restarted ? 1 : 0) : undefined,
+        rowScans:
+          eager && !disposed
+            ? expectedEagerRowScans(tabs, restarted ? 1 : 0)
+            : undefined,
         // A held snapshot may or may not run after its tab closes.
         snapshots: disposed
           ? undefined
@@ -1209,9 +1221,9 @@ export function expectedReload(
 export function reloadViolations(
   history: ReloadHistory,
   observed: ReloadObservation,
+  expected = expectedReload(history, observed),
 ): Array<string> {
   const violations: Array<string> = []
-  const expected = expectedReload(history, observed)
   const { ids, storageIds, log, reloadLog } = observed
   const count = (
     entries: ReadonlyArray<Logged>,
@@ -1684,4 +1696,3 @@ export const fixedReloadHistories: ReadonlyArray<[string, ReloadHistory]> = [
 
 // Owns nothing: this module holds the model and check only. The production
 // path is driven by the browser and Electron reload-class tests, which declare their own owned entries, which declares the owned entry.
-declareOracle({ check: [reloadViolations], model: [expectedReload] })

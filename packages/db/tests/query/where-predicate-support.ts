@@ -1,7 +1,8 @@
 // Predicate builders shared by the WHERE publication oracle and its ordinary
 // witness tests. The oracle that owns the law is
 // where-predicate-publication-oracle.property.test.ts.
-import { Func, PropRef, Value } from '../../src/query/ir.js'
+import { and, eq, not, or } from '../../src/query/builder/functions.js'
+import { PropRef, Value } from '../../src/query/ir.js'
 import type { BasicExpression } from '../../src/query/ir.js'
 import type { ChangeMessage } from '../../src/types.js'
 
@@ -41,15 +42,13 @@ function irOperand(operand: Operand): BasicExpression {
 export function irPredicate(predicate: Predicate): BasicExpression<boolean> {
   switch (predicate.kind) {
     case `eq`:
-      return new Func(`eq`, [
-        irOperand(predicate.left),
-        irOperand(predicate.right),
-      ])
+      return eq(irOperand(predicate.left), irOperand(predicate.right))
     case `not`:
-      return new Func(`not`, [irPredicate(predicate.arg)])
+      return not(irPredicate(predicate.arg))
     case `and`:
+      return and(irPredicate(predicate.args[0]), irPredicate(predicate.args[1]))
     case `or`:
-      return new Func(predicate.kind, predicate.args.map(irPredicate))
+      return or(irPredicate(predicate.args[0]), irPredicate(predicate.args[1]))
   }
 }
 

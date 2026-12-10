@@ -4,7 +4,10 @@ import { expect, it, vi } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { createLiveQueryCollection } from '../../src/query/index.js'
 import { hash } from '../../../db-ivm/src/hashing/hash.js'
-import { checkDistinctSnapshot } from '../../../db-ivm/tests/distinct-incrementalization-oracle.js'
+import {
+  checkDistinctSnapshot,
+  distinctCollisionValues,
+} from '../../../db-ivm/tests/distinct-incrementalization-oracle.js'
 import { mockSyncCollectionOptions, withOracleCleanup } from '../utils.js'
 
 const restoreRandom = vi.hoisted(() => {
@@ -16,12 +19,14 @@ const restoreRandom = vi.hoisted(() => {
 })
 restoreRandom()
 
-it(`replays the reported selected rows with repeatable hash initialization`, async () => {
-  const rows = [51277, 90754].map((value) => ({ id: `item-${value}`, value }))
+it(`keeps two selected rows with one digest distinct, with repeatable hash initialization`, async () => {
+  // The reported pair (item-51277, item-90754) is tried first; when the hash
+  // stream changes, a birthday search finds another pair under this
+  // initialization. Reject setup if no pair collides.
+  const rows = distinctCollisionValues(hash).slice(0, 2)
   process.stdout.write(
-    `reported pair digests ${JSON.stringify(rows.map(hash))}\n`,
+    `colliding pair ${JSON.stringify(rows.map((row) => row.id))} digests ${JSON.stringify(rows.map(hash))}\n`,
   )
-  // Reject setup if hash initialization no longer makes this pair collide.
   expect(hash(rows[0]!)).toBe(hash(rows[1]!))
   const source = createCollection(
     mockSyncCollectionOptions({

@@ -43,7 +43,7 @@ import type {
 import type {
   CollectionStateManager,
   PendingMetadataWrite,
-  StagedSyncTransaction,
+  SourceTruncate,
 } from './collection/state.js'
 
 const collectionConfigFactory: unique symbol = Symbol.for(
@@ -369,12 +369,10 @@ function createAdapterAuthorityLookups<TKey extends string | number>(
   const rowKeys = new Set<TKey>()
   const metadataKeys = new Set<TKey>()
   // The latest source truncate, with the held seeds a schema reset kept.
-  let truncate: StagedSyncTransaction<TKey> | undefined =
+  let truncate: SourceTruncate<TKey> | undefined =
     state.hasAppliedAdapterTruncate
       ? {
           truncate: true,
-          operations: [],
-          rowMetadataWrites: new Map(),
           preserveHydrationSeedKeys: state.adapterTruncateKeptKeys,
           sourceTruncate: true,
         }
@@ -392,7 +390,10 @@ function createAdapterAuthorityLookups<TKey extends string | number>(
       if (!transaction.preserveHydrationSeedKeys?.has(operation.key as TKey))
         rowKeys.add(operation.key as TKey)
     for (const key of transaction.rowMetadataWrites.keys())
-      if (!transaction.preserveHydrationSeedKeys?.has(key))
+      if (!(
+        transaction.preserveHydrationMetadata?.get(key) ??
+        transaction.preserveHydrationSeedKeys?.has(key)
+      ))
         metadataKeys.add(key)
   }
   return {
@@ -1216,6 +1217,11 @@ export class DbClient {
 
     for (const row of seeds) {
       if (hydrating && authority.metadata(row.key)) continue
+      if (hydrating)
+        collection._state.noteHydratedMetadata(
+          row.key,
+          row.metadata === undefined,
+        )
       // The latest seed wins whole, so one without metadata clears it.
       if (row.metadata !== undefined)
         rowMetadataWrites.set(row.key, { type: `set`, value: row.metadata })

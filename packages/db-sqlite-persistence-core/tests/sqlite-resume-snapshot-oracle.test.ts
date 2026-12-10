@@ -1,18 +1,13 @@
-import { DatabaseSync } from 'node:sqlite'
-import { fc, test as fcTest } from '@fast-check/vitest'
-import { describe, expect, it } from 'vitest'
+import fc from 'fast-check'
+import { describe, expect } from 'vitest'
 import { createCollection } from '@tanstack/db'
+import { oracleProperty, violation } from '../../db/tests/oracle-config'
 import {
-  oracleFixedSeed,
-  oraclePropertyOptions,
-  oracleReplayRequested,
-  oracleReplayTest,
-  oracleRoute,
-  oracleRouteOf,
-  oracleRuns,
-} from '../../db/tests/oracle-config'
-import { declareOracle } from '../../db/tests/oracle-declaration'
-import { createOracleReach } from '../../db/tests/oracle-reach'
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
 import {
   SQLiteCorePersistenceAdapter,
   createPersistedTableName,
@@ -20,6 +15,7 @@ import {
   persistedCollectionOptions,
 } from '../src'
 import { runOrdinaryTransactionWorkOracle } from './ordinary-transaction-work-oracle'
+import { checkResumeRowProjection } from './resume-row-projection-oracle'
 import {
   closeDatabasePreservingPrimary,
   createDriver,
@@ -29,6 +25,11 @@ import {
 } from './sqlite-resume-snapshot-support'
 import type { SQLiteDriver } from '../src'
 import type { Collection } from '@tanstack/db'
+import type { Observation } from '../../db/tests/oracle-config'
+
+// Node 22 omits node:sqlite from builtinModules, which Vitest uses to
+// externalize imports in jsdom. Load the real built-in directly.
+const { DatabaseSync } = process.getBuiltinModule(`node:sqlite`)
 
 describe(`SQLite resume snapshots`, () => {
   // Retired storage is reachable from live cache claims; the current head is
@@ -183,30 +184,42 @@ describe(`SQLite resume snapshots`, () => {
       if (history.oldClaim === `release`) {
         await adapter.releaseCacheGenerationClaim(oldPeer.claimId)
       } else if (history.oldClaim === `renew`) {
-        expect(
-          await adapter.renewCacheGenerationClaim(
-            oldPeer.storageCollectionId,
-            oldPeer.claimId,
-          ),
-        ).toBe(1_210)
+        await oracleAssertion(
+          `expect( await adapter.renewCacheGenerationClaim( oldPeer.storageCollectionId, oldPeer.claimId, ), ).`,
+          async () =>
+            expect(
+              await adapter.renewCacheGenerationClaim(
+                oldPeer.storageCollectionId,
+                oldPeer.claimId,
+              ),
+            ).toBe(1_210),
+        )
       }
       now = 1_130
       if (history.middleClaim === `release`) {
         await adapter.releaseCacheGenerationClaim(middlePeer.claimId)
       } else if (history.middleClaim === `renew`) {
-        expect(
-          await adapter.renewCacheGenerationClaim(
-            middlePeer.storageCollectionId,
-            middlePeer.claimId,
-          ),
-        ).toBe(1_230)
+        await oracleAssertion(
+          `expect( await adapter.renewCacheGenerationClaim( middlePeer.storageCollectionId, middlePeer.claimId,`,
+          async () =>
+            expect(
+              await adapter.renewCacheGenerationClaim(
+                middlePeer.storageCollectionId,
+                middlePeer.claimId,
+              ),
+            ).toBe(1_230),
+        )
       }
       now = history.checkAtMs
       // Any collection operation may sweep. The new claim also proves that
       // collection of retired storage cannot displace the current head.
       const checkpointClaim = await adapter.claimCacheGeneration(logicalId)
-      expect(checkpointClaim.storageCollectionId).toBe(
-        current.storageCollectionId,
+      oracleAssertion(
+        `expect(checkpointClaim.storageCollectionId).toBe( current.storageCollectionId, )`,
+        () =>
+          expect(checkpointClaim.storageCollectionId).toBe(
+            current.storageCollectionId,
+          ),
       )
       const retained = new Set(expectedRetainedGenerations(history))
       const expectedClaims = [
@@ -245,7 +258,9 @@ describe(`SQLite resume snapshots`, () => {
            FROM cache_generation_claim WHERE logical_id = ? ORDER BY claim_id`,
         )
         .all(logicalId)
-      expect(actualClaims).toEqual(expectedClaims)
+      oracleAssertion(`expect(actualClaims).toEqual(expectedClaims)`, () =>
+        expect(actualClaims).toEqual(expectedClaims),
+      )
       const scopedCatalogs = [
         `cache_generation`,
         `collection_registry`,
@@ -269,12 +284,14 @@ describe(`SQLite resume snapshots`, () => {
           `${tombstoneTable}_row_version_idx`,
           indexes[generation]!,
         ]) {
-          expect(
-            database
-              .prepare(`SELECT name FROM sqlite_master WHERE name = ?`)
-              .get(name),
-            `generation ${generation}: physical ${name}`,
-          ).toEqual(shouldExist ? { name } : undefined)
+          oracleAssertion(`generation ${generation}: physical ${name}`, () =>
+            expect(
+              database
+                .prepare(`SELECT name FROM sqlite_master WHERE name = ?`)
+                .get(name),
+              `generation ${generation}: physical ${name}`,
+            ).toEqual(shouldExist ? { name } : undefined),
+          )
         }
         for (const catalog of scopedCatalogs) {
           const column =
@@ -284,17 +301,23 @@ describe(`SQLite resume snapshots`, () => {
               `SELECT COUNT(*) AS count FROM ${catalog} WHERE ${column} = ?`,
             )
             .get(physicalId) as { count: number }
-          expect(count.count, `generation ${generation}: ${catalog}`).toBe(
-            shouldExist
-              ? catalog === `collection_expected_keys`
-                ? history.rowCount
-                : 1
-              : 0,
+          oracleAssertion(`generation ${generation}: ${catalog}`, () =>
+            expect(count.count, `generation ${generation}: ${catalog}`).toBe(
+              shouldExist
+                ? catalog === `collection_expected_keys`
+                  ? history.rowCount
+                  : 1
+                : 0,
+            ),
           )
         }
         if (shouldExist) {
-          expect(captureContents(physicalId)).toEqual(
-            seededContents[generation],
+          oracleAssertion(
+            `expect(captureContents(physicalId)).toEqual( seededContents[generation], )`,
+            () =>
+              expect(captureContents(physicalId)).toEqual(
+                seededContents[generation],
+              ),
           )
         }
       }
@@ -306,37 +329,78 @@ describe(`SQLite resume snapshots`, () => {
       closeDatabasePreservingPrimary(database, primaryFailure)
     }
   }
-  it.each([
-    { oldClaim: `renew`, middleClaim: `renew`, rowCount: 2, checkAtMs: 1_170 },
-    {
-      oldClaim: `release`,
-      middleClaim: `renew`,
-      rowCount: 0,
-      checkAtMs: 1_170,
+  oracleProperty({
+    id: `sqlite-resume.retired-storage.cases`,
+    law: {
+      statement: `Retired storage remains exactly while a live cache claim or current head makes it reachable.`,
+      authority: `Existing SQLite resume-snapshot contract and docs/contributing/oracle-coverage.md SQLite persistence owner.`,
+      limits: `The unchanged finite histories and SQLite observation cuts.`,
     },
-    {
-      oldClaim: `renew`,
-      middleClaim: `release`,
-      rowCount: 2,
-      checkAtMs: 1_190,
-    },
-    {
-      oldClaim: `expire`,
-      middleClaim: `expire`,
-      rowCount: 0,
-      checkAtMs: 1_190,
-    },
-    { oldClaim: `renew`, middleClaim: `renew`, rowCount: 2, checkAtMs: 1_209 },
-    { oldClaim: `renew`, middleClaim: `renew`, rowCount: 2, checkAtMs: 1_210 },
-    { oldClaim: `renew`, middleClaim: `renew`, rowCount: 2, checkAtMs: 1_229 },
-    { oldClaim: `renew`, middleClaim: `renew`, rowCount: 2, checkAtMs: 1_230 },
-  ] as const)(
-    `collects only unclaimed retired storage after $oldClaim and $middleClaim`,
-    (...args: Parameters<typeof assertRetiredStorageHistory>) => {
-      oracleRoute(`case`)
-      return assertRetiredStorageHistory(...args)
-    },
-  )
+    owns: [`src/sqlite-core-adapter.ts`],
+    histories: [
+      {
+        oldClaim: `renew`,
+        middleClaim: `renew`,
+        rowCount: 2,
+        checkAtMs: 1_170,
+      },
+      {
+        oldClaim: `release`,
+        middleClaim: `renew`,
+        rowCount: 0,
+        checkAtMs: 1_170,
+      },
+      {
+        oldClaim: `renew`,
+        middleClaim: `release`,
+        rowCount: 2,
+        checkAtMs: 1_190,
+      },
+      {
+        oldClaim: `expire`,
+        middleClaim: `expire`,
+        rowCount: 0,
+        checkAtMs: 1_190,
+      },
+      {
+        oldClaim: `renew`,
+        middleClaim: `renew`,
+        rowCount: 2,
+        checkAtMs: 1_209,
+      },
+      {
+        oldClaim: `renew`,
+        middleClaim: `renew`,
+        rowCount: 2,
+        checkAtMs: 1_210,
+      },
+      {
+        oldClaim: `renew`,
+        middleClaim: `renew`,
+        rowCount: 2,
+        checkAtMs: 1_229,
+      },
+      {
+        oldClaim: `renew`,
+        middleClaim: `renew`,
+        rowCount: 2,
+        checkAtMs: 1_230,
+      },
+    ] as const,
+    driver: (history: RetiredStorageHistory, observe) =>
+      recordAssertionJudgment(
+        `sqlite-resume.retired-storage.cases`,
+        history,
+        observe,
+        () =>
+          ((...args: Parameters<typeof assertRetiredStorageHistory>) => {
+            return assertRetiredStorageHistory(...args)
+          })(history),
+      ),
+    model: recordedAssertionJudgment,
+    check: forwardAssertionJudgment,
+    timeout: 30000,
+  })
   const retiredStorageHistory = fc.record({
     oldClaim: fc.constantFrom<RetiredStorageHistory[`oldClaim`]>(
       `release`,
@@ -358,27 +422,30 @@ describe(`SQLite resume snapshots`, () => {
       1_230,
     ),
   })
-  const retiredStorageHistoryFixedSeed = oracleFixedSeed(2069, {
-    numRuns: oracleRuns(24),
+  oracleProperty({
+    id: `sqlite-resume.retired-storage`,
+    law: {
+      statement: `Retired generations remain exactly while a live cache claim or current head makes them reachable.`,
+      authority: `Existing SQLite resume-snapshot contract and docs/contributing/oracle-coverage.md SQLite persistence owner.`,
+      limits: `The unchanged three-generation grammar, retained contents and half-open clock cuts.`,
+    },
+    owns: [`src/sqlite-core-adapter.ts`],
+    histories: {
+      arbitrary: retiredStorageHistory,
+      runs: 24,
+      fixedSeeds: [2069],
+    },
+    driver: (history: RetiredStorageHistory, observe) =>
+      recordAssertionJudgment(
+        `sqlite-resume.retired-storage`,
+        history,
+        observe,
+        () => assertRetiredStorageHistory(history),
+      ),
+    model: recordedAssertionJudgment,
+    check: forwardAssertionJudgment,
+    timeout: 30000,
   })
-  fcTest.prop([retiredStorageHistory], retiredStorageHistoryFixedSeed)(
-    `checks retired storage reachability (fixed)`,
-    (...args: Parameters<typeof assertRetiredStorageHistory>) => {
-      oracleRoute(oracleRouteOf(retiredStorageHistoryFixedSeed))
-      return assertRetiredStorageHistory(...args)
-    },
-  )
-  const retiredStorageHistoryCampaign = oraclePropertyOptions(
-    24,
-    `sqlite-resume.retired-storage`,
-  )
-  fcTest.prop([retiredStorageHistory], retiredStorageHistoryCampaign)(
-    `checks retired storage reachability (random or replayed)`,
-    (...args: Parameters<typeof assertRetiredStorageHistory>) => {
-      oracleRoute(oracleRouteOf(retiredStorageHistoryCampaign))
-      return assertRetiredStorageHistory(...args)
-    },
-  )
 
   // A resume snapshot may pass its preliminary claim check and then wait to
   // enter SQLite's read transaction. The independent claim rule compares the
@@ -395,18 +462,51 @@ describe(`SQLite resume snapshots`, () => {
   // histories reconstruct both row-inclusion options at exact expiry.
   // Holding the real transaction before its claim query makes the second
   // check, rather than the wrapper's later publication guard, the checkpoint.
+  // rowKeys is a materialization hint at the generic adapter boundary. The
+  // concrete SQLite adapter promises exact typed-key projection while the
+  // same atomic read still certifies collection-wide resume facts. Keys below
+  // deliberately differ from value.id. These histories also cross a four-
+  // binding query cap, duplicate keys and includeRows:false precedence.
+  const rowSelections = [
+    `all`,
+    `empty`,
+    `missing`,
+    `one`,
+    `many`,
+    `duplicates`,
+    `mixed`,
+    `own-key`,
+    `over-bindings`,
+    `position-only`,
+    `positive-zero`,
+    `negative-zero`,
+    `zero-pair`,
+  ] as const
+  type RowSelection = (typeof rowSelections)[number]
   type ManagedClaimReadHistory = {
     elapsedMs: number
     includeRows: boolean
     peerDelayMs: number
     rowCount: number
+    rowSelection?: RowSelection
+    typedKeys?: boolean
+    bindingCap?: boolean
+    rowLabel?: string
   }
-  const assertManagedClaimReadHistory = async ({
-    elapsedMs,
-    includeRows,
-    peerDelayMs,
-    rowCount,
-  }: ManagedClaimReadHistory): Promise<void> => {
+  const assertManagedClaimReadHistory = async (
+    {
+      elapsedMs,
+      includeRows,
+      peerDelayMs,
+      rowCount,
+      rowSelection = `all`,
+      typedKeys = false,
+      bindingCap = false,
+      rowLabel = ``,
+    }: ManagedClaimReadHistory,
+    observe?: (checkpoint: string, value: unknown) => void,
+    scanAllThenFilter = false,
+  ): Promise<void> => {
     // The independent model uses half-open claim intervals. The peer's
     // interval starts later, so the first claim may expire while it stays live.
     const startAtMs = 1_000
@@ -416,14 +516,87 @@ describe(`SQLite resume snapshots`, () => {
     const peerExpiresAtMs = peerClaimsAtMs + claimTtlMs
     const readAtMs = firstExpiresAtMs + elapsedMs
     const firstClaimCanRead = readAtMs < firstExpiresAtMs
-    expect(peerClaimsAtMs).toBeLessThan(firstExpiresAtMs)
-    expect(readAtMs).toBeGreaterThanOrEqual(peerClaimsAtMs)
-    expect(readAtMs).toBeLessThan(peerExpiresAtMs)
+    oracleAssertion(
+      `expect(peerClaimsAtMs).toBeLessThan(firstExpiresAtMs)`,
+      () => expect(peerClaimsAtMs).toBeLessThan(firstExpiresAtMs),
+    )
+    oracleAssertion(
+      `expect(readAtMs).toBeGreaterThanOrEqual(peerClaimsAtMs)`,
+      () => expect(readAtMs).toBeGreaterThanOrEqual(peerClaimsAtMs),
+    )
+    oracleAssertion(`expect(readAtMs).toBeLessThan(peerExpiresAtMs)`, () =>
+      expect(readAtMs).toBeLessThan(peerExpiresAtMs),
+    )
     const rows = Array.from({ length: rowCount }, (_, index) => ({
       id: `retained-${index}`,
-      title: `Warm peer row ${index}`,
+      title: `Warm peer row ${index}${rowLabel ? `: ${rowLabel}` : ``}`,
     }))
-    const expectedFirstRows = includeRows ? rows : []
+    const keyedRows = rows.map((value, index) => ({
+      key: rowSelection.includes(`zero`)
+        ? index === 0
+          ? 0
+          : index === 1
+            ? -0
+            : `0`
+        : typedKeys
+          ? index === 0
+            ? 1
+            : index === 1
+              ? `1`
+              : `stored-third`
+          : value.id,
+      value,
+      metadata:
+        index === 0
+          ? { cached: true, ...(rowLabel ? { label: rowLabel } : {}) }
+          : index === 1
+            ? null
+            : undefined,
+    }))
+    const storageKeys = keyedRows.map(({ key }) => key)
+    const rowKeys =
+      rowSelection === `positive-zero`
+        ? [0]
+        : rowSelection === `negative-zero`
+          ? [-0]
+          : rowSelection === `zero-pair`
+            ? [0, -0]
+            : rowSelection === `all`
+              ? undefined
+              : rowSelection === `empty`
+                ? []
+                : rowSelection === `missing`
+                  ? [`absent`]
+                  : rowSelection === `duplicates`
+                    ? [
+                        storageKeys[0] ?? `absent`,
+                        storageKeys[1] ?? `absent`,
+                        `absent-a`,
+                        `absent-b`,
+                        storageKeys[0] ?? `absent`,
+                      ]
+                    : rowSelection === `mixed` ||
+                        rowSelection === `position-only`
+                      ? [1, `1`]
+                      : rowSelection === `own-key`
+                        ? [storageKeys[2] ?? `absent`]
+                        : rowSelection === `over-bindings`
+                          ? [
+                              1,
+                              `1`,
+                              ...Array.from(
+                                { length: 8 },
+                                (_, i) => `absent-${i}`,
+                              ),
+                            ]
+                          : rowSelection === `many`
+                            ? storageKeys.slice(0, 2)
+                            : [storageKeys[0] ?? `absent`]
+    const projectionInput = { storedRows: keyedRows, includeRows, rowKeys }
+    // Preserve the inherited fixture assertion on its original path. New
+    // typed-key projections use the shared unordered relation comparison.
+    const legacyRowOrder =
+      rowSelection === `all` && !typedKeys && !bindingCap && rowLabel === ``
 
     const database = new DatabaseSync(`:memory:`)
     let primaryFailure: unknown
@@ -435,6 +608,7 @@ describe(`SQLite resume snapshots`, () => {
     let observeHeldRead = false
     let metadataReads = 0
     let rowReads = 0
+    let materializedRows = 0
     const heldStatements: Array<{
       type: `query` | `run` | `exec`
       sql: string
@@ -444,6 +618,7 @@ describe(`SQLite resume snapshots`, () => {
     let observedStorageId = ``
     const driver: SQLiteDriver = {
       ...baseDriver,
+      ...(bindingCap ? { maxBoundParameters: 8 } : {}),
       transaction: (operation) =>
         baseDriver.transaction(async (transactionDriver) => {
           if (holdTransaction) {
@@ -453,13 +628,49 @@ describe(`SQLite resume snapshots`, () => {
           }
           return operation({
             ...transactionDriver,
-            query: (sql, params) => {
+            // Setup transactions keep the root cap. The judged read receives
+            // a tighter loan, so using only the root cap is distinguishable.
+            ...(bindingCap
+              ? { maxBoundParameters: observeHeldRead ? 4 : 8 }
+              : {}),
+            query: async <T>(sql: string, params?: ReadonlyArray<unknown>) => {
+              const isRowDataRead =
+                observeHeldRead &&
+                sql.includes(rowTable) &&
+                /^\s*SELECT\b/i.test(sql)
               if (observeHeldRead) {
                 heldStatements.push({ type: `query`, sql, params })
                 if (sql.includes(`FROM collection_metadata`)) metadataReads++
                 if (sql.includes(rowTable)) rowReads++
               }
-              return transactionDriver.query(sql, params)
+              // This mutant preserves returned values while retaining the
+              // original full materialization cost beneath the adapter API.
+              const data =
+                isRowDataRead && scanAllThenFilter && rowKeys !== undefined
+                  ? await transactionDriver.query<T>(
+                      `SELECT key, value, metadata, row_version FROM "${rowTable}"`,
+                    )
+                  : await transactionDriver.query<T>(sql, params)
+              if (isRowDataRead)
+                materializedRows += data.filter(
+                  (row) =>
+                    row !== null &&
+                    typeof row === `object` &&
+                    `key` in row &&
+                    `value` in row,
+                ).length
+              if (isRowDataRead && scanAllThenFilter && rowKeys !== undefined) {
+                const encoded = new Set(rowKeys.map(encodePersistedStorageKey))
+                return data.filter(
+                  (row) =>
+                    row !== null &&
+                    typeof row === `object` &&
+                    `key` in row &&
+                    typeof row.key === `string` &&
+                    encoded.has(row.key),
+                )
+              }
+              return data
             },
             run: (sql, params) => {
               if (observeHeldRead) {
@@ -487,7 +698,9 @@ describe(`SQLite resume snapshots`, () => {
       observedStorageId = storageId
       // The model does not use the adapter's returned expiry to decide whether
       // this read is legal.
-      expect(first.expiresAtMs).toBe(firstExpiresAtMs)
+      oracleAssertion(`expect(first.expiresAtMs).toBe(firstExpiresAtMs)`, () =>
+        expect(first.expiresAtMs).toBe(firstExpiresAtMs),
+      )
       rowTable = createPersistedTableName(storageId, `c`)
       const resume = { offset: `warm-peer-offset` }
       await adapter.applyCommittedTx(
@@ -502,10 +715,17 @@ describe(`SQLite resume snapshots`, () => {
           seq: 1,
           rowVersion: 1,
           cacheGenerationClaimId: first.claimId,
-          mutations: rows.map((row) => ({
+          rowMetadataMutations: keyedRows
+            .filter(({ metadata }) => metadata !== undefined)
+            .map(({ key, metadata }) => ({
+              type: `set` as const,
+              key,
+              value: metadata,
+            })),
+          mutations: keyedRows.map(({ key, value }) => ({
             type: `insert` as const,
-            key: row.id,
-            value: row,
+            key,
+            value,
           })),
           collectionMetadataMutations: [
             { type: `set`, key: `resume`, value: resume },
@@ -514,22 +734,32 @@ describe(`SQLite resume snapshots`, () => {
       )
       now = peerClaimsAtMs
       const warm = await adapter.claimCacheGeneration(logicalId)
-      expect(warm.storageCollectionId).toBe(storageId)
-      expect(warm.claimId).not.toBe(first.claimId)
-      expect(warm.expiresAtMs).toBe(peerExpiresAtMs)
+      oracleAssertion(`expect(warm.storageCollectionId).toBe(storageId)`, () =>
+        expect(warm.storageCollectionId).toBe(storageId),
+      )
+      oracleAssertion(`expect(warm.claimId).not.toBe(first.claimId)`, () =>
+        expect(warm.claimId).not.toBe(first.claimId),
+      )
+      oracleAssertion(`expect(warm.expiresAtMs).toBe(peerExpiresAtMs)`, () =>
+        expect(warm.expiresAtMs).toBe(peerExpiresAtMs),
+      )
 
       holdTransaction = true
       observeHeldRead = true
+      // A variable keeps the optional proposal structurally assignable before
+      // production knows rowKeys; the unchanged adapter reaches a semantic RED.
+      const readOptions = {
+        includeRows,
+        rowKeys,
+        cacheGenerationClaimId: first.claimId,
+      }
       read = adapter.loadResumeSnapshot(
         {
           kind: `managed`,
           storageCollectionId: storageId,
           claimId: first.claimId,
         },
-        {
-          includeRows,
-          cacheGenerationClaimId: first.claimId,
-        },
+        readOptions,
       )
       void read.catch(() => undefined)
       await reachCheckpoint(
@@ -545,34 +775,105 @@ describe(`SQLite resume snapshots`, () => {
             sql.includes(observedStorageId) ||
             params?.includes(observedStorageId),
         )
+      let successfulSnapshot:
+        Awaited<ReturnType<typeof adapter.loadResumeSnapshot>> | undefined
       if (!firstClaimCanRead) {
-        await expect(read).rejects.toThrow(
-          `Persisted cache claim is no longer active`,
+        await oracleAssertion(
+          `expect(read).rejects.toThrow( 'Persisted cache claim is no longer active', )`,
+          () =>
+            expect(read).rejects.toThrow(
+              `Persisted cache claim is no longer active`,
+            ),
         )
-        expect(generationStatements()).toHaveLength(1)
-        expect(generationStatements()[0]).toMatchObject({ type: `query` })
-        expect(generationStatements()[0]?.sql).toContain(
-          `cache_generation_claim`,
+        oracleAssertion(`expect(generationStatements()).toHaveLength(1)`, () =>
+          expect(generationStatements()).toHaveLength(1),
         )
-        expect(metadataReads).toBe(0)
-        expect(rowReads).toBe(0)
+        oracleAssertion(
+          `expect(generationStatements()[0]).toMatchObject({ type: 'query' })`,
+          () =>
+            expect(generationStatements()[0]).toMatchObject({ type: `query` }),
+        )
+        oracleAssertion(
+          `expect(generationStatements()[0]?.sql).toContain( 'cache_generation_claim', )`,
+          () =>
+            expect(generationStatements()[0]?.sql).toContain(
+              `cache_generation_claim`,
+            ),
+        )
+        oracleAssertion(`expect(metadataReads).toBe(0)`, () =>
+          expect(metadataReads).toBe(0),
+        )
+        oracleAssertion(`expect(rowReads).toBe(0)`, () =>
+          expect(rowReads).toBe(0),
+        )
       } else {
         const snapshot = await read
-        expect(generationStatements()[0]).toMatchObject({ type: `query` })
-        expect(generationStatements()[0]?.sql).toContain(
-          `cache_generation_claim`,
+        successfulSnapshot = snapshot
+        if (
+          typedKeys &&
+          rowCount === 3 &&
+          bindingCap &&
+          (rowSelection === `position-only` ? !includeRows : includeRows)
         )
-        expect(snapshot.rows.map(({ value }) => value)).toEqual(
-          expectedFirstRows,
+          observe?.(`reach`, `key projection ${rowSelection}`)
+        oracleAssertion(
+          `expect(generationStatements()[0]).toMatchObject({ type: 'query' })`,
+          () =>
+            expect(generationStatements()[0]).toMatchObject({ type: `query` }),
         )
-        expect(snapshot.collectionMetadata).toEqual([
-          { key: `resume`, value: resume },
-        ])
-        expect(metadataReads).toBeGreaterThan(0)
-        if (includeRows) {
-          expect(rowReads).toBeGreaterThan(0)
-        } else {
-          expect(rowReads).toBe(0)
+        oracleAssertion(
+          `expect(generationStatements()[0]?.sql).toContain( 'cache_generation_claim', )`,
+          () =>
+            expect(generationStatements()[0]?.sql).toContain(
+              `cache_generation_claim`,
+            ),
+        )
+        const rowJudgment = checkResumeRowProjection(
+          projectionInput,
+          snapshot,
+          undefined,
+          materializedRows,
+        )
+        oracleAssertion(`requested typed storage rows and work`, () =>
+          expect(
+            rowJudgment,
+            rowJudgment.kind === `violation`
+              ? rowJudgment.difference
+              : undefined,
+          ).toEqual({ kind: `pass` }),
+        )
+        if (legacyRowOrder)
+          oracleAssertion(`unfiltered snapshot rows`, () =>
+            expect(snapshot.rows.map(({ value }) => value)).toEqual(
+              includeRows ? rows : [],
+            ),
+          )
+        if (bindingCap)
+          oracleAssertion(`row queries respect the binding cap`, () =>
+            expect(
+              heldStatements
+                .filter(({ sql }) => sql.includes(rowTable))
+                .every(({ params }) => (params?.length ?? 0) <= 4),
+            ).toBe(true),
+          )
+        oracleAssertion(
+          `expect(snapshot.collectionMetadata).toEqual([ { key: 'resume', value: resume }, ])`,
+          () =>
+            expect(snapshot.collectionMetadata).toEqual([
+              { key: `resume`, value: resume },
+            ]),
+        )
+        oracleAssertion(`expect(metadataReads).toBeGreaterThan(0)`, () =>
+          expect(metadataReads).toBeGreaterThan(0),
+        )
+        if (includeRows && (rowKeys === undefined || rowKeys.length > 0)) {
+          oracleAssertion(`expect(rowReads).toBeGreaterThan(0)`, () =>
+            expect(rowReads).toBeGreaterThan(0),
+          )
+        } else if (!includeRows) {
+          oracleAssertion(`expect(rowReads).toBe(0)`, () =>
+            expect(rowReads).toBe(0),
+          )
         }
       }
       observeHeldRead = false
@@ -586,10 +887,32 @@ describe(`SQLite resume snapshots`, () => {
           cacheGenerationClaimId: warm.claimId,
         },
       )
-      expect(peerSnapshot.rows.map(({ value }) => value)).toEqual(rows)
-      expect(peerSnapshot.collectionMetadata).toEqual([
-        { key: `resume`, value: resume },
-      ])
+      if (successfulSnapshot)
+        oracleAssertion(
+          `key projection preserves atomic resume certification`,
+          () =>
+            expect(
+              checkResumeRowProjection(
+                projectionInput,
+                successfulSnapshot,
+                peerSnapshot,
+                materializedRows,
+              ),
+            ).toEqual({ kind: `pass` }),
+        )
+      if (legacyRowOrder)
+        oracleAssertion(
+          `expect(peerSnapshot.rows.map(({ value }) => value)).toEqual(rows)`,
+          () =>
+            expect(peerSnapshot.rows.map(({ value }) => value)).toEqual(rows),
+        )
+      oracleAssertion(
+        `expect(peerSnapshot.collectionMetadata).toEqual([ { key: 'resume', value: resume }, ])`,
+        () =>
+          expect(peerSnapshot.collectionMetadata).toEqual([
+            { key: `resume`, value: resume },
+          ]),
+      )
     } catch (error) {
       primaryFailure = error
       throw error
@@ -600,53 +923,139 @@ describe(`SQLite resume snapshots`, () => {
     }
   }
 
-  it.each([
-    { clockCut: `before expiry`, elapsedMs: -1, includeRows: false },
-    { clockCut: `before expiry`, elapsedMs: -1, includeRows: true },
-    { clockCut: `at expiry`, elapsedMs: 0, includeRows: false },
-    { clockCut: `at expiry`, elapsedMs: 0, includeRows: true },
-    { clockCut: `after expiry`, elapsedMs: 1, includeRows: false },
-    { clockCut: `after expiry`, elapsedMs: 1, includeRows: true },
-  ])(
-    `checks a cache claim $clockCut inside a resume transaction with includeRows=$includeRows`,
-    ({ elapsedMs, includeRows }) => {
-      oracleRoute(`case`)
-      return assertManagedClaimReadHistory({
-        elapsedMs,
-        includeRows,
-        peerDelayMs: 50,
-        rowCount: 1,
-      })
+  oracleProperty({
+    id: `sqlite-resume.managed-claim-read.cases`,
+    law: {
+      statement: `Managed resume reads use their in-transaction claim expiry and leave a later live peer intact.`,
+      authority: `Existing SQLite resume-snapshot contract and docs/contributing/oracle-coverage.md SQLite persistence owner.`,
+      limits: `The unchanged finite histories and SQLite observation cuts.`,
     },
-  )
+    owns: [`src/sqlite-core-adapter.ts`],
+    histories: [
+      { clockCut: `before expiry`, elapsedMs: -1, includeRows: false },
+      { clockCut: `before expiry`, elapsedMs: -1, includeRows: true },
+      { clockCut: `at expiry`, elapsedMs: 0, includeRows: false },
+      { clockCut: `at expiry`, elapsedMs: 0, includeRows: true },
+      { clockCut: `after expiry`, elapsedMs: 1, includeRows: false },
+      { clockCut: `after expiry`, elapsedMs: 1, includeRows: true },
+    ],
+    driver: (
+      history: { clockCut: string; elapsedMs: number; includeRows: boolean },
+      observe,
+    ) =>
+      recordAssertionJudgment(
+        `sqlite-resume.managed-claim-read.cases`,
+        history,
+        observe,
+        () =>
+          (({ elapsedMs, includeRows }) => {
+            return assertManagedClaimReadHistory({
+              elapsedMs,
+              includeRows,
+              peerDelayMs: 50,
+              rowCount: 1,
+            })
+          })(history),
+      ),
+    model: recordedAssertionJudgment,
+    check: forwardAssertionJudgment,
+    timeout: 30000,
+  })
 
   const managedClaimReadHistory = fc.record({
     elapsedMs: fc.constantFrom(-9, -1, 0, 1, 9),
     includeRows: fc.boolean(),
     peerDelayMs: fc.integer({ min: 10, max: 80 }),
     rowCount: fc.integer({ min: 0, max: 3 }),
+    rowSelection: fc.constantFrom(...rowSelections),
+    typedKeys: fc.boolean(),
+    bindingCap: fc.boolean(),
+    rowLabel: fc.string({ maxLength: 12 }),
   })
-  const managedClaimReadHistoryFixedSeed = oracleFixedSeed(2056, {
-    numRuns: oracleRuns(30),
+  const requiredKeySelection = new WeakMap<ManagedClaimReadHistory, string>()
+  const keyedConstructions = rowSelections.flatMap((selection) =>
+    Array.from({ length: 5 }, (_, index) => ({
+      name: `key projection ${selection} construction ${index + 1}`,
+      enters: [`key projection ${selection}`],
+      build: (history: ManagedClaimReadHistory): ManagedClaimReadHistory => {
+        const built = {
+          ...history,
+          rowSelection: selection,
+          typedKeys: true,
+          bindingCap: true,
+          rowCount: 3,
+          // Keep randomized payloads, peer timing and both valid live cuts.
+          elapsedMs: history.elapsedMs < 0 ? history.elapsedMs : -1,
+          includeRows: selection !== `position-only`,
+        }
+        requiredKeySelection.set(built, `key projection ${selection}`)
+        return built
+      },
+    })),
+  )
+  oracleProperty({
+    id: `sqlite-resume.managed-claim-read`,
+    law: {
+      statement: `Managed resume reads use their in-transaction claim expiry, project requested typed storage keys in SQLite without changing atomic resume certification, and leave a later live peer intact.`,
+      authority: `Existing SQLite resume-snapshot contract; additive rowKeys option's specified SQLite projection semantics introduced by this repair; docs/contributing/oracle-coverage.md SQLite persistence owner.`,
+      limits: `Zero-to-three stored rows, typed keys independent of value.id, a four-binding query cap, inclusion and claim expiry at the held SQLite transaction cut. Generic adapters may return extra rows for the hint; this exact projection law belongs to SQLiteCore.`,
+    },
+    owns: [`src/sqlite-core-adapter.ts`],
+    histories: {
+      arbitrary: managedClaimReadHistory,
+      runs: 30,
+      fixedSeeds: [2056],
+      states: rowSelections.map((selection) => `key projection ${selection}`),
+      constructed: keyedConstructions,
+    },
+    driver: (history: ManagedClaimReadHistory, observe) =>
+      recordAssertionJudgment(
+        `sqlite-resume.managed-claim-read`,
+        history,
+        observe,
+        () => assertManagedClaimReadHistory(history, observe),
+      ),
+    model: recordedAssertionJudgment,
+    check: (history, trace, judgment) => {
+      if (judgment.kind !== `pass`) return judgment
+      const state = requiredKeySelection.get(history)
+      if (
+        state &&
+        !trace.some(
+          (entry) => entry.checkpoint === `reach` && entry.value === state,
+        )
+      )
+        return violation(
+          `key projection reach`,
+          `missing ${state}`,
+          `key projection reach`,
+        )
+      return judgment
+    },
+    calibrations: [
+      ...keyedConstructions.map((builder) => ({
+        name: `${builder.name} cannot omit its state`,
+        history: { constructed: builder.name },
+        law: `key projection reach`,
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.filter((entry) => entry.checkpoint !== `reach`),
+      })),
+      {
+        name: `rejects a full SQL read hidden behind filtered output`,
+        history: { constructed: `key projection one construction 1` },
+        law: `sqlite-resume.managed-claim-read`,
+        difference: `rowKeys query materialized 3 stored rows; expected 1`,
+        driver: (history, observe) =>
+          recordAssertionJudgment(
+            `sqlite-resume.managed-claim-read`,
+            history,
+            observe,
+            () => assertManagedClaimReadHistory(history, observe, true),
+          ),
+      },
+    ],
+    timeout: 30000,
   })
-  fcTest.prop([managedClaimReadHistory], managedClaimReadHistoryFixedSeed)(
-    `checks generated managed-claim read histories (fixed)`,
-    (...args: Parameters<typeof assertManagedClaimReadHistory>) => {
-      oracleRoute(oracleRouteOf(managedClaimReadHistoryFixedSeed))
-      return assertManagedClaimReadHistory(...args)
-    },
-  )
-  const managedClaimReadHistoryCampaign = oraclePropertyOptions(
-    30,
-    `sqlite-resume.managed-claim-read`,
-  )
-  fcTest.prop([managedClaimReadHistory], managedClaimReadHistoryCampaign)(
-    `checks generated managed-claim read histories (random or replayed)`,
-    (...args: Parameters<typeof assertManagedClaimReadHistory>) => {
-      oracleRoute(oracleRouteOf(managedClaimReadHistoryCampaign))
-      return assertManagedClaimReadHistory(...args)
-    },
-  )
 
   const startupHistoryArbitrary = fc.record({
     baselineSize: fc.integer({ min: 1, max: 3 }),
@@ -751,7 +1160,9 @@ describe(`SQLite resume snapshots`, () => {
         for (let attempt = 0; attempt < 20; attempt++) {
           await Promise.resolve()
         }
-        expect(managedPersistenceSettled).toBe(false)
+        oracleAssertion(`expect(managedPersistenceSettled).toBe(false)`, () =>
+          expect(managedPersistenceSettled).toBe(false),
+        )
       } else if (history.transition === `raw-delete`) {
         const tableName = createPersistedTableName(collectionId, `c`)
         await driver.run(`DELETE FROM "${tableName}" WHERE key = ?`, [
@@ -778,7 +1189,9 @@ describe(`SQLite resume snapshots`, () => {
               ...(history.transition === `managed-insert` ? [managedRow] : []),
             ].sort((left, right) => left.id.localeCompare(right.id))
 
-      expectStartupRows(visibleRows, expectedRows)
+      oracleAssertion(`startup rows`, () =>
+        expectStartupRows(visibleRows, expectedRows),
+      )
       if (history.transition === `managed-insert`) {
         const durableRows = (
           await loadResumeSnapshot({
@@ -790,19 +1203,25 @@ describe(`SQLite resume snapshots`, () => {
           .sort((left, right) =>
             String(left.id).localeCompare(String(right.id)),
           )
-        expect(durableRows).toEqual(expectedRows)
+        oracleAssertion(`expect(durableRows).toEqual(expectedRows)`, () =>
+          expect(durableRows).toEqual(expectedRows),
+        )
       }
       if (history.transition === `raw-delete`) {
-        expect(
-          (
-            await loadResumeSnapshot({
-              kind: `eager`,
-              collectionId: collectionId,
-            })
-          ).keySet,
-        ).toEqual({
-          status: `incompatible`,
-        })
+        await oracleAssertion(
+          `expect( ( await loadResumeSnapshot({ kind: 'eager', collectionId: collectionId, }) ).keySet, ).toEqu`,
+          async () =>
+            expect(
+              (
+                await loadResumeSnapshot({
+                  kind: `eager`,
+                  collectionId: collectionId,
+                })
+              ).keySet,
+            ).toEqual({
+              status: `incompatible`,
+            }),
+        )
       }
     } catch (error) {
       primaryFailure = error
@@ -817,18 +1236,45 @@ describe(`SQLite resume snapshots`, () => {
     }
   }
 
-  it(`fixed startup corpus reaches every baseline size and transition`, () => {
-    oracleRoute(`fixed history`)
-    const histories = fc.sample(
-      startupHistoryArbitrary,
-      oracleFixedSeed(1659, { numRuns: 12 }),
-    )
-    expect(new Set(histories.map(({ baselineSize }) => baselineSize))).toEqual(
-      new Set([1, 2, 3]),
-    )
-    expect(new Set(histories.map(({ transition }) => transition))).toEqual(
-      new Set([`none`, `managed-insert`, `raw-delete`]),
-    )
+  oracleProperty({
+    id: `sqlite-resume.startup-corpus`,
+    law: {
+      statement: `The existing fixed startup corpus reaches each baseline size and transition.`,
+      authority: `Existing SQLite resume-snapshot contract and docs/contributing/oracle-coverage.md SQLite persistence owner.`,
+      limits: `The unchanged seed1659 twelve-history generator calibration.`,
+    },
+    owns: [`src/sqlite-core-adapter.ts`],
+    histories: [{ name: `startup corpus` }],
+    driver: (history: { name: string }, observe) =>
+      recordAssertionJudgment(
+        `sqlite-resume.startup-corpus`,
+        history,
+        observe,
+        () =>
+          (() => {
+            const histories = fc.sample(startupHistoryArbitrary, {
+              seed: 1659,
+              numRuns: 12,
+            })
+            oracleAssertion(
+              `expect(new Set(histories.map(({ baselineSize }) => baselineSize))).toEqual( new Set([1, 2, 3]), )`,
+              () =>
+                expect(
+                  new Set(histories.map(({ baselineSize }) => baselineSize)),
+                ).toEqual(new Set([1, 2, 3])),
+            )
+            oracleAssertion(
+              `expect(new Set(histories.map(({ transition }) => transition))).toEqual( new Set(['none', 'managed-in`,
+              () =>
+                expect(
+                  new Set(histories.map(({ transition }) => transition)),
+                ).toEqual(new Set([`none`, `managed-insert`, `raw-delete`])),
+            )
+          })(),
+      ),
+    model: recordedAssertionJudgment,
+    check: forwardAssertionJudgment,
+    timeout: 30000,
   })
 
   // A resume token may continue only the baseline that established its
@@ -858,187 +1304,208 @@ describe(`SQLite resume snapshots`, () => {
     legacySchema: fc.boolean(),
     steps: progressSteps,
   })
-  const runProgressCampaign = async (
-    parameters: ReturnType<typeof oraclePropertyOptions>,
-  ) => {
-    const reach = createOracleReach(`sqlite-resume.source-progress`, [
-      `discontinuous commit`,
-      `matching commit after discontinuity`,
-      `replacement after discontinuity`,
-      `duplicate source position`,
-      `legacy source progress column added`,
-    ])
-    oracleRoute(oracleRouteOf(parameters))
-    await fc.assert(
-      fc.asyncProperty(
-        progressHistory,
-        async ({ legacySchema, steps: history }) => {
-          reach.beginHistory()
-          const database = new DatabaseSync(`:memory:`)
-          let primary: unknown
-          try {
-            let adapter = new SQLiteCorePersistenceAdapter({
-              driver: createDriver(database),
-            })
-            const target = {
-              kind: `eager` as const,
-              collectionId: `source-progress`,
-            }
-            if (legacySchema) {
-              await adapter.loadResumeSnapshot(target)
-              database.exec(
-                `ALTER TABLE collection_version DROP COLUMN source_progress_incompatible`,
-              )
-              adapter = new SQLiteCorePersistenceAdapter({
-                driver: createDriver(database),
-              })
-              await adapter.loadResumeSnapshot(target)
-              reach.reach(`legacy source progress column added`)
-            }
-            const tokens = [`initial`]
-            let current = `initial`
-            // Model-only path: each edge must begin where its predecessor ended.
-            let edges: Array<{ from: string; to: string }> = []
-            const coherent = () =>
-              edges.every(
-                (edge, index) =>
-                  index === 0 || edge.from === edges[index - 1]!.to,
-              )
-            const steps: Array<ProgressStep> = [
-              { kind: `snapshot`, pick: 0 },
-              ...history,
-            ]
-            for (const [index, step] of steps.entries()) {
-              const wasCoherent = coherent()
-              const previous =
-                step.kind === `stale` || step.kind === `duplicate`
-                  ? tokens[step.pick % tokens.length]!
-                  : current
-              const next =
-                step.kind === `empty` || step.kind === `duplicate`
-                  ? current
-                  : `position-${index}`
-              if (step.kind === `duplicate`)
-                reach.reach(`duplicate source position`)
-              if (step.kind === `snapshot`) {
-                if (!wasCoherent) reach.reach(`replacement after discontinuity`)
-                edges = [{ from: previous, to: next }]
-              } else {
-                if (previous !== current && next !== current)
-                  reach.reach(`discontinuous commit`)
-                if (!wasCoherent && previous === current)
-                  reach.reach(`matching commit after discontinuity`)
-                // Re-delivering the same source position is idempotent; it
-                // contributes no new edge and cannot repair an earlier gap.
-                if (next !== current) edges.push({ from: previous, to: next })
-              }
-              // The baseline adapter ignores this proposed optional field. Keeping
-              // it on a structurally assignable transaction lets the pre-edit RED
-              // reach the semantic comparison instead of failing type/setup.
-              const tx = {
-                txId: `progress-${index}`,
-                term: 1,
-                seq: index + 1,
-                rowVersion: index + 1,
-                truncate: step.kind === `snapshot`,
-                sourceProgress: { key: `source-progress`, previous },
-                mutations:
-                  step.kind === `empty`
-                    ? []
-                    : [
-                        {
-                          type: `insert` as const,
-                          key: `row`,
-                          value: { id: `row`, label: next },
-                        },
-                      ],
-                collectionMetadataMutations: [
-                  { type: `set` as const, key: `source-progress`, value: next },
+  type ProgressHistory = { legacySchema: boolean; steps: Array<ProgressStep> }
+  async function runProgressHistory(
+    { legacySchema, steps: history }: ProgressHistory,
+    observe: (checkpoint: string, value: unknown) => void,
+  ) {
+    const database = new DatabaseSync(`:memory:`)
+    let primary: unknown
+    try {
+      let adapter = new SQLiteCorePersistenceAdapter({
+        driver: createDriver(database),
+      })
+      const target = {
+        kind: `eager` as const,
+        collectionId: `source-progress`,
+      }
+      if (legacySchema) {
+        await adapter.loadResumeSnapshot(target)
+        database.exec(
+          `ALTER TABLE collection_version DROP COLUMN source_progress_incompatible`,
+        )
+        adapter = new SQLiteCorePersistenceAdapter({
+          driver: createDriver(database),
+        })
+        await adapter.loadResumeSnapshot(target)
+        observe(`reach`, `legacy source progress column added`)
+      }
+      const tokens = [`initial`]
+      let current = `initial`
+      // Model-only path: each edge must begin where its predecessor ended.
+      let edges: Array<{ from: string; to: string }> = []
+      const coherent = () =>
+        edges.every(
+          (edge, index) => index === 0 || edge.from === edges[index - 1]!.to,
+        )
+      const steps: Array<ProgressStep> = [
+        { kind: `snapshot`, pick: 0 },
+        ...history,
+      ]
+      for (const [index, step] of steps.entries()) {
+        const wasCoherent = coherent()
+        const previous =
+          step.kind === `stale` || step.kind === `duplicate`
+            ? tokens[step.pick % tokens.length]!
+            : current
+        const next =
+          step.kind === `empty` || step.kind === `duplicate`
+            ? current
+            : `position-${index}`
+        if (step.kind === `duplicate`)
+          observe(`reach`, `duplicate source position`)
+        if (step.kind === `snapshot`) {
+          if (!wasCoherent) observe(`reach`, `replacement after discontinuity`)
+          edges = [{ from: previous, to: next }]
+        } else {
+          if (previous !== current && next !== current)
+            observe(`reach`, `discontinuous commit`)
+          if (!wasCoherent && previous === current)
+            observe(`reach`, `matching commit after discontinuity`)
+          // Re-delivering the same source position is idempotent; it
+          // contributes no new edge and cannot repair an earlier gap.
+          if (next !== current) edges.push({ from: previous, to: next })
+        }
+        // The baseline adapter ignores this proposed optional field. Keeping
+        // it on a structurally assignable transaction lets the pre-edit RED
+        // reach the semantic comparison instead of failing type/setup.
+        const tx = {
+          txId: `progress-${index}`,
+          term: 1,
+          seq: index + 1,
+          rowVersion: index + 1,
+          truncate: step.kind === `snapshot`,
+          sourceProgress: { key: `source-progress`, previous },
+          mutations:
+            step.kind === `empty`
+              ? []
+              : [
+                  {
+                    type: `insert` as const,
+                    key: `row`,
+                    value: { id: `row`, label: next },
+                  },
                 ],
-              }
-              await adapter.applyCommittedTx(target, tx)
-              const observation = await adapter.loadResumeSnapshot(target)
-              expect(
-                observation.sourceProgressCompatible,
-                `source progress at step ${index}: ${JSON.stringify(steps.slice(0, index + 1))}`,
-              ).toBe(coherent())
-              // Physical key integrity and source continuity are separate laws.
-              // A broken source path must not quarantine an intact cached set.
-              expect(observation.keySet).toEqual({ status: `consistent` })
-              expect(
-                observation.collectionMetadata.find(
-                  ({ key }) => key === `source-progress`,
-                )?.value,
-              ).toBe(next)
-              current = next
-              tokens.push(next)
-            }
-          } catch (error) {
-            primary = error
-          } finally {
-            closeDatabasePreservingPrimary(database, primary)
-          }
-        },
-      ),
-      parameters,
-    )
-    console.info(`source progress reach`, Object.fromEntries(reach.counts()))
-    reach.assertReached()
+          collectionMetadataMutations: [
+            { type: `set` as const, key: `source-progress`, value: next },
+          ],
+        }
+        await adapter.applyCommittedTx(target, tx)
+        const observation = await adapter.loadResumeSnapshot(target)
+        oracleAssertion(
+          `source progress at step ${index}: ${JSON.stringify(steps.slice(0, index + 1))}`,
+          () =>
+            expect(
+              observation.sourceProgressCompatible,
+              `source progress at step ${index}: ${JSON.stringify(steps.slice(0, index + 1))}`,
+            ).toBe(coherent()),
+        )
+        // Physical key integrity and source continuity are separate laws.
+        // A broken source path must not quarantine an intact cached set.
+        oracleAssertion(
+          `expect(observation.keySet).toEqual({ status: 'consistent' })`,
+          () => expect(observation.keySet).toEqual({ status: `consistent` }),
+        )
+        oracleAssertion(
+          `expect( observation.collectionMetadata.find( ({ key }) => key === 'source-progress', )?.value, ).toB`,
+          () =>
+            expect(
+              observation.collectionMetadata.find(
+                ({ key }) => key === `source-progress`,
+              )?.value,
+            ).toBe(next),
+        )
+        current = next
+        tokens.push(next)
+      }
+    } catch (error) {
+      primary = error
+    } finally {
+      closeDatabasePreservingPrimary(database, primary)
+    }
   }
-  it.skipIf(oracleReplayRequested())(
-    `preserves source progress evidence (fixed seed)`,
-    () => {
-      return runProgressCampaign(
-        oracleFixedSeed(2281, { numRuns: oracleRuns(80) }),
-      )
+  oracleProperty({
+    id: `sqlite-resume.source-progress`,
+    law: {
+      statement: `A resume token follows a coherent baseline lineage until an authoritative replacement restores a discontinuity.`,
+      authority: `Existing SQLite resume-snapshot contract and docs/contributing/oracle-coverage.md SQLite persistence owner.`,
+      limits: `The unchanged bounded step grammar, legacy schema receiving path and original five reach obligations.`,
     },
-  )
-  oracleReplayTest(it, `sqlite-resume.source-progress`)(
-    `preserves source progress evidence (random or replayed)`,
-    () => {
-      return runProgressCampaign(
-        oraclePropertyOptions(80, `sqlite-resume.source-progress`),
-      )
+    owns: [`src/sqlite-core-adapter.ts`],
+    histories: {
+      arbitrary: progressHistory,
+      runs: 80,
+      fixedSeeds: [2281],
+      states: [
+        `discontinuous commit`,
+        `matching commit after discontinuity`,
+        `replacement after discontinuity`,
+        `duplicate source position`,
+        `legacy source progress column added`,
+      ],
+      constructed: [
+        {
+          name: `existing source-progress reach sequence`,
+          enters: [
+            `discontinuous commit`,
+            `matching commit after discontinuity`,
+            `replacement after discontinuity`,
+            `duplicate source position`,
+            `legacy source progress column added`,
+          ],
+          build: (history: ProgressHistory) => ({
+            legacySchema: true,
+            steps: [
+              { kind: `stale` as const, pick: 0 },
+              { kind: `advance` as const, pick: 0 },
+              { kind: `snapshot` as const, pick: 0 },
+              { kind: `duplicate` as const, pick: 0 },
+              ...history.steps,
+            ].slice(0, 16),
+          }),
+        },
+      ],
     },
-  )
+    driver: (history: ProgressHistory, observe) =>
+      recordAssertionJudgment(
+        `sqlite-resume.source-progress`,
+        history,
+        observe,
+        () => runProgressHistory(history, observe),
+      ),
+    model: recordedAssertionJudgment,
+    check: forwardAssertionJudgment,
+    timeout: 30000,
+  })
 
   // The retired-storage and managed-claim checks compare production with independent
   // models of retained generations and claim intervals. The fixed and generated
   // cases share those checks. The startup grammar is the generator whose coverage
   // the fixed startup corpus calibrates.
-  declareOracle({
+  oracleProperty({
+    id: `sqlite-resume.startup-generation`,
+    law: {
+      statement: `Local-only startup preserves its managed persisted baseline through the existing startup transitions.`,
+      authority: `Existing SQLite resume-snapshot contract and docs/contributing/oracle-coverage.md SQLite persistence owner.`,
+      limits: `The unchanged one-to-three-row startup grammar at held metadata and hydration snapshot cuts.`,
+    },
     owns: [`src/sqlite-core-adapter.ts`],
-    check: [
-      assertRetiredStorageHistory,
-      assertManagedClaimReadHistory,
-      runProgressCampaign,
-    ],
-    model: [expectedRetainedGenerations],
-    grammar: [startupHistoryArbitrary, progressHistory],
-  })
-
-  const startupHistoryFixedSeed = oracleFixedSeed(1659, {
-    numRuns: oracleRuns(12),
-  })
-  fcTest.prop([startupHistoryArbitrary], startupHistoryFixedSeed)(
-    `preserves local-only startup histories across managed generation advancement (fixed)`,
-    (...args: Parameters<typeof assertStartupHistory>) => {
-      oracleRoute(oracleRouteOf(startupHistoryFixedSeed))
-      return assertStartupHistory(...args)
+    histories: {
+      arbitrary: startupHistoryArbitrary,
+      runs: 12,
+      fixedSeeds: [1659],
     },
-  )
-
-  const startupHistoryCampaign = oraclePropertyOptions(
-    12,
-    `sqlite-resume.startup-generation`,
-  )
-  fcTest.prop([startupHistoryArbitrary], startupHistoryCampaign)(
-    `preserves local-only startup histories across managed generation advancement (random or replayed)`,
-    (...args: Parameters<typeof assertStartupHistory>) => {
-      oracleRoute(oracleRouteOf(startupHistoryCampaign))
-      return assertStartupHistory(...args)
-    },
-  )
+    driver: (history: Parameters<typeof assertStartupHistory>[0], observe) =>
+      recordAssertionJudgment(
+        `sqlite-resume.startup-generation`,
+        history,
+        observe,
+        () => assertStartupHistory(history),
+      ),
+    model: recordedAssertionJudgment,
+    check: forwardAssertionJudgment,
+    timeout: 30000,
+  })
 })
 
 // The ordinary committed-transaction work law extends this SQLite owner.

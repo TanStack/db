@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [db-1, db-2, db-replay]
+        group: [db-1, db-2, db-3, db-replay]
     env:
       TEST_GROUP: ${{ matrix.group }}
     steps:
@@ -69,7 +69,19 @@ jobs:
       fail-fast: false
       matrix:
         group:
-          [ivm-offline, sqlite-core, sqlite-adapters, frameworks, collections]
+          [
+            ivm-offline,
+            sqlite-core,
+            sqlite-adapters,
+            frameworks,
+            collections-1,
+            collections-2,
+            collections-3,
+            collections-4,
+            collections-5,
+            collections-6,
+            collections-7,
+          ]
     env:
       TEST_GROUP: ${{ matrix.group }}
     steps:

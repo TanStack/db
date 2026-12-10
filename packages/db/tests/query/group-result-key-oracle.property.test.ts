@@ -61,7 +61,6 @@ import fc from 'fast-check'
 import { createLiveQueryCollection } from '../../src/query/index.js'
 import { count } from '../../src/query/builder/functions.js'
 import { createCollection } from '../../src/collection/index.js'
-import { declareOracle } from '../oracle-declaration.js'
 import { differs, oracleProperty, pass, violation } from '../oracle-property.js'
 import {
   asProductionError,
@@ -398,20 +397,14 @@ function snapshotAt(trace: ReadonlyArray<Observation>, index: number) {
   return isErrorObservation(value) ? undefined : (value as Snapshot)
 }
 
-declareOracle({
-  owns: [`src/query/live-query-collection.ts#createLiveQueryCollection`],
-  check: [judgeGroups],
-  model: [expectedGroups],
-})
-
 oracleProperty<History, Array<Array<[string, number]>>, Plan>({
   id: `group-result-key.groups`,
   law: {
     statement: `A grouped live-query Collection publishes one row per group, keyed by a string or a number whatever the group value; two groups never share a key, including a group value and a string that prints like it or a string in the reserved namespace; and a group that survives a synced change keeps its key, so the change publishes as an update of the same row.`,
     authority: `The TKey constraint of every Collection type and the InvalidKeyError for other keys; maintainer decision (2026-10-27) that the grouped key matches the declared key type rather than widening to nullish keys; packages/db/tests/query/group-result-key-oracle.property.test.ts (this file's opening prose).`,
     limits: `Dates, -0, objects, and multi-field groups belong to the aggregate select oracle; the mock sync source is a controlled provider, so the claim covers only the compiler's keying of the rows it supplies; key format is not fixed.`,
-    owner: `Grouped result keys`,
   },
+  owns: [`src/query/live-query-collection.ts#createLiveQueryCollection`],
   histories: {
     arbitrary: historyArbitrary,
     states: reachStates,

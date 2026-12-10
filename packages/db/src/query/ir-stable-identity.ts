@@ -32,8 +32,12 @@ type StableIdentityValue =
   | Array<StableIdentityValue>
   | { [key: string]: StableIdentityValue }
 
-type ValueIdentityContext =
-  `exact-output` | `equality-operand` | `ordering-operand`
+type RuntimeValueEncoder = (
+  value: unknown,
+  path: string,
+  seen: WeakSet<object>,
+  scope?: AliasScope,
+) => StableIdentityValue
 
 type AliasScope = {
   bindings: ReadonlyMap<string, number>
@@ -137,13 +141,11 @@ export function getLoadSubsetDemandKey(
         options.cursor.whereFrom,
         `loadSubset.cursor.whereFrom`,
         seen,
-        `exact-output`,
       ),
       whereCurrent: canonicalizeExpression(
         options.cursor.whereCurrent,
         `loadSubset.cursor.whereCurrent`,
         seen,
-        `exact-output`,
       ),
     }
     if (options.cursor.lastKey !== undefined) {
@@ -301,7 +303,6 @@ function canonicalizeQueryInScope(
         expression,
         `${path}.groupBy[${index}]`,
         seen,
-        `exact-output`,
         scope,
       ),
     )
@@ -318,13 +319,7 @@ function canonicalizeQueryInScope(
 
   if (query.orderBy) {
     result.orderBy = query.orderBy.map((orderBy, index) =>
-      canonicalizeOrderBy(
-        orderBy,
-        `${path}.orderBy[${index}]`,
-        seen,
-        `ordering-operand`,
-        scope,
-      ),
+      canonicalizeOrderBy(orderBy, `${path}.orderBy[${index}]`, seen, scope),
     )
   }
 
@@ -379,22 +374,12 @@ function canonicalizeLoadSubsetQuery(
   }
 
   if (options.where !== undefined) {
-    result.where = canonicalizeExpression(
-      options.where,
-      `${path}.where`,
-      seen,
-      `exact-output`,
-    )
+    result.where = canonicalizeExpression(options.where, `${path}.where`, seen)
   }
 
   if (options.orderBy?.length) {
     result.orderBy = options.orderBy.map((orderBy, index) =>
-      canonicalizeOrderBy(
-        orderBy,
-        `${path}.orderBy[${index}]`,
-        seen,
-        `ordering-operand`,
-      ),
+      canonicalizeOrderBy(orderBy, `${path}.orderBy[${index}]`, seen),
     )
   }
 
@@ -410,13 +395,7 @@ function canonicalizeJoin(
   return {
     type: join.type,
     from: canonicalizeSource(join.from, `${path}.from`, seen, scope),
-    on: canonicalizeExpression(
-      join.on,
-      `${path}.on`,
-      seen,
-      `exact-output`,
-      scope,
-    ),
+    on: canonicalizeExpression(join.on, `${path}.on`, seen, scope),
   }
 }
 
@@ -499,17 +478,11 @@ function canonicalizeSelectValue(
   scope?: AliasScope,
 ): StableIdentityValue {
   if (isRefProxy(value)) {
-    return canonicalizeExpression(
-      toExpression(value),
-      path,
-      seen,
-      `exact-output`,
-      scope,
-    )
+    return canonicalizeExpression(toExpression(value), path, seen, scope)
   }
 
   if (isExpression(value)) {
-    return canonicalizeExpression(value, path, seen, `exact-output`, scope)
+    return canonicalizeExpression(value, path, seen, scope)
   }
 
   if (isPlainObject(value)) {
@@ -532,7 +505,6 @@ function canonicalizeWhere(
         where.expression,
         `${path}.expression`,
         seen,
-        `exact-output`,
         scope,
       ),
     }
@@ -544,14 +516,13 @@ function canonicalizeWhere(
     return result
   }
 
-  return canonicalizeExpression(where, path, seen, `exact-output`, scope)
+  return canonicalizeExpression(where, path, seen, scope)
 }
 
 function canonicalizeOrderBy(
   orderBy: OrderByClause,
   path: string,
   seen: WeakSet<object>,
-  valueContext: ValueIdentityContext = `exact-output`,
   scope?: AliasScope,
 ): StableIdentityValue {
   return {
@@ -559,8 +530,8 @@ function canonicalizeOrderBy(
       orderBy.expression,
       `${path}.expression`,
       seen,
-      valueContext,
       scope,
+      canonicalizeOrderingRuntimeValue,
     ),
     compareOptions: canonicalizeCompareOptions(
       orderBy.compareOptions,
@@ -587,95 +558,58 @@ function canonicalizeExpression(
     BasicExpression | Aggregate | IncludesSubquery | ConditionalSelect,
   path: string,
   seen: WeakSet<object>,
-  valueContext: ValueIdentityContext = `exact-output`,
   scope?: AliasScope,
+  encodeValue: RuntimeValueEncoder = canonicalizeExactOutputRuntimeValue,
 ): StableIdentityValue {
   if (expression.type === `ref`) {
     const explicitAlias = getPropRefSourceAlias(expression)
-    if (explicitAlias !== undefined) {
-      const binding = resolveAliasBinding(
-        scope,
-        explicitAlias,
-        expression.bindingId,
-      )
-      if (binding !== undefined) {
-        return {
-          type: `ref`,
-          path: [
-            [`binding`, ...binding],
-            ...getPropRefPropertyPath(expression).map((segment, index) =>
-              canonicalizeRuntimeValue(
-                segment,
-                `${path}.path[${index + 1}]`,
-                seen,
-              ),
-            ),
-          ],
-        }
-      }
-
+    const binding = resolveAliasBinding(
+      scope,
+      explicitAlias === undefined ? (expression.path[0] ?? ``) : explicitAlias,
+      expression.bindingId,
+    )
+    if (binding !== undefined) {
+      // Qualification chooses the same source path API as before. Both forms
+      // encode the remaining indexed segments after the resolved binding.
       return {
         type: `ref`,
-        path: expression.path.map((segment, index) =>
-          canonicalizeRuntimeValue(segment, `${path}.path[${index}]`, seen),
-        ),
-        sourceAlias: canonicalizeRuntimeValue(
-          explicitAlias,
-          `${path}.sourceAlias`,
-          seen,
-        ),
+        path: [
+          [`binding`, ...binding],
+          ...(explicitAlias === undefined
+            ? expression.path.slice(1)
+            : getPropRefPropertyPath(expression)
+          ).map((segment, index) =>
+            canonicalizeRuntimeValue(
+              segment,
+              `${path}.path[${index + 1}]`,
+              seen,
+            ),
+          ),
+        ],
       }
     }
 
-    const binding = resolveAliasBinding(
-      scope,
-      expression.path[0] ?? ``,
-      expression.bindingId,
-    )
     return {
       type: `ref`,
-      path:
-        binding === undefined
-          ? expression.path.map((segment, index) =>
-              canonicalizeRuntimeValue(segment, `${path}.path[${index}]`, seen),
-            )
-          : [
-              [`binding`, ...binding],
-              ...expression.path
-                .slice(1)
-                .map((segment, index) =>
-                  canonicalizeRuntimeValue(
-                    segment,
-                    `${path}.path[${index + 1}]`,
-                    seen,
-                  ),
-                ),
-            ],
+      path: expression.path.map((segment, index) =>
+        canonicalizeRuntimeValue(segment, `${path}.path[${index}]`, seen),
+      ),
+      ...(explicitAlias === undefined
+        ? {}
+        : {
+            sourceAlias: canonicalizeRuntimeValue(
+              explicitAlias,
+              `${path}.sourceAlias`,
+              seen,
+            ),
+          }),
     }
   }
 
   if (expression.type === `val`) {
     return {
       type: `val`,
-      value:
-        valueContext === `equality-operand`
-          ? canonicalizeEqualityRuntimeValue(
-              expression.value,
-              `${path}.value`,
-              seen,
-              scope,
-            )
-          : valueContext === `ordering-operand`
-            ? canonicalizeOrderingRuntimeValue(
-                expression.value,
-                `${path}.value`,
-                seen,
-              )
-            : canonicalizeExactOutputRuntimeValue(
-                expression.value,
-                `${path}.value`,
-                seen,
-              ),
+      value: encodeValue(expression.value, `${path}.value`, seen, scope),
     }
   }
 
@@ -699,8 +633,8 @@ function canonicalizeExpression(
           expression.args[0]!,
           `${path}.args[0]`,
           seen,
-          `equality-operand`,
           scope,
+          canonicalizeEqualityRuntimeValue,
         ),
         {
           type: `val`,
@@ -711,22 +645,22 @@ function canonicalizeExpression(
       ])
     }
 
-    const operandContext: ValueIdentityContext =
+    const encodeOperand: RuntimeValueEncoder =
       expression.name === `eq`
-        ? `equality-operand`
+        ? canonicalizeEqualityRuntimeValue
         : expression.name === `gt` ||
             expression.name === `gte` ||
             expression.name === `lt` ||
             expression.name === `lte`
-          ? `ordering-operand`
-          : `exact-output`
+          ? canonicalizeOrderingRuntimeValue
+          : canonicalizeExactOutputRuntimeValue
     const args = expression.args.map((arg, index) =>
       canonicalizeExpression(
         arg,
         `${path}.args[${index}]`,
         seen,
-        operandContext,
         scope,
+        encodeOperand,
       ),
     )
     return canonicalizeFunction(expression.name, args)
@@ -739,13 +673,7 @@ function canonicalizeExpression(
       ...((expression.grouping as unknown) ? {} : { withoutOperator: true }),
       name: expression.name,
       args: expression.args.map((arg, index) =>
-        canonicalizeExpression(
-          arg,
-          `${path}.args[${index}]`,
-          seen,
-          `exact-output`,
-          scope,
-        ),
+        canonicalizeExpression(arg, `${path}.args[${index}]`, seen, scope),
       ),
     }
   }
@@ -758,7 +686,6 @@ function canonicalizeExpression(
           branch.condition,
           `${path}.branches[${index}].condition`,
           seen,
-          `exact-output`,
           scope,
         ),
         value: canonicalizeSelectValue(
@@ -796,15 +723,15 @@ function canonicalizeExpression(
       expression.correlationField,
       `${path}.correlationField`,
       seen,
-      `equality-operand`,
       scope,
+      canonicalizeEqualityRuntimeValue,
     ),
     childCorrelationField: canonicalizeExpression(
       expression.childCorrelationField,
       `${path}.childCorrelationField`,
       seen,
-      `equality-operand`,
       childScope,
+      canonicalizeEqualityRuntimeValue,
     ),
     fieldName: expression.fieldName,
     materialization: expression.materialization,
@@ -823,7 +750,6 @@ function canonicalizeExpression(
           projection,
           `${path}.parentProjection[${index}]`,
           seen,
-          `exact-output`,
           scope,
         ),
     )
@@ -928,48 +854,26 @@ function canonicalizeRuntimeValue(
 ): StableIdentityValue {
   if (value === null) return [`null`]
 
-  if (typeof value === `string`) {
-    return [`string`, value]
+  const type = typeof value
+  if (type === `string` || type === `boolean`)
+    return [type, value as string | boolean]
+
+  if (type === `number`) {
+    const number = value as number
+    return [
+      `number`,
+      Object.is(number, -0)
+        ? `-0`
+        : Number.isFinite(number)
+          ? number
+          : String(number),
+    ]
   }
 
-  if (typeof value === `boolean`) {
-    return [`boolean`, value]
-  }
-
-  if (typeof value === `number`) {
-    if (Number.isNaN(value)) {
-      return [`number`, `NaN`]
-    }
-
-    if (value === Infinity) {
-      return [`number`, `Infinity`]
-    }
-
-    if (value === -Infinity) {
-      return [`number`, `-Infinity`]
-    }
-
-    if (Object.is(value, -0)) {
-      return [`number`, `-0`]
-    }
-
-    return [`number`, value]
-  }
-
-  if (typeof value === `undefined`) {
-    return [`undefined`]
-  }
-
-  if (typeof value === `bigint`) {
-    return [`bigint`, value.toString()]
-  }
-
-  if (typeof value === `function`) {
-    throw new UnhashableQueryIRError(path, `function value`)
-  }
-
-  if (typeof value === `symbol`) {
-    throw new UnhashableQueryIRError(path, `symbol value`)
+  if (type === `undefined`) return [`undefined`]
+  if (type === `bigint`) return [`bigint`, (value as bigint).toString()]
+  if (type === `function` || type === `symbol`) {
+    throw new UnhashableQueryIRError(path, `${type} value`)
   }
 
   if (isRefProxy(value)) {
@@ -1008,27 +912,26 @@ function canonicalizeRuntimeValue(
     ]
   }
 
-  if (value instanceof Map) {
+  const isMap = value instanceof Map
+  if (isMap || value instanceof Set) {
     return withCircularGuard(value, path, seen, () => {
-      const entries = Array.from(
-        value.entries(),
-        ([key, entryValue], index) => [
-          canonicalizeRuntimeValue(key, `${path}.key[${index}]`, seen),
-          canonicalizeRuntimeValue(entryValue, `${path}.value[${index}]`, seen),
-        ],
-      )
+      const entries = isMap
+        ? Array.from(
+            (value as Map<unknown, unknown>).entries(),
+            ([key, entryValue], index) => [
+              canonicalizeRuntimeValue(key, `${path}.key[${index}]`, seen),
+              canonicalizeRuntimeValue(
+                entryValue,
+                `${path}.value[${index}]`,
+                seen,
+              ),
+            ],
+          )
+        : Array.from(value as Set<unknown>, (entry, index) =>
+            canonicalizeRuntimeValue(entry, `${path}[${index}]`, seen),
+          )
       entries.sort(compareStableIdentityValues)
-      return [`Map`, entries]
-    })
-  }
-
-  if (value instanceof Set) {
-    return withCircularGuard(value, path, seen, () => {
-      const entries = Array.from(value, (entry, index) =>
-        canonicalizeRuntimeValue(entry, `${path}[${index}]`, seen),
-      )
-      entries.sort(compareStableIdentityValues)
-      return [`Set`, entries]
+      return [isMap ? `Map` : `Set`, entries]
     })
   }
 
@@ -1066,8 +969,8 @@ function canonicalizeEqualityRuntimeValue(
       toExpression(value),
       path,
       seen,
-      `equality-operand`,
       scope,
+      canonicalizeEqualityRuntimeValue,
     )
   }
 
@@ -1089,15 +992,7 @@ function canonicalizeEqualityRuntimeValue(
     return canonicalizeRuntimeValue(normalized, path, seen)
   }
 
-  if (
-    (typeof value === `object` && value !== null) ||
-    typeof value === `function` ||
-    typeof value === `symbol`
-  ) {
-    return getRuntimeReferenceIdentity(value)
-  }
-
-  return canonicalizeRuntimeValue(value, path, seen)
+  return canonicalizeExactOutputRuntimeValue(value, path, seen)
 }
 
 function canonicalizeOrderingRuntimeValue(

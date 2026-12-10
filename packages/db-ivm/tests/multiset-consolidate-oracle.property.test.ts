@@ -1,22 +1,17 @@
 import fc from 'fast-check'
 import { MultiSet } from '../src/multiset.js'
+import { hash } from '../src/hashing/hash.js'
 import {
   differs,
   oracleProperty,
   pass,
   violation,
 } from '../../db/tests/oracle-property.js'
-import { declareOracle } from '../../db/tests/oracle-declaration'
+import { distinctCollisionValues } from './distinct-incrementalization-oracle.js'
 import { contentsOf } from './multiset-support.js'
 import type { Observation } from '../../db/tests/oracle-property.js'
 import type { Data } from './multiset-support.js'
 import type { MultiSetArray } from '../src/multiset.js'
-
-// What this oracle owns: the gap report judges these entries, and their
-// reference trees within the package, by this file's tests.
-declareOracle({
-  owns: [`src/multiset.ts#MultiSet.consolidate`],
-})
 
 /**
  * # Which records does `MultiSet.consolidate()` merge?
@@ -34,7 +29,13 @@ declareOracle({
  *    equals `0`, and `NaN` equals `NaN`. The retained record is that value
  *    with `-0` written as `0`.
  * 3. **Unkeyed, structural.** Any other multiset. Records compare by
- *    structure, so fresh objects or arrays with equal contents merge.
+ *    structure, so fresh objects or arrays with equal contents merge. The
+ *    identity is the structure, not the 32-bit digest that production uses
+ *    to find candidates: two records of different structure stay separate
+ *    though their digests are equal (D2 value identity, glossary: a matching
+ *    digest alone does not establish identity; `Index` and `distinct` confirm
+ *    a digest hit with `equalHashValues`, and so must consolidation, which
+ *    either works correctly or crashes, maintainer decision 2026-12-01).
  *
  * For each identity, the result holds exactly one record: the first record in
  * input order (normalized as in rule 2), with the summed multiplicity. An identity whose sum is zero is
@@ -51,9 +52,11 @@ declareOracle({
  *   collisions in #1948, plus non-finite numeric keys. This checks `MultiSet`
  *   directly. It does not prove
  *   which `@tanstack/db` query shapes produce these records.
- * - Structural identity uses a 32-bit hash in production. The small value
- *   domain here makes a collision unlikely, but this is not an injectivity
- *   claim.
+ * - The `digestCollision` mode holds two records of different structure that
+ *   a birthday search found to share a digest under the real `hash`, and an
+ *   anchor whose digest differs; the law keeps the two apart. The grammar
+ *   uses `hash` only to select those records; the model never does. No
+ *   injectivity is claimed for the digest itself.
  * - Key order is covered only by one fixed pair of keys that tie under locale
  *   collation (a precomposed and a decomposed Å), inserted in both orders in
  *   structural histories; equal objects must merge whatever the order.
@@ -83,6 +86,10 @@ declareOracle({
  *   no key, so the multiset takes rule 3 although each record is a pair. A
  *   multiset of pairs with some keys is not in this state: it takes rule 1 when
  *   every pair is keyed, and rule 3 otherwise.
+ * - `digest collision`: the multiset holds both records of the colliding pair,
+ *   so rule 3 must tell them apart by structure where their digests agree.
+ *   The driver reads this from the history alone (the mode and which rows it
+ *   placed); there is no production probe for it.
  *
  * Grammar modes are generator dimensions. They are not reach: a history in a
  * mode may enter none of these states, and no state is counted by its mode.
@@ -319,6 +326,7 @@ type Mode =
   | `unkeyedPairs`
   | `mixedPairs`
   | `mixedPrimitives`
+  | `digestCollision`
 // `keyedCollision` selects grammar witnesses; it exercises the same keyed
 // production path as `keyed`. `caseName` labels a replay, not product state.
 // A `keyedCollision` history has one step: `[[name, opposed], scale]`, the
@@ -326,6 +334,17 @@ type Mode =
 type History = {
   mode: Mode
   steps: Array<[unknown, number]>
+}
+
+// Two records of different structure with one digest under the real `hash`,
+// and an anchor with another digest (`distinctCollisionValues` tries the
+// reported pair, then searches). Found once per process; each history builds
+// fresh copies. A `digestCollision` step is `[row, m]` with `row` 0 (left),
+// 1 (right), or 2 (anchor).
+let collidingRows: ReadonlyArray<{ id: string; value: number }> | undefined
+function collisionRows(): ReadonlyArray<{ id: string; value: number }> {
+  collidingRows ??= distinctCollisionValues(hash)
+  return collidingRows
 }
 
 // Each pair has distinct keyed identities under the documented rule. They
@@ -516,6 +535,14 @@ const historyArb: fc.Arbitrary<History> = fc.oneof(
     }),
   }),
   fc.record({
+    mode: fc.constant(`digestCollision` as const),
+    steps: fc.array(fc.tuple(fc.nat(2), multiplicityArb), {
+      minLength: 1,
+      maxLength: 24,
+      size: `medium`,
+    }),
+  }),
+  fc.record({
     mode: fc.constant(`structural` as const),
     steps: fc.array(
       fc.tuple(
@@ -577,6 +604,8 @@ function buildRecords(history: History): MultiSetArray<Data> {
         : fromLeaf(spec)
   const records: MultiSetArray<Data> = history.steps.map(([step, m]) => {
     if (history.mode === `keyedCollision`) return [step, m]
+    if (history.mode === `digestCollision`)
+      return [{ ...collisionRows()[step as number]! }, m]
     if (history.mode === `unkeyedPairs` || history.mode === `mixedPairs`) {
       const [first, v] = step as [number, number]
       return [[PAIR_FIRSTS[first]!, { v }], m]
@@ -681,9 +710,17 @@ function nameOf(records: MultiSetArray<Data>, data: Data): Name {
 type Plan = { mode: Mode; records: MultiSetArray<Data> }
 
 function driveConsolidation(
-  { records }: Plan,
+  { mode, records }: Plan,
   observe: (checkpoint: string, value: unknown) => void,
 ) {
+  // The colliding pair is in the multiset: read from the history, not from
+  // production (see the header's States section).
+  if (mode === `digestCollision`) {
+    const [left, right] = collisionRows()
+    const holds = (row: { id: string }) =>
+      records.some(([data]) => (data as { id: string }).id === row.id)
+    if (holds(left!) && holds(right!)) observe(`reach`, digestCollision)
+  }
   const before = records.map(([data, m]) => [data, m] as const)
   const ids = new Map<object | symbol, number>()
   const inputBefore = contentsOf(records, ids)
@@ -812,6 +849,7 @@ const structuralIdentity = `structural identity`
 const recordsMerged = `records merged`
 const joinTuplesMerged = `join tuples merged`
 const pairsWithoutKey = `only pairs without a key`
+const digestCollision = `digest collision`
 const witness = (name: string): History => ({
   mode: `keyedCollision`,
   steps: [[[name, false], 1]],
@@ -820,11 +858,13 @@ const witness = (name: string): History => ({
 oracleProperty({
   id: `ivm.multiset-consolidate`,
   law: {
-    statement: `MultiSet.consolidate() keeps one record per identity, the first in input order (with -0 written as 0 for unkeyed numbers), with the summed multiplicity; an identity whose sum is zero is absent; identity is keyed, single-primitive, or structural by the shape of the whole multiset; the input is unchanged.`,
-    authority: `the contract comment on MultiSet.consolidate() in packages/db-ivm/src/multiset.ts (b5d92ceb)`,
-    limits: `Output order is not part of the law. The keyed grammar includes the type, reference, and delimiter collisions of #1948 and non-finite numeric keys; MultiSet directly, not the query shapes that produce these records. Structural identity uses a 32-bit hash; the small domain makes a collision unlikely, not impossible. Key order only for one collation tie.`,
-    owner: `Structural values and ordered primitives`,
+    statement: `MultiSet.consolidate() keeps one record per identity, the first in input order (with -0 written as 0 for unkeyed numbers), with the summed multiplicity; an identity whose sum is zero is absent; identity is keyed, single-primitive, or structural by the shape of the whole multiset, and two records of different structure stay separate though their digests are equal; the input is unchanged.`,
+    authority: `the contract comment on MultiSet.consolidate() in packages/db-ivm/src/multiset.ts (b5d92ceb); D2 value identity (glossary.md: a matching digest alone does not establish identity); consolidation works correctly or crashes (maintainer decision, 2026-12-01)`,
+    limits: `Output order is not part of the law. The keyed grammar includes the type, reference, and delimiter collisions of #1948 and non-finite numeric keys; MultiSet directly, not the query shapes that produce these records. One colliding pair under the real digest, found by search, plus an anchor; no injectivity of the digest is claimed. Key order only for one collation tie.`,
   },
+  // What this oracle owns: the gap report judges these entries, and their
+  // reference trees within the package, by this file's tests.
+  owns: [`src/multiset.ts#MultiSet.consolidate`],
   histories: {
     arbitrary: historyArb,
     states: [
@@ -834,6 +874,7 @@ oracleProperty({
       { name: recordsMerged, probe: `db-ivm#records-merged` },
       { name: joinTuplesMerged, probe: `db-ivm#join-tuples-merged` },
       { name: pairsWithoutKey, probe: `db-ivm#only-pairs-without-key` },
+      digestCollision,
     ],
     // Each state's constructed history enters it in every campaign. The
     // constructed history keeps the state's witness, then generated steps.
@@ -886,6 +927,19 @@ oracleProperty({
             generated,
           )
         },
+      },
+      {
+        name: `two records of different structure with one digest`,
+        enters: [structuralIdentity, digestCollision],
+        build: (generated) =>
+          continuing(
+            `digestCollision`,
+            [
+              [0, 1],
+              [1, 1],
+            ],
+            generated,
+          ),
       },
       {
         name: `two equal pairs without a key`,
@@ -1027,6 +1081,20 @@ oracleProperty({
         },
       },
       {
+        // Wrongly merged by digest, the pair would cancel and the anchor alone
+        // would remain.
+        name: `two records with one digest stay apart`,
+        enters: [structuralIdentity, digestCollision],
+        history: {
+          mode: `digestCollision`,
+          steps: [
+            [0, 1],
+            [1, -1],
+            [2, 2],
+          ],
+        },
+      },
+      {
         name: `unkeyed structural data keeps 1 and "1" apart`,
         enters: [structuralIdentity],
         history: {
@@ -1068,6 +1136,36 @@ oracleProperty({
   driver: driveConsolidation,
   check: checkConsolidation,
   calibrations: [
+    {
+      name: `two colliding records merged by digest`,
+      law: `merge`,
+      history: {
+        constructed: `two records of different structure with one digest`,
+      },
+      // Fold the second output record into the first, as a digest-keyed
+      // consolidation would.
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          const value = entry.value as Consolidated
+          return entry.checkpoint === `consolidated` && value.output.length > 1
+            ? {
+                ...entry,
+                value: {
+                  ...value,
+                  output: [
+                    {
+                      ...value.output[0]!,
+                      multiplicity:
+                        value.output[0]!.multiplicity +
+                        value.output[1]!.multiplicity,
+                    },
+                    ...value.output.slice(2),
+                  ],
+                },
+              }
+            : entry
+        }),
+    },
     {
       name: `one identity appears twice`,
       law: `merge`,
