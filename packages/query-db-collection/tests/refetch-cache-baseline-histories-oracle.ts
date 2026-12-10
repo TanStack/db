@@ -416,7 +416,11 @@ export function registerFullSourceServingBaselines(): void {
           'original ordered consumer retired',
         )
         account.checkSource(run, 'original full owner release')
-        if (pinned && run.activeQueries() >= 1 && account.acquisitions.size >= 1)
+        if (
+          pinned &&
+          run.activeQueries() >= 1 &&
+          account.acquisitions.size >= 1
+        )
           emit(released)
       }
     } catch (error) {

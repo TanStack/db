@@ -93,10 +93,7 @@ export function countOrderedPrefixRows<TKey extends string | number>(
   index: IndexReader<TKey>,
   value: unknown,
   nullsFirst: boolean,
-  collection: Pick<
-    CollectionImpl<any, TKey>,
-    `get` | `_hasOptimisticOverlay`
-  >,
+  collection: Pick<CollectionImpl<any, TKey>, `get` | `_hasOptimisticOverlay`>,
   where?: BasicExpression<boolean>,
 ): number {
   const matches = where ? createFilterFunctionFromExpression(where) : undefined

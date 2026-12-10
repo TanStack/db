@@ -181,7 +181,9 @@ export class CacheAccount {
   constructor(readonly scenario: Scenario) {}
 
   private activeBaselines(): Set<string> {
-    return new Set([...this.acquisitions.values()].map((lease) => lease.baseline))
+    return new Set(
+      [...this.acquisitions.values()].map((lease) => lease.baseline),
+    )
   }
 
   private reconcile(): void {
@@ -200,7 +202,9 @@ export class CacheAccount {
     // A retained logical demand keeps its serving Query until final release,
     // including while a newer full-source response awaits application.
     const retained = !options.refetch
-      ? [...this.acquisitions.values()].find((lease) => lease.exactDemand === exact)
+      ? [...this.acquisitions.values()].find(
+          (lease) => lease.exactDemand === exact,
+        )
       : undefined
     // ARCHITECTURE External boundaries/Query-db ownership: only a static
     // ordinary acquisition may use an active full baseline after application.
