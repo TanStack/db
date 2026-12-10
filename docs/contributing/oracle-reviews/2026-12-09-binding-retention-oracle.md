@@ -13,7 +13,7 @@ Angular fix it found.
 - The shared suite's six example lifecycle scenarios became one generated
   oracle with four laws (retention policy, release, retirement, no
   publication after unmount). Each framework's
-  `conformance-oracle.*.test.*` file registers it with that framework's driver
+  `conformance-oracle.test.*` file (Svelte's `conformance-oracle.svelte.test.ts`) registers it with that framework's driver
   and a literal `owns` list.
 - `registerResultShapeOracle` and `registerWindowHistoryOracle` take
   `{ owns }` and forward it to every `oracleProperty`. Their property ids, run
@@ -110,6 +110,70 @@ Open, with owners:
   questions;
 - `oracleProperty` accepts an undefined `owns` (upstream TanStack/oracles).
 
+### CodeRabbit review of `58939ab0c`
+
+Nine findings, all confirmed and fixed in the follow-up commit:
+
+- The retirement deadline now runs from each Collection's own release. The
+  driver brackets each release between the start and end of its step. A
+  Collection owed retirement must retire within its delay plus 500 ms of the
+  end of its bracket, which is the removed `expectRetired` poll bound. Before
+  the fix, a 3 s wait that started after the horizon let a 1,000 ms
+  retirement of a 100 ms delay pass. A Collection whose policy keeps it must
+  not retire within 300 ms of the start of its bracket. Before the fix, a
+  `gcTime: 0` Collection released at a plan change and retired 320 ms later
+  failed, because the horizon started at the final unmount. The driver
+  records one boolean per Collection, so the trace stays deterministic.
+- No publication after unmount compares row values and keyed-state entries,
+  not only ids and keys. Two calibrations change only a value, in the rows
+  and in the entries. Row values leave out `$collectionId`, which names a
+  fresh Collection on every run.
+- The multi-binding release state is credited from the `released`
+  checkpoint (two or more Collections seen), not from the model.
+- React registers binding retention once. The dependency-list registration
+  runs the same hook through the same production path, and its four
+  retention ids are removed.
+- The Angular input oracle releases each history's source Collection after
+  the outcome is recorded.
+- The docs now list both oracle filename forms and all five fixed histories,
+  and this record has the disposition table below.
+
+Mutants of the built core GC timer (`dist/esm/collection/lifecycle.js`,
+restored after each run), on Svelte's retirement law:
+
+| Mutant | Result |
+| --- | --- |
+| a retiring delay fires 700 ms late | 19 tests fail: "did not retire within its delay and 500 ms of its release" |
+| a disabling policy retires 250 ms after release | 14 tests fail: "retired within 300 ms of its release although its policy keeps it" |
+| a disabling policy retires 320 ms after release | passes, because it is outside the stated 300 ms limit |
+
+Missing-state control (ORC-015): when the multi-binding release state was
+never credited, each of the five constructed histories that names it failed
+with "did not enter several bindings released in one turn". The control was
+on React, for all four laws. The guard-removal mutant `index.ts:M1` still
+fails 5 tests of the Angular input oracle after its driver change.
+
+## ORC requirement disposition
+
+| Requirement | Outcome |
+| --- | --- |
+| ORC-001 contract authority and limits | Met. Each law has a statement, an authority (PR #2172, `CollectionConfig.gcTime`, the live-query guide, and decisions 1 to 3) and limits, in the law block and in each `oracleProperty`. |
+| ORC-002 independent judgment | Met. The model reads only the history. It shares no helper with the adapters or core. |
+| ORC-003 distinguishable responsibilities | Met. The contract, grammar, model, driver, checks, calibrations and registration are separate sections of the oracle file. |
+| ORC-004 grammar controls | Met. The grammar has 1 to 4 bindings of every input form, the caller `gcTime` classes, parameter sequences, projection, and an unmount before the first flush. "Reach" lists the states. |
+| ORC-005 production path and observation | Met. Each framework's real hook runs through its conformance driver. The trace has only public observations. React and Preact read a frozen result after unmount, which is a stated limit. |
+| ORC-006 checker calibration | Met. Every check branch has a corrupted-trace calibration, including the two new value-only calibrations, and every law rejects a production throw. |
+| ORC-007 fixed and random campaigns, replay | Met. There are fixed-seed and random campaigns, and the five fixed histories run through the same driver. The replay manifest and `oracle-replay.test.ts` name each driver's owner. |
+| ORC-008 stateful-model minimality | Met. The model keeps one label per exposed Collection and the threshold of each binding. |
+| ORC-009 vocabulary mapping | Met. The model uses the glossary terms release, retirement and retention policy. It defines the label abstraction in its prose. |
+| ORC-010 failure fidelity and cleanup | Met. Each binding-retention history stops its listeners in `finally`. The Angular input oracle records the outcome before it releases the source. A cleanup failure fails the run and cannot replace the recorded outcome. |
+| ORC-011 second formulation | Not applicable. No reviewer named a shared-fault hypothesis that a second formulation could distinguish. |
+| ORC-012 review evidence | This record, tied to the branch head. |
+| ORC-013 distinguishing witness for a boundary law | Met for the 300 ms horizon and the retirement deadline. The 250 ms and 320 ms mutants are on opposite sides of the horizon, and the 700 ms late mutant breaks the deadline. Caller delays from 1 to 150 ms and the disabling values cover the `gcTime` boundary. |
+| ORC-014 controlled-premise handoff | Not applicable. No controlled provider supplies a premise. The source is a real local Collection, and the claim is limited to it. |
+| ORC-015 declared reach | Met. There are eighteen declared states and five constructed builders, and each builder returns a fresh object. The missing-state control above shows that a construction that omits a named state fails. A trace, not the model, credits the multi-binding release state. |
+| ORC-016 law-only oracle files | Met. The oracle files register only `oracleProperty`, and the fixed histories carry no expected answers. The `oracle/` lint rules pass. |
+
 ## Angular input boundary and the gap check
 
 The first gap check to own Angular's `injectLiveQuery` (after-run
@@ -172,6 +236,20 @@ Final tree, Arclet `conf-gaps-2541`, `vitest run --coverage.enabled=false`:
 | angular-db | 261 passed (full suite: 361 passed, 1 todo) | 67 passed |
 | svelte-db | 399 passed | 109 passed |
 | db (oracle-replay, conformance-registration) | 158 passed | |
+
+After the CodeRabbit fixes, the same files on the laptop
+(`vitest run tests/conformance-oracle --coverage.enabled=false`, with Angular's
+`tests/inject-input-oracle` too):
+
+| Package | conformance-oracle |
+| --- | ---: |
+| react-db | 955 passed (binding retention registers once) |
+| preact-db | 349 passed |
+| solid-db | 267 passed |
+| vue-db | 267 passed |
+| angular-db | 304 passed (with the input oracle) |
+| svelte-db | 405 passed |
+| db (`oracle-replay.test.ts`, `tests/conformance`) | 532 passed |
 
 Every declared state is required. A campaign fails when a constructed history
 misses a state it names, and all campaigns passed on every production path.

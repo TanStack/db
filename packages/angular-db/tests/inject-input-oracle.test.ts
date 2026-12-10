@@ -155,24 +155,29 @@ function inputStates(history: InputHistory): Array<(typeof states)[number]> {
 // names `injectLiveQuery()`, and an invalid-input message in full.
 
 let sourceSequence = 0
-function inputOf(history: InputHistory): unknown {
+// A valid input brings a source Collection, which the driver releases after
+// the history; an invalid input brings none.
+function inputOf(history: InputHistory): {
+  input: unknown
+  source?: { cleanup: () => Promise<void> }
+} {
   if (`invalid` in history.input) {
     const invalid = history.input.invalid
     switch (invalid.kind) {
       case `number`:
       case `string`:
       case `boolean`:
-        return invalid.value
+        return { input: invalid.value }
       case `null`:
-        return null
+        return { input: null }
       case `undefined`:
-        return undefined
+        return { input: undefined }
       case `array`:
-        return []
+        return { input: [] }
       case `object without query`:
-        return { gcTime: 1 }
+        return { input: { gcTime: 1 } }
       case `non-function query`:
-        return { query: invalid.value }
+        return { input: { query: invalid.value } }
     }
   }
   const source = createCollection(
@@ -183,16 +188,13 @@ function inputOf(history: InputHistory): unknown {
     }),
   )
   const query = (q: any) => q.from({ row: source })
-  switch (history.input.valid) {
-    case `collection`:
-      return source
-    case `query function`:
-      return query
-    case `config`:
-      return { query }
-    case `params config`:
-      return { params: () => ({}), query: ({ q }: any) => query(q) }
+  const inputs = {
+    collection: source,
+    'query function': query,
+    config: { query },
+    'params config': { params: () => ({}), query: ({ q }: any) => query(q) },
   }
+  return { input: inputs[history.input.valid], source }
 }
 
 function describeError(at: `call` | `read`, error: unknown) {
@@ -205,27 +207,37 @@ function describeError(at: `call` | `read`, error: unknown) {
   }
 }
 
-function inputDriver(
+// The outcome is recorded before cleanup, so a cleanup failure cannot replace
+// it: resetting the module destroys the hook's injector, and the source is
+// then released.
+async function inputDriver(
   history: InputHistory,
   observe: (checkpoint: string, value: unknown) => void,
 ) {
   TestBed.resetTestingModule()
-  const input = inputOf(history)
+  const { input, source } = inputOf(history)
+  try {
+    observe(`outcome`, outcomeOf(history, input))
+  } finally {
+    TestBed.resetTestingModule()
+    await source?.cleanup()
+  }
+}
+
+function outcomeOf(history: InputHistory, input: unknown) {
   const call = () => (injectLiveQuery as (value: unknown) => any)(input)
   let result: any
   try {
     result = history.inContext ? TestBed.runInInjectionContext(call) : call()
   } catch (error) {
-    observe(`outcome`, describeError(`call`, error))
-    return
+    return describeError(`call`, error)
   }
   try {
     TestBed.runInInjectionContext(() => result.data())
   } catch (error) {
-    observe(`outcome`, describeError(`read`, error))
-    return
+    return describeError(`read`, error)
   }
-  observe(`outcome`, { at: `none` })
+  return { at: `none` }
 }
 
 // ---------------------------------------------------------------------------
@@ -236,7 +248,7 @@ function inputDriver(
 // law owes: the injection-context law the code and subject, the invalid-input
 // law the read error's message or its absence.
 
-const outcomeOf = (trace: ReadonlyArray<Observation>) =>
+const recordedOutcome = (trace: ReadonlyArray<Observation>) =>
   trace.find((entry) => entry.checkpoint === `outcome`)?.value as
     | { at: string; code?: unknown; namesHook?: boolean; message?: string }
     | undefined
@@ -248,7 +260,7 @@ function checkInjectionContext(
 ): Verdict {
   const law = `injection context`
   if (history.inContext) return pass
-  const seen = outcomeOf(trace)
+  const seen = recordedOutcome(trace)
   return (
     differs(
       `outcome`,
@@ -267,7 +279,7 @@ function checkInvalidInput(
 ): Verdict {
   const law = `invalid input`
   if (!history.inContext) return pass
-  const seen = outcomeOf(trace)
+  const seen = recordedOutcome(trace)
   return (
     differs(
       `outcome`,

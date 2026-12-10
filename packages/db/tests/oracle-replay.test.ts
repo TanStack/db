@@ -643,8 +643,12 @@ describe(`named oracle replay manifest`, () => {
           `angular`,
           `svelte`,
         ].includes(driver!)
+          ? [`result-shape`]
+          : []),
+        ...([`react`, `preact`, `vue`, `solid`, `angular`, `svelte`].includes(
+          driver!,
+        )
           ? [
-              `result-shape`,
               `binding-retention.retention-policy`,
               `binding-retention.release`,
               `binding-retention.retirement`,

@@ -7,7 +7,7 @@
  *
  * ```ts
  * bind((q) => q.from({ items }))       // → a Collection with gcTime 1; it retires once released
- * bind({ query, gcTime: 80 })          // → gcTime 80; live 1 ms before 80 ms pass, then it retires
+ * bind({ query, gcTime: 80 })          // → gcTime 80; live 1 ms before 80 ms pass, retired by 580 ms
  * bind({ query, gcTime: 0 })           // → gcTime 0; not retired 300 ms after release
  * bind(supplied)                       // → `supplied` itself, under its own gcTime
  * unmount(), a changed plan, a disabled input // → the released Collection has no subscriber
@@ -38,11 +38,13 @@
  *   checkpoint and after later source writes; a controllable binding whose
  *   input did not change keeps its Collection with a subscriber.
  * - Retirement: a released Collection with a positive delay below 300 ms is
- *   still live 1 ms before the delay ends and then retires; one whose `gcTime`
- *   disables collection, or exceeds 300 ms, has not retired 300 ms after
- *   release.
+ *   still live 1 ms before the delay ends and has retired 500 ms after it
+ *   ends (the removed scenario's poll bound); one whose `gcTime` disables
+ *   collection, or exceeds 300 ms, has not retired 300 ms after its release.
+ *   Each deadline runs from that Collection's own release.
  * - No publication after unmount: source inserts, updates and deletes after
- *   unmount do not change the binding's last rows, keyed state, or status.
+ *   unmount do not change the binding's last rows (their values too), keyed
+ *   state entries, or status.
  *
  * The authority is the lifecycle law in suite.ts and PR #2172 (decision by
  * Kyle Mathews, GitHub KyleAMathews, 2026-10-15): "an adapter-created
@@ -66,8 +68,9 @@
  * one, the rows before unmount, and which labels must survive, retire, or stay.
  * The driver mounts the bindings through the framework's driver, flushes and
  * applies each parameter (or unmounts at once), unmounts every binding in one
- * synchronous turn, then writes to the source. It records public observations
- * only: `collection()`, `config.gcTime`, `subscriberCount`, `current()`, and
+ * synchronous turn, then writes to the source. It brackets each release in
+ * time and records, per Collection, whether it retired by its deadline, so the
+ * verdict does not depend on timings. It records public observations only: `collection()`, `config.gcTime`, `subscriberCount`, `current()`, and
  * `status:change` events.
  *
  * Limits: one source Collection of up to three rows; caller `gcTime` 1 to 150
@@ -78,7 +81,12 @@
  * not forever. React and Preact cannot re-render an unmounted hook, so there
  * the no-publication law reads a frozen result and the release law carries
  * the subscription evidence. Before its first flush a binding may or may not
- * have exposed its Collection yet; both are allowed. Query identity, windows,
+ * have exposed its Collection yet; both are allowed, and such a history
+ * counts toward the multi-binding release state only when the release
+ * checkpoint saw two Collections. A release time is known only between the
+ * start and end of the step that releases it: the retirement deadline runs
+ * from the end, the 300 ms horizon from the start, so a slow step can only
+ * loosen the check by that step's duration. Query identity, windows,
  * pooling, DbClient, and Suspense stay with their own owners.
  */
 import fc from 'fast-check'
@@ -450,19 +458,60 @@ type StepSeen = ExposedSeen & {
   previous: { label: string; gcTime: unknown; subscribers: number } | null
 }
 type ReleasedSeen = { label: string; gcTime: unknown; subscribers: number }
-type ResultSeen = { ids: Array<string>; keys: Array<string>; status: string }
+/**
+ * One released Collection's retirement verdict: a Collection owed retirement
+ * records whether it retired in time, one that must stay whether it retired
+ * within the horizon.
+ */
+type RetirementSeen =
+  | { label: string; retiredInTime: boolean; retiredInHorizon?: never }
+  | { label: string; retiredInHorizon: boolean; retiredInTime?: never }
+
+type ResultSeen = {
+  ids: Array<string>
+  /** Each row's selected values, so a value-only change shows. */
+  rows: Array<string>
+  /** Each keyed-state entry, key and value. */
+  entries: Array<string>
+  status: string
+}
 
 const RETIREMENT_BOUND_MS = 3_000
+// The removed scenarios polled a released Collection's status for 500 ms.
+const RETIREMENT_SLACK_MS = 500
 const sorted = (values: Iterable<unknown>): Array<string> =>
   [...values].map(String).sort()
+// A row's values in key order. `$collectionId` names a fresh Collection on
+// every run, so it is left out; the other virtual fields stay.
+const valueOf = (row: unknown): string =>
+  JSON.stringify(
+    row !== null && typeof row === `object`
+      ? Object.fromEntries(
+          Object.keys(row)
+            .filter((key) => key !== `$collectionId`)
+            .sort()
+            .map((key) => [key, (row as Record<string, unknown>)[key]]),
+        )
+      : row,
+  )
 const resultOf = (handle: LiveQueryHandle): ResultSeen => {
   const { data, state, status } = handle.current()
   const rows = Array.isArray(data) ? data : data === undefined ? [] : [data]
   return {
     ids: sorted(rows.map((row: { id: string }) => row.id)),
-    keys: sorted(state?.keys() ?? []),
+    rows: sorted(rows.map(valueOf)),
+    entries: sorted(
+      [...(state?.entries() ?? [])].map(
+        ([key, value]) => `${String(key)}=${valueOf(value)}`,
+      ),
+    ),
     status,
   }
+}
+
+/** The delay core applies to a binding's Collections, from the plan. */
+function effectiveDelayOf(input: BindingInput): number {
+  return callerPolicyOf(input) ?? ADAPTER_OWNED_GC_TIME_MS
 }
 
 function retentionDriver(driver: LiveQueryDriver) {
@@ -501,6 +550,10 @@ function retentionDriver(driver: LiveQueryDriver) {
         const labels = new Map<LiveQueryCollection, string>()
         const generations: Array<number> = []
         const retiredOrder: Array<string> = []
+        // Each Collection's release window [first possible, last possible]
+        // and its retirement time, so each deadline runs from its own release.
+        const releasedAt = new Map<string, [number, number]>()
+        const retiredAt = new Map<string, number>()
         const label = (
           binding: number,
           collection: LiveQueryCollection | null,
@@ -515,7 +568,9 @@ function retentionDriver(driver: LiveQueryDriver) {
               collection.on(
                 `status:change`,
                 ({ status }: { status: string }) => {
-                  if (status === `cleaned-up`) retiredOrder.push(seen)
+                  if (status !== `cleaned-up`) return
+                  retiredOrder.push(seen)
+                  retiredAt.set(seen, performance.now())
                 },
               ),
             )
@@ -618,8 +673,11 @@ function retentionDriver(driver: LiveQueryDriver) {
               const before = handle.collection()
               const beforeLabel = label(binding, before)
               const cancelSurvival = watchSurvival(binding, before)
+              const stepStart = performance.now()
               await handle.setParam(next)
               if (before === handle.collection()) cancelSurvival()
+              else if (beforeLabel)
+                releasedAt.set(beforeLabel, [stepStart, performance.now()])
               observe(`step ${binding}.${index + 1}`, {
                 ...exposedSeen(binding, handle.collection(), undefined),
                 previous:
@@ -640,7 +698,13 @@ function retentionDriver(driver: LiveQueryDriver) {
           watchSurvival(binding, collection),
         )
         // One synchronous turn: every retention timer starts together.
+        const unmountStart = performance.now()
         for (const handle of handles) unmount(handle)
+        const unmountEnd = performance.now()
+        finals.forEach((collection, binding) => {
+          const seen = label(binding, collection)
+          if (seen) releasedAt.set(seen, [unmountStart, unmountEnd])
+        })
         const horizon =
           plan.law === `retirement`
             ? new Promise((resolve) => setTimeout(resolve, HORIZON_MS))
@@ -680,30 +744,55 @@ function retentionDriver(driver: LiveQueryDriver) {
         )
 
         if (plan.law === `retirement`) {
-          // Wait past the horizon and for every delay below it among the
-          // Collections seen; the bound only ends a failed wait.
+          // A Collection whose delay retires is owed retirement by its delay
+          // plus the slack after the end of its release window; one whose
+          // policy keeps it must not retire within the horizon after the start
+          // of its release window. Each check takes the lenient end, so a slow
+          // step cannot fail a correct binding. Wait until every Collection
+          // seen has met its deadline or passed it; the bound ends a stuck wait.
           await Promise.all([horizon, ...survivalTimers])
-          const due = [...labels.entries()]
-            .filter(([collection]) =>
-              retiresWithinHorizon(
-                collection.config.gcTime ?? LIVE_QUERY_DEFAULT_GC_TIME_MS,
-              ),
+          const delayOfLabel = (seen: string) =>
+            effectiveDelayOf(
+              history.bindings[Number(seen.slice(1).split(`.`)[0])]!,
             )
-            .map(([, seen]) => seen)
-          const deadline = Date.now() + RETIREMENT_BOUND_MS
+          const judged = [...releasedAt.entries()].map(
+            ([seen, [start, end]]) => {
+              const delay = delayOfLabel(seen)
+              return retiresWithinHorizon(delay)
+                ? { seen, due: true, until: end + delay + RETIREMENT_SLACK_MS }
+                : { seen, due: false, until: start + HORIZON_MS }
+            },
+          )
+          const bound = performance.now() + RETIREMENT_BOUND_MS
           while (
-            due.some((seen) => !retiredOrder.includes(seen)) &&
-            Date.now() < deadline
+            judged.some(
+              ({ seen, due, until }) =>
+                performance.now() < until && (!due || !retiredAt.has(seen)),
+            ) &&
+            performance.now() < bound
           )
             await new Promise((resolve) => setTimeout(resolve, 5))
           observe(
             `survival`,
             [...survival].sort((a, b) => (a.label < b.label ? -1 : 1)),
           )
-          observe(`retirement`, {
-            retired: sorted(retiredOrder),
-            seen: sorted(labels.values()),
-          })
+          observe(
+            `retirement`,
+            judged
+              .map(({ seen, due, until }) => {
+                const at = retiredAt.get(seen)
+                return due
+                  ? {
+                      label: seen,
+                      retiredInTime: at !== undefined && at <= until,
+                    }
+                  : {
+                      label: seen,
+                      retiredInHorizon: at !== undefined && at <= until,
+                    }
+              })
+              .sort((a, b) => (a.label < b.label ? -1 : 1)),
+          )
         }
       } catch (error) {
         rethrowOracleFailure(error)
@@ -943,23 +1032,24 @@ function checkRetirement(
   )
   if (wrongSurvival) return wrongSurvival
   const retirement = observed(trace, `retirement`) as
-    { retired: Array<string>; seen: Array<string> } | undefined
+    Array<RetirementSeen> | undefined
   if (!retirement) return missing(`retirement`, law)
+  const judged = new Map(retirement.map((entry) => [entry.label, entry]))
   for (const label of expected.retire)
-    if (seen.has(label) && !retirement.retired.includes(label))
+    if (seen.has(label) && judged.get(label)?.retiredInTime !== true)
       return violation(
         `retirement`,
-        `released Collection ${label} did not retire`,
+        `released Collection ${label} did not retire within its delay and ${RETIREMENT_SLACK_MS} ms of its release`,
         law,
-        { actual: retirement, expected: { retire: expected.retire } },
+        { actual: judged.get(label) ?? null, expected: { retire: label } },
       )
   for (const label of expected.keep)
-    if (retirement.retired.includes(label))
+    if (seen.has(label) && judged.get(label)?.retiredInHorizon !== false)
       return violation(
         `retirement`,
-        `Collection ${label} retired within ${HORIZON_MS} ms although its policy keeps it`,
+        `Collection ${label} retired within ${HORIZON_MS} ms of its release although its policy keeps it`,
         law,
-        { actual: retirement, expected: { keep: expected.keep } },
+        { actual: judged.get(label) ?? null, expected: { keep: label } },
       )
   return pass
 }
@@ -1345,24 +1435,20 @@ const calibrationsFor: Record<
       name: `a caller gcTime 0 Collection retires`,
       law: `retirement`,
       history: at(TRANSITIONS),
-      corrupt: corruptAt(
-        `retirement`,
-        (seen: { retired: Array<string>; seen: Array<string> }) => ({
-          ...seen,
-          retired: sorted([...seen.retired, `b1.0`]),
-        }),
+      corrupt: corruptAt(`retirement`, (seen: Array<RetirementSeen>) =>
+        seen.map((entry) =>
+          entry.label === `b1.0` ? { ...entry, retiredInHorizon: true } : entry,
+        ),
       ),
     },
     {
       name: `an adapter-owned Collection never retires`,
       law: `retirement`,
       history: at(ADAPTER_FORMS),
-      corrupt: corruptAt(
-        `retirement`,
-        (seen: { retired: Array<string>; seen: Array<string> }) => ({
-          ...seen,
-          retired: seen.retired.filter((label) => label !== `b0.0`),
-        }),
+      corrupt: corruptAt(`retirement`, (seen: Array<RetirementSeen>) =>
+        seen.map((entry) =>
+          entry.label === `b0.0` ? { ...entry, retiredInTime: false } : entry,
+        ),
       ),
     },
   ],
@@ -1402,6 +1488,28 @@ const calibrationsFor: Record<
           ),
       ),
     },
+    // Ids, keys and status stay; only a selected value changes, as the
+    // late update of the first row would show.
+    ...([`rows`, `entries`] as const).map((field) => ({
+      name: `an unmounted binding publishes the late update in its ${field}`,
+      law: `no publication after unmount` as const,
+      history: at(ADAPTER_FORMS),
+      corrupt: corruptAt(
+        `after unmount writes`,
+        (seen: Array<{ before: ResultSeen; after: ResultSeen }>) =>
+          seen.map((entry, index) => {
+            if (index !== 0) return entry
+            const [first = `{"id":"r0"}`, ...others] = entry.after[field]
+            return {
+              ...entry,
+              after: {
+                ...entry.after,
+                [field]: [first.replace(/}$/, `,"late":true}`), ...others],
+              },
+            }
+          }),
+      ),
+    })),
     {
       name: `an unmounted binding's keyed state takes the late insert`,
       law: `no publication after unmount`,
@@ -1415,7 +1523,10 @@ const calibrationsFor: Record<
                   ...entry,
                   after: {
                     ...entry.after,
-                    keys: sorted([...entry.after.keys, `late`]),
+                    entries: sorted([
+                      ...entry.after.entries,
+                      `late={"age":9,"id":"late"}`,
+                    ]),
                   },
                 }
               : entry,
@@ -1423,6 +1534,23 @@ const calibrationsFor: Record<
       ),
     },
   ],
+}
+
+// The model owes the states a history enters. A multi-binding release is
+// credited only when the `released` checkpoint saw two Collections: an unmount
+// before the first flush may legally release none.
+function reachedIn(
+  _plan: RetentionPlan,
+  trace: ReadonlyArray<Observation>,
+  expected: RetentionExpected,
+): Array<RetentionState> {
+  const released = observed(trace, `released`) as
+    Array<ReleasedSeen | null> | undefined
+  return [...expected.reached].filter(
+    (state) =>
+      state !== `several bindings released in one turn` ||
+      (released?.filter(Boolean).length ?? 0) > 1,
+  )
 }
 
 // One entry per law: its statement, the authority it adds to the shared one,
@@ -1450,12 +1578,12 @@ const laws: Record<
     check: checkRelease,
   },
   retirement: {
-    statement: `A released live-query Collection whose gcTime is positive and below 300 ms is still live 1 ms before its delay ends (for caller delays of at least 2 ms) and then retires; one whose gcTime disables collection (non-positive or non-finite) or exceeds 300 ms has not retired 300 ms after release.`,
+    statement: `A released live-query Collection whose gcTime is positive and below 300 ms is still live 1 ms before its delay ends (for caller delays of at least 2 ms) and has retired 500 ms after its delay ends; one whose gcTime disables collection (non-positive or non-finite) or exceeds 300 ms has not retired 300 ms after its release. Each deadline runs from that Collection's own release.`,
     authority: `; decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: retirement order between Collections is not promised, and a disabling policy is judged at a 300 ms horizon`,
     check: checkRetirement,
   },
   'no publication after unmount': {
-    statement: `Source inserts, updates and deletes after a binding unmounts do not change its last result: its rows, keyed state and status.`,
+    statement: `Source inserts, updates and deletes after a binding unmounts do not change its last result: its rows and their values, its keyed state entries, and its status.`,
     authority: ``,
     check: checkNoPublicationAfterUnmount,
   },
@@ -1478,7 +1606,7 @@ export function registerBindingRetentionOracle(
       histories: retentionHistories,
       resolve: (history: RetentionHistory): RetentionPlan => ({ history, law }),
       model: retentionModel,
-      reached: (_plan, _trace, expected) => expected.reached,
+      reached: reachedIn,
       driver: retentionDriver(driver),
       check: laws[law].check,
       calibrations: calibrationsFor[law],

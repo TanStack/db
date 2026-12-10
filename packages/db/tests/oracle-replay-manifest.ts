@@ -890,7 +890,6 @@ const ownerGroups: ReadonlyArray<
   ),
   ...[
     [`react`, `react-db/tests/conformance-oracle.test.tsx`],
-    [`react-dependency-list`, `react-db/tests/conformance-oracle.test.tsx`],
     [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
     [`vue`, `vue-db/tests/conformance-oracle.test.ts`],
     [`solid`, `solid-db/tests/conformance-oracle.test.tsx`],

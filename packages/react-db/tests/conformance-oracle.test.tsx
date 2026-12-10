@@ -20,10 +20,12 @@ import {
   reactDriver,
 } from './conformance-driver'
 
+// Binding retention has no historical dependency-list ids to keep, so it runs
+// once, through the hook's one production path.
+registerBindingRetentionOracle(reactDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
 for (const driver of [reactDriver, reactDependencyListDriver]) {
-  registerBindingRetentionOracle(driver, {
-    owns: [`src/useLiveQuery.ts#useLiveQuery`],
-  })
   registerResultShapeOracle(driver, {
     owns: [`src/useLiveQuery.ts#useLiveQuery`],
   })

@@ -8231,7 +8231,8 @@ contains per-mode reach, calibration, replay and grammar accounting.
 The framework owner includes
 [window-history-oracle.ts](../../packages/db/tests/conformance/window-history-oracle.ts),
 registered by each framework's conformance oracle file
-(`conformance-oracle.*.test.*`) in React, Preact, Vue, Solid, Angular and
+(`conformance-oracle.test.*`, or Svelte's
+`conformance-oracle.svelte.test.ts`) in React, Preact, Vue, Solid, Angular and
 Svelte, which passes that framework's hook as `owns`. Maintainer decision
 2026-10-30 for #2291: changing only
 `.limit()`/`.offset()` moves the existing outer window; it adds no hook option.
@@ -8356,8 +8357,7 @@ not bound comparator calls or elapsed time for arbitrary window moves.
 owns the lifecycle law that PR #2172 (decision by Kyle Mathews, GitHub
 KyleAMathews, 2026-10-15) gave the shared conformance suite. Each framework's
 conformance oracle file registers it with that framework's driver and hook
-(`owns`): React and its dependency-list registration, Preact, Vue, Solid,
-Angular and Svelte, as `framework.<driver>.binding-retention.<law>`. Its four
+(`owns`): React, Preact, Vue, Solid, Angular and Svelte, as `framework.<driver>.binding-retention.<law>`. Its four
 laws are:
 
 - retention policy: an adapter-built live-query Collection has `gcTime` 1, a
@@ -8369,11 +8369,14 @@ laws are:
   owns it, and still without one after later source writes; an unchanged
   controllable input keeps it;
 - retirement: a released Collection with a positive delay below 300 ms is
-  still live 1 ms before the delay ends and then retires; one whose `gcTime`
-  disables collection (`CollectionConfig.gcTime`: non-positive or non-finite)
-  or exceeds 300 ms has not retired 300 ms after release;
+  still live 1 ms before the delay ends and has retired 500 ms after it ends
+  (the removed scenario's poll bound); one whose `gcTime` disables collection
+  (`CollectionConfig.gcTime`: non-positive or non-finite) or exceeds 300 ms
+  has not retired 300 ms after its release. Each deadline runs from that
+  Collection's own release;
 - no publication after unmount: inserts, updates and deletes after unmount
-  leave the last rows, keyed state and status unchanged.
+  leave the last rows and their values, the keyed state entries, and the
+  status unchanged.
 
 Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: retirement order
 between Collections is not promised, so an adapter-owned Collection is judged
@@ -8389,11 +8392,16 @@ walks controllable parameter sequences after a flush or unmounts before the
 first flush. Caller `gcTime` is 1 to 150 ms, 0, -1, `Infinity` or `NaN`; a
 supplied Collection may also use createLiveQueryCollection's documented 5 s
 default. Five constructed histories enter its eighteen declared states on
-every production path, and four fixed histories keep the review histories
-(a 100 ms caller delay, a caller `gcTime` 0, and caller-owned reactive inputs
-with a positive and a zero delay whose plan changes). Survival is observed by
-a timer armed before release, so timer order decides it rather than a
-wall-clock margin. Every check branch has a corrupted-trace calibration.
+every production path, and five fixed histories keep the review and campaign
+histories (a 100 ms caller delay, a caller `gcTime` 0, caller-owned reactive
+inputs with a positive and a zero delay whose plan changes, and a 2 ms caller
+delay on an unchanged reactive input, which keeps the regression for a
+survival sample taken during a step that does not release the Collection).
+Survival is observed by a timer armed before release, so timer order decides
+it rather than a wall-clock margin. The driver brackets each release between
+the start and end of its step and records, per Collection, whether it retired
+by its deadline. The multi-binding release state is credited only when the
+release checkpoint saw two Collections. Every check branch has a corrupted-trace calibration.
 
 Evidence (review record
 [2026-12-09-binding-retention-oracle.md](oracle-reviews/2026-12-09-binding-retention-oracle.md)):
@@ -8417,8 +8425,14 @@ an unchanged input (query identity owns the rest). A disabling policy is
 observed for 300 ms, not forever. React and Preact cannot re-render an
 unmounted hook, so there the no-publication result is frozen and the release
 law carries the subscription evidence. Before its first flush a binding may or
-may not expose its Collection; both are allowed. Query identity, windows,
-pooling, DbClient and Suspense stay with their existing owners.
+may not expose its Collection; both are allowed. A release is known only to
+within its step: the retirement deadline runs from the step's end and the
+300 ms horizon from its start, so a slow step loosens either check by at most
+that step's duration. React's dependency-list registration keeps its
+historical result-shape and window ids but does not register binding
+retention: it runs the same hook through the same production path. Query
+identity, windows, pooling, DbClient and Suspense stay with their existing
+owners.
 
 ### Angular input boundary
 
