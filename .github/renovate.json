@@ -16,5 +16,41 @@
   "labels": ["dependencies"],
   "rangeStrategy": "bump",
   "postUpdateOptions": ["pnpmDedupe"],
-  "ignoreDeps": ["@types/node", "node", "typescript"]
+  "ignoreDeps": ["@types/node", "node", "typescript"],
+  "minimumReleaseAge": "1 day",
+  "packageRules": [
+    {
+      "description": "Each Expo SDK pins React Native, React, and these native modules. Update them together with an Expo SDK upgrade, not in the non-major group.",
+      "matchFileNames": [
+        "examples/react-native/**",
+        "packages/expo-db-sqlite-persistence/e2e/expo-runtime-app/**",
+        "packages/offline-transactions/package.json"
+      ],
+      "matchPackageNames": [
+        "react",
+        "react-native",
+        "react-native-safe-area-context",
+        "react-native-screens",
+        "@react-native-async-storage/async-storage",
+        "@react-native-community/netinfo"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Metro stays on the version that the Expo 53 examples use. The pnpm-workspace.yaml overrides pin it for the whole workspace.",
+      "matchPackageNames": ["metro", "metro-*"],
+      "enabled": false
+    },
+    {
+      "description": "Angular 20 requires zone.js ~0.15. Raise this limit with an Angular major upgrade.",
+      "matchPackageNames": ["zone.js"],
+      "allowedVersions": "<0.16.0"
+    },
+    {
+      "description": "Chokidar 4.0.2 and 4.0.3 fail the pnpm trust policy, so the pnpm-workspace.yaml override stays on 4.0.1.",
+      "matchFileNames": ["pnpm-workspace.yaml"],
+      "matchPackageNames": ["chokidar"],
+      "enabled": false
+    }
+  ]
 }
